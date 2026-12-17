@@ -4,13 +4,13 @@
 //! first, and the pane is named after it (`wheelhouse/D-12`), so others can
 //! message it.
 //!
-//! Since Fleet v2's M1 (docs/fleet-v2.md §7.2), [`start`] is an adapter: the
+//! Since Fleet v2's M1, [`start`] is an adapter: the
 //! legacy body becomes a normalized run (vector A), `control::dispatch`
 //! accepts and places it, and the answer waits for its pane with
 //! `until_bound`. A start on this Mac runs through the embedded worker and
 //! its wrapper; one on a Rex host (`rex:<h>`) is a basic placement the hub
 //! drives itself ([`basic`]). A Herdr start, a start on a shared docket, and
-//! any start on a hub with no worker keep M0's body, [`legacy`] (N9).
+//! any start on a hub with no worker keep M0's body, [`legacy`].
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -123,7 +123,7 @@ fn admits(core: &crate::hub::Core, docket: &str) -> Result<()> {
 /// created, and the pane goes on the record; not created, and a docket made
 /// for it is dropped; or unknown, and the docket stays open, saying so.
 ///
-/// M0's start, kept for what stays outside the run model (§7.2, N9): Herdr
+/// M0's start, kept for what stays outside the run model: Herdr
 /// hosts and Herdr Macs, shared dockets, and a hub with no worker.
 pub async fn legacy(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, title: Option<&str>, docket: Option<&str>, host: Option<&str>) -> Result<Value> {
     let (bin, app) = program(app)?;
@@ -463,7 +463,7 @@ pub(crate) fn prompt_args(app: &str, p: &str) -> Vec<String> {
 /// The new pane's name: the docket's (`D-12`), or with agents on it already,
 /// the first of `D-12-2`, `D-12-3`, … that no pane in the session has.
 fn pane_name(core: &crate::hub::Core, docket: &str) -> String {
-    // V13c: a name a live basic run's binding holds is taken too, pending or
+    // A name a live basic run's binding holds is taken too, pending or
     // Unknown included, though no pane shows it: a canceled Unknown run could
     // still claim a pane by it. So is one an attempt marked lost still holds
     // (A28 kept it charged): its pane, turning up, closes by that name.
@@ -486,9 +486,9 @@ fn pane_name(core: &crate::hub::Core, docket: &str) -> String {
     (2..).map(|i| format!("{docket}-{i}")).find(|n| !taken(n)).unwrap_or_else(|| docket.to_string())
 }
 
-// ---- The start route as an adapter (docs/fleet-v2.md §7.2) ------------------------
+// ---- The start route as an adapter ------------------------
 
-/// How long the legacy route waits for the agent's pane (§7.2): longer than
+/// How long the legacy route waits for the agent's pane: longer than
 /// Rex may take to open one (30 s), under `wh start`'s own 45 s.
 pub const START_WAIT: std::time::Duration = std::time::Duration::from_secs(44);
 
@@ -529,8 +529,8 @@ impl Answer {
         a
     }
 
-    /// Admission's 429 (§20.3) in this route's shape: `error` is the
-    /// message, beside `code` and `retry_after_ms` (r2-N7).
+    /// Admission's 429 in this route's shape: `error` is the
+    /// message, beside `code` and `retry_after_ms`.
     pub(crate) fn pressure(e: crate::execution::codes::ApiError) -> Answer {
         let mut a = Answer::coded("admission_pressure", &e.message);
         a.status = 429;
@@ -545,7 +545,7 @@ impl Answer {
 }
 
 /// `POST /api/agents/start` with no request ID: the server makes one, so
-/// separate requests never replay each other (WH-FLEET §4). For in-process
+/// separate requests never replay each other. For in-process
 /// callers; the route itself passes the caller's request ID to [`request`].
 #[cfg_attr(not(test), allow(dead_code))]
 pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, title: Option<&str>, docket: Option<&str>, host: Option<&str>) -> Result<Value> {
@@ -560,13 +560,13 @@ pub async fn start(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, 
     request(shared, &b, None).await.map_err(anyhow::Error::new)
 }
 
-/// The start route (§7.2): the legacy body as a run, through the one
+/// The start route: the legacy body as a run, through the one
 /// dispatcher, and back as today's answer once its pane is bound.
 ///
-/// What can refuse it is checked before any runtime call, as M0 does (T01):
+/// What can refuse it is checked before any runtime call, as M0 does:
 /// the app, the docket (open, not held, written here), the host's link, the
 /// folder. Then the run is normalized (vector A, the folder canonicalized
-/// outside the hub lock, S6), accepted and placed, and the answer waits up
+/// outside the hub lock), accepted and placed, and the answer waits up
 /// to [`START_WAIT`] for it: 200 with today's `{docket, block, pane,
 /// others}` plus `run`, `attempt` and `request_id`; 400 `{error, code}`;
 /// 502 `outcome_unknown` when the runtime's answer isn't known or the pane
@@ -587,10 +587,10 @@ pub(crate) async fn request_within(
     use crate::control::dispatch::{self, Origin, PolicyInput, Submitter};
     use crate::execution::codes::ErrorCode;
     // The answer's deadline counts from the request, not from accept, so
-    // a 502 always lands inside the client's own 45 s (D1-4).
+    // a 502 always lands inside the client's own 45 s.
     let deadline = tokio::time::Instant::now() + wait;
     // A replay by request ID gets its first answer before any check that
-    // could refuse it, or route it elsewhere, now (R2-8): after a restart,
+    // could refuse it, or route it elsewhere, now: after a restart,
     // inside the window before the worker's link registers, it must never
     // start a second agent.
     if let Some(req) = request {
@@ -604,13 +604,13 @@ pub(crate) async fn request_within(
     }
     let (bin, _) = program(&b.app).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
     let host = Host::parse(b.host.as_deref().unwrap_or("")).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
-    // S9 (§11): on a Mac whose worker serves the Studio too, a start for a
+    // On a Mac whose worker serves the Studio too, a start for a
     // docket this hub doesn't write (a new one included) is the Studio's:
     // sent there as a run with this request's ID, and answered as this
     // route answers once its agent runs here, on this Mac's worker. A
     // basic host's start and a Herdr one stay here.
     // A request ID sent there before goes there again, or, the Studio not
-    // reached, is never started here (M2-B r1, N6).
+    // reached, is never started here.
     {
         use crate::control::forward::{self, Route};
         let raw = crate::control::normalize::raw_of_legacy(b);
@@ -632,9 +632,9 @@ pub(crate) async fn request_within(
     }
     // As M0 took it: an empty docket is refused as one that isn't there.
     let docket = b.docket.as_deref();
-    // Outside the run model (§7.2, N9): Herdr, a shared docket; and, as the
+    // Outside the run model: Herdr, a shared docket; and, as the
     // hub ran before M1, a hub whose worker isn't there or whose link hasn't
-    // registered yet (its boot pass, D1-3).
+    // registered yet (its boot pass).
     let herdr_here = host == Host::Local && crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
     let outside = {
         let core = shared.lock();
@@ -651,13 +651,13 @@ pub(crate) async fn request_within(
     if outside {
         return legacy(shared, &b.app, &b.cwd, b.prompt.as_deref(), b.title.as_deref(), docket, b.host.as_deref()).await.map_err(Answer::plain);
     }
-    // Before any runtime call (T01): the docket, then the host.
+    // Before any runtime call: the docket, then the host.
     if let Some(d) = docket {
         precheck(&shared.lock(), d).map_err(Answer::refused)?;
     }
     if let Host::Rex(h) = &host {
         let link = shared.lock().mirror.host_links.get(h).cloned();
-        // S10, §11: an enrolled worker's Rex isn't followed here as a basic
+        // An enrolled worker's Rex isn't followed here as a basic
         // host; a start on it is refused, saying whose it is.
         if !link.as_ref().is_some_and(|l| l.connected)
             && let Some(id) = host_id(&host).await
@@ -704,11 +704,11 @@ pub(crate) async fn request_within(
         let core = shared.lock();
         (core.runs.embedded(), core.clock.mono_ms())
     };
-    // The project key's checkouts, read off the hub lock (M3-B r1 nit).
+    // The project key's checkouts, read off the hub lock.
     crate::control::normalize::refresh_checkouts(now);
     let spec = crate::control::normalize::legacy(&body, &crate::control::normalize::Ctx::here(worker)).map_err(Answer::refused)?;
     let request = request.unwrap_or_else(|| crate::execution::ids::RequestId(crate::control::store::new_id()));
-    // §20.1, §20.3: run admission's limits, off the hub lock, after
+    // Run admission's limits, off the hub lock, after
     // normalization, as `dispatch::submit_spec` checks them; 429 in this
     // route's own shape.
     crate::control::admission::admit(shared, &Submitter::Owner.principal(), request, &spec).map_err(Answer::pressure)?;
@@ -729,7 +729,7 @@ pub(crate) async fn request_within(
 
 /// The route's answer, built under the lock it reads under: a pane bound
 /// a moment ago is read again here, so a cancel that committed in between
-/// isn't answered as a running pane (D1-5).
+/// isn't answered as a running pane.
 fn answer(
     core: &mut crate::hub::Core,
     acc: &crate::control::accept::Accepted,
@@ -765,7 +765,7 @@ fn answer(
     };
     let unknown = |error: String| Answer { status: 502, body: ids(json!({ "error": error, "code": "outcome_unknown", "alias": acc.alias })) };
     // What Rex or the worker said, in M0's words for a create on this Mac:
-    // `starting claude in Rex on this Mac: …` (D1-8).
+    // `starting claude in Rex on this Mac: …`.
     let why = |core: &mut crate::hub::Core| -> Option<String> {
         core.runs.take_why(acc.run).or_else(|| worker_said(core, acc.run).map(|w| format!("starting {bin} in Rex on {}: {w}", crate::hosts::host_name(host))))
     };
@@ -787,7 +787,7 @@ fn answer(
             let why = why(core).unwrap_or_else(|| "the runtime didn't say whether it opened the pane".into());
             Err(unknown(format!("{} stays open: its agent may have started: {why}. Look before starting another: wh run show {}", acc.docket, acc.alias)))
         }
-        // The reason too, when one is known (a create that didn't go on the record, D1-7).
+        // The reason too, when one is known (a create that didn't go on the record).
         Bound::Waiting { status, .. } => {
             let why = why(core).map(|w| format!(" ({w})")).unwrap_or_default();
             Err(unknown(format!(
@@ -819,7 +819,7 @@ fn worker_said(core: &crate::hub::Core, run: crate::execution::ids::RunId) -> Op
     None
 }
 
-/// `admits`, with the control plane's codes (§7.2's refusals): this hub
+/// `admits`, with the control plane's codes for a refusal: this hub
 /// writes the docket (its own, or its pen is here), and it's open and not
 /// on hold. Said in M0's words.
 #[allow(clippy::result_large_err)]
@@ -855,7 +855,8 @@ fn precheck(core: &crate::hub::Core, docket: &str) -> std::result::Result<(), cr
 }
 
 /// A Rex host's installation id (`host_id`), from `rex hosts list`: what a
-/// basic binding names (N7), and what S10 compares with enrolled workers'.
+/// basic binding names, and what the one-driver-per-Rex check compares
+/// with enrolled workers'.
 pub async fn host_id(host: &Host) -> Option<String> {
     let Host::Rex(label) = host else { return None };
     let hosts = crate::runtime::rex::Rex::default().hosts().await.ok()?;
@@ -864,7 +865,7 @@ pub async fn host_id(host: &Host) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
-// ---- A basic placement (A30, A31, A31n, A31u; after a cancel, V10) --------------------
+// ---- A basic placement (A30, A31, A31n, A31u, after a cancel) --------------------
 
 /// What a basic attempt's create needs, read under the hub lock.
 struct Basic {
@@ -939,7 +940,7 @@ fn basic_plan(core: &crate::hub::Core, a: crate::execution::ids::AttemptRef) -> 
 /// A31n (not created: ended, a docket made for it dropped) or A31u
 /// (unknown: the docket stays open, noted, and the tracker adopts the pane
 /// by its label if it turns up, A31a). A cancel that committed meanwhile
-/// takes V10's rows instead: A31s (created: the claim, then its pane
+/// takes the cancel's edges instead: A31s (created: the claim, then its pane
 /// closes, and the tracker ends it canceled), A31ns (not created, or never
 /// asked for: ended canceled), A31us (unknown: adopted and closed if it
 /// turns up). It runs as a task of its own, so a caller that goes away
@@ -963,7 +964,7 @@ pub(crate) async fn basic(shared: Shared, a: crate::execution::ids::AttemptRef) 
         settle_not_created(&shared, a, "it was canceled before its pane was asked for");
         return;
     }
-    // S10 again, from what Rex says now: one driver per Rex.
+    // Again, from what Rex says now: one driver per Rex.
     if let Some(id) = host_id(&plan.host).await {
         let enrolled = {
             let core = shared.lock();
@@ -974,7 +975,7 @@ pub(crate) async fn basic(shared: Shared, a: crate::execution::ids::AttemptRef) 
             return;
         }
     }
-    // Its pane's name on the record before Rex is asked (V11c): a restart
+    // Its pane's name on the record before Rex is asked: a restart
     // while the create runs then knows what to look for.
     {
         let mut core = shared.lock();
@@ -999,7 +1000,7 @@ pub(crate) async fn basic(shared: Shared, a: crate::execution::ids::AttemptRef) 
 
 /// A basic attempt's pane, by name, as a pending binding: the tracker fills
 /// it in when it adopts it (A31a), and a create's reply fills it in here.
-/// Named before the create (V11c), with the pane once Rex answered.
+/// Named before the create, with the pane once Rex answered.
 fn name_pane(c: &rusqlite::Connection, p: &Basic, a: &crate::control::store::AttemptRow, created: Option<&crate::runtime::Created>) -> Result<()> {
     use crate::control::store as cs;
     if let Some(b) = cs::binding_of(c, p.attempt)? {
@@ -1034,11 +1035,11 @@ fn name_pane(c: &rusqlite::Connection, p: &Basic, a: &crate::control::store::Att
     )
 }
 
-/// V11c: a basic attempt the last boot left in Starting (its create lived
+/// A basic attempt the last boot left in Starting (its create lived
 /// only in that boot's memory, and may have run), or in Stopping with no
 /// live binding: its create's outcome is unknown, A31u (with M0's note, so
-/// its pane is found by its label) or A31us. It's then V11a's and V10's,
-/// bounded by A33.
+/// its pane is found by its label) or A31us. It's then adopted or settled as any other
+/// Unknown basic attempt, bounded by A33.
 pub(crate) fn settle_restarted(shared: &Shared, a: crate::execution::ids::AttemptRef) {
     // No name on the record, released or not: Rex was never asked (`basic`
     // names its pane first), so nothing was made. It ends not created
@@ -1081,7 +1082,7 @@ pub(crate) fn settle_restarted(shared: &Shared, a: crate::execution::ids::Attemp
 }
 
 /// How `basic_not_created` ends a basic attempt: A31n (`not_started`,
-/// `not_created`), or after a cancel A31ns (`canceled`, V10).
+/// `not_created`), or after a cancel A31ns (`canceled`).
 fn not_created(edge: crate::execution::transition::Edge) -> crate::control::admit::End {
     use crate::execution::codes::{Outcome, ReasonCode};
     match edge {
@@ -1115,7 +1116,7 @@ fn settle_not_created(shared: &Shared, a: crate::execution::ids::AttemptRef, why
 enum Settled {
     /// A31: on the record; the tracker follows it now.
     Running,
-    /// A31s (V10): on the record, an agent that started though its run was
+    /// A31s: on the record, an agent that started though its run was
     /// canceled: the tracker follows it, and its pane closes now.
     Canceled,
     /// Ended or gone while it opened: its pane closes.
@@ -1159,7 +1160,7 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
                     return Ok(Settled::Close);
                 }
                 named(c, &a, Some(&created))?;
-                // V12: not while a run on it hasn't ended.
+                // Not while a run on it hasn't ended.
                 if let Some(other) = &stray
                     && s.writable(tx, other).is_ok()
                     && !cs::live_runs_on(c, other, None)?
@@ -1177,7 +1178,7 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
                     )?;
                     tx.append_staged(&rel)?;
                 }
-                // A31, or A31s after the cancel (V10): the binding live, the claim.
+                // A31, or A31s after the cancel: the binding live, the claim.
                 let step = tr::step(&a.attempt(), &Event::BasicCreated, Actor::Control).map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 admit::apply(tx, s, &run, &a, step, admit::Effects { claim: Some(json!({ "source": "wheelhouse", "agent": agent })), ..Default::default() })?;
                 if step.edge == Edge::A31s {
@@ -1215,7 +1216,7 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
                     agents::adopt(&mut core, docket, &agent, p.prompt.as_deref());
                     core.live_changed();
                 }
-                // V10: the tracker follows it, so its close ends the attempt (A19t, canceled).
+                // The tracker follows it, so its close ends the attempt (A19t, canceled).
                 Ok((Settled::Canceled, _)) => {
                     agents::adopt(&mut core, docket, &agent, None);
                     core.live_changed();
@@ -1233,7 +1234,7 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
         // The pane may be open, with its task: the docket stays, saying so,
         // and nothing is opened again. The note says where it would be, so
         // it joins the docket if it turns up (`agents::take_unknown`, A31a).
-        // After a cancel (A31us, V10) there's no note: it's adopted and
+        // After a cancel (A31us) there's no note: it's adopted and
         // closed if it turns up.
         Err(e) if crate::runtime::maybe_created(&e) => {
             let note = format!("Its agent may have started: {e:#}. Look for the pane {place} before starting another, and close {docket} if there's none.");
@@ -1242,7 +1243,7 @@ fn settle_basic(shared: &Shared, p: &Basic, opened: Result<crate::runtime::Creat
                 let (Some(run), Some(a)) = (cs::run(tx.conn(), p.attempt.run)?, cs::attempt(tx.conn(), p.attempt)?) else { return Ok(false) };
                 let Ok(step) = tr::step(&a.attempt(), &Event::BasicUnknown, Actor::Control) else { return Ok(false) };
                 // The pane it may have: its name and its host's Rex, no block
-                // yet. The tracker fills it in when it adopts it (A31a, V1).
+                // yet. The tracker fills it in when it adopts it (A31a).
                 named(tx.conn(), &a, None)?;
                 admit::apply(tx, s, &run, &a, step, admit::Effects { reason: Some(ReasonCode::CreateUnknown), ..Default::default() })?;
                 if step.edge == Edge::A31u {
@@ -1457,7 +1458,7 @@ mod tests {
         core.store.entries(d).unwrap().iter().map(|s| s.entry().unwrap().kind).collect()
     }
 
-    /// What a start comes to once its runtime answered (T03): its pane on
+    /// What a start comes to once its runtime answered: its pane on
     /// the record, its docket dropped only when nothing was made, kept and
     /// marked unknown when something may have been. Closed or put on hold
     /// while it opened, it's still on the record, saying so. Each start's
@@ -1542,7 +1543,7 @@ mod tests {
         assert_eq!(core.agents.by_block["block:6"].docket, d);
     }
 
-    /// A start runs to its end whatever its caller does (T03): a client
+    /// A start runs to its end whatever its caller does: a client
     /// that gives up while Rex opens the pane (`wh start` after 15 s, the
     /// Mac app after 20 s, before this round) doesn't cut it short. Its
     /// pane is claimed on the record, its ticket ends, and an unknown
@@ -1665,8 +1666,8 @@ mod tests {
         core.store.entries(d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "claim").map(|e| e.data).collect()
     }
 
-    /// A start whose outcome was unknown, and whose pane turns up after all
-    /// (T03): it joins that start's docket, claimed as the start would have
+    /// A start whose outcome was unknown, and whose pane turns up after all:
+    /// it joins that start's docket, claimed as the start would have
     /// claimed it, with a note, and no docket of its own. Whether the
     /// mirror shows it before or after the start settles, and with or
     /// without its name at first: a docket the hub opened for it as it
@@ -1853,7 +1854,7 @@ mod tests {
         untouched(&d);
     }
 
-    // ==== Review m1-d1 r1, D1-1 and V10: a basic run canceled while its create is in flight
+    // ==== A basic run canceled while its create is in flight
 
     mod v10 {
         use super::*;
@@ -1963,7 +1964,7 @@ mod tests {
             ended_once(&h, run, &d);
         }
 
-        /// V11c (review m1-d1 r2): a basic attempt whose create lived only in
+        /// A basic attempt whose create lived only in
         /// the last boot's memory. In Starting at boot, it goes Unknown
         /// (A31u) with M0's note naming the pane it was opened under, and the
         /// pane, when it turns up, is adopted by that name (A31a). In Stopping
@@ -2015,7 +2016,7 @@ mod tests {
             }
         }
 
-        /// The cancel family's table (review m1-d1 r3): a basic attempt a
+        /// The cancel family's table: a basic attempt a
         /// restart left with no name on the record was never handed to Rex
         /// (`basic` names its pane first). At boot it ends not created
         /// (A31n), or canceled after a cancel (A31ns), with nothing for the
@@ -2045,7 +2046,7 @@ mod tests {
             }
         }
 
-        /// R2-8 (review m1-d1 r2): a basic run with no route waiting (started
+        /// A basic run with no route waiting (started
         /// through the API, or its route answered already) keeps nothing for
         /// one when its create's outcome is unknown: a later replay of a
         /// running pane isn't told 502.
@@ -2061,7 +2062,7 @@ mod tests {
             assert!(core.runs.take_why(acc.run).is_none());
         }
 
-        /// R2-1 (V11a): a basic start's reply is lost (A31u) while its pane
+        /// A basic start's reply is lost (A31u) while its pane
         /// can't be seen yet; the owner cancels it (A20u: it stays Unknown).
         /// Its pane then turns up: adopted by its label (A31a), closed as its
         /// run was canceled, and the tracker ends it `canceled`, once, with
@@ -2088,7 +2089,7 @@ mod tests {
             assert_eq!(asked, 1);
         }
 
-        /// V11b (review m1-d1 r2): the cancel, then the create's reply (A31s),
+        /// The cancel, then the create's reply (A31s),
         /// and the close after the commit fails (as a restart between the two
         /// would leave it): the pane stays, its agent running. The sweep
         /// issues the close again; the tracker then ends it `canceled`, once,
@@ -2117,7 +2118,7 @@ mod tests {
             ended_once(&h, run, &d);
         }
 
-        /// V13a (review m1-d1 r3): a cancel is a standing order. For a basic,
+        /// A cancel is a standing order. For a basic,
         /// an attached and an embedded run, Running, then canceled with
         /// `close_pane` while Rex fails the first close (fake-rex
         /// `fail_close: 1`), left Stopping, or quarantined from there (A33):
@@ -2202,7 +2203,7 @@ mod tests {
             }
         }
 
-        // ---- The cancel family's table (review m1-d1 r3) ----
+        // ---- The cancel family's table ----
 
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum When {
@@ -2244,8 +2245,8 @@ mod tests {
             share: At,
         }
 
-        /// A new boot, in process: its boot step (V11c), then its first sweep
-        /// (V13a). The embedded worker's own restart is its journal's
+        /// A new boot, in process: its boot step, then its first sweep.
+        /// The embedded worker's own restart is its journal's
         /// recovery, which `worker::tests` crosses (`probe_r3_…`, `r3_…`).
         async fn restart(h: &Scratch) {
             h.shared.lock().runs.reboot();
@@ -2408,7 +2409,7 @@ mod tests {
                 t.await.unwrap();
             }
             // Driven to its end: the sweeps close again what a cancel left
-            // open (V13a), and the tracker ends a run whose pane is gone, for
+            // open, and the tracker ends a run whose pane is gone, for
             // its whole grace (here at once, `gone_for_good`), only once the
             // hub's mirror no longer shows it: a mirror that keeps showing a
             // pane Rex closed is a product failure, and the case fails.
@@ -2453,7 +2454,7 @@ mod tests {
             assert!(left.is_empty(), "{what}: no pane of it left: {seen:?}");
         }
 
-        /// The net for the cancel family (review m1-d1 r3), over the basic and
+        /// The net for the cancel family, over the basic and
         /// the embedded paths. It crosses when the cancel comes (before the
         /// create, during it, once Bound or Registered, once Running), the
         /// create's outcome (made, not made, unknown), a close that fails once,
@@ -2560,7 +2561,7 @@ mod tests {
             assert!(cs::binding_of(core.store.conn(), a.attempt_ref()).unwrap().is_none(), "no pane was made");
         }
 
-        /// PROBE r3-C1: A31u, the owner's cancel (A20u: Unknown, desired =
+        /// A probe: A31u, the owner's cancel (A20u: Unknown, desired =
         /// cancel), then the pane turns up and A31a adopts it (Running), and
         /// its one close after that commit fails (as a restart between the
         /// commit and the close would leave it). Does anything close it again?
@@ -2587,19 +2588,19 @@ mod tests {
             assert_eq!(h.world.blocks(Some("mini")).len(), 1, "the pane stays, its close failed");
             let mut st = crate::control::liveness::Sweep::new(Default::default(), crate::control::liveness::embedded_pass(), std::time::Instant::now());
             let s = crate::control::liveness::sweep(&h.shared, &mut st, std::time::Instant::now()).await;
-            eprintln!("PROBE r3-C1: sweep closed {:?}", s.closed);
+            eprintln!("PROBE: sweep closed {:?}", s.closed);
             let again = dispatch::cancel(&h.shared, &Submitter::Owner, run, plain()).map(|x| x.status);
-            eprintln!("PROBE r3-C1: a second cancel: {again:?}");
+            eprintln!("PROBE: a second cancel: {again:?}");
             let keep = dispatch::cancel(&h.shared, &Submitter::Owner, run, Cancel { pane: Pane::Keep, ..plain() }).map(|x| x.status);
-            eprintln!("PROBE r3-C1: a cancel with keep_pane: {keep:?}");
+            eprintln!("PROBE: a cancel with keep_pane: {keep:?}");
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             let a = attempt(&h, run);
             let desired = cs::run(h.shared.lock().store.conn(), run).unwrap().unwrap().desired;
-            eprintln!("PROBE r3-C1: attempt {:?}, desired {:?}, panes on mini {}", a.phase, desired, h.world.blocks(Some("mini")).len());
-            assert!(h.world.blocks(Some("mini")).is_empty(), "PROBE r3-C1: the canceled run's agent keeps running, and nothing closes it again");
+            eprintln!("PROBE: attempt {:?}, desired {:?}, panes on mini {}", a.phase, desired, h.world.blocks(Some("mini")).len());
+            assert!(h.world.blocks(Some("mini")).is_empty(), "PROBE: the canceled run's agent keeps running, and nothing closes it again");
         }
 
-        /// PROBE r3-C2: a basic start's outcome is unknown (A31u) and Rex in
+        /// A probe: a basic start's outcome is unknown (A31u) and Rex in
         /// fact made nothing; the owner, after the 502, looks, finds no pane,
         /// and cancels it (A20u: Unknown, desired = cancel). They start again
         /// on the same docket and host. The new pane gets the same name (no
@@ -2642,12 +2643,12 @@ mod tests {
             let label2 = h.world.blocks(Some("mini"))[0]["label"].as_str().unwrap_or_default().to_string();
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             let first = attempt(&h, run1);
-            eprintln!("PROBE r3-C2: run 2's pane {block2} named {label2:?}; run 1 is {:?}; panes on mini {}", first.phase, h.world.blocks(Some("mini")).len());
+            eprintln!("PROBE: run 2's pane {block2} named {label2:?}; run 1 is {:?}; panes on mini {}", first.phase, h.world.blocks(Some("mini")).len());
             h.world.edit(|v| v["hosts"]["mini"]["hold_reply"] = json!(false));
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             let second = attempt(&h, acc2.run);
-            eprintln!("PROBE r3-C2: after run 2's reply: run 1 {:?}, run 2 {:?}, panes on mini {}", attempt(&h, run1).phase, second.phase, h.world.blocks(Some("mini")).len());
-            assert_eq!(h.world.blocks(Some("mini")).len(), 1, "PROBE r3-C2: run 2's new agent was closed as run 1's (canceled) pane");
+            eprintln!("PROBE: after run 2's reply: run 1 {:?}, run 2 {:?}, panes on mini {}", attempt(&h, run1).phase, second.phase, h.world.blocks(Some("mini")).len());
+            assert_eq!(h.world.blocks(Some("mini")).len(), 1, "PROBE: run 2's new agent was closed as run 1's (canceled) pane");
         }
 
         /// The owner's command, through the hub's router.
@@ -2665,13 +2666,13 @@ mod tests {
             (status, v)
         }
 
-        /// R5-2 (review m1-f r2): a join run canceled while Rex refuses its
+        /// A join run canceled while Rex refuses its
         /// close, quarantined from Stopping (A33). `wh join` from its pane,
-        /// still there, was let through as a join run's (B3), but A19t has
+        /// still there, was let through as a join run's, but A19t has
         /// no row from Quarantined, so the new run's binding hit the unique
         /// index on the pane (`UNIQUE constraint failed`). It's refused
         /// `binding_managed` now, saying what to do, and nothing changes.
-        /// The index stays: it keeps V13a's sweep off a pane that joined
+        /// The index stays: it keeps the cancel's sweep off a pane that joined
         /// elsewhere.
         #[tokio::test]
         async fn r5_2_a_join_from_a_quarantined_join_runs_pane_is_binding_managed() {
@@ -2712,12 +2713,12 @@ mod tests {
             assert_eq!(core.agents.by_block.get(&block).map(|t| t.docket.clone()), Some(d1.clone()), "still followed on {d1}");
         }
 
-        /// R5-3 (review m1-f r2): V13a's sweep read what to close again under
+        /// The cancel's sweep read what to close again under
         /// the hub lock, then closed each pane after, without it. A pane
         /// whose binding moved meanwhile was closed all the same: here, two
         /// canceled join runs whose closes Rex refused; while the sweep
         /// closes the first (Rex slow), the second's pane joins another
-        /// docket, which ends its run (B3) and binds it to the new one. The
+        /// docket, which ends its run and binds it to the new one. The
         /// sweep then closed the new run's pane. Each close is checked again
         /// under the lock now, just before it's made.
         #[tokio::test]
@@ -2755,7 +2756,7 @@ mod tests {
                 crate::control::liveness::sweep(&shared, &mut st, now).await
             });
             h.until("the sweep's first close is under way", || h.world.read()["closing"].as_u64().unwrap_or(0) >= 1).await;
-            // Meanwhile the second pane joins another docket: its run ends (B3).
+            // Meanwhile the second pane joins another docket: its run ends.
             let d3 = h.shared.lock().open(&crate::hub::Who::Owner, "Joined meanwhile", json!({ "protocol": "none" })).unwrap();
             crate::agents::join(&mut h.shared.lock(), second, &d3, None).unwrap();
             let run3 = cs::runs_on(h.shared.lock().store.conn(), &d3).unwrap()[0].run_id;
@@ -2804,7 +2805,7 @@ mod tests {
             });
         }
 
-        /// R5-1 (review m1-f r2): a canceled basic run marked lost (A28),
+        /// A canceled basic run marked lost (A28),
         /// then retried. Its first attempt's pane turns up after the retry,
         /// by its own name. The close by that name was decided by the run's
         /// current attempt and `desired`, which the retry changed, so the
@@ -2834,7 +2835,7 @@ mod tests {
             assert_eq!(claims, 0, "nothing on {d}'s record for the old pane");
         }
 
-        /// M1-D1's open item (review m1-f r2): a canceled run marked lost
+        /// A canceled run marked lost
         /// (A28) is held, keeping its slot until its pane is shown gone. Its
         /// pane, found by its name and closed, had no block on its binding,
         /// and the tracker didn't follow it, so nothing let go of the slot.
@@ -2846,7 +2847,7 @@ mod tests {
             let h = scratch("p5h1").await;
             let (run, _d, block1, saved) = canceled_and_marked_lost(&h, "Lost, then found").await;
             let me = AttemptRef { run, n: 1 };
-            // A basic attempt's slot on its host is its being held (V8).
+            // A basic attempt's slot on its host is its being held.
             let charged = |h: &Scratch| cs::attempt(h.shared.lock().store.conn(), me).unwrap().unwrap().held;
             turns_up(&h, &saved);
             h.until("its pane closes", || h.world.blocks(Some("mini")).iter().all(|b| b["block_id"] != block1.as_str())).await;
@@ -2864,14 +2865,14 @@ mod tests {
         }
     }
 
-    // ==== Review m1-d1 r1, D1-5 and D1-7: the route's answer
+    // ==== The route's answer
 
     mod answers {
         use super::*;
         use crate::control::dispatch::{self, Bound, Cancel, Pane, Submitter};
         use crate::execution::ids::RequestId;
 
-        /// D1-5: a pane bound a moment ago, whose run a cancel ended before
+        /// A pane bound a moment ago, whose run a cancel ended before
         /// the answer was built, isn't answered as a running pane: the
         /// answer reads the run again under its own lock.
         #[test]
@@ -2890,7 +2891,7 @@ mod tests {
 
         /// hosts-e2e's late reply: a basic create whose outcome was unknown
         /// (A31u) is answered 502 as M0 answered it, even when its pane was
-        /// already followed and joined in the same hold (A31a, M1-D2's).
+        /// already followed and joined in the same hold (A31a).
         #[test]
         fn an_unknown_create_whose_pane_joined_is_still_502() {
             let mut core = crate::control::admit::tests::core();
@@ -2904,7 +2905,7 @@ mod tests {
             assert!(!core.runs.take_uncertain(acc.run), "said once");
         }
 
-        /// D1-7: a start still waiting when the time's up says why, when a
+        /// A start still waiting when the time's up says why, when a
         /// reason is known (a basic create whose pane didn't go on the record).
         #[test]
         fn a_waiting_answer_says_why() {

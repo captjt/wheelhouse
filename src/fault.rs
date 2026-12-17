@@ -1,4 +1,4 @@
-//! Fault points (docs/fleet-v2.md §14.2, T05): the named places where a
+//! Fault points (T05): the named places where a
 //! test build of the hub dies, as a crash or a `kill -9` would, so what a
 //! restart recovers can be checked against what each one leaves behind.
 //!
@@ -10,7 +10,7 @@
 //! `WH_FAULT=<name>` arms one point: the process aborts the first time it
 //! gets there. `WH_FAULT=<name>@<n>` aborts the n-th time instead.
 
-/// Every point, in the order of §14.2's table, and where its one-line call is.
+/// Every point, in order, and where its one-line call is.
 #[cfg(any(test, feature = "faults"))]
 #[rustfmt::skip]
 pub const POINTS: &[&str] = &[

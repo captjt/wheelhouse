@@ -1,5 +1,5 @@
 {
-  "about": "M1, D-62/r1 on the Mac's own worker. D-62's pen went to the Studio while its agent ran. Its pane then closes: the tracker's release (A19t) commits the control rows, and the record entries it can't sign now go into exec_record_outbox (V2). When the pen comes back, they're drained in order before agents::settle runs.",
+  "about": "M1, D-62/r1 on the Mac's own worker. D-62's pen went to the Studio while its agent ran. Its pane then closes: the tracker's release (A19t) commits the control rows, and the record entries it can't sign now go into exec_record_outbox. When the pen comes back, they're drained in order before agents::settle runs.",
   "keys": {
     "m1_worker": "ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
     "seeds": "M1 worker: bytes 0..31. Test only."

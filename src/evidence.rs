@@ -70,7 +70,7 @@ pub fn view(core: &Core, st: &DocketState, entries: &[(i64, Entry)]) -> Value {
             let mut d = e.data.clone();
             d["seq"] = json!(seq);
             d["at"] = json!(e.at);
-            // Witnessed, or said: a remote run's worker reported it (S1).
+            // Witnessed, or said: a remote run's worker reported it.
             d["mark"] = json!(crate::record::mark(e));
             if let Some(n) = d["name"].as_str() {
                 last.insert(n.to_string(), d);
@@ -147,11 +147,11 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
     out.extend(remote_prompts(core, states).into_iter().map(|v| (0, v)));
     out.extend(quarantined(core, states).into_iter().map(|v| (1, v)));
     out.extend(quarantined_workers(core).into_iter().map(|v| (1, v)));
-    // wh doctor's bad fleet lines that need an owner (§23.3, §24.2): a
+    // wh doctor's bad fleet lines that need an owner: a
     // worker silent a day, a duplicate Rex, a rotation stuck, a stream
     // stopped at a conflict.
     out.extend(crate::control::health::attention(core).into_iter().map(|v| (1, v)));
-    // M4-G (§25.6, §25.9, §26.5): publisher alerts, stuck/unknown/waiting
+    // Publisher alerts, stuck/unknown/waiting
     // effects, and parked or stuck lineages.
     out.extend(effect_attention(core, states));
     out.extend(lineage_attention(core, states));
@@ -178,7 +178,7 @@ fn last_heard(at: Option<&str>) -> String {
 }
 
 /// A remote binding waiting on a permission prompt or blocked without an
-/// answerable prompt (`control::live`, M2 Line 1, r1-S1, r1-S4, r1-N6):
+/// answerable prompt (`control::live`):
 /// one attention item per binding. Unreachable workers and unanswerable
 /// blocked panes show without actions.
 fn remote_prompts(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value> {
@@ -284,7 +284,7 @@ fn remote_prompts(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Va
     out
 }
 
-/// A quarantined attempt waits on its owner (docs/fleet-v2.md §4.6, V8):
+/// A quarantined attempt waits on its owner:
 /// `{docket, kind: "quarantined", run, text, actions}`, one per attempt,
 /// with Inspect, Retry (a new attempt) and Mark lost as the commands that
 /// do them. The text says where it stalled (starting, or while uncertain)
@@ -301,7 +301,7 @@ fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value
     for (r, a) in held {
         let Some(st) = states.iter().find(|s| s.id == r.docket) else { continue };
         let (run, attempt) = (r.alias(), format!("{}.{}", r.alias(), a.n));
-        // V11b: stalled while stopping (its run canceled): its pane closed,
+        // Stalled while stopping (its run canceled): its pane closed,
         // then resolved, or marked lost; a retry would start it again.
         if a.reason == Some(crate::execution::codes::ReasonCode::Stalled) && r.desired == crate::execution::state::Desired::Cancel && stalled_stopping(core, &r, &a) {
             out.push(json!({
@@ -329,7 +329,7 @@ fn quarantined(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value
     out
 }
 
-/// A quarantined worker waits on its owner (Proto-S8): two machines
+/// A quarantined worker waits on its owner: two machines
 /// registering as one, or two workers driving one Rex. `{docket: null,
 /// kind: "worker", worker, text, actions}`, one per worker, saying why
 /// and that revoking it is the way out.
@@ -413,7 +413,7 @@ fn effect_attention_rows(c: &rusqlite::Connection, states: &[std::sync::Arc<Dock
         st.query_map([], map_row)?.filter_map(Result::ok).collect()
     };
     // Bound `failed` and `invalidated` reads to open dockets via `exec_effects_docket`
-    // so closed-docket history is never scanned under the hub lock (r2-N1).
+    // so closed-docket history is never scanned under the hub lock.
     let open_dockets: Vec<&str> = states.iter().filter(|s| s.is_open()).map(|s| s.id.as_str()).collect();
     if !open_dockets.is_empty() {
         let mut st = c.prepare(
@@ -455,7 +455,7 @@ fn max_versions_for_bases<'a>(c: &rusqlite::Connection, bases: impl IntoIterator
     max_ver
 }
 
-/// M4-G (§25.6, §25.9, M4r1-S12): publisher-level alerts (sign-in expired,
+/// Publisher-level alerts (sign-in expired,
 /// rate-limited, gh socket refusal, persistent local failure), stuck `sending`
 /// rows past the 60 s deadline, `unknown` effects older than 10 min (or at
 /// `MAX_SENDS` with absence proved), `proposed` root effects waiting on the
@@ -508,7 +508,7 @@ fn effect_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<
     }
 
     // Track highest version only for bases of failed/invalidated rows (bounded
-    // index range lookup, no full-table scan under lock; r1-N2).
+    // index range lookup, no full-table scan under lock).
     let version_bases: std::collections::HashSet<&str> =
         rows.iter().filter(|r| matches!(r.5.as_str(), "failed" | "invalidated")).filter_map(|r| split_op_key_version(&r.1).map(|(base, _)| base)).collect();
     let max_ver = if version_bases.is_empty() { std::collections::HashMap::new() } else { max_versions_for_bases(c, version_bases) };
@@ -645,7 +645,7 @@ fn effect_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<
     out
 }
 
-/// M4-G (§23.5, §26.5): parked lineages and moving lineages stuck over 10 min
+/// Parked lineages and moving lineages stuck over 10 min
 /// without restoring on a worker.
 fn lineage_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<(u8, Value)> {
     let mut out = Vec::new();
@@ -707,7 +707,7 @@ fn lineage_attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec
     out
 }
 
-/// Whether a stalled attempt stalled in Stopping (V11b): its A33 entry
+/// Whether a stalled attempt stalled in Stopping: its A33 entry
 /// says `was: stopping`. Read once per attempt revision, and kept.
 fn stalled_stopping(core: &Core, r: &crate::control::store::RunRow, a: &crate::control::store::AttemptRow) -> bool {
     type Kept = std::collections::HashMap<crate::execution::ids::AttemptRef, (u64, bool)>;
@@ -737,7 +737,7 @@ fn stalled_stopping(core: &Core, r: &crate::control::store::RunRow, a: &crate::c
 }
 
 /// Whether a stalled attempt was uncertain when it stalled (A33 leaves
-/// Starting or Unknown), worked out cheaply (review r1, E4). A33 clears
+/// Starting or Unknown), worked out cheaply. A33 clears
 /// `prior_phase`, so the row alone can't always tell.
 /// - An attempt whose binding went live ran, and can only have stalled
 ///   Unknown (it can't go back to Starting). That's the common case, and
@@ -805,11 +805,11 @@ mod tests {
         }
     }
 
-    /// V8, §4.6 (stalled.json): a quarantined attempt is an attention item
+    /// stalled.json: a quarantined attempt is an attention item
     /// with its three actions, in `wh attention`'s list and the Inbox's;
     /// it says it stalled while uncertain, or starting; it's gone once the
     /// attempt is marked lost.
-    /// Review m1-d1 r3a (M2-E's line 3): a quarantined run's attention
+    /// A quarantined run's attention
     /// item carries its alias beside its ID, so the web and the phone show
     /// it with no second read.
     #[test]
@@ -860,7 +860,7 @@ mod tests {
         assert_eq!(a["text"], format!("{}.1 is quarantined (identity conflict): inspect it, retry it, or mark it lost", acc3.alias));
     }
 
-    /// E4 (review r1): the stall's text comes from the attempt's own rows
+    /// The stall's text comes from the attempt's own rows
     /// where they can tell, and its record is read at most once per
     /// attempt revision, not on every `/api/state`. With the docket's
     /// entries gone from the store after the first look:
@@ -925,7 +925,7 @@ mod tests {
         assert_eq!(ev[0]["how"], "checkable");
     }
 
-    /// §26.7 (M4-G, M4-F line 1): `evidence::of` includes reported check
+    /// `evidence::of` includes reported check
     /// `said` lines with the three repeat states and never promotes them to
     /// `witnessed` or `checkable`.
     #[test]
@@ -962,7 +962,7 @@ mod tests {
         assert_eq!((ev[1]["how"].as_str(), ev[1]["what"].as_str()), (Some("said"), Some("`test` passed on mbp at 4a5b6c7")));
     }
 
-    /// §25.6, §25.9, §23.5 (M4-G): every effect and lineage attention item —
+    /// Every effect and lineage attention item —
     /// unknown > 10 min, unknown at MAX_SENDS absent, stuck sending, proposed
     /// chain root (no child duplicate), failed (cleared once v2 exists),
     /// invalidated (branch_moved shown; newer_version/parent_failed skipped),
@@ -1100,7 +1100,7 @@ mod tests {
             ],
             "got: {fx:?}"
         );
-        // Exact §25.6 wording on Unknown PR > 10 min.
+        // The exact wording on an Unknown PR > 10 min.
         assert_eq!(fx[0]["text"], format!("{d40}'s PR may have opened: GitHub didn't answer. Look, then resolve it."));
         assert_eq!(fx[0]["actions"], json!(["wh effect show 10000000", "wh effect lookup 10000000", "wh effect resolve 10000000 --as confirmed|failed --reason TEXT"]));
         // Unknown at MAX_SENDS + absence_proved includes retry action.
@@ -1123,8 +1123,8 @@ mod tests {
         assert!(lin[2]["text"].as_str().unwrap().contains("wait for mbp to return"));
     }
 
-    /// §25.6 (M4-G): publisher-level alerts (auth expired, rate-limited, and
-    /// V21 `gh` socket refusal) raised by `Publisher::tick` surface in both
+    /// Publisher-level alerts (auth expired, rate-limited, and
+    /// `gh` socket refusal) raised by `Publisher::tick` surface in both
     /// `evidence::attention` and `control::health::all`.
     #[tokio::test]
     async fn publisher_alerts_surface_in_attention_and_doctor() {
@@ -1191,7 +1191,7 @@ mod tests {
         let shared = crate::hub::Shared::new(core);
         let cred = std::sync::Arc::new(AlertCred { mode: AtomicU8::new(0) });
         let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        // Boot the publisher BEFORE proposing (M4-B note N1).
+        // Boot the publisher BEFORE proposing.
         let pub_inst = Publisher::boot_with(shared.clone(), cred.clone(), Some(dir.0.clone()), Some(on), None).await.unwrap();
 
         let op_key = format!("owner:{docket}:comment:v1");
@@ -1252,7 +1252,7 @@ mod tests {
         }
     }
 
-    /// Review r1-N2: `effect_attention` never runs an unbounded scan over
+    /// `effect_attention` never runs an unbounded scan over
     /// `exec_effects` under the hub lock; its version lookup uses an indexed
     /// range search restricted to the bases of failed and invalidated rows.
     #[test]
@@ -1302,7 +1302,7 @@ mod tests {
         assert!(items.iter().any(|i| i["op_key"] == "build:D-1:pr:v1"), "non-superseded failed row surfaces despite nested :v1:sub:v2");
     }
 
-    /// Review r2-N1: `effect_attention`'s outer query must not read historical
+    /// `effect_attention`'s outer query must not read historical
     /// `failed` and `invalidated` rows from closed dockets on every state read,
     /// while still reading active (`proposed`/`sending`/`unknown`) rows and
     /// open-docket `failed`/`invalidated` rows.

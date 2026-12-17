@@ -1,5 +1,5 @@
 {
-  "about": "M1. A start on a held docket is refused before anything else happens. Proves T01 and I04: zero runtime create calls, no rows, no entries.",
+  "about": "M1. A start on a held docket is refused before anything else happens: zero runtime create calls, no rows, no entries.",
   "given": {
     "docket": "D-42",
     "hold": "waiting on the design review"

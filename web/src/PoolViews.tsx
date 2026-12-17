@@ -15,7 +15,7 @@ import {
 import { newCommandId, workerTone, type PoolView } from "./runs";
 import { useToast } from "./ui";
 
-// Host pools and provider pools (docs/fleet-v2.md §19.1, §19.6, §24.2):
+// Host pools and provider pools:
 // host pools with their members (add, edit, remove) and provider pools with
 // their offers. Sits in Settings › Pools right after Workers.
 
@@ -225,7 +225,7 @@ export function PoolsSection() {
   );
 }
 
-/** Add or edit a host pool (`PUT /api/v1/pools/{name}`, §19.6). Pins expected_revision on open so live updates never silently overwrite another edit. */
+/** Add or edit a host pool (`PUT /api/v1/pools/{name}`). Pins expected_revision on open so live updates never silently overwrite another edit. */
 function PoolForm({
   initial,
   editing,
@@ -367,7 +367,7 @@ function PoolForm({
   );
 }
 
-/** Confirm and remove a host pool (`DELETE /api/v1/pools/{name}`, §19.6). Pins expected_revision on open. */
+/** Confirm and remove a host pool (`DELETE /api/v1/pools/{name}`). Pins expected_revision on open. */
 function PoolRemoveForm({ pool, onCancel, onDone }: { pool: PoolView; onCancel: () => void; onDone: () => void }) {
   const toast = useToast();
   const [pinnedRevision, setPinnedRevision] = useState(pool.revision);

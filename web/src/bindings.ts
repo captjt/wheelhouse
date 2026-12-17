@@ -1,5 +1,4 @@
-// A run's agent on another Mac, reached by its binding (docs/fleet-v2.md
-// §9.2's binding rows, §10.6, M2-D): its permission prompt answered from
+// A run's agent on another Mac, reached by its binding: its permission prompt answered from
 // here, once per tap; and what's typed to it from a docket's Chat, with the
 // T11 block when a message may have gone in. Pure: no React, no fetch.
 import type { Change } from "./follow.ts";
@@ -25,7 +24,7 @@ export type RemoteAgent = {
   liveState?: string | null;
   /** The permission prompt waiting in this binding now, if any (`control::live`). */
   prompt?: PromptSeen | null;
-  /** Non-current observation from `live.seen` or the current attempt (r1-S1). */
+  /** Non-current observation from `live.seen` or the current attempt. */
   observation?: Observation | null;
   /** Structured T11 block from the binding's `blocked_by` field, if an unclear delivery blocks typing. */
   blockedBy?: { delivery: string; state: string } | null;
@@ -113,7 +112,7 @@ function remoteUrgency(r: RemoteAgent): number {
   return 0;
 }
 
-/** Most urgent remote agent for a docket's pill and inspector (r1-N3: blocked > error > working > unreachable > idle). */
+/** Most urgent remote agent for a docket's pill and inspector (blocked > error > working > unreachable > idle). */
 export function mostUrgentRemoteAgent(remote: RemoteAgent[]): RemoteAgent | undefined {
   let best: RemoteAgent | undefined;
   let score = -1;
@@ -127,14 +126,14 @@ export function mostUrgentRemoteAgent(remote: RemoteAgent[]): RemoteAgent | unde
   return best;
 }
 
-/** Match a docket's `DocketAgent` row to its `RemoteAgent` by binding or block, never by worker label alone (r1-N3). */
+/** Match a docket's `DocketAgent` row to its `RemoteAgent` by binding or block, never by worker label alone. */
 export function remoteForAgent(a: { host?: string | null; block?: string | null; live?: unknown }, remote: RemoteAgent[]): RemoteAgent | undefined {
   if (a.live || !a.host?.startsWith("worker:") || !a.block) return undefined;
   const label = a.host.slice("worker:".length);
   return remote.find((r) => r.binding === a.block) ?? remote.find((r) => r.block === a.block && r.worker === label);
 }
 
-/** Result of resolving the Chat target picker (`local:<block>` / `remote:<binding>`) without silent fallback when a picked agent leaves (r1-N4). */
+/** Result of resolving the Chat target picker (`local:<block>` / `remote:<binding>`) without silent fallback when a picked agent leaves. */
 export type ChatTarget<L extends { block: string }> =
   | { kind: "local"; agent: L; key: string }
   | { kind: "remote"; agent: RemoteAgent; key: string }
@@ -159,7 +158,7 @@ export function resolveChatTarget<L extends { block: string }>(live: L[], remote
   return { kind: "none" };
 }
 
-/** Whether a docket's remote-run list should re-read `GET /api/v1/runs?docket=…&status=live` on SSE change `c` (r1-S5). */
+/** Whether a docket's remote-run list should re-read `GET /api/v1/runs?docket=…&status=live` on SSE change `c`. */
 export function shouldReloadRemote(c: Change, docket: string, runIds: ReadonlySet<string>): boolean {
   if (c.all || c.refresh) return true;
   if (c.dockets.has(docket)) return true;
@@ -193,7 +192,7 @@ export function remoteInspectorWords(r: Pick<RemoteAgent, "liveState" | "prompt"
   return `Starting on ${r.worker}`;
 }
 
-/** Status line at the bottom of the Chat for a remote agent, preferring attempt/live observation and wording blocked states by kind (r1-S1, r1-S4). */
+/** Status line at the bottom of the Chat for a remote agent, preferring attempt/live observation and wording blocked states by kind. */
 export function remoteNowWords(r: Pick<RemoteAgent, "alias" | "worker" | "liveState" | "prompt" | "ready" | "why" | "observation">): string {
   if (isUnreachable(r)) {
     const sinceIso = r.observation && "since" in r.observation ? r.observation.since : null;
@@ -227,7 +226,7 @@ export function remoteOptionLabel(r: Pick<RemoteAgent, "alias" | "worker" | "liv
   return suffix ? `${r.alias} · ${r.worker} · ${suffix}` : `${r.alias} · ${r.worker}`;
 }
 
-/** Build an answerable `PromptAsk` from a remote agent's `control::live` prompt, only when reachable and permission-kind (r1-S1, r1-S4). */
+/** Build an answerable `PromptAsk` from a remote agent's `control::live` prompt, only when reachable and permission-kind. */
 export function remotePromptAsk(docket: string, r: RemoteAgent): PromptAsk | null {
   if (isUnreachable(r)) return null;
   if (!r.prompt?.digest || (r.prompt.kind ?? "permission") !== "permission") return null;
@@ -299,8 +298,8 @@ export function promptOf(a: AttentionLike): PromptAsk | null {
 }
 
 /**
- * Prompts and read-only waiting notices for `RunDetail` (r1-N5): follows the
- * exact same rule as S1 and S4 so actions never appear for unreachable workers
+ * Prompts and read-only waiting notices for `RunDetail`: follows the
+ * same rule as `remoteNowWords` and `remotePromptAsk` so actions never appear for unreachable workers
  * or unanswerable blocked panes.
  */
 export function runDetailPrompts(r: RunState | undefined, attention: AttentionLike[]): { asks: PromptAsk[]; notices: string[] } {
@@ -364,7 +363,7 @@ export type Choice = "approve" | "deny";
 
 export const answerPath = (binding: string) => `/api/v1/bindings/${encodeURIComponent(binding)}/answer`;
 
-/** §9.2's body: the tap's nonce, the generation seen, the digest of the prompt as shown, and the choice. */
+/** The answer route's body: the tap's nonce, the generation seen, the digest of the prompt as shown, and the choice. */
 export const answerBody = (p: PromptAsk, choice: Choice, nonce: string) => ({ nonce, generation: p.generation, prompt: p.prompt.digest, choice });
 
 /** What an answer came to, said honestly. `error`: the hub refused the request itself (no answer was tried). */
@@ -374,7 +373,7 @@ export type Answered =
 
 const verb = (c: Choice) => (c === "approve" ? "Approved" : "Denied");
 
-/** The hub's answer in words: 200 confirmed or unavailable, 409 stale, 502 uncertain (§9.2, M2-D). */
+/** The hub's answer in words: 200 confirmed or unavailable, 409 stale, 502 uncertain. */
 export function answeredFrom(g: Got, p: PromptAsk, choice: Choice): Answered {
   const b = (g.body && typeof g.body === "object" ? g.body : {}) as { result?: string; why?: string; cleared?: boolean };
   const why = typeof b.why === "string" && b.why.trim() ? b.why.trim() : null;
@@ -476,7 +475,7 @@ export function blockedBy(words: string): string | null {
   return m ? m[1] : null;
 }
 
-/** The send route's body for a remote agent: by its binding, never queued for later (§10.6). */
+/** The send route's body for a remote agent: by its binding, never queued for later. */
 export const remoteSendBody = (a: Pick<RemoteAgent, "binding">, text: string, nonce: string) => ({ text, block: a.binding, nonce, queue: false });
 
 /** Read structured `delivery` and `binding` from a 409/502 error body (top-level on `send`, or inside `error` on `deliver_in`). */
@@ -489,7 +488,7 @@ function structuredBlock(body: unknown): { delivery: string | null; binding: str
   return { delivery, binding };
 }
 
-/** `POST /api/dockets/{id}/send`'s answer for a remote agent (M2-D): 200, 409 (nothing typed, or blocked), 502 (may have gone in). */
+/** `POST /api/dockets/{id}/send`'s answer for a remote agent: 200, 409 (nothing typed, or blocked), 502 (may have gone in). */
 export function deliveredFrom(g: Got, a: Pick<RemoteAgent, "binding">, nonce: string): Delivered {
   const b = (g.body && typeof g.body === "object" ? g.body : {}) as { ok?: boolean; delivery?: string };
   if (g.status >= 200 && g.status < 300) return { kind: "delivered", delivery: typeof b.delivery === "string" ? b.delivery : nonce };

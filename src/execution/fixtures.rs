@@ -1,8 +1,7 @@
-//! Every file in `tests/fixtures/execution/v1/`, decoded into the §3 types
-//! (M3's, §18 to §21, for `m3/`, and M4's, §25 to §28, for `m4/`) and
-//! round-tripped (sorted JSON equal), with every digest, tie hash and
-//! signature the fixtures carry checked (docs/fleet-v2.md §14.1, §29.1,
-//! §29.4). The keys come from the fixed test seeds the fixtures name. The
+//! Every file in `tests/fixtures/execution/v1/`, decoded into this module's
+//! types (M3's for `m3/`, and M4's for `m4/`) and round-tripped (sorted JSON
+//! equal), with every digest, tie hash and signature the fixtures carry
+//! checked. The keys come from the fixed test seeds the fixtures name. The
 //! stories the fixtures tell are also walked through `transition::step`.
 
 use base64::Engine;
@@ -146,7 +145,7 @@ fn control_key() -> String {
     keyid([7; 32])
 }
 
-/// The Mac's own hub's `exec-control` key, for a `control_observed` receipt (V9).
+/// The Mac's own hub's `exec-control` key, for a `control_observed` receipt.
 fn exec_control_key() -> String {
     keyid(std::array::from_fn(|i| 64 + i as u8))
 }
@@ -218,7 +217,7 @@ fn accepted(bytes: &str, request_id: &str) -> RunState {
 
 // ---- The record ---------------------------------------------------------------------
 
-/// A record entry's run fields: IDs, outcomes, reasons and roles in their §3 types.
+/// A record entry's run fields: IDs, outcomes, reasons and roles in their execution types.
 fn record_entry(e: &Value) {
     if let Some(blobs) = e.get("blobs") {
         blobs.as_array().unwrap().iter().for_each(|b| drop(digest(b, "blob")));
@@ -301,7 +300,7 @@ fn digest_vectors() {
             "raw_run_spec" => {
                 round::<RawRunSpec>(&v["raw"]["body"], name);
             }
-            // The legacy start body is `start::StartReq`'s, not a §3 type.
+            // The legacy start body is `start::StartReq`'s, not an execution type.
             "legacy_start" => {}
             k => panic!("{name}: raw kind {k}"),
         }
@@ -351,7 +350,7 @@ fn api_success() {
         assert_eq!((b.state, b.correlation.is_some()), (BindingState::Live, true));
     }
     let attached: Binding = round(&then["attached_binding_example"]["binding"], "attached Binding");
-    assert_eq!((attached.state, attached.correlation), (BindingState::Live, None), "N7: born live, no correlation");
+    assert_eq!((attached.state, attached.correlation), (BindingState::Live, None), "born live, no correlation");
     then["record"].as_array().unwrap().iter().for_each(record_entry);
 }
 
@@ -416,14 +415,14 @@ fn api_canceled() {
     // In the queue (R2).
     let q = &f["in_queue"];
     id(&q["request"]["body"]["command_id"], "command_id", CommandId::parse);
-    // A command's answer: the run, plus what it permits now (§9.2, M1-D1 r4).
+    // A command's answer: the run, plus what it permits now.
     let mut answer = q["response"]["body"]["run"].clone();
     assert_eq!(answer.as_object_mut().unwrap().remove("permitted"), Some(serde_json::json!([])), "a canceled run permits nothing");
     let run: RunState = round(&answer, "RunState");
     assert_eq!((run.status, run.outcome), (RunStatus::Ended, Some(Outcome::Canceled)));
     q["then"]["record"].as_array().unwrap().iter().for_each(record_entry);
 
-    // An embedded attempt, ended by the tracker with an observed_exit receipt (A20, A19t, B1).
+    // An embedded attempt, ended by the tracker with an observed_exit receipt (A20, A19t).
     let e = &f["embedded_after_activation"];
     let envelope = s(&e["receipt_envelope"], "receipt_envelope");
     let r = receipt(envelope, &m1_worker_key());
@@ -438,7 +437,7 @@ fn api_canceled() {
     let ended = step(&Attempt { phase: stopping.to, ..a }, &Event::Release, super::transition::Actor::Tracker).unwrap();
     assert_eq!((ended.to, ended.outcomes().contains(&end.outcome)), (AttemptPhase::Ended, true), "A20 then A19t");
 
-    // A remote attempt with a late success receipt (A20, A20b, A21, §4.4).
+    // A remote attempt with a late success receipt (A20, A20b, A21).
     let x = &f["remote_after_activation_with_late_success"];
     let envelope = s(&x["late_receipt_envelope"], "late_receipt_envelope");
     let late = receipt(envelope, &laptop_key());
@@ -516,7 +515,7 @@ fn api_unknown() {
             r.as_array().unwrap().iter().for_each(record_entry);
         }
         if let Some(ps) = st.get("program_status") {
-            assert_eq!(ps["app"], "wh", "the wrapper's own record (B5)");
+            assert_eq!(ps["app"], "wh", "the wrapper's own record");
             id(&ps["title"], "the wrapper's correlation", CorrelationId::parse);
         }
         if let Some(lr) = st.get("local_request") {
@@ -698,7 +697,7 @@ fn every_id_and_digest_in_the_fixtures_parses() {
     assert!(n > 100, "{n}");
 }
 
-// ---- Round 4's fixtures (V9) ----------------------------------------------------------
+// ---- The API stories: not admitted, basic, stalled, pen away ---------------------
 
 /// Every record entry a fixture step lists.
 fn records(v: &Value) {
@@ -724,7 +723,7 @@ fn fixture_event(v: &Value) -> Event {
 }
 
 /// The attempt `step()` sees after a step: an edge into Unknown keeps the
-/// phase it left; any other edge clears it (§4).
+/// phase it left; any other edge clears it.
 fn after(a: Attempt, to: AttemptPhase) -> Attempt {
     let prior = if to == AttemptPhase::Unknown && a.phase != AttemptPhase::Unknown {
         Some(a.phase)
@@ -743,7 +742,7 @@ fn api_not_admitted() {
     // The journal says `exec: admitting` when the hub stops (T05's `exec.admitting`).
     let launch: JournalLaunch = round(&steps[0]["journal"]["launch"], "JournalLaunch");
     assert!(matches!(launch.activation.as_ref().and_then(|u| u.exec.as_ref()), Some(ExecReport::Admitting)));
-    assert!(launch.void.is_none(), "a consumed activation's launch is never fenced (V6)");
+    assert!(launch.void.is_none(), "a consumed activation's launch is never fenced");
     assert_eq!(steps[0]["local_request"]["body"]["correlation"], launch.correlation.hex());
     // At boot, doubt: A22 from Starting.
     let a = Attempt { phase: AttemptPhase::Starting, prior: None, kind: AttemptKind::Embedded };
@@ -753,7 +752,7 @@ fn api_not_admitted() {
     let st: AttemptState = round(&steps[2]["attempt"], "AttemptState");
     assert_eq!((st.phase, st.prior_phase, st.activation), (a.phase, a.prior, a.kind.activation()));
     records(&steps[2]);
-    // The wrapper gone: NotAdmitted from Unknown (prior Starting) takes A12 (V3).
+    // The wrapper gone: NotAdmitted from Unknown (prior Starting) takes A12.
     let body: EventBody = round(&steps[3]["worker_event"], "EventBody");
     assert_eq!(classify(&body), Classified::Transition(On::NotAdmitted));
     let x = step(&a, &Event::NotAdmitted, Actor::Worker).unwrap();
@@ -796,11 +795,11 @@ fn api_basic() {
             revision = state.revision;
         }
         if let Some(bp) = st.get("blocks_pen") {
-            assert_eq!(bp.as_bool(), Some(blocks_pen(a.phase, a.kind)), "a basic attempt in Unknown never blocks the pen (N6)");
+            assert_eq!(bp.as_bool(), Some(blocks_pen(a.phase, a.kind)), "a basic attempt in Unknown never blocks the pen");
         }
         if let Some(b) = st.get("binding") {
             let b: Binding = round(b, "Binding");
-            assert_eq!((b.state, b.correlation), (BindingState::Live, None), "N7: a basic binding has no correlation");
+            assert_eq!((b.state, b.correlation), (BindingState::Live, None), "a basic binding has no correlation");
         }
         if let Some(env) = st.get("receipt_envelope") {
             let env = s(env, "receipt_envelope");
@@ -885,7 +884,7 @@ fn api_pen_away() {
     id(&Value::from(principal.strip_prefix("worker:").unwrap()), "principal", WorkerId::parse);
     let settle = Command::Settle(Settle { attempt: r.attempt, outcome: end.outcome, reason: end.reason, workspace: None });
     assert_eq!(serde_json::to_value(&settle).unwrap()["type"], rows["exec_outbox"]["type"]);
-    // Nothing is signed while the pen is away: the entries wait in order (V2).
+    // Nothing is signed while the pen is away: the entries wait in order.
     assert_eq!(first["record"], serde_json::json!([]));
     let queued = first["exec_record_outbox"].as_array().unwrap();
     for (i, q) in queued.iter().enumerate() {
@@ -913,10 +912,10 @@ fn api_pen_away() {
     assert_eq!(f["steps"][1]["settle_releases"], 0, "settle finds the release and writes nothing");
 }
 
-// ---- M3's fixtures (§29.1) ------------------------------------------------------------
+// ---- M3's fixtures ------------------------------------------------------------
 //
 // `placement.json` and `fairness.json` are scheduler snapshots and plans,
-// which `src/scheduler/fixtures.rs` (M3-B) decodes and replays. Here only
+// which `src/scheduler/fixtures.rs` decodes and replays. Here only
 // their parts that are execution types are decoded (capabilities, grants,
 // specs, ranks, notes, reasons, explanations), and the rules those parts
 // carry are checked: tie hashes, scores, row order, aging and the notes' words.
@@ -945,13 +944,13 @@ fn run_of(aliases: &Value, alias: &str) -> RunId {
     RunId::parse(run).unwrap()
 }
 
-/// §18.4's tie: the first 8 bytes of SHA-256 over `wh-rank/v1`, the run's
+/// The rank's tie: the first 8 bytes of SHA-256 over `wh-rank/v1`, the run's
 /// hex and the worker's, a line each, as 16 lowercase hex digits.
 fn tie_hash(run: &str, worker: &str) -> String {
     Digest::of(format!("wh-rank/v1\n{run}\n{worker}").as_bytes()).hex()[..16].to_string()
 }
 
-/// §18.4's display score; 0 for a candidate that isn't eligible.
+/// The candidate's display score; 0 for a candidate that isn't eligible.
 fn score(rank: &Rank, eligible: bool) -> u32 {
     if !eligible {
         return 0;
@@ -959,7 +958,7 @@ fn score(rank: &Rank, eligible: bool) -> u32 {
     u32::from(rank.affinity) * 100 + u32::from(rank.free_permille) / 20 + if rank.origin { 10 } else { 0 }
 }
 
-/// The row of §18.3 a reason fails at.
+/// The eligibility row a reason fails at.
 fn row_of(code: ReasonCode) -> u8 {
     use ReasonCode::*;
     match code {
@@ -980,22 +979,22 @@ fn row_of(code: ReasonCode) -> u8 {
         InteractiveReserve => 14,
         PreparingFull => 15,
         PermitExhausted => 16,
-        other => panic!("{other:?} isn't a row of §18.3"),
+        other => panic!("{other:?} isn't an eligibility row"),
     }
 }
 
 fn in_row_order(codes: &[ReasonCode], what: &str) {
-    assert!(codes.windows(2).all(|w| row_of(w[0]) <= row_of(w[1])), "{what}: {codes:?} isn't in §18.3's order");
+    assert!(codes.windows(2).all(|w| row_of(w[0]) <= row_of(w[1])), "{what}: {codes:?} isn't in row order");
 }
 
-/// A candidate's failing rows, as the fixtures list them: known reasons, in §18.3's order.
+/// A candidate's failing rows, as the fixtures list them: known reasons, in row order.
 fn rows_of(v: &Value, what: &str) -> Vec<ReasonCode> {
     let codes: Vec<ReasonCode> = v.as_array().unwrap_or_else(|| panic!("{what}: {v}")).iter().map(reason).collect();
     in_row_order(&codes, what);
     codes
 }
 
-/// §18.10: the stage a waiting run's code puts it at.
+/// The stage a waiting run's code puts it at.
 fn stage_of(code: ReasonCode) -> Stage {
     match code {
         ReasonCode::FairShare => Stage::Queue,
@@ -1007,8 +1006,8 @@ fn stage_of(code: ReasonCode) -> Stage {
     }
 }
 
-/// §18.10: a waiting run's code is the first failing row of the candidate
-/// that got furthest down §18.3's rows, and its text names that candidate.
+/// A waiting run's code is the first failing row of the candidate
+/// that got furthest down the eligibility rows, and its text names that candidate.
 fn furthest(tried: &[(String, Vec<ReasonCode>)]) -> (String, ReasonCode) {
     let far = tried.iter().map(|(_, r)| row_of(r[0])).max().expect("a candidate");
     let at: Vec<&(String, Vec<ReasonCode>)> = tried.iter().filter(|(_, r)| row_of(r[0]) == far).collect();
@@ -1016,7 +1015,7 @@ fn furthest(tried: &[(String, Vec<ReasonCode>)]) -> (String, ReasonCode) {
     (at[0].0.clone(), at[0].1[0])
 }
 
-/// §18.6's aging: normal counts as interactive after `normal_ages_ms`;
+/// Priority aging: normal counts as interactive after `normal_ages_ms`;
 /// background as normal after `background_ages_ms`, and as interactive after both.
 fn aged(asked: Priority, waited_ms: u64, tuning: &Value) -> Priority {
     let normal = tuning["normal_ages_ms"].as_u64().unwrap();
@@ -1029,7 +1028,7 @@ fn aged(asked: Priority, waited_ms: u64, tuning: &Value) -> Priority {
     }
 }
 
-/// §18.7: min(grant.max_slots, caps.limits.slots), each 0 or `u32::MAX`
+/// The effective slots: min(grant.max_slots, caps.limits.slots), each 0 or `u32::MAX`
 /// read as unlimited; `u32::MAX` is unlimited.
 fn effective_slots(grant: &Grant, caps: &Capabilities) -> u32 {
     let n = |s: u32| if s == 0 { u32::MAX } else { s };
@@ -1037,7 +1036,7 @@ fn effective_slots(grant: &Grant, caps: &Capabilities) -> u32 {
 }
 
 /// What these tests read of a scheduler snapshot's worker. `Candidate` is
-/// M3-B's to decode; of it, only `caps` and `grant` are execution types.
+/// the scheduler's to decode; of it, only `caps` and `grant` are execution types.
 struct SnapWorker {
     worker: WorkerId,
     label: String,
@@ -1064,9 +1063,9 @@ fn snapshot_workers(snap: &Value) -> Vec<SnapWorker> {
         let grant: Grant = round(&w["grant"], &label);
         let caps: Capabilities = round(&w["caps"], &label);
         let slots = effective_slots(&grant, &caps);
-        assert_eq!(w["slots"].as_u64(), Some(u64::from(slots)), "{label}: §18.7's effective slots");
+        assert_eq!(w["slots"].as_u64(), Some(u64::from(slots)), "{label}: effective slots");
         let repos: BTreeSet<String> = serde_json::from_value(w["repos"].clone()).unwrap();
-        assert_eq!(repos, caps.workspace.repos, "{label}: a candidate's repos are its WorkspaceCaps.repos (§18.11)");
+        assert_eq!(repos, caps.workspace.repos, "{label}: a candidate's repos are its WorkspaceCaps.repos");
         let n = |k: &str| u32::try_from(w[k].as_u64().unwrap()).unwrap();
         let (charged, unmanaged) = (n("charged"), n("unmanaged"));
         SnapWorker { worker: id(&w["worker"], "worker", WorkerId::parse), reachable: w["reachable"].as_bool().unwrap(), grant, caps, slots, charged, unmanaged, label }
@@ -1078,7 +1077,7 @@ fn snap_worker(workers: &[SnapWorker], w: WorkerId) -> &SnapWorker {
     workers.iter().find(|x| x.worker == w).unwrap_or_else(|| panic!("{w} isn't in the snapshot"))
 }
 
-/// §18.4: (slots − charged − unmanaged − this pass's − this run's) × 1000 / slots,
+/// (slots − charged − unmanaged − this pass's − this run's) × 1000 / slots,
 /// saturating at 0; 1000 when unlimited.
 fn free_permille(w: &SnapWorker, placed: &BTreeMap<WorkerId, u32>, slots: u32) -> u16 {
     if w.slots == u32::MAX {
@@ -1090,7 +1089,7 @@ fn free_permille(w: &SnapWorker, placed: &BTreeMap<WorkerId, u32>, slots: u32) -
 
 /// A scheduler `Demand`'s parts that are execution types: its normalized
 /// spec, its origin and its declines' reasons. Its project is the spec's
-/// (`repo:<owner/name>` for Git, `folder:<path>` else, §18.2).
+/// (`repo:<owner/name>` for Git, `folder:<path>` else).
 fn demand(d: &Value, what: &str) -> RunSpec {
     let spec: RunSpec = round(&d["spec"], what);
     assert_eq!(spec.target, Target::Docket { docket: s(&d["docket"], "docket").to_string() }, "{what}");
@@ -1116,7 +1115,7 @@ fn flow(d: &Value, spec: &RunSpec) -> String {
     format!("{}|{}", s(&d["project"], "project"), name(&spec.role.kind))
 }
 
-/// `Fair.served` as the fixtures write it, `[{project, role, at}]` (r2 notes).
+/// `Fair.served` as the fixtures write it, `[{project, role, at}]`.
 fn served(v: &Value) -> BTreeMap<String, u64> {
     let served = v.as_array().unwrap().iter().map(|x| {
         let role: RoleKind = round(&x["role"], "role");
@@ -1125,7 +1124,7 @@ fn served(v: &Value) -> BTreeMap<String, u64> {
     served.collect()
 }
 
-/// §18.4's placement note: its codes in order and true of the rank, and its
+/// A placement note: its codes in order and true of the rank, and its
 /// text the place and each code's words, joined by ` · `.
 fn placement_note(v: &Value, place: &str, rank: &Rank) -> PlacementNote {
     let note: PlacementNote = round(v, "PlacementNote");
@@ -1138,7 +1137,7 @@ fn placement_note(v: &Value, place: &str, rank: &Rank) -> PlacementNote {
         ReasonCode::MostFree => (4, "most free"),
         c => panic!("{c:?} isn't a placement note's code"),
     };
-    assert!(note.codes.windows(2).all(|w| words(w[0]).0 < words(w[1]).0), "{:?} isn't in §18.4's order", note.codes);
+    assert!(note.codes.windows(2).all(|w| words(w[0]).0 < words(w[1]).0), "{:?} isn't in the note's order", note.codes);
     let parts: Vec<&str> = std::iter::once(place).chain(note.codes.iter().map(|c| words(*c).1)).collect();
     assert_eq!(note.text, parts.join(" · "));
     assert_eq!(note.codes.contains(&ReasonCode::RepoCached), rank.affinity == 1, "repo_cached is affinity 1");
@@ -1147,20 +1146,20 @@ fn placement_note(v: &Value, place: &str, rank: &Rank) -> PlacementNote {
     note
 }
 
-/// An explanation's candidate (§18.10): a snapshot worker by its own label,
+/// An explanation's candidate: a snapshot worker by its own label,
 /// its rows in order, its slots (charged + unmanaged + this pass's, slots),
-/// and §18.4's score.
+/// and its display score.
 fn candidate_view(c: &CandidateView, workers: &[SnapWorker], placed: &BTreeMap<WorkerId, u32>) {
     let w = snap_worker(workers, c.worker.expect("a worker candidate names its worker"));
     assert_eq!((c.kind.as_str(), c.label.as_str()), ("worker", w.label.as_str()));
     in_row_order(&c.reasons, &c.label);
     assert_eq!(c.eligible, c.reasons.is_empty(), "{}: eligible when no row fails", c.label);
     assert_eq!(c.slots, (w.slots != u32::MAX).then_some((w.used(placed), w.slots)), "{}", c.label);
-    assert_eq!(c.score, c.rank.as_ref().map_or(0, |r| score(r, c.eligible)), "{}: §18.4's score", c.label);
+    assert_eq!(c.score, c.rank.as_ref().map_or(0, |r| score(r, c.eligible)), "{}: display score", c.label);
     assert!(c.eligible || !c.chosen, "{}: only an eligible candidate is chosen", c.label);
 }
 
-/// An explanation's permits (§18.9): each account at the snapshot's charge
+/// An explanation's permits: each account at the snapshot's charge
 /// plus this pass's offers.
 fn permit_views(ex: &Explanation, accounts: &[Value], charged: &BTreeMap<String, u32>) {
     assert_eq!(ex.permits.len(), accounts.len());
@@ -1180,7 +1179,7 @@ fn m3_placement_follows_the_rows_the_rank_and_the_tie() {
     let embedded = id(&snap["embedded"], "embedded", WorkerId::parse);
     let workers = snapshot_workers(snap);
 
-    // The facts: each link's last report, and who is reachable (§18.3 row 2:
+    // The facts: each link's last report, and who is reachable (eligibility row 2:
     // under stale_after_ms since its last exchange; the embedded worker by its link).
     let stale = u64::from(Tuning::default().stale_after_ms);
     for (w, link) in facts["links"].as_object().unwrap() {
@@ -1202,7 +1201,7 @@ fn m3_placement_follows_the_rows_the_rank_and_the_tie() {
         round::<BTreeSet<AgentApp>>(&a["apps"], "an account's apps");
     }
 
-    // The demand, and each run's effective priority (§18.6).
+    // The demand, and each run's effective priority.
     let aliases = &g["aliases"];
     let mut demand_of: BTreeMap<RunId, (&Value, RunSpec)> = BTreeMap::new();
     for d in g["demand"].as_array().unwrap() {
@@ -1210,7 +1209,7 @@ fn m3_placement_follows_the_rows_the_rank_and_the_tie() {
         let alias = s(&aliases[run.hex()], "alias");
         let spec = demand(d, alias);
         let effective: Priority = round(&g["effective"][alias], "effective");
-        assert_eq!(effective, aged(spec.priority, d["waited_ms"].as_u64().unwrap(), tuning), "{alias}: §18.6's aging");
+        assert_eq!(effective, aged(spec.priority, d["waited_ms"].as_u64().unwrap(), tuning), "{alias}: priority aging");
         demand_of.insert(run, (d, spec));
     }
 
@@ -1249,20 +1248,20 @@ fn m3_placement_follows_the_rows_the_rank_and_the_tie() {
         let w = snap_worker(&workers, worker);
         assert_eq!(o["slots"].as_u64(), Some(u64::from(spec.resources.slots)));
         let rank: Rank = round(&o["rank"], "Rank");
-        assert_eq!(rank.tie, tie_hash(&run.hex(), &worker.hex()), "{alias}: §18.4's tie hash");
+        assert_eq!(rank.tie, tie_hash(&run.hex(), &worker.hex()), "{alias}: tie hash");
         let WorkspaceSpec::Git { repo, .. } = &spec.workspace else { panic!("{alias}: a Git run") };
         assert_eq!(rank.affinity, u8::from(w.caps.workspace.repos.contains(repo)), "{alias}: affinity 1 for a local clone");
         let origin = d["origin"].as_str() == Some(worker.hex().as_str()) && matches!(spec.placement, Placement::Auto { .. });
         assert_eq!(rank.origin, origin, "{alias}: its submitting worker, for auto");
-        assert_eq!(rank.free_permille, free_permille(w, &placed, spec.resources.slots), "{alias}: §18.4's free share");
-        assert_eq!(o["score"].as_u64(), Some(u64::from(score(&rank, true))), "{alias}: §18.4's score");
+        assert_eq!(rank.free_permille, free_permille(w, &placed, spec.resources.slots), "{alias}: free share");
+        assert_eq!(o["score"].as_u64(), Some(u64::from(score(&rank, true))), "{alias}: display score");
         placement_note(&o["note"], if worker == embedded { "This Mac" } else { w.label.as_str() }, &rank);
         assert_eq!(round::<Priority>(&o["effective"], "effective"), round::<Priority>(&g["effective"][alias], "effective"));
         assert_eq!((&o["flow"]["project"], round::<RoleKind>(&o["flow"]["role"], "role")), (&d["project"], spec.role.kind));
         for a in o["permits"].as_array().unwrap() {
             let a = s(a, "permit");
             let account = accounts.iter().find(|x| x["name"] == a).unwrap_or_else(|| panic!("no account {a}"));
-            assert!(round::<BTreeSet<AgentApp>>(&account["apps"], "apps").contains(&spec.agent.app), "{alias}: {a} applies to its app (§18.9)");
+            assert!(round::<BTreeSet<AgentApp>>(&account["apps"], "apps").contains(&spec.agent.app), "{alias}: {a} applies to its app");
             *permits.entry(a.to_string()).or_default() += 1;
         }
         *placed.entry(worker).or_default() += spec.resources.slots;
@@ -1270,9 +1269,9 @@ fn m3_placement_follows_the_rows_the_rank_and_the_tie() {
         fair.insert(flow(d, spec), clock);
         assert!(decided.insert(run), "{alias} placed twice");
     }
-    assert_eq!((plan["fair"]["clock"].as_u64(), served(&plan["fair"]["served"])), (Some(clock), fair), "§18.6: the clock moves once a placement");
+    assert_eq!((plan["fair"]["clock"].as_u64(), served(&plan["fair"]["served"])), (Some(clock), fair), "the clock moves once a placement");
 
-    // The waits: every other run, with its live code and text (§18.10).
+    // The waits: every other run, with its live code and text.
     let mut waits = BTreeMap::new();
     for x in plan["waits"].as_array().unwrap() {
         let run = id(&x["run"], "run", RunId::parse);
@@ -1326,7 +1325,7 @@ fn m3_placement_follows_the_rows_the_rank_and_the_tie() {
     permit_views(&ex, accounts, &permits);
     assert_eq!(ex.at, s(&facts["now"], "now"));
 
-    // A preview: a run not made, explained with the same pass, writing nothing (M3r1-S16).
+    // A preview: a run not made, explained with the same pass, writing nothing.
     let p = &f["preview"];
     assert_eq!((p["request"]["method"].as_str(), p["request"]["path"].as_str()), (Some("POST"), Some("/api/v1/placement/preview")));
     let raw: RawRunSpec = round(&p["request"]["body"]["spec"], "RawRunSpec");
@@ -1348,7 +1347,7 @@ fn m3_placement_follows_the_rows_the_rank_and_the_tie() {
     assert_eq!(pv.text, format!("Waiting · the {} account is at its limit ({} of {})", account.account, account.charged, account.max));
     assert_eq!(pv.at, ex.at);
 
-    // A run on a held docket isn't in the demand: Stage::Held, with its stored reason (M3r1-B3).
+    // A run on a held docket isn't in the demand: Stage::Held, with its stored reason.
     let h = &f["held"];
     let run = id(&h["run"], "run", RunId::parse);
     assert!(g["held"].as_array().unwrap().contains(&Value::from(run.hex())));
@@ -1359,7 +1358,7 @@ fn m3_placement_follows_the_rows_the_rank_and_the_tie() {
     assert_eq!((ex.run, ex.status, ex.stage, ex.code), (Some(run), Some(RunStatus::Queued), Stage::Held, Some(reason(&h["facts_held"]))));
     assert!(ex.candidates.is_empty() && ex.queue.is_none(), "nothing is tried");
 
-    // The tie: two candidates equal but for it, and the lower hash wins (§18.4).
+    // The tie: two candidates equal but for it, and the lower hash wins.
     let te = &f["tie_example"];
     let run = id(&te["run"], "run", RunId::parse);
     let ranks = te["candidates"].as_array().unwrap().iter().map(|c| {
@@ -1410,8 +1409,8 @@ fn m3_fairness_ages_normal_work_into_the_reserve() {
         for a in p["ended_before"].as_array().unwrap() {
             assert!(runs.contains_key(s(a, "ended_before")));
         }
-        // Its own demand (M3-A r1): every run arrived by now and not offered
-        // before, in queue order, each `waited_ms` now − its arrival (§18.2).
+        // Its own demand: every run arrived by now and not offered
+        // before, in queue order, each `waited_ms` now − its arrival.
         let mut asked = vec![];
         for d in p["demand"].as_array().unwrap() {
             let run = id(&d["run"], "run", RunId::parse);
@@ -1430,7 +1429,7 @@ fn m3_fairness_ages_normal_work_into_the_reserve() {
         assert_eq!(asked, sorted, "pass {n}: in queue order");
         sorted.sort();
         assert_eq!(sorted, due, "pass {n}: what has arrived and wasn't offered before");
-        // The runs that wait, each at its effective priority by §18.6's aging.
+        // The runs that wait, each at its effective priority after aging.
         let effective = p["effective"].as_object().unwrap();
         for (alias, e) in effective {
             let (_, _, spec, arrived) = &runs[alias.as_str()];
@@ -1482,7 +1481,7 @@ fn m3_fairness_ages_normal_work_into_the_reserve() {
             clock += 1;
             fair.insert(flow(d, spec), clock);
         }
-        assert_eq!((p["fair"]["clock"].as_u64(), served(&p["fair"]["served"])), (Some(clock), fair.clone()), "pass {n}: §18.6's clock and served");
+        assert_eq!((p["fair"]["clock"].as_u64(), served(&p["fair"]["served"])), (Some(clock), fair.clone()), "pass {n}: the fair clock and served");
     }
 }
 
@@ -1533,14 +1532,14 @@ fn m3_targets_are_the_pickers_choices() {
                 let pool = x.pool.as_deref().expect("a pool target names it");
                 assert!(snap["host_pools"].get(pool).is_some(), "{pool} is a host pool");
                 let members: Vec<&SnapWorker> = workers.iter().filter(|w| w.grant.pools.contains(pool)).collect();
-                assert_eq!(x.members, members.iter().map(|w| w.label.clone()).collect::<Vec<_>>(), "its members by grant.pools (§19.1)");
+                assert_eq!(x.members, members.iter().map(|w| w.label.clone()).collect::<Vec<_>>(), "its members by grant.pools");
                 assert_eq!((x.label.as_str(), x.reachable, x.slots), (pool, members.iter().any(|w| w.reachable), None));
                 assert_eq!(x.note, format!("{} workers", members.len()));
             }
         }
     }
     assert_eq!(seen.len(), workers.len(), "every worker is a choice");
-    // The default is what the docket's last run asked for, not where it went (r2-N7).
+    // The default is what the docket's last run asked for, not where it went.
     let last = p["given"]["demand"].as_array().unwrap().iter().rfind(|d| d["docket"] == docket).expect("a run on the docket");
     assert!(matches!(round::<RunSpec>(&last["spec"], "RunSpec").placement, Placement::Auto { .. }));
     assert!(matches!(t.default, PlacementDefault::Auto));
@@ -1606,7 +1605,7 @@ fn m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop() {
     let requeues = r["requeues"].as_u64().unwrap();
     let steps = f["steps"].as_array().unwrap();
 
-    // A1: auto offers it to mbp. The Offer names the spec's digest and §3.8's workspace key.
+    // A1: auto offers it to mbp. The Offer names the spec's digest and its workspace key.
     let a1 = &steps[0];
     let first: AttemptRef = round(&a1["attempt"]["attempt"], "AttemptRef");
     assert_eq!(first.run, run);
@@ -1623,7 +1622,7 @@ fn m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop() {
     assert_eq!(Target::Docket { docket: o.docket.clone() }, spec.target);
     assert_eq!((&o.role, &o.agent, &o.workspace, &o.resources), (&spec.role, &spec.agent, &spec.workspace, &spec.resources));
     let WorkspaceSpec::Git { repo, mode, .. } = &spec.workspace else { panic!("a Git run") };
-    assert_eq!(o.workspace_key.0, format!("git:{repo}:{}:{first}", name(mode)), "§3.8's key: one attempt");
+    assert_eq!(o.workspace_key.0, format!("git:{repo}:{}:{first}", name(mode)), "the workspace key: one attempt");
     assert_eq!(o.ttl_ms, tuning.offer_ttl_ms);
 
     // mbp journals Reserved, then its lid closes before the next exchange.
@@ -1646,7 +1645,7 @@ fn m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop() {
     assert_eq!(s2["at_ms"].as_u64(), Some(last_exchange + stale));
     assert!(matches!(round::<Observation>(&s2["observation"], "Observation"), Observation::Unreachable { .. }));
 
-    // A3w at the start of a pass, stale_after + withdraw_after since the last exchange (§18.8).
+    // A3w at the start of a pass, stale_after + withdraw_after since the last exchange.
     let s3 = &steps[3];
     let since = s3["link_facts"]["since_last_exchange_ms"].as_u64().unwrap();
     assert_eq!(since, s3["at_ms"].as_u64().unwrap() - last_exchange);
@@ -1655,7 +1654,7 @@ fn m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop() {
     assert_eq!(x.edge, Edge::A3w);
     assert_eq!(ended(&s3["attempt"], first, &x), (Outcome::NotStarted, ReasonCode::Withdrawn));
     allocations(&s3["allocations"], mbp, "released");
-    // V16: the pending Offer is rewritten in place as its ReleaseOffer, at
+    // The pending Offer is rewritten in place as its ReleaseOffer, at
     // its own cmd_seq, still pending: the sequence stays contiguous.
     assert_eq!(s3["outbox"].as_array().map(Vec::len), Some(1), "no second row: the Offer's row is the release");
     let release = &s3["outbox"][0];
@@ -1663,7 +1662,7 @@ fn m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop() {
     assert_eq!(release["cmd_seq"], row["cmd_seq"]);
     let Command::ReleaseOffer(ro) = round::<Command>(&release["body"], "ReleaseOffer") else { panic!("a ReleaseOffer") };
     assert_eq!((ro.offer, ro.attempt), (offer, first));
-    // R4, uncounted: requeues is already MAX_REQUEUES, and the run requeues anyway (§27.2).
+    // R4, uncounted: requeues is already MAX_REQUEUES, and the run requeues anyway.
     let rs = &s3["run_step"];
     let placing = fixture_run(&rs["run"]);
     let e = &rs["event"]["attempt_ended"];
@@ -1682,7 +1681,7 @@ fn m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop() {
     assert_eq!(run_step(&placing, &ended_ev(true), Actor::Control).map(|x| x.edge), Ok(RunEdge::R6), "counted, it would have ended the run");
     let after = &s3["run"];
     assert_eq!(round::<RunStatus>(&after["status"], "status"), rx.to);
-    assert_eq!((after["requeues"].as_u64(), &after["queue_seq"], &after["queued_at"]), (Some(requeues), &r["queue_seq"], &r["queued_at"]), "uncounted, its place kept (M3r1-S5)");
+    assert_eq!((after["requeues"].as_u64(), &after["queue_seq"], &after["queued_at"]), (Some(requeues), &r["queue_seq"], &r["queued_at"]), "uncounted, its place kept");
     assert_eq!(reason(&after["queue"]["code"]), ReasonCode::Withdrawn);
     assert_eq!(after["queue"]["text"], format!("Waiting · taken back from {}, which stopped reporting", label[&mbp].0));
     assert_eq!(s3["record"], serde_json::json!([]));
@@ -1711,7 +1710,7 @@ fn m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop() {
     assert_eq!((&s5["commands"][0]["cmd_seq"], &s5["commands"][0]["type"]), (&release["cmd_seq"], &release["body"]["type"]));
     assert_eq!(round::<ReservationState>(&s5["worker_after"]["wj_reservations"][0]["state"], "state"), ReservationState::Void);
 
-    // The Reserved it journaled arrives: stored late, and acked (M3r1-S9c).
+    // The Reserved it journaled arrives: stored late, and acked.
     let s6 = &steps[6];
     let late = &s6["event"];
     let stream: Stream = round(&late["stream"], "Stream");
@@ -1734,7 +1733,7 @@ fn m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop() {
     id(&pa["offer_id"], "offer_id", OfferId::parse);
     assert!(matches!(round::<Observation>(&pa["observation"], "Observation"), Observation::Unreachable { .. }));
     assert_eq!(p["withdrawn"], false);
-    // Its explanation, in part: the stage and §18.10's preparation words for a pin.
+    // Its explanation, in part: the stage and the preparation words for a pin.
     assert_eq!(round::<Stage>(&p["explanation"]["stage"], "Stage"), Stage::Preparation);
     let l = label[&pw].0;
     assert_eq!(p["explanation"]["text"], format!("Offered to {l}, which isn't reporting: it starts when {l} is back"));
@@ -1756,7 +1755,7 @@ fn m3_withdraw_takes_back_an_offer_from_a_sleeping_laptop() {
     assert_eq!((round::<Outcome>(&entry["outcome"], "outcome"), reason(&entry["reason"])), (outcome, why));
 }
 
-/// A `WorkerView` (§23.2): its pools are its grant's and its slots the
+/// A `WorkerView`: its pools are its grant's and its slots the
 /// effective ones (none when unlimited).
 fn worker_view(w: &WorkerView) {
     assert_eq!(w.pools, w.grant.pools.iter().cloned().collect::<Vec<_>>(), "{}: grant.pools, for display", w.label);
@@ -1764,12 +1763,12 @@ fn worker_view(w: &WorkerView) {
     let slots = effective_slots(&w.grant, caps);
     assert_eq!(w.slots, (slots != u32::MAX).then_some(slots), "{}: effective slots", w.label);
     // One view per RuntimeCap. Gap: feed.json's `runtimes[0]` names another
-    // instance and boot than `capabilities.runtimes[0]` (§23.2 builds each view
+    // instance and boot than `capabilities.runtimes[0]` (each view is built
     // from a RuntimeCap), so only the count is checked.
     assert_eq!(w.runtimes.len(), caps.runtimes.len(), "{}: a view per RuntimeCap", w.label);
 }
 
-/// A feed change (§21.2): its subject's key round-trips, and its object is
+/// A feed change: its subject's key round-trips, and its object is
 /// the subject's type at the change's revision (a run's `permitted` aside).
 /// Returns each attempt's observation it shows.
 fn change(c: &Change) -> Vec<(AttemptRef, Observation)> {
@@ -1782,7 +1781,7 @@ fn change(c: &Change) -> Vec<(AttemptRef, Observation)> {
     assert_eq!(c.op, ChangeOp::Upsert, "{key}");
     match &c.subject {
         Subject::Run { run } => {
-            // `RunState` and what it permits now (§9.2), flattened: that wrapper isn't in src/execution.
+            // `RunState` and what it permits now, flattened: that wrapper isn't in src/execution.
             let mut v = obj.clone();
             let permitted = v.as_object_mut().unwrap().remove("permitted").expect("a run says what it permits");
             round::<Vec<String>>(&permitted, "permitted");
@@ -1802,7 +1801,7 @@ fn change(c: &Change) -> Vec<(AttemptRef, Observation)> {
             vec![]
         }
         Subject::Docket { docket } => {
-            // A hint, not a type: `{docket, head, status}`, its revision the head (§21.7).
+            // A hint, not a type: `{docket, head, status}`, its revision the head.
             assert_eq!(obj.as_object().unwrap().len(), 3, "{obj}");
             assert_eq!((obj["docket"].as_str(), obj["head"].as_u64()), (Some(docket.as_str()), Some(c.revision)));
             s(&obj["status"], "status");
@@ -1812,7 +1811,7 @@ fn change(c: &Change) -> Vec<(AttemptRef, Observation)> {
     }
 }
 
-/// Where a subject's kind sorts in a snapshot (§21.3).
+/// Where a subject's kind sorts in a snapshot.
 fn kind_order(subject: &Subject) -> u8 {
     match subject {
         Subject::Run { .. } => 0,
@@ -1840,7 +1839,7 @@ fn m3_feed_orders_changes_by_seq() {
     let epoch = s(&g["epoch"], "epoch");
     let floor = g["floor"].as_u64().unwrap();
     let at_snapshot = g["max_seq_at_snapshot"].as_u64().unwrap();
-    Id128::parse(s(&g["store_instance"], "store_instance")).expect("32 hex (§21.5)");
+    Id128::parse(s(&g["store_instance"], "store_instance")).expect("32 hex");
 
     // The snapshot, page by page: one cursor, each item at its seq, in kind order.
     let (mut token, mut order, mut snapshot_run) = (None::<String>, vec![], None);
@@ -1864,7 +1863,7 @@ fn m3_feed_orders_changes_by_seq() {
     }
     assert!(token.is_none(), "the last page has no token");
     assert!(order.is_sorted(), "run, worker, pool, docket, each by id: {order:?}");
-    // §21.3: every worker not removed at the cursor (mini is removed only at 1348).
+    // Every worker not removed at the cursor (mini is removed only at 1348).
     let workers: Vec<&str> = order.iter().filter(|(_, k)| k.starts_with("worker:")).map(|(_, k)| k.as_str()).collect();
     assert_eq!(workers, ["worker:5f0c2a9be1d84f7aa0c3e6d1b2f49a77", "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3", "worker:c3d4e5f6a7b8493a8b1c2d3e4f5a6b7c"]);
     // The run's spec agrees with where it runs: its digest, an auto placement, its repo as its project.
@@ -1873,7 +1872,7 @@ fn m3_feed_orders_changes_by_seq() {
     assert_eq!(run_object["spec_digest"].as_str(), Some(spec_digest(&spec).as_str()), "D-12/r2's spec_digest is its spec's");
     assert!(matches!(spec.placement, super::spec::Placement::Auto { .. }), "placed auto, so it may run on mbp");
     assert_eq!(run_object["project"], "repo:acme/api");
-    // A WorkerView's runtimes are its RuntimeCaps' (§23.2), its backend its create key's.
+    // A WorkerView's runtimes are its RuntimeCaps', its backend its create key's.
     for p in f["snapshot"].as_array().unwrap().iter().chain(f["changes"].as_array().unwrap()) {
         let items = p["response"]["body"]["items"].as_array().or_else(|| p["response"]["body"]["changes"].as_array()).cloned().unwrap_or_default();
         for c in items.iter().filter(|c| c["subject"]["kind"] == "worker" && !c["object"].is_null()) {
@@ -1885,12 +1884,12 @@ fn m3_feed_orders_changes_by_seq() {
                 let api = cap.create_idempotency == super::worker::CreateIdempotency::ServerLifetime;
                 assert_eq!(r.backend, if api { "api" } else { "cli" }, "{}", w.label);
             }
-            assert_eq!(caps.limits.disk_free_mb % 1024, 0, "{}: Limits says whole GiB (M3-A r1)", w.label);
+            assert_eq!(caps.limits.disk_free_mb % 1024, 0, "{}: Limits says whole GiB", w.label);
         }
     }
 
-    // The rows written after it, in order, as §21.7's triggers write them:
-    // the attempt's observation change writes the run's row and mbp's (r2-N3),
+    // The rows written after it, in order, as the change feed's triggers write them:
+    // the attempt's observation change writes the run's row and mbp's,
     // and mbp's drain writes pool mac's too.
     let rows = f["writes_after"].as_array().unwrap();
     let triggers: Vec<&str> = rows.iter().map(|r| r["trigger"].as_str().unwrap()).collect();
@@ -1915,7 +1914,7 @@ fn m3_feed_orders_changes_by_seq() {
         let asked = Cursor(query(path, "cursor").expect("a cursor").to_string());
         let (e, from) = asked.parts().expect("a cursor this build writes (else 400)");
         let expired = e != epoch || from < floor || from > newest;
-        assert_eq!(c["response"]["status"] == 410, expired, "{path}: §21.4's 410s: another epoch, below the floor, above MAX(seq)");
+        assert_eq!(c["response"]["status"] == 410, expired, "{path}: 410s: another epoch, below the floor, above MAX(seq)");
         if expired {
             assert_eq!(api_error(&c["response"]["body"], &c["response"]["status"]).code, ErrorCode::CursorExpired);
             continue;
@@ -1926,7 +1925,7 @@ fn m3_feed_orders_changes_by_seq() {
         assert!(page.changes.first().is_none_or(|c| c.seq > from), "{path}: after the cursor");
         assert_eq!(page.next.parts(), Some((epoch, newest)), "{path}: next is the highest seq scanned");
         assert!(!page.more);
-        // Each subject once, at its last row's place (§21.4's collapse), of the kinds asked for.
+        // Each subject once, at its last row's place (collapsed), of the kinds asked for.
         let kinds: Option<Vec<&str>> = query(path, "kinds").map(|k| k.split(',').collect());
         let mut last: BTreeMap<&str, (u64, ChangeOp, u64)> = BTreeMap::new();
         for r in rows.iter().map(|r| &r["row"]).filter(|r| r["seq"].as_u64().unwrap() > from) {
@@ -1940,7 +1939,7 @@ fn m3_feed_orders_changes_by_seq() {
         let got: Vec<(u64, String, ChangeOp, u64)> = page.changes.iter().map(|c| (c.seq, c.subject.key().unwrap(), c.op, c.revision)).collect();
         assert_eq!(got, want, "{path}: each subject once, at its last row");
         same_observations(page.changes.iter().flat_map(change).collect());
-        // An attempt's observation changed; the run's revision didn't (M3r1-B1).
+        // An attempt's observation changed; the run's revision didn't.
         let before = snapshot_run.as_ref().unwrap();
         if let Some(now) = page.changes.iter().find(|c| c.subject == before.subject) {
             assert!(now.seq > before.seq && now.revision == before.revision && now.object != before.object, "a newer object at the same revision");
@@ -1948,7 +1947,7 @@ fn m3_feed_orders_changes_by_seq() {
         pages += 1;
     }
     assert_eq!(pages, 2, "a page of changes and an empty long poll");
-    assert_eq!((f["hint"]["type"].as_str(), f["hint"]["seq"].as_u64()), (Some("changes"), Some(newest)), "the /api/events hint (§21.4)");
+    assert_eq!((f["hint"]["type"].as_str(), f["hint"]["seq"].as_u64()), (Some("changes"), Some(newest)), "the /api/events hint");
 }
 
 /// One `exec_cursors` row for the attempt's stream: (committed, floor).
@@ -2043,7 +2042,7 @@ fn m3_admission_answers_429_with_its_wait() {
             id(r, "body_request_id", RequestId::parse);
         }
         if name == "replay" {
-            // Checked before any limit: the stored body, whatever the queue (§20.2).
+            // Checked before any limit: the stored body, whatever the queue.
             assert_eq!(resp["status"], 202, "a replay is never limited");
             assert_eq!(resp["headers"]["x-wh-replayed"], "true");
             let rid = &c["request"]["body_request_id"];
@@ -2053,7 +2052,7 @@ fn m3_admission_answers_429_with_its_wait() {
             continue;
         }
         let (code, ms) = if let Some(message) = resp["body"]["error"].as_str() {
-            // The legacy start route's own shape (r2-N7): `error` is the message.
+            // The legacy start route's own shape: `error` is the message.
             assert_eq!(c["request"]["path"], "/api/agents/start");
             assert_eq!(resp["body"].as_object().unwrap().len(), 3, "{}", resp["body"]);
             assert!(!message.is_empty());
@@ -2065,8 +2064,8 @@ fn m3_admission_answers_429_with_its_wait() {
             (e.code, e.retry_after_ms.expect("retry_after_ms set"))
         };
         assert_eq!(code, ErrorCode::AdmissionPressure, "{name}");
-        assert_eq!(resp["headers"]["retry-after"], ms.div_ceil(1000).to_string(), "{name}: whole seconds, rounded up (§20.3)");
-        // §20.1's waits: a base, plus jitter under its bound.
+        assert_eq!(resp["headers"]["retry-after"], ms.div_ceil(1000).to_string(), "{name}: whole seconds, rounded up");
+        // The waits: a base, plus jitter under its bound.
         let jitter = num(&given["jitter_ms"]);
         let (base, most) = match name {
             "bucket" => (num(&given["next_token_ms"]), 250),
@@ -2079,8 +2078,8 @@ fn m3_admission_answers_429_with_its_wait() {
                 (5000, 1000)
             }
             "register" => {
-                // Its x-wh-control-sig is a placeholder (V14e's lines need the request's x-wh-sig): not checked.
-                assert_eq!(num(&given["registers_running"]), 8, "MAX_REGISTERS (§20.1)");
+                // Its x-wh-control-sig is a placeholder (its lines need the request's x-wh-sig): not checked.
+                assert_eq!(num(&given["registers_running"]), 8, "MAX_REGISTERS");
                 (500 + 250 * num(&given["refused_last_second"]).min(6), 500)
             }
             other => panic!("no case {other}"),
@@ -2096,7 +2095,7 @@ fn m3_rotate_moves_a_worker_to_its_new_key() {
     let (old, new) = (laptop_key(), keyid(std::array::from_fn(|i| 96 + i as u8)));
     assert_eq!((s(&f["keys"]["old"], "old"), s(&f["keys"]["new"], "new"), s(&f["keys"]["control"], "control")), (old.as_str(), new.as_str(), control_key().as_str()));
 
-    // The invite: an expired one cleared first (M3r1-S11), then a code whose
+    // The invite: an expired one cleared first, then a code whose
     // fingerprint is the control key's and whose secret's hash is kept.
     let inv = &f["invite"];
     assert_eq!((inv["request"]["path"].as_str(), &inv["request"]["body"]["rotate"]), (Some("/api/v1/workers/invites"), &Value::Bool(true)));
@@ -2123,7 +2122,7 @@ fn m3_rotate_moves_a_worker_to_its_new_key() {
     assert_eq!((&row["label"], &row["kind"]), (&inv["request"]["body"]["label"], &inv["request"]["body"]["kind"]));
     assert_eq!((id(&row["rotates"], "rotates", WorkerId::parse), &row["used_at"]), (worker, &Value::Null));
 
-    // The Enroll's prior: the wh-rotate/v1 lines, signed by the old key (§19.4).
+    // The Enroll's prior: the wh-rotate/v1 lines, signed by the old key.
     let en = &f["enroll"];
     let req = &en["request"]["body"];
     assert_eq!((req["code"].as_str(), req["key"].as_str()), (Some(code), Some(new.as_str())));
@@ -2138,7 +2137,7 @@ fn m3_rotate_moves_a_worker_to_its_new_key() {
     assert!(verify(&old, lines.as_bytes(), s(&prior["sig"], "sig")), "the prior verifies under the old key");
     assert!(!verify(&new, lines.as_bytes(), s(&prior["sig"], "sig")), "not the new one");
 
-    // The Enrolled: the next enrollment, signed by the control key over V14h's lines.
+    // The Enrolled: the next enrollment, signed by the control key over its lines.
     assert_eq!(en["response"]["status"], 200);
     let enrolled = &en["response"]["body"];
     assert_eq!((id(&enrolled["control"], "control", ControlId::parse), id(&enrolled["worker"], "worker", WorkerId::parse)), (control, worker));
@@ -2149,10 +2148,10 @@ fn m3_rotate_moves_a_worker_to_its_new_key() {
     let lines = format!("wh-enrolled/v1\n{control}\n{}\n{worker}\n{now}\n{new}\n{code_sha}", num_u32(&enrolled["authority"]));
     assert_eq!(en["enrolled_signed_lines"], lines);
     assert!(verify(&control_key(), lines.as_bytes(), s(&enrolled["signature"], "signature")), "the Enrolled verifies under the control key");
-    // A replay of the same Enroll gets the same Enrolled (M3r1-S10a).
+    // A replay of the same Enroll gets the same Enrolled.
     assert_eq!(f["replay"]["response"], en["response"]);
 
-    // The rows: the key and enrollment swapped, both keys kept by enrollment (M3r1-B2).
+    // The rows: the key and enrollment swapped, both keys kept by enrollment.
     let after = &f["exec_workers"]["after"];
     assert_eq!((after["key"].as_str(), after["enrollment"].as_u64(), after["connection"].as_u64()), (Some(new.as_str()), Some(u64::from(now)), Some(0)));
     assert_eq!((&after["session_id"], &after["state"]), (&Value::Null, &before["state"]));
@@ -2169,7 +2168,7 @@ fn m3_rotate_moves_a_worker_to_its_new_key() {
     assert_eq!((worker_principal(&from["principal"]), worker_principal(&to["principal"])), (worker, worker));
     assert_eq!((to["cmd_seq"].as_u64(), to["state"].as_str()), (Some(1), Some("pending")));
     assert_eq!((&from["type"], &from["run_id"], &from["n"]), (&to["type"], &to["run_id"], &to["n"]));
-    // Every live attempt moved, its phase kept, its observation unknown until Register (r2-N1).
+    // Every live attempt moved, its phase kept, its observation unknown until Register.
     let attempts = f["exec_attempts"].as_array().unwrap();
     let mut moved_attempts = vec![];
     for a in attempts {
@@ -2187,7 +2186,7 @@ fn m3_rotate_moves_a_worker_to_its_new_key() {
     }
 
     // Receipts by enrollment: the old key's, signed before and resent after, and
-    // the new key's; each in first_enrollment ≤ receipt.enrollment ≤ enrollment (§18.12).
+    // the new key's; each in first_enrollment ≤ receipt.enrollment ≤ enrollment.
     for (name, key, (at, phase)) in [("old_key_receipt", &old, moved_attempts[0]), ("new_key_receipt", &new, moved_attempts[1])] {
         let r = &f[name];
         let receipt = receipt_of(&r["envelope"], key);
@@ -2204,8 +2203,8 @@ fn m3_rotate_moves_a_worker_to_its_new_key() {
         assert!(x.outcomes().contains(&receipt.outcome));
     }
 
-    // The embedded worker's rekey: its enrollment moves too (r2-N1). Gap: §29.1
-    // names neither of these seeds, and bytes 64 to 95 are §14.1's `exec-control`
+    // The embedded worker's rekey: its enrollment moves too. Gap: the fixture
+    // names neither of these seeds, and bytes 64 to 95 are the `exec-control`
     // seed (api/basic.json), while api/pen-away.json signs for this worker ID
     // with bytes 0 to 31. Only the fixture's own note is checked.
     let ek = &f["embedded_rekey"];
@@ -2228,7 +2227,7 @@ fn num_u32(v: &Value) -> u32 {
     u32::try_from(v.as_u64().unwrap_or_else(|| panic!("{v} isn't a number"))).unwrap()
 }
 
-// ---- M4's fixtures (§25–§28, §29.4) --------------------------------------------------
+// ---- M4's fixtures --------------------------------------------------
 
 #[test]
 fn m4_effects_payloads_digests_markers_and_parent_ref() {
@@ -2310,7 +2309,7 @@ fn m4_effects_payloads_digests_markers_and_parent_ref() {
         }
     }
 
-    // ParentRef (r2-N2b): reviewers_request carries {from_parent: pr_number},
+    // ParentRef: reviewers_request carries {from_parent: pr_number},
     // allowed only with a pr_create parent, and resolves to #88 from t15's PR receipt.
     let t15 = f["t15"].as_array().unwrap();
     let pr_eid = id(&t15[0]["rows"][1]["effect_id"], "pr effect", EffectId::parse);
@@ -2373,7 +2372,7 @@ fn m4_checkpoint_tar_tree_digest_and_restore() {
     let cp_digest = digest(&f["checkpoint_digest"], "checkpoint_digest");
     assert_eq!(Digest::of(cp_bytes.as_bytes()), cp_digest);
 
-    // POSIX ustar tar reproduces tar.base64 byte-for-byte (r2-N7).
+    // POSIX ustar tar reproduces tar.base64 byte-for-byte.
     let tar_spec = &f["tar"];
     let tar_entries: Vec<(&str, u32, &[u8])> = cp
         .dirty
@@ -2560,7 +2559,7 @@ fn m4_checks_command_event_and_digests() {
     assert_eq!(rc.checks.len(), 2);
     for c in &rc.checks {
         let want = Digest::of(format!("{}\n{}\n{}", c.name, c.run, c.timeout_s).as_bytes());
-        assert_eq!(c.digest, want, "check {} digest matches §26.7", c.name);
+        assert_eq!(c.digest, want, "check {} digest matches", c.name);
     }
 
     let ev = &f["event"];

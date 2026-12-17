@@ -180,13 +180,13 @@ pub fn all_pools() -> ArgValueCandidates {
 }
 
 /// An outward effect, by its short (or full) ID: `wh effect show <Tab>`.
-/// Follows `next` cursors across pages (r1-N5).
+/// Follows `next` cursors across pages.
 pub fn effects() -> ArgValueCompleter {
     ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(fetch_paged_effects(get)).map(|(t, v)| effect_candidates(&v, t)).unwrap_or_default())
 }
 
 /// A live, moving or parked workspace lineage: `wh lineage show <Tab>`.
-/// Follows `next` cursors across snapshot pages (r1-N5).
+/// Follows `next` cursors across snapshot pages.
 pub fn lineages() -> ArgValueCompleter {
     ArgValueCompleter::new(|typed: &OsStr| typed.to_str().zip(fetch_paged_lineages(get)).map(|(t, v)| lineage_candidates(&v, t)).unwrap_or_default())
 }
@@ -622,7 +622,7 @@ mod tests {
         all.into_iter().filter(|v| line.last().is_some_and(|l| l.starts_with('-')) || !v.starts_with('-')).collect()
     }
 
-    /// §9.5: completion lists live run aliases and worker labels.
+    /// Completion lists live run aliases and worker labels.
     #[test]
     fn run_aliases_and_worker_labels() {
         let runs = json!({ "runs": [
@@ -638,7 +638,7 @@ mod tests {
         let workers = json!({ "workers": [{ "label": "mbp", "kind": "embedded", "state": "active" }] });
         let c = worker_candidates(&workers);
         assert_eq!((values(&c), helps(&c)), (vec!["mbp".to_string()], vec!["embedded · active".to_string()]));
-        // The commands are there to complete (M3, §23.1).
+        // The commands are there to complete (M3).
         assert_eq!(tab(&["wh", "run", ""]), ["start", "ls", "show", "why", "follow", "cancel", "retry", "resolve", "mark-lost", "help"]);
         assert_eq!(tab(&["wh", "workers", ""]), ["ls", "show", "invite", "grant", "drain", "undrain", "revoke", "help"]);
         assert_eq!(tab(&["wh", "worker", ""]), ["enroll", "status", "rotate", "leave", "help"]);

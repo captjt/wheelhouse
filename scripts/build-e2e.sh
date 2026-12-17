@@ -5,7 +5,7 @@
 # On Rex, Build runs on the Fleet v2 dispatcher (writable lineage, isolated
 # checker and blind pre-reviewers from verified ReturnBundles, outward writes
 # through the publisher with drop-after-write recovery on PR open, and
-# Refresh on base updates). On Herdr, Build runs on the legacy path (D8).
+# Refresh on base updates). On Herdr, Build runs on the legacy path.
 # This script plays the builder and the checker (writing their files, as
 # the briefs ask) and you (answering each ask through the API). Nothing
 # touches your Rex, your Herdr, GitHub, Linear, or ~/.config.
@@ -314,7 +314,7 @@ ok "sent back once, fixed, checked, passed; the open gate says so, and the check
 
 step "opening the PR"
 if is_v2; then
-  # Fault injection (§29.4 M4-E): drop the connection right after fake-gh creates
+  # Fault injection: drop the connection right after fake-gh creates
   # the PR so push confirms, pr_create enters Unknown with Build attention, and
   # owner resolution (E12) confirms PR #45 without a second push or PR.
   echo once >"$t/gh/drop-after-write"
@@ -432,7 +432,7 @@ step "push and reply"
 answer "Push and reply"
 until_ "the round is pushed, and the PR followed again" '.state == "open" and .round == null'
 if is_v2; then
-  # reviewers_request is non-blocking (§25.9), so wait for it to settle before reading writes.jsonl.
+  # reviewers_request is non-blocking, so wait for it to settle before reading writes.jsonl.
   for _ in $(seq 40); do
     api "$base/api/v1/effects?docket=D-1" | jq -e '[.effects[] | select(.kind == "reviewers_request" and .state == "confirmed")] | length >= 1' >/dev/null 2>&1 && break
     sleep 0.25

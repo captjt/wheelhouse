@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// Settings › Workers (docs/fleet-v2.md §9.2, §10.3, §19.2–§19.4, §23.2, §24.3):
+// Settings › Workers:
 // WorkerView from the change feed (state, link, slots, pools, runtimes,
 // capabilities, attempts) with invite (pools & labels), grant editing, key
 // rotation, drain, undrain, and revoke.
@@ -119,7 +119,7 @@ struct WorkersSettings: View {
         }
         .task {
             await store.runBook.refreshPools()
-            // §21.1: the feed does not emit rows for heartbeat capacity, link age,
+            // The feed does not emit rows for heartbeat capacity, link age,
             // or observation age; refresh every 10 s while Workers is open.
             while !Task.isCancelled {
                 await store.runBook.refreshWorkers()
@@ -134,7 +134,7 @@ struct WorkersSettings: View {
     }
 }
 
-// MARK: - Invite form & one-time code card (§10.3, §19.4)
+// MARK: - Invite form & one-time code card
 
 private struct InviteWorkerForm: View {
     let hostPools: [String]
@@ -657,7 +657,7 @@ private struct WorkerCard: View {
     }
 }
 
-// MARK: - Edit Grant form (§19.2)
+// MARK: - Edit Grant form
 
 private struct WorkerGrantForm: View {
     let worker: WorkerView
@@ -811,7 +811,7 @@ private struct WorkerGrantForm: View {
     }
 }
 
-// MARK: - Rotate key form (§19.4)
+// MARK: - Rotate key form
 
 private struct WorkerRotateForm: View {
     let worker: WorkerView

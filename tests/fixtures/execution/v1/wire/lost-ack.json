@@ -1,5 +1,5 @@
 {
-  "about": "M2. WH-FLEET §6's lost acknowledgment for S-61/r1, its four branches, with exact bytes and a signed receipt. W08 runs each across a database restart. Proves T04, T05, T08.",
+  "about": "M2. A lost acknowledgment for S-61/r1, its four branches, with exact bytes and a signed receipt. Each runs across a database restart. Proves T05 and T08.",
   "keys": {
     "worker": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
     "seed": "bytes 32..63. Test only."

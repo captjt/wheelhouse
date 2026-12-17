@@ -1,11 +1,11 @@
-//! Fleet v2's execution contracts (docs/fleet-v2.md §3, §4): the types runs,
-//! attempts, bindings, workers and their wire messages share, the run-spec
-//! digest, and the pure state machine.
+//! Fleet v2's execution contracts: the types runs, attempts, bindings,
+//! workers and their wire messages share, the run-spec digest, and the pure
+//! state machine.
 //!
 //! This module holds types, the digest and the transition table only. It
 //! imports `std`, `serde`, `serde_json` and `sha2`, never another module of
-//! this crate, so it can become a crate of its own (shared with `yard-types`)
-//! [Yard 4]. A test below holds it to that. Code that does I/O lives in
+//! this crate, so it can become a crate of its own (shared with
+//! `yard-types`). A test below holds it to that. Code that does I/O lives in
 //! `src/control/`, `src/scheduler/` and `src/worker/`.
 
 pub mod binding;

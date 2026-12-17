@@ -1,4 +1,4 @@
-//! V19 producer-side outbox handling (docs/fleet-v2.md §28.1, §31 V19, r1-Open1):
+//! Producer-side outbox handling for commands that need a negotiated feature:
 //!
 //! - When `control::store::outbox_push` refuses with
 //!   [`OutboxError::UnsupportedFeature`], callers can defer cleanly instead of
@@ -25,13 +25,13 @@ use crate::execution::wire::{Command, Lane, WireCommand};
 pub enum PushOutcome {
     /// Queued in `exec_outbox`.
     Queued(Box<WireCommand>),
-    /// Principal's negotiated features omit the required feature (V19).
+    /// Principal's negotiated features omit the required feature.
     Deferred { principal: String, feature: &'static str },
 }
 
 /// Queue a command via `control::store::outbox_push`, returning
 /// [`PushOutcome::Deferred`] instead of an error when the principal does not
-/// currently negotiate the command's required feature (V19).
+/// currently negotiate the command's required feature.
 pub fn try_push(c: &Connection, principal: &str, lane: Lane, attempt: Option<AttemptRef>, expected_revision: Option<u64>, body: Command, at: &str) -> Result<PushOutcome> {
     match cs::outbox_push(c, principal, lane, attempt, expected_revision, body, at) {
         Ok(cmd) => Ok(PushOutcome::Queued(Box::new(cmd))),
@@ -40,7 +40,7 @@ pub fn try_push(c: &Connection, principal: &str, lane: Lane, attempt: Option<Att
     }
 }
 
-/// Counts from one V19 re-queue pass.
+/// Counts from one re-queue pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RequeueStats {
     pub requeued: usize,

@@ -1,5 +1,5 @@
-//! M3-E on the worker's side of a remote link (docs/fleet-v2.md §19.2,
-//! §19.4): the grant it keeps, and rotation by invite.
+//! M3 on the worker's side of a remote link: the grant it keeps, and
+//! rotation by invite.
 
 use super::tests::pair;
 use super::*;
@@ -23,7 +23,7 @@ fn offer(role: RoleKind, workspace: WorkspaceSpec) -> wire::Offer {
     }
 }
 
-/// §19.2 on the worker: the Welcome's grant is kept for its control plane;
+/// On the worker, the Welcome's grant is kept for its control plane;
 /// a grant the owner changes reaches it on the next reply, kept before the
 /// pump applies that reply's commands (the link returns it only then);
 /// and an Offer is judged by it: a role it doesn't allow is `grant_role`,
@@ -62,7 +62,7 @@ async fn the_worker_keeps_its_grant_and_judges_offers_by_it() {
     assert_eq!(b.w.grant_refuses(ControlId(cs::new_id()), &offer(RoleKind::Builder, git("x/y"))), None);
 }
 
-// ---- rotation (§19.4) -------------------------------------------------------------------
+// ---- rotation ---------------------------------------------------------------------------
 
 use super::super::rotate::Sent;
 use super::tests::{Plane, until_phase};
@@ -77,7 +77,7 @@ fn key_there(a: &Plane, w: crate::execution::ids::WorkerId) -> String {
     a.shared.lock().store.conn().query_row("SELECT key FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| r.get(0)).unwrap()
 }
 
-/// T07 (§19.4, r2-N1), on two hubs: a run goes Running on mbp, which is
+/// T07, on two hubs: a run goes Running on mbp, which is
 /// then drained; mbp rotates its key by invite while it runs (and stays
 /// drained, there and here); the control plane holds the new key at
 /// enrollment 2 and the attempt keeps its phase, moved to enrollment 2;
@@ -126,7 +126,7 @@ async fn t07_a_rotation_during_live_work_keeps_the_attempt_and_its_receipt_verif
     assert_eq!(r.enrollment, 2, "naming the enrollment it was signed at");
 }
 
-/// r2-call5: a rotation kept in `worker.seed.next` and `worker.enroll.next`
+/// A rotation kept in `worker.seed.next` and `worker.enroll.next`
 /// is finished by sending the same `Enroll` again, never by registering
 /// with the next key first. Its four answers: (1) committed and its reply
 /// lost: the same `Enrolled`, applied at boot; (2) a signed 403 for a code
@@ -178,7 +178,7 @@ async fn a_pending_rotation_is_finished_by_sending_it_again() {
     assert_eq!(b.w.signer.keyid(), key);
 }
 
-/// §19.4: one key serves every pin, so a worker pinned to two control
+/// One key serves every pin, so a worker pinned to two control
 /// planes is refused locally, naming them; and a code for another control
 /// plane is refused before it's sent (still good). A command moved to the
 /// new enrollment that the worker journaled under the old one is
@@ -199,7 +199,7 @@ async fn a_rotation_is_refused_with_two_pins_and_a_moved_command_is_applied_once
     let msg = format!("{e:#}");
     assert!(msg.contains(&pin.control.to_string()) && msg.contains(&other.control.to_string()), "names them: {msg}");
     assert!(b.w.rotation_pending().is_none());
-    // A moved command (§19.4 step 3): journaled under enrollment 1, retired, then met again at cmd_seq 1.
+    // A moved command: journaled under enrollment 1, retired, then met again at cmd_seq 1.
     let cmd = wire::WireCommand {
         cmd_seq: 41,
         command: crate::execution::ids::CommandId(cs::new_id()),
@@ -218,14 +218,14 @@ async fn a_rotation_is_refused_with_two_pins_and_a_moved_command_is_applied_once
     assert!(!b.w.moved_command(pin.control, &fresh).unwrap());
 }
 
-// ---- review r1 ----------------------------------------------------------------------------
+// ---- regressions (the `r1_` tests) --------------------------------------------------------
 
 /// The events journaled for `control` and not acked, as JSON.
 fn unacked(b: &super::tests::Mac, control: ControlId) -> Vec<Value> {
     b.w.journal(|j| j.unacked(control)).unwrap().iter().map(|e| serde_json::from_str(&e.bytes).unwrap()).collect()
 }
 
-/// Review r1 B1 (the reviewer's probe): an Offer the worker applied under
+/// An Offer the worker applied under
 /// enrollment 1, moved by a rotation to enrollment 2 (same command ID,
 /// cmd_seq 1), goes through `apply` again: it's journaled at its new place
 /// and not applied twice (no second reservation, no permanent decline).
@@ -255,7 +255,7 @@ async fn r1_b1_a_moved_offer_through_apply_is_applied_once() {
     assert_eq!(b.w.journal(|j| j.commands_acked(control)).unwrap(), 1);
 }
 
-/// Review r1 B1 on two hubs: a run goes Running on mbp; its Offer,
+/// On two hubs: a run goes Running on mbp; its Offer,
 /// Prepare, Bind and Activate, journaled there, never had their acks reach
 /// the control plane (pending again), so the rotation moves all four to
 /// the new enrollment (cmd_seq 1 to 4). Through `apply`, each is
@@ -304,7 +304,7 @@ async fn r1_b1_commands_a_rotation_moved_are_applied_once() {
     assert_eq!(a.attempt(run, 1).outcome, Some(crate::execution::codes::Outcome::Exited));
 }
 
-/// Review r1 B1 and S4 (§19.2, M3r1-S12): through `apply`, an Offer the
+/// Through `apply`, an Offer the
 /// grant doesn't allow is declined for the grant's reason, never
 /// permanently; one it allows is reserved.
 #[tokio::test]
@@ -345,7 +345,7 @@ fn next_files(b: &super::tests::Mac) -> (bool, bool) {
     (b.dir.0.join("worker/worker.seed.next").exists(), b.dir.0.join("worker/worker.enroll.next").exists())
 }
 
-/// Review r1 S1: the rotation's journal step (retire, the pin rewritten,
+/// The rotation's journal step (retire, the pin rewritten,
 /// its drain kept) is one transaction. A crash between the pin's delete
 /// and its rewrite leaves the old pin whole and both files, and the next
 /// boot finishes the rotation by sending it again. A crash after that
@@ -386,7 +386,7 @@ async fn r1_s1_a_crash_in_the_rotations_journal_step_leaves_the_old_pin_whole() 
     b.until("mbp registers enrollment 3", || a.worker_row(pin.worker).1 == 3 && a.worker_row(pin.worker).2.is_some()).await;
 }
 
-/// Review r1 S2 (the reviewer's probes): two finishers at once give one
+/// Two finishers at once give one
 /// `Rotated` and one `Idle`; a late apply that read the pin before the
 /// first applied retires nothing of the new enrollment's.
 #[tokio::test]
@@ -416,7 +416,7 @@ async fn r1_s2_one_finisher_at_a_time_and_a_stale_apply_retires_nothing() {
     assert!(b.w.read(|t| t.command(pin.control, &cmd)).unwrap().is_some(), "the new enrollment's command stays");
 }
 
-/// Review r1 N1 and N2: the finisher stops (1) when its pin is stopped,
+/// The finisher stops (1) when its pin is stopped,
 /// dropping the rotation; (2) on a 403 signed for an enrollment it can't
 /// check (its control plane moved on), keeping the files and saying so in
 /// `wh worker status`; (3) after `MAX_REJECTED` signed refusals in a row
@@ -458,13 +458,13 @@ async fn r1_n1_the_finisher_stops_and_n2_a_lone_next_key_goes_at_boot() {
     assert!(matches!(s, Sent::Refused(_)), "{s:?}");
     assert_eq!(next_files(&b), (false, false));
     let _ = p;
-    // N2: a next key with no Enroll beside it goes at boot.
+    // A next key with no Enroll beside it goes at boot.
     std::fs::write(b.dir.0.join("worker/worker.seed.next"), "00\n").unwrap();
     b.restart_worker().await;
     b.until("the lone next key goes", || next_files(&b) == (false, false)).await;
 }
 
-/// Review r1 N3: the hub's own control plane takes the new key before the
+/// The hub's own control plane takes the new key before the
 /// signer swaps to it, at a rotation and at `leave --new-key`, so no
 /// tracker receipt names the old enrollment with the new key.
 #[tokio::test]
@@ -484,7 +484,7 @@ async fn r1_n3_the_hub_takes_the_new_key_before_the_signer_swaps() {
     assert_eq!(lock(&seen)[1], (new, newer));
 }
 
-/// Review r1 S5: `wh worker enroll` is refused while a rotation is
+/// `wh worker enroll` is refused while a rotation is
 /// finishing, saying so, and its code isn't spent.
 #[tokio::test]
 async fn r1_s5_no_enrollment_while_a_rotation_is_finishing() {
@@ -499,7 +499,7 @@ async fn r1_s5_no_enrollment_while_a_rotation_is_finishing() {
     assert_eq!(unused, 1, "the code is still good");
 }
 
-/// Review r1 S3 (the reviewer's probe): the worker keeps its grant by
+/// The worker keeps its grant by
 /// enrollment. Raised to revision 3, then revoked and enrolled again with
 /// a narrower grant (revision 1 again): the worker holds the new grant,
 /// and judges by it.

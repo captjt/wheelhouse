@@ -38,7 +38,7 @@ fn data(core: &Core, docket: &str) -> Vec<Value> {
     entries(core, docket).into_iter().map(|e| e.data).collect()
 }
 
-/// S1, B1: the tracker's release and its attempt's end (A19t) commit
+/// The tracker's release and its attempt's end (A19t) commit
 /// together: the release with the run's fields, `run ended` naming an
 /// `observed_exit` receipt the worker's key signed, then the status rule;
 /// the attempt, binding, allocation, receipt and run rows; and `Settle` for
@@ -107,7 +107,7 @@ fn a_release_and_its_attempts_end_commit_together() {
 }
 
 /// A19t's outcome: `canceled` when the run's cancel came first, `failed`
-/// on an exec failure (N10, N3).
+/// on an exec failure.
 #[test]
 fn a_tracker_end_is_canceled_after_a_cancel_and_failed_on_an_exec_failure() {
     let mut core = core();
@@ -127,11 +127,11 @@ fn a_tracker_end_is_canceled_after_a_cancel_and_failed_on_an_exec_failure() {
     assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().outcome, Some(Outcome::Failed));
 }
 
-/// S1, A32: `wh join` and its attached run commit together: the run born
+/// A32: `wh join` and its attached run commit together: the run born
 /// Running (`origin: join`), its attempt attached with no activation, its
 /// live binding with no correlation, and the one claim with the run's
 /// fields. Moving the pane to another docket ends the old join run
-/// (`joined_elsewhere`) and makes the new one in one commit (B3); a move
+/// (`joined_elsewhere`) and makes the new one in one commit; a move
 /// that fails keeps the old one as it was.
 #[test]
 fn a_join_and_its_attached_run_commit_together() {
@@ -148,7 +148,7 @@ fn a_join_and_its_attached_run_commit_together() {
         (a.kind, a.phase, a.activation, a.offer_id, a.workspace_key),
         (AttemptKind::Attached, AttemptPhase::Running, crate::execution::state::ActivationMode::NotRequired, None, None)
     );
-    assert_eq!(a.worker_id, Some(worker()), "naming the embedded worker (N7)");
+    assert_eq!(a.worker_id, Some(worker()), "naming the embedded worker");
     let b = cs::binding(c, got.binding).unwrap().unwrap();
     assert_eq!((b.state, b.correlation, b.block.as_deref(), b.agent_session.as_deref()), (BindingState::Live, None, Some("block:44"), Some("s-1")));
     assert_eq!(kinds(&core, &d1), ["open", "claim", "set"]);
@@ -185,7 +185,7 @@ fn a_join_and_its_attached_run_commit_together() {
     assert_eq!(cs::run(core.store.conn(), d2_run.run_id).unwrap().unwrap(), d2_run);
 }
 
-/// §7.2: a pane a dispatched run is bound to isn't joined elsewhere:
+/// A pane a dispatched run is bound to isn't joined elsewhere:
 /// `binding_managed` ("this pane is D-1/r1's").
 #[test]
 fn a_pane_a_dispatched_run_holds_isnt_joined() {
@@ -211,7 +211,7 @@ fn a_quarantined_attempts_release_is_plain() {
     assert_eq!(data(&core, &acc.docket).last().unwrap(), &json!({ "reason": "pane closed", "block": "block:96" }));
 }
 
-/// V8: `mark_lost` ends the attempt lost and keeps its slot charged
+/// `mark_lost` ends the attempt lost and keeps its slot charged
 /// (`held`); the tracker showing its pane gone lets the slot go, with
 /// nothing more on the record.
 #[test]
@@ -267,7 +267,7 @@ fn a_resume_of_its_own_session_raises_the_generation() {
     assert_eq!((claim["session"].as_str(), claim["generation"].as_u64(), claim["run"].as_str()), (Some("s-2"), Some(2), Some(acc.run.hex().as_str())));
 }
 
-/// N7, V9, B-3: a basic attempt's end carries a `control_observed`
+/// A basic attempt's end carries a `control_observed`
 /// receipt signed by the hub's `exec-control` key, which accepting a basic
 /// run made ready outside the transaction.
 #[test]

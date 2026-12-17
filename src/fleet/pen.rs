@@ -38,7 +38,7 @@ pub fn holder(core: &Core, docket: &str) -> Option<String> {
 
 /// Whether `docket` is one whose pen may move: a fleet docket this hub
 /// holds, and not a memory docket (memory is written on each Mac for its
-/// own agents), with no run starting on it (docs/fleet-v2.md §7.4).
+/// own agents), with no run starting on it.
 fn movable(core: &Core, docket: &str) -> Result<(), Refused> {
     pen_moves(core, docket)?;
     runs_settled(core, docket)
@@ -48,7 +48,7 @@ fn movable(core: &Core, docket: &str) -> Result<(), Refused> {
 /// (`transition::blocks_pen`, through `control::store::blocking_pen`):
 /// one placing or starting, or one whose state is uncertain, would end up
 /// on a docket this Mac no longer writes. A quarantined one doesn't block:
-/// the move notes it (V8). M0's `Starting` ticket stays beside this for
+/// the move notes it. M0's `Starting` ticket stays beside this for
 /// `start::legacy` (`starting`).
 fn runs_settled(core: &Core, docket: &str) -> Result<(), Refused> {
     let blocking = runs_blocking(core, docket);
@@ -98,7 +98,7 @@ fn run_alias(attempt: &str) -> &str {
     attempt.rsplit_once('.').map_or(attempt, |(r, _)| r)
 }
 
-/// The quarantined attempts on `docket` (V8), by alias, with why: a pen
+/// The quarantined attempts on `docket`, by alias, with why: a pen
 /// move goes ahead past them and says so on the record first.
 fn quarantined(core: &Core, docket: &str) -> Vec<(String, String)> {
     let c = core.store.conn();
@@ -120,7 +120,7 @@ fn quarantined(core: &Core, docket: &str) -> Vec<(String, String)> {
     })
 }
 
-/// §7.4, V8: the note a pen move writes on `docket` first, naming each
+/// The note a pen move writes on `docket` first, naming each
 /// quarantined attempt on it, as `give_with` does for a start under way.
 /// Its attempts keep their slots, workspaces and attention items.
 fn note_quarantined(core: &mut Core, docket: &str, to: &str) -> Result<(), Refused> {
@@ -140,7 +140,7 @@ fn note_quarantined(core: &mut Core, docket: &str, to: &str) -> Result<(), Refus
     Ok(())
 }
 
-/// A forced move cancels the attempts that block it (A20, §7.4), through
+/// A forced move cancels the attempts that block it (A20), through
 /// the dispatcher's cancel, before the pen goes: each cancel's own entries
 /// go on the record while this Mac still writes it. The attempts it
 /// canceled, by alias, for the reply.
@@ -148,7 +148,7 @@ fn cancel_for_pen(core: &mut Core, docket: &str, blocking: &[(String, crate::exe
     if blocking.is_empty() {
         return Vec::new();
     }
-    // M1-D1's cancel of each (A20, its pane closed): their aliases.
+    // The dispatcher's cancel of each (A20, its pane closed): their aliases.
     crate::control::dispatch::cancel_blocking(core, docket).unwrap_or_else(|e| {
         say!("fleet: {docket}'s pen moves past {} run(s) still starting: they couldn't be canceled: {e:#}", blocking.len());
         Vec::new()
@@ -438,7 +438,7 @@ async fn give_with(shared: &Shared, docket: &str, to: &str, work: &Option<(std::
         let note = format!("{what} starting on {docket} on {me} as its pen went to {to}: what it writes on {docket} there is counted, not kept.");
         core.append(docket, "note", &Who::Hub, Some(note), json!({ "via": "pen", "starting": pending })).map_err(|e| refuse(StatusCode::CONFLICT, format!("{e:#}")))?;
     }
-    // A quarantined attempt doesn't hold the pen: the move says so first (V8).
+    // A quarantined attempt doesn't hold the pen: the move says so first.
     note_quarantined(&mut core, docket, &to)?;
     let s = core.append(docket, crate::record::fold::PEN, &Who::Hub, None, with_work(data(&to, &me, "give"), work)).map_err(|e| refuse(StatusCode::CONFLICT, format!("{e:#}")))?;
     gave(&core, docket, &to, work);
@@ -525,7 +525,7 @@ pub fn from_peer(core: &mut Core, from: &str, req: &Value) -> Result<Step, Refus
             starting(core, &docket, true)?;
             // M0's checks first, in M0's order, with M0's words (a start
             // through the route holds its ticket as it did); then the runs
-            // M0 had no word for, as `give` checks them (§7.4).
+            // M0 had no word for, as `give` checks them.
             runs_settled(core, &docket)?;
             Ok(Step::Hand(docket))
         }
@@ -615,7 +615,7 @@ pub fn roster_moved(core: &mut Core) {
             Ok(s) => {
                 say!("fleet: {docket}'s pen came back here from {holder}, which the fleet log revoked (#{})", s.seq);
                 // What its runs couldn't write while it was away goes first, so
-                // settle finds their releases on the record (docs/fleet-v2.md §5.4 #6).
+                // settle finds their releases on the record.
                 if let Err(e) = crate::control::record_outbox::drain(core, &docket) {
                     say!("runs: {docket}: the entries that waited for its pen didn't go on the record, so its agents aren't settled yet: {e:#}");
                     continue;
@@ -713,9 +713,9 @@ mod tests {
         assert!(crate::control::liveness::quarantine(core, &d).unwrap());
     }
 
-    /// §7.4, T01's pen half: a pen move waits for a run starting on its
-    /// docket (`blocking_pen`), with the message §7.4 gives; a basic attempt
-    /// in Unknown (A31u) doesn't hold it, nor a quarantined one (V8).
+    /// A pen move waits for a run starting on its docket (`blocking_pen`),
+    /// with the message that says so; a basic attempt in Unknown (A31u)
+    /// doesn't hold it, nor a quarantined one.
     #[test]
     fn a_pen_move_waits_for_a_run_starting() {
         let mut core = mbp();
@@ -732,7 +732,7 @@ mod tests {
         assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Quarantined);
         assert!(movable(&core, &d).is_ok());
         assert!(matches!(ask(&mut core, &d), Ok(Step::Hand(x)) if x == d));
-        // A basic attempt whose create's outcome is unknown doesn't either (N6).
+        // A basic attempt whose create's outcome is unknown doesn't either.
         let (b, _) = crate::agents::run_tests::basic_unknown_run(&mut core, "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2", "rex:mini");
         assert!(movable(&core, &b.docket).is_ok());
     }
@@ -754,7 +754,7 @@ mod tests {
         assert_eq!(why, format!("{d} has a run starting ({}): try again when it's running, or cancel it", acc.alias));
     }
 
-    /// §7.4, V8, api/stalled.json's pen move: a quarantined attempt doesn't
+    /// api/stalled.json's pen move: a quarantined attempt doesn't
     /// hold the pen, and the move writes a note naming it first, then the
     /// `pen`. The attempt keeps its slot.
     #[tokio::test]
@@ -782,7 +782,7 @@ mod tests {
         assert_eq!(slot, "claimed", "it keeps its slot");
     }
 
-    /// §7.4: an uncertain run (Unknown after Running) holds the pen too, in
+    /// An uncertain run (Unknown after Running) holds the pen too, in
     /// words that say so; once it's running, the pen moves as M0's does
     /// (`at_work` still refuses an ask while its agent works).
     #[test]
@@ -809,7 +809,7 @@ mod tests {
         assert_eq!(why, format!("{d} has a run whose state is uncertain ({}): try again once it's settled, or cancel it", acc.alias));
     }
 
-    /// R3-3 (review r4): reclaiming a docket's pen from a revoked node drains
+    /// Reclaiming a docket's pen from a revoked node drains
     /// its queued run entries first and then calls `agents::settle`, so a
     /// non-run agent that left while the pen was away gets its release and a
     /// queued run's release is written once.

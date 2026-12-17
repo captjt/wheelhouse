@@ -1,5 +1,5 @@
 {
-  "about": "Cancel in the queue (R2, M1); cancel of an embedded attempt after activation, ended by the tracker (A20, A19t, B1, M1); cancel of a remote attempt with a late success receipt (A20, A20b, A21, §4.4, M2). Proves T12.",
+  "about": "Cancel in the queue (R2, M1); cancel of an embedded attempt after activation, ended by the tracker (A20, A19t, M1); cancel of a remote attempt with a late success receipt (A20, A20b, A21, M2). Proves T12.",
   "keys": {
     "m1_worker": "ed25519:03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
     "laptop_worker": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
@@ -73,7 +73,7 @@
     }
   },
   "embedded_after_activation": {
-    "about": "M1, D-57/r1 on the Mac's own worker. The tracker owns the end (B1): the worker sends no Ended or Stopped for this pane.",
+    "about": "M1, D-57/r1 on the Mac's own worker. The tracker owns the end: the worker sends no Ended or Stopped for this pane.",
     "sequence": [
       "A11: Started admitted by the /exec handler before the agent ran (attempt 1 running, run rev 5)",
       "A20: the cancel commits (desired cancel, attempt stopping, run rev 6); Cancel queued on the control lane",
@@ -89,7 +89,7 @@
       "receipt": "sha256:4665fb3fcf0a979d5ad12cc53b3a3f869336d38efef2cc5387a25d6fbc80ab66"
     },
     "keep_pane_variant": {
-      "about": "N3: the same cancel with keep_pane: its own commit runs release_only and A19t (canceled), then queues Settle; the interrupt runs after the commit. The attempt never enters Stopping.",
+      "about": "The same cancel with keep_pane: its own commit runs release_only and A19t (canceled), then queues Settle; the interrupt runs after the commit. The attempt never enters Stopping.",
       "request_body": {
         "command_id": "2a3b4c5d6e7f80910a1b2c3d4e5f6a7b",
         "action": "cancel",

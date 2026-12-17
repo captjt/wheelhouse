@@ -1,4 +1,4 @@
-//! Blind reviewer context separation (§26.3) and M4-F check-report tests on `/agent/v1`.
+//! Blind reviewer context separation and check-report tests on `/agent/v1`.
 
 use super::*;
 use crate::control::admit::Disposition;
@@ -166,7 +166,7 @@ async fn call(app: &Router, shared: &Shared, worker: WorkerId, key: &crate::reco
     (status, val)
 }
 
-/// §26.3: Two blind reviewers on the same Review docket cannot read the docket brief,
+/// Two blind reviewers on the same Review docket cannot read the docket brief,
 /// cannot write docket notes, cannot message each other or `@docket`, and cannot read
 /// each other's draft blobs; they CAN still message and reply to the owner (`me`).
 /// The fresh isolated checker on the same docket is not blind and retains normal access.
@@ -264,7 +264,7 @@ async fn blind_reviewers_are_isolated_from_each_other_and_docket_shared_state() 
     assert!(shared.lock().verify(&docket).unwrap().ok);
 }
 
-/// M4-F's line for M4-D: `POST /agent/v1/checks` writes an `observed` `check-report`
+/// `POST /agent/v1/checks` writes an `observed` `check-report`
 /// entry via `control::checks::agent_check_report` with `timeout_s`, `provenance: reported`,
 /// and `witnessed: false`.
 #[tokio::test]
@@ -311,7 +311,7 @@ async fn agent_checks_endpoint_writes_observed_check_report() {
     assert!(core.verify(&docket).unwrap().ok);
 }
 
-/// r1-4 (Probe P4, §26.3): blind reviewers have no channel through docket
+/// Blind reviewers have no channel through docket
 /// images or artifacts.
 #[tokio::test]
 async fn r1_4_blind_reviewers_have_no_channel_through_images_or_artifacts() {
@@ -356,7 +356,7 @@ async fn r1_4_blind_reviewers_have_no_channel_through_images_or_artifacts() {
     assert_eq!(v["error"]["message"], BLIND_REFUSAL);
 }
 
-/// r1-nits (Nit 5): worker check reports send `timeout_s`, and `POST /agent/v1/checks`
+/// Worker check reports send `timeout_s`, and `POST /agent/v1/checks`
 /// pins that exact `timeout_s` into the `check-report` definition digest.
 #[tokio::test]
 async fn r1_n5_worker_check_report_sends_timeout_s_and_pins_digest() {
@@ -386,7 +386,7 @@ async fn r1_n5_worker_check_report_sends_timeout_s_and_pins_digest() {
     assert_eq!(report.data["digest"], crate::checks::def_digest("lint", "cargo clippy", 95).as_str(), "check-report digest must pin client timeout_s");
 }
 
-/// r2-nits (Nits 1 & 2): blind reviewers may call `/agent/v1/share` (to owner)
+/// Blind reviewers may call `/agent/v1/share` (to owner)
 /// and `/agent/v1/hook` (matching the worker hook path), while artifacts/images
 /// remain forbidden.
 #[tokio::test]

@@ -1,5 +1,5 @@
 {
-  "about": "M1, D-60/r1: a basic start on the legacy Rex host `rex:mini`. M0's create answers Unknown (A31u); the tracker adopts the pane by its label (A31a, V1); its close ends the attempt through the tracker (A19t) with a control_observed receipt the hub's exec-control key signs (N7, V9).",
+  "about": "M1, D-60/r1: a basic start on the legacy Rex host `rex:mini`. M0's create answers Unknown (A31u); the tracker adopts the pane by its label (A31a); its close ends the attempt through the tracker (A19t) with a control_observed receipt the hub's exec-control key signs.",
   "keys": {
     "exec_control": "ed25519:2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d",
     "seeds": "This hub's exec-control key: bytes 64..95. Test only."
@@ -67,7 +67,7 @@
       ]
     },
     {
-      "step": "A31a (V1): the follower shows a pane named D-60 on mini with its agent; the tracker adopts it by its label (m0-integrate)",
+      "step": "A31a: the follower shows a pane named D-60 on mini with its agent; the tracker adopts it by its label (m0-integrate)",
       "event": "adopted",
       "binding": {
         "binding": "c2e4a6c8e0a2c4e6a8c0e2a4c6e8a0c2",

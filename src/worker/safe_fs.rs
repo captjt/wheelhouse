@@ -1,4 +1,4 @@
-//! OS-enforced confined filesystem access beneath a workspace root (r4-safe-fs).
+//! OS-enforced confined filesystem access beneath a workspace root.
 //!
 //! All filesystem reads, writes, creates, deletions, recursive removals, and
 //! directory walks beneath a workspace root (checkpoint apply, worktree scan
@@ -28,10 +28,10 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
-/// Maximum single path component length allowed by POSIX/APFS/ext4 (r4-Nit).
+/// Maximum single path component length allowed by POSIX/APFS/ext4.
 pub const MAX_COMPONENT_BYTES: usize = 255;
 
-/// Maximum directory nesting depth allowed beneath a workspace root (r5-Nit, N5).
+/// Maximum directory nesting depth allowed beneath a workspace root.
 pub const MAX_DIR_DEPTH: usize = 256;
 
 /// macOS `O_NOFOLLOW_ANY` (`<sys/fcntl.h>`): fail with `ELOOP` if any path
@@ -41,7 +41,7 @@ pub const MAX_DIR_DEPTH: usize = 256;
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW_ANY: libc::c_int = 0x2000_0000;
 
-/// Check once via `uname` whether this macOS kernel is macOS 11 (Darwin 20) or later (r5-SF5).
+/// Check once via `uname` whether this macOS kernel is macOS 11 (Darwin 20) or later.
 #[cfg(target_os = "macos")]
 fn supports_nofollow_any() -> bool {
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -113,7 +113,7 @@ pub enum ScannedEntry {
 }
 
 /// Entry hashed on the fly during [`Root::walk_tree`] without buffering file
-/// contents in memory (r5-SF2).
+/// contents in memory.
 #[derive(Debug)]
 pub struct WalkedEntry {
     pub rel: String,
@@ -123,8 +123,7 @@ pub struct WalkedEntry {
 
 /// Whether a single path component names `.git` under case-insensitive,
 /// Unicode-decomposed (NFD/NFKC), HFS+-ignorable, NTFS trailing-dot/space,
-/// 8.3 shortname (`git~1`), or NTFS alternate data stream (`.git:*`) rules
-/// (r2-SF1, r4-Nit).
+/// 8.3 shortname (`git~1`), or NTFS alternate data stream (`.git:*`) rules.
 pub fn is_dot_git_component(seg: &str) -> bool {
     let mut norm = String::with_capacity(seg.len());
     for ch in seg.chars() {
@@ -159,7 +158,7 @@ pub fn is_dot_git_component(seg: &str) -> bool {
     trimmed == ".git" || trimmed == "git~1" || (has_colon && trimmed.starts_with(".git"))
 }
 
-/// Whether any component of a symlink target names `.git` (r4-Nit).
+/// Whether any component of a symlink target names `.git`.
 pub fn target_touches_dot_git(target: &Path) -> bool {
     for seg in target.to_string_lossy().split(['/', '\\']) {
         if !seg.is_empty() && is_dot_git_component(seg) {
@@ -231,7 +230,7 @@ pub fn realpath_of(path: &Path) -> io::Result<PathBuf> {
 
 /// Read a regular file at `path` (such as a worktree's `.git` pointer file)
 /// without following a symlink at the final component and without blocking on
-/// a FIFO (`O_NOFOLLOW | O_NONBLOCK`, `S_IFREG`, bounded to `max_bytes`, r5-Nit).
+/// a FIFO (`O_NOFOLLOW | O_NONBLOCK`, `S_IFREG`, bounded to `max_bytes`).
 pub fn read_regular_file_at_path(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SafeFsError> {
     let last_os = path.file_name().ok_or_else(|| SafeFsError::InvalidPath(format!("path {} has no filename", path.display())))?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -278,7 +277,7 @@ impl Root {
     /// Open `path` as a confined workspace root without following a symlink at
     /// the final component (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`),
     /// verifying `fstat(fd)`'s `(st_dev, st_ino)` against `lstat` on both the
-    /// parent entry and the canonical realpath (r5-SF3).
+    /// parent entry and the canonical realpath.
     pub fn open(path: &Path) -> Result<Self, SafeFsError> {
         if path.as_os_str().is_empty() {
             return Err(SafeFsError::InvalidPath("root path is empty".into()));
@@ -368,7 +367,7 @@ impl Root {
     /// opens the leaf with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifies `S_IFREG`
     /// and `st_nlink == 1` via `fstat`, and re-verifies the directory entry with
     /// `fstatat(parent_fd, leaf, AT_SYMLINK_NOFOLLOW)` matching `(st_dev, st_ino)`
-    /// and `st_nlink == 1` to close the link/unlink TOCTOU race (r5-SF1).
+    /// and `st_nlink == 1` to close the link/unlink TOCTOU race.
     pub fn read_regular_file(&self, rel: &str, max_bytes: Option<u64>, forbid_hardlinks: bool) -> Result<Vec<u8>, SafeFsError> {
         let segs = validate_rel_path(rel)?;
         if forbid_hardlinks {
@@ -494,7 +493,7 @@ impl Root {
 
     /// Delete a regular file or symlink at `rel` relative to its pinned parent
     /// dirfd using `unlinkat` (which never follows symlinks), refusing directories
-    /// and pruning newly-empty ancestor directories up to (not including) root (r5-SF4).
+    /// and pruning newly-empty ancestor directories up to (not including) root.
     pub fn unlink_file_or_symlink(&self, rel: &str) -> Result<(), SafeFsError> {
         let segs = validate_rel_path(rel)?;
         let (parent, leaf) = match self.open_parent_dir(&segs, false) {
@@ -638,7 +637,7 @@ impl Root {
     }
 
     /// Create missing parent directories for `rel` confined under `self` via
-    /// `mkdirat` + `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` (r5-B).
+    /// `mkdirat` + `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
     pub fn ensure_parent_dir(&self, rel: &str) -> Result<(), SafeFsError> {
         let segs = validate_rel_path(rel)?;
         let _ = self.open_parent_dir(&segs, true)?;
@@ -677,7 +676,7 @@ impl Root {
     /// Verify that a symlink located at `link_rel` inside this root with raw
     /// `target` resolves inside `self.canon` on the real filesystem, does not
     /// touch `.git`, and does not contain a `..` component after its first
-    /// missing component (r4-B1-r3, r4-Nit).
+    /// missing component.
     pub fn symlink_resolves_inside(&self, link_rel: &Path, target: &Path) -> bool {
         #[derive(Clone)]
         enum Seg {
@@ -704,7 +703,7 @@ impl Root {
         }
         // Confirm every existing ancestor of `link_rel` is a real non-symlink
         // directory via `openat`; if a trailing parent folder doesn't exist yet
-        // (r5-B, e.g. `tools/run -> ../scripts/run.sh`), resolve the existing
+        // (e.g. `tools/run -> ../scripts/run.sh`), resolve the existing
         // prefix via `realpath` and join the remaining validated normal segments.
         let Some(link_str) = link_rel.to_str() else { return false };
         let Ok(segs) = validate_rel_path(link_str) else { return false };
@@ -728,7 +727,7 @@ impl Root {
         }
         let mut canon_parent = match realpath_of(&existing_path) {
             Ok(p) => p,
-            // When `existing_path` exceeds PATH_MAX (r5-Nit, N8), every component up to
+            // When `existing_path` exceeds PATH_MAX, every component up to
             // `existing_count` was already opened via `open_dir_at(O_NOFOLLOW | O_DIRECTORY)`
             // on `self.dev`, so `existing_path` is already canonical under `self.canon`.
             Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => existing_path,
@@ -783,7 +782,7 @@ impl Root {
                         Ok(meta) if meta.file_type().is_symlink() => Some((true, false)),
                         Ok(meta) => Some((false, meta.is_dir())),
                         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                        // Long path > PATH_MAX inside `self.canon`: stat relative to `self.fd` via dirfds (N8).
+                        // Long path > PATH_MAX inside `self.canon`: stat relative to `self.fd` via dirfds.
                         Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) && cur.starts_with(&self.canon) => {
                             let Ok(rel_cur) = cur.strip_prefix(&self.canon) else { return false };
                             match self.fstatat_rel_path(rel_cur) {
@@ -864,7 +863,7 @@ impl Root {
     /// Walk every entry under `self` iteratively via O(1) dirfds (skipping ONLY
     /// top-level `.git`; `.tmp/inputs` IS checked), refusing depth > `MAX_DIR_DEPTH`,
     /// mount crossings, and any symlink escaping `self.canon`, touching `.git`,
-    /// or containing `..` after a missing component (r4-B1-r3, r5-Nit).
+    /// or containing `..` after a missing component.
     pub fn verify_all_symlinks(&self) -> Result<(), SafeFsError> {
         let mut stack: Vec<Vec<String>> = vec![Vec::new()];
         while let Some(dir_segs) = stack.pop() {
@@ -915,7 +914,7 @@ impl Root {
 
     /// Walk every regular file and symlink under `self` iteratively via O(1)
     /// dirfds (skipping `.git` lookalikes, backslash names, and `.tmp/inputs/**`),
-    /// streaming SHA-256 hashes over a fixed 64 KiB buffer (r5-SF2, r5-Nit).
+    /// streaming SHA-256 hashes over a fixed 64 KiB buffer.
     pub fn walk_tree(&self) -> Result<Vec<WalkedEntry>, SafeFsError> {
         let mut out = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
@@ -978,7 +977,7 @@ impl Root {
     }
 
     /// Sweep any leftover `.wh-tmp-*` regular files left behind by an interrupted
-    /// apply, walking iteratively via O(1) dirfds without following symlinks (r5-Nit).
+    /// apply, walking iteratively via O(1) dirfds without following symlinks.
     pub fn sweep_tmp_files(&self) -> Result<(), SafeFsError> {
         let mut stack: Vec<Vec<String>> = vec![Vec::new()];
         while let Some(dir_segs) = stack.pop() {
@@ -1015,7 +1014,7 @@ impl Root {
     }
 
     /// Sum byte sizes of entries under `self` iteratively via O(1) dirfds
-    /// (bounded by `MAX_DIR_DEPTH`, same `st_dev`, never following symlinks, r5-Nit).
+    /// (bounded by `MAX_DIR_DEPTH`, same `st_dev`, never following symlinks).
     pub fn total_bytes(&self) -> u64 {
         let mut total = 0u64;
         let mut stack: Vec<Vec<String>> = vec![Vec::new()];
@@ -1140,7 +1139,7 @@ impl Root {
                 Some(libc::ELOOP) => return Err(SafeFsError::SymlinkLeaf(format!("path {rel} traverses or names a symlink"))),
                 Some(libc::ENOENT) => return Err(SafeFsError::NotFound),
                 Some(libc::ENOTDIR) => return Err(SafeFsError::NotADirectory(format!("path {rel} has a non-directory parent"))),
-                // Fall back to the component walk when the total relative path exceeds PATH_MAX (r5-Nit, N8).
+                // Fall back to the component walk when the total relative path exceeds PATH_MAX.
                 Some(libc::ENAMETOOLONG) => {}
                 _ => return Err(SafeFsError::Io(err)),
             }
@@ -1188,7 +1187,7 @@ fn open_dir_at(parent: BorrowedFd<'_>, name: &CStr, label: &str, expected_dev: l
             Some(libc::ELOOP) => SafeFsError::SymlinkParent(format!("path {label} traverses a symlink parent")),
             Some(libc::ENOTDIR) => {
                 // Distinguish a symlink-to-file (`SymlinkParent`) from a real regular file
-                // replacing a tracked folder (`NotADirectory`, r5-SF4).
+                // replacing a tracked folder (`NotADirectory`).
                 if let Ok(st) = fstatat_nofollow(parent, name)
                     && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
                 {
@@ -1263,7 +1262,7 @@ fn fstat_fd(fd: BorrowedFd<'_>) -> Result<libc::stat, SafeFsError> {
 }
 
 /// Verify that an opened regular file is not hard-linked outside the workspace
-/// and was not unlinked/replaced between `openat` and `fstat` (r5-SF1).
+/// and was not unlinked/replaced between `openat` and `fstat`.
 fn verify_not_hardlinked(parent: BorrowedFd<'_>, leaf: &CStr, fd_st: &libc::stat, rel: &str) -> Result<(), SafeFsError> {
     if fd_st.st_nlink != 1 {
         return Err(SafeFsError::HardLink(format!("path {rel} is a hard link (nlink={})", fd_st.st_nlink)));
@@ -1327,7 +1326,7 @@ fn set_errno(val: libc::c_int) {
 
 fn read_dir_names(dir: BorrowedFd<'_>) -> Result<Vec<CString>, SafeFsError> {
     // Open an independent directory file description via `openat(dir, ".", ...)`
-    // so `fdopendir`/`readdir` has its own read offset and never shares `dir`'s (r5-Nit).
+    // so `fdopendir`/`readdir` has its own read offset and never shares `dir`'s.
     // SAFETY: `dir` is an open directory fd and `c"."` is NUL-terminated.
     let dup = unsafe { libc::openat(dir.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
     if dup < 0 {
@@ -1351,7 +1350,7 @@ fn read_dir_names(dir: BorrowedFd<'_>) -> Result<Vec<CString>, SafeFsError> {
     let guard = DirGuard(raw_dir);
     let mut names = Vec::new();
     loop {
-        // Clear `errno` before `readdir` and check after NULL so I/O errors are never truncated (r5-Nit).
+        // Clear `errno` before `readdir` and check after NULL so I/O errors are never truncated.
         set_errno(0);
         // SAFETY: `guard.0` is an open `DIR*`.
         let ent = unsafe { libc::readdir(guard.0) };

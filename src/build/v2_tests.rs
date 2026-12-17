@@ -232,7 +232,7 @@ fn make_task(docket: &str, base: &GitOid) -> Task {
 
 /// Register Build's effect hook, retry handler, and owner-command hook for the
 /// duration of a test, serialized under `control::effects::scoped_retry_handler`
-/// so no test leaks hooks into another test (P8).
+/// so no test leaks hooks into another test.
 async fn scoped_build_hooks() -> cefx::RetryHandlerGuard {
     let guard = cefx::scoped_retry_handler("build", std::sync::Arc::new(befx::BuildRetryHandler)).await.with_owner_command(std::sync::Arc::new(befx::BuildOwnerCommandHook));
     crate::control::hooks::register("build", std::sync::Arc::new(befx::BuildEffectHook));
@@ -734,7 +734,7 @@ async fn t13_build_lineage_handoff_between_two_workers() {
         cp_digest
     };
 
-    // Move lineage build:<d> away from worker A via M4-C's move_lineage.
+    // Move lineage build:<d> away from worker A via move_lineage.
     let moved = lineages::move_lineage(
         &mut shared.lock(),
         &t.lineage(),
@@ -919,7 +919,7 @@ async fn on_effect_handles_25_9_failures_and_retry_handler_proposes_v2() {
     befx::authorize_open(&shared, &cfg, &mut t).await.unwrap();
     save(&mut shared.lock(), &mut t).unwrap();
 
-    // 1. §25.9: push Failed with branch_moved (and its pr_create child Invalidated by parent_failed)
+    // 1. Push Failed with branch_moved (and its pr_create child Invalidated by parent_failed)
     // -> stays at open_gate with "moved on GitHub" attention.
     let fail_view = {
         let core = shared.lock();
@@ -1395,7 +1395,7 @@ async fn pr_reuse_and_unknown_recovery_and_nonblocking_reviewers_failure() {
         assert!(!core.build.attention.contains_key(&d), "confirming PR clears unknown attention");
     }
 
-    // 3. §25.9: reviewers_request Failed sets attention, does NOT revert open PR!
+    // 3. reviewers_request Failed sets attention, does NOT revert open PR!
     {
         let rev_fail = {
             let core = shared.lock();
@@ -1435,9 +1435,9 @@ fn build_sources_pass_25_2_grep_rule() {
     }
 }
 
-// ===================== Round 2 review regression tests =====================
+// ===================== Regression tests =====================================
 
-/// r1-1 (P5): an embedded worker enrolled before projects was added keeps its
+/// An embedded worker enrolled before projects was added keeps its
 /// old grant unless `enroll_embedded` upgrades missing `projects` to `["*"]`,
 /// while preserving an explicit custom `projects` list.
 #[test]
@@ -1482,7 +1482,7 @@ fn set_effect_state(shared: &Shared, id: EffectId, state: &str, reason: Option<&
     cviews::effect_view(core.store.conn(), id).unwrap().unwrap()
 }
 
-/// r1-3 (P2): discard after push confirmed while pr_create and reviewers_request
+/// Discard after push confirmed while pr_create and reviewers_request
 /// are still Authorized must invalidate every remaining member, and any late
 /// confirmation must leave the Build discarded without opening a PR or canceling
 /// runs for a finished/non-current chain.
@@ -1533,7 +1533,7 @@ async fn r1_3_discard_mid_chain_invalidates_pr_and_never_resurrects() {
     assert_eq!(after.pr_number, None, "late PR confirmation must not populate pr_number on a discarded Build");
 }
 
-/// r1-3: discard mid-address chain invalidates remaining replies/comment/rerequest,
+/// Discard mid-address chain invalidates remaining replies/comment/rerequest,
 /// and `on_effect` ignores effects from a chain that is no longer the current one.
 #[tokio::test]
 async fn r1_3_discard_mid_address_chain_and_stale_chain_ignored() {
@@ -1627,7 +1627,7 @@ async fn r1_3_discard_mid_address_chain_and_stale_chain_ignored() {
     assert_eq!(cefx::get(shared.lock().store.conn(), rr_id).unwrap().unwrap().state, EffectState::Invalidated);
 }
 
-/// r1-4 (P1): an address round's push fails -> children invalidated (`parent_failed`);
+/// An address round's push fails -> children invalidated (`parent_failed`);
 /// owner retries the push -> retry handler re-proposes the invalidated replies,
 /// issue_comment, and reviewers_request under the retried push -> confirming
 /// the retried chain completes the round cleanly.
@@ -1726,9 +1726,9 @@ async fn r1_4_address_push_retry_reproposes_children_and_completes_round() {
     assert!(after.round.is_none(), "round must be cleared once retried push and replies confirm");
 }
 
-/// r1-4: replies, issue_comment, and reviewers_request hang directly off the push
+/// Replies, issue_comment, and reviewers_request hang directly off the push
 /// (not off each other), so a failed comment_reply leaves sibling replies,
-/// issue_comment, and reviewers_request standing (§25.9).
+/// issue_comment, and reviewers_request standing.
 #[tokio::test]
 async fn r1_4_failed_comment_reply_leaves_sibling_replies_standing() {
     let _hooks = scoped_build_hooks().await;
@@ -1811,7 +1811,7 @@ async fn r1_4_failed_comment_reply_leaves_sibling_replies_standing() {
     assert_eq!(cefx::get(c, rr).unwrap().unwrap().state, EffectState::Authorized, "reviewers_request must stay Authorized");
 }
 
-/// r1-5: retrying a push invalidated by `draft_changed` or `docket_closed`
+/// Retrying a push invalidated by `draft_changed` or `docket_closed`
 /// must be refused (those require a new proposal).
 #[tokio::test]
 async fn r1_5_retry_refuses_draft_changed_and_docket_closed_push() {
@@ -1847,7 +1847,7 @@ async fn r1_5_retry_refuses_draft_changed_and_docket_closed_push() {
     }
 }
 
-/// r1-5: retrying a failed push renders fresh `new` and `bundle` from `t.checked_head`
+/// Retrying a failed push renders fresh `new` and `bundle` from `t.checked_head`
 /// and `v2_built_bundle`, and reads the live remote lease via `ls-remote` through
 /// the publisher's hardened path (no `v2_retry_lease`).
 #[tokio::test]
@@ -1927,7 +1927,7 @@ async fn r1_5_retry_renders_fresh_head_bundle_and_live_ls_remote_lease() {
     }
 }
 
-/// r1-6 (P3): while the Build loop holds the per-docket lock, `build::on_effect`
+/// While the Build loop holds the per-docket lock, `build::on_effect`
 /// must not block the publisher's tick; it returns an error immediately so the
 /// effect stays unhandled and succeeds on the next pass once the lock is released.
 #[tokio::test]
@@ -1970,7 +1970,7 @@ async fn r1_6_hook_returns_busy_without_stalling_publisher_tick() {
     assert_eq!(get(&shared.lock(), &d).unwrap().unwrap().pushed_head.as_deref(), Some(tip.as_str()));
 }
 
-/// r1-7: `WH_GH` and `WH_GIT_BASE` must never be honored based on `is_test_hub()`;
+/// `WH_GH` and `WH_GIT_BASE` must never be honored based on `is_test_hub()`;
 /// `GhCredential::new()` reads `WH_GH` only when compiled with `--features faults`.
 #[tokio::test]
 async fn r1_7_publisher_env_overrides_require_faults_feature() {
@@ -1991,7 +1991,7 @@ async fn r1_7_publisher_env_overrides_require_faults_feature() {
     assert!(!pub_push.contains("is_test_hub"), "publisher/push.rs must gate WH_GIT_BASE on faults/test, not is_test_hub()");
 }
 
-/// r1-8: `wh build start` (both `POST /api/build/start` and `steps::start_from`)
+/// `wh build start` (both `POST /api/build/start` and `steps::start_from`)
 /// is refused on a linked hub (`execution.control` set) with
 /// "Build takes new work on the Studio".
 #[tokio::test]
@@ -2043,7 +2043,7 @@ async fn r1_8_build_start_refused_on_linked_hub() {
     assert!(body_str.contains("Build takes new work on the Studio"), "unexpected route body: {body_str}");
 }
 
-/// r1-nit1: `BuildRetryHandler` bumps the task revision so a concurrent Build
+/// `BuildRetryHandler` bumps the task revision so a concurrent Build
 /// loop step saving a stale Task snapshot cannot overwrite the retried chain pointers.
 #[tokio::test]
 async fn r1_nit1_stale_loop_save_does_not_overwrite_retried_chain() {
@@ -2083,7 +2083,7 @@ async fn r1_nit1_stale_loop_save_does_not_overwrite_retried_chain() {
     assert_eq!(after.extra["v2_open_chain"]["push"].as_str(), Some(v2_push.effect_id.hex().as_str()), "stale loop save must not overwrite retried chain pointers");
 }
 
-/// r1-nit2: waiting for a remote worker's check report times out and raises an
+/// Waiting for a remote worker's check report times out and raises an
 /// attention item without opening the gate.
 #[tokio::test]
 async fn r1_nit2_remote_check_report_timeout_raises_attention() {
@@ -2121,7 +2121,7 @@ async fn r1_nit2_remote_check_report_timeout_raises_attention() {
     assert_eq!(t.phase(), "verifying", "timed-out remote check must keep gate closed");
 }
 
-/// r1-nit3: embedded witnessed checks verify `HEAD == checked_head` before
+/// Embedded witnessed checks verify `HEAD == checked_head` before
 /// running, and refuse clearly if the workspace is on a different commit.
 #[tokio::test]
 async fn r1_nit3_embedded_checks_refuse_when_head_mismatches_checked_head() {
@@ -2208,7 +2208,7 @@ async fn r1_nit3_embedded_checks_refuse_when_head_mismatches_checked_head() {
     assert!(t.extra.get("verified_head").is_none(), "refused embedded check must not stamp verified_head");
 }
 
-/// r1-nit4: `on_effect` commits `v2_handled_effects` atomically with its docket
+/// `on_effect` commits `v2_handled_effects` atomically with its docket
 /// entries so a failure/crash before task persistence cannot leave duplicate entries on replay.
 #[tokio::test]
 async fn r1_nit4_on_effect_commits_entries_atomically_with_handled_set() {
@@ -2259,7 +2259,7 @@ async fn r1_nit4_on_effect_commits_entries_atomically_with_handled_set() {
     assert_eq!(entries.iter().filter(|e| e.kind == "link" && e.data["kind"] == "github-pr").count(), 1);
 }
 
-/// r1-nit6: the `plan` result marker matches `PLAN_READY` exactly (not a broad `PLAN` prefix).
+/// The `plan` result marker matches `PLAN_READY` exactly (not a broad `PLAN` prefix).
 #[tokio::test]
 async fn r1_nit6_plan_marker_requires_exact_plan_ready() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -2322,15 +2322,15 @@ async fn r1_nit6_plan_marker_requires_exact_plan_ready() {
     assert_eq!(t.plan_version, 1);
 }
 
-/// r2-3: after M4-G is merged, `server::router` builds cleanly with M4-G's
-/// effect/lineage routes and `build::register_hooks()` is idempotent (guarded
-/// under `scoped_retry_handler` per P8 so the global registry is restored on drop).
+/// `server::router` builds cleanly with the effect and lineage routes, and
+/// `build::register_hooks()` is idempotent (guarded under
+/// `scoped_retry_handler` so the global registry is restored on drop).
 #[tokio::test]
 async fn r2_3_router_builds_and_register_hooks_is_idempotent() {
     let (shared, _dir) = test_hub("r2-3");
     let _app = crate::server::router(shared);
 
-    // build::register_hooks() is public and idempotent for M4-G's register_effect_hooks.
+    // build::register_hooks() is public and idempotent for register_effect_hooks.
     let _g = cefx::guard_retry_registry().await;
     crate::build::register_hooks();
     crate::build::register_hooks();
@@ -2338,7 +2338,7 @@ async fn r2_3_router_builds_and_register_hooks_is_idempotent() {
     assert!(cefx::retry_handler("build").is_some());
 }
 
-/// r2-1 + r2-nit4: retrying a failed push returns immediately without running git
+/// Retrying a failed push returns immediately without running git
 /// under the hub lock (even when git/gh is trapped), recording a pending push retry
 /// that Build's async step processes outside any lock using stateless `ls-remote`
 /// without touching the publisher's bare clone.
@@ -2401,7 +2401,7 @@ async fn r2_1_push_retry_never_runs_git_under_hub_lock() {
     assert_eq!(v2_row.state, EffectState::Proposed);
 }
 
-// ===================== Round 3 review probes & regression tests =====================
+// ===================== More regression tests ========================================
 
 fn probe2_retry(shared: &Shared, old_id: EffectId) -> anyhow::Result<Option<EffectId>> {
     let h = cefx::retry_handler("build").expect("build retry handler registered");
@@ -2443,7 +2443,7 @@ async fn probe2_open_chain(shared: &Shared, repo: &TestRepo, tag: &str) -> (Stri
     (d, t, push, pr, rr, tip)
 }
 
-/// r2-2 (probe2_b3a): after discard, retrying the pr_create invalidated by
+/// After discard, retrying the pr_create invalidated by
 /// `docket_closed` must be refused.
 #[tokio::test]
 async fn probe2_b3_retry_of_docket_closed_pr_create_after_discard_is_refused() {
@@ -2462,7 +2462,7 @@ async fn probe2_b3_retry_of_docket_closed_pr_create_after_discard_is_refused() {
     assert!(res.is_err(), "retrying a pr_create of a discarded Build (docket_closed) must be refused");
 }
 
-/// r2-2 (probe2_b3b): a push that Failed before discard must still be refused on
+/// A push that Failed before discard must still be refused on
 /// retry after discard.
 #[tokio::test]
 async fn probe2_b3_retry_of_failed_push_after_discard_is_refused() {
@@ -2485,7 +2485,7 @@ async fn probe2_b3_retry_of_failed_push_after_discard_is_refused() {
     assert!(format!("{err:#}").contains("was discarded; start it again"), "unexpected refusal message: {err:#}");
 }
 
-/// r2-4 (probe2_b3c): pr_create already Sending when the owner discards; when it
+/// Pr_create already Sending when the owner discards; when it
 /// confirms, the owner gets an attention item and a `link` entry while the Build stays discarded.
 #[tokio::test]
 async fn probe2_b3_pr_confirmed_after_discard_mid_send_tells_owner() {
@@ -2511,7 +2511,7 @@ async fn probe2_b3_pr_confirmed_after_discard_mid_send_tells_owner() {
     assert!(mentions, "post-discard PR must write a link entry");
 }
 
-/// r2-5 (probe2_b4a): retrying a reply invalidated by `parent_failed` (its push
+/// Retrying a reply invalidated by `parent_failed` (its push
 /// failed) must be refused or stay under a push, never post free-standing.
 #[tokio::test]
 async fn probe2_b4_retry_of_parent_failed_reply_keeps_it_under_a_push() {
@@ -2568,7 +2568,7 @@ async fn probe2_b4_retry_of_parent_failed_reply_keeps_it_under_a_push() {
     }
 }
 
-/// r2-6 (probe2_b1): an owner-narrowed embedded grant (`projects: []`) survives
+/// An owner-narrowed embedded grant (`projects: []`) survives
 /// reboot without being re-widened to `["*"]`.
 #[test]
 fn probe2_b1_owner_narrowed_embedded_grant_is_not_rewidened_on_boot() {
@@ -2593,7 +2593,7 @@ fn probe2_b1_owner_narrowed_embedded_grant_is_not_rewidened_on_boot() {
     assert!(grant.projects.is_empty(), "an owner-narrowed embedded grant must survive a reboot");
 }
 
-/// r2-6 (probe2_b1r): a remote worker's grant is never touched by the embedded upgrade.
+/// A remote worker's grant is never touched by the embedded upgrade.
 #[test]
 fn probe2_b1_remote_worker_grant_untouched() {
     let (shared, _dir) = test_hub("p2-b1r");
@@ -2611,7 +2611,7 @@ fn probe2_b1_remote_worker_grant_untouched() {
     assert_eq!(g, old);
 }
 
-/// r2-7: a permanently Failed reply or issue_comment settles the round once push
+/// A permanently Failed reply or issue_comment settles the round once push
 /// and remaining siblings settle, while preserving its `effect-failed` attention.
 #[tokio::test]
 async fn r2_7_failed_reply_or_issue_comment_still_finishes_round_and_keeps_attention() {
@@ -2680,7 +2680,7 @@ async fn r2_7_failed_reply_or_issue_comment_still_finishes_round_and_keeps_atten
     assert!(core.build.attention.get(&d).is_some_and(|a| a.kind == "effect-failed"), "failed reply attention must stay visible after round finishes");
 }
 
-/// r2-8: `discard` stops and reports an error if effect invalidation fails
+/// `discard` stops and reports an error if effect invalidation fails
 /// (leaving Build non-discarded), and invalidates all pending Build effects across
 /// pagination past 200 rows.
 #[tokio::test]
@@ -2740,7 +2740,7 @@ async fn r2_8_discard_stops_on_invalidation_error_and_pages_all_effects() {
     assert_eq!(still_open, 0, "discard must page through all effects and invalidate every one past 200");
 }
 
-/// r2-nit2: `build::save` compares chain versions so a newer chain proposed by
+/// `build::save` compares chain versions so a newer chain proposed by
 /// a Build step (v3) is never overwritten by an older retry's chain (v2) when
 /// `db_rev > my_rev`.
 #[test]
@@ -2777,7 +2777,7 @@ fn r2_nit2_save_keeps_newer_step_chain_over_older_retry() {
     assert_eq!(after.extra["v2_open_chain"]["push"].as_str(), Some(v3_push.hex().as_str()));
 }
 
-/// r2-nit3: `step_planning` checks exact `PLAN_READY` BEFORE recording `v2_plan_ver`,
+/// `step_planning` checks exact `PLAN_READY` BEFORE recording `v2_plan_ver`,
 /// and raises an attention item on a near-miss marker like `PLAN_READY: done` so it
 /// does not stall silently.
 #[tokio::test]
@@ -2819,7 +2819,7 @@ async fn r2_nit3_plan_near_miss_marker_raises_attention_without_advancing_plan_v
     assert_eq!(t.phase(), "planning");
 }
 
-/// r3-1: A Build unit test with no test login seam and no `WH_GH` stand-in must
+/// A Build unit test with no test login seam and no `WH_GH` stand-in must
 /// panic loudly instead of invoking the real `gh` binary or calling GitHub.
 #[tokio::test]
 #[should_panic(expected = "WH_GH")]
@@ -2831,7 +2831,7 @@ async fn r3_1_no_login_seam_panics_instead_of_calling_gh() {
     let _ = super::github_login(&shared).await;
 }
 
-/// r3-2: A `pr_create` or `push` resolved as confirmed without a receipt after
+/// A `pr_create` or `push` resolved as confirmed without a receipt after
 /// discard must still fall back to payload fields, raise attention, and write a
 /// `link` entry (once even if the hook is re-driven), without resurrecting Build.
 #[tokio::test]
@@ -2882,7 +2882,7 @@ async fn r3_2_receiptless_confirmed_after_discard_raises_attention_and_link() {
     assert!(att2.as_ref().is_some_and(|a| a.kind == "effect-after-discard" && a.text.contains(t2.branch.as_deref().unwrap())), "receipt-less push attention: {att2:?}");
 }
 
-/// r3-3: A failing deferred `ls-remote` must:
+/// A failing deferred `ls-remote` must:
 /// 1. back off (recording last_attempt_ms and doubling next_attempt_ms up to a cap)
 ///    instead of re-running on every step;
 /// 2. not short-circuit `v2::step` so owner answers (e.g. Discard) still run;
@@ -2980,7 +2980,7 @@ async fn r3_3_deferred_ls_remote_backoff_nonblocking_and_local_error_clears() {
     assert!(att.as_ref().is_some_and(|a| a.kind == "effect-failed" && a.text.to_ascii_lowercase().contains("retry")), "local/auth error must raise retry attention: {att:?}");
 }
 
-/// r3-nit1: `process_pending_push_retry_with_env` must check that the chain still
+/// `process_pending_push_retry_with_env` must check that the chain still
 /// points at `old` AND that `old` is still Failed/Invalidated BEFORE proposing `v<n+1>`.
 #[tokio::test]
 async fn r3_nit1_deferred_push_retry_skips_propose_if_chain_or_old_state_moved() {
@@ -3017,7 +3017,7 @@ async fn r3_nit1_deferred_push_retry_skips_propose_if_chain_or_old_state_moved()
     assert_eq!(v2_count2, 0, "no orphan v2 effect may be proposed when old push confirmed");
 }
 
-/// r3-nit2: `process_pending_push_retry_with_env` must update the live DB task with
+/// `process_pending_push_retry_with_env` must update the live DB task with
 /// a `v2_task_rev` CAS check instead of blindly overwriting concurrent task edits.
 #[tokio::test]
 async fn r3_nit2_deferred_push_retry_merges_latest_task_with_cas() {
@@ -3043,7 +3043,7 @@ async fn r3_nit2_deferred_push_retry_merges_latest_task_with_cas() {
     assert!(after.outbox.contains(&"concurrent-note".to_string()), "deferred push retry must not clobber concurrent task updates: {:?}", after.outbox);
 }
 
-/// r3-nit3: Retrying a Build push through `apply_owner_command` returns `proposed: None`
+/// Retrying a Build push through `apply_owner_command` returns `proposed: None`
 /// (not the old effect ID) and states in the reply that clients should re-read.
 #[tokio::test]
 async fn r3_nit3_push_retry_returns_none_proposed_and_queued_reply() {
@@ -3068,7 +3068,7 @@ async fn r3_nit3_push_retry_returns_none_proposed_and_queued_reply() {
     assert!(body["message"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("re-read")), "reply should tell clients to re-read: {body}");
 }
 
-/// r3-nit4: `v2::discard` writes `state = "discarded"` in the same transaction as
+/// `v2::discard` writes `state = "discarded"` in the same transaction as
 /// invalidating pending effects, so a retry right after `discard` (before any
 /// outer `save`) is immediately refused and cannot propose an untracked v2.
 #[tokio::test]
@@ -3089,7 +3089,7 @@ async fn r3_nit4_discard_writes_discarded_in_same_tx_as_invalidation() {
     assert!(format!("{err:#}").contains("was discarded"), "unexpected error: {err:#}");
 }
 
-/// V22: Where Build inserts a new v2 Build or starts a new v2 round, `role::intake`
+/// Where Build inserts a new v2 Build or starts a new v2 round, `role::intake`
 /// (the `execution.control` check) must be read under the hub lock in the same
 /// critical section as the insert, so a concurrent control change cannot slip in.
 #[tokio::test]
@@ -3181,7 +3181,7 @@ fn r4_transient_env() -> crate::control::publisher::push::GitEnv {
     }
 }
 
-/// r4-3: Transient deferred `ls-remote` failure must return the same attention text
+/// Transient deferred `ls-remote` failure must return the same attention text
 /// on the failing tick and subsequent waiting ticks so the watch loop does not flip
 /// and append duplicate `build-attention` entries every backoff cycle.
 #[tokio::test]
@@ -3204,7 +3204,7 @@ async fn r4_3_backoff_attention_text_stable_across_failing_and_waiting_ticks() {
     assert_eq!(failing, waiting, "attention must stay identical across failing and waiting ticks");
 }
 
-/// r4-4: After an auth/local error drops `v2_pending_push_retry`, the sticky
+/// After an auth/local error drops `v2_pending_push_retry`, the sticky
 /// `v2_push_retry_stopped` attention must survive subsequent ticks (so `watch.rs`
 /// does not clear it) until the owner retries or resolves the push.
 #[tokio::test]
@@ -3257,7 +3257,7 @@ async fn r4_4_stopped_push_retry_attention_survives_next_tick_and_clears_on_retr
     assert_eq!(tick_after, None, "no stale stopped attention after push confirms");
 }
 
-/// r4-nit1: GitHub "Repository not found" / "does not appear to be a git repository
+/// GitHub "Repository not found" / "does not appear to be a git repository
 /// ... correct access rights" is classified as an access/local error and drops the
 /// deferred push retry marker instead of backing off forever.
 #[tokio::test]
@@ -3280,7 +3280,7 @@ async fn r4_nit1_repo_not_found_is_access_error_and_drops_marker() {
     assert!(get(&shared.lock(), &d).unwrap().unwrap().extra.contains_key("v2_push_retry_stopped"));
 }
 
-/// r4-nit2: `review::github::gh()` (via `gh_run`) must panic in unit tests without
+/// `review::github::gh()` (via `gh_run`) must panic in unit tests without
 /// a `WH_GH` test stand-in, not just `login()`.
 #[tokio::test]
 #[should_panic(expected = "WH_GH")]
@@ -3290,7 +3290,7 @@ async fn r4_nit2_gh_run_panics_without_standin() {
     let _ = crate::review::github::gh(&["api", "user"], None).await;
 }
 
-/// r4-nit4: `invalidate_all_and_discard` must persist the reloaded DB task row
+/// `invalidate_all_and_discard` must persist the reloaded DB task row
 /// (preserving concurrent updates such as `outbox` or `v2_handled_effects`), not
 /// overwrite it with the caller's stale snapshot.
 #[tokio::test]
@@ -3318,7 +3318,7 @@ async fn r4_nit4_invalidate_all_and_discard_preserves_reloaded_db_row() {
     assert!(stale.outbox.contains(&"concurrent-before-discard".to_string()), "caller task should sync with reloaded row");
 }
 
-/// r4-nit3: `steps::start_from` opens a new GitHub-issue docket and queues the
+/// `steps::start_from` opens a new GitHub-issue docket and queues the
 /// Build inside a single `shared.lock()` critical section (checking `role::intake`
 /// once under that lock, never dropping the lock between `open` and `save`).
 #[tokio::test]
@@ -3356,7 +3356,7 @@ async fn r4_nit3_start_from_github_opens_and_queues_in_one_lock_section() {
     assert!(!start_fn.contains("};\n    let mut core = shared.lock();\n    insert_queued_build_locked"), "start_from must open and queue in one lock section");
 }
 
-/// r5-2: Authorizing a Build's push via the Effects API must close the docket's
+/// Authorizing a Build's push via the Effects API must close the docket's
 /// open-gate ask (marking it `answered`, attributed to the effect command without
 /// inventing a reply), transition the Build cleanly to `open` when push/pr confirm,
 /// and treat any late answer to the ask as a no-op with a clear note and no second push.
@@ -3488,7 +3488,7 @@ async fn r5_2_authorizing_push_via_effects_api_settles_open_ask_and_ignores_late
     let _ = &mut t;
 }
 
-/// r5-nit1: `pending_push_retry_attention` only returns `v2_push_retry_stopped` while
+/// `pending_push_retry_attention` only returns `v2_push_retry_stopped` while
 /// its `effect` is still the current open or address chain's push.
 #[tokio::test]
 async fn r5_nit1_stopped_attention_scoped_to_current_chain_push() {
@@ -3513,7 +3513,7 @@ async fn r5_nit1_stopped_attention_scoped_to_current_chain_push() {
     assert!(befx::pending_push_retry_attention(&row).is_none(), "stopped attention must not show once chain moved to a new push");
 }
 
-/// r5-nit2: A stale watch-loop `save()` must not resurrect `v2_push_retry_stopped`
+/// A stale watch-loop `save()` must not resurrect `v2_push_retry_stopped`
 /// after the DB row cleared it (e.g. when the push was resolved/confirmed).
 #[tokio::test]
 async fn r5_nit2_stale_watch_save_does_not_resurrect_stopped_marker() {
@@ -3555,7 +3555,7 @@ async fn r5_nit2_stale_watch_save_does_not_resurrect_stopped_marker() {
     assert!(!row.extra.contains_key("v2_push_retry_stopped"), "stale watch save must not resurrect v2_push_retry_stopped");
 }
 
-/// r5-nit3: If `process_pending_push_retry` fails with a new error while a valid
+/// If `process_pending_push_retry` fails with a new error while a valid
 /// `v2_pending_push_retry` still holds an older `last_error`, `v2::step`'s Err arm
 /// must show the new error, not the stale `last_error`.
 #[tokio::test]
@@ -3584,7 +3584,7 @@ async fn r5_nit3_step_err_shows_new_error_not_stale_last_error() {
     assert!(att.text.contains("NEW COMMIT FAILURE"), "must show the new error: {}", att.text);
 }
 
-/// r5-nit4: Stopping a deferred push retry on a local/access error must write
+/// Stopping a deferred push retry on a local/access error must write
 /// exactly ONE `build-attention` record entry (not one in `drop_pending_push_retry`
 /// plus a second in the watch loop).
 #[tokio::test]
@@ -3630,7 +3630,7 @@ async fn r5_nit4_stopped_push_retry_writes_one_attention_entry() {
     assert_eq!(count, 1, "stopping push retry must write exactly one build-attention entry, got {count}");
 }
 
-/// r5-nit5: Real transient remote (`http://127.0.0.1:1`) keeps backoff attention
+/// Real transient remote (`http://127.0.0.1:1`) keeps backoff attention
 /// text identical across failing tick, waiting tick, and restart without another attempt.
 #[tokio::test]
 async fn r5_nit5_transient_backoff_text_stable_and_survives_restart() {

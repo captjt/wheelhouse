@@ -1,5 +1,4 @@
-//! T10 on stand-ins (docs/fleet-v2.md §9.6, §10.7, §14.2; WH-FLEET T10):
-//! M2-A's two-hub harness, a run pinned to mbp, and a stand-in agent in its
+//! T10 on stand-ins: the two-hub harness, a run pinned to mbp, and a stand-in agent in its
 //! pane that runs the real `wh` CLI as its own children, the way an agent's
 //! tool does. It reads its brief and memory, sends a message and answers
 //! one, attaches a binary and an image against a reference, runs its
@@ -104,7 +103,7 @@ pub(crate) fn sha(b: &[u8]) -> String {
 }
 
 /// A repo whose origin is acme/api: what the run's folder's memories are
-/// (its worker reads it, M2-C r1, S4).
+/// (its worker reads it).
 pub(crate) fn git_repo(dir: &Path) {
     for args in [
         vec!["init", "-q"],
@@ -313,7 +312,7 @@ async fn t10_wh_from_a_remote_runs_pane_reads_writes_and_shares_on_the_studio() 
 /// own first prompt isn't noted twice), its turn. The remote block never
 /// enters the Studio's tracker, and mbp's hub makes no docket for it. A
 /// `/clear` (another session in the pane) ends the attempt, `new_session`,
-/// as it ends a local one (B3), and its token dies with it.
+/// as it ends a local one, and its token dies with it.
 #[tokio::test]
 async fn t10_hooks_from_a_remote_pane_write_what_a_local_panes_do() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -352,7 +351,7 @@ async fn t10_hooks_from_a_remote_pane_write_what_a_local_panes_do() {
     assert_eq!((turn.data["state"].as_str(), turn.data["block"].as_str(), turn.actor.typ.as_str()), (Some("done"), Some(block.as_str()), "hub"));
     assert!(turn.data["summary"].as_str().is_some_and(|s| s.starts_with("Done")), "{}", turn.data);
     assert!(e.len() > before);
-    // The Studio's view of the binding, and no tracker entry for its block (B6).
+    // The Studio's view of the binding, and no tracker entry for its block.
     let binding = bound(&a, run).binding_id;
     let view = a.shared.lock().live.get(binding).unwrap();
     assert_eq!((view.session.as_deref(), view.state.as_deref()), (Some("s-1"), Some("idle")));
@@ -385,7 +384,7 @@ async fn t10_hooks_from_a_remote_pane_write_what_a_local_panes_do() {
     assert_eq!(refused.code, ErrorCode::Unauthenticated, "its token died with it: {}", refused.message);
 }
 
-/// The peer-pid check (the lead's M1 decision) and the token's scope: a
+/// The peer-pid check and the token's scope: a
 /// local process that isn't in the run's pane can't use its token through
 /// the worker; a pane with another run's token is refused; a token is
 /// claimed once and kept only as its hash; a docket in a body is ignored;
@@ -453,7 +452,7 @@ async fn t10_only_the_runs_own_pane_and_token_reach_the_studio() {
     let res = client.get(format!("{}/agent/v1/brief", a.url())).send().await.unwrap();
     assert_eq!(res.status(), 401, "no token, no brief");
     let res = client.get(format!("{}/agent/v1/brief", a.url())).bearer_auth(token.trim()).send().await.unwrap();
-    assert_eq!(res.status(), 401, "a host worker's run's token alone, without its worker, is refused (B1)");
+    assert_eq!(res.status(), 401, "a host worker's run's token alone, without its worker, is refused");
 
     // Renewed while its binding lives; expired; dead with a new generation.
     let c = || a.shared.lock();

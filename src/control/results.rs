@@ -1,12 +1,12 @@
-//! Control-plane result admission and §27.3 outcome rules
-//! (docs/fleet-v2.md §26.6, §27.3, §29.4, M4r1-S16).
+//! Control-plane result admission and the outcome rule for roles with
+//! required results.
 //!
 //! - [`admit`] handles `EventBody::ResultReady` inside `admit::batch`'s
 //!   transaction, checking every blob's presence, digest and byte count,
 //!   refusing a conflicting resend of the same version (`result_conflict`),
 //!   and storing `admitted` only while the attempt is its run's current one
 //!   and not `Ended` (`late` otherwise).
-//! - [`resolve_outcome`] implements §27.3 for both A19 (remote) and A19t
+//! - [`resolve_outcome`] implements it for both A19 (remote) and A19t
 //!   (embedded): a role with required results ends `completed` iff every
 //!   required result has an admitted version for the attempt, and `exited`
 //!   with `result_missing` otherwise.
@@ -38,17 +38,17 @@ pub struct ResultRow {
     pub at: String,
 }
 
-/// Extract `policy.inputs` (`Vec<InputRef>`) from `exec_runs.policy` (§26.3).
+/// Extract `policy.inputs` (`Vec<InputRef>`) from `exec_runs.policy`.
 pub fn policy_inputs(policy: &Policy) -> Vec<InputRef> {
     policy.rest.get("inputs").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
 
-/// Extract `policy.results` (`Vec<ResultSpec>`) from `exec_runs.policy` (§26.6).
+/// Extract `policy.results` (`Vec<ResultSpec>`) from `exec_runs.policy`.
 pub fn policy_results(policy: &Policy) -> Vec<ResultSpec> {
     policy.rest.get("results").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
 
-/// Extract `policy.features` (`BTreeSet<String>`) from `exec_runs.policy` (§26.2).
+/// Extract `policy.features` (`BTreeSet<String>`) from `exec_runs.policy`.
 pub fn policy_features(policy: &Policy) -> BTreeSet<String> {
     policy.rest.get("features").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
@@ -58,7 +58,7 @@ pub fn required_results(run: &RunRow) -> Vec<ResultSpec> {
     policy_results(&run.policy()).into_iter().filter(|r| r.required).collect()
 }
 
-/// Whether `run`'s policy names at least one required result (§27.3).
+/// Whether `run`'s policy names at least one required result.
 pub fn has_required_results(run: &RunRow) -> bool {
     policy_results(&run.policy()).iter().any(|r| r.required)
 }
@@ -83,7 +83,7 @@ pub fn all_required_admitted(c: &Connection, run: &RunRow, attempt: AttemptRef) 
     Ok(true)
 }
 
-/// §27.3 outcome rule for A19 (remote) and A19t (embedded):
+/// The outcome rule for A19 (remote) and A19t (embedded):
 /// - `Canceled`, `Failed`, and `NotStarted` are untouched.
 /// - A role with no required result is never `Completed` (stays `Exited`).
 /// - A role with required results ends `Completed` when every required result
@@ -99,7 +99,7 @@ pub fn resolve_outcome(c: &Connection, run: &RunRow, attempt: AttemptRef, raw_ou
     if all_required_admitted(c, run, attempt)? { Ok((Outcome::Completed, raw_reason)) } else { Ok((Outcome::Exited, ReasonCode::ResultMissing)) }
 }
 
-/// Admit `EventBody::ResultReady` inside `admit::batch`'s transaction (§26.6, M4r1-S16).
+/// Admit `EventBody::ResultReady` inside `admit::batch`'s transaction.
 #[allow(clippy::too_many_arguments)]
 pub fn admit(
     tx: &mut Tx<'_>,
@@ -123,7 +123,7 @@ pub fn admit(
         return Ok((Disposition::Refused, Some(ReasonCode::InvalidInput)));
     }
     // Every blob named by `files` (and `bundle`) must be present with matching byte length.
-    // Digests are already the verified keys of `blobs`, so never hash again inside the tx (r1-SF4).
+    // Digests are already the verified keys of `blobs`, so never hash again inside the tx.
     for f in files {
         let Some(size) = c.query_row("SELECT size FROM blobs WHERE digest = ?1", [f.digest.hex()], |r| r.get::<_, i64>(0)).optional()? else {
             return Ok((Disposition::Refused, Some(ReasonCode::Other)));
@@ -162,10 +162,10 @@ pub fn admit(
         return Ok((Disposition::Refused, Some(ReasonCode::ResultConflict)));
     }
 
-    // §29.4 kill point: before committing the result row.
+    // Kill point: before committing the result row.
     crate::fault::point("results.admit");
 
-    // Current attempt and not Ended -> admitted; otherwise late (M4r1-S16, §4.4).
+    // Current attempt and not Ended -> admitted; otherwise late.
     let is_admitted = run.current_n == Some(attempt.n) && a.phase != AttemptPhase::Ended;
     let disp_str = if is_admitted { "admitted" } else { "late" };
     c.execute(

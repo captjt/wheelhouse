@@ -1,5 +1,5 @@
 {
-  "about": "M3: rotating the laptop's key by invite (§19.4), round 3. The invite names the live worker mbp; wh worker rotate writes worker.seed.next and worker.enroll.next, then proves continuity with the old key; the control plane swaps the key, raises the enrollment, records both keys in exec_worker_keys, moves the old enrollment's pending Activate to the new one, and moves every live attempt to the new enrollment, the one with nothing unacked included (r2-N1). An Ended signed by the old key before the rotation and resent afterwards is admitted (its receipt names enrollment 1); the other attempt ends later, signed by the new key at enrollment 2, and is admitted too. A replay of the same Enroll gets the same Enrolled. The embedded worker's rekey raises its enrollment the same way.",
+  "about": "M3: rotating the laptop's key by invite. The invite names the live worker mbp; wh worker rotate writes worker.seed.next and worker.enroll.next, then proves continuity with the old key; the control plane swaps the key, raises the enrollment, records both keys in exec_worker_keys, moves the old enrollment's pending Activate to the new one, and moves every live attempt to the new enrollment, the one with nothing unacked included. An Ended signed by the old key before the rotation and resent afterwards is admitted (its receipt names enrollment 1); the other attempt ends later, signed by the new key at enrollment 2, and is admitted too. A replay of the same Enroll gets the same Enrolled. The embedded worker's rekey raises its enrollment the same way.",
   "keys": {
     "old": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
     "new": "ed25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5",
@@ -53,7 +53,7 @@
       "rotates": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
       "used_at": null
     },
-    "note": "An old rotation invite that expired unused is marked dead first, so it never blocks this one (M3r1-S11)."
+    "note": "An old rotation invite that expired unused is marked dead first, so it never blocks this one."
   },
   "worker_before_sending": {
     "files": [
@@ -61,7 +61,7 @@
       "worker.seed.next (the new key, 0600)",
       "worker.enroll.next (the Enroll below, code included, 0600)"
     ],
-    "note": "M3r1-S10a, r2-call5: both written before the Enroll leaves."
+    "note": "Both written before the Enroll leaves."
   },
   "enroll": {
     "prior_signed_lines": "wh-rotate/v1\nc9f0f895fb98ab9159f51fd0297e236d\na3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\n1\ned25519:174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5\nb5ea7321e31bb37f70d6883b81bb32a5e14628c33a45864b02641cc25e3ed829",
@@ -156,7 +156,7 @@
       "run_id": "4807490032634aa8bd19a8b06c2a2c2a",
       "n": 1
     },
-    "note": "Moved, not copied: the same command_id, the new enrollment's first cmd_seq (V14c starts it at 1). Commands for Ended attempts are voided (M3r1-S10b, S10c)."
+    "note": "Moved, not copied: the same command_id, the new enrollment's first cmd_seq (a rotation starts it at 1). Commands for Ended attempts are voided."
   },
   "exec_attempts": [
     {
@@ -185,7 +185,7 @@
         "quality": "unknown",
         "reason": "unreconciled"
       },
-      "why": "nothing unacked: it moves anyway, as every live attempt does (r2-N1)"
+      "why": "nothing unacked: it moves anyway, as every live attempt does"
     }
   ],
   "exec_audit": [
@@ -228,7 +228,7 @@
     }
   },
   "new_key_receipt": {
-    "about": "S-62/r1 had nothing unacked at the rotation and ends after it; its receipt is signed by the new key and names enrollment 2 (r2-N1).",
+    "about": "S-62/r1 had nothing unacked at the rotation and ends after it; its receipt is signed by the new key and names enrollment 2.",
     "envelope": {
       "payloadType": "application/vnd.wheelhouse.receipt+json",
       "payload": "eyJ2IjoxLCJjbGFzcyI6IndvcmtlciIsImNvbnRyb2wiOiJjOWYwZjg5NWZiOThhYjkxNTlmNTFmZDAyOTdlMjM2ZCIsIndvcmtlciI6ImEzYzVlN2Y5YjFkM2Y1YTdjOWUxYjNkNWY3YTljMWUzIiwiZW5yb2xsbWVudCI6MiwiYm9vdCI6IjdkODhmYTJjYTk3OTNiNTliMjIwODEzZmU0YzI3NDc1IiwiYXR0ZW1wdCI6eyJydW4iOiI0MTQ2Mjg4NjA5OTA2MDYxOGNhODAyM2ZmZTllMjRlZSIsIm4iOjF9LCJiaW5kaW5nIjpbImUxMWFmZDhjYWU4NDlhYzY2MWM0NzBlYWZlM2VjMjc4IiwxXSwib3V0Y29tZSI6ImV4aXRlZCIsInJlYXNvbiI6ImFnZW50X2V4aXRlZCIsImV4aXQiOjAsImV2ZW50c190aHJvdWdoIjozMSwid29ya3NwYWNlIjoicmVsZWFzZWQiLCJhdCI6IjIwMjYtMTItMTNUMTA6MjA6MDAuMDAwWiJ9",
@@ -278,10 +278,10 @@
         "signature": "3fd4yevJk0uhWhX6LSMxfSsQll3f24ILTrisfNVD+l0PlHqlflpCRhtveo2oi+XIMCiXbJKJs0/dWg6oF8FcDw=="
       }
     },
-    "note": "Same enrollment (2), same signature: nothing changes (M3r1-S10a)."
+    "note": "Same enrollment (2), same signature: nothing changes."
   },
   "boot_with_next": {
-    "about": "If mbp crashed before renaming worker.seed.next, at boot it sends worker.enroll.next again: the same Enroll (r2-call5). It never registers with the next key first.",
+    "about": "If mbp crashed before renaming worker.seed.next, at boot it sends worker.enroll.next again: the same Enroll. It never registers with the next key first.",
     "answers": [
       {
         "answer": "the same Enrolled (the replay above)",
@@ -302,7 +302,7 @@
     ]
   },
   "embedded_rekey": {
-    "about": "wh worker leave --new-key on the Studio: embedded::rekeyed applies it like a rotation, with no invite (r2-N1).",
+    "about": "wh worker leave --new-key on the Studio: embedded::rekeyed applies it like a rotation, with no invite.",
     "exec_workers": {
       "before": {
         "worker_id": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
@@ -379,6 +379,6 @@
     }
   ],
   "quarantined": {
-    "about": "A quarantined worker (a cloned key) may rotate, and stays quarantined until the owner revokes it: rotation is never a remedy for a clone (M3r1-S10)."
+    "about": "A quarantined worker (a cloned key) may rotate, and stays quarantined until the owner revokes it: rotation is never a remedy for a clone."
   }
 }

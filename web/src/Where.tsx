@@ -1,4 +1,4 @@
-// Where a new run starts (docs/fleet-v2.md §18.5, §24.1, §24.2):
+// Where a new run starts:
 // folder (this Mac only) or Git repo (`repo` and `head`), placement targets
 // (Auto, This Mac, each worker with reachable and used/total, each pool),
 // `requires`, priority, and the debounced 300 ms placement preview. On a
@@ -40,7 +40,7 @@ function pendingHost(id: string): HostInfo {
   return { id, kind: kind === "rex" ? "rex" : "herdr", name: name || id, title: name || id, state: "checking", ready: false, note: "checking" };
 }
 
-/** Preview debounce delay (§24.1). */
+/** Preview debounce delay. */
 export const PREVIEW_DEBOUNCE_MS = 300;
 
 /** The folders used last on each host, kept in this browser. */
@@ -125,7 +125,7 @@ export function WherePicker(p: {
     };
   }, []);
 
-  // Load placement targets from GET /api/v1/placement/targets (§24.1).
+  // Load placement targets from GET /api/v1/placement/targets.
   useEffect(() => {
     let live = true;
     loadedDefault.current = false;
@@ -144,7 +144,7 @@ export function WherePicker(p: {
     };
   }, [p.docket]);
 
-  // Build the preview spec and debounce POST /api/v1/placement/preview by 300 ms (§24.1).
+  // Build the preview spec and debounce POST /api/v1/placement/preview by 300 ms.
   const spec = useMemo(
     () => buildRawRunSpec({ docket: p.docket, app: p.app, prompt: p.prompt, title: p.title, where: p.value }),
     [p.docket, p.app, p.prompt, p.title, p.value],

@@ -1,6 +1,5 @@
-//! The tracker and runs (docs/fleet-v2.md §7.2, §7.3; B1, B2, B3, N7, N9,
-//! N10, S7, A29, A32): each row of §7.3's table ends the attempt in the
-//! release's own commit, with its outcome and reason.
+//! The tracker and runs (A29, A32): each way a run's pane leaves its docket
+//! ends the attempt in the release's own commit, with its outcome and reason.
 
 use super::*;
 use crate::control::admit::tests as at;
@@ -25,7 +24,7 @@ pub(super) fn followed(core: &mut Core) {
     core.mirror.set_link(crate::runtime::Kind::Rex, true, None, true);
 }
 
-/// The embedded worker's key signs receipts on this thread (M1-C's
+/// The embedded worker's key signs receipts on this thread (its
 /// `ReceiptSigner`), as `worker::boot` installs it in `wh serve`.
 pub(super) fn signing() {
     TEST_RECEIPTS.with(|s| *s.borrow_mut() = Some(crate::worker::ReceiptSigner::new(at::worker_key())));
@@ -54,7 +53,7 @@ fn join_run(core: &Core, block: &str) -> (cs::RunRow, cs::AttemptRow, cs::Bindin
     (run, a, b)
 }
 
-/// B1, §7.3 row 1, T05's `tracker.release`: the pane closed, and once its
+/// T05's `tracker.release`: the pane closed, and once its
 /// grace is over the tracker's release ends the attempt in the same
 /// commit: the `release` with the run's fields, `run ended` naming an
 /// `observed_exit` receipt the worker's key signed, the status, and
@@ -94,7 +93,7 @@ fn a_closed_panes_release_ends_its_attempt_once() {
     assert_eq!(e[before].1, json!({ "reason": "pane closed", "block": "block:91", "run": acc.run.hex(), "attempt": 1 }));
     assert_eq!(e[before + 1].1["event"], "ended");
     assert_eq!(core.store.state(&acc.docket).unwrap().unwrap().status, "done");
-    // Settle for the worker (B1).
+    // Settle for the worker.
     let settle = at::commands(&core).into_iter().find_map(|c| match c.body {
         Command::Settle(x) => Some(x),
         _ => None,
@@ -109,7 +108,7 @@ fn a_closed_panes_release_ends_its_attempt_once() {
     assert!(core.verify(&acc.docket).unwrap().ok);
 }
 
-/// B3, §7.3: `/clear` (a new session on a docket with work on it) ends the
+/// `/clear` (a new session on a docket with work on it) ends the
 /// attempt with `new_session` in the release's commit, and the pane moves
 /// to a docket of its own as today.
 #[test]
@@ -131,7 +130,7 @@ fn clear_ends_the_attempt_and_the_pane_moves_as_today() {
     assert!(binding_of(&core, "block:92").is_none(), "the pane is unmanaged now");
 }
 
-/// A29, B3: a resume of the binding's own session keeps the attempt and
+/// A29: a resume of the binding's own session keeps the attempt and
 /// raises its generation; a resume of another session on the same docket
 /// ends it (`new_session`), and the pane stays there, unmanaged.
 #[test]
@@ -158,7 +157,7 @@ fn a_resume_keeps_its_own_session_and_ends_for_another() {
     assert_eq!(core.agents.by_block["block:93"].session.as_deref(), Some("s-0"));
 }
 
-/// §7.3: a `/clear` on a fresh docket re-claims it without a release
+/// A `/clear` on a fresh docket re-claims it without a release
 /// today; for a run's pane, the attempt ends there too (`new_session`).
 /// A32: `wh join` attaches a run born Running, and the pane's empty
 /// docket of its own is dropped, as today.
@@ -185,8 +184,8 @@ fn a_fresh_clear_ends_a_join_run_and_the_pane_stays() {
     assert_eq!(core.store.state(&d).unwrap().unwrap().session.as_deref(), Some("s-2"));
 }
 
-/// B3, §7.2: `wh leave` ends a managed attempt (`exited`, `left`) in the
-/// release's commit; the pane gets a docket of its own as today. S7: run
+/// `wh leave` ends a managed attempt (`exited`, `left`) in the
+/// release's commit; the pane gets a docket of its own as today. Run
 /// milestones aren't work, so an empty pane docket is still dropped once
 /// its last agent leaves.
 #[test]
@@ -212,7 +211,7 @@ fn leave_ends_the_attempt_and_an_empty_pane_docket_still_drops() {
     assert_eq!(core.store.state(&p).unwrap().unwrap().status, "dropped");
 }
 
-/// B3, §7.2: a second `wh join` ends the old join run (`exited`,
+/// A second `wh join` ends the old join run (`exited`,
 /// `joined_elsewhere`) in the join's own commit, and the new docket gets
 /// its own join run.
 #[test]
@@ -239,7 +238,7 @@ fn a_second_join_ends_the_old_join_run() {
     assert_eq!(cs::runs_on(core.store.conn(), &d2).unwrap().len(), 1);
 }
 
-/// §7.2: a pane a dispatched run holds is refused (`binding_managed`):
+/// A pane a dispatched run holds is refused (`binding_managed`):
 /// nothing is written, and the pane stays on its run's docket.
 #[test]
 fn a_dispatched_runs_pane_isnt_joined_elsewhere() {
@@ -255,8 +254,8 @@ fn a_dispatched_runs_pane_isnt_joined_elsewhere() {
     assert_eq!(docket_of(&core, "block:98").as_deref(), Some(acc.docket.as_str()));
 }
 
-/// N7: a Herdr terminal's join stays on the legacy path, with no run;
-/// §7.2: `wh join` never creates a pane.
+/// A Herdr terminal's join stays on the legacy path, with no run;
+/// `wh join` never creates a pane.
 #[test]
 fn a_herdr_join_makes_no_run() {
     let mut core = at::core();
@@ -274,7 +273,7 @@ fn a_herdr_join_makes_no_run() {
     assert!(cs::runs_on(core.store.conn(), &d).unwrap().is_empty());
 }
 
-/// B2, §7.3's last bullet: a `SessionStart` and a `UserPromptSubmit` sent
+/// A `SessionStart` and a `UserPromptSubmit` sent
 /// before `Started` is admitted leave one docket: a pane with a pending
 /// binding never gets one of its own, nor does the follower adopt it; the
 /// admission tracks it on its run's docket.
@@ -307,7 +306,7 @@ fn dockets(core: &Core) -> usize {
     core.store.states().unwrap().len()
 }
 
-/// N10: the agent's exec failed after its admission: the tracker lets the
+/// The agent's exec failed after its admission: the tracker lets the
 /// pane go and ends the attempt (`failed`, `exec_failed`) in one commit.
 #[test]
 fn an_exec_failure_ends_the_attempt_failed() {
@@ -319,7 +318,7 @@ fn an_exec_failure_ends_the_attempt_failed() {
     assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().outcome, Some(Outcome::Failed));
 }
 
-/// B1, §7.3's `agents::settle` row: the pen came back and the pane's agent
+/// `agents::settle`: the pen came back and the pane's agent
 /// left meanwhile, untracked here: its release ends the attempt.
 #[test]
 fn settle_ends_the_attempt_of_a_pane_that_left_meanwhile() {
@@ -380,10 +379,10 @@ fn role(kind: crate::execution::spec::RoleKind, instance: &str, label: &str) -> 
     crate::execution::spec::RoleSpec { kind, instance: Some(instance.into()), label: Some(label.into()), round: None }
 }
 
-/// S2, §7.2: Review's reviewer and checker panes are claimed once each,
+/// Review's reviewer and checker panes are claimed once each,
 /// and each claim's commit records an attached run (`origin: review`, the
 /// round's role instance, born Running, `activation: not_required`). A
-/// close of its pane ends the run through the tracker (B1), and the
+/// close of its pane ends the run through the tracker, and the
 /// Review docket's status stays its protocol's.
 #[test]
 fn reviews_panes_record_one_claim_and_an_attached_run() {
@@ -414,9 +413,9 @@ fn reviews_panes_record_one_claim_and_an_attached_run() {
     assert_eq!(core.store.state(&d).unwrap().unwrap().status, "in_progress", "a Review docket's status is its protocol's");
 }
 
-/// S2, §7.2: Build's label-based close stays; recording the new run gives
+/// Build's label-based close stays; recording the new run gives
 /// up the old run's role (`holds_role = 0`) in the claim's commit, and
-/// the old run ends when the tracker lets its pane go (B1).
+/// the old run ends when the tracker lets its pane go.
 #[test]
 fn builds_new_role_pane_takes_the_role_from_the_old_run() {
     use crate::execution::spec::RoleKind;
@@ -438,7 +437,7 @@ fn builds_new_role_pane_takes_the_role_from_the_old_run() {
     assert_eq!(attempt(&core, new.attempt).phase, AttemptPhase::Running);
 }
 
-/// V5, §7.3: at boot, `load` tracks the panes of live attached bindings,
+/// At boot, `load` tracks the panes of live attached bindings,
 /// Review's included, on their run's docket, without judging them: the
 /// mirror is empty then. Nothing is judged before the follower's first
 /// complete read; after it, a gone pane's grace runs and its release ends
@@ -471,7 +470,7 @@ fn at_boot_attached_panes_are_tracked_and_judged_only_after_a_full_read() {
     assert_eq!(end_of(&core, r.attempt), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
 }
 
-/// B2, §7.3: after a restart, `load` takes a live binding's docket over a
+/// After a restart, `load` takes a live binding's docket over a
 /// claim with a session elsewhere (a stray docket a hook opened for it).
 #[test]
 fn at_boot_a_live_binding_wins_over_a_claim_with_a_session() {
@@ -490,7 +489,7 @@ fn at_boot_a_live_binding_wins_over_a_claim_with_a_session() {
 }
 
 /// A basic run (A30, `--host rex:<h>`) whose create's outcome is unknown
-/// (A31u), as M1-D1's basic placement leaves it.
+/// (A31u), as a basic placement leaves it.
 pub(crate) fn basic_unknown_run(core: &mut Core, request: &str, host: &str) -> (crate::control::accept::Accepted, crate::execution::ids::AttemptRef) {
     use crate::control::admit::{Effects, apply};
     use crate::execution::transition::{self as tr, Actor, Event};
@@ -550,12 +549,12 @@ pub(crate) fn on_host(core: &mut Core, host: &str, block: &str, label: &str) {
     reconcile(core, [block.to_string()]);
 }
 
-/// V1, api/basic.json: a basic attempt whose create's outcome was unknown
+/// api/basic.json: a basic attempt whose create's outcome was unknown
 /// (A31u, which doesn't block the pen) goes Running when the tracker
 /// adopts its pane by its label (A31a): its binding live with the pane,
 /// and the one claim with the run's fields. Its close then ends it through
 /// the tracker (A19t) with a `control_observed` receipt the hub's
-/// `exec-control` key signs (N7, V9).
+/// `exec-control` key signs.
 #[test]
 fn a_basic_unknown_attempts_pane_is_adopted_by_its_label() {
     let mut core = at::core();
@@ -597,7 +596,7 @@ fn a_basic_unknown_attempts_pane_is_adopted_by_its_label() {
     assert!(!at::commands(&core).iter().any(|c| matches!(c.body, Command::Settle(_))), "no worker holds a basic attempt");
 }
 
-/// V1 with M0's own note of the unknown start beside the run (m0-integrate's
+/// With M0's own note of the unknown start beside the run (m0-integrate's
 /// path): the same one claim, now the run's, and the note is settled by it.
 /// A pane on another host, or by another name, isn't the run's.
 #[test]
@@ -620,7 +619,7 @@ fn a_basic_unknown_start_with_m0s_note_is_adopted_once() {
     assert_eq!(prompts, 1, "its first prompt, once");
 }
 
-/// §7.2, B3: only a join run's binding is exempt from `binding_managed`.
+/// Only a join run's binding is exempt from `binding_managed`.
 /// A Review pane's attached run is Review's, tracked or not; a join run
 /// the tracker lost track of still ends (`joined_elsewhere`) as its pane
 /// joins elsewhere, so a pane never has two live bindings.
@@ -648,7 +647,7 @@ fn only_a_join_runs_pane_moves_by_join() {
     assert_eq!((run.docket.as_str(), a.phase), (d.as_str(), AttemptPhase::Running));
 }
 
-/// N9, §6.4: a workspace's docket, and a local docket shared to one (its
+/// A workspace's docket, and a local docket shared to one (its
 /// alias), take M0's path: their entries go through the workspace, never
 /// one `Core::commit`, and their panes get no run. The team e2e suite
 /// joins a shared docket from a Rex pane through it (T17).
@@ -673,7 +672,7 @@ fn a_shared_docket_and_its_alias_stay_on_the_legacy_path() {
     assert!(!shared(&core, "D-2"));
 }
 
-// ==== Round 2 regressions (spec/review-m1-d2-r1.md) ====
+// ==== Regressions ====
 
 /// A run on `docket` all the way to Running on the embedded worker, its
 /// pane `block`: as `at::running`, on a docket that's there already.
@@ -750,7 +749,7 @@ fn alias_now(core: &mut Core, local: &str, to: &str) {
     }
 }
 
-/// T4 (the lead's option b): sharing a docket with a join run and a
+/// Sharing a docket with a join run and a
 /// dispatched run on it ends both first (`exited`, `left`), each `release`
 /// saying `via: share`, on the local docket's own record. Its panes then
 /// move to the shared docket as today, with no run, and a restart writes
@@ -965,7 +964,7 @@ fn r2_t6_a_new_sessions_claim_never_overtakes_what_waits() {
 }
 
 /// T6: a new session while the docket's pen is away still ends the
-/// attempt (A19t, its entries waiting for the pen, V2); the claim is
+/// attempt (A19t, its entries waiting for the pen); the claim is
 /// refused, as M0's is. Before, the refused claim undid the end too.
 #[test]
 fn r2_t6_a_new_session_while_the_pen_is_away_still_ends_the_attempt() {
@@ -1007,7 +1006,7 @@ fn r2_t7_a_bad_binding_row_never_keeps_the_hub_from_starting() {
     assert_eq!(docket_of(&core, "block:t7b").as_deref(), Some(d.as_str()), "the other run's pane is tracked");
 }
 
-/// M1-D1's seam (message #13): before its own commit ends a pane's attempt
+/// Before its own commit ends a pane's attempt
 /// (a cancel with `keep_pane`), the pane's pending turn goes on the record
 /// first, as before any release here.
 #[test]
@@ -1024,12 +1023,12 @@ fn before_release_writes_the_panes_pending_turn_first() {
     assert_eq!(core.store.entries(&acc.docket).unwrap().len(), n + 1, "once");
 }
 
-// ==== Review m1-d1 r2: V11 ====
+// ==== A canceled basic run whose create's outcome was unknown ====
 
-/// R2-1 (V11a, A20u; the reviewer's probe): a basic run whose create's
+/// A20u: a basic run whose create's
 /// outcome was unknown (A31u) is canceled. It keeps its phase, Unknown with
 /// `desired = cancel`, and when its pane turns up, A31a adopts it on its own
-/// docket (the control plane then closes it, V10). Before V11 the cancel
+/// docket (the control plane then closes it). Before, the cancel
 /// took it to Stopping, its pane got M0's plain claim, and nothing ended it.
 #[test]
 fn r3_v11a_a_canceled_basic_unknown_attempts_pane_is_adopted_when_it_turns_up() {
@@ -1044,11 +1043,11 @@ fn r3_v11a_a_canceled_basic_unknown_attempts_pane_is_adopted_when_it_turns_up() 
     assert_eq!(core.agents.by_block.get("block:bu1").map(|t| t.docket.as_str()), Some(acc.docket.as_str()), "on its own docket");
 }
 
-/// V11e (review m1-d1 r2, reviewer A's probe 3): a canceled basic run
+/// A canceled basic run
 /// whose create's outcome is unknown (here A20u; a forced give's cancel
 /// during the create leaves A31us, the same), its docket's pen away. Its
 /// pane turns up: adopted (A31a) whatever the pen, so it's closed, its
-/// claim queued for the pen (V2). Before, it wasn't adopted, and nothing
+/// claim queued for the pen. Before, it wasn't adopted, and nothing
 /// closed it.
 #[test]
 fn r3_v11e_a_canceled_runs_pane_is_adopted_to_close_it_with_its_pen_away() {
@@ -1069,7 +1068,7 @@ fn r3_v11e_a_canceled_runs_pane_is_adopted_to_close_it_with_its_pen_away() {
     assert!(q.iter().any(|x| x.kind == "claim"), "its claim waits for the pen: {:?}", q.iter().map(|x| &x.kind).collect::<Vec<_>>());
 }
 
-/// V11d's backstop (review m1-d1 r2 R2-2, reviewer B's probe): a run on a
+/// The share's backstop: a run on a
 /// docket canceled as it's shared, whose worker's `Stopped` comes after the
 /// alias. The admitted transition commits all the same (A21: ended), and
 /// its entries are dropped, said in its `exec_events` row. Before, the
@@ -1081,8 +1080,8 @@ fn r3_v11d_a_transition_after_the_alias_commits_and_drops_its_entries() {
     in_workspace(&mut core);
     let (acc, me, _, _) = at::registered(&mut core, "abababababababababababababababab", "block:sh1");
     let d = acc.docket.clone();
-    // Forced: canceled, then made an alias with no wait (V13d's own rule
-    // never leaves a live run there; this is its backstop).
+    // Forced: canceled, then made an alias with no wait (the share's own
+    // rule never leaves a live run there; this is its backstop).
     crate::control::dispatch::cancel_locked(
         &mut core,
         &crate::control::dispatch::Submitter::Owner,
@@ -1103,10 +1102,10 @@ fn r3_v11d_a_transition_after_the_alias_commits_and_drops_its_entries() {
     assert!(entry.as_deref().is_some_and(|e| e.starts_with("dropped: ") && e.contains("was shared after it")), "{entry:?}");
 }
 
-// ==== Review m1-d1 r3a (round 4) ====
+// ==== Seen `current`, and a docket with two runs ====
 
-/// M2-E's line 2: a running embedded attempt whose pane the tracker follows,
-/// shown by a complete read, is seen `current` (§3.4), not `unknown:
+/// A running embedded attempt whose pane the tracker follows,
+/// shown by a complete read, is seen `current`, not `unknown:
 /// unreconciled`; once nothing has refreshed that within the stale window,
 /// it's unknown again.
 #[test]
@@ -1126,7 +1125,7 @@ fn r4_a_followed_running_attempt_is_seen_current() {
     assert!(matches!(st.observation, crate::execution::state::Observation::Unknown { .. }), "{:?}", st.observation);
 }
 
-/// V12 (the lead's; M2-E's scratch case): a docket with a running run and
+/// A docket with a running run and
 /// a quarantined one. The running one is canceled, and its pane goes: the
 /// tracker ends it, but the docket isn't closed (`done`), as the other run
 /// on it isn't Ended. The next start on it is accepted.
@@ -1165,9 +1164,9 @@ fn r4_v12_a_docket_with_a_live_run_isnt_closed_when_another_ends() {
     assert!(next.is_ok(), "a start on it is accepted: {:?}", next.err().map(|e| e.message));
 }
 
-// ==== PROBES (review m1-d1 r3) ====
+// ==== PROBES ====
 
-/// PROBE r3-S1: the owner cancels a basic run whose create's outcome is
+/// A probe: the owner cancels a basic run whose create's outcome is
 /// unknown (A20u: Unknown, desired = cancel), the natural move after the
 /// route's 502, then shares its docket. `clear_for_share` cancels nothing
 /// new (`desired` is cancel already), so it returns at once: no wait, no
@@ -1190,34 +1189,28 @@ fn probe_r3_a_share_after_the_owners_cancel_skips_v11d_and_the_run_never_ends() 
     drop(rt);
     let mut core = shared.lock();
     let a = attempt(&core, me);
-    eprintln!("PROBE r3-S1: clear_for_share returned Ok in {:?}; the attempt is {:?}, held {}", t0.elapsed(), a.phase, a.held);
+    eprintln!("PROBE: clear_for_share returned Ok in {:?}; the attempt is {:?}, held {}", t0.elapsed(), a.phase, a.held);
     as_share_does(&mut core, &d, "ACME-1");
-    eprintln!("PROBE r3-S1: shared; the attempt is {:?}", attempt(&core, me).phase);
-    // Its pane turns up: adopted to close it (V11e: whatever the pen).
+    eprintln!("PROBE: shared; the attempt is {:?}", attempt(&core, me).phase);
+    // Its pane turns up: adopted to close it, whatever the pen.
     on_host(&mut core, "mini", "block:s1x", &d);
-    eprintln!("PROBE r3-S1: its pane turned up; the attempt is {:?}, tracked on {:?}", attempt(&core, me).phase, core.agents.by_block.get("block:s1x").map(|t| t.docket.clone()));
+    eprintln!("PROBE: its pane turned up; the attempt is {:?}, tracked on {:?}", attempt(&core, me).phase, core.agents.by_block.get("block:s1x").map(|t| t.docket.clone()));
     // Its close (no runtime here: done by hand), then the tracker's grace.
     gone_for_good(&mut core, "block:s1x");
     let a = attempt(&core, me);
     let r = cs::run(core.store.conn(), acc.run).unwrap().unwrap();
-    eprintln!(
-        "PROBE r3-S1: its pane closed; the attempt is {:?}, the run {:?} desired {:?}, tracked {}",
-        a.phase,
-        r.status,
-        r.desired,
-        core.agents.by_block.contains_key("block:s1x")
-    );
+    eprintln!("PROBE: its pane closed; the attempt is {:?}, the run {:?} desired {:?}, tracked {}", a.phase, r.status, r.desired, core.agents.by_block.contains_key("block:s1x"));
     let again = cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).map(|s| s.status);
     eprintln!(
-        "PROBE r3-S1: the owner's cancel: {again:?}; mark_lost: {:?}; resolve: {:?}; supersede: {:?}",
+        "PROBE: the owner's cancel: {again:?}; mark_lost: {:?}; resolve: {:?}; supersede: {:?}",
         tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).map(|s| s.edge),
         tr::step(&a.attempt(), &Event::Resolve, Actor::Owner).map(|s| s.edge),
         tr::step(&a.attempt(), &Event::Supersede, Actor::Owner).map(|s| s.edge)
     );
-    assert_eq!(attempt(&core, me).phase, AttemptPhase::Ended, "PROBE r3-S1: the run never ends, and no owner command applies");
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Ended, "PROBE: the run never ends, and no owner command applies");
 }
 
-/// PROBE r3-S2: V11b's A33 from Stopping, then what its attention item
+/// A probe: A33 from Stopping, then what its attention item
 /// says to do: close its pane, then resolve it or mark it lost. A basic
 /// run Running on its pane, canceled with close_pane (Stopping; its close
 /// fails), quarantined by the sweep. The pane then closes: the tracker's
@@ -1261,11 +1254,11 @@ fn probe_r3_a_stopping_attempt_quarantined_then_resolved_has_one_release() {
     .unwrap();
     let releases: Vec<Value> = data_of(&core, &acc.docket).into_iter().filter(|(k, d)| k == "release" && d["block"] == "block:s2x").map(|(_, d)| d).collect();
     let ends = data_of(&core, &acc.docket).into_iter().filter(|(k, d)| k == "observed" && d["event"] == "ended").count();
-    eprintln!("PROBE r3-S2: {} release entries for block:s2x: {releases:?}; {ends} run ended", releases.len());
-    assert_eq!(releases.len(), 1, "PROBE r3-S2: the pane's release is on the record twice");
+    eprintln!("PROBE: {} release entries for block:s2x: {releases:?}; {ends} run ended", releases.len());
+    assert_eq!(releases.len(), 1, "PROBE: the pane's release is on the record twice");
 }
 
-/// V13c (review m1-d1 r3): two panes carrying a canceled Unknown basic
+/// Two panes carrying a canceled Unknown basic
 /// run's name: the adoption by name finds doubt and takes neither.
 #[test]
 fn r5_v13c_two_panes_by_one_name_move_nothing() {
@@ -1310,7 +1303,7 @@ fn placed_on(core: &mut Core, docket: &str, request: &str) -> crate::execution::
     acc.run
 }
 
-/// V13d: a share refused because a run won't end within its wait marks
+/// A share refused because a run won't end within its wait marks
 /// nothing lost, though a canceled basic Unknown run is on the docket too;
 /// the cancels stand, and the refusal says so. The settle in the alias's
 /// hold refuses the same way.
@@ -1331,7 +1324,7 @@ async fn r5_v13d_a_refused_share_marks_nothing_lost() {
     assert_eq!(attempt(&core, me).phase, AttemptPhase::Unknown, "not marked lost in the hold either");
 }
 
-/// V13d: a second share after a refusal judges what's live: the run the
+/// A second share after a refusal judges what's live: the run the
 /// first one canceled ended since, so this one goes, and marks the basic
 /// Unknown one lost in the alias's hold.
 #[tokio::test]
@@ -1373,7 +1366,7 @@ async fn r5_v13d_a_second_share_after_a_refusal_goes() {
     assert_eq!((a.phase, a.outcome), (AttemptPhase::Ended, Some(Outcome::Lost)));
 }
 
-/// V13d: a pen move during the share's wait refuses it at the next look,
+/// A pen move during the share's wait refuses it at the next look,
 /// before the share would make anything on the workspace.
 #[tokio::test]
 async fn r5_v13d_a_pen_move_during_the_wait_refuses_the_share() {
@@ -1400,7 +1393,7 @@ async fn r5_v13d_a_pen_move_during_the_wait_refuses_the_share() {
     assert!(t.elapsed() < std::time::Duration::from_secs(5), "refused at the next look, not after the wait");
 }
 
-/// Review m1-d1 r3 (§4.2's A10): a wrapper that registers while its
+/// A10: a wrapper that registers while its
 /// docket's pen is away gets no Activate: admission's A10 checks the
 /// docket is writable here, as `Core::writable` says.
 #[test]
@@ -1421,10 +1414,10 @@ fn r5_a_wrapper_registered_with_its_pen_away_isnt_activated() {
     assert_eq!(at::commands(&core).into_iter().filter(|c| matches!(c.body, Command::Activate(_))).count(), 0, "nor on the dispatcher's pass");
 }
 
-/// The cancel family's table (review m1-d1 r3): a canceled basic run whose
-/// create's outcome is unknown is marked lost (A28, as a share does it,
-/// V13d) before the tracker saw its pane. The pane then turns up by the
-/// name on its binding: it closes, as the cancel stands (V13a), and isn't
+/// The cancel family's table: a canceled basic run whose
+/// create's outcome is unknown is marked lost (A28, as a share does it)
+/// before the tracker saw its pane. The pane then turns up by the
+/// name on its binding: it closes, as the cancel stands, and isn't
 /// followed on any docket. Before, it was opened on a docket of its own,
 /// and the canceled agent kept running. (A test with no runtime: the close
 /// itself is the table's, against fake-rex.)
@@ -1476,7 +1469,7 @@ fn r5_a_canceled_runs_pane_turning_up_after_it_was_marked_lost_closes() {
     assert!(core.agents.by_block.contains_key("block:lc2"), "another host's pane is followed as M0 follows it");
 }
 
-/// M1-D1's open item (review m1-f r2): A28 keeps a lost attempt charged
+/// A28 keeps a lost attempt charged
 /// (`held`) until its pane is shown gone, found by its binding's block. A
 /// canceled run's pane found by its name and closed isn't followed, and
 /// its binding had no block, so nothing let go of the slot. The binding
@@ -1549,8 +1542,8 @@ fn r5_a_lost_runs_unfollowed_pane_lets_go_of_its_slot_once_gone() {
     assert!(cs::held_on_block(core.store.conn(), "block:lh1").unwrap().is_empty());
 }
 
-/// B1 (review r4, P1/P2/P3/P5): a read taken before a pane was adopted
-/// never counts as proof that the pane is gone (I07). A live run adopted at
+/// A read taken before a pane was adopted
+/// never counts as proof that the pane is gone. A live run adopted at
 /// `/exec` (local, on a Rex host, while the mirror still shows the wrapper,
 /// or after `EventsLost`) stays Running past `GRACE` without a mirror event.
 #[test]
@@ -1613,7 +1606,7 @@ fn r5_b1_old_reads_never_end_a_newly_adopted_live_run() {
     assert_eq!(attempt(&core5, m5).phase, AttemptPhase::Running, "P5: EventsLost with no sessions stays Running");
 }
 
-/// B1 (review r4): a real `block_closed` that arrives before adoption (even
+/// A real `block_closed` that arrives before adoption (even
 /// with a tick in between, and even under partial coverage) is kept for one
 /// grace and judged at adopt, ending the attempt once its grace passes.
 #[test]
@@ -1650,8 +1643,8 @@ fn r5_b1_a_block_closed_before_adopt_still_ends_the_attempt() {
     assert_eq!((run.status, run.outcome), (RunStatus::Ended, Some(Outcome::Canceled)));
 }
 
-/// SF1 (review r5, probe Q5): a full read that started before adoption and
-/// lands after it must not start a grace for a never-shown pane (I07), while a
+/// A full read that started before adoption and
+/// lands after it must not start a grace for a never-shown pane, while a
 /// full read that starts after adoption and still finds it absent does end it.
 #[test]
 fn r7_sf1_read_started_before_adopt_never_ends_live_run() {
@@ -1678,7 +1671,7 @@ fn r7_sf1_read_started_before_adopt_never_ends_live_run() {
     tick(&mut core);
     pass(GRACE);
     tick(&mut core);
-    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "Q5: read started before adopt must not end live run");
+    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "a read started before adopt must not end a live run");
 
     // A later full read starts AFTER adopt and still finds the pane absent:
     // its grace starts and the closed pane ends once GRACE passes.
@@ -1692,7 +1685,7 @@ fn r7_sf1_read_started_before_adopt_never_ends_live_run() {
     assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
 }
 
-/// N-c (review r5): when `flush_turn` fails inside `release_forgotten_host`,
+/// When `flush_turn` fails inside `release_forgotten_host`,
 /// the error is logged and the pane is still removed and released with no
 /// receipt (never falling back to local judging).
 #[test]

@@ -1,7 +1,6 @@
-//! Review round 1 (spec/review-m2-c-r1.md), its regression tests that run
-//! on the code as it was at 8294ef0 too, where each fails: the review's
-//! probes, kept as tests. The ones that need round 2's new APIs are in
-//! `r2_api`.
+//! Regression tests for run tokens and the agent's `wh`, each of which
+//! fails on the code as it was at 8294ef0. The ones that need newer APIs
+//! are in `r2_api`.
 
 use super::tests::{Pane, bound, driver, git_repo, raw, token_of, until};
 use super::*;
@@ -9,7 +8,7 @@ use crate::control::dispatch::tests::wh_bin;
 use crate::execution::ids::AttemptRef;
 use crate::worker::remote::tests::{entries, pair, until_phase};
 
-/// B1 (probe 6): run A's pane writes run B's token into its own token file
+/// Run A's pane writes run B's token into its own token file
 /// (the same user's 0600 file). Nothing it sends acts as run B: the worker
 /// refuses a token that isn't its pane's run's, and attaches its own
 /// launch's token, never the caller's.
@@ -32,7 +31,7 @@ async fn r2_b1_a_pane_never_acts_as_another_run() {
     assert!(!out.contains(&format!("# {docket2}:")), "run A's pane read run B's brief: {out}");
 }
 
-/// B1: a host worker's run is reached only through that worker. Its token
+/// A host worker's run is reached only through that worker. Its token
 /// alone, straight to the control plane, is refused.
 #[tokio::test]
 async fn r2_b1_a_host_workers_token_alone_is_refused() {
@@ -51,7 +50,7 @@ async fn r2_b1_a_host_workers_token_alone_is_refused() {
     assert_eq!(res.status(), 401);
 }
 
-/// B2 (probe 1): an owner revokes the worker. The run's attempt goes
+/// An owner revokes the worker. The run's attempt goes
 /// Unknown, not Ended, but its token dies with its worker: refused through
 /// any door, revoked in the store, never renewed by its own use.
 #[tokio::test]
@@ -81,7 +80,7 @@ async fn r2_b2_a_revoked_workers_tokens_die_and_never_renew_themselves() {
     assert!(revoked.is_some(), "revoked with its worker");
 }
 
-/// B2, rotation: a token claimed before its worker's latest enrollment is
+/// Rotation: a token claimed before its worker's latest enrollment is
 /// the old enrollment's, and is refused.
 #[tokio::test]
 async fn r2_b2_a_token_from_before_its_workers_enrollment_is_refused() {
@@ -99,7 +98,7 @@ async fn r2_b2_a_token_from_before_its_workers_enrollment_is_refused() {
     assert!(refused.is_err(), "a token of the old enrollment");
 }
 
-/// V15 + M3-E (§19.4, B2): rotating a worker to a new enrollment revokes
+/// Rotating a worker to a new enrollment revokes
 /// every run token of its earlier enrollment immediately in the rotation
 /// transaction, and `check` / `sweep` treat a `rotate` audit entry as a new
 /// enrollment too.
@@ -114,7 +113,7 @@ async fn r4_m3e_rotation_revokes_earlier_enrollments_tokens() {
     assert!(check(a.shared.lock().store.conn(), &token, Some(pin.worker)).unwrap().is_ok());
     let mut p = Pane::of(&b, run);
     p.ok("brief").await;
-    // Rotate mbp from enrollment 1 to enrollment 2 through M3-E's flow.
+    // Rotate mbp from enrollment 1 to enrollment 2 through the rotation flow.
     let req: crate::control::enroll::InviteRequest = serde_json::from_value(json!({ "label": "mbp", "rotate": true })).unwrap();
     let code = crate::control::enroll::invite(&a.shared, req).unwrap().code;
     let sent = b.w.rotate(None, &code).await.unwrap();
@@ -134,7 +133,7 @@ async fn r4_m3e_rotation_revokes_earlier_enrollments_tokens() {
     assert_eq!(sweep(a.shared.lock().store.conn()).unwrap(), 1, "sweep catches rotate audit");
 }
 
-/// B3 (probe 2, messages): a run's `wh send` reaches you, its own docket and
+/// Messages: a run's `wh send` reaches you, its own docket and
 /// the agents on it; never another docket (`@S-n`) nor a pane on one.
 #[tokio::test]
 async fn r2_b3_a_runs_messages_stay_on_its_docket() {
@@ -165,7 +164,7 @@ async fn r2_b3_a_runs_messages_stay_on_its_docket() {
     p.ok("send --to me 'Done here.'").await;
 }
 
-/// S4 (probe 2, memory): recall and remember use the run's repo only: a
+/// Memory: recall and remember use the run's repo only: a
 /// `--repo` naming another is ignored, an `--id` of another repo's isn't
 /// found, `--all` is refused.
 #[tokio::test]
@@ -194,7 +193,7 @@ async fn r2_s4_recall_and_remember_stay_in_the_runs_repo() {
     assert_eq!(into_other, 0, "a proposal for another repo");
 }
 
-/// S1 (probe 3): a remote run's reported check is never witnessed
+/// A remote run's reported check is never witnessed
 /// evidence: not in the folded checks, not what a done rests on.
 #[tokio::test]
 async fn r2_s1_a_reported_check_is_never_witnessed() {
@@ -224,7 +223,7 @@ async fn r2_s1_a_reported_check_is_never_witnessed() {
     assert!(!ev.iter().any(|e| e["how"] == "witnessed"), "{ev:?}");
 }
 
-/// S2 (probe 6's forged Stop): a remote run's hook entries rest on its
+/// A forged Stop: a remote run's hook entries rest on its
 /// worker's report: marked said, never witnessed.
 #[tokio::test]
 async fn r2_s2_a_remote_hooks_entries_are_said() {
@@ -248,7 +247,7 @@ async fn r2_s2_a_remote_hooks_entries_are_said() {
     }
 }
 
-/// S3 (probe 4): a tokenless hook naming the remote pane's block, from a
+/// A tokenless hook naming the remote pane's block, from a
 /// process that isn't in that pane, is refused: no docket on mbp's hub.
 #[tokio::test]
 async fn r2_s3_a_hook_for_a_pane_comes_from_that_pane() {
@@ -265,7 +264,7 @@ async fn r2_s3_a_hook_for_a_pane_comes_from_that_pane() {
     assert!(b.hub.lock().store.docket_ids().unwrap().is_empty(), "mbp's hub made a docket for a hook from outside the pane");
 }
 
-/// S5 (probe 7): an agent request's token is checked before its body is
+/// An agent request's token is checked before its body is
 /// read: a junk bearer, or none, is answered at once, with most of a 30 MB
 /// body never sent.
 #[tokio::test]
@@ -290,7 +289,7 @@ async fn r2_s5_the_token_is_checked_before_the_body() {
     }
 }
 
-/// S7 (probe 6's end): a run's token file goes when its run ends.
+/// A run's token file goes when its run ends.
 #[tokio::test]
 async fn r2_s7_a_runs_token_file_goes_when_it_ends() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -305,7 +304,7 @@ async fn r2_s7_a_runs_token_file_goes_when_it_ends() {
     until("its token file goes", || !f.exists()).await;
 }
 
-/// S7 at boot: a token file of a run that isn't live here goes when the
+/// At boot: a token file of a run that isn't live here goes when the
 /// worker starts again.
 #[tokio::test]
 async fn r2_s7_a_stray_token_file_goes_at_boot() {
@@ -319,8 +318,8 @@ async fn r2_s7_a_stray_token_file_goes_at_boot() {
     assert!(stray.parent().unwrap().exists(), "the run's folder stays: only its token goes");
 }
 
-/// Nit: a wrapper's registration names its own pid, as the kernel says
-/// (round 3 makes the rule strict: `r3`).
+/// A wrapper's registration names its own pid, as the kernel says
+/// (the `r3` tests make the rule strict).
 #[tokio::test]
 async fn r2_nit_register_names_the_callers_own_pid() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -335,7 +334,7 @@ async fn r2_nit_register_names_the_callers_own_pid() {
     assert_eq!(status, 404, "{resp}");
 }
 
-/// Nit: a `claude -p` the pane's agent runs from a tool fires hooks too.
+/// A `claude -p` the pane's agent runs from a tool fires hooks too.
 /// Its new session never ends the run, nor speaks for it.
 #[tokio::test]
 async fn r2_nit_a_nested_agents_session_never_ends_the_run() {
@@ -361,7 +360,7 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Nit: `looks_secret` knows Wheelhouse's own secrets.
+/// `looks_secret` knows Wheelhouse's own secrets.
 #[test]
 fn r2_nit_wheelhouse_secrets_look_secret() {
     let t = format!("{}{}", "whrun1_", "a".repeat(43));
@@ -370,7 +369,7 @@ fn r2_nit_wheelhouse_secrets_look_secret() {
     assert!(crate::team::shared::secret_in(Some(&i), &Value::Null).is_some());
 }
 
-/// S1, the fold itself: a `check` with `reported_by` folds into no check.
+/// The fold itself: a `check` with `reported_by` folds into no check.
 #[test]
 fn r2_s1_the_fold_takes_no_reported_check() {
     let e = |data: Value| crate::record::Entry {

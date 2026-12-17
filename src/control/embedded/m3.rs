@@ -1,4 +1,4 @@
-//! M3-E on the embedded link (docs/fleet-v2.md §19.2, §19.4): its grant,
+//! M3 on the embedded link: its grant,
 //! and the embedded worker's rekey raising its enrollment.
 
 use super::tests::{link, register};
@@ -11,7 +11,7 @@ fn exchange(w: &Welcome, wait_ms: u32) -> ExchangeRequest {
     ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: Vec::new(), inventory: None, wait_ms }
 }
 
-/// §19.2 on the embedded link: its Welcome carries the grant; a change
+/// Grants on the embedded link: its Welcome carries the grant; a change
 /// answers a waiting exchange with the new one, every reply carries it
 /// until the next Register, whose Welcome does instead.
 #[tokio::test]
@@ -39,7 +39,7 @@ async fn the_embedded_link_carries_its_grant_as_a_remote_one_does() {
     assert!(l.exchange(exchange(&w2, 0)).await.unwrap().grant.is_none());
 }
 
-/// r2-N1 and `m3/rotate.json`'s embedded rekey: `wh worker leave
+/// `m3/rotate.json`'s embedded rekey: `wh worker leave
 /// --new-key` on the hub's own Mac raises the embedded worker's
 /// enrollment, never changes its key in place: `exec_worker_keys` holds
 /// both (the old one retired), every attempt not Ended moves to the new

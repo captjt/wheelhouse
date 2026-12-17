@@ -64,7 +64,7 @@ pub(super) fn attempt_on(c: &Connection, run: RunId, n: u32, w: WorkerId, kind: 
     insert_attempt(c, &NewAttempt { run_id: run, n, worker_id: w, kind, phase, offer_id: offer, workspace_key: ws, placement: None, at: AT })
 }
 
-/// Every partial unique index refuses its second row (§5.2), and lets it
+/// Every partial unique index refuses its second row, and lets it
 /// in once the first stops counting.
 #[test]
 fn every_partial_unique_index_refuses_its_second_row() {
@@ -181,9 +181,9 @@ fn every_partial_unique_index_refuses_its_second_row() {
     other(wid(4), "studio", "ed25519:ef").unwrap();
 }
 
-/// The rows' own rules (§5.2): an attempt's activation follows its kind,
+/// The rows' own rules: an attempt's activation follows its kind,
 /// a held attempt is one `mark_lost` ended, and a binding's correlation
-/// follows its activation (N7, V8, M1-A r1).
+/// follows its activation.
 #[test]
 fn the_checks_hold_an_attempt_to_its_kind() {
     let s = store();
@@ -209,7 +209,7 @@ fn the_checks_hold_an_attempt_to_its_kind() {
     raw(2, "required", "remote", Some("o2"), Some("git:x")).unwrap();
     check(c.execute("UPDATE exec_attempts SET held = 1, outcome = 'exited' WHERE run_id = ?1 AND n = 1", [rid(1).hex()]), "held only once ended lost");
     // A NULL outcome isn't `lost` either: the check reads `outcome IS
-    // 'lost'`, since SQLite takes a NULL check as met (review round 1).
+    // 'lost'`, since SQLite takes a NULL check as met.
     check(c.execute("UPDATE exec_attempts SET held = 1, outcome = NULL WHERE run_id = ?1 AND n = 1", [rid(1).hex()]), "held with no outcome");
     c.execute("UPDATE exec_attempts SET held = 1, outcome = 'lost' WHERE run_id = ?1 AND n = 1", [rid(1).hex()]).unwrap();
     check(
@@ -272,7 +272,7 @@ fn rows_read_back_and_a_stale_write_is_refused() {
     assert!(quarantined_on(c, "D-3").unwrap().is_empty());
 }
 
-/// §7.4: what a pen move waits for, by `transition::blocks_pen`.
+/// What a pen move waits for, by `transition::blocks_pen`.
 #[test]
 fn what_blocks_the_pen() {
     let s = store();
@@ -298,7 +298,7 @@ fn what_blocks_the_pen() {
     assert_eq!(quarantined_on(c, "D-5").unwrap(), ["D-5/r4.1"]);
 }
 
-// ---- §5.7: migration from the three store fixtures ------------------------------------
+// ---- migration from the three store fixtures -----------------------------------------
 
 /// Where the store fixtures are: SQL, so a reviewer reads what's in them.
 pub(super) fn fixtures() -> std::path::PathBuf {
@@ -433,9 +433,9 @@ pub(super) fn exec_rows(c: &Connection) -> Vec<String> {
     dump(c).lines().filter(|l| l.starts_with("INSERT INTO \"exec_")).map(str::to_string).collect()
 }
 
-/// An M1 store with a run in every phase (§5.7), made the same each time:
+/// An M1 store with a run in every phase, made the same each time:
 /// fixed IDs, times and keys. Ended twice: an attached run that exited, and
-/// a run `mark_lost` ended that still holds its slot (V8).
+/// a run `mark_lost` ended that still holds its slot.
 fn m1_store(path: &std::path::Path) {
     use crate::record::entry::Actor;
     use crate::record::{Entry, Envelope, Key};
@@ -542,7 +542,7 @@ fn m1_store(path: &std::path::Path) {
         }
     }
     let c = s.conn();
-    // A run mark_lost ended, still holding its slot and lock (V8).
+    // A run mark_lost ended, still holding its slot and lock.
     run_on(c, rid(20), "D-12", None).unwrap();
     insert_attempt(
         c,
@@ -580,7 +580,7 @@ fn m1_store(path: &std::path::Path) {
     .unwrap();
 }
 
-/// The §5.2 statements a store that was partly upgraded by hand already
+/// The `SCHEMA` statements a store that was partly upgraded by hand already
 /// has: a few tables and one of their indexes, as a crash or a hand edit
 /// might have left them.
 const BY_HAND: &[&str] = &["CREATE TABLE IF NOT EXISTS exec_workers (", "CREATE UNIQUE INDEX IF NOT EXISTS exec_workers_label", "CREATE TABLE IF NOT EXISTS exec_runs ("];
@@ -597,7 +597,7 @@ fn by_hand() -> String {
     out
 }
 
-/// What an M2 store adds to M1's (§29.2: `migrate_m3` on an M2 store): an
+/// What an M2 store adds to M1's (for `migrate_m3` on an M2 store): an
 /// enrolled host from a used invite, a remote run running on it with its
 /// binding, slot, acked command, cursor and audit. M2 changed no table, so
 /// its rows are M1's statements' rows.
@@ -646,8 +646,8 @@ fn write_the_store_fixtures() {
     std::fs::write(dir.join("partial.sql"), partial).unwrap();
 }
 
-/// §5.7, T19: a store from 3cea05b (no exec_*), an M1 store with runs in
-/// every phase, one partly upgraded by hand, and (M3, §29.2) an M2 store
+/// A store from 3cea05b (no exec_*), an M1 store with runs in
+/// every phase, one partly upgraded by hand, and (M3) an M2 store
 /// each open, twice, keep every entry byte, keep every control row and
 /// column, and converge on the schema a new store has; M3's migration
 /// writes no change row, and a second open changes nothing.
@@ -684,7 +684,7 @@ fn a_store_opens_from_every_fixture_and_converges() {
             }
             (entries_of(&c), exec_rows(&c), exec_columns(&c))
         };
-        // What the first open made, M3's additions included (§29.2).
+        // What the first open made, M3's additions included.
         let mut migrated: Option<Vec<String>> = None;
         assert!(entries.len() >= 5, "{name}: {} entries", entries.len());
         for round in 1..=2 {

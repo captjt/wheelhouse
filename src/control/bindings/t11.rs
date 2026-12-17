@@ -1,5 +1,4 @@
-//! T11 on stand-ins, through a real worker (docs/fleet-v2.md §9.2, §10.6,
-//! §8.5; WH-FLEET T11): M2-A's two-hub harness, a control plane ("the
+//! T11 on stand-ins, through a real worker: the two-hub harness, a control plane ("the
 //! Studio") and an enrolled worker ("mbp") on its own fake-rex world,
 //! whose pane runs a stand-in agent. The test plays the agent's prompts by
 //! changing the world. Only the prompt the person saw is answered, once;
@@ -171,7 +170,7 @@ async fn t11_typing_by_binding_through_the_worker() {
     let (s, v) = owner(&a.shared, "POST", &format!("/api/dockets/{docket}/send"), Some(json!({ "text": "Run the tests again" }))).await;
     assert_eq!((s, v["ok"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
     assert_eq!(pasted(&b, &block), ["Run the tests again"]);
-    // Another control plane naming this binding (mbp serves two links, M2-B)
+    // Another control plane naming this binding (mbp serves two links)
     // gets nothing typed or pressed: the binding isn't its.
     let other = crate::execution::ids::ControlId(cs::new_id());
     let d = Delivery {
@@ -442,7 +441,7 @@ async fn m2_finish_line3_delivered_remote_message_is_noted_on_record() {
     assert_eq!(found2[0].data["from"], "wheelhouse");
 }
 
-/// r1-S1 (Probe 1): once a worker is swept unreachable, its remote prompt item
+/// Once a worker is swept unreachable, its remote prompt item
 /// stays visible without actions and with "last heard ...", `live.seen` carries
 /// the unreachable observation, and the sweep emits a `docket` event.
 #[tokio::test]
@@ -481,7 +480,7 @@ async fn r1_s1_stale_worker_hides_actions_adds_last_heard_and_live_seen() {
     assert_eq!(rv["live"]["seen"]["quality"], "unreachable", "live.seen carries observation: {rv}");
 }
 
-/// r1-S2 (Probe 2): the hub validates worker-reported prompts in `apply_inventory`:
+/// The hub validates worker-reported prompts in `apply_inventory`:
 /// hidden characters, mismatched digests, overlong fields, and nameless wordless
 /// prompts are dropped so what the user approves is always what was read.
 #[tokio::test]
@@ -538,7 +537,7 @@ async fn r1_s2_hub_validates_worker_prompt_plain_digest_and_lengths() {
     assert_eq!(kept.digest, wl_ok);
 }
 
-/// r1-S4 & r1-N6: a remote pane that is blocked without an answerable prompt
+/// A remote pane that is blocked without an answerable prompt
 /// (question, multiple prompts, hidden characters, or an app Wheelhouse does not
 /// answer like Codex) reaches /api/state attention without actions.
 #[tokio::test]
@@ -563,7 +562,7 @@ async fn r1_s4_n6_blocked_without_answerable_prompt_reaches_inbox_without_action
     })
     .await;
 
-    // 2. N6: permission prompt from Codex (unsupported app) -> pane_prompt returns None -> S4 no-action item.
+    // 2. A permission prompt from Codex (unsupported app) -> pane_prompt returns None -> no-action item.
     pane(&b, &block, blocked("perm-cx", "2099-12-13T10:00:11Z", "Bash: ls", "codex"), None).await;
     b.until("codex prompt stays no-action", || {
         let core = a.shared.lock();
@@ -575,7 +574,7 @@ async fn r1_s4_n6_blocked_without_answerable_prompt_reaches_inbox_without_action
     .await;
 }
 
-/// r1-S3 (Probe 3): a confirmed remote answer via `/api/v1/bindings/{b}/answer`
+/// A confirmed remote answer via `/api/v1/bindings/{b}/answer`
 /// fills `body` and `data["record"]` from `control::live` when the digest
 /// matches, and always writes `data["prompt"]` with the prompt digest.
 #[tokio::test]
@@ -612,7 +611,7 @@ async fn r1_s3_approval_entry_names_prompt_record_words_and_digest() {
     assert_eq!(es[1].data["prompt"], d6.as_str(), "digest always present even without live view: {}", es[1].data);
 }
 
-/// r1-N1 & r1-N2: delivered text lives on `exec_deliveries` so a rolled-back
+/// Delivered text lives on `exec_deliveries` so a rolled-back
 /// batch or restart never drops Line 3's note; `matches_delivery` trims both
 /// ends with one digest and bounds matches to the delivery's time window.
 #[tokio::test]
@@ -633,7 +632,7 @@ async fn r1_n1_n2_delivery_text_survives_rollback_and_matches_trimmed_within_win
             .collect::<Vec<_>>()
     };
 
-    // 1. N1: a rolled-back batch calling `delivered()` must not consume delivery text.
+    // 1. A rolled-back batch calling `delivered()` must not consume delivery text.
     let d1 = DeliveryId(cs::new_id());
     {
         let mut core = a.shared.lock();
@@ -652,7 +651,7 @@ async fn r1_n1_n2_delivery_text_survives_rollback_and_matches_trimmed_within_win
     assert_eq!(found1.len(), 1, "note survives rollback and trims both ends: {found1:?}");
     assert_eq!(found1[0].data["from"], "wheelhouse");
 
-    // 2. N2: UserPromptSubmit after Delivered with trimmed text deduplicates (no second note).
+    // 2. UserPromptSubmit after Delivered with trimmed text deduplicates (no second note).
     {
         let mut core = a.shared.lock();
         let live_b = core.live.clone();
@@ -663,7 +662,7 @@ async fn r1_n1_n2_delivery_text_survives_rollback_and_matches_trimmed_within_win
     }
     assert_eq!(notes("Run unit tests").len(), 1, "trimmed hook after Delivered does not duplicate");
 
-    // 3. N2 reverse order: leading+trailing whitespace queued, UserPromptSubmit arrives first, then Delivered -> one note, from wheelhouse.
+    // 3. Reverse order: leading+trailing whitespace queued, UserPromptSubmit arrives first, then Delivered -> one note, from wheelhouse.
     let d2 = DeliveryId(cs::new_id());
     {
         let mut core = a.shared.lock();
@@ -680,7 +679,7 @@ async fn r1_n1_n2_delivery_text_survives_rollback_and_matches_trimmed_within_win
     assert_eq!(found2.len(), 1, "reverse order with leading spaces deduplicates: {found2:?}");
     assert_eq!(found2[0].data["from"], "wheelhouse");
 
-    // 4. N2 time bound: an old delivered message outside the window does not claim a later typed prompt.
+    // 4. Time bound: an old delivered message outside the window does not claim a later typed prompt.
     let d3 = DeliveryId(cs::new_id());
     {
         let mut core = a.shared.lock();
@@ -705,7 +704,7 @@ async fn r1_n1_n2_delivery_text_survives_rollback_and_matches_trimmed_within_win
     assert!(found3[1].data["from"].is_null(), "later typed prompt is not labeled wheelhouse: {}", found3[1].data);
 }
 
-/// r1-S5: docket-scoped `live_changed_for` emits `{"type": "live", "dockets": [...]}`
+/// Docket-scoped `live_changed_for` emits `{"type": "live", "dockets": [...]}`
 /// so other open dockets do not refetch their runs.
 #[tokio::test]
 async fn r1_s5_live_changed_for_emits_docket_scoped_live_event() {

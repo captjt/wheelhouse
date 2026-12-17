@@ -430,7 +430,7 @@ pub struct Args<'a> {
     pub dry: bool,
 }
 
-/// Legacy M1 review post path (§25.1, §25.2): kept for `engine = "legacy"` PRs
+/// Legacy M1 review post path: kept for `engine = "legacy"` PRs
 /// until they finish. What posted: `{review_id, state, url, inline, replies, merge_risk}`;
 /// or with `dry`, `{dry_run: true, preview}`.
 pub async fn legacy_run(a: &Args<'_>, draft: &Value) -> Result<Value, Refusal> {

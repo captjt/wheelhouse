@@ -1,4 +1,4 @@
-//! Fleet v2 Build controller path (docs/fleet-v2.md §26.1, §26.2, §26.5, §26.7, §26.9):
+//! Fleet v2 Build controller path:
 //!
 //! - Every role (planner, builder, checker, pre-reviewers, address builder) is
 //!   submitted as a dispatched run with `InputRef`s, `ResultSpec`s, and minor-1
@@ -7,7 +7,7 @@
 //! - The checker and pre-reviewers run from the builder's verified `ReturnBundle`
 //!   (`CodeSource::Bundle` in policy) in isolated / blind workspaces, never in
 //!   the builder's worktree.
-//! - Checks go through M4-F (`control::checks::request` -> direct witnessed run
+//! - Checks go through `control::checks` (`control::checks::request` -> direct witnessed run
 //!   on an embedded lineage, or `RunChecks` on a remote worker followed by
 //!   `checks::spawn_repeat` on the control plane; only witnessed repeats open gates).
 //! - Completed roles end cleanly via `dispatch::finish`, live base updates use
@@ -50,10 +50,10 @@ use crate::review::github;
 use crate::review::rounds::{fetch, git};
 use crate::scheduler;
 
-/// Minor-1 features required by Build's writable-lineage roles (§26.2, r1-S3).
+/// Minor-1 features required by Build's writable-lineage roles.
 pub const WRITABLE_FEATURES: &[&str] = &["inputs.v1", "results.v1", "finish.v1", "checkpoints.v1", "lineages.v1", "checks.v1"];
 
-/// Minor-1 features required by Build's isolated checker and blind pre-reviewers (§26.2, r1-S3).
+/// Minor-1 features required by Build's isolated checker and blind pre-reviewers.
 pub const ISOLATED_FEATURES: &[&str] = &["inputs.v1", "results.v1", "finish.v1"];
 
 /// Pending next builder run waiting for the prior writable-lineage writer to end.
@@ -119,7 +119,7 @@ pub fn read_blob_text(shared: &Shared, d: &Digest) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Stage input files as blobs in `blobs` and return their `InputRef`s (§26.3).
+/// Stage input files as blobs in `blobs` and return their `InputRef`s.
 fn stage_inputs(core: &mut Core, files: &[(&str, &str, Vec<u8>)]) -> Result<Vec<InputRef>> {
     let at = core.clock.wall();
     let mut out = Vec::with_capacity(files.len());
@@ -149,7 +149,7 @@ fn deterministic_delivery_id(run: RunId, n: u32, tag: &str) -> DeliveryId {
 }
 
 /// Submit a dispatched v2 Build role run through the control-plane accept &
-/// dispatcher pipeline (§26.1, §26.2, §26.3, §26.6).
+/// dispatcher pipeline.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_role(
     shared: &Shared,
@@ -332,7 +332,7 @@ fn sync_embedded_worktree(shared: &Shared, t: &mut Task) {
     }
 }
 
-/// Finish a run whose required results are admitted via M4-C's `dispatch::finish` (§26.2).
+/// Finish a run whose required results are admitted via `dispatch::finish`.
 pub fn finish_run(shared: &Shared, run_id: RunId) {
     if let Err(e) = dispatch::finish(shared, &Submitter::Controller(ControllerKind::Build), run_id)
         && !matches!(e.code, crate::execution::codes::ErrorCode::AlreadyEnded | crate::execution::codes::ErrorCode::InvalidState)
@@ -351,7 +351,7 @@ pub fn cancel_run(shared: &Shared, run_id: RunId, reason: ReasonCode) {
     }
 }
 
-/// Refresh a live attempt's workspace ref via M4-C's `dispatch::refresh` (§26.8 / M4-C note).
+/// Refresh a live attempt's workspace ref via `dispatch::refresh`.
 pub async fn refresh_live_attempt(shared: &Shared, run_id: RunId, head: GitOid, git_ref: &str) -> Result<bool> {
     let attempt = {
         let core = shared.lock();
@@ -461,7 +461,7 @@ pub async fn cleanup_control_ref(shared: &Shared, t: &Task) {
 }
 
 /// Build the context input files (`intent.md`, `issue.md`, `issue.json`, `repo-notes.md`)
-/// off the hub lock for v2 roles (§26.3).
+/// off the hub lock for v2 roles.
 async fn collect_context_inputs(shared: &Shared, cfg: &Config, t: &Task) -> Result<Vec<(&'static str, &'static str, Vec<u8>)>> {
     let repo = cfg.repos.get(&t.repo).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?.clone();
     let (intent, linear_issue) = {
@@ -559,7 +559,7 @@ pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     let run_id = submit_plan_builder(shared, cfg, t, &login, &base_oid, None).await?;
     {
         let mut core = shared.lock();
-        // V22: read role::intake under the hub lock in the same critical section as
+        // Read role::intake under the hub lock in the same critical section as
         // persisting the active v2 Build round so a control change cannot slip in.
         if let Err(e) = steps::refuse_if_not_intake_locked(&core) {
             drop(core);
@@ -671,7 +671,7 @@ async fn submit_build_builder(shared: &Shared, cfg: &Config, t: &mut Task, note:
     Ok(run_id)
 }
 
-/// Submit an isolated checker run from the builder's verified bundle (§26.2, §26.9).
+/// Submit an isolated checker run from the builder's verified bundle.
 pub async fn start_check(shared: &Shared, cfg: &Config, t: &mut Task, rb: &ReturnBundle, head: &GitOid) -> Result<RunId> {
     let base_head = t.base_head.clone().unwrap_or_default();
     let base_oid = GitOid::parse(&base_head).map_err(|e| anyhow!("invalid base head {base_head:?}: {e}"))?;
@@ -1148,7 +1148,7 @@ async fn step_checking(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Op
     Ok(None)
 }
 
-// ---- M4-F Checks (reported and repeated, §26.7, T15) ----
+// ---- Checks (reported and repeated, T15) ----
 
 /// How long to wait for a remote worker's check report before raising an attention item.
 pub(super) const REMOTE_CHECK_TIMEOUT_SECS: i64 = 600;
@@ -1157,7 +1157,7 @@ fn epoch_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// Schedule checks through M4-F (`control::checks::request`) after the checker passes.
+/// Schedule checks through `control::checks::request` after the checker passes.
 pub async fn start_checks(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     let head = t.checked_head.clone().unwrap_or_default();
     let sp = steps::specs(cfg, t);
@@ -1179,7 +1179,7 @@ pub async fn start_checks(shared: &Shared, cfg: &Config, t: &mut Task) -> Result
 
     match req_res {
         Ok(Requested::Embedded { generation, .. }) => {
-            // Embedded lineage is on this hub's own disk: run witnessed directly (§26.7 item 4).
+            // Embedded lineage is on this hub's own disk: run witnessed directly.
             let dir = {
                 let core = shared.lock();
                 core.runs.worker.as_ref().map(|w| w.lineage_dir(&lin, generation))
@@ -1355,7 +1355,7 @@ async fn after_verified(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<(
     gates(shared, cfg, t).await
 }
 
-// ---- Pre-review (blind runs from bundle, §26.2, §26.3, §26.9) ----
+// ---- Pre-review (blind runs from bundle) ----
 
 async fn start_prereview(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     let rb = built_bundle(t).ok_or_else(|| anyhow!("no verified bundle for pre-review"))?;
@@ -1669,7 +1669,7 @@ async fn answer(shared: &Shared, cfg: &Config, t: &mut Task, what: &str, r: Repl
 
 // ---- Address rounds (v2) ----
 
-/// Start a v2 address round on the writable lineage (§26.2, §26.9).
+/// Start a v2 address round on the writable lineage.
 pub async fn address_start(shared: &Shared, cfg: &Config, t: &mut Task, o: Open) -> Result<()> {
     steps::refuse_if_not_intake(shared)?;
     let checkout = cfg.repos.get(&t.repo).map(|r| r.checkout.clone()).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?;
@@ -1681,7 +1681,7 @@ pub async fn address_start(shared: &Shared, cfg: &Config, t: &mut Task, o: Open)
     let base_oid = GitOid::parse(&base_oid_s).map_err(|e| anyhow!("invalid base head {base_oid_s:?}: {e}"))?;
 
     // If a live builder attempt exists on this lineage and the base moved, refresh
-    // its base ref in place via M4-C's `dispatch::refresh` under `refs/wh/`.
+    // its base ref in place via `dispatch::refresh` under `refs/wh/`.
     if let Some(old) = extra_run_id(t, "v2_builder_run")
         && !run_ended(shared, old)
     {
@@ -1713,7 +1713,7 @@ pub async fn address_start(shared: &Shared, cfg: &Config, t: &mut Task, o: Open)
 
     {
         let mut core = shared.lock();
-        // V22: read role::intake under the hub lock in the same critical section as
+        // Read role::intake under the hub lock in the same critical section as
         // inserting the new v2 address round so a control change cannot slip in.
         steps::refuse_if_not_intake_locked(&core)?;
         t.pushed_head = Some(remote.clone());
@@ -2022,7 +2022,7 @@ pub fn cancel_live_runs(shared: &Shared, t: &Task, reason: ReasonCode) {
 
 /// Discard a v2 Build: atomically invalidate open effects and persist `discarded`
 /// in one transaction, then cancel runs, close asks, end the writable lineage, and
-/// clean up the control-plane ref (r3-nit4).
+/// clean up the control-plane ref.
 pub async fn discard(shared: &Shared, t: &mut Task, why: &str) -> Result<()> {
     befx::invalidate_all_and_discard(shared, t, why)?;
     cancel_live_runs(shared, t, ReasonCode::DocketClosed);

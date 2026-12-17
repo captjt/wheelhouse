@@ -1,12 +1,12 @@
-//! `ControlLink` (docs/fleet-v2.md §8.1, §10): the one way a worker talks to
+//! `ControlLink`: the one way a worker talks to
 //! a control plane. `Embedded` makes direct typed calls into the hub's
-//! control plane (M1-B's `control::admit` and the outbox, M1-D's dispatch);
-//! `Remote` is HTTPS (M2-A). Same messages, same sequence numbers, same
+//! control plane (`control::admit` and the outbox, `control::dispatch`);
+//! `Remote` is HTTPS. Same messages, same sequence numbers, same
 //! outbox rows: embedded just skips HTTP.
 //!
 //! [`pump`] drives one link: `Register` with a full inventory and the
 //! cursors, then `exchange` in a loop, applying commands in `cmd_seq` order
-//! and resending every unacked event until it's acked (§10.5).
+//! and resending every unacked event until it's acked.
 
 use anyhow::Result;
 use std::future::Future;
@@ -23,28 +23,28 @@ use crate::execution::wire::{
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait ControlLink: Send + Sync {
-    /// The control plane this link reaches: every journal row it touches names it (S9).
+    /// The control plane this link reaches: every journal row it touches names it.
     fn control(&self) -> ControlId;
     fn enrollment(&self) -> EnrollmentGen {
         1
     }
     /// The worker ID this control plane knows the worker by: a remote one
-    /// gave it at enrollment (§10.3); the embedded one knows the journal's.
+    /// gave it at enrollment; the embedded one knows the journal's.
     fn worker(&self) -> Option<crate::execution::ids::WorkerId> {
         None
     }
-    /// Over the network (M2-A): events packed to §10.8's limits, the
+    /// Over the network: events packed to the tuning's limits, the
     /// inventory sent as deltas, the heartbeat jittered.
     fn remote(&self) -> bool {
         false
     }
     fn register(&self, r: Register) -> BoxFut<'_, Result<Welcome>>;
     /// Answers at once with what's there, or waits up to `wait_ms` for a
-    /// command. A newer exchange supersedes a waiting one (S4).
+    /// command. A newer exchange supersedes a waiting one.
     fn exchange(&self, r: ExchangeRequest) -> BoxFut<'_, Result<ExchangeResponse>>;
 }
 
-/// The repos this Mac can prepare an isolated workspace from (§18.11):
+/// The repos this Mac can prepare an isolated workspace from:
 /// each `owner/name` Build or Review configures (`[repos.<owner/name>]
 /// checkout`), whose checkout is a folder here. Build's config takes in
 /// Review's; without one, Review's alone.
@@ -59,8 +59,8 @@ pub fn configured_repos() -> std::collections::BTreeSet<String> {
 /// What `refresh_disk` read last, by folder: when, and the free MiB.
 static DISK: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (std::time::Instant, u64)>>> = std::sync::Mutex::new(None);
 
-/// The free space, in MiB, of the volume that holds `dir` (§18.3 row 12,
-/// r2 notes), as `refresh_disk` read it last. 0, unknown, before it has.
+/// The free space, in MiB, of the volume that holds `dir`, as
+/// `refresh_disk` read it last. 0, unknown, before it has.
 /// Never runs anything: capabilities and inventories are built on the
 /// async threads.
 pub fn disk_free_mb(dir: &std::path::Path) -> u64 {
@@ -95,7 +95,7 @@ fn read_disk(dir: &std::path::Path) -> u64 {
 
 /// Free disk as `Limits` says it: whole GiB, rounded down (0 is unknown), so
 /// the capabilities a Register stores change only when the disk does by a
-/// GiB, not with every write (review r1, item 2).
+/// GiB, not with every write.
 pub fn limits_disk_mb(mb: u64) -> u64 {
     mb / 1024 * 1024
 }
@@ -124,8 +124,8 @@ pub(super) fn pane_state(records: &[crate::mirror::Record]) -> Option<String> {
 
 /// The single waiting permission prompt on a pane, with `approve::digest_of`
 /// so the control plane's answer route checks against the exact Rex record.
-/// Surfaced only for apps Wheelhouse answers (r1-N6); others take S4's
-/// no-action attention item.
+/// Surfaced only for apps Wheelhouse answers; others take the no-action
+/// attention item.
 pub(super) fn pane_prompt(records: &[crate::mirror::Record]) -> Option<PromptSeen> {
     let waiting: Vec<&crate::mirror::Record> = records.iter().filter(|r| !r.is_wrapper() && r.state == "blocked").collect();
     if waiting.len() != 1 {
@@ -151,7 +151,7 @@ pub(super) fn pane_prompt(records: &[crate::mirror::Record]) -> Option<PromptSee
 }
 
 impl Worker {
-    /// A full inventory (§10.4): the local Rex's managed panes and its
+    /// A full inventory: the local Rex's managed panes and its
     /// coverage, the reservations and launches that haven't ended.
     pub fn inventory(&self, control: ControlId) -> Result<Inventory> {
         let (reservations, launches) = self.read(|t| {
@@ -183,7 +183,7 @@ impl Worker {
                 });
             }
         }
-        // Capacity is this Mac's, across every control plane (S9): the
+        // Capacity is this Mac's, across every control plane: the
         // other link's attempts are charged here too, never "unmanaged".
         let unmanaged = self.unmanaged_agents(&panes)?;
         let held = self.read(|t| t.slots_held())?;
@@ -211,20 +211,20 @@ impl Worker {
     }
 
     /// Its slots as it reports them (`Limits.slots`): `execution.slots`,
-    /// where `u32::MAX` (and a 0 that reached it) is no limit (§18.7).
+    /// where `u32::MAX` (and a 0 that reached it) is no limit.
     pub fn slots(&self) -> u32 {
         if self.settings.slots == 0 { u32::MAX } else { self.settings.slots }
     }
 
     /// Agents in this Mac's Rex that no launch of any control plane holds:
-    /// what a person started by hand. They take slots too (§10.6's Offer).
+    /// what a person started by hand. They take slots too, as an Offer counts them.
     pub fn unmanaged_agents(&self, panes: &[super::observe::PaneView]) -> Result<u32> {
         let managed: std::collections::BTreeSet<String> = self.read(|t| Ok(super::open_launches(t)?.into_iter().filter_map(|l| l.block().map(str::to_string)).collect()))?;
         Ok(panes.iter().filter(|p| !managed.contains(&p.block) && !self.partition.contains(&p.block) && p.is_agent()).count() as u32)
     }
 
-    /// What this worker can do (§3.6): its Rex, the exec-gated activation
-    /// (§8.3), registered folders, and (M3, §18.11) isolated Git workspaces
+    /// What this worker can do: its Rex, the exec-gated activation,
+    /// registered folders, and (M3) isolated Git workspaces
     /// from the clones Build and Review configure here; its slots and the
     /// free disk of the volume holding `WH_STATE`.
     pub fn capabilities(&self) -> crate::execution::worker::Capabilities {
@@ -269,12 +269,12 @@ impl Worker {
         })
     }
 
-    /// Whether `control`'s last `Welcome` negotiated `feature` (§28.1, r1-S3).
+    /// Whether `control`'s last `Welcome` negotiated `feature`.
     pub fn control_supports(&self, control: ControlId, feature: &str) -> bool {
         self.mem(|m| m.features.get(&control).is_some_and(|f| f.contains(feature)))
     }
 
-    /// Act on Welcome's verdicts (§10.4): `Void` releases a reservation the
+    /// Act on Welcome's verdicts: `Void` releases a reservation the
     /// control plane no longer holds; `Stop` stops it as a Cancel would;
     /// `Inspect` reconciles it; `Continue` goes on.
     async fn welcome(&self, control: ControlId, w: &Welcome) -> Result<()> {
@@ -297,7 +297,7 @@ impl Worker {
                         None => Ok(false),
                     })?;
                     // Void lets go of what never launched; a launched one
-                    // isn't touched by it, and that's said (M2-A r1, Proto-S1).
+                    // isn't touched by it, and that's said.
                     if launched {
                         say!("worker: {} said void for {}, which launched here: kept until a stop or its end", control.short(), v.attempt);
                     }
@@ -307,7 +307,7 @@ impl Worker {
                         t.fence_with(control, v.attempt, true)?;
                         t.launches_of(control, v.attempt)
                     })?;
-                    // As a Cancel with its pane closed (C1).
+                    // As a Cancel with its pane closed.
                     if let Some(l) = launches.into_iter().filter(|l| l.void.is_none()).max_by_key(|l| l.spawn) {
                         self.stop(&l, true).await?;
                     }
@@ -319,8 +319,8 @@ impl Worker {
 
     /// A command that couldn't be applied is journaled `rejected`, and
     /// `CommandRejected` says so (the control plane voids it), so the link
-    /// goes on past it rather than meeting it again after every Register
-    /// (C12). Only a journal that can't take even that stops the link.
+    /// goes on past it rather than meeting it again after every Register.
+    /// Only a journal that can't take even that stops the link.
     fn reject(&self, control: ControlId, c: &crate::execution::wire::WireCommand, e: &anyhow::Error) -> Result<()> {
         say!("worker: command {} ({}) wasn't applied: {e:#}", c.cmd_seq, c.command);
         self.tx(|t| {
@@ -355,8 +355,8 @@ impl Worker {
     /// supervises it and calls again after a failure.
     pub async fn pump(&self, link: Arc<dyn ControlLink>) -> Result<()> {
         let control = link.control();
-        // §8.1: reconciliation, then offers. No Register, so no offers,
-        // until the boot's pass has run (C5).
+        // Reconciliation, then offers. No Register, so no offers,
+        // until the boot's pass has run.
         self.until_booted().await;
         refresh_disk(crate::paths::state_dir()).await;
         let welcome = link.register(self.register_message(link.as_ref())?).await?;
@@ -364,11 +364,11 @@ impl Worker {
         let header: Header = welcome.header.clone();
         let mut out = Outgoing::default();
         loop {
-            // A new event supersedes a waiting exchange (S4). Listened for
+            // A new event supersedes a waiting exchange. Listened for
             // before the journal is read, so an event another task journals
             // in between wakes it, rather than waiting out the exchange.
             let (notified, events) = self.unacked_and_listening(control)?;
-            // r2-SF2: a minor-1 event isn't journaled unless `control_supports`
+            // A minor-1 event isn't journaled unless `control_supports`
             // holds, but one already journaled before a control-plane rollback
             // is sent as-is (never held, so no stream blocks); log once per stream.
             note_unsupported_events(control, &events, &welcome.features, &mut out.unsupported_logged);
@@ -386,9 +386,9 @@ impl Worker {
             let Some(reply) = reply else { continue };
             // A body the control plane takes as too large (413): half as
             // many events next time; one alone is refused here, and its
-            // stream reported, never sent again (M2-A r1, Proto-S5).
-            // Only a signed 413 (V14e); one with no events in it backs off
-            // as any failure does, never retried at once (M2-A r2).
+            // stream reported, never sent again.
+            // Only a signed 413; one with no events in it backs off
+            // as any failure does, never retried at once.
             let reply = match reply {
                 Err(e) if link.remote() && sent > 0 && e.downcast_ref::<super::remote::Refused>().is_some_and(|r| r.too_large()) => {
                     match (sent, first) {
@@ -414,8 +414,7 @@ impl Worker {
     }
 }
 
-/// What a remote link sends next, beyond the journal's events (§10.4
-/// step 4, §10.8): the inventory's revision and what it last sent, and
+/// What a remote link sends next, beyond the journal's events: the inventory's revision and what it last sent, and
 /// the events it sent last time.
 #[derive(Default)]
 struct Outgoing {
@@ -429,12 +428,12 @@ struct Outgoing {
     /// Streams with an event too large to ever send (refused here).
     refused: std::collections::BTreeSet<String>,
     /// Streams already logged for sending a minor-1 event to a control plane
-    /// without its feature (r2-SF2: logged once per stream).
+    /// without its feature (logged once per stream).
     unsupported_logged: std::collections::BTreeSet<String>,
 }
 
 impl Worker {
-    /// A remote exchange's events, inventory and wait (§10.8): events to the
+    /// A remote exchange's events, inventory and wait: events to the
     /// limits, in the journal's lane order (an event over the size limit is
     /// never sent: it's said once, and its stream waits); the inventory as
     /// a delta on the revision sent last when it changed, or a snapshot
@@ -497,7 +496,7 @@ impl Worker {
     }
 
     /// What an inventory says, without its revision or its capacity:
-    /// whether something real changed (review r1, item 2). Free disk and
+    /// whether something real changed. Free disk and
     /// slots move with every write and reservation; they travel with the
     /// next inventory that changed otherwise, or the next Register.
     fn inventory_key(i: &Inventory) -> String {
@@ -510,7 +509,7 @@ impl Worker {
 }
 
 /// Log once per stream when an already-journaled minor-1 event is sent to a
-/// control plane whose negotiated features do not include it (V19, r2-SF2).
+/// control plane whose negotiated features do not include it.
 /// Never drops or holds events: the minor-0 control plane stores an undecodable
 /// body `refused` and moves the stream cursor on. Returns how many streams were
 /// logged on this call.
@@ -534,7 +533,7 @@ pub fn note_unsupported_events(
     newly
 }
 
-/// Events to §10.8's limits: at most `max_events`, each at most
+/// Events to the tuning's limits: at most `max_events`, each at most
 /// `max_event_bytes`, the body under `max_body_bytes`. A stream stops at
 /// the first event that doesn't fit, so nothing after a hole is sent.
 pub fn pack(events: Vec<crate::execution::wire::WireEvent>, t: &crate::execution::wire::Tuning) -> Vec<crate::execution::wire::WireEvent> {
@@ -542,8 +541,7 @@ pub fn pack(events: Vec<crate::execution::wire::WireEvent>, t: &crate::execution
 }
 
 /// `pack`, leaving `room` bytes of the body for the rest of the request.
-/// Each event is measured as it's sent: its JSON, escapes and all (M2-A
-/// r1, Proto-S5). One over `max_event_bytes` isn't packed, and stops its
+/// Each event is measured as it's sent: its JSON, escapes and all. One over `max_event_bytes` isn't packed, and stops its
 /// stream; the caller says so.
 pub fn pack_within(events: Vec<crate::execution::wire::WireEvent>, t: &crate::execution::wire::Tuning, room: usize) -> Vec<crate::execution::wire::WireEvent> {
     let budget = (t.max_body_bytes as usize).saturating_sub(room);
@@ -583,7 +581,7 @@ mod tests {
     use crate::execution::wire::{EventBody, Lane};
     use crate::worker::journal::random_id;
 
-    /// Finding 3 (review m1-d1 r1): an event another task journals just
+    /// An event another task journals just
     /// after the pump read its unacked events wakes the pump, instead of
     /// waiting out an idle exchange (up to 10 s): the listener is made
     /// before the read.
@@ -607,7 +605,7 @@ mod tests {
 mod caps_tests {
     use super::*;
 
-    /// Review r1 item 2: free disk moving by 100 MB between two registers
+    /// Free disk moving by 100 MB between two registers
     /// a minute apart changes nothing the control plane keeps: no
     /// `worker:` change row, no revision. `Limits` says whole GiB, the
     /// capacity 256 MiB steps, and the inventory's key leaves capacity out.
@@ -670,7 +668,7 @@ mod caps_tests {
         assert_eq!(df_available_kib("Filesystem\nnothing here\n"), None);
     }
 
-    /// §18.11: the repos Build and Review configure, whose checkout is a
+    /// The repos Build and Review configure, whose checkout is a
     /// folder here; a configured clone that isn't there isn't offered.
     #[tokio::test]
     async fn configured_repos_are_the_checkouts_that_exist() {
@@ -709,7 +707,7 @@ mod caps_tests {
         assert!(disk_free_mb(&unmade) > 0);
     }
 
-    /// §28.1, V19, r2-SF2 (probe Q5): already-journaled minor-1 events are sent
+    /// Already-journaled minor-1 events are sent
     /// as-is to a control plane without their feature (never held, so Principal
     /// never blocks), logged once per stream, and an undecodable event on a
     /// control plane is stored `refused` while the stream's cursor moves on.
@@ -737,7 +735,7 @@ mod caps_tests {
         let events = vec![mk(1, &chk), mk(2, &drained), mk(3, &rej)];
         let m0: std::collections::BTreeSet<String> = ["activation.exec_gate".to_string()].into();
 
-        // Q5: note_unsupported_events logs once per stream and holds back nothing.
+        // note_unsupported_events logs once per stream and holds back nothing.
         let mut logged = std::collections::BTreeSet::new();
         let control = ControlId(random_id());
         assert_eq!(note_unsupported_events(control, &events, &m0, &mut logged), 1, "logs once for principal stream");

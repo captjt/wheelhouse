@@ -1,6 +1,6 @@
-//! Host pools (docs/fleet-v2.md §19.1, §19.6): names a run can be placed
+//! Host pools: names a run can be placed
 //! by, each with its own allowance (`projects`, `roles`), whose members are
-//! the workers whose grant names them (§19.2).
+//! the workers whose grant names them.
 //!
 //! - `GET /api/v1/pools`: every pool, host pools by name then each
 //!   provider's (`control::views::pools`), on a reader.
@@ -13,10 +13,10 @@
 //!
 //! Every command takes a `command_id` and replays through
 //! `exec_owner_commands` (subject `pool:<name>`), and goes on `exec_audit`.
-//! §21.7's triggers raise a pool's revision and write its change rows.
+//! The change-feed triggers raise a pool's revision and write its change rows.
 //! Provider pools are their provider's (M5): nothing here changes them.
 
-// The API's own error body (§3.5) is answered as it is: it isn't boxed.
+// The API's own error body is answered as it is: it isn't boxed.
 #![allow(clippy::result_large_err)]
 
 use anyhow::{Result, anyhow};
@@ -42,16 +42,16 @@ use crate::execution::spec::RoleKind;
 use crate::execution::views::PoolView;
 use crate::hub::Shared;
 
-/// The meta key of the last pool generation given (§19.5).
+/// The meta key of the last pool generation given.
 pub const META_POOL_GEN: &str = "exec.pool_gen";
 
-/// A host pool's name, and a label's (§19.3): `^[a-z0-9][a-z0-9-]{0,31}$`.
+/// A host pool's name, and a label's: `^[a-z0-9][a-z0-9-]{0,31}$`.
 pub fn name_ok(name: &str) -> bool {
     let b = name.as_bytes();
     (1..=32).contains(&b.len()) && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-/// A repo pattern a grant or a pool allows (§18.3 row 5): `*`, `owner/*`
+/// A repo pattern a grant or a pool allows: `*`, `owner/*`
 /// or `owner/name`, compared without case.
 pub fn pattern_ok(p: &str) -> bool {
     let part = |s: &str| !s.is_empty() && s.len() <= 100 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
@@ -61,7 +61,7 @@ pub fn pattern_ok(p: &str) -> bool {
     }
 }
 
-/// Whether `repo` (`owner/name`) matches any of `patterns` (§18.3 row 5).
+/// Whether `repo` (`owner/name`) matches any of `patterns`.
 pub fn repo_allowed(patterns: &BTreeSet<String>, repo: &str) -> bool {
     let repo = repo.to_ascii_lowercase();
     let Some((owner, _)) = repo.split_once('/') else { return false };
@@ -92,7 +92,7 @@ pub fn routes() -> Router<Shared> {
     Router::new().route("/api/v1/pools", get(list_route)).route("/api/v1/pools/{name}", axum::routing::put(put_route).delete(delete_route))
 }
 
-/// `PUT /api/v1/pools/{name}`'s body (§19.6).
+/// `PUT /api/v1/pools/{name}`'s body.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PutPool {
@@ -107,7 +107,7 @@ pub struct PutPool {
     pub expected_revision: Option<u64>,
 }
 
-/// `DELETE /api/v1/pools/{name}`'s body (§19.6).
+/// `DELETE /api/v1/pools/{name}`'s body.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeletePool {
@@ -237,7 +237,7 @@ fn revision_of(c: &Connection, name: &str) -> Result<Option<u64>> {
     Ok(c.query_row("SELECT revision FROM exec_pools WHERE name = ?1", [name], |r| r.get::<_, i64>(0)).optional()?.map(|r| r as u64))
 }
 
-/// §19.6's `PUT`: make the pool, or change the revision named. The answer
+/// `PUT`: make the pool, or change the revision named. The answer
 /// is its `PoolView`, as JSON.
 pub fn put(shared: &Shared, name: &str, req: &PutPool) -> std::result::Result<String, ApiError> {
     if !name_ok(name) {
@@ -264,8 +264,8 @@ pub fn put(shared: &Shared, name: &str, req: &PutPool) -> std::result::Result<St
             (None, Some(n)) => return Err(stale(name, None, n)),
             (None, None) => {
                 // Made again under an old name: never with a live grant that
-                // named the old one, which would join it unasked (review r1
-                // N6). A removal waits for those, so this guards only what
+                // named the old one, which would join it unasked. A
+                // removal waits for those, so this guards only what
                 // an older build left.
                 let named = named_by(c, name)?;
                 let invites = invited(c, name, &at)?;
@@ -335,8 +335,8 @@ fn holding(c: &Connection, name: &str, at: &str) -> Result<(Vec<String>, Vec<Str
     Ok((members, runs, invites))
 }
 
-/// The labels of the unused, unexpired invites whose grant names `name`
-/// (review r1 N6): the worker each would enroll joins the pool.
+/// The labels of the unused, unexpired invites whose grant names `name`:
+/// the worker each would enroll joins the pool.
 fn invited(c: &Connection, name: &str, at: &str) -> Result<Vec<String>> {
     let mut st = c.prepare(
         "SELECT label FROM exec_invites WHERE used_at IS NULL AND expires_at > ?2 AND json_valid(grant_json)
@@ -346,7 +346,7 @@ fn invited(c: &Connection, name: &str, at: &str) -> Result<Vec<String>> {
 }
 
 /// Workers not revoked whose grant names `name`, by label: none once a
-/// pool is removed, since its removal waits for them (review r1 N6).
+/// pool is removed, since its removal waits for them.
 fn named_by(c: &Connection, name: &str) -> Result<Vec<String>> {
     let mut st = c.prepare(
         "SELECT label FROM exec_workers WHERE state <> 'revoked' AND json_valid(grant_json)
@@ -355,7 +355,7 @@ fn named_by(c: &Connection, name: &str) -> Result<Vec<String>> {
     Ok(st.query_map([name], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
-/// §19.6's `DELETE`: only a pool with no members, no live runs and no
+/// `DELETE`: only a pool with no members, no live runs and no
 /// unused invite naming it, at the revision named. The answer is `{removed: name}`, as JSON.
 pub fn delete(shared: &Shared, name: &str, req: &DeletePool) -> std::result::Result<String, ApiError> {
     let digest = digest(&json!({ "remove": name, "expected_revision": req.expected_revision }));

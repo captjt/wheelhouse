@@ -1,6 +1,5 @@
-//! Round 2's regression tests on the control plane (spec/review-m2-a-r1.md):
-//! each fails at `4aa3b86`. Most are the reviewers' probes, asserting the
-//! fixed behavior.
+//! Round 2's regression tests on the control plane: each fails at
+//! `4aa3b86`. Most are the reviewers' probes, asserting the fixed behavior.
 
 use super::tests::*;
 use super::*;
@@ -23,7 +22,7 @@ fn events_of(shared: &Shared, attempt: AttemptRef) -> i64 {
     shared.lock().store.conn().query_row("SELECT count(*) FROM exec_events WHERE stream LIKE ?1", [format!("attempt:{attempt}%")], |r| r.get(0)).unwrap()
 }
 
-/// Sec-1 (security probes 1 and 1b): a worker's events on another worker's
+/// A worker's events on another worker's
 /// attempt are dropped before anything is kept: no quarantine, no row, no
 /// cursor, whether by a reused event ID or another digest at one place.
 #[tokio::test]
@@ -44,7 +43,7 @@ async fn r2_sec1_a_worker_never_touches_another_workers_attempt() {
     assert_eq!(events_of(&shared, theirs), 0, "nothing of it kept");
 }
 
-/// Sec-1 (security probe 10): events on made-up attempts keep no bytes and
+/// Events on made-up attempts keep no bytes and
 /// make no cursor.
 #[tokio::test]
 async fn r2_sec1_events_on_made_up_attempts_keep_nothing() {
@@ -61,7 +60,7 @@ async fn r2_sec1_events_on_made_up_attempts_keep_nothing() {
     assert_eq!((n, cursors), (0, 0));
 }
 
-/// Sec-2: a worker that floods is slowed (429 with `retry_after_ms`), and
+/// A worker that floods is slowed (429 with `retry_after_ms`), and
 /// only it: another worker's Register goes through meanwhile.
 #[tokio::test]
 async fn r2_sec2_a_flood_slows_its_worker_only() {
@@ -88,7 +87,7 @@ async fn r2_sec2_a_flood_slows_its_worker_only() {
     assert_eq!(w.header.connection, 1, "another worker's register goes through");
 }
 
-/// Sec-3 (security probe 2): what's held past holes is bounded per worker,
+/// What's held past holes is bounded per worker,
 /// across its streams: 512 events and 8 MiB.
 #[tokio::test]
 async fn r2_sec3_held_events_are_bounded_per_worker() {
@@ -109,7 +108,7 @@ async fn r2_sec3_held_events_are_bounded_per_worker() {
     assert!(held.len() <= 512 && held.iter().sum::<usize>() <= 8 << 20, "{} events, {} bytes held", held.len(), held.iter().sum::<usize>());
 }
 
-/// Sec-4 (security probe 4): a blob goes only to a live attempt the worker
+/// A blob goes only to a live attempt the worker
 /// holds, at most 16 of them.
 #[tokio::test]
 async fn r2_sec4_a_blob_goes_only_to_a_live_attempt_within_its_quota() {
@@ -131,7 +130,7 @@ async fn r2_sec4_a_blob_goes_only_to_a_live_attempt_within_its_quota() {
     assert_eq!(put(live, 17).await, StatusCode::FORBIDDEN, "the seventeenth is over its quota");
 }
 
-/// Sec-7 (security probe 8): an unsigned upload's body isn't read: refused
+/// An unsigned upload's body isn't read: refused
 /// on its headers.
 #[tokio::test]
 async fn r2_sec7_an_unsigned_upload_is_refused_before_its_body() {
@@ -155,7 +154,7 @@ async fn r2_sec7_an_unsigned_upload_is_refused_before_its_body() {
     assert!(read.load(Ordering::SeqCst) <= 1 << 20, "{} bytes of its body read", read.load(Ordering::SeqCst));
 }
 
-/// Proto-S5 (protocol probe 8): `pack` measures each event as it's sent,
+/// `pack` measures each event as it's sent,
 /// escapes and all: what it packs fits the control plane's 1 MiB.
 #[test]
 fn r2_proto_s5_what_pack_packs_fits_the_body_limit() {
@@ -176,7 +175,7 @@ fn r2_proto_s5_what_pack_packs_fits_the_body_limit() {
     assert!(body.len() <= t.max_body_bytes as usize, "{} bytes", body.len());
 }
 
-/// Proto-S7: a waiting exchange woken for a session that's over answers
+/// A waiting exchange woken for a session that's over answers
 /// 401, with no command.
 #[tokio::test]
 async fn r2_proto_s7_a_waiting_exchange_of_a_session_that_ended_is_401() {
@@ -192,7 +191,7 @@ async fn r2_proto_s7_a_waiting_exchange_of_a_session_that_ended_is_401() {
     assert_eq!(waiting.await.unwrap(), StatusCode::UNAUTHORIZED);
 }
 
-/// Proto-S8: two boots taking turns as one worker (A, B, A) are a clone:
+/// Two boots taking turns as one worker (A, B, A) are a clone:
 /// 409 `duplicate_worker`, the worker quarantined, its attempts
 /// inspected. A single restart (A, then B) is never one.
 #[tokio::test]
@@ -226,7 +225,7 @@ async fn r2_proto_s8_two_boots_taking_turns_are_a_clone() {
     assert_eq!(items[0]["actions"], json!(["wh workers revoke mbp --reason TEXT", "wh worker leave --new-key"]));
 }
 
-/// Nit (protocol probe 7): a lane stops at the first command that doesn't
+/// Nit: a lane stops at the first command that doesn't
 /// fit, so one attempt's commands never go out of order.
 #[test]
 fn r2_nit_fill_never_reorders_a_lane() {
@@ -244,7 +243,7 @@ fn r2_nit_fill_never_reorders_a_lane() {
     assert!(out.is_empty(), "sent {:?}", out.iter().map(|c| c.cmd_seq).collect::<Vec<_>>());
 }
 
-/// Nit (security probe 6): only the worker transport's own routes skip the
+/// Nit: only the worker transport's own routes skip the
 /// tailnet's owner check: any other path under `/worker/v1/` needs it.
 #[tokio::test]
 async fn r2_nit_only_the_worker_routes_skip_the_owner_check() {
@@ -338,7 +337,7 @@ async fn r2_nit_a_duplicate_rex_is_audited_once_and_inspects_both() {
     assert!(pending.iter().any(|x| matches!(&x.body, Command::Inspect(i) if i.attempt == Some(theirs))), "the other worker's attempt is inspected");
 }
 
-/// V14a: a register's reply carries `x-wh-control-sig` over its exact
+/// A register's reply carries `x-wh-control-sig` over its exact
 /// bytes; a changed verdict under a valid `Welcome.signature` fails it.
 #[tokio::test]
 async fn r2_v14a_the_register_reply_is_signed_over_its_bytes() {
@@ -359,7 +358,7 @@ async fn r2_v14a_the_register_reply_is_signed_over_its_bytes() {
     assert!(!enroll::verify_lines(&key, &lines, &sig), "the body's change fails it");
 }
 
-/// V14c (security probe 7): enrolled again, a worker starts its principal
+/// Enrolled again, a worker starts its principal
 /// stream at seq 1 and its commands at cmd_seq 1: a fresh machine's first
 /// event is admitted, and its first command is 1.
 #[tokio::test]
@@ -388,7 +387,7 @@ async fn r2_v14c_a_new_enrollment_starts_its_commands_and_principal_stream_again
     assert_eq!(first, 1, "the new enrollment's first command");
 }
 
-/// Sec-2 and Proto-S6: a worker drained while its request was checked is
+/// A worker drained while its request was checked is
 /// answered 503 with `retry_after_ms`, never a 401 with no retry; revoked
 /// then, it's a final 401 that says `revoked`.
 #[tokio::test]
@@ -420,7 +419,7 @@ async fn r2_sec2_changed_while_checked_is_503_and_revoked_is_final() {
     assert_eq!((status, e["refusal"].as_str()), (StatusCode::UNAUTHORIZED, Some("revoked")), "{e}");
 }
 
-/// Sec-7: blob uploads at once are bounded: two per worker, eight in all.
+/// Blob uploads at once are bounded: two per worker, eight in all.
 #[test]
 fn r2_sec7_uploads_at_once_are_bounded() {
     let links = Links::default();

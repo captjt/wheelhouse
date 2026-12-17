@@ -1,17 +1,17 @@
 //! Control-plane checks: queuing `RunChecks`, admitting `ChecksReported`, and
-//! coordinating repeats (docs/fleet-v2.md §26.7, §28.1, V19, M4-F).
+//! coordinating repeats.
 //!
 //! - [`request`] queues `Command::RunChecks` on a remote lineage's home worker
-//!   (respecting V19 feature negotiation for `checks.v1`), or reports
+//!   (respecting feature negotiation for `checks.v1`), or reports
 //!   [`Requested::Embedded`] when the lineage lives on the hub's own embedded
 //!   worker so Build runs `checks::run_witnessed` directly with no repeat.
 //! - [`take`] admits `EventBody::ChecksReported` on `Stream::Principal`: checks
 //!   that the sender is the lineage's current home worker at its current
-//!   generation (otherwise stored `late`, M4r1-S4) and writes one `observed`
-//!   `check-report` entry per report, marked `said` via `reported_by` (§6.2).
+//!   generation (otherwise stored `late`) and writes one `observed`
+//!   `check-report` entry per report, marked `said` via `reported_by`.
 //! - [`should_repeat`] and [`repeat_if_ready`] determine when all required
 //!   reports passed at `head` and invoke [`crate::checks::repeat`].
-//! - [`evidence_reports`] formats reported checks for `evidence::of` (M4-G).
+//! - [`evidence_reports`] formats reported checks for `evidence::of`.
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -61,8 +61,8 @@ pub fn lineage(c: &Connection, name: &str) -> Result<Option<LineageInfo>> {
     Ok(Some(LineageInfo { lineage, repo, docket, worker_id, generation: u32::try_from(generation.max(0)).unwrap_or(0), state, last_writer_run, last_writer_n }))
 }
 
-/// Whether `name` is currently homed on this hub's embedded worker (§26.7 item 4).
-#[allow(dead_code)] // M4-E calls it to choose embedded direct checks vs RunChecks.
+/// Whether `name` is currently homed on this hub's embedded worker.
+#[allow(dead_code)] // Chooses embedded direct checks vs RunChecks.
 pub fn is_embedded_lineage(c: &Connection, name: &str) -> Result<bool> {
     let Some(info) = lineage(c, name)? else { return Ok(false) };
     let Some(w) = info.worker_id else { return Ok(false) };
@@ -73,20 +73,20 @@ pub fn is_embedded_lineage(c: &Connection, name: &str) -> Result<bool> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Requested {
     /// The lineage is on the embedded worker (the hub's own disk): Build runs
-    /// `checks::run_witnessed` / `checks::spawn` directly with no repeat (§26.7 item 4).
+    /// `checks::run_witnessed` / `checks::spawn` directly with no repeat.
     Embedded { docket: String, repo: String, generation: u32 },
     /// `Command::RunChecks` was queued on the remote home worker's `Lane::Run` outbox.
     Queued { worker: WorkerId, generation: u32, cmd_seq: u64, command: CommandId },
-    /// V19: the home worker did not negotiate `checks.v1`; nothing was queued.
+    /// The home worker did not negotiate `checks.v1`; nothing was queued.
     UnsupportedFeature { worker: WorkerId, feature: &'static str },
 }
 
 /// Queue `RunChecks` on the lineage's home worker, or indicate that the lineage
-/// is on the embedded worker (§26.7, §28.1, V19).
+/// is on the embedded worker.
 ///
 /// Pins every `CheckDef.digest` with `Digest::of(format!("{name}\n{run}\n{timeout_s}"))`.
-/// Handles `OutboxError::UnsupportedFeature` explicitly under V19.
-#[allow(dead_code)] // M4-E calls it to schedule checks for Build lineages.
+/// Handles `OutboxError::UnsupportedFeature` explicitly.
+#[allow(dead_code)] // Schedules checks for Build lineages.
 pub fn request(c: &Connection, lineage_name: &str, head: &GitOid, specs: &[CheckSpec], at: &str) -> Result<Requested> {
     if specs.is_empty() {
         bail!("no checks configured for {lineage_name}");
@@ -113,14 +113,13 @@ pub fn request(c: &Connection, lineage_name: &str, head: &GitOid, specs: &[Check
 }
 
 /// Reason written into `exec_outbox.superseded` when a pending `RunChecks` for
-/// an old lineage generation is rewritten in place as a no-op `ReleaseOffer` (V16, r1-B1).
+/// an old lineage generation is rewritten in place as a no-op `ReleaseOffer`.
 pub const SUPERSEDED_GENERATION: &str = "generation";
 
 /// Rewrite pending `RunChecks` commands queued for an old lineage generation in
-/// place as the minor-0 no-op `ReleaseOffer` with nil offer/attempt (V16, §26.5
-/// step 4, r1-B1), preserving `cmd_seq`, `command_id` and `state = 'pending'` so
+/// place as the minor-0 no-op `ReleaseOffer` with nil offer/attempt, preserving `cmd_seq`, `command_id` and `state = 'pending'` so
 /// `commands_acked` never stalls on a hole. Returns how many rows were rewritten.
-#[allow(dead_code)] // M4-C calls it during lineage moves (§26.5 step 4).
+#[allow(dead_code)] // Lineage moves call it.
 pub fn void_pending_for_generation(c: &Connection, worker: WorkerId, lineage_name: &str, generation: u32) -> Result<usize> {
     let principal = cs::worker_principal(worker);
     let mut st = c.prepare(
@@ -152,11 +151,11 @@ pub fn void_pending_for_generation(c: &Connection, worker: WorkerId, lineage_nam
     Ok(rows.len())
 }
 
-/// Cap for check names written into record entries (r1-N1).
+/// Cap for check names written into record entries.
 const CHECK_NAME_MAX: usize = 80;
 
 /// Single-line sanitized check name: strips control characters, collapses
-/// whitespace onto one line, and caps length at `max` characters (r1-N1).
+/// whitespace onto one line, and caps length at `max` characters.
 fn one_line(s: &str, max: usize) -> String {
     let cleaned: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let single = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -169,15 +168,15 @@ fn check_output_meta_key(lineage: &str, generation: u32, head: &GitOid, digest: 
 
 /// Record that `digest` was uploaded as a `check_output` blob for
 /// `(lineage, generation, head)` so [`take`] may link it into a
-/// `check-report` entry's `blobs` list (r1-S6).
-#[allow(dead_code)] // M4-C's worker_api::blob_put calls it for purpose=check_output.
+/// `check-report` entry's `blobs` list.
+#[allow(dead_code)] // worker_api::blob_put calls it for purpose=check_output.
 pub fn record_check_output(c: &Connection, lineage: &str, generation: u32, head: &GitOid, digest: &Digest, at: &str) -> Result<()> {
     c.execute("INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", params![check_output_meta_key(lineage, generation, head, digest), at])?;
     Ok(())
 }
 
 /// True only when `digest` exists in `blobs` AND was recorded as `check_output`
-/// for `(lineage, generation, head)` (r1-S6).
+/// for `(lineage, generation, head)`.
 fn has_check_output_blob(c: &Connection, lineage: &str, generation: u32, head: &GitOid, digest: &Digest) -> Result<bool> {
     let key = check_output_meta_key(lineage, generation, head, digest);
     let proven = c.query_row("SELECT 1 FROM meta WHERE k = ?1", [key], |_| Ok(())).optional()?.is_some();
@@ -188,7 +187,7 @@ fn has_check_output_blob(c: &Connection, lineage: &str, generation: u32, head: &
     Ok(stored)
 }
 
-/// Latest non-void, non-superseded `RunChecks` queued for `(worker, lineage, generation, head)` (r1-N1).
+/// Latest non-void, non-superseded `RunChecks` queued for `(worker, lineage, generation, head)`.
 fn outstanding_run_checks(c: &Connection, worker: WorkerId, lineage_name: &str, generation: u32, head: &GitOid) -> Result<Option<RunChecks>> {
     let principal = cs::worker_principal(worker);
     let body: Option<String> = c
@@ -215,7 +214,7 @@ fn outstanding_run_checks(c: &Connection, worker: WorkerId, lineage_name: &str, 
     }
 }
 
-/// Build the `data` payload of an `observed` `check-report` entry (§26.7 item 2, `m4/checks.json`).
+/// Build the `data` payload of an `observed` `check-report` entry (`m4/checks.json`).
 #[allow(clippy::too_many_arguments)]
 pub fn report_entry_data(
     name: &str,
@@ -249,17 +248,17 @@ pub fn report_entry_data(
     })
 }
 
-/// Admit `EventBody::ChecksReported` inside `admit::batch`'s transaction (§26.7, §28.1).
+/// Admit `EventBody::ChecksReported` inside `admit::batch`'s transaction.
 ///
 /// - Must arrive on `Stream::Principal`; any other stream is `Refused` (`NoEdge`).
 /// - If the lineage doesn't exist, isn't `live`, has moved to another generation,
-///   has another home worker, or has no `last_writer_run` (r1-N5), returns
-///   `Disposition::Late` and writes no record entries (M4r1-S4).
+///   has another home worker, or has no `last_writer_run`, returns
+///   `Disposition::Late` and writes no record entries.
 /// - Compares non-refused reports against the outstanding `RunChecks` for
-///   `(worker, lineage, generation, head)` (count, sanitized names, digests; r1-N1).
+///   `(worker, lineage, generation, head)` (count, sanitized names, digests).
 /// - Links `rep.output` in `blobs` only when the store holds it with `check_output`
 ///   provenance for `(lineage, generation, head)`; otherwise omits it from `blobs`
-///   and sets `output_missing: true` (r1-S6).
+///   and sets `output_missing: true`.
 /// - Writes one `observed` `check-report` entry per report (marked `said`
 ///   via `reported_by`), queued through `record_outbox` if the docket's pen is away.
 #[allow(clippy::too_many_arguments)]
@@ -374,13 +373,13 @@ pub fn required_reports_passed(specs: &[CheckSpec], entries: &[Entry], head: &st
 /// Whether the control plane should repeat the checks at `head`: every required
 /// check passed in worker reports at `head` with matching definition digests,
 /// and the control plane does not already have passing witnessed checks there.
-#[allow(dead_code)] // M4-E calls it to decide whether to repeat reported checks.
+#[allow(dead_code)] // Decides whether to repeat reported checks.
 pub fn should_repeat(specs: &[CheckSpec], entries: &[Entry], head: &str) -> bool {
     required_reports_passed(specs, entries, head) && crate::checks::passed_at(specs, entries, head).is_err()
 }
 
 /// Repeat a lineage's checks at `head` if [`should_repeat`] holds.
-#[allow(dead_code)] // M4-E calls it to repeat when all required reports pass.
+#[allow(dead_code)] // Repeats when all required reports pass.
 pub async fn repeat_if_ready(shared: &Shared, docket: &str, lineage_name: &str, head: &str, specs: &[CheckSpec]) -> Result<Option<Vec<Value>>> {
     let due = {
         let core = shared.lock();
@@ -394,9 +393,9 @@ pub async fn repeat_if_ready(shared: &Shared, docket: &str, lineage_name: &str, 
 }
 
 /// Format reported checks (`observed` `check-report`) as `said` items for
-/// `evidence::of` (§26.7, `m4/checks.json`). Never emits `witnessed` or
+/// `evidence::of` (`m4/checks.json`). Never emits `witnessed` or
 /// `checkable`: a docket's done still needs witnessed or checkable evidence.
-#[allow(dead_code)] // M4-G calls it from `src/evidence.rs` (`evidence::of`).
+#[allow(dead_code)] // Called from `src/evidence.rs` (`evidence::of`).
 pub fn evidence_reports(st: &DocketState, entries: &[(i64, Entry)]) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
@@ -424,9 +423,9 @@ pub fn evidence_reports(st: &DocketState, entries: &[(i64, Entry)]) -> Vec<Value
     out
 }
 
-/// Helper for `POST /agent/v1/checks` (M4-D) so `wh check` from a managed pane
-/// writes the same `observed` `check-report` entry (§26.7 item 5).
-#[allow(dead_code, clippy::too_many_arguments)] // M4-D calls it from `src/control/agent_api.rs`.
+/// Helper for `POST /agent/v1/checks` so `wh check` from a managed pane
+/// writes the same `observed` `check-report` entry.
+#[allow(dead_code, clippy::too_many_arguments)] // Called from `src/control/agent_api.rs`.
 pub fn agent_check_report(
     name: &str,
     command: &str,
@@ -537,7 +536,7 @@ mod tests {
 
     /// Create a control-plane clone at `base` and a remote worker repo with a
     /// new commit `head`, cut a thin bundle `base..head`, and store a verified
-    /// checkpoint in `exec_checkpoints` + `blobs` (just as M4-C does).
+    /// checkpoint in `exec_checkpoints` + `blobs` (as a lineage move does).
     fn setup_verified_bundle(base_dir: &Path, core: &mut Core, docket: &str, lineage_name: &str, worker: WorkerId, file_body: &str) -> (PathBuf, PathBuf, GitOid, GitOid) {
         let ctrl_clone = base_dir.join("control-clone");
         std::fs::create_dir_all(&ctrl_clone).unwrap();
@@ -595,7 +594,7 @@ mod tests {
         (ctrl_clone, worker_clone, base_oid, head_oid)
     }
 
-    /// §29.4 M4-F row + `m4/checks.json`: exact command/event/report replay,
+    /// `m4/checks.json`: exact command/event/report replay,
     /// `passed_at_before` refuses, `evidence_reports` words reports as `said`.
     #[test]
     fn m4_checks_fixture_replays_report_admission_and_gate_refusal() {
@@ -626,7 +625,7 @@ mod tests {
         let Command::RunChecks(want_rc) = fixture_cmd else { panic!("expected fixture RunChecks") };
         assert_eq!((&rc.lineage, rc.generation, &rc.head, &rc.checks), (&want_rc.lineage, want_rc.generation, &want_rc.head, &want_rc.checks));
 
-        // Register the uploaded check_output blobs for the fixture's reports (as PUT /worker/v1/blobs does, r1-S6).
+        // Register the uploaded check_output blobs for the fixture's reports (as PUT /worker/v1/blobs does).
         let out_test = Digest::parse("sha256:5d8eb7fa9aaaad703c47ff874f31c1f362721b83011a53057a33547fdd867403").unwrap();
         let out_fmt = Digest::parse("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").unwrap();
         core.store.put_blob(out_test.hex(), b"test output", AT).unwrap();
@@ -798,7 +797,7 @@ mod tests {
         assert!(ev_said.iter().any(|x| x["how"] == "said" && x["what"] == format!("`test` passed on mbp at {short}")));
     }
 
-    /// §26.7 item 3: when the worker reports passing checks but the control plane's
+    /// When the worker reports passing checks but the control plane's
     /// repeat fails, the gate stays closed and both the witnessed check entry and
     /// `evidence_reports` show "passed on mbp, failed here".
     #[tokio::test]
@@ -852,7 +851,7 @@ mod tests {
         assert_eq!(ev_said[0]["what"], format!("`test` passed on mbp at {}, failed here", &head.as_str()[..7]));
     }
 
-    /// Brief + M4r1-S4: an old generation's report or a non-home worker's report
+    /// An old generation's report or a non-home worker's report
     /// is stored `late` and writes zero record entries; `void_pending_for_generation`
     /// voids pending `RunChecks` for the old generation only.
     #[test]
@@ -875,7 +874,7 @@ mod tests {
         assert_eq!(void_pending_for_generation(core.store.conn(), old_home, "build:D-50", 1).unwrap(), 1);
         let rewritten = cs::outbox_pending(core.store.conn(), &cs::worker_principal(old_home)).unwrap();
         assert_eq!(rewritten.len(), 1);
-        assert!(matches!(rewritten[0].body, Command::ReleaseOffer(_)), "rewritten in place as no-op ReleaseOffer (V16)");
+        assert!(matches!(rewritten[0].body, Command::ReleaseOffer(_)), "rewritten in place as no-op ReleaseOffer");
 
         core.store.conn().execute("UPDATE exec_lineages SET worker_id = ?2, generation = 2, revision = 2 WHERE lineage = ?1", params!["build:D-50", new_home.hex()]).unwrap();
 
@@ -911,7 +910,7 @@ mod tests {
         assert_eq!(reports[0].data["reported_by"]["label"], "studio-2");
     }
 
-    /// V19: `request` never queues `RunChecks` on a worker that didn't negotiate
+    /// `request` never queues `RunChecks` on a worker that didn't negotiate
     /// `checks.v1`, and queues once it negotiates `checks.v1`.
     #[test]
     fn v19_run_checks_queued_only_where_checks_v1_negotiated() {
@@ -939,7 +938,7 @@ mod tests {
         assert_eq!(cs::outbox_pending(core.store.conn(), &cs::worker_principal(worker)).unwrap().len(), 1);
     }
 
-    /// §26.7 item 4 + §29.4 M4-F row: the embedded worker's lineage runs checks
+    /// The embedded worker's lineage runs checks
     /// directly on the hub's disk (witnessed, no repeat needed).
     #[tokio::test]
     async fn embedded_lineage_checks_are_witnessed_directly_without_repeat() {
@@ -980,7 +979,7 @@ mod tests {
         assert_eq!(crate::checks::passed_at(&specs, &entries, head.as_str()), Ok(()));
     }
 
-    /// §26.7 item 5 + §29.4 M4-F row: `wh check` from a managed pane writes a
+    /// `wh check` from a managed pane writes a
     /// reported entry (`said`) that never opens a gate.
     #[test]
     fn pane_check_report_stays_said_and_never_opens_gate() {
@@ -1037,7 +1036,7 @@ mod tests {
         assert!(format!("{err:#}").contains("no verified bundle"), "{err:#}");
     }
 
-    /// V19 rollback + stream validation + dirty/digest guards:
+    /// Rollback + stream validation + dirty/digest guards:
     /// - A pending `RunChecks` is superseded in place when the worker drops `checks.v1`;
     /// - `ChecksReported` on an attempt stream (not Principal) is refused (`NoEdge`);
     /// - A dirty report or mismatched CheckDef digest never satisfies `should_repeat`.
@@ -1077,7 +1076,7 @@ mod tests {
         let entries = docket_entries(&core, "D-91");
         assert!(!should_repeat(&specs, &entries, head.as_str()), "dirty report must not satisfy should_repeat");
 
-        // Mismatched-digest report is refused at admit time (r1-N1).
+        // Mismatched-digest report is refused at admit time.
         let wrong_digest = Digest::of(b"stale-check-def");
         let bad_rep = CheckReport { name: "test".into(), digest: wrong_digest, exit: Some(0), ok: true, ms: 5, output: Digest::of(b"ok"), patch: None };
         let ev_clean_wrong_digest =
@@ -1094,7 +1093,7 @@ mod tests {
         assert_eq!(res, (Disposition::Refused, Some(ReasonCode::NoEdge), None));
     }
 
-    /// r1-B1 (V16): superseding an old generation's pending `RunChecks` ahead of
+    /// Superseding an old generation's pending `RunChecks` ahead of
     /// `ReleaseLineage` rewrites it in place as a no-op `ReleaseOffer` (keeping
     /// `cmd_seq`, `command_id` and `state = 'pending'`) so the worker receives
     /// both seq 1 and seq 2 and `commands_acked` advances to 2 with no hole.
@@ -1162,7 +1161,7 @@ mod tests {
         assert!(cs::outbox_pending(core.store.conn(), &cs::worker_principal(worker)).unwrap().is_empty());
     }
 
-    /// r1-N3 (Probe B): repeat runs in a `git clone --shared` scratch repo,
+    /// Repeat runs in a `git clone --shared` scratch repo,
     /// never a linked worktree of the publisher's clone, so check code writing
     /// `credential.helper` into `git rev-parse --git-common-dir`/config leaves
     /// the publisher clone's config untouched.
@@ -1207,7 +1206,7 @@ mod tests {
         assert!(!state_dir.join("checks").join("D-93").exists());
     }
 
-    /// r1-S7: `spawn_repeat` inserts into `RUNNING` before returning, returns
+    /// `spawn_repeat` inserts into `RUNNING` before returning, returns
     /// the existing run name if already running, and carries that run name into
     /// both `check` entries and `check-error` entries.
     #[tokio::test]
@@ -1235,7 +1234,7 @@ mod tests {
         assert_eq!(err.data["run"], r1);
     }
 
-    /// r1-S4: on a file-backed store, `repeat_with` reads and SHA-256-verifies
+    /// On a file-backed store, `repeat_with` reads and SHA-256-verifies
     /// the checkpoint manifest and bundle off the hub lock via `Store::readers()`.
     #[tokio::test]
     async fn r1_s4_repeat_reads_and_hashes_bundle_via_readers_off_lock() {
@@ -1263,7 +1262,7 @@ mod tests {
         assert_eq!(res[0]["ok"], true);
     }
 
-    /// r1-S6: an output blob that is missing from the store, or exists in the
+    /// An output blob that is missing from the store, or exists in the
     /// store without `check_output` provenance for `(lineage, generation, head)`,
     /// must NOT be named in `entry.blobs` and must set `output_missing: true`.
     #[test]
@@ -1311,7 +1310,7 @@ mod tests {
         assert!(got2.data.get("output_missing").is_none(), "proven output must not set output_missing: {}", got2.data);
     }
 
-    /// r1-N1: `take` compares reports against the outstanding `RunChecks`
+    /// `take` compares reports against the outstanding `RunChecks`
     /// (count, names, digests) and sanitizes names with `one_line` and a cap.
     #[test]
     fn r1_n1_take_validates_reports_against_outstanding_run_checks_and_sanitizes_names() {
@@ -1397,7 +1396,7 @@ mod tests {
         assert!(stored_name.starts_with("line1 line2 "));
     }
 
-    /// r1-N5: when a lineage has no `last_writer_run`, `take` refuses the
+    /// When a lineage has no `last_writer_run`, `take` refuses the
     /// report as `Disposition::Late` instead of attributing it to a zero `RunId`.
     #[test]
     fn r1_n5_take_refuses_report_as_late_when_lineage_has_no_last_writer() {

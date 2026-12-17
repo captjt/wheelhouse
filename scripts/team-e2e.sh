@@ -332,7 +332,7 @@ if [ -n "${HOLD:-}" ]; then
   until [ -e "$t/release" ]; do sleep 1; done
 fi
 
-step "A share ends the runs on its docket first (M1-F)"
+step "A share ends the runs on its docket first"
 R=$(as jordan new "Bucket sizes per plan")
 as jordan start --docket "$R" -C "$t/jordan/code/api" "Size the buckets" >/dev/null || fail "wh start --docket $R"
 run_of() { sqlite3 "$t/jordan/state/wheelhouse.db" "SELECT r.status || ' ' || COALESCE(r.outcome, '-') || ' ' || a.phase || ' ' || COALESCE(a.end_reason, '-') FROM exec_runs r JOIN exec_attempts a ON a.run_id = r.run_id AND a.n = r.current_n WHERE r.docket = '$1'"; }
@@ -342,7 +342,7 @@ RS=$(echo "$out" | sed -n 's/.* shared as \(ACME-[0-9]*\).*/\1/p')
 [ -n "$RS" ] || fail "the share of $R: $out"
 case "$(run_of "$R")" in "ended exited ended "*) ;; *) fail "the share didn't end $R's run first: $(run_of "$R")" ;; esac
 [ "$(sqlite3 "$t/jordan/state/wheelhouse.db" "SELECT count(*) FROM exec_runs WHERE docket = '$RS'")" = 0 ] || fail "a run on the shared $RS"
-ok "$R's run ended exited before $R went on as $RS, which has no runs (N9): $(run_of "$R")"
+ok "$R's run ended exited before $R went on as $RS, which has no runs: $(run_of "$R")"
 
 step "Sam's hub writes offline and catches up"
 stop_ws

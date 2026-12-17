@@ -1,4 +1,4 @@
-//! Outcome, reason and error codes (docs/fleet-v2.md §3.5).
+//! Outcome, reason and error codes.
 
 use serde::{Deserialize, Serialize};
 
@@ -83,7 +83,7 @@ pub enum ReasonCode {
     IdentityConflict,
     LateResult,
     Unreconciled,
-    // round 2: B1, B3, B4, B5, S8
+    // What a runtime or a worker observed: exits, sessions, panes, wrappers, restarts
     ObservedExit,
     NewSession,
     Left,
@@ -91,14 +91,14 @@ pub enum ReasonCode {
     WrapperGone,
     PenAway,
     RuntimeRestarted,
-    // round 3: N1, S9 note
+    // Admission and contention
     NotAdmitted,
     Contended,
-    // round 4: V7 (what `step()` refuses with, M1-A r1), V8
+    // What `step()` refuses with, and a stall
     NoEdge,
     AmbiguousEdge,
     Stalled,
-    // M3: eligibility and placement (§18.3, §18.10)
+    // M3: eligibility and placement
     WorkerDraining,
     WorkerQuarantined,
     WorkerUnreachable,
@@ -116,14 +116,14 @@ pub enum ReasonCode {
     ProjectCap,
     Withdrawn,
     DeclinedHere,
-    // M3: why a candidate won (§18.4's placement note)
+    // M3: why a candidate won
     RepoCached,
     Origin,
     MostFree,
     HoldsLineage,
-    // M3: the event store (§21.6); `BelowFloor`, not "stale epoch" (M3r1 notes)
+    // M3: the event store; `BelowFloor`, not "stale epoch"
     BelowFloor,
-    // M4: results, workspaces and effects (§25, §26)
+    // M4: results, workspaces and effects
     ResultMissing,
     ResultConflict,
     CheckpointIncomplete,
@@ -170,15 +170,15 @@ pub enum ErrorCode {
     AlreadyEnded,       // 409 never
     BindingManaged,     // 409 never        wh join from a pane another run holds
     DuplicateWrapper,   // 409 never        a second wrapper for one launch gets nothing
-    DuplicateWorker,    // 409 never        two machines register as one worker (M2-A r1)
+    DuplicateWorker,    // 409 never        two machines register as one worker
     LabelTaken,         // 409 after_change a live worker or provider has that label
     Gone,               // 410 never        a void launch, a token already claimed
     CursorExpired,      // 410 never        take a fresh snapshot
     AdmissionPressure,  // 429 later        retry_after_ms set
     Unavailable,        // 503 later
     OutcomeUnknown,     // 502 same_request the runtime may have acted: replay the request id
-    RuntimeEnrolled,    // 409 never        a basic `rex:` start on an enrolled worker's Rex (S10)
-    InvalidState,       // 409 after_change the run's state doesn't take that command (M1-E r2)
+    RuntimeEnrolled,    // 409 never        a basic `rex:` start on an enrolled worker's Rex
+    InvalidState,       // 409 after_change the run's state doesn't take that command
 }
 
 impl ErrorCode {
@@ -210,7 +210,7 @@ impl ErrorCode {
         ErrorCode::InvalidState,
     ];
 
-    /// The HTTP status this code answers with (§3.5, §9.4).
+    /// The HTTP status this code answers with.
     pub fn status(self) -> u16 {
         use ErrorCode::*;
         match self {
@@ -228,7 +228,7 @@ impl ErrorCode {
         }
     }
 
-    /// Whether, and when, the same call may be tried again (§3.5).
+    /// Whether, and when, the same call may be tried again.
     pub fn retry(self) -> Retry {
         use ErrorCode::*;
         match self {

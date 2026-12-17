@@ -12,7 +12,7 @@ fn rows(core: &Core, table: &str) -> i64 {
     core.store.conn().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
 }
 
-/// R1 (§5.4 #1): the run, queued at revision 1 with the docket's first
+/// R1: the run, queued at revision 1 with the docket's first
 /// ordinal; its request with the 202's bytes, which are success.json's but
 /// for the run's own ID, docket and times; and on the record, the docket's
 /// open (yours, titled by the prompt) and `run requested`.
@@ -47,7 +47,7 @@ fn a_submission_becomes_a_run_with_success_jsons_answer() {
     assert_eq!(e[1].actor.typ, "hub");
 }
 
-/// T04, I05 (replayed.json): the same request ID and intent answers the
+/// replayed.json: the same request ID and intent answers the
 /// first bytes again, marked replayed, and writes nothing; another intent
 /// under it is a conflict that names the run.
 #[test]
@@ -71,7 +71,7 @@ fn the_same_request_replays_and_another_intent_conflicts() {
     assert!(!submit_in(&mut core, &theirs).unwrap().replayed);
 }
 
-/// T04: two threads racing one request ID make one run, and both answers
+/// Two threads racing one request ID make one run, and both answers
 /// name it.
 #[test]
 fn two_threads_racing_one_request_make_one_run() {
@@ -95,7 +95,7 @@ fn two_threads_racing_one_request_make_one_run() {
     assert_eq!(kinds(&core, &got[0].docket), ["open", "observed"]);
 }
 
-/// T01, I04 (denied.json): held, closed, missing, a pen away, a shared
+/// denied.json: held, closed, missing, a pen away, a shared
 /// docket and a busy role are refused with their codes, and leave no row
 /// and no entry.
 #[test]

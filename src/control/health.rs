@@ -1,4 +1,4 @@
-//! The fleet's health (docs/fleet-v2.md §23.3, §23.5): `wh doctor`'s
+//! The fleet's health: `wh doctor`'s
 //! "Fleet" checks, each `ok`, `note`, `warn` or `bad` with the fix it
 //! prints, from the store on a reader and the hub's memory (its links, its
 //! worker), never under the hub lock for longer than taking those facts.
@@ -71,12 +71,12 @@ impl Check {
 
 /// The skew refusals kept, at most.
 const SKEW_KEPT: usize = 64;
-/// How long a skew refusal is counted (§23.3: the last hour).
+/// How long a skew refusal is counted: the last hour.
 const SKEW_FOR: Duration = Duration::from_secs(3600);
 
 static SKEW: Mutex<VecDeque<(Instant, WorkerId, i64)>> = Mutex::new(VecDeque::new());
 
-/// A worker's request refused for its clock (§10.2's window): kept an hour
+/// A worker's request refused for its clock (outside the signing window): kept an hour
 /// for `wh doctor`. `off_ms` is its clock less this one.
 pub fn skew_refused(worker: WorkerId, off_ms: i64) {
     let mut kept = SKEW.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,7 +178,7 @@ fn subject(w: &WorkerRow) -> String {
     format!("worker:{}", w.id.hex())
 }
 
-/// Every §23.3 check, M3's rows (Effects are M4's; record entries waiting
+/// Every fleet check, M3's rows (Effects are M4's; record entries waiting
 /// for a pen are `wh doctor`'s own, read from the store with the hub down).
 pub fn checks(c: &Connection, f: &Facts) -> Result<Vec<Check>> {
     let mut out = Vec::new();
@@ -290,7 +290,7 @@ fn duplicate_rex(ws: &[WorkerRow], out: &mut Vec<Check>) {
     }
 }
 
-/// Rex backend (M3-C): the backend in use and why; `cli` while `auto` with
+/// Rex backend: the backend in use and why; `cli` while `auto` with
 /// no `WH_REX` is a `note`, `api` not connected is `bad`.
 fn rex_backend(f: &Facts, out: &mut Vec<Check>) {
     let Some(w) = &f.worker else { return };
@@ -307,7 +307,7 @@ fn rex_backend(f: &Facts, out: &mut Vec<Check>) {
     out.push(check);
 }
 
-/// A rotation of this Mac's worker's key stuck (§19.4): its finisher
+/// A rotation of this Mac's worker's key stuck: its finisher
 /// stopped is `bad`. With `pending`, one waiting for an answer is a `note`
 /// (that reads the journal: never under the hub lock).
 fn rotation(f: &Facts, pending: bool, out: &mut Vec<Check>) {
@@ -486,7 +486,7 @@ fn stream_alias(c: &Connection, stream: &str) -> Result<Option<String>> {
     Ok(cs::run(c, rid)?.map(|r| format!("{}.{n}", r.alias())))
 }
 
-/// Change feed (M3-D): its epoch, floor and newest change; subjects it
+/// Change feed: its epoch, floor and newest change; subjects it
 /// couldn't read lately; resends found at or below an event floor.
 fn feed(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
     let epoch: Option<String> = rusqlite::OptionalExtension::optional(c.query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_CHANGES_EPOCH], |r| r.get(0)))?;
@@ -577,7 +577,7 @@ fn invites(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
     Ok(())
 }
 
-/// Effects (§23.3, §25.6, M4-G): publisher alerts (auth expired, rate limited,
+/// Effects: publisher alerts (auth expired, rate limited,
 /// gh socket refusal / local failure), kill switch held, stuck Sending rows
 /// past the 60 s deadline, and Unknown effects over 10 min.
 fn effects(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
@@ -643,7 +643,7 @@ fn effects(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
     Ok(())
 }
 
-/// Lineages (§23.5, §26.5, M4-G): parked lineages or moving lineages stuck
+/// Lineages: parked lineages or moving lineages stuck
 /// over 10 min without restoring on a worker.
 fn lineages(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
     let mut st = c.prepare("SELECT lineage, docket, state, reason, updated_at FROM exec_lineages WHERE state IN ('parked', 'moving') ORDER BY updated_at, lineage")?;
@@ -689,7 +689,7 @@ pub fn all(shared: &Shared) -> Result<Vec<Check>> {
     }
 }
 
-/// `GET /api/v1/doctor`: `{checks: [Check]}` (§23.3).
+/// `GET /api/v1/doctor`: `{checks: [Check]}`.
 pub fn routes() -> Router<Shared> {
     Router::new().route("/api/v1/doctor", get(doctor_route))
 }
@@ -708,8 +708,8 @@ fn unavailable(why: &str) -> Response {
     (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({ "error": e }))).into_response()
 }
 
-/// The fleet's attention items (§24.2's "wh doctor's bad fleet lines as
-/// items"), under the hub lock the attention list holds: only the cheap
+/// The fleet's attention items (`wh doctor`'s bad fleet lines as items),
+/// under the hub lock the attention list holds: only the cheap
 /// checks, and not a quarantined worker (`evidence` lists those already).
 /// Each `{docket: null, title, kind: "fleet", check, text, at, actions}`.
 pub fn attention(core: &crate::hub::Core) -> Vec<Value> {

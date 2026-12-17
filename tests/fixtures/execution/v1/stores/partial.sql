@@ -307,7 +307,7 @@ CREATE TRIGGER entries_place AFTER INSERT ON entries WHEN NEW.journal IS NULL BE
 END;
 CREATE TABLE IF NOT EXISTS exec_workers (  -- every worker: embedded, enrolled hosts, sandboxes, basic hosts
   worker_id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL,                      -- embedded | host | sandbox (a basic placement names the embedded worker, N7)
+  kind TEXT NOT NULL,                      -- embedded | host | sandbox (a basic placement names the embedded worker)
   label TEXT NOT NULL,
   key TEXT,                                -- ed25519:<hex>: embedded, host
   provider_id TEXT,                        -- sandbox
@@ -334,7 +334,7 @@ CREATE TABLE IF NOT EXISTS exec_runs (
   role_instance TEXT,                      -- NULL for agent
   spec TEXT NOT NULL,                      -- normalized RunSpec, canonical bytes
   spec_digest TEXT NOT NULL,
-  policy TEXT NOT NULL,                    -- effective policy, JSON (§7.2)
+  policy TEXT NOT NULL,                    -- effective policy, JSON
   principal TEXT NOT NULL,                 -- the Submitter: owner | controller:review | controller:build
   origin TEXT NOT NULL,                    -- api | start | join | review | build
   made_docket INTEGER NOT NULL DEFAULT 0,  -- 1: the accept opened the docket

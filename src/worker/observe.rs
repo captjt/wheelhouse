@@ -1,4 +1,4 @@
-//! What the worker sees of its Rex (docs/fleet-v2.md §8.1): `Observe`, over
+//! What the worker sees of its Rex: `Observe`, over
 //! the hub's mirror, which the hub's own Rex follower keeps current. The
 //! embedded worker never starts a second follower, and it sees only the
 //! local Rex server's panes: never a Rex host's, never a Herdr terminal.
@@ -17,7 +17,7 @@ pub struct PaneView {
     pub session_label: String,
     pub window: Option<String>,
     pub label: String,
-    /// The foreground process's name and pid (N5).
+    /// The foreground process's name and pid.
     pub process: Option<String>,
     pub pid: Option<u32>,
     pub records: Vec<Record>,
@@ -26,7 +26,7 @@ pub struct PaneView {
 }
 
 impl PaneView {
-    /// The wrapper's status record for `correlation` (B5): `app: "wh"`,
+    /// The wrapper's status record for `correlation`: `app: "wh"`,
     /// its title the correlation.
     pub fn wrapper_record(&self, correlation: &str) -> Option<&Record> {
         self.records.iter().find(|r| r.is_wrapper() && r.title.as_deref() == Some(correlation))
@@ -40,7 +40,7 @@ impl PaneView {
     }
 
     /// Whether the foreground process is `name` with `pid`: a wrapper's
-    /// liveness, judged by its process, never by a status record (B4, N5).
+    /// liveness, judged by its process, never by a status record.
     pub fn runs(&self, name: &str, pid: u32) -> bool {
         self.pid == Some(pid) && self.process.as_deref() == Some(name)
     }
@@ -71,7 +71,7 @@ pub trait Observe: Send + Sync {
 }
 
 /// The hub's mirror, read under its lock, briefly: never while the
-/// worker holds its journal (§5.4).
+/// worker holds its journal.
 pub struct MirrorObserve(pub Shared);
 
 fn local_rex(p: &crate::mirror::Pane) -> bool {
@@ -126,7 +126,7 @@ impl Observe for MirrorObserve {
 }
 
 /// An `Observe` installed after the worker boots: `worker::boot` runs
-/// before the hub's `Shared` exists (N8). Until then it sees nothing, and
+/// before the hub's `Shared` exists. Until then it sees nothing, and
 /// says so: coverage failed, every pane unknown.
 #[derive(Default)]
 pub struct Later(OnceLock<Arc<dyn Observe>>);

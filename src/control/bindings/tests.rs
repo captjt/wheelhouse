@@ -1,5 +1,4 @@
-//! Live input by binding on the control plane (docs/fleet-v2.md §9.2,
-//! §10.6's `Deliver`; T11's control-plane half), with stand-in workers that
+//! Live input by binding on the control plane (T11's control-plane half), with stand-in workers that
 //! speak `/worker/v1` over the hub's own router: two workers with the same
 //! pane label and block each get only their own input; a stale generation
 //! and a stale push are refused with nothing queued; a replay is the first
@@ -491,7 +490,7 @@ fn a_prompt_digest_names_one_prompt() {
     assert_eq!(digest_seen(&seen("perm-7", Some("t1"), None, None)), Some(quiet));
 }
 
-// ---- review round 1 ------------------------------------------------------------------
+// ---- edge cases ----------------------------------------------------------------------
 
 /// Should-fix 1: an answer's expiry is scheduled when it's queued, so it
 /// expires even when its caller goes away first (a phone's request timed
@@ -517,7 +516,7 @@ async fn r2_an_answer_expires_even_when_its_caller_goes_away() {
     );
 }
 
-/// Nit 4: resolving an expired delivery neutralizes its command if the
+/// Resolving an expired delivery neutralizes its command if the
 /// worker hasn't taken it, and says when the worker has it already: it may
 /// still type it.
 #[tokio::test]
@@ -545,7 +544,7 @@ async fn r2_resolving_an_expired_delivery_says_whether_it_may_still_type() {
     assert!(matches!(&input_commands(&shared, b.c.worker)[..], [WireCommand { body: Command::Deliver(d), .. }] if d.generation == 0), "neutralized");
 }
 
-/// Nit 6: a remote agent is named by its binding; a pane's block always
+/// A remote agent is named by its binding; a pane's block always
 /// means this hub's own pane, as before, even when a remote agent of the
 /// docket has the same block.
 #[tokio::test]
@@ -560,7 +559,7 @@ async fn r2_remote_agents_are_named_by_binding_and_local_panes_as_before() {
     assert_eq!(remote_on(&core, &d, None).unwrap(), None, "a docket with a local agent: its own lead, as before");
 }
 
-/// Nit 7: a peer Mac's forwarded request (`via`) never takes the remote
+/// A peer Mac's forwarded request (`via`) never takes the remote
 /// path, so its asker is never lost.
 #[tokio::test]
 async fn r2_a_peers_request_never_takes_the_remote_path() {
@@ -577,7 +576,7 @@ async fn r2_a_peers_request_never_takes_the_remote_path() {
     assert!(input_commands(&shared, b.c.worker).is_empty(), "nothing sent for a peer");
 }
 
-/// Nit 7: an approval whose asker was lost (a restart between the tap and
+/// An approval whose asker was lost (a restart between the tap and
 /// the worker's word) says `unknown`, never "you".
 #[tokio::test]
 async fn r2_an_approval_whose_asker_was_lost_says_unknown() {

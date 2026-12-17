@@ -1,15 +1,15 @@
-//! The owner API v1 (docs/fleet-v2.md §9): runs and workers, for `wh run`,
+//! The owner API v1: runs and workers, for `wh run`,
 //! `wh workers` and the apps. Served on the hub's own listeners with their
 //! own checks (`server::router`); the principal is the owner.
 //!
-//! - Reads take no hub lock: they read through `Store::readers()` (S6).
-//! - Every error is `{"error": ApiError}` (§3.5), with the status §9.4 gives.
-//! - `POST /api/v1/runs` and a cancel go to the dispatcher (§7.1) through
+//! - Reads take no hub lock: they read through `Store::readers()`.
+//! - Every error is `{"error": ApiError}`, with its code's status.
+//! - `POST /api/v1/runs` and a cancel go to the dispatcher through
 //!   [`Dispatch`], the one seam to `control::dispatch`. Everything else a
-//!   command does (mark lost, retry, resolve) commits here, through M1-B's
+//!   command does (mark lost, retry, resolve) commits here, through
 //!   `admit::apply`, in one transaction with its command's row.
 //! - Clients learn of a run's change from `/api/events`'s `run` event,
-//!   which [`announce`] sends for every revision it sees (§9.2).
+//!   which [`announce`] sends for every revision it sees.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,13 +38,13 @@ use crate::execution::transition::{self as tr, Actor, Event};
 use crate::hub::{Shared, Who};
 use crate::store::Tx;
 
-/// The principal every owner API call acts as (§9.1).
+/// The principal every owner API call acts as.
 pub const OWNER: &str = "owner";
 
-// ---- the seam to the dispatcher (§7.1) ---------------------------------------------
+// ---- the seam to the dispatcher ----------------------------------------------------
 
-/// A cancel, as the owner API asks the dispatcher for one (N3, §7.3's two
-/// cancel rows). The dispatcher checks the revision again inside its own
+/// A cancel, as the owner API asks the dispatcher for one (an owner's
+/// cancel). The dispatcher checks the revision again inside its own
 /// transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cancel {
@@ -57,7 +57,7 @@ pub struct Cancel {
     pub keep_pane: bool,
 }
 
-/// A command kept by its ID (`exec_owner_commands`, §9.1): what it asked,
+/// A command kept by its ID (`exec_owner_commands`): what it asked,
 /// as its digest. The same ID asking the same again gets its first answer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwnerCommand {
@@ -103,13 +103,13 @@ pub fn keep(c: &Connection, run: RunId, cmd: &OwnerCommand) -> Result<String> {
     Ok(body)
 }
 
-/// What the owner API needs of the dispatcher (§7.1): its `submit` and
+/// What the owner API needs of the dispatcher: its `submit` and
 /// `cancel`, as the owner, and a retry's next attempt.
 /// `control::dispatch::Dispatcher` implements it; tests give a stand-in.
 pub trait Dispatch: Send + Sync {
     /// Normalize, accept, then place and drive the run. Returns once the
     /// run is durable; never waits on a runtime.
-    #[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+    #[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
     fn submit(&self, shared: &Shared, req: RunRequest) -> std::result::Result<Accepted, ApiError>;
     /// A20 (or R2 in the queue), as the owner, with the command's row in
     /// the cancel's own commit (`keep`): (the 200's bytes, whether it's a
@@ -118,7 +118,7 @@ pub trait Dispatch: Send + Sync {
     fn cancel(&self, shared: &Shared, c: &Cancel, cmd: &OwnerCommand) -> std::result::Result<(String, bool), ApiError>;
     /// After a retry's commit (R5, after A28 for `--supersede`): the run is
     /// queued, and the dispatcher's pass places it, or its fast path when
-    /// nothing else waits. A retry is never placed inline (M3r1-S1).
+    /// nothing else waits. A retry is never placed inline.
     fn wake(&self, shared: &Shared, run: RunId);
 }
 
@@ -180,8 +180,8 @@ fn as_api(e: anyhow::Error) -> ApiError {
     }
 }
 
-/// `{"error": ApiError}` with its status (§9.4); a 429 says when to try
-/// again in `retry-after` too, in whole seconds (§20.3).
+/// `{"error": ApiError}` with its status; a 429 says when to try
+/// again in `retry-after` too, in whole seconds.
 fn error(e: ApiError) -> Response {
     let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let wait = (status == StatusCode::TOO_MANY_REQUESTS).then_some(e.retry_after_ms).flatten();
@@ -204,7 +204,7 @@ fn replayed(mut res: Response) -> Response {
     res
 }
 
-/// Read on a reader of its own, never under the hub lock (S6); a store in
+/// Read on a reader of its own, never under the hub lock; a store in
 /// memory (tests) has none, so it's read under the lock there.
 fn read<R>(shared: &Shared, mut f: impl FnMut(&Connection) -> Result<R>) -> Result<R> {
     let readers = shared.lock().store.readers();
@@ -216,7 +216,7 @@ fn read<R>(shared: &Shared, mut f: impl FnMut(&Connection) -> Result<R>) -> Resu
 
 // ---- POST /api/v1/runs ------------------------------------------------------------------
 
-/// §9.2's submit: the request read and checked here (400, 422), then the
+/// The submit: the request read and checked here (400, 422), then the
 /// dispatcher's `submit`. 202 with the stored bytes, `Location`, and
 /// `x-wh-replayed` on a replay.
 async fn runs_submit(State(shared): State<Shared>, Extension(d): Extension<Arc<dyn Dispatch>>, body: Bytes) -> Response {
@@ -224,11 +224,11 @@ async fn runs_submit(State(shared): State<Shared>, Extension(d): Extension<Arc<d
         Ok(r) => r,
         Err(e) => return error(e),
     };
-    // S9 (§11): a run for a docket this hub doesn't write is the Studio's,
+    // A run for a docket this hub doesn't write is the Studio's,
     // when this Mac's worker serves one: sent there with its request ID. A
     // request this hub took already is its own, and replays here; one sent
     // there before goes there again, or, the Studio not reached, is never
-    // started here (M2-B r1, N6).
+    // started here.
     match super::forward::route(&shared, Some(req.request_id), true, &req.spec.target, req.spec.placement.as_ref()) {
         super::forward::Route::Here => {}
         super::forward::Route::There(s) => return super::forward::submit(&shared, &s, req).await,
@@ -252,13 +252,12 @@ fn submitted(acc: &Accepted) -> Response {
     if acc.replayed { replayed(res) } else { res }
 }
 
-/// A `RunRequest` from the body, with §9's refusals that come before the
+/// A `RunRequest` from the body, with the refusals that come before the
 /// dispatcher: a body that isn't one (400 `malformed`, a duplicate field
 /// included), another version (400), a required feature this build
 /// doesn't know (422 `unsupported_feature`), and what Fleet v2 leaves on
-/// the legacy path (422 `invalid_spec`): Herdr (§7.2, D8) and shared
-/// dockets (§6.4).
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+/// the legacy path (422 `invalid_spec`): Herdr and shared dockets.
+#[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
 fn request(shared: &Shared, body: &[u8]) -> std::result::Result<RunRequest, ApiError> {
     let v: Value = serde_json::from_slice(body).map_err(|e| api_error(ErrorCode::Malformed, format!("The body isn't JSON: {e}.")))?;
     if !v.is_object() || v.get("v").is_none() {
@@ -317,7 +316,7 @@ async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Resp
     match res {
         Ok((id, v)) => {
             // An alias both hubs gave (a docket whose pen moved between them)
-            // is asked about, never guessed (M2-B r1, N6).
+            // is asked about, never guessed.
             if let Some(refused) = two_runs(&shared, &run, id).await {
                 return error(refused);
             }
@@ -326,7 +325,7 @@ async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Resp
         Err(e) => {
             let e = as_api(e);
             match (e.code, super::forward::studio(&shared)) {
-                // S9: any run this hub doesn't have is the Studio's to show.
+                // Any run this hub doesn't have is the Studio's to show.
                 (ErrorCode::NotFound, Some(s)) => super::forward::run_call(&s, reqwest::Method::GET, &format!("/api/v1/runs/{}", crate::enc(&run)), None).await,
                 _ => error(e),
             }
@@ -335,7 +334,7 @@ async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Resp
 }
 
 /// When `name` is an alias and the Studio has a run by it too: the refusal
-/// that asks which one is meant (M2-B r1, N6). Asked only for an alias, and
+/// that asks which one is meant. Asked only for an alias, and
 /// only while this Mac's worker serves a Studio.
 async fn two_runs(shared: &Shared, name: &str, here: RunId) -> Option<ApiError> {
     if !name.contains('/') {
@@ -347,15 +346,15 @@ async fn two_runs(shared: &Shared, name: &str, here: RunId) -> Option<ApiError> 
 }
 
 /// A run with its attempts and what's allowed now: the feed's run object
-/// (`control::views`, M3-A), as a command's 200 carries it.
+/// (`control::views`), as a command's 200 carries it.
 fn view(c: &Connection, id: RunId) -> Result<crate::control::views::RunObject> {
     crate::control::views::run_object(c, id)?.ok_or_else(|| anyhow!("run {id} wasn't kept"))
 }
 
-/// `GET /api/v1/runs/{run}` (§23.1): the run object, plus its `placement`
-/// (`Explanation`, §18.10), `allocations` (`[{attempt, class, amount, state}]`,
-/// §23.2), and for a live remote binding its `live: {state, prompt}`
-/// (`control::live`, B6) and any T11 `blocked_by` on its current binding.
+/// `GET /api/v1/runs/{run}`: the run object, plus its `placement`
+/// (`Explanation`), `allocations` (`[{attempt, class, amount, state}]`),
+/// and for a live remote binding its `live: {state, prompt}`
+/// (`control::live`) and any T11 `blocked_by` on its current binding.
 fn shown(c: &Connection, facts: &super::dispatch::Facts, settings: &super::dispatch::Settings, live: &super::live::Bindings, id: RunId) -> Result<Value> {
     let mut v = serde_json::to_value(view(c, id)?)?;
     let allocations: Vec<Value> = cs::allocations_of(c, id)?.into_iter().map(|a| json!({ "attempt": a.attempt, "class": a.class, "amount": a.amount, "state": a.state })).collect();
@@ -365,7 +364,7 @@ fn shown(c: &Connection, facts: &super::dispatch::Facts, settings: &super::dispa
     Ok(v)
 }
 
-/// Add a live remote binding's `live: {state, prompt, seen}` (B6, r1-S1) and
+/// Add a live remote binding's `live: {state, prompt, seen}` and
 /// any T11 `blocked_by: {delivery, state}` on the current attempt's binding.
 fn enrich_run(c: &Connection, live: &super::live::Bindings, v: &mut Value) -> Result<()> {
     let current = v["current"].as_u64();
@@ -411,7 +410,7 @@ struct ListQ {
     status: Option<String>,
     limit: Option<String>,
     after: Option<String>,
-    /// A project key (§18.2): `repo:acme/api`, `folder:/Users/you/x`, or
+    /// A project key: `repo:acme/api`, `folder:/Users/you/x`, or
     /// `acme/api` for its repo.
     project: Option<String>,
     /// A worker, by ID or label: the runs whose current attempt is on it.
@@ -436,7 +435,7 @@ fn project_key(p: &str) -> String {
 const PAGE_MAX: u32 = 200;
 
 /// `GET /api/v1/runs?docket=D-12&status=live&limit=50&after=<run>`, with
-/// `project=` and `worker=` (M3, §23.1): newest first, `next` naming where
+/// `project=` and `worker=` (M3): newest first, `next` naming where
 /// the next page starts. `status=queued` is the runs waiting to be placed.
 async fn runs_list(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Response {
     let status = q.status.as_deref().unwrap_or("live");
@@ -474,7 +473,7 @@ async fn runs_list(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Resp
     match res {
         Ok((runs, next)) => {
             let mut v = json!({ "runs": runs, "next": next });
-            // S9: the runs other control planes placed on this Mac, from its
+            // The runs other control planes placed on this Mac, from its
             // worker's journal, labeled with their control plane's name. On
             // the first page of the live ones, for no docket in particular.
             if after.is_none() && docket.is_none() && project.is_none() && worker.is_none() && matches!(status, "live" | "all") {
@@ -561,7 +560,7 @@ fn find_run(c: &Connection, s: &str) -> Result<RunId> {
 
 // ---- POST /api/v1/runs/{run}/commands -----------------------------------------------------
 
-/// §9.2's command body.
+/// A command's body.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CommandBody {
@@ -620,9 +619,9 @@ impl CommandBody {
 /// `POST /api/v1/runs/{run}/commands`: cancel (the dispatcher's), retry,
 /// resolve and mark_lost (here). 200 `{run: RunState}`; the same
 /// command ID with the same body answers its first bytes again, with
-/// `x-wh-replayed` (§9.1).
+/// `x-wh-replayed`.
 async fn runs_command(State(shared): State<Shared>, Extension(d): Extension<Arc<dyn Dispatch>>, Path(run): Path<String>, body: Bytes) -> Response {
-    // S9: a command for a run this hub doesn't have goes to the Studio, as
+    // A command for a run this hub doesn't have goes to the Studio, as
     // it was sent (`wh run cancel` and the rest).
     if let Some(s) = super::forward::studio(&shared) {
         let here = read(&shared, |c| {
@@ -665,7 +664,7 @@ async fn runs_command(State(shared): State<Shared>, Extension(d): Extension<Arc<
 }
 
 /// A command, done: (the 200's bytes, whether it's a replay).
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+#[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
 fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> std::result::Result<(String, bool), ApiError> {
     if cmd.action == Action::Cancel {
         return cancel(shared, d, run, cmd);
@@ -674,7 +673,7 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
     // A27's stop proof is the mirror's (the pane shown gone), read under the
     // same lock as the commit, so nothing moves between.
     let gone = (cmd.action == Action::Resolve).then(|| shown_gone(&core, run)).flatten();
-    // R5's new place and aging start on the hub's clock (§18.14).
+    // R5's new place and aging start on the hub's clock.
     let now = core.clock.wall();
     let res = core.commit(&[Who::Hub], |tx, s| {
         let r = checked(tx.conn(), run, cmd)?;
@@ -697,7 +696,7 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
         core.runs.wake();
     }
     // A canceled run marked lost: its pane, if the mirror shows it already,
-    // closes (the cancel stands, V13a).
+    // closes (the cancel stands).
     if cmd.action == Action::MarkLost
         && matches!(&res, Ok(((_, false, _, _), _)))
         && let Ok(Some(r)) = find_run(core.store.conn(), run).and_then(|id| cs::run(core.store.conn(), id))
@@ -726,7 +725,7 @@ fn shown_gone(core: &crate::hub::Core, run: &str) -> Option<(String, bool)> {
     let block = b.block.clone()?;
     // A remote attempt's pane is on its worker's Rex: only its worker shows
     // it gone (its inventory, an Inspect's answer, a `Stopped`), never this
-    // Mac's mirror (M2-A r1, Proto-B2).
+    // Mac's mirror.
     let gone = if a.kind == crate::execution::transition::AttemptKind::Remote {
         crate::control::worker_api::shown_gone_by_worker(core, &a, &b)
     } else {
@@ -782,7 +781,7 @@ fn checked(c: &Connection, run: &str, cmd: &CommandBody) -> Result<Checked> {
 
 /// The 200's body: the run as it is now, with its attempts.
 /// With its `permitted`, as `GET /api/v1/runs/{run}` gives it, so a client
-/// needn't read the run again (review m1-d1 r3a).
+/// needn't read the run again.
 fn answer(c: &Connection, run: RunId) -> Result<String> {
     Ok(serde_json::to_string(&json!({ "run": view(c, run)? }))?)
 }
@@ -822,7 +821,7 @@ fn block_of(c: &Connection, a: &AttemptRow) -> Result<String> {
     Ok(cs::binding_of(c, a.attempt_ref())?.and_then(|b| b.block).unwrap_or_default())
 }
 
-/// A28's check (§4.2): never for a writable workspace until its lock is
+/// A28's check: never for a writable workspace until its lock is
 /// released with proof. In M1 every dispatched workspace is a folder.
 fn writable(r: &RunRow, a: &AttemptRow, doing: &str) -> Result<()> {
     let spec = r.spec()?;
@@ -836,12 +835,12 @@ fn writable(r: &RunRow, a: &AttemptRow, doing: &str) -> Result<()> {
     Ok(())
 }
 
-/// A28 on `mark_lost` (V8, §4.6): the attempt ends `lost` on your word, with
+/// A28 on `mark_lost`: the attempt ends `lost` on your word, with
 /// no new attempt. Its slot and any lock stay held until stop or absence
 /// proof (`held`). Its release, if claimed, and `run ended` with `by`, in
 /// one commit with the command. On a revoked worker, the revoke was
 /// isolation proof: the hold lets go of its slot, permits and lock at
-/// once, in that commit (M3r1-S7, §18.7, §23.5).
+/// once, in that commit.
 fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody, now: &str) -> Result<bool> {
     let a = live(r, current.as_ref(), "mark lost")?;
     let step = tr::step(&a.attempt(), &Event::MarkLost, Actor::Owner).map_err(|_| {
@@ -873,7 +872,7 @@ fn mark_lost(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, curren
     Ok(released)
 }
 
-/// A27 (§4.2): a quarantined attempt ends `lost` or `canceled`, your word,
+/// A27: a quarantined attempt ends `lost` or `canceled`, your word,
 /// with stop proof: its recorded pane shown gone by the mirror.
 fn resolve(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody, gone: Option<(String, bool)>) -> Result<()> {
     let a = live(r, current.as_ref(), "resolve")?;
@@ -881,7 +880,7 @@ fn resolve(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current:
         .map_err(|_| refused_on(ErrorCode::InvalidState, format!("{} is {}: only a quarantined attempt is resolved.", alias_of(r, a), cs::word(&a.phase)), r))?;
     let block = block_of(tx.conn(), a)?;
     // No pane on record is the "the create may have run" case (A9, A31u
-    // before A7): never proof (review r1, E1). Mark lost keeps its slot.
+    // before A7): never proof. Mark lost keeps its slot.
     if block.is_empty() {
         return Err(refused_on(
             ErrorCode::InvalidState,
@@ -907,7 +906,7 @@ fn resolve(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current:
     audit(tx.conn(), "resolve", r, cmd.reason().as_deref())
 }
 
-/// R5 (§4.3), after A28 `superseded` for an uncertain or quarantined
+/// R5, after A28 `superseded` for an uncertain or quarantined
 /// attempt when `supersede` is set: the run is queued again for a new
 /// attempt, with `run retried` on the record. The dispatcher places it
 /// once this commits (its `wake`).
@@ -920,10 +919,10 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
                 writable(&r, &a, "it's superseded")?;
                 let step = tr::step(&a.attempt(), &Event::Supersede, Actor::Owner).map_err(|e| anyhow!("{}: {e}", alias_of(&r, &a)))?;
                 let block = block_of(tx.conn(), &a)?;
-                // §18.7 (r2-call1): an Unknown attempt may still be running, so
-                // superseding it holds it as `mark_lost` does (V8): charged, its
-                // lock kept, until stop or absence proof. A revoked worker's
-                // runtime is fenced, which is that proof (M3r1-S7).
+                // An Unknown attempt may still be running, so superseding
+                // it holds it as `mark_lost` does: charged, its lock kept,
+                // until stop or absence proof. A revoked worker's runtime is
+                // fenced, which is that proof.
                 let hold = a.phase == AttemptPhase::Unknown && !on_revoked(tx.conn(), &a)?;
                 let fx = Effects {
                     end: Some(End::new(Outcome::Superseded, ReasonCode::SupersededByRun)),
@@ -972,7 +971,7 @@ fn retry(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, r: &RunRow, current: O
     next.desired = Desired::Run;
     next.holds_role = true;
     next.queue = None;
-    // R5 enters the queue last, as R1 does: a new place, and aging from now (§27.2).
+    // R5 enters the queue last, as R1 does: a new place, and aging from now.
     next.queue_seq = Some(cs::next_queue_seq(c)?);
     next.queued_at = Some(at.clone());
     let next = cs::put_run_moved(c, &r, &next, &at, true)?;
@@ -990,11 +989,11 @@ fn on_revoked(c: &rusqlite::Connection, a: &AttemptRow) -> Result<bool> {
     })
 }
 
-/// A cancel goes to the dispatcher (N3) after this command's checks: the
+/// A cancel goes to the dispatcher after this command's checks: the
 /// dispatcher checks them again in its own commit, and keeps the command's
 /// row in it. A second cancel of a run already canceled changes nothing
-/// there (V11): its row alone is kept.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+/// there: its row alone is kept.
+#[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
 fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> std::result::Result<(String, bool), ApiError> {
     let r = {
         let core = shared.lock();
@@ -1015,7 +1014,7 @@ fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> st
         }
     }
     // A run already canceled goes to the dispatcher too: a no-op there, in
-    // every phase, but for a stuck close it issues again (V11).
+    // every phase, but for a stuck close it issues again.
     d.cancel(
         shared,
         &Cancel { run: r.run_id, expected_revision: cmd.expected_revision, expected_attempt: cmd.expected_attempt, reason: cmd.reason(), keep_pane: cmd.keep_pane },
@@ -1026,14 +1025,14 @@ fn cancel(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> st
 // ---- GET /api/v1/workers ------------------------------------------------------------------
 
 /// What a worker's view reads of its link, and the time its observation
-/// ages to (§23.2): the hub's `Links` (M3-E) and its clock, taken under the
+/// ages to: the hub's `Links` and its clock, taken under the
 /// lock and used off it.
 fn link_facts(shared: &Shared) -> (crate::control::worker_api::Links, String) {
     let core = shared.lock();
     (core.workers.clone(), core.clock.wall())
 }
 
-/// `GET /api/v1/workers`: every worker not revoked, in full (§23.2), the
+/// `GET /api/v1/workers`: every worker not revoked, in full, the
 /// hub's own first, then by label.
 async fn workers_list(State(shared): State<Shared>) -> Response {
     let (links, now) = link_facts(&shared);
@@ -1053,7 +1052,7 @@ async fn workers_list(State(shared): State<Shared>) -> Response {
     }
 }
 
-/// One worker, by its ID or label, in full (§23.2), with its live
+/// One worker, by its ID or label, in full, with its live
 /// attempts as `wh run show` shows them (`live`).
 async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -> Response {
     let (links, now) = link_facts(&shared);
@@ -1076,7 +1075,7 @@ async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -
         Err(e) => {
             let e = as_api(e);
             match (e.code, super::forward::studio(&shared)) {
-                // S9: a worker this hub doesn't have is the Studio's to show,
+                // A worker this hub doesn't have is the Studio's to show,
                 // as a run is, so `wh run start --on studio` on the laptop pins.
                 (ErrorCode::NotFound, Some(s)) => super::forward::run_call(&s, reqwest::Method::GET, &format!("/api/v1/workers/{}", crate::enc(&worker)), None).await,
                 _ => error(e),
@@ -1085,14 +1084,14 @@ async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -
     }
 }
 
-// ---- the run event (§9.2) -----------------------------------------------------------------
+// ---- the run event ------------------------------------------------------------------------
 
 /// The event `/api/events` sends when a run changes.
 pub fn run_event(run: RunId, docket: &str, revision: Revision) -> Value {
     json!({ "type": "run", "run": run.hex(), "docket": docket, "revision": revision })
 }
 
-/// How the run event's loop paces its reads (review r1, E3).
+/// How the run event's loop paces its reads.
 #[derive(Clone, Copy, Debug)]
 pub struct Pace {
     /// At most one read per `gap`: the hub events that come meanwhile are
@@ -1113,8 +1112,8 @@ pub async fn announce(shared: Shared) {
     announce_paced(shared, Pace::HUB, Arc::default()).await
 }
 
-/// Send a `run` event for each new revision of a run (§9.2): every
-/// commit that changes one moves its revision (§3.1), whoever made it
+/// Send a `run` event for each new revision of a run: every
+/// commit that changes one moves its revision, whoever made it
 /// (accept, the dispatcher, the worker's events, the tracker, a command).
 ///
 /// It looks on each other hub event (a record entry is a `docket` event)
@@ -1176,7 +1175,7 @@ pub async fn announce_paced(shared: Shared, pace: Pace, reads: Arc<std::sync::at
 /// `sent`, covers all of these, and a small clock correction.
 const SLACK_MS: i64 = 10_000;
 
-/// The run event's high-water mark (E3). `at` is the latest `updated_at`
+/// The run event's high-water mark. `at` is the latest `updated_at`
 /// read, but never later than that read's own time. `sent` is the
 /// revision sent for each run whose row is still in the read window. A read
 /// takes the rows from `min(at, now) - SLACK_MS` on, by the index, and
@@ -1246,11 +1245,11 @@ fn shift(at: &str, ms: i64) -> String {
 
 /// The quarantined attempts. `phase <> 'ended'` lets the partial index
 /// `exec_attempts_active` serve it: only live attempts are read, never
-/// every attempt there ever was (review r1, E4). It runs under the hub
+/// every attempt there ever was. It runs under the hub
 /// lock, for each `/api/state`.
 pub const QUARANTINED: &str = "SELECT run_id, n, updated_at FROM exec_attempts WHERE phase <> 'ended' AND phase = 'quarantined'";
 
-/// Every quarantined attempt, with its run, oldest change first (§4.6).
+/// Every quarantined attempt, with its run, oldest change first.
 pub fn quarantined(c: &Connection) -> Result<Vec<(RunRow, AttemptRow)>> {
     let mut st = c.prepare_cached(QUARANTINED)?;
     let mut refs = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1265,7 +1264,7 @@ pub fn quarantined(c: &Connection) -> Result<Vec<(RunRow, AttemptRow)>> {
     Ok(out)
 }
 
-/// The header `wh start` sends its request ID in (§7.2); the legacy start
+/// The header `wh start` sends its request ID in; the legacy start
 /// route reads it.
 pub const REQUEST_ID_HEADER: &str = "x-wh-request-id";
 

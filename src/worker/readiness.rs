@@ -1,10 +1,10 @@
-//! Input readiness (docs/fleet-v2.md §3.9, §8.5) [Yard 8]: what a pane
+//! Input readiness: what a pane
 //! would do with text typed now. Claude Code's screen is read with
 //! deckhand's `classify`, ported as it is (Yard's POC, `deckhand/src/main.rs`);
 //! other agents by their program status only.
 //!
-//! §8.5 names it `runtime::readiness`. It lives here, in the worker, since
-//! `src/runtime/` isn't M1-C's; a re-export there is one line for its owner.
+//! It lives here, in the worker, rather than as `runtime::readiness`; a
+//! re-export there is one line for its owner.
 
 use crate::execution::input::InputReadiness;
 use crate::execution::spec::AgentApp;

@@ -1,10 +1,10 @@
 import Foundation
 
-// M4 typed Swift models for Effects (§25), Lineages & Checkpoints (§26.5),
-// Results (§26.6), and M3 Pools/Grants/Invites parity (§19, §24).
+// M4 typed Swift models for Effects, Lineages & Checkpoints,
+// Results, and M3 Pools/Grants/Invites parity.
 // All enums carry `.other(String)` fallbacks so newer hubs never fail decoding.
 
-// MARK: - Role results (§26.6, §28.2)
+// MARK: - Role results
 
 struct FileRef: Hashable, Sendable, Codable, Identifiable {
     let path: String
@@ -108,7 +108,7 @@ extension RunState {
     }
 }
 
-// MARK: - Effect ledger (§25.3, §25.4, §25.9, §28.4)
+// MARK: - Effect ledger
 
 enum EffectKind: Hashable, Sendable, Codable {
     case push, prCreate, reviewPost, commentReply, issueComment, reviewersRequest
@@ -685,7 +685,7 @@ enum EffectCommandOutcome: Equatable, Sendable {
     case unknown(message: String)
 }
 
-// MARK: - Lineages & Checkpoints (§26.5, §28.4)
+// MARK: - Lineages & Checkpoints
 
 enum LineageState: Hashable, Sendable, Codable {
     case live, moving, parked, ended
@@ -969,7 +969,7 @@ struct LineageRestoreState: Equatable, Sendable {
     }
 }
 
-// MARK: - M3 Parity: Pools, Grants, Invites & Placement submission (§18, §19, §24)
+// MARK: - M3 Parity: Pools, Grants, Invites & Placement submission
 
 struct PoolsListResponse: Hashable, Sendable, Decodable {
     let pools: [PoolView]

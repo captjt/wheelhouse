@@ -1,4 +1,4 @@
-//! The change feed's tests (docs/fleet-v2.md §29.2's M3-D row): `m3/feed.json`
+//! The change feed's tests: `m3/feed.json`
 //! replayed through the routes; no hole between a snapshot and its first
 //! changes; an observation flip reaching a client with no run revision;
 //! the long poll arming before it reads; 410 on the floor, past the newest
@@ -49,8 +49,8 @@ async fn get(app: &Router, path: &str) -> (StatusCode, Value) {
 }
 
 /// A page with every observation's age left out: ages count to the
-/// moment of the read (§21.1 leaves them untracked on purpose). Nothing
-/// else is left out (review r1).
+/// moment of the read (they're untracked on purpose). Nothing
+/// else is left out.
 fn ageless(v: &Value) -> Value {
     match v {
         Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k.as_str() != "age_ms").map(|(k, x)| (k.clone(), ageless(x))).collect()),
@@ -210,13 +210,13 @@ fn feed_world(f: &Value) -> Core {
     core
 }
 
-/// `m3/feed.json`, replayed through the routes (§29.2): the snapshot's
-/// two pages and their token; the rows §21.7's triggers write after it;
+/// `m3/feed.json`, replayed through the routes: the snapshot's
+/// two pages and their token; the rows the feed's triggers write after it;
 /// the changes page, collapsed and ordered by `seq` (an attempt's change
 /// with no run revision, a member's drain reaching its pool, a removal);
 /// an empty long poll whose `next` is the highest seq scanned; the three
 /// 410s; and the hint on `/api/events`. Objects are compared whole, but
-/// for observations' ages (review r1 dropped the other two masks: members
+/// for observations' ages (no other masks are needed: members
 /// are by worker ID and a worker's `since` is its `last_seen_at`). The
 /// fixture's 25 s long poll waits 300 ms here.
 #[tokio::test]
@@ -270,11 +270,11 @@ async fn m3_feed_json_replays_through_the_routes() {
     {
         let core = shared.lock();
         let c = core.store.conn();
-        assert_eq!(cs::run(c, r2).unwrap().unwrap().revision, 3, "an observation flip leaves the run's revision alone (M3r1-B1)");
+        assert_eq!(cs::run(c, r2).unwrap().unwrap().revision, 3, "an observation flip leaves the run's revision alone");
         assert_eq!(views::worker_view(c, m, &NoLinks, "2026-12-13T10:00:40.000Z").unwrap().unwrap().revision, 8);
     }
 
-    // One hint for the four commits, naming the newest change (§21.4).
+    // One hint for the four commits, naming the newest change.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut hints = Vec::new();
     while let Ok(v) = events.try_recv() {
@@ -325,7 +325,7 @@ fn host(shared: &Shared, n: u8, label: &str, pools: &[&str]) -> WorkerId {
     w
 }
 
-/// §21.3 3: whatever changes after a snapshot's cursor, while its pages
+/// Whatever changes after a snapshot's cursor, while its pages
 /// are read, is in the first `changes` page from that cursor, on a page
 /// already read and on one still to come.
 #[tokio::test]
@@ -353,7 +353,7 @@ async fn no_hole_between_a_snapshot_and_its_first_changes() {
     assert!(c["changes"].as_array().unwrap().iter().all(|x| x["seq"].as_u64().unwrap() > Cursor(cursor.clone()).parts().unwrap().1));
 }
 
-/// M3r1-B1: an attempt's observation flips with no run revision, and the
+/// An attempt's observation flips with no run revision, and the
 /// client still gets the run, at a higher `seq`, with the new observation.
 #[tokio::test]
 async fn an_observation_flip_reaches_a_client_with_no_run_revision() {
@@ -379,7 +379,7 @@ fn page_at(seq: u64, changes: Vec<Change>) -> ChangesPage {
     ChangesPage { changes, next: Cursor::at(EPOCH, seq), more: false }
 }
 
-/// §21.4 4 (M3r1-S14): the wait is armed before the read, so a commit
+/// The wait is armed before the read, so a commit
 /// that lands just after a read that found nothing still wakes it. Armed
 /// after the read, it would sleep until its deadline.
 #[tokio::test]
@@ -429,7 +429,7 @@ async fn a_commit_during_the_wait_answers_the_long_poll() {
 
 // ---- 410, 400 and 403 ---------------------------------------------------------------------
 
-/// §21.4 1 and §21.3 4: another epoch, below the floor, past the newest
+/// Another epoch, below the floor, past the newest
 /// change: 410 `cursor_expired`, for a cursor and for a page token; a
 /// cursor at the floor is fine; one that isn't a cursor is 400.
 #[tokio::test]
@@ -477,7 +477,7 @@ async fn expired_cursors_and_page_tokens_are_410() {
     }
 }
 
-/// §21.4 5: every page rechecks its caller; a run's token (or any bearer)
+/// Every page rechecks its caller; a run's token (or any bearer)
 /// is refused on both routes.
 #[tokio::test]
 async fn a_token_is_refused_on_every_page() {
@@ -496,7 +496,7 @@ async fn a_token_is_refused_on_every_page() {
 
 // ---- filters ------------------------------------------------------------------------------
 
-/// §21.4 3 (M3r1-S14): a filtered poll's `next` is the highest seq it
+/// A filtered poll's `next` is the highest seq it
 /// scanned, matched or not, and `more` says rows lie past it; a page
 /// with more answers at once, waiting for nothing.
 #[tokio::test]
@@ -577,7 +577,7 @@ fn key_of(v: &Value) -> String {
 
 // ---- T16: a client that follows every change -----------------------------------------------
 
-/// A client as §21.8 says: a snapshot, then changes from its cursor;
+/// A client as the feed expects one: a snapshot, then changes from its cursor;
 /// each subject's object kept only from a higher `seq`; a removal drops
 /// it; a 410 drops everything and takes a new snapshot.
 #[derive(Default)]
@@ -658,7 +658,7 @@ async fn truth(app: &Router) -> BTreeMap<String, Value> {
     c.shown()
 }
 
-/// T16's feed part (§29.2): a client follows every change, including
+/// T16's feed part: a client follows every change, including
 /// those below the run row (an attempt's observation, a binding, an
 /// allocation), a worker's drain reaching its pool, a pool's removal and a
 /// worker's revoke; then compaction raises the floor past its cursor, and
@@ -717,10 +717,10 @@ async fn t16_a_client_follows_every_change_and_recovers_from_a_gap() {
     assert_eq!(client.held[&format!("worker:{}", at::WORKER)].1.as_ref().unwrap()["label"], "three");
 }
 
-// ---- review r1 ----------------------------------------------------------------------------
+// ---- edge cases ---------------------------------------------------------------------------
 
-/// S1 (review r1): a subject whose object can't be built (a grant that
-/// isn't JSON, which §21.7's triggers allow for) never fails a page. A
+/// A subject whose object can't be built (a grant that
+/// isn't JSON, which the feed's triggers allow for) never fails a page. A
 /// change sends it as a removal, a snapshot leaves it out, the rest of the
 /// page is served, and the log names it with a correlation.
 #[tokio::test]
@@ -762,7 +762,7 @@ async fn an_unreadable_subject_never_fails_a_page() {
     assert!(named("sent as a removal") && named("left out of a snapshot"), "{said:?}");
 }
 
-/// S1: only the database's own failure fails a page (to be asked again);
+/// Only the database's own failure fails a page (to be asked again);
 /// a value that doesn't read is its subject's.
 #[test]
 fn only_the_databases_failure_fails_a_page() {
@@ -773,7 +773,7 @@ fn only_the_databases_failure_fails_a_page() {
     assert!(!the_databases(&anyhow::Error::from(conversion)));
 }
 
-/// N1 (review r1): a feed whose rows are all gone hands out its floor as
+/// A feed whose rows are all gone hands out its floor as
 /// a snapshot's cursor, never one below it, and goes on from there.
 #[tokio::test]
 async fn a_feed_never_hands_out_a_cursor_below_its_floor() {
@@ -795,7 +795,7 @@ async fn a_feed_never_hands_out_a_cursor_below_its_floor() {
     assert_eq!(v["changes"][0]["subject"]["worker"], w.hex());
 }
 
-/// N2 (review r1): a provider's pool stays out of a snapshot until M5
+/// A provider's pool stays out of a snapshot until M5
 /// serves its change rows; a host pool is in it.
 #[tokio::test]
 async fn a_providers_pool_waits_for_m5() {
@@ -819,7 +819,7 @@ async fn a_providers_pool_waits_for_m5() {
 
 // ---- the hint -------------------------------------------------------------------------------
 
-/// §21.4: a hint after a commit that wrote a change row, naming the
+/// A hint after a commit that wrote a change row, naming the
 /// newest, at most one per gap (1 s here, for margin; 250 ms in `serve`);
 /// a commit that writes none sends none.
 #[tokio::test]
@@ -857,7 +857,7 @@ async fn the_hint_comes_at_most_once_per_gap() {
     assert!(got(&mut events).is_empty());
 }
 
-/// §21.3, §21.4, §21.7 (M4-G, r2-N3): `effect` and `lineage` subjects are
+/// `effect` and `lineage` subjects are
 /// served end-to-end on `/api/v1/snapshot` (in kind order after `docket`, with
 /// the 7-day settled rule for effects, non-ended rule for lineages, `docket=`
 /// filtering, and pagination tokens) and on `/api/v1/changes` (full

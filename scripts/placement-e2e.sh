@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fleet v2 placement end to end (docs/fleet-v2.md §29.3, M3-Q):
+# Fleet v2 placement end to end:
 # three workers (studio embedded, mbp remote, mini remote) across scratch
 # hubs on stand-ins (fake-rex and local scratch Git clones), covering J1
 # step 5's four cases (pools, pin, auto, impossible requirement) plus

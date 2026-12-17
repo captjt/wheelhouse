@@ -1,9 +1,9 @@
-//! Placement's owner routes (docs/fleet-v2.md §18.10, §24.1, §28.4): why
+//! Placement's owner routes: why
 //! a run waits or where it went, a preview for a run not made, and where a
 //! new run on a docket can go. Reads only, computed off the hub lock on a
 //! reader with the dispatcher's current `Facts` and `Fair`; the same
-//! `scheduler::explain` the pass plans with. M3-F merges `routes()` into
-//! the server's router.
+//! `scheduler::explain` the pass plans with. The server's router merges
+//! `routes()`.
 
 use anyhow::Result;
 use axum::Json;
@@ -104,7 +104,7 @@ async fn run_placement(State(shared): State<Shared>, Path(run): Path<String>) ->
     }
 }
 
-/// §18.10 for one run, live: a queued run's candidates through the same
+/// Why a run waits or where it went, live: a queued run's candidates through the same
 /// plan a pass makes; a held one's stored reason; a placed one's attempt.
 pub fn explain_on(c: &Connection, f: &Facts, s: &Settings, run: &str) -> Result<Explanation> {
     let id = find_run(c, run)?;
@@ -153,7 +153,7 @@ pub fn explain_on(c: &Connection, f: &Facts, s: &Settings, run: &str) -> Result<
                     };
                     let since = a.worker_id.and_then(|w| f.links.get(&w)).map(|l| l.since_last_exchange_ms);
                     let pinned = matches!(r.spec()?.placement, Placement::Pin { worker, .. } if Some(worker) == a.worker_id);
-                    // §18.8: a worker that's draining, quarantined or revoked
+                    // A worker that's draining, quarantined or revoked
                     // loses its unbound offers at the next pass; a quiet one at
                     // stale_after + withdraw_after after its last exchange. A
                     // pin waits for its worker.
@@ -239,10 +239,10 @@ async fn preview_route(State(shared): State<Shared>, body: Bytes) -> Response {
     }
 }
 
-/// §18.10 for a run not made: the spec, normalized, checked as a submit
-/// checks it (§18.5), then explained against the snapshot; nothing written.
+/// The same for a run not made: the spec, normalized, checked as a submit
+/// checks it, then explained against the snapshot; nothing written.
 pub fn preview_on(c: &Connection, f: &Facts, s: &Settings, spec: &RunSpec) -> Result<Explanation> {
-    // A run on a held docket would be held: nothing is tried (M3r1-B3).
+    // A run on a held docket would be held: nothing is tried.
     if let Target::Docket { docket } = &spec.target
         && let Some(code) = f.held.get(docket)
     {
@@ -313,7 +313,7 @@ fn last_placement(c: &Connection, docket: &str) -> Result<Option<Placement>> {
     Ok(spec.and_then(|s| serde_json::from_str::<RunSpec>(&s).ok()).map(|s| s.placement))
 }
 
-/// §24.1's picker: `Auto`, each worker, each host pool, and the default:
+/// The placement picker: `Auto`, each worker, each host pool, and the default:
 /// the docket's last run's placement, else this device for a folder, else
 /// `auto`.
 pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> PlacementTargets {

@@ -1,8 +1,8 @@
-//! Safe input (docs/fleet-v2.md §8.5) [Yard 8], deckhand's rules: type only
+//! Safe input, deckhand's rules: type only
 //! into an agent that's ready for it, journal the intent first, never type
 //! one delivery twice, and refuse a stale one.
 //!
-//! And §9.2's answer by binding (M2-D): a permission prompt in a pane this
+//! And an answer by binding: a permission prompt in a pane this
 //! worker holds is answered only if, read again now, it's the prompt the
 //! person saw (its digest, `approve::prompt_digest`), at the binding's
 //! current generation, the only prompt waiting, from an agent whose keys
@@ -19,7 +19,7 @@ use crate::execution::spec::AgentApp;
 use crate::execution::wire::{EventBody, Lane, Stream};
 use crate::mirror::Record;
 
-/// How long an initial prompt waits for Ready when the caller gave no wait (§10.8).
+/// How long an initial prompt waits for Ready when the caller gave no wait.
 pub const INITIAL_WAIT: Duration = Duration::from_secs(90);
 
 /// How long an answer waits for another answer to the same pane to finish.
@@ -50,10 +50,10 @@ fn late(a: &Answer) -> bool {
     (crate::fleet::link::now_ms().max(0) as u64).saturating_sub(a.issued_at_ms) > u64::from(a.ttl_ms)
 }
 
-/// §8.6 step 4 at boot: a delivery or answer journaled with no disposition
+/// At boot, a delivery or answer journaled with no disposition
 /// (the worker stopped while typing it or pressing its key) is uncertain
 /// now, and said so as `Delivered`, so its control plane's row settles
-/// (M2-D r1). On its attempt's stream when the binding is that control
+/// On its attempt's stream when the binding is that control
 /// plane's launch here, else on the principal stream, as [`Worker::tell`].
 pub fn settle_at_boot(t: &super::journal::Tx<'_>) -> anyhow::Result<()> {
     for (control, delivery, binding, disposition) in t.settle_deliveries()? {
@@ -87,7 +87,7 @@ impl Worker {
     /// Send a disposition as `Delivered`: on its attempt's stream when the
     /// binding is one of `control`'s launches here, else on the principal
     /// stream, so a delivery or answer naming a binding this worker doesn't
-    /// hold still comes back settled (M2-D).
+    /// hold still comes back settled.
     fn tell(&self, control: ControlId, binding: BindingId, delivery: DeliveryId, disp: &DeliveryDisposition) {
         let body = EventBody::Delivered { delivery, disposition: disp.clone() };
         let r = match self.launch_of(control, binding) {
@@ -139,7 +139,7 @@ impl Worker {
     }
 
     /// An ID `control` used before: its first disposition, as a duplicate.
-    /// Another control plane's IDs are its own (M2-D r1).
+    /// Another control plane's IDs are its own.
     fn seen(&self, control: ControlId, id: DeliveryId) -> Option<DeliveryDisposition> {
         match self.read(|t| t.delivery(control, id)) {
             Ok(Some(first)) => Some(DeliveryDisposition::Duplicate { first: Box::new(first.unwrap_or_else(in_flight)) }),
@@ -191,7 +191,7 @@ impl Worker {
         disp
     }
 
-    /// §9.2's answer, by binding: journaled and sent as `Delivered` under
+    /// An answer, by binding: journaled and sent as `Delivered` under
     /// its nonce.
     pub async fn answer(&self, control: ControlId, a: &Answer) -> DeliveryDisposition {
         let disp = self.answer_inner(control, a).await;
@@ -247,7 +247,7 @@ impl Worker {
         }
         // Only an agent whose prompt keys Wheelhouse knows: never a guess.
         // The prompt's own agent, as its record says; the pane's when it
-        // says none (M2-D r1).
+        // says none.
         let named = now.effective_app.clone().or(now.app.clone()).map(|a| crate::mirror::canonical_app(&a).to_string());
         let Some(app) = named.or_else(|| self.app_named(&block)) else {
             return settle(refused("Wheelhouse can't tell which agent runs in that pane. Answer it in Rex."));
@@ -281,7 +281,7 @@ impl Worker {
         // Once per nonce and once per prompt, journaled before the key: a
         // second tap with another nonce finds the prompt answered.
         // The ttl again, right before the key: the wait for the pane and the
-        // reads took time (M2-D r1).
+        // reads took time.
         if late(a) {
             return settle(DeliveryDisposition::Stale);
         }
@@ -294,7 +294,7 @@ impl Worker {
                 // Answered from Wheelhouse before. Confirmed: this one is
                 // stale. Otherwise its key may not have gone in, and only
                 // the pane can say: never a second key, and never a word
-                // that it's answered (M2-D r1).
+                // that it's answered.
                 let d = match t.delivery(control, once)?.flatten() {
                     Some(DeliveryDisposition::Delivered { .. }) => DeliveryDisposition::Stale,
                     _ => refused(ANSWERED_UNSURE),
@@ -376,7 +376,7 @@ mod tests {
     use crate::execution::ids::Id128;
     use crate::worker::journal::{Journal, temp_dir};
 
-    /// Nit 5 (M2-D r1): a journal from before deliveries were keyed by
+    /// A journal from before deliveries were keyed by
     /// their control plane keeps its rows, now keyed by both; and one ID
     /// from two control planes is two deliveries.
     #[test]

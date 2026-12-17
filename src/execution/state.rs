@@ -1,5 +1,4 @@
-//! Run desired and observed state (docs/fleet-v2.md §3.3), and the attempt's
-//! phase and observation (§3.4).
+//! Run desired and observed state, and the attempt's phase and observation.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +16,7 @@ pub enum Desired {
     Cancel,
 }
 
-/// Derived from `desired` and the current attempt (§4.3). Stored for queries.
+/// Derived from `desired` and the current attempt. Stored for queries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
@@ -50,7 +49,7 @@ pub struct RunState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>, // once Ended
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>, // (M3) `exec_runs.project` (§18.2): who it competes with for its turn
+    pub project: Option<String>, // (M3) `exec_runs.project`: who it competes with for its turn
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<Priority>, // (M3) `exec_runs.priority`
     pub created_at: String,
@@ -58,12 +57,12 @@ pub struct RunState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<AttemptState>, // oldest first, all of them
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub results: Vec<ResultView>, // (M4) admitted results (§26.6, §28.2)
+    pub results: Vec<ResultView>, // (M4) admitted results
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finish_requested_at: Option<String>, // (M4) a controller's finish (§26.2, §28.2)
+    pub finish_requested_at: Option<String>, // (M4) a controller's finish
 }
 
-/// One admitted role result shown on `RunState.results` (§26.6, §28.2).
+/// One admitted role result shown on `RunState.results`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultView {
     pub attempt: AttemptRef,
@@ -80,7 +79,7 @@ pub struct QueueReason {
     pub text: String, // display-safe: no other project's names
     pub since: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage: Option<Stage>, // (M3) the stored reason's stage (§18.10), `exec_runs.queue_stage`
+    pub stage: Option<Stage>, // (M3) the stored reason's stage, `exec_runs.queue_stage`
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -92,11 +91,11 @@ pub enum AttemptPhase {
     Starting,    // launch intent journaled; create, bind, activate
     Running,     // activation consumed and the agent exec'd
     Waiting,     // on a person: a blocked prompt (reason says which)
-    Suspended,   // [Yard 2] the sandbox is paused with its state kept; wakeable
+    Suspended,   // the sandbox is paused with its state kept; wakeable
     Finishing,   // the process ended; outputs being collected
     Stopping,    // cancel committed; waiting for stop proof
     Unknown,     // may be running; prior phase and locks kept until resolved
-    Quarantined, // contradictory evidence, or stalled (V8); an owner decides
+    Quarantined, // contradictory evidence, or stalled; an owner decides
     Ended,       // terminal: see AttemptEnd
 }
 
@@ -119,7 +118,7 @@ impl AttemptPhase {
     pub fn is_terminal(self) -> bool {
         matches!(self, AttemptPhase::Ended)
     }
-    /// Holds its workspace lock and allocation (Quarantined too: I07, V8).
+    /// Holds its workspace lock and allocation (Quarantined too).
     pub fn holds(self) -> bool {
         !self.is_terminal()
     }
@@ -128,9 +127,9 @@ impl AttemptPhase {
         !matches!(self, AttemptPhase::Ended | AttemptPhase::Suspended | AttemptPhase::Offered)
     }
     /// A pen move on its docket must wait (replaces M0's in-memory pending set).
-    /// `control::store::blocking_pen` also skips basic attempts (N6): a basic
+    /// `control::store::blocking_pen` also skips basic attempts: a basic
     /// attempt in Unknown never blocks the pen, as M0's ticket ends at `settle`.
-    /// Quarantined never blocks it: the move notes it on the record (V8, §7.4).
+    /// Quarantined never blocks it: the move notes it on the record.
     /// `transition::blocks_pen` applies both rules.
     pub fn blocks_pen(self) -> bool {
         matches!(self, AttemptPhase::Offered | AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Starting | AttemptPhase::Unknown)
@@ -138,7 +137,7 @@ impl AttemptPhase {
 }
 
 /// How fresh the live view of an attempt is. Never authoritative history:
-/// it changes nothing in AttemptPhase by itself (WH-FLEET §6).
+/// it changes nothing in AttemptPhase by itself.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "quality", rename_all = "snake_case")]
 pub enum Observation {
@@ -146,7 +145,7 @@ pub enum Observation {
     Current { age_ms: u64 },
     /// The worker reports, but coverage of this binding is partial (M0's coverage).
     Stale { age_ms: u64, reason: ReasonCode },
-    /// [Yard 2] Paused on purpose by its provider: state kept, wakeable.
+    /// Paused on purpose by its provider: state kept, wakeable.
     Suspended { since: String, wake: WakePolicy },
     /// The worker missed 3 exchange intervals (a sleeping laptop).
     Unreachable { since: String },
@@ -162,7 +161,7 @@ pub enum WakePolicy {
     Never,
 }
 
-/// N7: `required` for a dispatched attempt (offer, workspace, wrapper and
+/// `required` for a dispatched attempt (offer, workspace, wrapper and
 /// activation); `not_required` for an attached or basic one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -179,10 +178,10 @@ pub struct AttemptState {
     pub worker: Option<WorkerId>, // none while a pool's offer is with its provider
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderId>,
-    pub worker_label: String,       // or the pool's, until a sandbox is reserved
-    pub activation: ActivationMode, // N7
+    pub worker_label: String, // or the pool's, until a sandbox is reserved
+    pub activation: ActivationMode,
     pub phase: AttemptPhase,
-    /// V7: while Unknown, the phase it left (`exec_attempts.prior_phase`);
+    /// While Unknown, the phase it left (`exec_attempts.prior_phase`);
     /// A23's `Prior` target returns to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_phase: Option<AttemptPhase>,
@@ -236,7 +235,6 @@ mod tests {
 
     #[test]
     fn a_quarantined_attempt_keeps_its_slot_but_never_blocks_the_pen() {
-        // V8.
         assert!(Quarantined.charges_slot() && Quarantined.holds());
         assert!(!Quarantined.blocks_pen());
     }

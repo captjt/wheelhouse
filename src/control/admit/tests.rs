@@ -20,9 +20,9 @@ pub(crate) fn worker() -> WorkerId {
     WorkerId::parse(WORKER).unwrap()
 }
 
-/// The control plane enrolls its embedded worker, as M1-C's boot does,
+/// The control plane enrolls its embedded worker, as its boot does,
 /// and its link registers (M3: the scheduler places only on a worker it
-/// can reach, §18.3 row 2).
+/// can reach).
 pub(crate) fn enroll(core: &mut Core) {
     cs::enroll_embedded(core.store.conn(), worker(), "mbp", &worker_key().keyid(), &crate::time::now_ms()).unwrap();
     link(core);
@@ -37,7 +37,7 @@ pub(crate) fn core() -> Core {
 
 /// What the embedded worker's register leaves (M3): its capabilities on its
 /// row, as `control::embedded` writes them, and its link registered, so the
-/// scheduler finds it reachable and able (§18.3 rows 2 and 7 to 11).
+/// scheduler finds it reachable and able.
 pub(crate) fn link(core: &mut Core) {
     let caps = embedded_caps();
     core.store.conn().execute("UPDATE exec_workers SET capabilities = ?2 WHERE worker_id = ?1", params![worker().hex(), serde_json::to_string(&caps).unwrap()]).unwrap();
@@ -71,7 +71,7 @@ pub(crate) fn embedded_caps() -> crate::execution::worker::Capabilities {
     }
 }
 
-/// Vector A (§3.2): `wh start "Fix the flaky retry test"` in ~/git/api.
+/// Vector A: `wh start "Fix the flaky retry test"` in ~/git/api.
 pub(crate) fn spec_a() -> RunSpec {
     RunSpec {
         v: 1,
@@ -107,7 +107,7 @@ pub(crate) fn submission(spec: RunSpec, request: &str) -> Submission {
     }
 }
 
-/// A1, as the dispatcher commits it (M1-D): an embedded attempt offered on
+/// A1, as the dispatcher commits it: an embedded attempt offered on
 /// the run's docket's folder, its slot charged provisionally, run placing.
 pub(crate) fn offer(core: &mut Core, run: RunId) -> AttemptRow {
     let c = core.store.conn();
@@ -229,7 +229,7 @@ pub(crate) fn entries(core: &Core, docket: &str) -> Vec<crate::record::Entry> {
     core.store.entries(docket).unwrap().iter().map(|s| s.entry().unwrap()).collect()
 }
 
-/// success.json's path (T04, T05's happy path): accept, then A1, A2, A5,
+/// success.json's path (T05's happy path): accept, then A1, A2, A5,
 /// A7 twice, A10, and the /exec admission's A11. The run is at revision 5
 /// and its attempt at 6 (1 at A1, 2 Reserved, 3 Prepared, 4 Bound, 5
 /// Registered, 6 Started); the binding is live; the record is the
@@ -270,13 +270,13 @@ fn a_run_goes_from_its_request_to_running() {
     assert_eq!(e[2].data["binding"].as_str(), Some(binding.hex().as_str()));
     assert_eq!(e[3].body.as_deref(), Some("Fix the flaky retry test"));
     assert_eq!(core.store.state(&acc.docket).unwrap().unwrap().status, "in_progress");
-    assert_eq!(core.agents.by_block.get("block:91").map(|t| t.docket.clone()), Some(acc.docket.clone()), "the pane is tracked on its run's docket before the agent runs (B2)");
+    assert_eq!(core.agents.by_block.get("block:91").map(|t| t.docket.clone()), Some(acc.docket.clone()), "the pane is tracked on its run's docket before the agent runs");
     let activation: String = c.query_row("SELECT state FROM exec_activations WHERE binding_id = ?1", [binding.hex()], |r| r.get(0)).unwrap();
     assert_eq!(activation, "consumed");
     assert!(core.verify(&acc.docket).unwrap().ok);
 }
 
-/// `/exec` is idempotent (N1, T05's `exec.admitted`): a retried call for a
+/// `/exec` is idempotent (T05's `exec.admitted`): a retried call for a
 /// binding already Running answers at once and writes nothing more.
 #[test]
 fn exec_again_for_a_running_binding_writes_nothing() {
@@ -291,7 +291,7 @@ fn exec_again_for_a_running_binding_writes_nothing() {
     assert_eq!(kinds(&core, &acc.docket).iter().filter(|k| *k == "claim").count(), 1, "one claim");
 }
 
-/// `/exec`'s refusals (N1): a canceled run, an activation that isn't the
+/// `/exec`'s refusals: a canceled run, an activation that isn't the
 /// binding's; and a docket closed meanwhile starts anyway, with a note.
 #[test]
 fn exec_refuses_what_it_must_and_starts_on_a_closed_docket_with_a_note() {
@@ -324,7 +324,7 @@ fn exec_refuses_what_it_must_and_starts_on_a_closed_docket_with_a_note() {
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting);
 }
 
-/// V3, not-admitted.json: from Unknown with prior Starting (a create
+/// not-admitted.json: from Unknown with prior Starting (a create
 /// whose reply was lost), the wrapper's retried `/exec` takes A23a; or,
 /// its wrapper gone, `NotAdmitted` ends it through A12, not started.
 #[test]
@@ -361,7 +361,7 @@ fn from_unknown_with_prior_starting_it_starts_or_ends_not_started() {
     assert_eq!(cs::binding_of(core.store.conn(), me).unwrap(), None, "released");
 }
 
-/// V7: an event no row takes is kept `refused` with its reason; the cursor
+/// An event no row takes is kept `refused` with its reason; the cursor
 /// moves past it and nothing else changes.
 #[test]
 fn a_refused_event_is_kept_with_its_reason() {
@@ -386,7 +386,7 @@ fn a_refused_event_is_kept_with_its_reason() {
     assert_eq!((b.taken[0].disposition, b.taken[0].reason), (Disposition::Refused, Some(ReasonCode::IdentityConflict)));
 }
 
-/// T05's `admit.commit` and WH-FLEET §6's lost acknowledgment: the same
+/// T05's `admit.commit` and a lost acknowledgment: the same
 /// events again are duplicates, answered with the same cursor, and change
 /// nothing; another event at a taken place stops its stream and
 /// quarantines the attempt (A26); a gap waits for what's missing.
@@ -440,7 +440,7 @@ fn not_created_binds_once_more_then_ends() {
     assert_eq!(released, "released");
 }
 
-/// §5.4 #5: what the worker journaled is acknowledged and never sent
+/// What the worker journaled is acknowledged and never sent
 /// again; a command it refused is void.
 #[test]
 fn acknowledged_commands_are_sent_once_and_a_refused_one_is_void() {
@@ -503,7 +503,7 @@ fn host(core: &mut Core, label: &str) -> WorkerId {
     w
 }
 
-/// B-1 (review round 1): an event ID used before by the same worker, at a
+/// An event ID used before by the same worker, at a
 /// new place, is a stream conflict: that stream stops and its attempt is
 /// quarantined (A26), and nothing is stored for it. The batch commits, and
 /// the worker's other streams go on. The same ID from another worker is
@@ -539,7 +539,7 @@ fn a_reused_event_id_stops_its_stream_not_the_batch() {
     assert_eq!(cs::attempt(core.store.conn(), theirs).unwrap().unwrap().phase, AttemptPhase::Waiting);
 }
 
-/// B-2 (review round 1): nothing in a worker's event fails its batch; only
+/// Nothing in a worker's event fails its batch; only
 /// the database may. A validly signed receipt with an outcome A19 doesn't
 /// take, a signed payload that isn't a receipt, and a `Bound` naming a pane
 /// another binding holds are each refused with a reason, the cursor moves
@@ -590,7 +590,7 @@ fn a_workers_signed_nonsense_is_refused_not_an_error() {
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting);
 }
 
-// ==== Review m1-d1 r1, Findings 1 and 2: A7 on `registered`
+// ==== A7 on `registered`
 
 pub(crate) fn reserved_and_prepared(core: &mut Core, request: &str) -> (Accepted, AttemptRef, wire::Bind) {
     let acc = accept::submit_in(core, &submission(spec_a(), request)).unwrap();
@@ -605,9 +605,9 @@ fn activates(core: &Core) -> Vec<wire::WireCommand> {
     commands(core).into_iter().filter(|c| matches!(c.body, Command::Activate(_))).collect()
 }
 
-/// Finding 1: a wrapper that registers before its create's reply has its
+/// A wrapper that registers before its create's reply has its
 /// `Registered` admitted before `Bound`. It's activated once, on the
-/// control lane (§10.6), and the `Bound` fills in its pane.
+/// control lane, and the `Bound` fills in its pane.
 #[test]
 fn registered_before_bound_is_activated_once_on_the_control_lane() {
     let mut core = core();
@@ -620,9 +620,9 @@ fn registered_before_bound_is_activated_once_on_the_control_lane() {
     assert_eq!((b.state, b.session.as_deref(), b.block.as_deref()), (BindingState::Pending, Some("session:wh-1"), Some("block:91")));
 }
 
-/// Finding 2: §4.2 A7's Persisted column for `registered`: the binding's
+/// What A7 persists for `registered`: the binding's
 /// pending row, written when no `Bound` came (the worker says none when its
-/// wrapper registered after the hub saw the pane, M1-C's C7), so the
+/// wrapper registered after the hub saw the pane), so the
 /// Activate goes out. A `Bound` after it would fill in its pane.
 #[test]
 fn a_registered_with_no_bound_writes_its_pending_binding() {
@@ -641,7 +641,7 @@ fn a_registered_with_no_bound_writes_its_pending_binding() {
 }
 
 /// A create's reply after the attempt runs (the create runs beside the
-/// worker's other commands, review m1-d1 r1 D1-2): the wrapper registered,
+/// worker's other commands): the wrapper registered,
 /// was activated and admitted first. The late `Bound` fills in the pane its
 /// `Registered` made the binding for, and changes nothing else.
 #[test]
@@ -660,11 +660,11 @@ fn a_bound_after_the_attempt_runs_fills_in_its_pane() {
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().revision, rev, "no edge");
 }
 
-/// M1-F's F1 (T05's `reserve.journal` and `admit.commit`): the embedded
+/// T05's `reserve.journal` and `admit.commit`: the embedded
 /// worker's new boot declines the reservation its last boot made (A3,
 /// `new_boot`), and R4 places the run again. A3 writes nothing unless the
-/// run ends with it (R6, §6.2): offers and reservations stay off the
-/// record (§6.3). It used to write `run ended: not started (new boot)` for
+/// run ends with it (R6): offers and reservations stay off the
+/// record. It used to write `run ended: not started (new boot)` for
 /// a run that goes on.
 #[test]
 fn a_declined_offer_placed_again_writes_no_run_ended() {
@@ -690,7 +690,7 @@ fn a_declined_offer_placed_again_writes_no_run_ended() {
     assert_eq!((ended[0]["outcome"].as_str(), ended[0]["attempt"].as_u64()), (Some("not_started"), Some(1)));
 }
 
-/// R2-6 (review m1-d1 r2, reviewer A's probe 6): A9 (the create's outcome
+/// A9 (the create's outcome
 /// uncertain, prior Starting), then the wrapper's `Registered`. A7 writes
 /// its pending binding, but no Activate is issued: A10 is from Starting
 /// only, and A23 is the way back.
@@ -705,7 +705,7 @@ fn r3_r2_6_a_registered_wrapper_of_an_unknown_attempt_isnt_activated() {
     assert!(activates(&core).is_empty(), "no Activate from Unknown");
 }
 
-/// R2-7 (review m1-d1 r2): a wrapper that registered while its docket was
+/// A wrapper that registered while its docket was
 /// held gets no Activate then (A10's guard); once the hold lifts, the
 /// dispatcher's next pass issues it, on the control lane, once.
 #[test]
@@ -726,7 +726,7 @@ fn r3_r2_7_a_withheld_activate_is_issued_once_the_hold_lifts() {
     assert_eq!(activates(&core).len(), 1, "once");
 }
 
-/// R2-8 (review m1-d1 r2): the late `Bound` fills in a live attempt's
+/// The late `Bound` fills in a live attempt's
 /// binding only. One that came after the attempt was quarantined (or
 /// ended) is refused `no_edge`, as before, and fills in nothing.
 #[test]
@@ -746,7 +746,7 @@ fn r3_r2_8_a_late_bound_fills_in_only_a_live_attempts_pane() {
     assert!(cs::binding_of(core.store.conn(), me).unwrap().unwrap().session.is_none(), "nothing filled in");
 }
 
-/// V13b (review m1-d1 r3, the reviewer's W1 ordering): the cancel commits
+/// The cancel commits
 /// (Stopping) while the last spawn's create is in flight, and Rex refuses it
 /// before the Cancel reaches the worker. Its `NotCreated` ends the attempt
 /// `canceled` (A8s), whatever spawn it names, with no new spawn; a `Stopped`
@@ -784,7 +784,7 @@ fn r5_v13b_a_create_refused_after_the_cancel_ends_it_canceled() {
     }
 }
 
-// ==== M3-B: receipts by enrollment, counted requeues, suspended slots
+// ==== M3: receipts by enrollment, counted requeues, suspended slots
 
 /// A host worker at `enrollment`, with `keys` its keys by enrollment
 /// (`exec_worker_keys`, retired ones included), and an attempt of a run on
@@ -851,7 +851,7 @@ fn signed_receipt(core: &Core, w: WorkerId, me: AttemptRef, enrollment: u32, key
     Envelope::sign_as(RECEIPT_PAYLOAD_TYPE, &serde_json::to_vec(&r).unwrap(), key).to_string_compact()
 }
 
-/// M3r1-B2: a receipt verifies against the key of its own enrollment,
+/// A receipt verifies against the key of its own enrollment,
 /// retired or not, with `first_enrollment ≤ enrollment ≤ the attempt's`:
 /// an `Ended` signed by the old key and resent after a rotation is
 /// admitted; a retired key can't sign for an attempt reserved after it
@@ -882,7 +882,7 @@ fn an_old_key_receipt_after_a_rotation_is_admitted() {
     assert!(verified_receipt(core.store.conn(), w, me, &signed_receipt(&core, w, me, 2, &new)).unwrap().is_some());
 }
 
-/// §27.2 (M3r1-S3, S12): a decline's or a failed preparation's requeue. A
+/// A decline's or a failed preparation's requeue. A
 /// grant's reason: never permanent, never counted. A decline from a worker
 /// that's draining now: uncounted. A temporary one: counted. A per-worker
 /// permanent failure: uncounted while another candidate exists; a pinned
@@ -922,7 +922,7 @@ fn declines_requeue_counted_or_not() {
     assert_eq!((r.status, r.requeues, r.queue_seq), (RunStatus::Queued, crate::execution::transition::MAX_REQUEUES, r0.queue_seq), "uncounted, its place kept");
 }
 
-/// §18.7, §18.9: A16 releases a suspended attempt's slot and keeps its
+/// A16 releases a suspended attempt's slot and keeps its
 /// permits; waking it (A17) charges the slot again.
 #[test]
 fn suspended_releases_its_slot_and_keeps_its_permits() {
@@ -939,7 +939,7 @@ fn suspended_releases_its_slot_and_keeps_its_permits() {
     assert_eq!(state(&core), [("permit:claude".to_string(), "claimed".to_string()), (slot, "claimed".into())]);
 }
 
-/// §21.6 (M3-D's line): a resend at or below a stream's floor, its row
+/// A resend at or below a stream's floor, its row
 /// compacted away, is acknowledged, admits nothing and stores nothing,
 /// counted `stale` with `below_floor`; the stream goes on past it in the
 /// same batch.
@@ -970,7 +970,7 @@ fn a_resend_below_the_floor_is_acked_and_admits_nothing() {
     assert_eq!(kept, 0, "nothing stored for the resend");
 }
 
-/// §18.11 (M3-I's line): the tracker's `Settle` says `retained` when the
+/// The tracker's `Settle` says `retained` when the
 /// pane outlives its attempt (a new session in it, `wh leave`, `wh join`
 /// elsewhere, a cancel that keeps it), and released (none) when the pane
 /// went with it.
@@ -1005,10 +1005,10 @@ fn a_settle_keeps_the_workspace_while_its_pane_outlives_the_attempt() {
     assert_eq!(settle_of(&shared.lock(), me), Some(wire::WorkspaceDisposition::Retained));
 }
 
-/// S2 (the reviewer's probe): a suspended attempt that leaves Suspended by
+/// A suspended attempt that leaves Suspended by
 /// an edge other than waking is charged its slot again when its new phase
 /// charges one: a conflict takes it to Quarantined (A26), and a
-/// Quarantined attempt is never a free slot (§18.7). (At `35b5e4a` only
+/// Quarantined attempt is never a free slot. (At `35b5e4a` only
 /// A17 and A17w charged it again: Quarantined held no slot.)
 #[test]
 fn leaving_suspended_for_any_charging_phase_charges_the_slot_again() {

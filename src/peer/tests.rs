@@ -80,7 +80,7 @@ fn a_process_descends_from_its_parents_up_to_launchd() {
     assert_eq!(descends(9999, &t, &agents), PeerCheck::NotFound, "not in the table: fails closed");
 }
 
-/// Nit (mirror.rs:85): a status record's reporter carries its process name,
+/// A status record's reporter carries its process name,
 /// so if that pid exits and is reused by another program, the unrelated
 /// tree isn't refused.
 #[test]
@@ -238,7 +238,7 @@ async fn an_agent_descended_caller_is_refused() {
     drop(hub.shared.lock());
 }
 
-/// Review r1 SF1: a process under an agent connects to the Unix socket,
+/// A process under an agent connects to the Unix socket,
 /// forks a child, and exits; the child sends an approve on the inherited
 /// socket once the connecting pid is gone from `ps`. The hub fails closed
 /// with 403.
@@ -293,7 +293,7 @@ open(out_path, "w").write(data.decode(errors="replace"))
     assert_eq!(status, 403, "dead peer pid must fail closed: {got}");
 }
 
-/// Review r1 SF2: loopback HTTP gets the same check for prompt answers and
+/// Loopback HTTP gets the same check for prompt answers and
 /// Settings writes: an agent-descended caller gets 403, while a plain
 /// caller goes through.
 #[tokio::test(flavor = "multi_thread")]
@@ -316,7 +316,7 @@ async fn a_loopback_agent_is_refused_and_a_plain_caller_passes() {
     let _ = other.wait();
 }
 
-/// Review r1 SF2: if loopback port-to-pid mapping fails, the request is
+/// If loopback port-to-pid mapping fails, the request is
 /// allowed and the failure is logged (never locking out browsers or the Mac app).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_loopback_mapping_failure_is_allowed_and_logged() {
@@ -419,7 +419,7 @@ fn agent_pids_are_this_macs_agent_panes() {
     assert_eq!(pids[&4101].name.as_deref(), Some("wh"));
 }
 
-/// Review r1-S1: an agent-descended caller is refused on both effect and
+/// An agent-descended caller is refused on both effect and
 /// lineage command routes (including `preview_move`), over both the Unix
 /// socket and loopback HTTP, while the owner's plain shell passes; the lineage
 /// route also refuses block and run-token callers directly.
@@ -533,7 +533,7 @@ async fn post_http_with(addr: SocketAddr, path: &str, extra_headers: &str, body:
     (status, out)
 }
 
-/// Review r2-P3: the tailnet listener (`127.0.0.1:7501` behind `tailscale serve`)
+/// The tailnet listener (`127.0.0.1:7501` behind `tailscale serve`)
 /// runs with `peer::serve_http`, so an agent forging `tailscale-user-login` is
 /// refused with 403 while a non-agent caller (standing in for `tailscaled`) passes.
 #[tokio::test(flavor = "multi_thread")]
@@ -584,7 +584,7 @@ async fn r2_p3_tailnet_listener_refuses_forged_login_from_agent_and_allows_non_a
     assert_eq!(crate::control::effects::get(plain_hub.shared.lock().store.conn(), eid2).unwrap().unwrap().state, crate::execution::effect::EffectState::Authorized);
 }
 
-/// Review r2-P4: an agent-descended caller cannot reply to a message addressed
+/// An agent-descended caller cannot reply to a message addressed
 /// to `me` (including Build/Review gate asks) or post `/api/fleet/reply`, over
 /// the Unix socket or loopback, while keeping its ability to reply to messages
 /// addressed to itself and letting the owner answer `me` messages.
@@ -666,7 +666,7 @@ async fn r2_p4_agent_cannot_answer_owner_message_or_fleet_reply_but_can_reply_to
     assert_eq!(ans.from_addr, "me");
 }
 
-/// Review r2 / r3-2 (Review's owner routes): `POST /api/review/retry` is matched
+/// Review's owner routes: `POST /api/review/retry` is matched
 /// by `Guarded::OwnerGate`, while `POST /api/review/post` goes through caller
 /// classification and `asker` so a PR's checker can still post under `auto`.
 #[test]
@@ -686,7 +686,7 @@ fn r2_review_owner_routes_are_guarded_by_owner_gate() {
     assert!(needs_caller_classification(&Method::POST, "/api/review/post/"));
 }
 
-/// Review r3-1 (probes G3-1 & G3-2 + proposals): an agent-descended caller
+/// An agent-descended caller
 /// cannot answer an owner ask or Build decision through `POST /api/dockets/{id}/compose`
 /// `/decide` or `POST /api/dockets/{id}/proposals/{n}`, on socket or loopback,
 /// while the owner can still `/decide` and an agent can still compose a plain note.
@@ -703,15 +703,15 @@ async fn r3_1_agent_cannot_decide_through_compose_or_proposals() {
         (d, id1, id2)
     };
 
-    // G3-1: socket compose `/decide #<n> Open PR` -> 403, ask stays unanswered.
+    // Socket compose `/decide #<n> Open PR` -> 403, ask stays unanswered.
     let (st, resp) = post(&agent_hub.sock, &format!("/api/dockets/{d}/compose"), &json!({ "text": format!("/decide #{ask_id} Open PR") }).to_string()).await;
-    assert_eq!(st, 403, "G3-1 socket compose /decide must be refused: {resp}");
+    assert_eq!(st, 403, "socket compose /decide must be refused: {resp}");
     assert!(resp.contains(want_msg), "{resp}");
     assert!(crate::messages::answer_to(&agent_hub.shared.lock(), ask_id).is_none());
 
-    // G3-2: loopback compose `/decide D2 Postgres` -> 403, Build decision stays unanswered.
+    // Loopback compose `/decide D2 Postgres` -> 403, Build decision stays unanswered.
     let (st, resp) = post_http(agent_hub.http_addr, &format!("/api/dockets/{d}/compose"), &json!({ "text": "/decide D2 Postgres" }).to_string()).await;
-    assert_eq!(st, 403, "G3-2 loopback compose /decide D2 must be refused: {resp}");
+    assert_eq!(st, 403, "loopback compose /decide D2 must be refused: {resp}");
     assert!(resp.contains(want_msg), "{resp}");
     assert!(crate::messages::answer_to(&agent_hub.shared.lock(), build_ask_id).is_none());
 
@@ -745,7 +745,7 @@ async fn r3_1_agent_cannot_decide_through_compose_or_proposals() {
     assert_eq!(crate::messages::answer_to(&plain_hub.shared.lock(), pask).and_then(|m| m.choice), Some("Open PR".into()));
 }
 
-/// Review r3-2 (probe G3-3): under `post = "auto"`, the PR's checker agent can
+/// Under `post = "auto"`, the PR's checker agent can
 /// post via `POST /api/review/post` (200), while a non-checker agent (even if it
 /// omits `block`) is refused, and `POST /api/review/retry` stays gated by
 /// `OwnerGate`.
@@ -841,7 +841,7 @@ esac
     assert!(resp.contains(AGENT_OWNER_GATE.trim_end_matches('.')), "{resp}");
 }
 
-/// Review r3-4 (probe G3-4): an agent caller without `block` (or with a forged
+/// An agent caller without `block` (or with a forged
 /// block) is never recorded or obeyed as `me` on `/api/messages`, `/reply`,
 /// `/note`, `/send`, or `/compose` (`/task`, `@agent`, notes, `/ask`). Its
 /// sender is its verified pane, or 403 if it has no live agent pane. An agent
@@ -876,7 +876,7 @@ async fn r3_4_agent_cannot_impersonate_owner_on_messages_notes_send_or_compose()
         (d, n, agent_addr, target_addr)
     };
 
-    // 1. Probe G3-4: agent replies with NO `block` to a message from `me` -> recorded from agent's pane, never `me`.
+    // 1. An agent replies with NO `block` to a message from `me` -> recorded from agent's pane, never `me`.
     let (st, resp) = post(&hub.sock, &format!("/api/messages/{orig_from_owner}/reply"), &json!({ "body": "go with Postgres", "choice": "Postgres" }).to_string()).await;
     assert_eq!(st, 200, "agent reply with no block must attribute to its pane: {resp}");
     let r = crate::messages::answer_to(&hub.shared.lock(), orig_from_owner).expect("reply recorded");
@@ -992,7 +992,7 @@ async fn req_http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u1
     (status, out)
 }
 
-/// Seed a worker and an uncertain delivery on `shared` for `r3-5` tests.
+/// Seed a worker and an uncertain delivery on `shared` for the delivery tests below.
 fn seed_worker_and_delivery(shared: &Shared) -> (String, String, String) {
     let worker_id = crate::control::store::new_id();
     let binding_id = crate::control::store::new_id();
@@ -1014,7 +1014,7 @@ fn seed_worker_and_delivery(shared: &Shared) -> (String, String, String) {
     (worker_id.hex(), binding_id.hex(), delivery_id.hex())
 }
 
-/// Review r3-5: Fleet v2 owner routes (`PUT`/`DELETE /api/v1/pools/{name}`,
+/// Fleet v2 owner routes (`PUT`/`DELETE /api/v1/pools/{name}`,
 /// `POST /api/v1/workers/invites`, `POST /api/v1/workers/{w}/commands`, and
 /// `POST /api/v1/bindings/{b}/deliveries/{d}/resolve`) refuse agents with 403
 /// on socket and loopback, allow the owner (200/201), and leave
@@ -1037,7 +1037,7 @@ async fn r3_5_fleet_v2_owner_routes_refuse_agents_and_allow_owner() {
         ("POST", "/api/v1/workers/invites".to_string(), inv_body.clone()),
         ("POST", format!("/api/v1/workers/{wid}/commands"), wcmd_body.clone()),
         ("POST", format!("/api/v1/bindings/{bid}/deliveries/{did}/resolve"), res_body.clone()),
-        // Typing into a remote agent's pane is the fleet's /send (r4, lead).
+        // Typing into a remote agent's pane is the fleet's /send.
         ("POST", format!("/api/v1/bindings/{bid}/deliveries"), dlv_body.clone()),
     ];
 
@@ -1076,7 +1076,7 @@ async fn r3_5_fleet_v2_owner_routes_refuse_agents_and_allow_owner() {
     assert_ne!(dst, 403, "the owner may type into a remote pane: {dresp}");
 }
 
-/// Item 4 (M4-Q, Jordan #78): admin routes refuse classified agent callers with
+/// Admin routes refuse classified agent callers with
 /// 403 while workflow routes stay open to agents.
 #[tokio::test(flavor = "multi_thread")]
 async fn m4_q_admin_routes_refuse_agents_and_keep_workflow_routes_open() {
@@ -1148,7 +1148,7 @@ async fn m4_q_admin_routes_refuse_agents_and_keep_workflow_routes_open() {
     assert_ne!(st_f, 403, "owner POST /api/fleet/leave must not 403: {resp_f}");
 }
 
-/// Item 5 (M4-Q, M4-G r4): older routes (`set_intent`, `pen`, `pen_work_retry`,
+/// Older routes (`set_intent`, `pen`, `pen_work_retry`,
 /// `artifacts_attach`, `share`, `share_stop`) never trust a self-reported `block`
 /// from a classified agent, and `POST /api/messages/{n}/done` lets an agent close
 /// only its own non-owner messages and never the owner's asks.
@@ -1342,7 +1342,7 @@ async fn m4_q_older_routes_attribute_agents_and_messages_done_protects_owner_ask
     }
 }
 
-/// Round 2 item 5: memory write routes never trust a self-reported `block` from
+/// Memory write routes never trust a self-reported `block` from
 /// a classified agent. `memory_accept` and `memory_keep` refuse agents with 403,
 /// `memory_remember` and `memory_forget` attribute classified agents to their
 /// verified pane (refusing untraceable agents with 403), and owner callers are
@@ -1449,7 +1449,7 @@ async fn m4_q_r2_memory_routes_attribute_agents_and_refuse_owner_actions() {
     assert_eq!(st_k, 200, "owner keep: {resp_k}");
 }
 
-/// Round 2 item 6: percent-encoded message ids on `POST /api/messages/{n}/reply`
+/// Percent-encoded message ids on `POST /api/messages/{n}/reply`
 /// cannot bypass the owner-reply guard, and `messages_reply` also enforces the
 /// `to_addr == "me"` refusal inside the handler.
 #[tokio::test(flavor = "multi_thread")]

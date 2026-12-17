@@ -37,7 +37,7 @@ pub fn run(agent: &str, event: &str) -> Result<()> {
     // `agy -p` or `claude -p` from a tool's shell) inherits the pane's
     // variables, and its session start would take the pane off its docket.
     let mut context = None;
-    // A remote run's pane (§10.7 step 3): its worker makes the hook an
+    // A remote run's pane: its worker makes the hook an
     // event on the run's attempt, in order, for the run's control plane.
     if crate::client::run_token().is_some() {
         let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);

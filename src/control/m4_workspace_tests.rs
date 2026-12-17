@@ -1,10 +1,10 @@
-//! M4-C proofs (docs/fleet-v2.md §15.4, §26.3–§26.6, §26.10, §27, §28.1, §28.5,
-//! §29.4, T13): inputs, blind clones, full and thin bundles, A3b, writable
-//! lineages and their states, checkpoint pack/cut/verify/restore (including
-//! `m4/checkpoint.json` byte-for-byte parity), blob GC, all blocked handoffs,
+//! M4 workspace proofs (T13 among them): inputs, blind clones, full and thin
+//! bundles, A3b, writable lineages and their states, checkpoint
+//! pack/cut/verify/restore (including `m4/checkpoint.json` byte-for-byte
+//! parity), blob GC, all blocked handoffs,
 //! blob routes & quotas & grace window & Range & chunked uploads, results
 //! (`m4/results.json`, `wj_results`, `finish`, A19 & A19t outcomes, A19t wait),
-//! Settle beyond embedded, Refresh, V19 feature gating & replay, kill points
+//! Settle beyond embedded, Refresh, feature gating & replay, kill points
 //! (`checkpoint.cut`, `results.admit`, `lineage.move`), parked lineage row 11,
 //! old home return after failed restore, and `lineage_seq` pointer ordering.
 
@@ -919,7 +919,7 @@ async fn m4_writable_lineage_checkpoint_cut_verify_and_restore_to_empty_worker_t
     .unwrap_err();
     assert_eq!(stale_err.code, ErrorCode::StaleRevision);
 
-    // SF8: `to: Some(..)` and missing `expected_checkpoint` are refused with InvalidSpec.
+    // `to: Some(..)` and missing `expected_checkpoint` are refused with InvalidSpec.
     let to_err = lineages::move_lineage(
         &mut shared.lock(),
         "build:D-40",
@@ -1374,7 +1374,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
         run_mm
     };
 
-    // 6. Parked lineage fails row 11 for EVERY candidate with `CheckpointMismatch` (r2-N4).
+    // 6. Parked lineage fails row 11 for EVERY candidate with `CheckpointMismatch`.
     {
         let mut core = shared.lock();
         let run_wait = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c2, Some(git.c1.clone()), Some("build:D-41".into()), Policy::default());
@@ -1394,7 +1394,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
         assert_eq!(plan.waits[0].code, ReasonCode::CheckpointMismatch);
     }
 
-    // 7. Old home returning after failed restore revives NOTHING (r2-N4).
+    // 7. Old home returning after failed restore revives NOTHING.
     {
         let core = shared.lock();
         let revived = lineages::on_worker_registered(core.store.conn(), mbp_id, &core.clock.wall()).unwrap();
@@ -1420,7 +1420,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
         assert_eq!(live.state, LineageState::Live);
     }
 
-    // 9. `accept_loss` leaves `parked` -> `moving`, raising generation to 3; wrong lost_attempt refused (r1-SF8).
+    // 9. `accept_loss` leaves `parked` -> `moving`, raising generation to 3; wrong lost_attempt refused.
     let wrong_loss = lineages::move_lineage(
         &mut shared.lock(),
         "build:D-41",
@@ -1515,13 +1515,13 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
         assert_eq!(n, 1, "auto_move fires when only Ignored exclusions exist and home unreachable >= threshold");
         let after = lineages::get(core.store.conn(), "build:D-auto").unwrap().unwrap();
         assert_eq!((after.state, after.generation), (LineageState::Moving, 2));
-        // End moving lineage -> state=ended (r2-N4).
+        // End moving lineage -> state=ended.
         assert!(lineages::end(&mut core, "build:D-auto").unwrap());
         assert_eq!(lineages::get(core.store.conn(), "build:D-auto").unwrap().unwrap().state, LineageState::Ended);
     }
 }
 
-// ---- Test 6: `lineage_seq` decides the checkpoint pointer (r2-N4) ----------------------
+// ---- Test 6: `lineage_seq` decides the checkpoint pointer ------------------------------
 
 #[tokio::test]
 async fn m4_lineage_seq_decides_checkpoint_pointer() {
@@ -1685,7 +1685,7 @@ async fn m4_blob_routes_grace_window_quotas_range_and_chunked_upload() {
     assert!(st1 == StatusCode::OK || st1 == StatusCode::CREATED, "final chunk assembles: {st1}");
     assert_eq!(shared.lock().store.blob(d_chunk.hex()).unwrap().unwrap(), full_chunked);
 
-    // 3. HTTP Range GET (no x-wh-lineage-generation header after r1-Open1).
+    // 3. HTTP Range GET (no x-wh-lineage-generation header).
     {
         let core = shared.lock();
         let at = clock.wall();
@@ -1705,7 +1705,7 @@ async fn m4_blob_routes_grace_window_quotas_range_and_chunked_upload() {
     let (st_r, hdrs, body) = send(&shared, range_req).await;
     assert_eq!(st_r, StatusCode::PARTIAL_CONTENT);
     assert_eq!(&body[..], b"hello");
-    assert!(hdrs.get("x-wh-lineage-generation").is_none(), "x-wh-lineage-generation header removed by r1-Open1");
+    assert!(hdrs.get("x-wh-lineage-generation").is_none(), "no x-wh-lineage-generation header");
 
     let mut bad_range = caller.request("GET", &format!("/worker/v1/blobs/{d}?attempt={me}"), b"");
     bad_range.headers_mut().insert("range", "bytes=999-1000".parse().unwrap());
@@ -1819,7 +1819,7 @@ async fn m4_results_fixture_stable_read_wj_results_finish_a19_a19t_and_wait() {
         assert_eq!((all[0].version, all[0].sent, all[1].version, all[1].sent), (1, true, 2, true));
     }
 
-    // 2. Control-plane admission, result_conflict, finish, A19 & A19t outcomes (§27.3).
+    // 2. Control-plane admission, result_conflict, finish, A19 & A19t outcomes.
     let shared = hub();
     let key = Key::generate("test");
     let mut pol = Policy::default();
@@ -1926,7 +1926,7 @@ async fn m4_results_fixture_stable_read_wj_results_finish_a19_a19t_and_wait() {
         assert!(has_fin_cmd, "remote finish queues Command::Finish");
     }
 
-    // A19 outcomes (§27.3):
+    // A19 outcomes:
     // - claude (has admitted draft) -> Completed
     // - codex (missing draft) -> Exited(ResultMissing)
     // - plain (no required results) -> Exited (never Completed)
@@ -2103,7 +2103,7 @@ async fn m4_results_fixture_stable_read_wj_results_finish_a19_a19t_and_wait() {
     let _ = docket;
 }
 
-// ---- Test 9: Settle beyond embedded, Refresh/Refreshed, V19 gating & replay ------------
+// ---- Test 9: Settle beyond embedded, Refresh/Refreshed, feature gating & replay --------
 
 #[tokio::test]
 async fn m4_settle_beyond_embedded_refresh_and_v19_feature_gating() {
@@ -2208,7 +2208,7 @@ async fn m4_settle_beyond_embedded_refresh_and_v19_feature_gating() {
     // Dirty the worktree so we prove Refresh doesn't touch it.
     std::fs::write(Path::new(&wt).join("scratch.txt"), "keep me\n").unwrap();
     let thin = bundles::make_with(&shared, &bsettings, "acme/api", Some(&git.c1), &git.c2, false, "refs/wh/round-head").await.unwrap();
-    // Without refresh.v1 negotiated -> fetches ref, journals NO Refreshed event (V19!).
+    // Without refresh.v1 negotiated -> fetches ref, journals NO Refreshed event.
     set_worker_features(&w, control, ["activation.exec_gate".to_string()].into());
     w.apply(
         control,
@@ -2227,7 +2227,7 @@ async fn m4_settle_beyond_embedded_refresh_and_v19_feature_gating() {
     assert_eq!(git_in(Path::new(&wt), &git.env, &["rev-parse", "HEAD"]), git.c1.as_str(), "Refresh must not move HEAD");
     assert_eq!(std::fs::read_to_string(Path::new(&wt).join("scratch.txt")).unwrap(), "keep me\n");
     let unacked_no_feat = w.journal(|j| j.unacked(control)).unwrap();
-    assert!(!unacked_no_feat.iter().any(|e| e.bytes.contains("\"refreshed\"")), "V19: must not journal Refreshed without refresh.v1");
+    assert!(!unacked_no_feat.iter().any(|e| e.bytes.contains("\"refreshed\"")), "must not journal Refreshed without refresh.v1");
 
     // With refresh.v1 negotiated -> journals Refreshed!
     set_worker_features(&w, control, full_features());
@@ -2246,7 +2246,7 @@ async fn m4_settle_beyond_embedded_refresh_and_v19_feature_gating() {
     let unacked = w.journal(|j| j.unacked(control)).unwrap();
     assert!(unacked.iter().any(|e| e.bytes.contains("\"refreshed\"") && e.bytes.contains(git.c2.as_str())), "journals Refreshed when refresh.v1 negotiated");
 
-    // 3. V19 outbox_push gating + downgrade supersede + replay on re-register!
+    // 3. Feature-gated outbox_push + downgrade supersede + replay on re-register!
     let caller = Caller::new(&shared, "v19-worker", laptop_key());
     let mut r = caller.register_body(BootId(random_id()), "host-v19");
     r.minor_max = 1;
@@ -2312,7 +2312,7 @@ async fn m4_settle_beyond_embedded_refresh_and_v19_feature_gating() {
     }
 }
 
-// ---- Test 10: Kill points `checkpoint.cut`, `results.admit`, `lineage.move` with real restarts (r1-SF11) ----
+// ---- Test 10: Kill points `checkpoint.cut`, `results.admit`, `lineage.move` with real restarts --------------
 
 fn file_hub(db_path: &Path) -> Shared {
     let store = crate::store::Store::open(db_path).unwrap();
@@ -2585,9 +2585,9 @@ async fn wait_prepare_failed(w: &Worker, control: ControlId, a: AttemptRef) -> (
     }
 }
 
-// ---- Round 1 review probes (regression tests) ------------------------------------------
+// ---- Regression probes: symlinks, lineages, blobs and owner commands -------------------
 
-/// P1 (r1-B1): a symlink chain whose targets look inside lexically must NOT
+/// P1: a symlink chain whose targets look inside lexically must NOT
 /// escape the worktree in `apply_and_verify` (write, delete, or excluded removal).
 #[test]
 fn probe_p1_symlink_chain_does_not_escape_worktree_in_apply_and_verify() {
@@ -2631,7 +2631,7 @@ fn probe_p1_symlink_chain_does_not_escape_worktree_in_apply_and_verify() {
     assert!(!victim_dir_gone, "crafted checkpoint removed a directory outside the worktree");
 }
 
-/// P2 (r1-B2): an attempt on lineage A handing in a CheckpointReady whose
+/// P2: an attempt on lineage A handing in a CheckpointReady whose
 /// manifest names lineage B is stored `late` and never moves B's pointer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_p2_cross_lineage_checkpoint_is_refused_and_leaves_pointer_unchanged() {
@@ -2718,7 +2718,7 @@ async fn probe_p2_cross_lineage_checkpoint_is_refused_and_leaves_pointer_unchang
     assert_eq!(ptr.as_ref(), Some(&cp_b), "B's pointer must stay unchanged");
 }
 
-/// P3 (r1-B2): a CheckpointReady from an older generation is stored `late` and
+/// P3: a CheckpointReady from an older generation is stored `late` and
 /// never runs scratch apply or moves the pointer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_p3_stale_generation_checkpoint_never_moves_pointer() {
@@ -2835,7 +2835,7 @@ async fn probe_p4_blob_put_for_another_workers_attempt_is_refused() {
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
-/// r1-B3: `restore_from_branch` requires `parked`, rechecks revision/state/busy
+/// `restore_from_branch` requires `parked`, rechecks revision/state/busy
 /// inside `commit_move`, records `command_id` in the same transaction so two
 /// concurrent identical commands make one move, and never revives an `ended` lineage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2998,7 +2998,7 @@ async fn r1_b3_restore_and_move_recheck_at_commit_and_dedupe_concurrent_commands
     assert_eq!(row.state, LineageState::Ended);
 }
 
-/// r1-Open1: minor-0 `Activate` carries no minor-1 fields and is byte-identical
+/// Minor-0 `Activate` carries no minor-1 fields and is byte-identical
 /// to M1-M3 wire fixtures; a refused `Activate` saves neither watches nor meta.
 #[tokio::test]
 async fn r1_open1_minor_0_activate_is_byte_identical_and_refused_activate_saves_nothing() {
@@ -3106,15 +3106,15 @@ async fn r1_open1_minor_0_activate_is_byte_identical_and_refused_activate_saves_
     let _ = w_id;
 }
 
-/// Round 1 review SF1..SF12 and Nits regressions:
-/// - SF1: retryable PrepareFailed (RevisionUnavailable) on restore does not park;
-/// - SF3: Finish for unknown generation answers CommandRejected;
-/// - SF5: chunked uploads cap open sessions per worker and charge quota per chunk;
-/// - SF7: Results marks finished on admit ack (`on_acks`) and forgets on end;
-/// - SF9: step-2 park lifts when verified checkpoint advances pointer while home is online;
-/// - SF10: `on_a5` ignores `Ended` and `lineage_demand_fields` refuses `Ended`;
-/// - SF12: row 11 requires `checkpoints.v1` for moving lineage; `Refresh` uses `Lane::Run`;
-/// - Nits: `check_output` validates `head`, `wj_results` A->B->A is v3, `cut_bundle` uses
+/// Should-fix and nit regressions:
+/// - retryable PrepareFailed (RevisionUnavailable) on restore does not park;
+/// - Finish for unknown generation answers CommandRejected;
+/// - chunked uploads cap open sessions per worker and charge quota per chunk;
+/// - Results marks finished on admit ack (`on_acks`) and forgets on end;
+/// - step-2 park lifts when verified checkpoint advances pointer while home is online;
+/// - `on_a5` ignores `Ended` and `lineage_demand_fields` refuses `Ended`;
+/// - row 11 requires `checkpoints.v1` for moving lineage; `Refresh` uses `Lane::Run`;
+/// - `check_output` validates `head`, `wj_results` A->B->A is v3, `cut_bundle` uses
 ///   `refs/wh/cut/*` and cleans up, `lineage_dir` encodes `/`, `all_required_admitted` true
 ///   when no required results.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3123,7 +3123,7 @@ async fn r1_should_fix_and_nits_regressions() {
     let shared = hub();
     let bsettings = git.bundle_settings();
 
-    // Nit: `cut_bundle` uses private `refs/wh/cut/*`, never moves `refs/heads/*`, and cleans up.
+    // `cut_bundle` uses private `refs/wh/cut/*`, never moves `refs/heads/*`, and cleans up.
     let head_before = git_in(&git.clone, &git.env, &["rev-parse", "refs/heads/main"]);
     let (_, refs, _) = bundles::cut_bundle(&git.clone, Path::new("git"), &git.env, Some(&git.c1), &git.c2, false, "refs/heads/main").unwrap();
     let only_ref = refs.keys().next().unwrap();
@@ -3132,7 +3132,7 @@ async fn r1_should_fix_and_nits_regressions() {
     let leftover = git_in(&git.clone, &git.env, &["for-each-ref", "refs/wh/cut/"]);
     assert!(leftover.trim().is_empty(), "private cut ref must be cleaned up: {leftover}");
 
-    // Nit: `wj_results` versions by sequence (A -> B -> A becomes v3, unchanged A stays v3).
+    // `wj_results` versions by sequence (A -> B -> A becomes v3, unchanged A stays v3).
     {
         let w = standin_worker(&git.root.join("w-seq"), "seq", None, git.env.clone(), &shared);
         let control = ControlId(random_id());
@@ -3147,12 +3147,12 @@ async fn r1_should_fix_and_nits_regressions() {
         let (v3, s3) = w.tx(|t| t.record_result(control, me, "draft", "digest-A")).unwrap();
         assert_eq!((v3, s3), (3, false), "A -> B -> A must allocate v3");
 
-        // Nit: `lineage_dir` encodes `/` so lineage names cannot nest.
+        // `lineage_dir` encodes `/` so lineage names cannot nest.
         let p = w.lineage_dir("wh/D-40", 2);
         let parent_name = p.parent().unwrap().file_name().unwrap().to_string_lossy();
         assert_eq!(parent_name, "wh%2FD-40", "slash in lineage name must be encoded: {}", p.display());
 
-        // SF3: `Finish` for a generation with no launch answers `CommandRejected`.
+        // `Finish` for a generation with no launch answers `CommandRejected`.
         let fin_cmd = wire_cmd(1, Lane::Control, Some(me), Command::Finish(wire::Finish { attempt: me, generation: 9 }));
         w.apply(control, &fin_cmd).await.unwrap();
         let evs = w.journal(|j| j.unacked(control)).unwrap();
@@ -3161,7 +3161,7 @@ async fn r1_should_fix_and_nits_regressions() {
             "Finish with no matching launch must emit CommandRejected"
         );
 
-        // SF7: `Results` waits for admit ack (`on_acks`), then forgets on end.
+        // `Results` waits for admit ack (`on_acks`), then forgets on end.
         w.results_handle().mark_awaiting_ack(control, me, 3);
         assert!(!w.results_handle().finished(me));
         w.results_handle().on_acks(control, &[wire::StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 2 }]);
@@ -3172,7 +3172,7 @@ async fn r1_should_fix_and_nits_regressions() {
         assert!(!w.results_handle().finished(me), "forget must clear finished state");
     }
 
-    // SF1, SF9, SF10, SF12, and Nit `all_required_admitted`:
+    // Restore without a park, the step-2 park lift, ended lineages, row 11, and `all_required_admitted`:
     let home_caller = Caller::new(&shared, "home", Key::generate("test"));
     let mut home_reg = home_caller.register_body(BootId(random_id()), "host-home");
     home_reg.minor_max = 1;
@@ -3192,12 +3192,12 @@ async fn r1_should_fix_and_nits_regressions() {
         no_cp.remove("checkpoints.v1");
         let w_no_cp = register_worker_caps(&mut core, "nocp", &k2, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), true, no_cp);
 
-        // Nit: `all_required_admitted` returns true when a run has no required results.
+        // `all_required_admitted` returns true when a run has no required results.
         let run_noreq = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &git.c1, None, None, Policy::default());
         let row_noreq = cs::run(core.store.conn(), run_noreq).unwrap().unwrap();
         assert!(results::all_required_admitted(core.store.conn(), &row_noreq, AttemptRef { run: run_noreq, n: 1 }).unwrap());
 
-        // SF1: PrepareFailed(RevisionUnavailable) on a restore leaves lineage `Moving` (does not park).
+        // PrepareFailed(RevisionUnavailable) on a restore leaves lineage `Moving` (does not park).
         let run_mv = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-sf1".into()), Policy::default());
         let me_mv = AttemptRef { run: run_mv, n: 1 };
         let at = core.clock.wall();
@@ -3247,7 +3247,7 @@ async fn r1_should_fix_and_nits_regressions() {
         let lin_after = lineages::get(core.store.conn(), "build:D-sf1").unwrap().unwrap();
         assert_eq!(lin_after.state, LineageState::Moving, "RevisionUnavailable on restore must not park lineage");
 
-        // SF12: row 11 rejects worker lacking `checkpoints.v1` when lineage is `moving`.
+        // Row 11 rejects worker lacking `checkpoints.v1` when lineage is `moving`.
         let f = dispatch::facts(&core);
         let (mut snap, _) = dispatch::snapshot_on(core.store.conn(), &f, &dispatch::Settings::last()).unwrap();
         for w in &mut snap.workers {
@@ -3276,7 +3276,7 @@ async fn r1_should_fix_and_nits_regressions() {
         let nocp_cand = exp.candidates.iter().find(|c| c.worker == Some(w_no_cp)).unwrap();
         assert!(nocp_cand.reasons.contains(&ReasonCode::MissingFeature), "worker lacking checkpoints.v1 must fail row 11 for moving lineage: {:?}", nocp_cand.reasons);
 
-        // SF9: step-2 parked lineage lifts back to `live` when a verified checkpoint moves pointer while home is online.
+        // A step-2 parked lineage lifts back to `live` when a verified checkpoint moves pointer while home is online.
         let run_park = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, Some(git.c1.clone()), Some("build:D-sf9".into()), Policy::default());
         let me_park = AttemptRef { run: run_park, n: 1 };
         core.store
@@ -3303,7 +3303,7 @@ async fn r1_should_fix_and_nits_regressions() {
             })
             .unwrap();
 
-        // SF10: `on_a5` never revives/stamps an `Ended` lineage, and `lineage_demand_fields` refuses `Ended`.
+        // `on_a5` never revives/stamps an `Ended` lineage, and `lineage_demand_fields` refuses `Ended`.
         let _ = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, None, Some("build:D-sf10".into()), Policy::default());
         lineages::end(&mut core, "build:D-sf10").unwrap();
         let seq = lineages::on_a5(core.store.conn(), "build:D-sf10", w1, me_mv, true, &at).unwrap();
@@ -3316,7 +3316,7 @@ async fn r1_should_fix_and_nits_regressions() {
     };
     let _ = (w_no_cp, run_mv, run_park);
 
-    // Finish SF9 proof: verify a real checkpoint for `build:D-sf9` while home `w1` is online -> lifts `parked -> live`!
+    // Finish the step-2 park lift proof: verify a real checkpoint for `build:D-sf9` while home `w1` is online -> lifts `parked -> live`!
     let (bundle_bytes, refs, _) = bundles::cut_bundle(&git.clone, Path::new("git"), &git.env, Some(&git.c1), &git.c2, false, "refs/heads/wh/D-sf9").unwrap();
     let tree = wcp::compute_worktree_tree(&git.clone).unwrap();
     let cp9 = Checkpoint {
@@ -3355,7 +3355,7 @@ async fn r1_should_fix_and_nits_regressions() {
     let lin9 = lineages::get(shared.lock().store.conn(), "build:D-sf9").unwrap().unwrap();
     assert_eq!(lin9.state, LineageState::Live, "step-2 park must lift when verified checkpoint moves pointer while home is online");
 
-    // SF5 & Nit (`check_output` validates `head` + bounded chunk sessions per worker):
+    // `check_output` validates `head`, and chunk sessions per worker are bounded:
     let caller = Caller::new(&shared, "chunker", laptop_key());
     let mut reg = caller.register_body(BootId(random_id()), "host-chunker");
     reg.minor_max = 1;
@@ -3385,13 +3385,13 @@ async fn r1_should_fix_and_nits_regressions() {
         c.execute("UPDATE exec_lineages SET worker_id = ?1 WHERE lineage = 'build:D-chk'", [caller.worker.hex()]).unwrap();
         AttemptRef { run, n: 1 }
     };
-    // Nit: `check_output` with invalid/missing `head` is refused 400.
+    // `check_output` with invalid/missing `head` is refused 400.
     let bd = Digest::of(b"out");
     let (st_bad_head, _, _) =
         send(&shared, caller.request("PUT", &format!("/worker/v1/blobs/{bd}?lineage=build:D-chk&generation=1&head=not-a-sha&purpose=check_output"), b"out")).await;
     assert_eq!(st_bad_head, StatusCode::BAD_REQUEST, "invalid check_output head must be refused 400");
 
-    // SF5: opening more than `MAX_CHUNK_SESSIONS_PER_WORKER` (4) chunked uploads is refused (429).
+    // Opening more than `MAX_CHUNK_SESSIONS_PER_WORKER` (4) chunked uploads is refused (429).
     for i in 0..crate::control::worker_api::MAX_CHUNK_SESSIONS_PER_WORKER {
         let d_i = Digest::of(format!("full-blob-{i}").as_bytes());
         let (st_c, _, _) = send(&shared, caller.request("PUT", &format!("/worker/v1/blobs/{d_i}/chunks/0?total=2&attempt={me_c}&purpose=return_bundle"), b"part0")).await;
@@ -3403,7 +3403,7 @@ async fn r1_should_fix_and_nits_regressions() {
     let _ = me_mv;
 }
 
-// ---- Round 2 review probes (regression tests, r2-B1-r2 / r2-SF1 / r2-SF3) --------------
+// ---- Regression probes: excluded paths, `.git` targets, branch restores, result symlinks ----
 
 fn q_cp(dirty: Vec<FileChange>, files: Option<Digest>, excluded: Vec<(&str,)>) -> Checkpoint {
     let oid = GitOid::parse("1111111111111111111111111111111111111111").unwrap();
@@ -3435,7 +3435,7 @@ fn q_root(tag: &str) -> (PathBuf, PathBuf) {
     (root, wt)
 }
 
-/// Q1 (r2-B1-r2): trailing `/.` or `/` on `excluded` must be refused and leave victim untouched;
+/// Q1: trailing `/.` or `/` on `excluded` must be refused and leave victim untouched;
 /// tracked escaping symlinks and symlink removals on normalized paths are also refused.
 #[test]
 fn probe_q1_excluded_trailing_dot_refused_and_victim_untouched() {
@@ -3459,7 +3459,7 @@ fn probe_q1_excluded_trailing_dot_refused_and_victim_untouched() {
     let _ = std::fs::remove_dir_all(&root);
     assert!(res.is_err(), "escaping tracked symlink in worktree must be refused");
 
-    // `excluded` on a symlink is refused; `Delete` unlinks the symlink itself via `unlinkat` without touching target (r5-SF4).
+    // `excluded` on a symlink is refused; `Delete` unlinks the symlink itself via `unlinkat` without touching target.
     let (root, wt) = q_root("q1-rmlink");
     std::fs::write(wt.join("ok.txt"), b"ok").unwrap();
     std::os::unix::fs::symlink("ok.txt", wt.join("inlink")).unwrap();
@@ -3474,7 +3474,7 @@ fn probe_q1_excluded_trailing_dot_refused_and_victim_untouched() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Q1b (r2-B1-r2): relative symlink target `../victim` with `excluded: "esc/."` must be refused.
+/// Q1b: relative symlink target `../victim` with `excluded: "esc/."` must be refused.
 #[test]
 fn probe_q1b_excluded_trailing_dot_relative_target_refused() {
     let (root, wt) = q_root("q1b");
@@ -3487,7 +3487,7 @@ fn probe_q1b_excluded_trailing_dot_relative_target_refused() {
     assert!(keep, "Q1b must not delete victim files");
 }
 
-/// Q6 (r2-B1-r2, hub end-to-end): committed escaping symlink `esc -> victim` + `excluded: "esc/."`
+/// Q6 (hub end-to-end): committed escaping symlink `esc -> victim` + `excluded: "esc/."`
 /// must be refused by `verify_with` and leave victim files untouched and pointer unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_q6_hub_verify_excluded_trailing_dot_refused_and_victim_kept() {
@@ -3571,7 +3571,7 @@ async fn probe_q6_hub_verify_excluded_trailing_dot_refused_and_victim_kept() {
     assert_eq!(wt_list.lines().filter(|l| l.starts_with("worktree ")).count(), 1, "scratch worktree must be removed and pruned: {wt_list}");
 }
 
-/// Q5 (r2-SF1): Write, Delete, or excluded targeting `.git`, `.GIT`, Unicode-decomposed `.git`,
+/// Q5: Write, Delete, or excluded targeting `.git`, `.GIT`, Unicode-decomposed `.git`,
 /// or a nested `.git` component must be refused, leaving `.git` untouched and worktrees pruned.
 #[test]
 fn probe_q5_write_dot_git_refused_and_untouched() {
@@ -3611,7 +3611,7 @@ fn probe_q5_write_dot_git_refused_and_untouched() {
     assert_eq!(d1, d2, "walk_tree must ignore case/Unicode .git components");
 }
 
-/// r2-SF2: `restore_from_branch` must NOT hold `bundles::clone_lock` during `ls-remote`,
+/// `restore_from_branch` must NOT hold `bundles::clone_lock` during `ls-remote`,
 /// and both `ls-remote` and `fetch` must time out if stalled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2_sf2_restore_from_branch_unlocks_ls_remote_and_times_out() {
@@ -3701,7 +3701,7 @@ async fn r2_sf2_restore_from_branch_unlocks_ls_remote_and_times_out() {
     assert!(bundles::clone_lock(&git.clone).try_lock().is_ok(), "clone_lock must be released after fetch timeout");
 }
 
-/// r2-SF3: a symlinked result file, symlinked parent, symlinked marker, or non-regular file
+/// A symlinked result file, symlinked parent, symlinked marker, or non-regular file
 /// is refused (`O_NOFOLLOW` + ancestor walk) and nothing is uploaded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2_sf3_symlinked_result_is_refused_and_nothing_uploaded() {
@@ -3799,17 +3799,17 @@ async fn r2_sf3_symlinked_result_is_refused_and_nothing_uploaded() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// r2-Nits: `requeue_superseded` replays `Command::Activate`, chunk cap <= 256 MiB,
+/// `requeue_superseded` replays `Command::Activate`, chunk cap <= 256 MiB,
 /// and `checkpoints::take` checks blob length without re-hashing inside the transaction.
 #[test]
 fn r2_nits_requeue_superseded_activate_and_chunk_cap_and_take_size() {
     use super::worker_api;
     use crate::execution::ids::{ActivationId, BindingId};
 
-    // Nit 2: per-worker chunk cap is well below 1 GiB (no ~2 GiB peak).
+    // Per-worker chunk cap is well below 1 GiB (no ~2 GiB peak).
     const { assert!(worker_api::MAX_CHUNK_BYTES_PER_WORKER <= 256 << 20) };
 
-    // Nit 1: `requeue_superseded` replays a superseded `Command::Activate` once `results.v1` returns.
+    // `requeue_superseded` replays a superseded `Command::Activate` once `results.v1` returns.
     let shared = hub();
     let key = Key::generate("test");
     let mut core = shared.lock();
@@ -3871,7 +3871,7 @@ fn r2_nits_requeue_superseded_activate_and_chunk_cap_and_take_size() {
         "replayed Activate must be pending on Control lane with its results"
     );
 
-    // Nit 3: `checkpoints::take` checks stored `size` against `bytes.len()` without re-hashing in tx.
+    // `checkpoints::take` checks stored `size` against `bytes.len()` without re-hashing in tx.
     let bad_digest = Digest::of(b"bad-size-key");
     let cp_raw = serde_json::to_vec(&q_cp(vec![], None, vec![])).unwrap();
     core.store
@@ -3886,7 +3886,7 @@ fn r2_nits_requeue_superseded_activate_and_chunk_cap_and_take_size() {
         .unwrap();
 }
 
-// ---- Round 4 adversarial probes (r4-B1-r3 / r4-B-cut / r4-SF1..4 / r4-Nits) ------------
+// ---- Adversarial probes: tracked symlinks, scans and results ---------------------------
 
 fn r4_symlink_write(path: &str, target: &str) -> (FileChange, Vec<u8>) {
     let b = target.as_bytes().to_vec();
@@ -3902,7 +3902,7 @@ fn r4_apply_with_matching_tree(wt: &Path, mut cp: Checkpoint, tar: Option<&[u8]>
     wcp::apply_and_verify(wt, &cp, tar).map_err(|r| r.detail)
 }
 
-/// R1 & R1b (r4-B1-r3): tracked symlink retargeted outside root by a checkpoint symlink
+/// R1 & R1b: tracked symlink retargeted outside root by a checkpoint symlink
 /// (either via missing/.. or by retargeting an existing hop) must be refused.
 #[test]
 fn probe_r4_r1_and_r1b_retargeted_tracked_symlink_refused() {
@@ -3930,7 +3930,7 @@ fn probe_r4_r1_and_r1b_retargeted_tracked_symlink_refused() {
     assert!(res.is_err(), "R1b retargeted existing hop must be refused, got {res:?}");
 }
 
-/// R2 (r4-B1-r3): tracked symlinks or entries under `.tmp/inputs` are never skipped and are refused.
+/// R2: tracked symlinks or entries under `.tmp/inputs` are never skipped and are refused.
 #[test]
 fn probe_r4_r2_tracked_tmp_inputs_refused() {
     let (root, wt) = q_root("r4r2");
@@ -3951,7 +3951,7 @@ fn probe_r4_r2_tracked_tmp_inputs_refused() {
     assert!(res.is_err(), "tracked plain file under .tmp/inputs must be refused on restore/verify");
 }
 
-/// R3 (r4-B1-r3, hub + restore end to end): deep tracked symlink retargeted to an absolute
+/// R3 (hub + restore end to end): deep tracked symlink retargeted to an absolute
 /// path outside root via a checkpoint symlink must be refused on both hub verify and worker restore.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_r4_r3_hub_and_restore_refuse_retargeted_tracked_symlink() {
@@ -4054,7 +4054,7 @@ async fn probe_r4_r3_hub_and_restore_refuse_retargeted_tracked_symlink() {
     assert!(res.is_err(), "R3 restoring worker must refuse retargeted symlink");
 }
 
-/// R4 (r4-B-cut): `scan_worktree` reads via `safe_fs`, never reads through symlinked parents
+/// R4: `scan_worktree` reads via `safe_fs`, never reads through symlinked parents
 /// (including `.tmp/inputs/**`), and records symlinked parents as `SymlinkOutside`.
 #[test]
 fn probe_r4_r4_scan_never_reads_through_symlink_parent() {
@@ -4079,7 +4079,7 @@ fn probe_r4_r4_scan_never_reads_through_symlink_parent() {
     assert!(s.excluded.iter().any(|e| e.path == ".tmp/inputs/k/id_ed25519" && e.why == ExcludeWhy::SymlinkOutside));
 }
 
-/// R6-scan & SF4 & r5-Nit 5 (r4-B-cut, r4-SF2, r4-SF3, r4-SF4, r5-Nit):
+/// R6-scan:
 /// `scan_worktree` excludes FIFOs (`SpecialFile`) immediately without blocking,
 /// excludes hard links (`HardLink`) without leaking bytes, and agrees with
 /// `compute_worktree_tree` on leaving `.tmp/inputs` out of the tree.
@@ -4106,7 +4106,7 @@ fn probe_r4_r6_scan_refuses_fifo_without_blocking_and_refuses_hardlink() {
     assert!(hl_scan.excluded.iter().any(|e| e.path == "notes.txt" && e.why == ExcludeWhy::HardLink));
     std::fs::remove_file(git.clone.join("notes.txt")).unwrap();
 
-    // 3. SF4: tracked `.tmp/inputs/f` is excluded from scan tree (matching `compute_worktree_tree`),
+    // 3. Tracked `.tmp/inputs/f` is excluded from scan tree (matching `compute_worktree_tree`),
     //    and refused on restore.
     std::fs::create_dir_all(git.clone.join(".tmp/inputs")).unwrap();
     std::fs::write(git.clone.join(".tmp/inputs/f"), b"tracked").unwrap();
@@ -4118,7 +4118,7 @@ fn probe_r4_r6_scan_refuses_fifo_without_blocking_and_refuses_hardlink() {
     assert_eq!(scanned.tree, walked, "scan and tree digest must agree on .tmp/inputs");
 }
 
-/// R5b & R6-results (r4-SF1, r4-SF2, r4-SF3): `results::stable_read` routes through `safe_fs`,
+/// R5b & R6-results: `results::stable_read` routes through `safe_fs`,
 /// eliminating the ancestor-swap TOCTOU race and refusing FIFOs and hard links (`nlink > 1`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn probe_r4_r5b_and_r6_results_atomic_no_toctou_fifo_and_hardlink() {
@@ -4189,12 +4189,12 @@ async fn probe_r4_r5b_and_r6_results_atomic_no_toctou_fifo_and_hardlink() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// r4-Nits: verify & restore never run LFS smudge filters, >255-byte component is a
+/// Verify & restore never run LFS smudge filters, >255-byte component is a
 /// permanent `InvalidInput`, `.git:` streams are refused, and symlink targets naming `.git`
 /// are refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r4_nits_lfs_smudge_disabled_long_name_permanent_streams_and_dot_git_target() {
-    // Nit 2: path component over 255 bytes is a permanent `InvalidInput` (never retryable `PrepareFailed`).
+    // Path component over 255 bytes is a permanent `InvalidInput` (never retryable `PrepareFailed`).
     let (root, wt) = q_root("r4nit2");
     let too_long = "a".repeat(256);
     let cp_long = q_cp(vec![FileChange::Delete { path: too_long.clone() }], None, vec![]);
@@ -4203,12 +4203,12 @@ async fn r4_nits_lfs_smudge_disabled_long_name_permanent_streams_and_dot_git_tar
     assert!(err.permanent, "component > 255 bytes must be permanent");
     let _ = std::fs::remove_dir_all(&root);
 
-    // Nit 3: `.git:` and NTFS alternate data streams are refused.
+    // `.git:` and NTFS alternate data streams are refused.
     for s in [".git:x", ".git::$INDEX_ALLOCATION", ".GIT:stream", "dir/.git:alt/f"] {
         assert!(wcp::safe_rel_path(s).is_err(), "stream path {s:?} must be refused");
     }
 
-    // Nit 4: checkpoint symlink whose target names `.git` in any component is refused.
+    // Checkpoint symlink whose target names `.git` in any component is refused.
     let (root, wt) = q_root("r4nit4");
     std::fs::write(wt.join(".git"), b"gitdir: /real/admin\n").unwrap();
     for bad_target in [".git", ".GIT", "sub/.git/hooks", "../wt/.git"] {
@@ -4220,7 +4220,7 @@ async fn r4_nits_lfs_smudge_disabled_long_name_permanent_streams_and_dot_git_tar
     }
     let _ = std::fs::remove_dir_all(&root);
 
-    // Nit 1: hub verify disables LFS smudge/process filters so configured LFS filters never execute.
+    // Hub verify disables LFS smudge/process filters so configured LFS filters never execute.
     let git = GitFixture::new("r4nit1");
     let canary = git.root.join("lfs-ran");
     std::fs::write(git.clone.join(".gitattributes"), b"*.bin filter=lfs diff=lfs merge=lfs -text\n").unwrap();
@@ -4300,9 +4300,9 @@ async fn r4_nits_lfs_smudge_disabled_long_name_permanent_streams_and_dot_git_tar
     assert!(!canary.exists(), "LFS smudge filter must NEVER execute during verify checkout");
 }
 
-// ---- Round 5 adversarial probes (r5-B / r5-SF1..SF5 / r5-Nits) -------------------------
+// ---- Adversarial probes: symlinks, hard links, deep and long paths ---------------------
 
-/// N4 & N4b (r5-B): legitimate in-tree relative symlinks (including a symlink inside a brand-new
+/// N4 & N4b: legitimate in-tree relative symlinks (including a symlink inside a brand-new
 /// directory that holds no other file, e.g. `tools/run -> ../scripts/run.sh`) restore and verify.
 #[test]
 fn probe_s5_n4_and_n4b_legit_symlinks_in_new_dirs_restore_and_verify() {
@@ -4359,7 +4359,7 @@ fn probe_s5_n4_and_n4b_legit_symlinks_in_new_dirs_restore_and_verify() {
     assert_eq!(std::fs::read_link(rwt.join("tools/run")).unwrap(), Path::new("../scripts/run.sh"));
 }
 
-/// N1 (r5-SF1): a live agent looping `link(secret, ws/r.txt); unlink(ws/r.txt)` must never
+/// N1: a live agent looping `link(secret, ws/r.txt); unlink(ws/r.txt)` must never
 /// leak `secret` through either `read_regular_file` or `read_scan_entry`.
 #[test]
 fn probe_s5_n1_hardlink_toctou_results_and_scan() {
@@ -4406,7 +4406,7 @@ fn probe_s5_n1_hardlink_toctou_results_and_scan() {
     assert_eq!(leaked_scan, 0, "N1 hard-link race must never leak via read_scan_entry");
 }
 
-/// N10 (r5-SF2): `compute_worktree_tree` streams SHA-256 as it walks so a 300 MiB tree
+/// N10: `compute_worktree_tree` streams SHA-256 as it walks so a 300 MiB tree
 /// does not buffer file contents in RAM.
 #[test]
 fn probe_s5_n10_tree_digest_peak_memory() {
@@ -4440,7 +4440,7 @@ fn probe_s5_n10_tree_digest_peak_memory() {
     assert!(growth_mib < 200, "300 MiB tree walk must stream hashes without buffering all bytes (RSS grew by {growth_mib} MiB, digest={d})");
 }
 
-/// N6 (r5-SF3): `Root::open` refuses a symlinked workspace root (`O_NOFOLLOW` + dev/ino check),
+/// N6: `Root::open` refuses a symlinked workspace root (`O_NOFOLLOW` + dev/ino check),
 /// and results pin one root fd at Prepare time so swapping `cwd` for a symlink later leaks nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_s5_n6_root_symlink_refused_and_results_pins_root_fd() {
@@ -4502,7 +4502,7 @@ async fn probe_s5_n6_root_symlink_refused_and_results_pins_root_fd() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// N3, N3b & N11 (r5-SF4): deleting a tracked symlink, swapping file <-> symlink,
+/// N3, N3b & N11: deleting a tracked symlink, swapping file <-> symlink,
 /// and replacing a tracked folder (`docs/`) with a regular file (`docs`) all scan,
 /// restore, and verify cleanly.
 #[test]
@@ -4555,7 +4555,7 @@ fn probe_s5_n3_and_n11_ordinary_edits_restore() {
     assert_eq!(std::fs::read(rwt11.join("docs")).unwrap(), b"now a file\n");
 }
 
-/// N5, N8 & r5-Nits: depth > 256 returns permanent `InvalidInput` without hitting `EMFILE`,
+/// N5, N8 and others: depth > 256 returns permanent `InvalidInput` without hitting `EMFILE`,
 /// long paths > `PATH_MAX` succeed via component fallback, leftover `.wh-tmp-*` files are
 /// swept at apply start, unsafe names (`git~1`, `a\b`) are recorded in `excluded` (`UnsafePath`),
 /// oversized markers are refused, and a FIFO `.git` never hangs `read_regular_file_at_path`.
@@ -4596,7 +4596,7 @@ async fn probe_s5_n5_n8_and_r5_nits() {
     r8.verify_all_symlinks().unwrap();
     let _ = std::fs::remove_dir_all(&root8);
 
-    // 3. Nit 8: skipped unsafe names (`git~1`, `a\b`) are recorded in `excluded` (`UnsafePath`)
+    // 3. Skipped unsafe names (`git~1`, `a\b`) are recorded in `excluded` (`UnsafePath`)
     //    and the checkpoint still restores cleanly.
     let git = GitFixture::new("s5nit8");
     std::fs::write(git.clone.join("git~1"), b"tricky").unwrap();
@@ -4606,7 +4606,7 @@ async fn probe_s5_n5_n8_and_r5_nits() {
     assert!(s.excluded.iter().any(|e| e.path == r"a\b" && e.why == ExcludeWhy::UnsafePath), "a\\b must be excluded as UnsafePath: {:?}", s.excluded);
     let rwt = git.root.join("restore-wt");
     git_in(&git.clone, &git.env, &["worktree", "add", "--quiet", "--detach", rwt.to_str().unwrap(), git.c2.as_str()]);
-    // Nit 9: plant a leftover `.wh-tmp-*` regular file and verify apply sweeps it before tree digest.
+    // Plant a leftover `.wh-tmp-*` regular file and verify apply sweeps it before tree digest.
     std::fs::write(rwt.join(".wh-tmp-leftover"), b"stale").unwrap();
     let mut cp = q_cp(s.dirty.clone(), None, vec![]);
     cp.excluded = s.excluded.clone();
@@ -4614,7 +4614,7 @@ async fn probe_s5_n5_n8_and_r5_nits() {
     wcp::apply_and_verify(&rwt, &cp, None).expect("checkpoint with UnsafePath exclusion and leftover .wh-tmp must restore");
     assert!(!rwt.join(".wh-tmp-leftover").exists(), "leftover .wh-tmp-* must be swept at apply start");
 
-    // 4. Nit 6: marker exceeding MAX_MARKER_BYTES is refused cleanly.
+    // 4. Marker exceeding MAX_MARKER_BYTES is refused cleanly.
     let (root6, ws6) = q_root("s5nit6");
     let big_marker = vec![b'A'; (wres::MAX_MARKER_BYTES as usize) + 64];
     std::fs::write(ws6.join("READY"), &big_marker).unwrap();
@@ -4622,7 +4622,7 @@ async fn probe_s5_n5_n8_and_r5_nits() {
     assert!(wres::stable_read(&ws6, &spec6, Duration::ZERO).await.unwrap().is_none(), "oversized marker must be refused");
     let _ = std::fs::remove_dir_all(&root6);
 
-    // 5. Nit 11: FIFO `.git` file is refused immediately without blocking.
+    // 5. FIFO `.git` file is refused immediately without blocking.
     let (root11, wt11) = q_root("s5nit11");
     let fifo = wt11.join(".git");
     let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
@@ -4633,7 +4633,7 @@ async fn probe_s5_n5_n8_and_r5_nits() {
     let _ = std::fs::remove_dir_all(&root11);
 }
 
-/// Round 7 merge (V19 single outbox requeue): a second Register (even when
+/// A second Register (even when
 /// features grow again) never re-queues a previously re-queued row twice,
 /// preserves original lane and expected_revision, skips still-unsupported
 /// commands, and enforces per-command liveness rules while clearing dead rows.

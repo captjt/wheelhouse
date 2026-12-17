@@ -1,8 +1,7 @@
-//! The local follower on rex-rs (docs/fleet-v2.md §22.4, §29.2's M3-C
-//! row): it gives the CLI follower's mirror on one scripted world, reads
-//! the server again in full when its events fall behind, and keeps a live
-//! agent through failed reads as M0 does on the CLI (T02 on the Api
-//! backend).
+//! The local follower on rex-rs: it gives the CLI follower's mirror on one
+//! scripted world, reads the server again in full when its events fall
+//! behind, and keeps a live agent through failed reads as M0 does on the
+//! CLI (T02 on the Api backend).
 
 use super::*;
 use crate::worker::rex::mock::MockRex;
@@ -115,7 +114,7 @@ async fn the_two_followers_give_one_mirror() {
 
 /// rex-rs's subscriber fell behind (`EventsLost`): the server is read in
 /// part at once, then read in full again from a fresh `attach_all`, so a
-/// change no event delivered still reaches the mirror (I07).
+/// change no event delivered still reaches the mirror.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn missed_events_read_the_server_again() {
     let m = MockRex::start(world()).await;
@@ -149,7 +148,7 @@ async fn missed_events_read_the_server_again() {
 
 /// What missed events leave: the server and every pane on it read in part
 /// until the full read lands, so nothing the events would have said is
-/// taken for current (I07).
+/// taken for current.
 #[test]
 fn missed_events_leave_the_server_read_in_part() {
     let mut core = crate::hub::test_core();
@@ -337,7 +336,7 @@ async fn the_two_followers_give_one_mirror_on_a_scratch_rex() {
     api.abort();
 }
 
-/// N1 (review r1): while events were missed, no pane on that server reads
+/// While events were missed, no pane on that server reads
 /// gone for want of a read: one created in the window and absent from the
 /// mirror is unknown until the full re-read lands.
 #[test]
@@ -353,7 +352,7 @@ fn missed_events_never_show_an_unread_pane_gone() {
     assert_eq!(core.mirror.seen("block:new"), crate::mirror::Seen::Unknown, "events were missed: unknown until read again");
 }
 
-/// S1 (review m1-f r4, P5): `missed_events` on a server with no sessions in
+/// `missed_events` on a server with no sessions in
 /// the mirror yet still makes `layout_read_on` false and `seen` Unknown until
 /// the full re-read lands.
 #[test]
@@ -371,7 +370,7 @@ fn r5_s1_missed_events_with_no_session_in_mirror_makes_layout_unread() {
     assert!(core.mirror.layout_read_on(Kind::Rex, None));
 }
 
-/// N1 (review m1-f r4): dropping a Rex host releases tracked panes on that host
+/// Dropping a Rex host releases tracked panes on that host
 /// (including panes never yet shown in the mirror) with the deliberate let-go
 /// reason and no receipt, rather than forgetting their host first and letting
 /// the local follower release them as "pane closed" with a receipt.

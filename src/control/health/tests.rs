@@ -1,4 +1,4 @@
-//! `wh doctor`'s fleet checks (§23.3), each in a scratch world: what makes
+//! `wh doctor`'s fleet checks, each in a scratch world: what makes
 //! it `ok`, `note`, `warn` or `bad`, and the fix it prints; the route; the
 //! attention items.
 
@@ -120,7 +120,7 @@ fn two_workers_on_one_rex_is_bad() {
     assert!(items.iter().any(|i| i["kind"] == "fleet" && i["check"] == "duplicate_rex"), "{items:?}");
 }
 
-/// Rex backend (M3-C): the backend in use and why, ok; `cli` under `auto`
+/// Rex backend: the backend in use and why, ok; `cli` under `auto`
 /// with no `WH_REX` a note.
 #[test]
 fn the_rex_backend_says_what_it_uses_and_why() {
@@ -230,7 +230,7 @@ fn backlog_stopped_streams_disk_and_invites() {
     }
     // A conflict marker for a nonexistent attempt is ignored; one for a live
     // attempt is `bad` in both `checks()` and `attention()`, and clears once
-    // that attempt ends (review r1 SF4).
+    // that attempt ends.
     sql(
         &core,
         "INSERT INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at) VALUES (?1, ?2, 0, ?3, 'sha256:0', '', 'conflict', 'stream_conflict', ?4)",
@@ -313,7 +313,7 @@ fn backlog_stopped_streams_disk_and_invites() {
     assert!(attention(&core).iter().all(|x| x["check"] != "stopped_streams"), "cleared from attention once ended");
 }
 
-/// Review r1 Nit 5: a duplicate Rex that already quarantined one worker shows
+/// A duplicate Rex that already quarantined one worker shows
 /// one attention item (the quarantined worker), not a second duplicate_rex item.
 #[test]
 fn a_quarantined_duplicate_rex_makes_one_attention_item() {
@@ -335,7 +335,7 @@ fn a_quarantined_duplicate_rex_makes_one_attention_item() {
     assert_eq!(mine[0]["kind"], "worker");
 }
 
-/// Review r1 Nit 4: fleet attention items stamp `at` with when the condition
+/// Fleet attention items stamp `at` with when the condition
 /// began, not "now", so `at` does not drift as the clock advances.
 #[test]
 fn fleet_attention_at_is_when_the_condition_began() {
@@ -363,7 +363,7 @@ fn fleet_attention_at_is_when_the_condition_began() {
     assert_eq!(at_of(&second, "duplicate_rex").as_deref(), Some(dup_at));
 }
 
-/// Review r1 Nit 3: `Facts::of` loads settings once, off the hub lock.
+/// `Facts::of` loads settings once, off the hub lock.
 #[test]
 fn facts_of_reads_settings_once_off_the_hub_lock() {
     let shared = Shared::new(core());
@@ -381,7 +381,7 @@ fn facts_of_reads_settings_once_off_the_hub_lock() {
     assert_eq!(f.unknown_stall, Duration::from_secs(900));
 }
 
-/// Change feed (M3-D): its line always; subjects it couldn't read lately a
+/// Change feed: its line always; subjects it couldn't read lately a
 /// warning; resends below a floor a note. The event store over 1 GB warns
 /// (not built here: SQLite's blobs stop at 1 GB).
 #[test]
@@ -417,7 +417,7 @@ async fn the_route_answers_the_checks() {
     let _ = worker();
 }
 
-/// §23.3, §25.6 (M4-G): `wh doctor`'s effect and lineage lines cover publisher
+/// `wh doctor`'s effect and lineage lines cover publisher
 /// alerts, kill switch hold, stuck sending rows, unknown effects over 10 min
 /// (measuring from `sent_at` even when lookups bump `updated_at`), parked
 /// lineages, and moving lineages stuck over 10 min.
@@ -497,7 +497,7 @@ fn effects_and_lineages_doctor_checks() {
     assert!(!lin.iter().any(|x| x.text.contains("build:D-42")), "2 min moving must not fire");
 }
 
-/// Review r1-N3: `LocalFailure` mentioning `"socket"` must NOT be misclassified
+/// `LocalFailure` mentioning `"socket"` must NOT be misclassified
 /// as a gh-socket refusal, and the real gh-socket refusal advises restarting
 /// the hub or inspecting `<state>/publisher/gh`, never `gh config set`.
 #[test]

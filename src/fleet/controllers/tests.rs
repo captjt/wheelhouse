@@ -497,7 +497,7 @@ fn a_peers_words_show_as_text_only() {
     assert!(e.contains("(D-2)") && !e.contains('\u{1b}'), "{e}");
 }
 
-/// §25.1 (M4r1-B4, #23): a hub linked via `execution.control` refuses `wh review on`
+/// A hub linked via `execution.control` refuses `wh review on`
 /// and `wh build resume`, even before fleet peering is checked.
 #[tokio::test]
 async fn linked_hub_refuses_turning_controllers_on() {
@@ -510,7 +510,7 @@ async fn linked_hub_refuses_turning_controllers_on() {
     assert!(prepare_on(&shared, Ctl::Review, Opts::default()).await.is_ok());
     assert!(prepare_on(&shared, Ctl::Build, Opts::default()).await.is_ok());
 
-    // With execution.control set, both Review and Build are refused with §25.1's words.
+    // With execution.control set, both Review and Build are refused with the same words.
     std::fs::write(&settings_path, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
     for c in Ctl::ALL {
         let err = prepare_on(&shared, c, Opts::default()).await.unwrap_err().to_string();
@@ -518,7 +518,7 @@ async fn linked_hub_refuses_turning_controllers_on() {
     }
 }
 
-/// r1-S8: route-level refusal on a hub with `execution.control` set and NO fleet roster.
+/// Route-level refusal on a hub with `execution.control` set and NO fleet roster.
 #[tokio::test]
 async fn r1_s8_linked_hub_without_fleet_refuses_settings_routes() {
     use axum::body::Body;
@@ -565,7 +565,7 @@ async fn r1_s8_linked_hub_without_fleet_refuses_settings_routes() {
     let res_off = app.clone().oneshot(req_off).await.unwrap();
     assert_eq!(res_off.status(), StatusCode::OK, "turning review off on a linked hub must still succeed");
 
-    // r2-nits: a single POST /api/settings patch setting BOTH execution.control AND review.enabled=true
+    // A single POST /api/settings patch setting BOTH execution.control AND review.enabled=true
     // (or build.paused=false) on an unlinked hub is refused with 409 Conflict, leaving both unwritten.
     std::fs::write(&settings_path, "{}").unwrap();
     for combo in [
@@ -584,7 +584,7 @@ async fn r1_s8_linked_hub_without_fleet_refuses_settings_routes() {
     assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), "{}", "refused combined patch must not write settings.json");
     assert!(!on(&shared.lock(), Ctl::Review), "refused combined patch must not enable Review");
 
-    // r2-nits: restoring a settings.json from .history/ that has execution.control set while Review is
+    // Restoring a settings.json from .history/ that has execution.control set while Review is
     // currently enabled is refused with 409 Conflict.
     shared.lock().store.meta_set("review.enabled", "1").unwrap();
     let hist_dir = dir.0.join("cfg/.history");

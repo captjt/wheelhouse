@@ -1,4 +1,4 @@
-//! `wh worker status` (§23.4): the full status from a worker's own journal
+//! `wh worker status`: the full status from a worker's own journal
 //! and memory, its links from M2's per-pin view, and the route.
 
 use std::sync::Arc;
@@ -34,10 +34,10 @@ fn worker_in(dir: &std::path::Path) -> Worker {
     Worker::open(&dir.join("worker"), settings, Arc::new(Nothing), crate::worker::rex::RexAdapter::open(crate::worker::rex::RexSetting::Cli)).unwrap()
 }
 
-/// §23.4's fields from a worker's own journal: its Rex backend and why
-/// (M3-C's `in_use`, as `rex: {backend, why}` too), its journal readable,
+/// The status fields from a worker's own journal: its Rex backend and why
+/// (`in_use`, as `rex: {backend, why}` too), its journal readable,
 /// no links before an enrollment, and a folder under `ws/` it never made
-/// shown as `foreign` (M3-I's `list`).
+/// shown as `foreign` (the workspace `list`).
 #[test]
 fn the_status_is_the_workers_own() {
     let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-status-{}", crate::control::store::new_id().short())));
@@ -63,7 +63,7 @@ fn the_status_is_the_workers_own() {
     assert_eq!(v["rotation"], json!({ "pending": null, "stopped": null }));
 }
 
-/// §23.4's `LinkStatus` from M2's per-pin view: §23.4's states (linked,
+/// `LinkStatus` from M2's per-pin view: its states (linked,
 /// registering, backing off, stopped with why), the last exchange as a
 /// time, the outbox.
 #[test]
@@ -110,7 +110,7 @@ async fn the_route_answers_the_hubs_worker() {
     assert_eq!(v["rex"]["backend"], "cli");
 }
 
-/// A rotation stuck (M3-E r1 N1's note): `wh doctor` says it, and it's an
+/// A rotation stuck: `wh doctor` says it, and it's an
 /// attention item, read from the worker's memory under the hub lock.
 #[test]
 fn a_stuck_rotation_is_an_attention_item() {

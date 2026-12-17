@@ -1,5 +1,5 @@
-//! Enrollment (docs/fleet-v2.md §10.2, §10.3) and the owner's actions on
-//! workers (§9.2's M2 rows): invites, `POST /worker/v1/enroll`, and
+//! Enrollment and the owner's actions on
+//! workers: invites, `POST /worker/v1/enroll`, and
 //! drain, undrain and revoke. Every owner action is appended to
 //! `exec_audit`.
 //!
@@ -13,13 +13,13 @@
 //! - Re-enrollment: an invite for the label of a revoked host worker gives
 //!   that worker its ID again, with `enrollment + 1` and the new key. Its
 //!   old key, sessions and commands die with the old enrollment.
-//! - The sandbox credential (`whsbx1.`, S5) is contract only: its check is
+//! - The sandbox credential (`whsbx1.`) is defined but unused: its check is
 //!   here, with nothing that issues or takes one.
 //!
 //! The messages and their signed lines are here too, so the worker's side
 //! (`worker::remote`) speaks them from one definition.
 
-// The API's own error body (§3.5) is answered as it is: it isn't boxed.
+// The API's own error body is answered as it is: it isn't boxed.
 #![allow(clippy::result_large_err)]
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -52,14 +52,14 @@ use crate::record::keys::{self, Key};
 
 /// An invite code's prefix: secret scanning and `redact_secrets` know it.
 pub const INVITE_PREFIX: &str = "whinv1_";
-/// How long an invite lasts unless the owner says (§10.8).
+/// How long an invite lasts unless the owner says.
 pub const INVITE_TTL_S: u64 = 15 * 60;
 /// The longest an invite may last.
 pub const INVITE_TTL_MAX_S: u64 = 24 * 60 * 60;
 /// The slots a host's grant allows unless the owner says.
 pub const DEFAULT_SLOTS: u32 = 4;
 
-// ---- the messages (§10.3) -------------------------------------------------------------
+// ---- the messages ---------------------------------------------------------------------
 
 /// Who enrolls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +70,7 @@ pub enum EnrollKind {
 }
 
 /// `POST /worker/v1/enroll`: a new worker, with its invite code and the key
-/// it made (§10.3 step 2).
+/// it made.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Enroll {
     pub v: u16,
@@ -82,13 +82,13 @@ pub struct Enroll {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Capabilities>,
-    /// (M3) A rotation's proof of continuity (§19.4): the worker and the
+    /// (M3) A rotation's proof of continuity: the worker and the
     /// enrollment it replaces, signed by the old key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<Prior>,
 }
 
-/// §19.4 step 2: the worker a rotation is for, the enrollment it replaces,
+/// A rotation's prior: the worker a rotation is for, the enrollment it replaces,
 /// and the old key's signature over [`Prior::lines`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Prior {
@@ -107,7 +107,7 @@ impl Prior {
     }
 }
 
-/// The reply (§10.3 step 3), signed with the control key over
+/// The reply, signed with the control key over
 /// [`Enrolled::signed_lines`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Enrolled {
@@ -125,9 +125,9 @@ pub struct Enrolled {
 impl Enrolled {
     /// `wh-enrolled/v1`, the control ID, authority, worker, enrollment, the
     /// worker's key, and the hex SHA-256 of the invite code exactly as the
-    /// `Enroll` carried it, one a line (§10.2). The code's hash binds the
+    /// `Enroll` carried it, one a line. The code's hash binds the
     /// reply to its request: an `Enrolled` from another enrollment, replayed,
-    /// never checks (V14h).
+    /// never checks.
     pub fn signed_lines(&self, worker_key: &str, code: &str) -> String {
         format!(
             "wh-enrolled/v1\n{}\n{}\n{}\n{}\n{worker_key}\n{}",
@@ -152,7 +152,7 @@ pub fn verify_lines(keyid: &str, lines: &str, sig: &str) -> bool {
 }
 
 /// A key's fingerprint as an invite code carries it: the first 16 bytes
-/// (128 bits) of the SHA-256 of its 32 public bytes, as 32 hex digits (V14b).
+/// (128 bits) of the SHA-256 of its 32 public bytes, as 32 hex digits.
 pub fn fingerprint(keyid: &str) -> Option<String> {
     let pk = keys::public_from_keyid(keyid)?;
     Some(crate::record::hex::encode(&sha2::Sha256::digest(pk.as_ref())[..16]))
@@ -180,14 +180,14 @@ pub fn code_hash(secret: &str) -> String {
     crate::record::hex::encode(&sha2::Sha256::digest(secret.as_bytes()))
 }
 
-// ---- the sandbox credential (S5, §10.2: contract only) ---------------------------------
+// ---- the sandbox credential (defined, unused) ------------------------------------------
 
 /// A sandbox credential's prefix.
 pub const SANDBOX_PREFIX: &str = "whsbx1.";
 /// The longest a sandbox credential may last from its issue.
 pub const SANDBOX_MAX_S: i64 = 15 * 60;
 
-/// What a `whsbx1` credential says (§10.2).
+/// What a `whsbx1` credential says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxClaim {
     pub v: u32,
@@ -200,7 +200,7 @@ pub struct SandboxClaim {
     pub exp: i64,
 }
 
-/// The worker ID a sandbox has (§10.3): the first 16 bytes of
+/// The worker ID a sandbox has: the first 16 bytes of
 /// SHA-256(`wh-sandbox-worker/v1\n` ‖ provider ‖ `\n` ‖ sandbox).
 pub fn sandbox_worker(provider: ProviderId, sandbox: &str) -> WorkerId {
     let d = sha2::Sha256::digest(format!("wh-sandbox-worker/v1\n{provider}\n{sandbox}").as_bytes());
@@ -217,8 +217,7 @@ fn sandbox_message(payload: &[u8]) -> Vec<u8> {
     m
 }
 
-/// Make a credential (for tests and the contract's examples: nothing here
-/// issues one).
+/// Make a credential (for tests: nothing here issues one).
 #[cfg(test)]
 pub fn sandbox_credential(provider_key: &Key, claim: &SandboxClaim) -> String {
     let payload = serde_json::to_vec(claim).expect("a claim serializes");
@@ -238,7 +237,7 @@ pub struct SandboxCheck<'a> {
     pub now_ms: i64,
 }
 
-/// §10.2's sandbox row: the provider's signature over the payload, `exp` not
+/// A sandbox credential's check: the provider's signature over the payload, `exp` not
 /// passed by this clock (with the 5-minute allowance), at most 15 minutes
 /// from issue, the worker its derived ID, this control plane, and a sandbox
 /// that isn't gone. `bearer` is the `Authorization` header's value after
@@ -263,7 +262,7 @@ pub fn verify_sandbox(bearer: &str, c: &SandboxCheck<'_>) -> Result<SandboxClaim
     Ok(claim)
 }
 
-// ---- the control key (§5.1) -----------------------------------------------------------
+// ---- the control key ------------------------------------------------------------------
 
 /// The hub's `exec-control` key, made once outside any transaction.
 pub fn control_key(core: &mut Core) -> Result<Key> {
@@ -281,13 +280,13 @@ pub fn endpoint(core: &Core) -> String {
     crate::server::http_addr().map(|a| format!("http://{a}")).unwrap_or_default()
 }
 
-// ---- the owner's routes (§9.2) ---------------------------------------------------------
+// ---- the owner's routes ----------------------------------------------------------------
 
 pub fn routes() -> Router<Shared> {
     Router::new().route("/api/v1/workers/invites", post(invite_route)).route("/api/v1/workers/{worker}/commands", post(command_route))
 }
 
-/// `{"error": ApiError}` with its status (§9.4).
+/// `{"error": ApiError}` with its status.
 pub fn error(e: ApiError) -> Response {
     let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, axum::Json(json!({ "error": e }))).into_response()
@@ -335,7 +334,7 @@ pub struct InviteRequest {
     pub grant: Option<GrantInput>,
     #[serde(default)]
     pub ttl_s: Option<u64>,
-    /// (M3) A rotation for the live worker `label` names (§19.4): its grant
+    /// (M3) A rotation for the live worker `label` names: its grant
     /// is kept unless one is given.
     #[serde(default)]
     pub rotate: bool,
@@ -362,7 +361,7 @@ pub struct GrantInput {
     pub trust: Option<TrustClass>,
     #[serde(default)]
     pub revision: Option<u64>,
-    /// (M3) Owner-set labels (§19.3).
+    /// (M3) Owner-set labels.
     #[serde(default)]
     pub labels: BTreeSet<String>,
 }
@@ -381,7 +380,7 @@ impl GrantInput {
     }
 }
 
-/// A grant's change (§19.2, `action: "grant"`): each field given replaces
+/// A grant's change (`action: "grant"`): each field given replaces
 /// the worker's, each left out is kept. `revision` is the control plane's:
 /// the stored one + 1.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -416,11 +415,11 @@ impl GrantChange {
     }
 }
 
-/// What a grant may name, checked before it's kept (§19.2–§19.4): project
+/// What a grant may name, checked before it's kept: project
 /// patterns `*`, `owner/*` or `owner/name`, label names by the pool rule,
 /// at least one role, and pools this control plane defined (422
 /// `invalid_spec` for any of them). Only the pools it adds to `had` are
-/// looked up (review r1 N6): one it keeps can't have been removed while
+/// looked up: one it keeps can't have been removed while
 /// it was named.
 pub fn check_grant(c: &Connection, g: &Grant, had: &BTreeSet<String>) -> Result<()> {
     if let Some(p) = super::pools::bad_pattern(&g.projects) {
@@ -452,7 +451,7 @@ pub struct Invited {
     pub code: String,
     pub expires_at: String,
     pub control: Value,
-    /// (M3) The worker a rotation invite is for (§19.4).
+    /// (M3) The worker a rotation invite is for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotates: Option<WorkerId>,
 }
@@ -468,7 +467,7 @@ async fn invite_route(State(shared): State<Shared>, body: Bytes) -> Response {
     }
 }
 
-/// §10.3 step 1: an invite for `label`, its code shown once and only its
+/// An invite for `label`, its code shown once and only its
 /// secret's hash kept, with the owner's action in `exec_audit`.
 pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invited, ApiError> {
     let label = req.label.trim().to_string();
@@ -478,7 +477,7 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
     if req.kind == EnrollKind::Provider {
         return Err(api_error(ErrorCode::UnsupportedFeature, "Providers can't enroll yet: invite a host for now."));
     }
-    // A rotation keeps the worker's grant unless one is given (§19.4).
+    // A rotation keeps the worker's grant unless one is given.
     let given = req.grant.is_some();
     let grant = req.grant.unwrap_or_default().grant();
     let ttl = req.ttl_s.unwrap_or(INVITE_TTL_S);
@@ -500,7 +499,7 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
             let c = tx.conn();
             let control = cs::control_id(c)?;
             if given {
-                // §19.4: an invite names pools that exist, and labels and
+                // An invite names pools that exist, and labels and
                 // patterns as a grant command does.
                 check_grant(c, &grant, &BTreeSet::new())?;
             }
@@ -530,9 +529,9 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
     Ok(Invited { invite, code, expires_at, control: json!({ "id": control, "fingerprint": fp, "endpoint": endpoint }), rotates })
 }
 
-/// §19.4 step 1: the live worker a rotation invite for `label` is for
+/// The live worker a rotation invite for `label` is for
 /// (`active`, `draining` or `quarantined`; 404 otherwise). Its rotation
-/// invites that expired unused are marked dead first (M3r1-S11); a second
+/// invites that expired unused are marked dead first; a second
 /// live one is 409 `label_taken`, naming the first's expiry.
 fn rotation_invite(c: &Connection, label: &str, at: &str) -> Result<WorkerId> {
     let live: Option<String> = c
@@ -556,7 +555,7 @@ pub fn audit(c: &Connection, principal: &str, action: &str, subject: &str, reaso
     Ok(())
 }
 
-// ---- POST /worker/v1/enroll (§10.3 step 3) ---------------------------------------------
+// ---- POST /worker/v1/enroll ------------------------------------------------------------
 
 /// Why an enrollment was refused: 403 with nothing more for the code;
 /// 400 or 409 for the rest.
@@ -596,7 +595,7 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
             })
             .optional()?;
         let Some(inv) = inv else { return Ok(Err(NotEnrolled::Code)) };
-        // §19.4: a rotation invite takes only a rotation, and a rotation only one.
+        // A rotation invite takes only a rotation, and a rotation only one.
         if inv.rotates.is_some() {
             return rotation(c, req, &inv, &at);
         }
@@ -636,13 +635,13 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
                 // The old enrollment's commands die with it, and its commands
                 // and principal stream are kept apart under its own name
                 // (`worker:<id>#<n>`): the new one starts at cmd_seq 1 and
-                // principal seq 1 (V14c). Attempt streams go on.
+                // principal seq 1. Attempt streams go on.
                 let live = cs::worker_principal(worker);
                 c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&live])?;
                 archive(c, worker, n as EnrollmentGen)?;
-                // M3r1-B2: its keys by enrollment, the old one retired.
+                // Its keys by enrollment, the old one retired.
                 worker_keys(c, worker, Some((n as EnrollmentGen, None)), enrollment, &req.key, &at)?;
-                // V15 (B2): the earlier enrollment's run tokens die with it.
+                // The earlier enrollment's run tokens die with it.
                 crate::control::agent_api::revoke_worker(c, worker, &at)?;
                 (worker, enrollment)
             }
@@ -658,10 +657,10 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
             }
         };
         c.execute("UPDATE exec_invites SET used_at = ?2, used_by = ?3 WHERE invite_id = ?1", params![invite, at, worker.hex()])?;
-        // §11, S10: the Rex it drives is recorded now, so this hub's host
+        // The Rex it drives is recorded now, so this hub's host
         // follower keeps off it and a basic start on it is refused, before
         // its first Register. One another worker holds stays theirs: the
-        // Register's duplicate check judges it (I06).
+        // Register's duplicate check judges it.
         for r in req.capabilities.iter().flat_map(|c| c.runtimes.iter()).filter(|r| !r.instance.is_empty()) {
             c.execute(
                 "INSERT INTO exec_runtimes (runtime, instance, worker_id, seen_at) VALUES ('rex', ?1, ?2, ?3) ON CONFLICT (runtime, instance) DO NOTHING",
@@ -678,7 +677,7 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
         Ok(Err(e)) => return Err(e),
         Err(e) => return Err(NotEnrolled::Bad(unavailable("enrolling a worker", &e))),
     };
-    // The host follower looks again: an enrolled worker's Rex isn't its (§11).
+    // The host follower looks again: an enrolled worker's Rex isn't its.
     core.link.foreign_changed.notify_one();
     let links = core.workers.clone();
     if done.rotated {
@@ -720,15 +719,15 @@ struct Done {
     rotated: bool,
 }
 
-/// §19.4 step 3, in the enrollment's transaction: a rotation invite's
+/// In the enrollment's transaction: a rotation invite's
 /// `Enroll`. Its `prior` names the invite's worker at its current
 /// enrollment and verifies under its key; then the invite is used, the key
 /// and enrollment move on (connection 0, no session), the keys are kept
 /// by enrollment, the old enrollment's stream is archived with its live
-/// commands moved (never copied), every attempt not Ended moves with them
-/// (r2-N1), and it's audited `rotate`. A quarantined worker stays
-/// quarantined (M3r1-S10). The same `Enroll` again, once it committed, is
-/// answered the same and changes nothing (M3r1-S10a). Anything else is
+/// commands moved (never copied), every attempt not Ended moves with them,
+/// and it's audited `rotate`. A quarantined worker stays
+/// quarantined. The same `Enroll` again, once it committed, is
+/// answered the same and changes nothing. Anything else is
 /// 403, with nothing more said.
 fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std::result::Result<Done, NotEnrolled>> {
     let code = || Ok(Err(NotEnrolled::Code));
@@ -747,7 +746,7 @@ fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std:
     };
     if inv.used_at.is_some() {
         // A replay: used by this worker, with this key, which replaced the
-        // one that signed its prior (M3r1-S10a).
+        // one that signed its prior.
         let replay = inv.used_by.as_deref() == Some(rotates.as_str())
             && row.key.as_deref() == Some(req.key.as_str())
             && row.state != "revoked"
@@ -786,13 +785,13 @@ fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std:
     )?;
     worker_keys(c, worker, Some((n, Some(&old))), n + 1, &req.key, at)?;
     move_enrollment(c, worker, n, n + 1, true, at)?;
-    // V15 (B2): the earlier enrollment's run tokens die with the rotation.
+    // The earlier enrollment's run tokens die with the rotation.
     crate::control::agent_api::revoke_worker(c, worker, at)?;
     audit(c, &cs::worker_principal(worker), "rotate", &cs::worker_principal(worker), None, at)?;
     Ok(Ok(Done { control, authority, worker, enrollment: n + 1, grant, rotated: true }))
 }
 
-/// `exec_worker_keys` (M3r1-B2): `key` at `enrollment`, and the one before
+/// `exec_worker_keys`: `key` at `enrollment`, and the one before
 /// it (`retired`: its enrollment, and its key as the worker row had it)
 /// marked retired now.
 pub(crate) fn worker_keys(c: &Connection, worker: WorkerId, retired: Option<(EnrollmentGen, Option<&str>)>, enrollment: EnrollmentGen, key: &str, at: &str) -> Result<()> {
@@ -810,7 +809,7 @@ pub(crate) fn worker_keys(c: &Connection, worker: WorkerId, retired: Option<(Enr
     Ok(())
 }
 
-/// V14c: an enrollment's commands and principal stream kept apart under
+/// An enrollment's commands and principal stream kept apart under
 /// its own name (`worker:<id>#<n>`), so the next starts at `cmd_seq` 1 and
 /// principal `seq` 1. Attempt streams go on.
 fn archive(c: &Connection, worker: WorkerId, n: EnrollmentGen) -> Result<()> {
@@ -823,11 +822,10 @@ fn archive(c: &Connection, worker: WorkerId, n: EnrollmentGen) -> Result<()> {
     Ok(())
 }
 
-/// A worker's live work moves from enrollment `from` to `to` (§19.4 step
-/// 3, r2-N1): with `archive`, the old enrollment's stream is kept apart
-/// (V14c) and every unacked command whose attempt isn't Ended (or that has
+/// A worker's live work moves from enrollment `from` to `to`: with
+/// `archive`, the old enrollment's stream is kept apart and every unacked command whose attempt isn't Ended (or that has
 /// none) is moved back, not copied, in its old order from `cmd_seq` 1, its
-/// `command_id` kept (M3r1-S10b, S10c); one for an Ended attempt is void.
+/// `command_id` kept; one for an Ended attempt is void.
 /// Every attempt on the worker that isn't Ended moves to `to`, whether or
 /// not a command moved with it; with `archive` its observation is
 /// `unknown {unreconciled}` until the new enrollment's Register.
@@ -878,7 +876,7 @@ pub fn move_enrollment(c: &Connection, worker: WorkerId, from: EnrollmentGen, to
     Ok(moved)
 }
 
-// ---- owner commands: drain, undrain, revoke (§9.2) -------------------------------------
+// ---- owner commands: drain, undrain, revoke --------------------------------------------
 
 /// `POST /api/v1/workers/{worker}/commands`.
 #[derive(Clone, Debug, Deserialize)]
@@ -889,7 +887,7 @@ pub struct WorkerCommand {
     pub expected_enrollment: EnrollmentGen,
     #[serde(default)]
     pub reason: Option<String>,
-    /// `action: "grant"`'s change (§19.2).
+    /// `action: "grant"`'s change.
     #[serde(default)]
     pub grant: Option<GrantChange>,
 }
@@ -900,7 +898,7 @@ pub enum WorkerAction {
     Drain,
     Undrain,
     Revoke,
-    /// (M3) Change its grant (§19.2).
+    /// (M3) Change its grant.
     Grant,
 }
 
@@ -927,7 +925,7 @@ pub fn worker_named(c: &Connection, name: &str) -> Result<Option<WorkerId>> {
     id.map(|i| WorkerId::parse(&i).map_err(|e| anyhow!("{e}"))).transpose()
 }
 
-/// §9.2: drain, undrain or revoke, checked against the enrollment the
+/// Drain, undrain or revoke, checked against the enrollment the
 /// owner saw, once per command ID (`exec_owner_commands`), in one
 /// transaction with its audit and the command to the worker. Revoke also
 /// moves the worker's attempts (A22, A3) in that transaction. The answer is
@@ -939,7 +937,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
     }
     let digest = crate::record::hex::encode(&sha2::Sha256::digest(serde_json::to_vec(&body).unwrap_or_default()));
     let mut core = shared.lock();
-    // The answer is the worker's full view (§23.2, §28.4), as the owner routes give it.
+    // The answer is the worker's full view, as the owner routes give it.
     let (links, now) = (core.workers.clone(), core.clock.wall());
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let c = tx.conn();
@@ -958,7 +956,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
         }
         let Some(row) = cs::worker(c, worker)? else { return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", name.trim()))) };
         let (kind, enrollment): (String, i64) = c.query_row("SELECT kind, enrollment FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        // The hub's own worker takes a grant (its pools, §19.1), never a drain or revoke here.
+        // The hub's own worker takes a grant (its pools), never a drain or revoke here.
         if kind == "embedded" && cmd.action != WorkerAction::Grant {
             return Err(refused(ErrorCode::InvalidState, format!("{} is this hub's own worker: it can't be drained or revoked here.", row.label)));
         }
@@ -987,8 +985,8 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
             }
             (WorkerAction::Undrain, _) => return Err(refused(ErrorCode::InvalidState, format!("{} isn't draining.", row.label))),
             (WorkerAction::Grant, _) => {
-                // §19.2: under the lock, the pools named exist; the revision
-                // is the stored one + 1; §21.7's trigger raises the worker's
+                // Under the lock, the pools named exist; the revision
+                // is the stored one + 1; the change-feed trigger raises the worker's
                 // revision and writes its change rows. Runs already placed
                 // keep going: a narrowed grant ends nothing.
                 let Some(change) = &cmd.grant else { return Err(refused(ErrorCode::InvalidSpec, "Say what the grant is (grant).")) };
@@ -1006,12 +1004,12 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&principal])?;
                 cs::outbox_push(c, &principal, Lane::Control, None, None, Command::Revoke(wire::Revoke { reason: reason.clone() }), &at)?;
                 c.execute("UPDATE exec_workers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE worker_id = ?1", params![worker.hex(), at])?;
-                // Its runs' tokens die with it (M2-C r1, B2).
+                // Its runs' tokens die with it.
                 crate::control::agent_api::revoke_worker(c, worker, &at)?;
-                // Its rotation invite dies with it (review r1 N7).
+                // Its rotation invite dies with it.
                 c.execute("UPDATE exec_invites SET used_at = ?2, used_by = 'revoked' WHERE rotates = ?1 AND used_at IS NULL", params![worker.hex(), at])?;
                 revoked(tx, s, worker)?;
-                // M3r1-S7: revoking fences its runtime instance, which is
+                // Revoking fences its runtime instance, which is
                 // isolation proof: every held attempt on it lets go of its
                 // allocations and its workspace lock, in this transaction.
                 for a in cs::held_on_worker(tx.conn(), worker)? {
@@ -1042,7 +1040,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 core.runs.outbox.notify_waiters();
                 core.runs.wake();
                 // The host follower looks again: a revoked worker's Rex is a
-                // basic host once its attempts have ended (M2-B r1, S2).
+                // basic host once its attempts have ended.
                 if cmd.action == WorkerAction::Revoke {
                     core.link.foreign_changed.notify_one();
                     let cleared = core.live.clear_worker(worker);
@@ -1066,7 +1064,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
     }
 }
 
-/// A revoked worker's attempts (§10.6 Revoke): what was offered, reserved
+/// A revoked worker's attempts: what was offered, reserved
 /// or preparing ends `not_started` (A3, `worker_revoked`, queued again);
 /// a live one goes Unknown (A22, `worker_revoked`) until stop proof, an
 /// owner, or the worker enrolled again and reconciled shows where it is.
@@ -1095,7 +1093,7 @@ fn revoked(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, worker
     Ok(())
 }
 
-/// A worker quarantined because it shared a Rex with `revoked` (I06) is
+/// A worker quarantined because it shared a Rex with `revoked` is
 /// active again once no other live worker drives one of its runtimes.
 fn release_duplicates(c: &Connection, revoked: WorkerId, at: &str) -> Result<()> {
     let mine = runtimes_of(c, revoked)?;

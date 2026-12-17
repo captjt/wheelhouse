@@ -1,8 +1,8 @@
 {
-  "about": "M1, D-59/r1 on the Mac's own worker. The activation was consumed and the journal says `exec: admitting` when the hub stops (T05's `exec.admitting` kill point). After the restart its attempt is Unknown with prior Starting, its wrapper is gone, and NotAdmitted ends it through A12 from Unknown (V3). Pins NotAdmitted and ExecReport `admitting` (V9).",
+  "about": "M1, D-59/r1 on the Mac's own worker. The activation was consumed and the journal says `exec: admitting` when the hub stops (T05's `exec.admitting` kill point). After the restart its attempt is Unknown with prior Starting, its wrapper is gone, and NotAdmitted ends it through A12 from Unknown. Pins NotAdmitted and ExecReport `admitting`.",
   "steps": [
     {
-      "step": "§8.3 steps 4 and 5: the activation consumed, the wrapper's /exec in flight; the journal says admitting before the control plane is called (N1)",
+      "step": "the activation consumed, the wrapper's /exec in flight; the journal says admitting before the control plane is called",
       "local_request": {
         "path": "/worker/local/v1/exec",
         "body": {
@@ -85,14 +85,14 @@
       ]
     },
     {
-      "step": "the first complete read: the pane shows a shell, the registered pid is gone (§8.6: activation consumed, exec admitting, control Unknown with prior Starting, the wrapper gone)",
+      "step": "the first complete read: the pane shows a shell, the registered pid is gone (activation consumed, exec admitting, control Unknown with prior Starting, the wrapper gone)",
       "worker_event": {
         "type": "not_admitted",
         "activation": "a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8a0",
         "binding": "6e8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e",
         "reason": "wrapper_gone"
       },
-      "edge": "A12 (Unknown, prior Starting: guard prior_starting, V3)",
+      "edge": "A12 (Unknown, prior Starting: guard prior_starting)",
       "attempt": {
         "attempt": {
           "run": "2b4d6f8a0c1e3a5b7d9f1b3d5f7a9c0e",
@@ -136,7 +136,7 @@
     }
   ],
   "variant_wrapper_alive": {
-    "about": "The same journal, with the wrapper alive: it polls /activate again, gets the same Launch, and its retried /exec commits A23a (Unknown with prior Starting to Running) through started_embedded (V3). Then the journal says started.",
+    "about": "The same journal, with the wrapper alive: it polls /activate again, gets the same Launch, and its retried /exec commits A23a (Unknown with prior Starting to Running) through started_embedded. Then the journal says started.",
     "edge": "A23a",
     "journal_exec_after": {
       "exec": "started"

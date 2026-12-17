@@ -10,7 +10,7 @@ use super::config::Config;
 use crate::execution::wire::Launch as WireLaunch;
 use crate::review::agentcli::{self, Launch};
 
-/// Environment variables removed from every dispatched Build `Launch` (§25.2).
+/// Environment variables removed from every dispatched Build `Launch`.
 pub const DISPATCH_UNSET: [&str; 12] = [
     "HC_TERMINAL_ID",
     "HC_SCOPE",
@@ -26,7 +26,7 @@ pub const DISPATCH_UNSET: [&str; 12] = [
     "WH_LINEAR_KEY",
 ];
 
-/// Build a walled `wire::Launch` for a dispatched v2 Build role (§25.2, §26.2).
+/// Build a walled `wire::Launch` for a dispatched v2 Build role.
 /// Unlike legacy `argv`, puts the wall's env and unsets in `Launch.env` /
 /// `Launch.unset` so `argv[0]` is the agent program itself and `cwd` is filled
 /// in by the worker at activation time.

@@ -74,7 +74,7 @@ pub fn host_of(id: &str) -> Option<String> {
 
 /// Per-server resync wake handles, keyed by Rex host (`None`: local server).
 /// `agents::adopt` nudges the follower so a newly adopted pane is confirmed
-/// (or proved absent) by a full read that started after adoption (review m1-f r5 SF1).
+/// (or proved absent) by a full read that started after adoption.
 static RESYNC_NOTIFY: std::sync::Mutex<std::collections::BTreeMap<Option<String>, Arc<tokio::sync::Notify>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn resync_notify(server: Option<&str>) -> Arc<tokio::sync::Notify> {
@@ -634,7 +634,7 @@ pub(crate) fn records_of(v: &Value) -> Vec<Record> {
 }
 
 // ---------------------------------------------------------------------------
-// Rex's API through rex-rs (docs/fleet-v2.md §22)
+// Rex's API through rex-rs
 
 /// How long a call on rex-rs may take: as long as a CLI call.
 const API_WAIT: Duration = Duration::from_secs(30);
@@ -657,7 +657,7 @@ pub(crate) async fn api_block(c: &::rex::Client, session: &str, block: &str, met
 }
 
 /// Where a follower reads a Rex server: the CLI (the local server or a
-/// host's), or rex-rs on the local server's socket (§22.4). Both answer
+/// host's), or rex-rs on the local server's socket. Both answer
 /// in the same JSON, so the snapshot and its reads are one code.
 #[derive(Clone)]
 pub(crate) enum Src {
@@ -730,7 +730,7 @@ pub async fn follow(shared: Shared) {
 /// as the hub runs (or, for a host, until its follower is stopped). When
 /// local Rex isn't installed, clear its part of the mirror and check again
 /// every minute, quietly. The local server is followed on rex-rs when the
-/// worker's adapter is on its Api backend (docs/fleet-v2.md §22.4).
+/// worker's adapter is on its Api backend.
 async fn follow_server(shared: Shared, server: Option<String>) {
     let worker = if server.is_none() { crate::worker::installed() } else { None };
     follow_on(shared, server, worker.as_ref().map(|w| &w.rex)).await
@@ -738,14 +738,14 @@ async fn follow_server(shared: Shared, server: Option<String>) {
 
 /// `follow_server`, the local server's follower reading through `adapter`:
 /// on rex-rs while its backend is Api, by the CLI otherwise, and again on
-/// the other at once when the backend switches (§22.3).
+/// the other at once when the backend switches.
 pub(crate) async fn follow_on(shared: Shared, server: Option<String>, adapter: Option<&crate::worker::rex::RexAdapter>) {
     let rex = Rex::on(server.as_deref());
     let name = server.as_deref().map_or("Rex".to_string(), |h| format!("Rex on {h}"));
     let mut backoff = Duration::from_secs(1);
     let mut said_missing = false;
     loop {
-        // Counted before the backend is read: a switch in between is seen (M3-C r1 N3).
+        // Counted before the backend is read: a switch in between is seen.
         let switches = adapter.map(|a| a.switch_count());
         let api = match adapter {
             Some(a) => a.api_client().await,
@@ -824,7 +824,7 @@ pub(crate) async fn follow_on(shared: Shared, server: Option<String>, adapter: O
 }
 
 /// Local Rex isn't on this Mac now: its part of the mirror goes. That
-/// shows nothing of its agents (WH-FLEET I07), so their dockets wait for it.
+/// shows nothing of its agents, so their dockets wait for it.
 fn not_installed(core: &mut crate::hub::Core) {
     let mut changed = core.mirror.replace_on(Kind::Rex, None, Mirror::default());
     core.mirror.set_link(Kind::Rex, false, None, false);
@@ -899,7 +899,7 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
     }
 }
 
-/// Follow the local Rex server on rex-rs (docs/fleet-v2.md §22.4), on the
+/// Follow the local Rex server on rex-rs, on the
 /// connection the worker's adapter shares: subscribe first, then
 /// `session.attach_all` (events with a `seq` above its answer's come after
 /// the snapshot), then the same snapshot and events the CLI follower reads,
@@ -980,7 +980,7 @@ impl Feed {
 /// to the mirror, a session its events say changed read again, and what a
 /// read missed read again, waiting longer each time. On rex-rs, missed
 /// events (`EventsLost`) make the server read in part at once, then read in
-/// full again (I07: never silently missed). Ends when the stream does.
+/// full again (never silently missed). Ends when the stream does.
 async fn follow_feed(shared: &Shared, src: &Src, mut feed: Feed, coverage: Coverage) -> Result<()> {
     let server = src.server();
     let label = server.map_or_else(|| "Rex".to_string(), |h| format!("Rex on {h}"));
@@ -1050,7 +1050,7 @@ async fn follow_feed(shared: &Shared, src: &Src, mut feed: Feed, coverage: Cover
 /// on it is read again, its status included, since a missed event may
 /// have changed it; and every session on it is unread (`Failed`), so a
 /// pane made in the window and missing from the mirror is unknown, never
-/// gone (M3-C r1 N1).
+/// gone.
 fn missed_events(core: &mut crate::hub::Core, server: Option<&str>) {
     for p in core.mirror.panes.values_mut().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server) {
         if p.coverage == Coverage::Complete {
@@ -1358,7 +1358,7 @@ async fn resync(shared: &Shared, src: impl Into<Src>, what: Fetch) -> Result<()>
     let before = core.mirror.coverage_on(Kind::Rex, server);
     let mut changed = apply_snapshot(&mut core.mirror, snap, server);
     // A list that failed before still counts until one is read; only a real
-    // session-list read (`fresh_list`) clears `events_lost` (review m1-f r5 N-b).
+    // session-list read (`fresh_list`) clears `events_lost`.
     let fresh_list = listed;
     let listed = listed || before != Coverage::Failed;
     let after = core.mirror.settle_coverage_list(Kind::Rex, server, listed, fresh_list);
@@ -1474,8 +1474,8 @@ pub async fn follow_hosts(shared: Shared) {
         if let Ok(hosts) = listed {
             // A Mac in the fleet with its own hub runs its own panes: this hub
             // keeps off its Rex, even when it's still in rex hosts (fleet).
-            // So does an enrolled worker's Rex (docs/fleet-v2.md §11): its
-            // worker drives it, and one driver per Rex holds (I06, S10).
+            // So does an enrolled worker's Rex: its worker drives it, and one
+            // driver per Rex holds.
             let (foreign, enrolled) = {
                 let core = shared.lock();
                 (core.link.foreign("rex"), enrolled_instances(core.store.conn()))
@@ -1541,7 +1541,7 @@ pub(crate) fn drop_host(core: &mut crate::hub::Core, host: &str, why: &str) {
     let reason = format!("stopped following Rex on {host}: {why}");
     // Let go on purpose, not lost: release every tracked pane on this host
     // (including panes never yet shown in the mirror) with the deliberate
-    // let-go reason and no receipt before `forget_host` clears its host map (N1).
+    // let-go reason and no receipt before `forget_host` clears its host map.
     for b in mine_tracked(core, Some(host)) {
         if let Err(e) = agents::release_forgotten_host(core, &b, &reason) {
             say!("agents: {b}: {e:#}");
@@ -1556,15 +1556,15 @@ pub(crate) fn drop_host(core: &mut crate::hub::Core, host: &str, why: &str) {
 const HOST_MISSES: u32 = 3;
 
 /// A `rex hosts` entry's Rex installation (`host_id`), as a worker's
-/// `RuntimeCap::instance` names it (B5).
+/// `RuntimeCap::instance` names it.
 pub fn entry_host_id(h: &Value) -> Option<&str> {
     h["host_id"].as_str().or_else(|| h["host"]["host_id"].as_str()).filter(|i| !i.is_empty())
 }
 
-/// Which workers' Rex installations are theirs, never a basic host here
-/// (§11, S10): every live worker's but this hub's own embedded one (whose
+/// Which workers' Rex installations are theirs, never a basic host here:
+/// every live worker's but this hub's own embedded one (whose
 /// Rex is this Mac's), and a revoked one's while any attempt it ran hasn't
-/// ended: its agents may still run there (M2-B r1, S2).
+/// ended: its agents may still run there.
 const ENROLLED: &str = "w.kind <> 'embedded' AND (w.state <> 'revoked' OR EXISTS (SELECT 1 FROM exec_attempts a WHERE a.worker_id = w.worker_id AND a.phase <> 'ended'))";
 
 /// The label of the worker that drives the Rex installation `instance`, if
@@ -1712,7 +1712,7 @@ fn s(v: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// The local follower on rex-rs (docs/fleet-v2.md §22.4).
+    /// The local follower on rex-rs.
     mod api;
 
     /// A Mac's Rex as `rex server status --json` says it (ids, paths and
@@ -1872,7 +1872,7 @@ mod tests {
         assert!(crate::runtime::pasted(&err_timeout), "timeout after paste must be MaybeTyped, got: {err_timeout:#}");
     }
 
-    // --- Coverage (T02, WH-FLEET I07): a failed read never finishes live work.
+    // --- Coverage (T02): a failed read never finishes live work.
 
     /// fake-rex as the hub's Rex, on a world of one host, `host`, with one
     /// agent pane in its wheelhouse session. Restores the environment when
@@ -2168,7 +2168,7 @@ mod tests {
         assert!(core.store.state(&d).unwrap().unwrap().is_open());
     }
 
-    // Review round 1's probes, kept as regressions.
+    // Earlier review probes, kept as regressions.
 
     #[tokio::test]
     async fn an_absent_agent_is_judged_again_once_every_layout_is_read() {
@@ -2475,7 +2475,7 @@ mod tests {
         maybe(1, "dial unix: connection refused");
     }
 
-    /// A new pane's outcome (T03): created once Rex gives its ids, a rename
+    /// A new pane's outcome: created once Rex gives its ids, a rename
     /// after that never undoing it; not created only when Rex refused
     /// first; unknown when the reply is lost, doesn't read, names nothing,
     /// or doesn't come in time.
@@ -2552,7 +2552,7 @@ mod tests {
         assert!(crate::runtime::maybe_created(&slow.expect_err("too slow")));
     }
 
-    /// SF2 (review r5): when the `rex` binary is missing (e.g. during a Rex
+    /// When the `rex` binary is missing (e.g. during a Rex
     /// reinstall), `Rex::hosts()` returns `Err` instead of `Ok([])`, so three
     /// listings with no binary never drop a followed host.
     #[tokio::test]
@@ -2586,7 +2586,7 @@ mod tests {
         assert!(still_followed, "missing rex binary must not drop followed hosts");
     }
 
-    /// N-b (review r5, probe S1a): after `missed_events`, a session-only
+    /// After `missed_events`, a session-only
     /// `resync(Fetch::Sessions)` must not clear `events_lost`; only a real
     /// session-list read (`Fetch::All`) clears it.
     #[tokio::test]
@@ -2601,7 +2601,7 @@ mod tests {
         missed_events(&mut shared.lock(), Some(host));
         assert!(!shared.lock().mirror.layout_read_on(Kind::Rex, Some(host)));
         resync(&shared, &rex, Fetch::Sessions(BTreeSet::from([session.to_string()]))).await.unwrap();
-        assert!(!shared.lock().mirror.layout_read_on(Kind::Rex, Some(host)), "S1a: session-only resync must not clear events_lost");
+        assert!(!shared.lock().mirror.layout_read_on(Kind::Rex, Some(host)), "session-only resync must not clear events_lost");
         resync(&shared, &rex, Fetch::All).await.unwrap();
         assert!(shared.lock().mirror.layout_read_on(Kind::Rex, Some(host)), "Fetch::All clears events_lost once the session list lands");
     }

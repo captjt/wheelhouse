@@ -1,4 +1,4 @@
-//! Input readiness and delivery (docs/fleet-v2.md §3.9). [Yard 8] These are
+//! Input readiness and delivery. These are
 //! deckhand's proven rules, and its serde form (`tag = "input"`, snake case).
 
 use serde::{Deserialize, Serialize};
@@ -46,7 +46,7 @@ pub enum DeliveryDisposition {
     Duplicate { first: Box<DeliveryDisposition> },              // the id was seen: its first disposition
 }
 
-/// §9.2's answer to a permission prompt, by binding (M2-D). The worker reads
+/// The owner's answer to a permission prompt, by binding. The worker reads
 /// the prompt again and presses its key only if it's the one the person
 /// saw. Its disposition comes back as `Delivered` under `nonce`:
 /// `Delivered` is confirmed, `Stale` and `Refused` press nothing.

@@ -1,6 +1,5 @@
 //! The scheduler's types with serde, field for field, for `m3/placement.json`
-//! and `m3/fairness.json` (docs/fleet-v2.md §18.2's "Fixtures for the
-//! serde-free types", r2 notes): `src/scheduler/` stays serde-free, so the
+//! and `m3/fairness.json`: `src/scheduler/` stays serde-free, so the
 //! fixtures decode here and convert into the real types. Test only.
 
 use serde::Deserialize;

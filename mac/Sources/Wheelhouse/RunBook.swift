@@ -38,7 +38,7 @@ extension HubClient: RunFeedTransport {
     }
 }
 
-/// Result of `POST /api/v1/runs/{run}/commands` (§9.2, §9.5).
+/// Result of `POST /api/v1/runs/{run}/commands`.
 enum RunCommandOutcome: Equatable, Sendable {
     case done(RunState)
     case stale(message: String, run: RunState?, again: Bool, rereadError: String?)
@@ -46,7 +46,7 @@ enum RunCommandOutcome: Equatable, Sendable {
     case unknown(message: String)
 }
 
-/// Result of `POST /api/v1/workers/{worker}/commands` (§9.2).
+/// Result of `POST /api/v1/workers/{worker}/commands`.
 enum WorkerCommandOutcome: Equatable, Sendable {
     case done(WorkerView)
     case stale(message: String, worker: WorkerView?)
@@ -55,7 +55,7 @@ enum WorkerCommandOutcome: Equatable, Sendable {
 }
 
 /// The Mac app's single live store of runs, workers and pools on the change
-/// feed (docs/fleet-v2.md §21.8). Starts from a paginated `/api/v1/snapshot`,
+/// feed. Starts from a paginated `/api/v1/snapshot`,
 /// then follows `/api/v1/changes` by cursor. On 410 `cursor_expired`, drops
 /// all cached objects so nothing stale appears actionable and takes a fresh
 /// snapshot. Works both with long polling (`wait_ms=25000`) and with
@@ -206,7 +206,7 @@ final class RunBook {
         lineages[name]
     }
 
-    // MARK: - Feed lifecycle (§21.8)
+    // MARK: - Feed lifecycle
 
     func start() {
         guard loopTask == nil else { return }
@@ -221,7 +221,7 @@ final class RunBook {
         resumeWake()
     }
 
-    /// Called when `/api/events` delivers `{"type": "changes", "seq": N}` (§21.4).
+    /// Called when `/api/events` delivers `{"type": "changes", "seq": N}`.
     /// Wakes the feed if the announced sequence is ahead of our cursor.
     func onHint(seq: UInt64?) {
         if let seq {
@@ -354,7 +354,7 @@ final class RunBook {
         }
     }
 
-    /// Drop every cached object on 410 so nothing stale shows as actionable (§21.8).
+    /// Drop every cached object on 410 so nothing stale shows as actionable.
     func clearForResnapshot() {
         generation &+= 1
         runs.removeAll()
@@ -535,7 +535,7 @@ final class RunBook {
         return (page.more, appliedAny)
     }
 
-    /// Apply a single change row (§21.8). Returns true if state changed; a
+    /// Apply a single change row. Returns true if state changed; a
     /// repeated or older `seq` for a subject is a strict no-op.
     @discardableResult
     func apply(_ change: FeedChange) -> Bool {
@@ -636,7 +636,7 @@ final class RunBook {
     }
 
     /// Merge a run received from a direct GET or command response without
-    /// regressing a newer revision or overwriting a feed-held subject at the same revision (§21.1).
+    /// regressing a newer revision or overwriting a feed-held subject at the same revision.
     func mergeRun(_ run: RunState, fromCommand: Bool = false) {
         if let existing = runs[run.run] {
             if existing == run { return }
@@ -674,7 +674,7 @@ final class RunBook {
         bumpVersion()
     }
 
-    // MARK: - Detail reads & periodic worker refresh (§21.1, §24.1)
+    // MARK: - Detail reads & periodic worker refresh
 
     /// Load a docket's full run history (`status=all&limit=200`) when its page
     /// opens so runs older than the 7-day feed snapshot still appear. Never
@@ -729,7 +729,7 @@ final class RunBook {
     }
 
     /// Refresh workers via `GET /api/v1/workers` so `capacity`, `link` and
-    /// observation ages stay fresh while Settings › Workers is open (§21.1).
+    /// observation ages stay fresh while Settings › Workers is open.
     /// Never overwrites feed-tracked worker state or observation quality flips.
     func refreshWorkers() async {
         guard !resnapshotting else { return }
@@ -771,7 +771,7 @@ final class RunBook {
         if changed { bumpVersion() }
     }
 
-    // MARK: - Owner commands (§9.2, §9.5)
+    // MARK: - Owner commands
 
     /// Send a run command (`POST /api/v1/runs/{run}/commands`) with optimistic
     /// concurrency (`expected_revision`, `expected_attempt`) and stale-revision
@@ -856,7 +856,7 @@ final class RunBook {
         return .stale(message: err.message, worker: nil)
     }
 
-    // MARK: - M4 Effects & Lineages (§25, §26.5, §28.4)
+    // MARK: - M4 Effects & Lineages
 
     func mergeEffect(_ effect: EffectView, fromCommand: Bool = false) {
         if removedEffects.contains(effect.effect) { return }
@@ -1074,7 +1074,7 @@ final class RunBook {
         return .stale(message: err.message, lineage: fresh)
     }
 
-    // MARK: - M3 Parity: Pools, Grants, Invites & Placement (§18, §19, §24)
+    // MARK: - M3 Parity: Pools, Grants, Invites & Placement
 
     func refreshPools() async {
         guard !resnapshotting else { return }

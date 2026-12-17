@@ -1137,7 +1137,7 @@ struct Verdict: Hashable, Identifiable {
 
 /// Something worth a look that isn't an ask: a failing check, a hold, an
 /// agent working long, a quiet docket, a close on your word, a quarantined
-/// run or worker, or a fleet health item (M3-F).
+/// run or worker, or a fleet health item.
 struct Concern: Hashable, Identifiable {
     let j: JSON
     var id: String {
@@ -1165,14 +1165,14 @@ struct Concern: Hashable, Identifiable {
     var check: String? { j["check"].text }
     /// Fleet item subject (`worker:<id>`, etc.).
     var subject: String? { j["subject"].text }
-    /// M4 effect attention item fields (M4-G).
+    /// M4 effect attention item fields.
     var effect: String? { j["effect"].text }
     var alert: String? { j["alert"].text }
     var state: String? { j["state"].text }
     var effectKind: String? { j["effect_kind"].text }
     var target: String? { j["target"].text }
     var permitted: [EffectAction] { j["permitted"].strings.compactMap(EffectAction.init(rawValue:)) }
-    /// M4 lineage attention item fields (M4-G).
+    /// M4 lineage attention item fields.
     var lineage: String? { j["lineage"].text }
     var reason: String? { j["reason"].text }
     /// Suggested CLI actions from the hub.
@@ -1208,7 +1208,7 @@ struct Concern: Hashable, Identifiable {
         return nil
     }
 
-    /// Whether this quarantined run item expects Resolve rather than Retry (V11b: stalled while stopping).
+    /// Whether this quarantined run item expects Resolve rather than Retry (stalled while stopping).
     var prefersResolve: Bool {
         actions.contains { $0.hasPrefix("wh run resolve ") }
     }

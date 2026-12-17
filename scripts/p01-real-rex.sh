@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P01 on real Rex (docs/fleet-v2.md §14.2, M1-F): src/bench.rs's
+# P01 on real Rex: src/bench.rs's
 # bench_start_p95 with each build's scratch hub on a Rex server of its own.
 # Each server has its own socket and state folder under /tmp, an empty
 # config, its own HOME, no tailnet, and no saved sessions. Nothing here

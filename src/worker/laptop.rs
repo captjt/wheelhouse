@@ -1,4 +1,4 @@
-//! The laptop's worker (docs/fleet-v2.md §11, S9; M2-B): one worker, two
+//! The laptop's worker (M2): one worker, two
 //! links. These tests drive one journal from two control planes at once:
 //! slots and workspace locks are counted across both, and nothing one
 //! control plane sends touches the other's rows.
@@ -55,7 +55,7 @@ fn attempt() -> AttemptRef {
     AttemptRef { run: RunId(random_id()), n: 1 }
 }
 
-/// S9 (§11): two control planes offer this Mac's last slot at once, from
+/// Two control planes offer this Mac's last slot at once, from
 /// their own links' tasks. Exactly one is reserved; the other is declined
 /// `no_capacity` on its own stream, and each link's commands, events and
 /// cursors stay its own. Run many times, on threads that really race.
@@ -102,7 +102,7 @@ async fn two_control_planes_offering_the_last_slot_reserve_it_once() {
     }
 }
 
-/// S9: a mutable workspace is locked across both links: the second control
+/// A mutable workspace is locked across both links: the second control
 /// plane's offer for it is declined `workspace_locked`, never reserved.
 #[tokio::test]
 async fn a_workspace_lock_holds_across_both_links() {
@@ -117,7 +117,7 @@ async fn a_workspace_lock_holds_across_both_links() {
     assert_eq!(said(&w, studio), [(format!("attempt:{a2}"), "declined".into(), Some("workspace_locked".into()))]);
 }
 
-/// S9 (§5.3): every journal row names its control plane, and nothing one
+/// Every journal row names its control plane, and nothing one
 /// sends touches the other's. The Studio names the laptop's offer in a
 /// Prepare and a ReleaseOffer, its launch's binding in an Activate and a
 /// Bind: the laptop's reservation stays held, no activation is kept, the
@@ -186,7 +186,7 @@ async fn nothing_one_control_plane_sends_touches_the_others_rows() {
     assert_eq!(studio_said, ["prepare_failed:offer_expired", "activation_refused:activation_refused"], "each on the Studio's own stream");
 }
 
-/// B6 (§11): a pane this Mac's worker holds for another control plane is
+/// A pane this Mac's worker holds for another control plane is
 /// never the legacy hub's. Shown as an agent in the mirror, the tracker
 /// makes no docket for it; a hook through `/api/hook` reaches the worker
 /// as a `Hook` event on its run's stream, and opens nothing here; join,
@@ -227,7 +227,7 @@ async fn a_pane_held_for_another_control_plane_is_never_the_legacy_hubs() {
         }
     };
     // Its hook, on the legacy socket's route without peer credentials:
-    // refused 403 (S3), nothing journaled, and never falls back to the tracker.
+    // refused 403, nothing journaled, and never falls back to the tracker.
     let hook =
         serde_json::json!({ "event": "UserPromptSubmit", "agent": "claude-code", "block": block, "payload": { "session_id": "s-9", "prompt": "Fix the flaky test", "cwd": "/w" } });
     let (status, v) = post("/api/hook", hook).await;
@@ -258,7 +258,7 @@ async fn a_pane_held_for_another_control_plane_is_never_the_legacy_hubs() {
     assert!(shared.lock().agents.by_block.contains_key(block), "an embedded hold is the tracker's");
 }
 
-/// §11, S10: the Studio doesn't follow an enrolled worker's Rex as a basic
+/// The Studio doesn't follow an enrolled worker's Rex as a basic
 /// host. Followed while it's only in `rex hosts`, it's let go at once when
 /// a worker that drives it enrolls, and a basic start on it is refused;
 /// revoked, the worker's Rex is a basic host again.

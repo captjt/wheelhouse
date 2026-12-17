@@ -1,4 +1,4 @@
-//! The binding (docs/fleet-v2.md §3.7): ties an attempt to a runtime target.
+//! The binding: ties an attempt to a runtime target.
 //! The record's `AgentRef` is derived from one; bindings never replace it in
 //! the fold.
 
@@ -23,7 +23,7 @@ pub struct Binding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session: Option<String>, // from the agent's hooks
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub correlation: Option<CorrelationId>, // none for an attached or basic attempt (N7)
+    pub correlation: Option<CorrelationId>, // none for an attached or basic attempt
     pub state: BindingState,
 }
 

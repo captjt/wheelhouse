@@ -1,19 +1,19 @@
-//! `worker::Partition` (docs/fleet-v2.md §8.1, §11, B6): the blocks this
+//! `worker::Partition`: the blocks this
 //! worker holds, in memory, each with the control plane and attempt it
 //! holds it for. A pane held for a **remote** control plane (the Studio,
 //! on the laptop in M2) is the worker's alone: the legacy hub beside it
 //! never adopts it, never makes a docket for it, never types into it, and
-//! routes its hooks here (§10.7 step 3).
+//! routes its hooks here.
 //!
 //! - Filled from `Bound` or `Registered`, rebuilt at boot from the
-//!   launches that haven't ended (N8), and each sweep from the journal.
+//!   launches that haven't ended, and each sweep from the journal.
 //! - An embedded attempt's block leaves at `Settle` or its end. A remote
-//!   one's stays until its end is acknowledged by its control plane (S9
-//!   note): the sweep lets it go once its launch is over and nothing on
+//!   one's stays until its end is acknowledged by its control plane: the
+//!   sweep lets it go once its launch is over and nothing on
 //!   its stream waits for an ack.
 //! - Its lock is a leaf: never held while another lock is taken, and read
 //!   by `agents::hook` and the pane-keyed legacy routes without a journal
-//!   read (B6).
+//!   read.
 
 use anyhow::Result;
 use serde::Serialize;
@@ -82,7 +82,7 @@ impl Partition {
         self.write().insert(block.to_string(), Some(held));
     }
 
-    /// Whom `block` is held for, when it's a remote control plane (B6).
+    /// Whom `block` is held for, when it's a remote control plane.
     pub fn remote(&self, block: &str) -> Option<Held> {
         self.read().get(block).copied().flatten().filter(|h| h.remote)
     }
@@ -123,7 +123,7 @@ impl Worker {
     }
 
     /// A launch's end let go of its block: an embedded one's at once; a
-    /// remote one's stays until its end is acknowledged (S9 note), which
+    /// remote one's stays until its end is acknowledged, which
     /// [`Worker::refresh_partition`] sees.
     pub(crate) fn release_block(&self, control: ControlId, block: &str) {
         if !self.is_remote(control) {
@@ -141,7 +141,7 @@ impl Worker {
             let remote = self.held_as(l.control);
             // Held only while it's still open, as read under the journal's
             // lock: an end or a Settle that let go of it since `open` was
-            // read isn't undone (M2-B r1, N4). The partition's lock is a
+            // read isn't undone. The partition's lock is a
             // leaf, so taking it here takes nothing else.
             let _ = self.read(|t| {
                 if still_open(t, l)? {
@@ -172,7 +172,7 @@ fn still_open(t: &super::journal::Tx<'_>, l: &Launch) -> Result<bool> {
 }
 
 /// A run another control plane placed on this Mac, as the worker's journal
-/// has it (S9): what the laptop's clients show, labeled with that control
+/// has it: what the laptop's clients show, labeled with that control
 /// plane's name.
 #[derive(Clone, Debug, Serialize)]
 pub struct Elsewhere {
@@ -195,7 +195,7 @@ pub struct Elsewhere {
 
 impl Worker {
     /// The runs remote control planes have on this Mac now: each launch that
-    /// hasn't ended, of a pinned control plane (S9).
+    /// hasn't ended, of a pinned control plane.
     pub fn elsewhere(&self) -> Result<Vec<Elsewhere>> {
         let pins = self.pins()?;
         let open = self.read(super::open_launches)?;

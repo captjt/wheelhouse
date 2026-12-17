@@ -930,8 +930,8 @@ pub async fn share(shared: &Shared, local: &str) -> Result<Value> {
         ensure!(!matches!(st.protocol.as_str(), "review" | "build"), "{local} is {}'s; sharing protocol dockets comes later", st.protocol);
         st
     };
-    // V13d: the docket keeps no live run once it's shared (N9). One share of
-    // it at a time.
+    // The docket keeps no live run once it's shared. One share of it at a
+    // time.
     {
         let mut core = shared.lock();
         if !core.runs.sharing.insert(local.to_string()) {
@@ -948,7 +948,7 @@ pub async fn share(shared: &Shared, local: &str) -> Result<Value> {
     let id = open_shared(shared, json!({ "local": local, "head": st.head, "entries": st.entries, "title": st.title, "status": st.status, "protocol": st.protocol, "intent": st.intent.as_ref().map(|i| i.body.clone()) }), vec![]).await?;
     {
         let mut core = shared.lock();
-        // V13d step 4, in this hold: everything rechecked; the canceled basic
+        // In this hold: everything rechecked; the canceled basic
         // runs left Unknown marked lost; anything else live refuses. (The
         // workspace has the shared docket by now: said, for its owner.)
         if let Err(e) = crate::control::dispatch::settle_for_share(&mut core, local) {
@@ -957,7 +957,7 @@ pub async fn share(shared: &Shared, local: &str) -> Result<Value> {
         }
         // Fleet v2: each run on a pane here ends on `local`'s own record
         // first (`left`, via the share), before `local` becomes an alias;
-        // its panes then move as below, with no run (docs/fleet-v2.md §6.4).
+        // its panes then move as below, with no run.
         crate::agents::end_runs_for_share(&mut core, local, &id);
         core.append(local, "set", &Who::Owner, None, json!({ "shared_as": id }))?;
         if let Some(t) = core.team.as_mut() {
@@ -1356,7 +1356,7 @@ pub fn gate_answered(core: &mut Core, ask: i64, choice: Option<&str>) -> Result<
     Ok(())
 }
 
-/// The share under way for a docket (V13d): another one of it is refused
+/// The share under way for a docket: another one of it is refused
 /// until this one ends, however it ends.
 struct Sharing {
     shared: Shared,

@@ -1,4 +1,4 @@
-//! Normalization (docs/fleet-v2.md §3.2): what a caller sent becomes the
+//! Normalization: what a caller sent becomes the
 //! `RunSpec` that's digested and stored. Two inputs reach it: an owner's
 //! `RawRunSpec` (`POST /api/v1/runs`), and the legacy start body
 //! (`POST /api/agents/start`, `wh start`, the apps' Add an agent), which
@@ -7,7 +7,7 @@
 //! rules. `Ctx` is the submitting endpoint's, never the request's.
 //!
 //! A folder on this endpoint's worker is expanded and canonicalized here,
-//! before the accept transaction and outside the hub lock (S6), as
+//! before the accept transaction and outside the hub lock, as
 //! `wh start` canonicalizes its `-C`: a path that can't be resolved is kept
 //! as it was written (absolute), and the worker's Prepare checks it.
 
@@ -60,8 +60,8 @@ pub struct Legacy {
 /// unless it names one; the agent role; the folder as written (`~` and an
 /// empty one mean the home folder); `local` pinned to this endpoint's
 /// worker, `rex:<h>` a basic placement. A title beside a docket is dropped,
-/// as M0's start ignored it (S7). A Herdr host never gets here: the legacy
-/// path keeps it (§7.2).
+/// as M0's start ignored it. A Herdr host never gets here: the legacy
+/// path keeps it.
 pub fn raw_of_legacy(b: &Legacy) -> RawRunSpec {
     let target = match b.docket.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
         Some(d) => RawTarget::Docket { docket: d.to_string() },
@@ -95,7 +95,7 @@ pub fn raw_of_legacy(b: &Legacy) -> RawRunSpec {
 }
 
 /// The legacy body, normalized: `raw_of_legacy`, then `spec`.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+#[allow(clippy::result_large_err)] // The API's own error body.
 pub fn legacy(b: &Legacy, ctx: &Ctx) -> Result<RunSpec, ApiError> {
     spec(raw_of_legacy(b), ctx)
 }
@@ -106,7 +106,7 @@ fn invalid(message: impl Into<String>) -> ApiError {
 
 /// Which rules a spec is normalized under: M3's, or, for a replay of a
 /// request accepted before the upgrade, M1's, which it was accepted under
-/// (§18.5's replays: a folder with `auto` stays `auto`).
+/// (a replay's folder with `auto` stays `auto`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rules {
     M1,
@@ -131,15 +131,15 @@ pub fn rules_for(c: &rusqlite::Connection, principal: &str, request: crate::exec
     }
 }
 
-/// §3.2's rules, in its order, as M3 has them. Every refusal is
+/// The normalization rules, in order, as M3 has them. Every refusal is
 /// `invalid_spec`, but a version this build doesn't know (`unsupported_version`).
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+#[allow(clippy::result_large_err)] // The API's own error body.
 pub fn spec(raw: RawRunSpec, ctx: &Ctx) -> Result<RunSpec, ApiError> {
     spec_under(raw, ctx, Rules::M3)
 }
 
 /// `spec`, under the rules given.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+#[allow(clippy::result_large_err)] // The API's own error body.
 pub fn spec_under(raw: RawRunSpec, ctx: &Ctx, rules: Rules) -> Result<RunSpec, ApiError> {
     if raw.v != SPEC_VERSION {
         return Err(api_error(ErrorCode::UnsupportedVersion, format!("This hub knows run spec version {SPEC_VERSION}, not {}.", raw.v)));
@@ -231,7 +231,7 @@ fn placement(p: Option<RawPlacement>, ctx: &Ctx) -> Result<Placement, ApiError> 
     })
 }
 
-/// A folder is on one Mac (§18.5, M3): with `auto` it's pinned to the
+/// A folder is on one Mac (M3): with `auto` it's pinned to the
 /// submitting endpoint's worker (a phone's or the web's submit reaches the
 /// hub with `Ctx::here`, so its folder runs pin to the hub's Mac); with a
 /// pool it's refused.
@@ -247,7 +247,7 @@ fn one_mac(w: &WorkspaceSpec, p: Placement, ctx: &Ctx) -> Result<Placement, ApiE
     }
 }
 
-/// §18.2's `ProjectKey`, decided at accept: `repo:<owner/name>` for a Git
+/// The run's project key, decided at accept: `repo:<owner/name>` for a Git
 /// workspace, or for a folder inside a checkout Build or Review configures
 /// (`checks::target`'s rule); `folder:<path>` for any other folder.
 pub fn project(spec: &RunSpec, checkouts: &[(String, std::path::PathBuf)]) -> String {
@@ -374,7 +374,7 @@ mod tests {
         Ctx { home: v["home"].as_str().unwrap().into(), worker: Some(WorkerId::parse(v["worker"].as_str().unwrap()).unwrap()) }
     }
 
-    /// §3.2's vectors are the oracle: the legacy body (A) and a loosely
+    /// The normalization vectors are the oracle: the legacy body (A) and a loosely
     /// spelled owner spec (B) each normalize to the fixture's spec, its
     /// canonical bytes and its digest.
     #[test]
@@ -413,7 +413,7 @@ mod tests {
         }
     }
 
-    /// §18.5 (M3): a folder is on one Mac. With `auto` it's pinned to the
+    /// M3: a folder is on one Mac. With `auto` it's pinned to the
     /// submitting endpoint's worker (a phone's submit reaches the hub with
     /// `Ctx::here`, the hub's own); with a pool it's refused; with no worker
     /// to pin to, refused. A replay of a request accepted before M3 is
@@ -453,7 +453,7 @@ mod tests {
         assert_eq!(spec(git, &ctx).unwrap().placement, Placement::Auto { requires: BTreeSet::new() });
     }
 
-    /// §18.2's project key: a repo's, a folder inside a configured checkout's
+    /// The project key: a repo's, a folder inside a configured checkout's
     /// repo (the deepest), or the folder's own.
     #[test]
     fn a_project_is_its_repo_or_its_folder() {
@@ -511,7 +511,7 @@ mod tests {
             b.docket = Some("D-12".into());
             b.title = Some("x".into());
         });
-        assert_eq!(legacy(&both, &ctx).unwrap().title, None, "M0 ignored a title beside a docket (S7)");
+        assert_eq!(legacy(&both, &ctx).unwrap().title, None, "M0 ignored a title beside a docket");
         assert_eq!(spec(raw_of_legacy(&both), &ctx).unwrap().title, None);
         let mut owner = raw_of_legacy(&both);
         owner.title = Some("x".into());

@@ -44,7 +44,7 @@ pub fn prompt_sha256(msg: &str) -> String {
     crate::record::hex::encode(&sha2::Sha256::digest(msg.as_bytes()))
 }
 
-/// The digest that names a prompt as it's shown (docs/fleet-v2.md §9.2's
+/// The digest that names a prompt as it's shown (a binding's
 /// `prompt`): its record, its report time and its words (the hex sha256 of
 /// its text, or none). The worker that holds the pane computes it from the
 /// prompt it reads now, and an answer by binding names the one the person
@@ -305,11 +305,11 @@ impl Drop for Answering {
 pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, via: Option<&crate::fleet::answer::Via>) -> Result<Value> {
     let verb = if approve { "approve" } else { "deny" };
     // A pane another Mac's worker drives: answered by that worker, by its
-    // binding, checked against the prompt it reads there now (M2-D).
+    // binding, checked against the prompt it reads there now.
     let remote = crate::control::bindings::remote_on(&shared.lock(), docket, seen.block.as_deref()).map_err(|e| anyhow!(e))?;
     if let Some(b) = remote {
         // Another Mac's forwarded answer never takes this path: who asked
-        // would be its word alone (M2-D r1).
+        // would be its word alone.
         if via.is_some() {
             bail!("That agent runs on another Mac's worker: answer it from this hub's own Wheelhouse, not one forwarded from another Mac. Nothing was sent.");
         }
@@ -417,7 +417,7 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
     Ok(json!({ "answer": verb, "cleared": false, "recorded": recorded, "now": "still waiting after 5s" }))
 }
 
-/// Approve or deny through the worker that holds the pane (M2-D): the
+/// Approve or deny through the worker that holds the pane: the
 /// prompt the person saw, by its digest, at the binding's generation now.
 /// The worker reads the prompt again and presses a key only if it's that
 /// one, the only one waiting, from an agent whose keys Wheelhouse knows;

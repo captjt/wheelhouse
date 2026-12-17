@@ -30,16 +30,16 @@ use tokio::io::AsyncReadExt;
 /// The most of a check's output that's kept locally: its end, where failures are.
 pub const OUTPUT_MAX: usize = 256 * 1024;
 
-/// The most of a `RunChecks` output uploaded as a `check_output` blob (§26.5):
+/// The most of a `RunChecks` output uploaded as a `check_output` blob:
 /// cut to its last 4 MiB before PUT.
 pub const REPORT_OUTPUT_MAX: usize = 4 * 1024 * 1024;
 
-/// Digest pinning a check's definition (§26.7): SHA-256 of `name\nrun\ntimeout_s`.
+/// Digest pinning a check's definition: SHA-256 of `name\nrun\ntimeout_s`.
 pub fn def_digest(name: &str, run: &str, timeout_s: u32) -> ExecDigest {
     ExecDigest::of(format!("{name}\n{run}\n{timeout_s}").as_bytes())
 }
 
-/// Build a wire `CheckDef` from Build's `CheckSpec`, pinning its digest (§26.7).
+/// Build a wire `CheckDef` from Build's `CheckSpec`, pinning its digest.
 pub fn check_def(spec: &CheckSpec) -> CheckDef {
     let timeout_s = u32::try_from(spec.timeout).unwrap_or(u32::MAX);
     CheckDef { name: spec.name.clone(), run: spec.run.clone(), timeout_s, required: spec.required, digest: def_digest(&spec.name, &spec.run, timeout_s) }
@@ -83,7 +83,7 @@ pub fn target(shared: &Shared, docket: &str) -> Result<Target> {
 
 /// The checks for a folder on this Mac: the Build repo whose checkout
 /// holds it, by this hub's own settings. A remote run's worker runs them
-/// in its run's folder (`wh check` from its pane, M2-C).
+/// in its run's folder (`wh check` from its pane).
 pub fn target_for_dir(cfg: &crate::build::config::Config, cwd: &Path) -> Result<Target> {
     // The same folder by any name it has here (`/var` is `/private/var`).
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -112,7 +112,7 @@ pub struct Ran {
 
 /// Run `t`'s checks here, behind the same wall, and send each result as
 /// it finishes: the worker reports it to the run's control plane, which
-/// keeps it as reported (M2-C), never witnessed.
+/// keeps it as reported, never witnessed.
 pub async fn run_here(t: &Target, each: tokio::sync::mpsc::UnboundedSender<Ran>) -> Result<()> {
     if t.specs.is_empty() {
         bail!("{} has no checks yet: add them in Settings, under Repos, or in build.lua", t.repo);
@@ -194,7 +194,7 @@ fn walled(cmd: &mut tokio::process::Command, dir: &Path, path: &[String]) {
 }
 
 /// Bounded tail ring buffer: retains only the last `cap` bytes without ever
-/// allocating more than `cap` bytes while a check streams output (r1-S3).
+/// allocating more than `cap` bytes while a check streams output.
 struct RingTail {
     buf: Vec<u8>,
     head: usize,
@@ -250,7 +250,7 @@ impl RingTail {
 }
 
 /// Kills a spawned check's entire process group (`killpg`) on timeout or drop
-/// so backgrounded children never outlive the check (r1-S2).
+/// so backgrounded children never outlive the check.
 struct ProcessGroupGuard {
     pgid: Option<i32>,
 }
@@ -301,7 +301,7 @@ async fn drain_into_ring<R: tokio::io::AsyncRead + Unpin>(mut reader: R, ring: A
 /// One check's result behind the wall: its exit (none when it timed out),
 /// its output streamed into a bounded tail buffer (`output_max`), and how long
 /// it took. Spawns in its own process group (`process_group(0)`) and kills the
-/// entire group on timeout or drop (r1-S2, r1-S3).
+/// entire group on timeout or drop.
 pub(crate) async fn run_walled(command: &str, timeout_s: u64, dir: &Path, path: &[String], output_max: usize) -> (Option<i32>, Vec<u8>, Duration) {
     let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
     let mut cmd = tokio::process::Command::new(shell);
@@ -372,8 +372,8 @@ pub fn run_name(docket: &str) -> String {
 
 /// Run a docket's checks now, at its worktree's HEAD, and write what the
 /// hub saw (`check` entries, witnessed). For an embedded lineage's worktree
-/// on the hub's own disk, Build calls this directly with no repeat (§26.7).
-#[allow(dead_code)] // M4-E calls it for embedded lineages (§26.7 item 4).
+/// on the hub's own disk, Build calls this directly with no repeat.
+#[allow(dead_code)] // Build calls it for embedded lineages.
 pub async fn run_witnessed(shared: &Shared, docket: &str, t: &Target, run: &str, why: &str) -> Result<Vec<Value>> {
     self::run(shared, docket, t, run, why).await
 }
@@ -468,7 +468,7 @@ impl Drop for RunningGuard {
 }
 
 /// Metadata collected briefly under the hub lock so blob reading and SHA-256
-/// verification run off the lock via `Store::readers()` (r1-S4).
+/// verification run off the lock via `Store::readers()`.
 struct BundleCandidates {
     repo: String,
     build_base: Option<String>,
@@ -486,7 +486,7 @@ struct VerifiedBundle {
 }
 
 /// Collect candidate checkpoint/result metadata under the hub lock (no blob
-/// bytes read and no hashing while holding the lock, r1-S4).
+/// bytes read and no hashing while holding the lock).
 fn collect_bundle_candidates(core: &crate::hub::Core, docket: &str, lineage: &str, head: &GitOid) -> Result<BundleCandidates> {
     let c = core.store.conn();
     let row: Option<(String, String, Option<String>)> =
@@ -523,7 +523,7 @@ fn collect_bundle_candidates(core: &crate::hub::Core, docket: &str, lineage: &st
 
 /// Read blob bytes off the hub lock via `Store::readers()` when backed by a
 /// file, falling back to reading raw bytes under the lock only for in-memory
-/// test stores (never hashing under the lock, r1-S4). M4-C can swap in a
+/// test stores (never hashing under the lock). A later change can swap in a
 /// chunked blob reader here once >25 MiB chunked storage lands.
 fn read_blob_off_lock(shared: &Shared, readers: &crate::store::Readers, hex: &str) -> Result<Option<Vec<u8>>> {
     if let Some(got) = readers.read(|c| Ok(c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [hex], |r| r.get::<_, Vec<u8>>(0)).optional()?))? {
@@ -532,12 +532,12 @@ fn read_blob_off_lock(shared: &Shared, readers: &crate::store::Readers, hex: &st
     shared.lock().store.blob(hex)
 }
 
-/// Load and SHA-256-verify the lineage's bundle off the hub lock (r1-S4).
+/// Load and SHA-256-verify the lineage's bundle off the hub lock.
 ///
 /// 1. Checks `exec_checkpoints` (`state = 'verified'`) first.
 /// 2. Falls back to an admitted `exec_results.bundle`: integrity rests on the
 ///    commit id (`head`, checked against the bundle's objects and `rev-parse
-///    HEAD` in the scratch clone), not on the bundle's source (r1-N4).
+///    HEAD` in the scratch clone), not on the bundle's source.
 async fn load_verified_bundle_off_lock(shared: Shared, candidates: BundleCandidates, lineage: String, head: GitOid) -> Result<VerifiedBundle> {
     tokio::task::spawn_blocking(move || {
         for digest_str in &candidates.cp_digests {
@@ -563,7 +563,7 @@ async fn load_verified_bundle_off_lock(shared: Shared, candidates: BundleCandida
 
         // Fallback: admitted result ReturnBundle. Integrity rests on the commit id
         // (`head`), verified by git object hash and `rev-parse HEAD`, not on the
-        // bundle's source (r1-N4).
+        // bundle's source.
         for bundle_json in &candidates.result_bundles {
             let Ok(rb) = serde_json::from_str::<ReturnBundle>(bundle_json) else { continue };
             if !rb.refs.values().any(|oid| *oid == head) {
@@ -586,7 +586,7 @@ fn safe_path_component(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0'])
 }
 
-/// Unconditionally deletes the repeat's scratch clone directory on drop (r1-N2, r1-N3).
+/// Unconditionally deletes the repeat's scratch clone directory on drop.
 struct RepeatScratchGuard(PathBuf);
 
 impl Drop for RepeatScratchGuard {
@@ -598,7 +598,7 @@ impl Drop for RepeatScratchGuard {
 }
 
 /// Run git for `repeat` with `SAFE_GIT` flags, inert attributes/filters, and
-/// no global/system config (r1-N3).
+/// no global/system config.
 async fn repeat_git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
     let mut cmd = tokio::process::Command::new("git");
     if let Some(d) = dir {
@@ -644,7 +644,7 @@ async fn repeat_git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Repeat a lineage's checks on the control plane (§26.7, r1-N3): clone the
+/// Repeat a lineage's checks on the control plane: clone the
 /// control plane's checkout into an isolated `git clone --shared` scratch repo
 /// at `<WH_STATE>/checks/<docket>`, fetch the lineage's verified bundle into
 /// that scratch repo, check out `head` by id, run `checks::run` behind
@@ -708,7 +708,7 @@ async fn repeat_with_run(
         bail!("the control plane's clone at {} doesn't exist", clone.display());
     }
 
-    // Reserve RUNNING only if the caller (`spawn_repeat`) did not already register it (r1-S7).
+    // Reserve RUNNING only if the caller (`spawn_repeat`) did not already register it.
     let (run, _running) = match caller_run {
         Some(r) => (r, None),
         None => {
@@ -724,7 +724,7 @@ async fn repeat_with_run(
         }
     };
 
-    // Brief lock: metadata only; blob read and SHA-256 verification happen off the lock (r1-S4).
+    // Brief lock: metadata only; blob read and SHA-256 verification happen off the lock.
     let (candidates, why, reported_passed) = {
         let core = shared.lock();
         let candidates = collect_bundle_candidates(&core, docket, lineage, head)?;
@@ -766,7 +766,7 @@ async fn repeat_with_run(
     }
     let _scratch_guard = RepeatScratchGuard(scratch.clone());
 
-    // Isolated `git clone --shared --no-checkout` of the publisher's clone (r1-N3):
+    // Isolated `git clone --shared --no-checkout` of the publisher's clone:
     // has its own `.git/config` and never shares config with the publisher's clone.
     let clone_s = clone.to_string_lossy().into_owned();
     let scratch_s = scratch.to_string_lossy().into_owned();
@@ -798,10 +798,10 @@ async fn repeat_with_run(
     out
 }
 
-/// Start [`repeat`] in the background; matches [`spawn`]'s contract (r1-S7):
+/// Start [`repeat`] in the background; matches [`spawn`]'s contract:
 /// marks `RUNNING` before returning, returns the existing run name if already
 /// running, and passes that exact run name into `repeat` and `check-error`.
-#[allow(dead_code)] // M4-E calls it to trigger background repeats from Build's loop.
+#[allow(dead_code)] // Build's loop calls it to trigger background repeats.
 pub fn spawn_repeat(shared: &Shared, docket: &str, lineage: &str, head: &str) -> String {
     let run = run_name(docket);
     {
@@ -868,7 +868,7 @@ pub fn passed_at(specs: &[CheckSpec], entries: &[Entry], head: &str) -> std::res
     if why.is_empty() { Ok(()) } else { Err(why.join(", ")) }
 }
 
-/// The witnessed entries of one run: never a reported one (M2-C r1, S1).
+/// The witnessed entries of one run: never a reported one.
 pub fn of_run<'a>(entries: &'a [Entry], run: &str) -> Vec<&'a Entry> {
     entries.iter().filter(|e| e.kind == "check" && e.data["run"] == run && e.data.get("reported_by").is_none_or(Value::is_null)).collect()
 }
@@ -967,7 +967,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&out).contains("HEAD_MARKER"));
     }
 
-    /// r1-S2: a timeout kills the entire process group, leaving no backgrounded
+    /// A timeout kills the entire process group, leaving no backgrounded
     /// children (`sleep 4711 & sleep 4712`) alive.
     #[tokio::test]
     async fn r1_s2_timeout_kills_entire_process_group() {
@@ -989,7 +989,7 @@ mod tests {
         assert!(!pg.status.success(), "leftover child processes after timeout: {}", String::from_utf8_lossy(&pg.stdout));
     }
 
-    /// r1-S3: `yes` for 2 s streams into a bounded ring buffer rather than
+    /// `yes` for 2 s streams into a bounded ring buffer rather than
     /// buffering unbounded output in memory while running.
     #[tokio::test]
     async fn r1_s3_yes_for_2s_stays_bounded_in_memory() {

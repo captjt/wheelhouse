@@ -811,7 +811,7 @@ pub async fn fetch(shared: &Shared, c: Ctl, node: &str, repos: &BTreeSet<String>
 }
 
 /// Refuse turning Review or Build on here when `execution.control` links this
-/// hub to another control plane (docs/fleet-v2.md §25.1, M4r1-B4, #23).
+/// hub to another control plane.
 pub fn refuse_if_linked(core: &Core) -> Result<()> {
     if let Some(msg) = crate::control::role::linked_refusal(core) {
         bail!("{msg}");
@@ -819,8 +819,8 @@ pub fn refuse_if_linked(core: &Core) -> Result<()> {
     Ok(())
 }
 
-/// Before `c` is turned on here: refused when linked to another control plane
-/// (§25.1), or when a peer runs it or can't be asked (unless `--peer-away`),
+/// Before `c` is turned on here: refused when linked to another control plane,
+/// or when a peer runs it or can't be asked (unless `--peer-away`),
 /// and the peer's hand-over read. Nothing is written yet.
 pub async fn prepare_on(shared: &Shared, c: Ctl, opts: Opts) -> Result<Taking> {
     let peers: Vec<(String, String)> = {

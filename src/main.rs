@@ -18,8 +18,8 @@ mod build;
 mod checks;
 mod client;
 mod complete;
-// Fleet v2's control plane (docs/fleet-v2.md §5): the store's run tables and
-// their transactions. The dispatcher and the owner API (M1-D, M1-E) call it.
+// Fleet v2's control plane: the store's run tables and
+// their transactions. The dispatcher and the owner API call it.
 #[allow(dead_code)]
 mod control;
 mod decisions;
@@ -27,15 +27,14 @@ mod diffs;
 mod doctor;
 mod evidence;
 mod fault;
-// Fleet v2's execution contracts (docs/fleet-v2.md §3, §4). Nothing uses them
-// until M1-B and M1-C land.
+// Fleet v2's execution contracts. Not all of them are used yet.
 #[allow(dead_code)]
 mod execution;
 mod fleet;
 
 mod calls;
-// One injectable clock for every timer Fleet v2 reads (docs/fleet-v2.md
-// §18.14). The dispatcher and the links read it from M3-B and M3-E.
+// One injectable clock for every timer Fleet v2 reads. The dispatcher and
+// the links read it.
 #[allow(dead_code)]
 mod clock;
 mod comments;
@@ -65,7 +64,7 @@ mod record;
 mod review;
 mod runs_cli;
 mod runtime;
-// Fleet v2's placement (docs/fleet-v2.md §7.5): pure, the dispatcher's.
+// Fleet v2's placement: pure, the dispatcher's.
 mod scheduler;
 mod server;
 mod service;
@@ -83,8 +82,8 @@ mod traffic;
 mod usage;
 mod views;
 mod watch;
-// Fleet v2's worker (docs/fleet-v2.md §8). Most of it waits for the
-// embedded control link (M1-B, M1-D) to drive it.
+// Fleet v2's worker. Most of it waits for the
+// embedded control link to drive it.
 #[allow(dead_code)]
 mod worker;
 
@@ -744,7 +743,7 @@ enum TeamCmd {
 }
 
 fn main() {
-    // The Fleet v2 wrapper, before anything else `wh` does at startup (§8.3).
+    // The Fleet v2 wrapper, before anything else `wh` does at startup.
     if let Some(code) = worker::wrapper::run_if_asked() {
         std::process::exit(code);
     }
@@ -810,7 +809,7 @@ fn main() {
             } else {
                 ("claude-code", "Claude Code")
             };
-            // A request ID for this invocation, in x-wh-request-id (§7.2).
+            // A request ID for this invocation, in x-wh-request-id.
             runs_cli::start(&json!({ "app": app, "cwd": cwd, "prompt": prompt, "title": title, "docket": docket.as_deref().map(normalize), "host": host }), label)
         }
         Some(Cmd::Run { cmd }) => runs_cli::run(cmd),
@@ -842,7 +841,7 @@ fn main() {
             review_cmd(action.as_deref().unwrap_or("status"), &args, force, Move { peer_away, drop_repos }, json)
         }
         Some(Cmd::Share { port, title, ask, options, stop }) if client::run_token().is_some() => {
-            // A remote run's pane: the preview opens on its worker (WH-FLEET §9 step 4).
+            // A remote run's pane: the preview opens on its worker.
             if stop {
                 client::agent_json("POST", "share/stop", Some(&json!({ "port": port }))).map(|v| println!("stopped {} preview(s)", v["stopped"]))
             } else {
@@ -906,7 +905,7 @@ fn main() {
             println!("{}{}", v["addr"].as_str().unwrap_or("?"), v["docket"].as_str().map(|d| format!(" on {d}")).unwrap_or_default());
         }),
         Some(Cmd::Note { text, .. }) if client::run_token().is_some() => {
-            // A remote run's pane: its run's docket, whichever was named (§9.6).
+            // A remote run's pane: its run's docket, whichever was named.
             client::agent_json("POST", "note", Some(&json!({ "body": text }))).map(|v| println!("{}", placed(v["docket"].as_str().unwrap_or("?"), &v)))
         }
         Some(Cmd::Note { docket, text }) => {
@@ -937,7 +936,7 @@ fn main() {
             }
             for a in items {
                 println!("{:<6} {:<9} {}", a["docket"].as_str().unwrap_or("-"), a["kind"].as_str().unwrap_or(""), a["text"].as_str().unwrap_or(""));
-                // A quarantined run's Inspect, Retry and Mark lost (§4.6).
+                // A quarantined run's Inspect, Retry and Mark lost.
                 for c in a["actions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                     println!("{:<6} {:<9}   {c}", "", "");
                 }
@@ -1157,7 +1156,7 @@ fn check(d: &str, wait: bool) -> Result<()> {
 
 /// `wh check` from a remote run's pane: the checks run on its worker, which
 /// holds the checkout, and are reported to the run's control plane as
-/// *reported*, never witnessed (§10.7 step 4).
+/// *reported*, never witnessed.
 fn check_here(wait: bool) -> Result<()> {
     let v = client::agent_json("POST", "checks", Some(&json!({})))?;
     let run = v["run"].as_str().unwrap_or("").to_string();
@@ -1274,7 +1273,7 @@ fn enc(s: &str) -> String {
     out
 }
 
-/// Register controller effect hooks and retry handlers at boot (docs/fleet-v2.md §25.8, M4r1-S12).
+/// Register controller effect hooks and retry handlers at boot.
 /// Called before the publisher boots so boot-time hook re-driving (`exec_effects_unhandled`)
 /// finds every registered controller (Review and Build).
 fn register_effect_hooks() {
@@ -1283,8 +1282,8 @@ fn register_effect_hooks() {
 }
 
 /// Start the supervised publisher without delaying `server::serve` binding the
-/// socket (r1-N1). Marks the control plane as requiring a publisher boot before
-/// controllers propose effects (M4-B note N1, §25.6), including when
+/// socket. Marks the control plane as requiring a publisher boot before
+/// controllers propose effects, including when
 /// `execution.control` changes at runtime.
 fn boot_and_supervise_publisher(shared: hub::Shared) {
     control::publisher::require_boot(&shared);
@@ -1502,15 +1501,15 @@ fn serve() -> Result<()> {
                 None => format!("no node id (@local, dockets {}-)", core.fleet.prefix()),
             }
         );
-        // Fleet v2's worker, before the agents load (N8): its journal, boot,
+        // Fleet v2's worker, before the agents load: its journal, boot,
         // partition and receipt signer. Without it the hub runs as before.
         if let Err(e) = worker::boot_into(&mut core, &dir) {
             say!("the worker didn't start: {e:#}");
         }
         // Run entries queued while a docket's pen was away, for dockets
-        // written here now (docs/fleet-v2.md §5.4 #6, V2): before the
+        // written here now: before the
         // tracker loads, so it doesn't follow a pane whose release waited,
-        // and before anything is written. (After worker::boot, N8.)
+        // and before anything is written. (After worker::boot.)
         let drained = control::record_outbox::drain_at_boot(&mut core);
         if drained > 0 {
             say!("runs: {drained} entries that waited for their docket's pen are on the record");
@@ -1519,11 +1518,11 @@ fn serve() -> Result<()> {
         let tracked = core.agents.by_block.len();
         let shared = hub::Shared::new(core);
         // The control plane enrolls its embedded worker before its link
-        // registers (docs/fleet-v2.md §8.1, §8.2); without one, starts take
+        // registers; without one, starts take
         // the legacy path.
         control::embedded::install_booted(&shared);
         // Before any worker registers: input kept from the last boot is
-        // expired, never typed late (M2-D).
+        // expired, never typed late.
         control::bindings::expire_left(&shared);
         say!("state in {} ({tracked} agent dockets open)", paths::tilde(&dir.to_string_lossy()));
         supervise("live events", shared.clone(), hub::run_live);
@@ -1538,16 +1537,15 @@ fn serve() -> Result<()> {
         supervise("the worker's remote links", shared.clone(), worker::remote::run_installed);
         supervise("worker freshness", shared.clone(), control::worker_api::run);
         supervise("run tokens", shared.clone(), control::agent_api::run);
-        // The stall sweep and its quarantine (docs/fleet-v2.md §4.6, V8).
+        // The stall sweep and its quarantine.
         supervise("liveness", shared.clone(), control::liveness::run);
-        // Each run's new revision as a `run` event (docs/fleet-v2.md §9.2).
+        // Each run's new revision as a `run` event.
         supervise("run events", shared.clone(), control::api::announce);
-        // Compacting the change feed and the event store, hourly (§21.5,
-        // §21.6), plus hourly blob GC keeping pinned checkpoint manifests (§26.5).
+        // Compacting the change feed and the event store, hourly, plus hourly blob GC keeping pinned checkpoint manifests.
         supervise("compaction", shared.clone(), control::compact::run);
         supervise("blob gc", shared.clone(), control::checkpoints::run_gc);
-        // The feed's hint on /api/events, `{"type": "changes", "seq": N}`
-        // (§21.4): the web and Mac apps pull the feed on it.
+        // The feed's hint on /api/events, `{"type": "changes", "seq": N}`:
+        // the web and Mac apps pull the feed on it.
         supervise("change hints", shared.clone(), control::changes::hints);
         supervise("the tailnet", shared.clone(), tailnet::watch);
         supervise("Linear", shared.clone(), linear::follow);
@@ -1558,7 +1556,7 @@ fn serve() -> Result<()> {
         supervise("previews", shared.clone(), preview::sweep);
         // Register controller effect hooks and supervise the publisher without
         // blocking `server::serve` from binding the socket. Review and Build
-        // wait until the publisher has booted before starting (M4-B note N1, r1-N1).
+        // wait until the publisher has booted before starting.
         register_effect_hooks();
         boot_and_supervise_publisher(shared.clone());
         supervise("Review", shared.clone(), |s| async move {
@@ -2064,7 +2062,7 @@ fn new_docket(title: Option<String>, linear: Option<String>) -> Result<()> {
         (None, None) => bail!("give a title, or --linear ENG-142"),
     };
     let id = v["docket"].as_str().unwrap_or_default();
-    // Made on the Studio, when this Mac's worker serves one (M2-B r1).
+    // Made on the Studio, when this Mac's worker serves one.
     let whose = v["control"].as_str().map(|c| format!(" (on {c})")).unwrap_or_default();
     println!("{id}{whose}{}", if v["existing"].as_bool() == Some(true) { " (already open for that issue)" } else { "" });
     Ok(())
@@ -2188,7 +2186,7 @@ fn attach(what: &str, title: Option<String>, docket: Option<String>, against: Op
     use base64::Engine;
     let block = crate::runtime::pane_from_env();
     let token = client::run_token().is_some();
-    // A remote run's pane attaches to its run's docket, whichever was named (§9.6).
+    // A remote run's pane attaches to its run's docket, whichever was named.
     let d = if token { String::new() } else { docket_or_pane(docket, block.as_deref())? };
     let against = against.map(|a| a.trim_start_matches('#').parse::<i64>().map_err(|_| anyhow::anyhow!("--against takes an image's number, like 12"))).transpose()?;
     let body = if what.starts_with("https://") {
@@ -2217,7 +2215,7 @@ fn attach(what: &str, title: Option<String>, docket: Option<String>, against: Op
 }
 
 fn brief(d: Option<String>) -> Result<()> {
-    // A remote run's pane: its run's brief, whichever was named (§9.6).
+    // A remote run's pane: its run's brief, whichever was named.
     if client::run_token().is_some() {
         let (status, bytes) = client::agent("GET", "brief", None, std::time::Duration::from_secs(30))?;
         anyhow::ensure!((200..300).contains(&status), "{}", client::agent_error(&bytes));
@@ -2368,7 +2366,7 @@ fn show(d: &str) -> Result<()> {
     println!();
     let entries = v["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
     let width = entries.iter().map(|e| who_wrote(e).chars().count()).max().unwrap_or(0).min(24);
-    // Run milestones are named by their run's alias (§6.5).
+    // Run milestones are named by their run's alias.
     let aliases = diffs::run_aliases(entries.iter().map(|e| &e["data"]));
     for e in entries {
         let at = e["at"].as_str().unwrap_or_default();
@@ -2523,7 +2521,7 @@ mod cli_tests {
         assert_eq!(enc("é"), "%C3%A9");
     }
 
-    /// M4-G (§25.6, M4-B note N1, r1-N1, r1-N7): `boot_and_supervise_publisher`
+    /// `boot_and_supervise_publisher`
     /// starts the publisher without delaying `server::serve`, while
     /// `wait_for_boot_if_control` gates controllers until `exec.publisher_gen`
     /// and `exec.publisher_authority` commit. Also checks that `server::router`

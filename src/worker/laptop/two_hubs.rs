@@ -1,6 +1,6 @@
-//! Two hubs on stand-ins, in process (docs/fleet-v2.md §11, S9; M2-B): A
+//! Two hubs on stand-ins, in process (M2): A
 //! is the "Studio", a control plane serving `/worker/v1` and the owner API
-//! on loopback HTTP behind a proxy (M2-A's `Plane`). B is the "laptop": a
+//! on loopback HTTP behind a proxy (`Plane`). B is the "laptop": a
 //! hub with its own control plane, its own `D-` dockets and runs, and its
 //! embedded worker, which also enrolls with A. One `wh serve`'s worth of
 //! B: one Rex follower, one worker, two links.
@@ -173,7 +173,7 @@ fn run_id(v: &Value) -> RunId {
     RunId::parse(v.as_str().unwrap_or_else(|| panic!("a run: {v}"))).unwrap()
 }
 
-/// J1 steps 1–4 on stand-ins, both directions (S9, B6).
+/// J1 steps 1–4 on stand-ins, both directions.
 #[tokio::test]
 async fn j1_both_ways_each_run_on_its_own_control_plane() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -263,7 +263,7 @@ async fn j1_both_ways_each_run_on_its_own_control_plane() {
     let (status, mine) = b.call("GET", &format!("/api/v1/runs/{}", local.hex()), None).await;
     assert_eq!((status, mine["docket"].as_str()), (200, Some(d.as_str())));
 
-    // B6 + S3: B's own hub never makes a docket for A's panes; a hook from
+    // B's own hub never makes a docket for A's panes; a hook from
     // one without peer credentials is refused 403, and one from the pane's
     // own process (it lost WH_SOCKET) reaches A as a Hook event on its stream.
     let hook = json!({ "event": "UserPromptSubmit", "agent": "claude-code", "block": block, "payload": { "session_id": "s-r1", "prompt": "And the changelog", "cwd": work } });
@@ -311,7 +311,7 @@ impl TwoHubs {
     }
 }
 
-/// The lid closes on stand-ins (J1 step 4, D2, §10.8): B can't be reached
+/// The lid closes on stand-ins (J1 step 4): B can't be reached
 /// mid-run. A's attempt stays Running with an `unreachable` observation,
 /// never ended; a new docket started on B meanwhile waits (it's refused,
 /// saying so, and nothing is made). B comes back: it registers again, the
@@ -435,7 +435,7 @@ async fn t21_mixed_panes_one_driver_no_duplicate_docket() {
     let hand = v["docket"].as_str().map(str::to_string).or_else(|| crate::agents::docket_of(&b.s.shared.lock(), "block:hand")).expect("the unmanaged pane's docket");
     assert!(hand.starts_with("D-"), "B's, as before: {hand}");
 
-    // Hooks in A's pane: refused without peer credentials (S3); from the
+    // Hooks in A's pane: refused without peer credentials; from the
     // pane's own process, each goes to A and never opens a docket on B.
     let (status, v) = b.call("POST", "/api/hook", Some(hook(&managed, "SessionStart", json!({ "session_id": "s-m", "source": "startup", "cwd": work })))).await;
     assert_eq!(status, 403, "no peer credentials: {v}");
@@ -449,7 +449,7 @@ async fn t21_mixed_panes_one_driver_no_duplicate_docket() {
         assert_eq!((status, v["worker"].as_bool()), (200, Some(true)), "{event}: {v}");
     }
     b.s.until("A admits the three Hook events", || h.a_events(run, 1, "hook").iter().filter(|e| e["disposition"] == "admitted").count() == 3).await;
-    // A session fork in B's own pane is B's tracker's, as before (B3).
+    // A session fork in B's own pane is B's tracker's, as before.
     let (status, _) = b.call("POST", "/api/hook", Some(hook(&own, "SessionStart", json!({ "session_id": "s-own", "source": "startup", "cwd": work })))).await;
     assert_eq!(status, 200);
 
@@ -468,7 +468,7 @@ async fn t21_mixed_panes_one_driver_no_duplicate_docket() {
     assert_eq!(a_dockets, [h.a_run(run).docket], "A's run's docket only");
     // B's capacity, as each link sees it, counts the unmanaged agent.
     assert!(b.s.w.inventory(h.pin.control).unwrap().capacity.unmanaged_agents >= 1);
-    // A session fork in A's pane reaches A and ends the attempt `new_session` (B3).
+    // A session fork in A's pane reaches A and ends the attempt `new_session`.
     let (status, v) = b.call_as(managed_pid, "POST", "/api/hook", Some(hook(&managed, "SessionStart", json!({ "session_id": "s-fork", "source": "resume", "cwd": work })))).await;
     assert_eq!((status, v["worker"].as_bool()), (200, Some(true)), "session fork: {v}");
     h.until_a_phase(run, AttemptPhase::Ended).await;
@@ -476,7 +476,7 @@ async fn t21_mixed_panes_one_driver_no_duplicate_docket() {
     crate::control::dispatch::tests::kill_pane_pid(u64::from(pid), &b.s.dir.0);
 }
 
-/// T02 (remote), §15.2's M2-B row: a failed read on the laptop never
+/// T02 (remote): a failed read on the laptop never
 /// completes the Studio's live work. With A's run going on B, B's Rex
 /// restarts and its pane's session view fails, then its program status:
 /// held past every grace, A's attempt stays Running, no end reaches A, and
@@ -527,7 +527,7 @@ async fn t02_a_failed_read_on_the_laptop_never_ends_the_studios_run() {
     assert_eq!(b.dockets(), dockets);
 }
 
-/// §20.3 (M3-F): a start on the laptop for a docket that's the Studio's
+/// A start on the laptop for a docket that's the Studio's
 /// goes there with its request ID; the Studio's admission answers 429, and
 /// the laptop's legacy route passes on that 429 and its wait, so `wh start`
 /// sends the same request again. Nothing starts on either Mac.

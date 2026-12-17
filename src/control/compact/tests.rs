@@ -1,4 +1,4 @@
-//! Compaction's tests (docs/fleet-v2.md §29.2's M3-D row): `m3/compaction.json`
+//! Compaction's tests: `m3/compaction.json`
 //! replayed through the store and admission; the feed's prefix, its
 //! newest 100,000 (here, a few) and its floor; a held attempt kept whole;
 //! a stopped stream's marker kept; an archived enrollment dropped whole;
@@ -129,7 +129,7 @@ fn acked(b: &Batch, stream: &Stream) -> Option<u64> {
 
 // ---- m3/compaction.json -------------------------------------------------------------------
 
-/// `m3/compaction.json`, replayed (§21.6): at 7 days the attempt's events
+/// `m3/compaction.json`, replayed: at 7 days the attempt's events
 /// lose their bytes and keep the rest; a resend with the same digest is a
 /// duplicate, answered with the same cursor; at 30 days the rows go and
 /// the stream's floor is its committed cursor; a resend at or below it is
@@ -235,7 +235,7 @@ fn seqs(c: &Connection) -> Vec<i64> {
     st.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
 }
 
-/// §21.5: only a prefix by `seq` goes, so the floor says exactly what's
+/// Only a prefix by `seq` goes, so the floor says exactly what's
 /// gone: an old row after a young one waits for it. The newest
 /// `keep_newest` always stay. The floor is the lowest kept seq − 1, and
 /// never goes back.
@@ -247,7 +247,7 @@ fn the_feed_drops_an_old_prefix_and_keeps_its_newest() {
     change_rows(c, &[old, old, old, old, young, old, old, young, young, young]);
     let first = seqs(c)[0];
     assert_eq!(changes_floor(c).unwrap(), 0);
-    assert!(changes_batch(c, now, 7 * DAY, 0, BATCH).is_err(), "it never empties the feed (review r1, N1)");
+    assert!(changes_batch(c, now, 7 * DAY, 0, BATCH).is_err(), "it never empties the feed");
     assert_eq!(seqs(c).len(), 10);
     assert_eq!(changes_batch(c, now, 7 * DAY, 1, BATCH).unwrap(), 4);
     assert_eq!(seqs(c).len(), 6);
@@ -296,7 +296,7 @@ async fn a_pass_compacts_the_feed_and_the_event_store_on_the_hubs_clock() {
 
 // ---- the event store ----------------------------------------------------------------------
 
-/// V8: a held attempt's events stay whole until it's released.
+/// A held attempt's events stay whole until it's released.
 #[test]
 fn a_held_attempt_keeps_its_events_until_released() {
     let s = crate::store::Store::in_memory().unwrap();
@@ -315,7 +315,7 @@ fn a_held_attempt_keeps_its_events_until_released() {
 
 /// A live stream a conflict stopped keeps its marker, as a tombstone; a
 /// live principal stream loses only what was acked long enough ago; an
-/// archived enrollment's (V14c) goes whole, its marker with it.
+/// archived enrollment's goes whole, its marker with it.
 #[test]
 fn markers_stay_and_an_archived_enrollment_goes_whole() {
     let s = crate::store::Store::in_memory().unwrap();
@@ -404,7 +404,7 @@ fn principal_event(seq: u64) -> WireEvent {
     WireEvent { stream: Stream::Principal, seq, event: EventId(cs::new_id()), lane: Lane::Control, digest: Digest::of(bytes.as_bytes()), bytes }
 }
 
-/// T08 (§10.5, §21.6, §29.2's M3-D row): a worker's principal stream sent
+/// T08: a worker's principal stream sent
 /// shuffled, duplicated and with events left out, its acks sometimes
 /// lost, an old backup's resends mixed in, and compaction tombstoning and
 /// dropping what was acked between rounds: nothing is ever acknowledged
@@ -487,13 +487,13 @@ fn t08_shuffled_duplicated_or_omitted_events_never_ack_across_a_hole_or_a_floor(
     }
 }
 
-// ---- review r1 ----------------------------------------------------------------------------
+// ---- edge cases ---------------------------------------------------------------------------
 
-/// N4 (review r1): `exec_attempts_ended` is made at every open, after
+/// `exec_attempts_ended` is made at every open, after
 /// `migrate_m3` (which may rebuild `exec_attempts` without it), and
 /// finding Ended attempts reads it. It's partial: a query of another phase
 /// never reads it (a full one took the attention list's query off
-/// `exec_attempts_active`, which `control::api`'s E4 test caught).
+/// `exec_attempts_active`, which a `control::api` test caught).
 #[test]
 fn compaction_has_its_index_after_every_open() {
     let s = crate::store::Store::in_memory().unwrap();
@@ -516,7 +516,7 @@ fn compaction_has_its_index_after_every_open() {
     assert!(!other.iter().any(|p| p.contains("exec_attempts_ended")), "{other:?}");
 }
 
-/// N4 (review r1): a batch holds to 2 MiB of event bytes as well as its
+/// A batch holds to 2 MiB of event bytes as well as its
 /// rows, whether it tombstones or drops; a batch's first row always goes,
 /// however large; a pass goes on until a batch finds nothing.
 #[tokio::test]
@@ -568,7 +568,7 @@ async fn a_batch_holds_to_its_bytes_too() {
     assert_eq!(pass(&shared, &keep()).await.unwrap(), Pass { changes: 0, tombstoned: 5, dropped: 0 });
 }
 
-/// N5 (review r1): every resend found at or below a floor is counted, for
+/// Every resend found at or below a floor is counted, for
 /// compaction's hourly line and `wh doctor`; one above it isn't.
 #[test]
 fn a_resend_below_the_floor_is_counted() {

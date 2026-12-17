@@ -1,6 +1,6 @@
 //! Who's calling on the hub's local listeners, and the rule that follows
-//! from it: an agent never acts as the owner (S-30's security follow-up, the
-//! lead's decision in M3-F, and M4-G).
+//! from it: an agent never acts as the owner (S-30's security follow-up, and
+//! the lead's decisions since).
 //!
 //! - On the Unix socket, the kernel gives each connection's peer
 //!   (`LOCAL_PEERPID` and `getpeereid` on macOS, `SO_PEERCRED` on Linux),
@@ -58,14 +58,14 @@
 //!   runs through [`serve_http`]: `tailscaled` isn't descended from an agent
 //!   pane so remote Tailscale calls pass (`server::owner_only` checks the
 //!   Tailscale login), while a local agent forging `tailscale-user-login` over
-//!   loopback is refused (r2-P3).
+//!   loopback is refused.
 //! - Descent is read from the process table (`ps`), at the moment of the
 //!   call. Detached processes, fresh panes started through `rex` or `hc`,
 //!   Herdr terminals (which report no pid), and tailnet calls from a
 //!   worker Mac remain outside this check (see `docs/security.md`).
 //!
-//! `worker::local::Peer` re-exports this one, so the agent's routes (M2-C,
-//! V15) read the same peer.
+//! `worker::local::Peer` re-exports this one, so the agent's routes read
+//! the same peer.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -162,7 +162,7 @@ impl Guarded {
 }
 
 /// Whether a request answers a permission prompt: `POST` to a docket's
-/// approve, deny or pick, or to an answer by binding (§9.2, M2-D).
+/// approve, deny or pick, or to an answer by binding.
 pub fn answers_a_prompt(method: &Method, path: &str) -> bool {
     if method != Method::POST {
         return false;
@@ -193,12 +193,12 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
 /// Whether a request acts on an owner-gated route:
 /// - `POST /api/v1/effects/{effect}/commands`
 /// - `POST /api/v1/lineages/{lineage}/commands`
-/// - `PUT` / `DELETE /api/v1/pools/{name}` (r3-5)
-/// - `POST /api/v1/workers/invites` (r3-5)
-/// - `POST /api/v1/workers/{worker}/commands` (r3-5)
+/// - `PUT` / `DELETE /api/v1/pools/{name}`
+/// - `POST /api/v1/workers/invites`
+/// - `POST /api/v1/workers/{worker}/commands`
 /// - `POST /api/v1/bindings/{binding}/deliveries` (typing into a remote
 ///   agent's pane, the fleet's `/send`) and
-///   `POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve` (r3-5)
+///   `POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve`
 /// - `POST /api/review/retry`
 ///
 /// `/api/review/post` is handled in `review_native_post` via caller classification
@@ -253,7 +253,7 @@ fn percent_decode_segment(s: &str) -> Option<String> {
 }
 
 /// If a request is `POST /api/messages/{n}/reply`, return message id `n` so
-/// `no_agent_answers` can guard replies to messages addressed to `me` (r2-P4).
+/// `no_agent_answers` can guard replies to messages addressed to `me`.
 pub fn message_reply_id(method: &Method, path: &str) -> Option<i64> {
     if method != Method::POST {
         return None;
@@ -266,7 +266,7 @@ pub fn message_reply_id(method: &Method, path: &str) -> Option<i64> {
 }
 
 /// Whether a request applies a call proposal on a docket:
-/// `POST /api/dockets/{id}/proposals/{n}` (r3-1).
+/// `POST /api/dockets/{id}/proposals/{n}`.
 pub fn applies_a_proposal(method: &Method, path: &str) -> bool {
     if method != Method::POST {
         return false;
@@ -692,11 +692,11 @@ pub const AGENT_ANSWER: &str = "An agent can't answer a permission prompt; you d
 pub const AGENT_SETTINGS: &str = "An agent can't change Settings; you do.";
 /// The words for an agent's effect or lineage command.
 pub const AGENT_OWNER_GATE: &str = "An agent can't do this; it's yours to do (GitHub effects, workspaces, and the fleet's workers, pools and deliveries).";
-/// The words for an agent answering a message addressed to the owner (r2-P4).
+/// The words for an agent answering a message addressed to the owner.
 pub const AGENT_OWNER_REPLY: &str = "An agent can't answer for you; you do.";
 /// The words for an agent calling hub setup or admin routes (#78).
 pub const AGENT_ADMIN: &str = "An agent can't change the hub's setup; you do.";
-/// The words when an agent caller has no live agent pane to attribute to (r3-4).
+/// The words when an agent caller has no live agent pane to attribute to.
 pub const AGENT_NEEDS_PANE: &str = "an agent's message needs its pane (REX_BLOCK or HC_TERMINAL_ID)";
 /// The words when an agent calls a memory write route with no live agent pane.
 pub const AGENT_MEMORY_NEEDS_PANE: &str = "an agent's memory needs its pane (REX_BLOCK or HC_TERMINAL_ID)";

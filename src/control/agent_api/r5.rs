@@ -1,12 +1,14 @@
-//! Review round 5 (spec/review-m2-c-r5.md) regression tests: S-A, S-B, S-C,
-//! S-D, and N1 through N6.
+//! Regression tests for the agent routes and the worker's local socket:
+//! path segments, who may post an exec report or a hook, an activation
+//! left unconsumed across a restart, a socket with no peer pid, and the
+//! bearer, activation and process checks beside them.
 
 use super::tests::{Pane, driver, raw};
 use super::*;
 use crate::worker::local::{forward_agent_target, parse_agent_segments};
 use crate::worker::remote::tests::{entries, pair, until_phase};
 
-/// r5-S-A: unit check of segment parsing and route rebuilding.
+/// A unit check of segment parsing and route rebuilding.
 #[test]
 fn r5_sa_agent_route_parser_rejects_traversal_and_rebuilds_known_routes() {
     for bad in [
@@ -37,7 +39,7 @@ fn r5_sa_agent_route_parser_rejects_traversal_and_rebuilds_known_routes() {
     assert_eq!(forward_agent_target("POST", &unknown, None), None);
 }
 
-/// r5-S-A (probe P1): dot segments (raw `..` and percent-encoded `%2e%2e`),
+/// Dot segments (raw `..` and percent-encoded `%2e%2e`),
 /// percent-encoded slashes, empty segments, and unknown `/agent/v1/*` paths
 /// are refused with 404 by the worker's proxy before any forward.
 #[tokio::test]
@@ -91,7 +93,7 @@ async fn r5_sa_proxy_refuses_path_traversal_and_unknown_routes() {
     assert!(out.contains("First"), "own brief still works: {out} {err}");
 }
 
-/// r5-S-B (probe P2): `/worker/local/v1/exec` requires the live registered
+/// `/worker/local/v1/exec` requires the live registered
 /// wrapper or a process under it. An outside caller posting `{ok:false}` is
 /// refused (403), the run stays Running, its own `wh` and hooks keep
 /// reaching the Studio, and the worker's local hub creates no stray docket.
@@ -130,9 +132,9 @@ async fn r5_sb_exec_refuses_outsider_and_never_falls_through_to_local_tracker() 
     assert!(b.hub.lock().store.docket_ids().unwrap().is_empty(), "mbp's own hub must have no stray dockets");
 }
 
-/// r5-S-B: while a remote launch holds a block in the partition (even after
+/// While a remote launch holds a block in the partition (even after
 /// `exec: Failed`), `/agent/v1/hook` refuses (403) instead of falling through
-/// to the local tracker; and per r6-1, a descendant in the pane cannot forge
+/// to the local tracker; and a descendant in the pane cannot forge
 /// `/worker/local/v1/exec { ok: false }` after admission (403). Real wrapper
 /// exec failure is covered in `r6::r6_1_real_wrapper_exec_failure_ends_remote_attempt_once_gone`.
 #[tokio::test]
@@ -164,7 +166,7 @@ async fn r5_sb_remote_exec_failure_ends_attempt_on_control_plane_and_held_block_
     assert!(b.hub.lock().store.docket_ids().unwrap().is_empty(), "held remote block must never create a local docket");
 
     // Restore Started and confirm a descendant in the pane cannot spoof
-    // post-admission /exec { ok: false } (r6-1).
+    // post-admission /exec { ok: false } (see `r6`).
     b.w.tx(|t| t.set_exec(l.binding, &crate::execution::journal::ExecReport::Started)).unwrap();
     let exec_fail = format!(
         "curl -s -w '\\n%{{http_code}}' --unix-socket \"$WH_SOCKET\" -H 'Content-Type: application/json' -d '{}' http://localhost/worker/local/v1/exec",
@@ -176,8 +178,8 @@ async fn r5_sb_remote_exec_failure_ends_attempt_on_control_plane_and_held_block_
     assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Running);
 }
 
-/// r5-S-C: an activation received in boot 1 and never consumed before a
-/// restart is voided `ActivationExpired` on boot 2 (§8.6 step 1). The
+/// An activation received in boot 1 and never consumed before a
+/// restart is voided `ActivationExpired` on boot 2, at the worker's boot. The
 /// control plane must requeue the run (R4) and place attempt 2 without
 /// dropping its docket or writing `run ended`.
 #[tokio::test]
@@ -280,7 +282,7 @@ async fn r5_sc_unconsumed_activation_at_restart_requeues_to_attempt_2() {
     assert!(has_offer_2, "Offer for attempt 2 must be in outbox");
 }
 
-/// r5-S-D (probes P3, P4): with `OnSocket` set and no peer pid (`Peer { pid: None }`
+/// With `OnSocket` set and no peer pid (`Peer { pid: None }`
 /// or missing `ConnectInfo`), `/register`, `/activate`, and `/exec` fail
 /// closed with 403 instead of skipping the pid check.
 #[tokio::test]
@@ -316,7 +318,7 @@ async fn r5_sd_wrapper_routes_fail_closed_on_socket_without_peer_pid() {
     }
 }
 
-/// r5-N1: constant-time bearer comparison.
+/// Constant-time bearer comparison.
 #[test]
 fn r5_n1_constant_time_bearer_eq() {
     use crate::worker::local::ct_eq;
@@ -326,12 +328,12 @@ fn r5_n1_constant_time_bearer_eq() {
     assert!(ct_eq(b"", b""));
 }
 
-/// r5-N2 (probe P5, with populated mirror and partition): production socket
+/// With a populated mirror and partition: production socket
 /// composition `with_agents(server::router ⊕ local::router)` + `OnSocket`
 /// served by `peer::serve`. From a remote run's pane with its pid in the
 /// mirror and its block held in the worker's partition, `/agent/v1/brief`
 /// works (200), while prompt answers and Settings writes are refused (403)
-/// by M3-F; from outside the pane, `/agent/v1/brief` is refused (403) by
+/// by the control plane; from outside the pane, `/agent/v1/brief` is refused (403) by
 /// the worker.
 #[tokio::test]
 async fn r5_n2_production_socket_composition_blocks_agent_answers_and_settings() {
@@ -377,7 +379,7 @@ async fn r5_n2_production_socket_composition_blocks_agent_answers_and_settings()
     assert_eq!(code, "200", "agent brief works: {out} {err}");
     assert!(out.contains("First"), "brief is the run's: {out}");
 
-    // Prompt answers and Settings writes from the remote pane are refused 403 by M3-F.
+    // Prompt answers and Settings writes from the remote pane are refused 403 by the control plane.
     for (path, want_msg) in [
         ("/api/dockets/D-1/approve", crate::peer::AGENT_ANSWER),
         ("/api/settings", crate::peer::AGENT_SETTINGS),
@@ -386,7 +388,7 @@ async fn r5_n2_production_socket_composition_blocks_agent_answers_and_settings()
         let (_, out, err) = p.sh(&curl("POST", path)).await;
         let code = out.lines().last().unwrap_or_default().trim();
         assert_eq!(code, "403", "{path} from remote agent pane must be 403: {out} {err}");
-        assert!(out.contains(want_msg.trim_end_matches('.')), "{path} must name M3-F reason: {out}");
+        assert!(out.contains(want_msg.trim_end_matches('.')), "{path} must name the control plane's reason: {out}");
     }
 
     // Outside the pane, `/agent/v1/brief` with the run's token is refused 403 by the worker.
@@ -396,7 +398,7 @@ async fn r5_n2_production_socket_composition_blocks_agent_answers_and_settings()
     t.abort();
 }
 
-/// r5-N3: calling `/activate` again on an already-consumed activation skips
+/// Calling `/activate` again on an already-consumed activation skips
 /// re-claiming the token while the worker's claim is still fresh, instead
 /// of hitting the control plane on every call.
 #[tokio::test]
@@ -428,7 +430,7 @@ async fn r5_n3_consumed_activate_skips_reclaim_while_fresh() {
     assert_eq!(after, before, "already-consumed activate must skip re-claiming while fresh");
 }
 
-/// r5-N4: when the mirror shows a pane with `pid: None` and a foreground
+/// When the mirror shows a pane with `pid: None` and a foreground
 /// process name (`zsh`) that does not match the registered pid's `ps comm`,
 /// `launch_of` must refuse (403) instead of trusting the pid alone.
 #[tokio::test]
@@ -521,7 +523,7 @@ async fn r5_n4_launch_of_checks_process_name_when_mirror_pid_is_none() {
     assert_eq!(st, 403, "mismatched mirror process name with pid: None must be refused 403");
 }
 
-/// r5-N5: `may_register` accepts the caller's own pid or its direct parent,
+/// `may_register` accepts the caller's own pid or its direct parent,
 /// never a grandparent or higher ancestor.
 #[test]
 fn r5_n5_may_register_allows_direct_parent_only() {
@@ -534,7 +536,7 @@ fn r5_n5_may_register_allows_direct_parent_only() {
     assert!(!may_register(&t, 25, 1), "init must be refused");
 }
 
-/// r5-N6: the stand-in `driver` script must exit promptly once its fake-rex
+/// The stand-in `driver` script must exit promptly once its fake-rex
 /// world file is removed, never leaking `sh` loops polling deleted temp dirs.
 #[tokio::test]
 async fn r5_n6_driver_loop_exits_when_world_is_removed() {

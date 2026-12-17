@@ -47,7 +47,7 @@ impl Stored {
 
 /// How an entry is known.
 pub fn mark(entry: &Entry) -> &'static str {
-    // What rests on a worker's report, not on what this hub saw (§6.2, Q3):
+    // What rests on a worker's report, not on what this hub saw:
     // a remote run's observed end, its checks.
     if entry.data.get("reported_by").is_some_and(|r| !r.is_null()) {
         return "said";

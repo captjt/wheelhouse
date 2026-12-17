@@ -1,6 +1,6 @@
-//! T16's CLI part (§23.1, §29.2's M3-F row): the real `wh` binary against
+//! T16's CLI part: the real `wh` binary against
 //! a hub's own router on a scratch socket, each command's `--json` and its
-//! exit code (§9.5: 0 done, 2 refused, 3 uncertain). Every child runs with
+//! exit code (0 done, 2 refused, 3 uncertain). Every child runs with
 //! its own `WH_STATE`, `WH_SOCKET` and `HOME`, and no HTTP listener: never
 //! this Mac's hub or state.
 
@@ -166,9 +166,9 @@ async fn every_command_answers_json_with_its_exit_code() {
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_state")), "{v}");
 }
 
-/// `wh store restore` and `wh store rotate` with the hub stopped (§21.5,
-/// §23.1): a backup put in place, the old store kept beside it and named,
-/// a new feed epoch and a raised authority; then a rotation in place.
+/// `wh store restore` and `wh store rotate` with the hub stopped: a backup
+/// put in place, the old store kept beside it and named, a new feed epoch
+/// and a raised authority; then a rotation in place.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_store_is_restored_and_rotated_with_the_hub_stopped() {
     let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-t16s-{}", crate::control::store::new_id().short())));
@@ -209,9 +209,9 @@ async fn the_store_is_restored_and_rotated_with_the_hub_stopped() {
     assert_eq!(meta(&db, crate::control::store::META_CHANGES_EPOCH).as_deref(), r["epoch"].as_str());
 }
 
-/// T16 (§28.4, §29.4 M4-G row): `wh effect` (ls, show, authorize, deny, retry,
+/// T16: `wh effect` (ls, show, authorize, deny, retry,
 /// resolve, lookup), managed-pane and run-token refusal on `authorize`, and
-/// `RunState.results` on `wh run show`, with complete JSON and §9.5 exit codes.
+/// `RunState.results` on `wh run show`, with complete JSON and the CLI's exit codes.
 #[tokio::test(flavor = "multi_thread")]
 async fn m4_effects_cli_json_exit_codes_pane_refusal_and_run_results() {
     use crate::control::effects::{Proposal, propose};
@@ -304,7 +304,7 @@ async fn m4_effects_cli_json_exit_codes_pane_refusal_and_run_results() {
     assert_eq!(code, 0);
     assert!(txt.as_str().unwrap_or("").contains("result draft v1 (attempt 1, marker READY_TO_POST · 1 file"), "{txt}");
 
-    // `wh effect ls` with filters and truthful JSON pagination (r1-N5).
+    // `wh effect ls` with filters and truthful JSON pagination.
     let (code, v) = wh(&s, &["effect", "ls", "--docket", &docket, "--json"]).await;
     assert_eq!((code, v["effects"].as_array().map(Vec::len), v["next"].is_null()), (0, Some(5), true), "{v}");
     let (code, p1) = wh(&s, &["effect", "ls", "--docket", &docket, "--limit", "2", "--json"]).await;
@@ -324,7 +324,7 @@ async fn m4_effects_cli_json_exit_codes_pane_refusal_and_run_results() {
     let (code, v) = wh(&s, &["effect", "show", "deadbeef", "--json"]).await;
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("not_found")), "{v}");
 
-    // §29.4 M4-G & r1-S2: `wh effect authorize` from an agent pane or run token is refused (403 -> exit 2),
+    // `wh effect authorize` from an agent pane or run token is refused (403 -> exit 2),
     // while the owner's plain shell in a Rex pane succeeds.
     {
         let mut c = shared.lock();
@@ -340,7 +340,7 @@ async fn m4_effects_cli_json_exit_codes_pane_refusal_and_run_results() {
     let (code, v) = wh_env(&s, &["effect", "authorize", &e_auth.short(), "--json"], &[("WH_RUN_TOKEN_FILE", tok_file.to_str().unwrap())]).await;
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("forbidden")), "run token must be refused: {v}");
 
-    // `wh effect authorize` by the owner from a plain Rex pane succeeds (r1-S2).
+    // `wh effect authorize` by the owner from a plain Rex pane succeeds.
     let (code, v) = wh_env(&s, &["effect", "authorize", &e_auth.short(), "--json"], &[("REX_BLOCK", "block:owner-shell")]).await;
     assert_eq!((code, v["state"].as_str(), v["basis"]["kind"].as_str()), (0, Some("authorized"), Some("approval")), "{v}");
 
@@ -373,9 +373,9 @@ async fn m4_effects_cli_json_exit_codes_pane_refusal_and_run_results() {
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_state")), "{v}");
 }
 
-/// T16 (§26.5, §28.4, §29.4 M4-G row): `wh lineage` (show, preview, move,
+/// T16: `wh lineage` (show, preview, move,
 /// move with `--accept-loss`, and `restore --from-branch` against a local bare
-/// repo), with complete JSON and §9.5 exit codes.
+/// repo), with complete JSON and the CLI's exit codes.
 #[tokio::test(flavor = "multi_thread")]
 async fn m4_lineages_cli_show_preview_move_accept_loss_and_restore() {
     use crate::execution::ids::{AttemptRef, Digest, GitOid, RunId, WorkerId};
@@ -534,7 +534,7 @@ async fn m4_lineages_cli_show_preview_move_accept_loss_and_restore() {
     // `wh lineage move` on loss lineage without `--accept-loss` -> exit 2 `invalid_state`.
     let (code, v) = wh(&s, &["lineage", "move", "build:D-1-loss", "--reason", "move anyway", "--json"]).await;
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_state")), "{v}");
-    // r1-N4: `--accept-loss` without a tty requires `--yes` (refused exit 2).
+    // `--accept-loss` without a tty requires `--yes` (refused exit 2).
     let (code, v) = wh(&s, &["lineage", "move", "build:D-1-loss", "--accept-loss", "--reason", "accept lost attempt", "--json"]).await;
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_spec")), "non-tty --accept-loss without --yes must fail: {v}");
     assert!(v["error"]["message"].as_str().unwrap_or("").contains("--yes"), "error must mention --yes: {v}");
@@ -542,7 +542,7 @@ async fn m4_lineages_cli_show_preview_move_accept_loss_and_restore() {
     let (code, v) = wh(&s, &["lineage", "move", "build:D-1-loss", "--accept-loss", "--yes", "--reason", "accept lost attempt", "--json"]).await;
     assert_eq!((code, v["state"].as_str(), v["generation"].as_u64()), (0, Some("moving"), Some(2)), "{v}");
 
-    // r1-N4: `wh lineage restore --from-branch` without a tty requires `--yes` (refused exit 2).
+    // `wh lineage restore --from-branch` without a tty requires `--yes` (refused exit 2).
     let (code, v) = wh(&s, &["lineage", "restore", "build:D-1-branch", "--from-branch", "--reason", "dead mac", "--json"]).await;
     assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_spec")), "non-tty restore without --yes must fail: {v}");
     assert!(v["error"]["message"].as_str().unwrap_or("").contains("--yes"), "error must mention --yes: {v}");

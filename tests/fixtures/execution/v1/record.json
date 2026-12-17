@@ -1,5 +1,5 @@
 {
-  "about": "Every run milestone's entry shape (§6.2), as full record Entry objects. `entries` is one docket (D-57, M1) in record order: folding it with fold v6 must give the same DocketState as folding it with the run fields (`run`, `attempt`, `binding`, `generation`, `worker`) removed and the `observed run` entries dropped, except for the counts those entries move (updated_at, head, entries). The shapes, not the story, are what's pinned.",
+  "about": "Every run milestone's entry shape, as full record Entry objects. `entries` is one docket (D-57, M1) in record order: folding it with fold v6 must give the same DocketState as folding it with the run fields (`run`, `attempt`, `binding`, `generation`, `worker`) removed and the `observed run` entries dropped, except for the counts those entries move (updated_at, head, entries). The shapes, not the story, are what's pinned.",
   "entries": [
     {
       "v": 1,

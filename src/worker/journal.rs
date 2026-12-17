@@ -1,16 +1,15 @@
-//! The worker journal (docs/fleet-v2.md §5.3): one worker's reservations,
+//! The worker journal: one worker's reservations,
 //! launches, activations, deliveries and event outbox, in its own database
 //! (`<WH_STATE>/worker/journal.db`, mode 0600, WAL), even for the embedded
 //! worker. Also the worker's identity: its key (`worker/worker.seed`) and ID.
 //!
 //! Each operation here is one SQLite statement or one transaction
 //! ([`Journal::tx`]). The worker holds the journal's lock only around these
-//! calls, never while it waits on Rex or takes the hub's lock (§5.4).
+//! calls, never while it waits on Rex or takes the hub's lock.
 //!
-//! One column beyond §5.3: `wj_activations.activate`, the Activate's exact
-//! bytes, so a consumed activation's `Launch` survives a worker restart and
-//! the same registered wrapper gets it again (§8.3). §5.3's DDL has no other
-//! place to keep it; the report names this for the lead.
+//! `wj_activations.activate` keeps the Activate's exact bytes, so a
+//! consumed activation's `Launch` survives a worker restart and the same
+//! registered wrapper gets it again.
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -41,7 +40,7 @@ CREATE TABLE IF NOT EXISTS wj_fences (
   run_id TEXT NOT NULL,
   n INTEGER NOT NULL,
   at TEXT NOT NULL,
-  close_pane INTEGER NOT NULL DEFAULT 0,   -- its cancel asked to close the pane: re-driven until it's gone (V13a)
+  close_pane INTEGER NOT NULL DEFAULT 0,   -- its cancel asked to close the pane: re-driven until it's gone
   PRIMARY KEY (control, run_id, n)
 );
 CREATE TABLE IF NOT EXISTS wj_reservations (
@@ -79,7 +78,7 @@ CREATE TABLE IF NOT EXISTS wj_launches (
   void INTEGER NOT NULL DEFAULT 0,
   void_reason TEXT,
   voided_at TEXT,
-  label TEXT,                              -- the pane's name in its session (session_label/label), for the sweep to find it by (review m1-d1 r2, R2-4)
+  label TEXT,                              -- the pane's name in its session (session_label/label), for the sweep to find it by
   PRIMARY KEY (binding_id, spawn)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS wj_launches_pane ON wj_launches(block) WHERE block IS NOT NULL AND void = 0;
@@ -240,17 +239,17 @@ pub struct Launch {
     pub registered: Option<WrapperRegistration>,
     pub void: Option<LaunchVoid>,
     pub activation: Option<Activation>,
-    /// A Cancel fenced its attempt (`wj_fences`, S4).
+    /// A Cancel fenced its attempt (`wj_fences`).
     pub fenced: bool,
-    /// Its pane's name in its session, `session_label/label` (R2-4).
+    /// Its pane's name in its session, `session_label/label`.
     pub label: Option<String>,
-    /// Its fence's cancel asked to close the pane (V13a).
+    /// Its fence's cancel asked to close the pane.
     pub close_fenced: bool,
 }
 
 impl Launch {
     /// The pane: the create's, else the registered wrapper's (a registration
-    /// proves the creation, §8.3 step 2).
+    /// proves the creation).
     pub fn block(&self) -> Option<&str> {
         match &self.create {
             CreateOutcome::Created { block, .. } => Some(block),
@@ -269,21 +268,21 @@ impl Launch {
         self.activation.as_ref().is_some_and(|a| a.consumed_at.is_some())
     }
 
-    /// The agent ran: its exec was admitted (`exec: started`, N1). A
+    /// The agent ran: its exec was admitted (`exec: started`). A
     /// consumed activation alone isn't that: the wrapper may hold its
     /// Launch with its admission still to come.
     pub fn ran(&self) -> bool {
         matches!(self.activation.as_ref().and_then(|a| a.exec.as_ref()), Some(ExecReport::Started))
     }
 
-    /// Whether a post-admission exec failure was journaled (`ExecReport::Failed`,
-    /// N10, r6-2): the attempt already admitted `Started` on the control plane,
+    /// Whether a post-admission exec failure was journaled (`ExecReport::Failed`):
+    /// the attempt already admitted `Started` on the control plane,
     /// so a remote worker settles it to `Failed/ExecFailed` once its process is gone.
     pub fn exec_failed(&self) -> bool {
         matches!(self.activation.as_ref().and_then(|a| a.exec.as_ref()), Some(ExecReport::Failed { .. }))
     }
 
-    /// §3.11's view, for the inventory and `wh worker status`.
+    /// The launch's view, for the inventory and `wh worker status`.
     pub fn view(&self) -> JournalLaunch {
         JournalLaunch {
             attempt: self.attempt,
@@ -347,12 +346,12 @@ impl Journal {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         conn.execute_batch(DDL).context("making the worker journal's tables")?;
-        // A journal from before the launch's label (review m1-d1 r2): add it.
+        // A journal from before the launch's label: add it.
         let labeled: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('wj_launches') WHERE name = 'label')", [], |r| r.get(0))?;
         if !labeled {
             conn.execute_batch("ALTER TABLE wj_launches ADD COLUMN label TEXT").context("adding the launch's label")?;
         }
-        // A journal from before deliveries were per control plane (M2-D r1):
+        // A journal from before deliveries were per control plane:
         // its rows keep their control plane, now part of the key.
         let per_control: bool = conn.query_row("SELECT pk > 0 FROM pragma_table_info('wj_deliveries') WHERE name = 'control'", [], |r| r.get(0))?;
         if !per_control {
@@ -367,7 +366,7 @@ impl Journal {
             )
             .context("keying deliveries by their control plane")?;
         }
-        // A journal from before a fence kept its close (V13a): add it.
+        // A journal from before a fence kept its close: add it.
         let closes: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('wj_fences') WHERE name = 'close_pane')", [], |r| r.get(0))?;
         if !closes {
             conn.execute_batch("ALTER TABLE wj_fences ADD COLUMN close_pane INTEGER NOT NULL DEFAULT 0").context("adding the fence's close")?;
@@ -393,7 +392,7 @@ impl Journal {
     }
 
     /// A new key for the worker, in place of `worker.seed` (written beside
-    /// it, then renamed over it, 0600): `wh worker leave --new-key` (N8).
+    /// it, then renamed over it, 0600): `wh worker leave --new-key`.
     pub fn new_key(&mut self) -> Result<Key> {
         let dir = self.path.parent().ok_or_else(|| anyhow!("the journal has no folder"))?;
         let (path, tmp) = (dir.join("worker.seed"), dir.join("worker.seed.new"));
@@ -425,7 +424,7 @@ impl Journal {
         Ok(self.conn.execute("DELETE FROM wj_meta WHERE substr(k, 1, length(?1)) = ?1", [prefix])?)
     }
 
-    /// A rotation (V14c): `control`'s commands and principal stream of the
+    /// A rotation: `control`'s commands and principal stream of the
     /// enrollment before are kept apart under `<control>#<enrollment>`, so
     /// the new enrollment's start at cmd_seq 1 and principal seq 1. Attempt
     /// streams go on.
@@ -433,7 +432,7 @@ impl Journal {
         self.tx(|t| t.retire(control, enrollment))
     }
 
-    /// A new boot: its ID in `wj_meta` (§8.6 step 1).
+    /// A new boot: its ID in `wj_meta`.
     pub fn begin_boot(&mut self) -> Result<BootId> {
         let boot = BootId(random_id());
         self.set_meta("boot_id", &boot.hex())?;
@@ -457,7 +456,7 @@ impl Journal {
     }
 
     /// Every event not acked yet for `control`, in lane order, each
-    /// stream's events contiguous by `seq` (§10.5, §10.8).
+    /// stream's events contiguous by `seq`.
     pub fn unacked(&self, control: ControlId) -> Result<Vec<WireEvent>> {
         let mut st = self.conn.prepare("SELECT stream, seq, event_id, lane, digest, bytes FROM wj_events WHERE control = ?1 AND acked = 0 ORDER BY stream, seq")?;
         let rows = st.query_map([control.hex()], |r| {
@@ -491,8 +490,8 @@ impl Journal {
         Ok(out)
     }
 
-    /// Mark everything up to each cursor acked, and drop its bytes (§10.5:
-    /// only after the ack is committed here).
+    /// Mark everything up to each cursor acked, and drop its bytes (only
+    /// after the ack is committed here).
     pub fn ack(&mut self, control: ControlId, acks: &[StreamCursor]) -> Result<()> {
         self.tx(|t| {
             for a in acks {
@@ -544,7 +543,7 @@ fn load_key(path: &Path) -> Result<Key> {
     }
 }
 
-/// One row of `wj_results` (§26.6, M4r1-S16): durable result version tracking
+/// One row of `wj_results`: durable result version tracking
 /// so a version number never changes content across a worker crash/restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultRecord {
@@ -657,7 +656,7 @@ fn reservation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Reservation
 
 const RESERVATION_COLS: &str = "offer_id, control, run_id, n, slots, workspace_key, boot_id, lease_until_mono_ms, state";
 
-/// What consuming an activation came to (§8.3 step 4, C4).
+/// What consuming an activation came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Consumed {
     /// Consumed now: its Launch may go to the wrapper.
@@ -666,11 +665,11 @@ pub enum Consumed {
     Already,
     /// No launch, or no activation for it yet.
     Missing,
-    /// The launch is void (V6).
+    /// The launch is void.
     Void,
-    /// A Cancel fenced the attempt (S4).
+    /// A Cancel fenced the attempt.
     Fenced,
-    /// Received in another boot, never consumed: void (§8.6 step 1).
+    /// Received in another boot, never consumed: void.
     OtherBoot,
     /// Past its deadline on this boot's monotonic clock.
     Expired,
@@ -687,7 +686,7 @@ pub enum NotReserved {
 
 impl Tx<'_> {
     /// `Journal::retire` inside a transaction of the caller's (a rotation
-    /// raises its pin in the same one, M3-E review r1 S1).
+    /// raises its pin in the same one).
     pub fn retire(&self, control: ControlId, enrollment: u32) -> Result<()> {
         let old = format!("{control}#{enrollment}");
         self.tx.execute("UPDATE wj_commands SET control = ?2 WHERE control = ?1", params![control.hex(), old])?;
@@ -711,7 +710,7 @@ impl Tx<'_> {
         Ok(self.tx.execute("DELETE FROM wj_meta WHERE substr(k, 1, length(?1)) = ?1", [prefix])?)
     }
 
-    // ---- commands and fences (§10.5, S4) ----
+    // ---- commands and fences ----
 
     /// The disposition a command got the first time, if it was seen.
     pub fn command(&self, control: ControlId, command: &WireCommand) -> Result<Option<String>> {
@@ -722,8 +721,8 @@ impl Tx<'_> {
     }
 
     /// A command journaled under one of `control`'s retired enrollments
-    /// (`<control>#<n>`, V14c), by its ID: its disposition. A rotation
-    /// moves a live command to the new enrollment with its ID kept (§19.4),
+    /// (`<control>#<n>`), by its ID: its disposition. A rotation
+    /// moves a live command to the new enrollment with its ID kept,
     /// and it's applied at most once.
     pub fn retired_command(&self, control: ControlId, command: &WireCommand) -> Result<Option<String>> {
         Ok(self
@@ -753,7 +752,7 @@ impl Tx<'_> {
     }
 
     /// `fence`, keeping whether its cancel asked to close the pane: once
-    /// any one did, it's closed (V13a).
+    /// any one did, it's closed.
     pub fn fence_with(&self, control: ControlId, attempt: AttemptRef, close_pane: bool) -> Result<()> {
         self.tx.execute(
             "INSERT INTO wj_fences (control, run_id, n, at, close_pane) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -771,7 +770,7 @@ impl Tx<'_> {
             .is_some())
     }
 
-    // ---- reservations (§5.4 #3a) ----
+    // ---- reservations ----
 
     /// Insert a held reservation. The `wj_lock` index is the workspace lock.
     pub fn reserve(&self, r: &Reservation) -> Result<std::result::Result<(), NotReserved>> {
@@ -802,7 +801,7 @@ impl Tx<'_> {
         }
     }
 
-    /// Slots held now across every control plane (S9): the reservations
+    /// Slots held now across every control plane: the reservations
     /// held, preparing or launched, whichever link took them.
     pub fn slots_held(&self) -> Result<u64> {
         Ok(self.tx.query_row("SELECT COALESCE(SUM(slots), 0) FROM wj_reservations WHERE state IN ('held', 'preparing', 'launched')", [], |r| r.get::<_, i64>(0))?.max(0) as u64)
@@ -836,7 +835,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    // ---- launches (§8.3 step 1) ----
+    // ---- launches ----
 
     /// The launch intent, committed before the runtime call.
     #[allow(clippy::too_many_arguments)]
@@ -883,7 +882,7 @@ impl Tx<'_> {
 
     /// Record the wrapper that proved its pane. Only the first: a launch
     /// registered by another pane or pid keeps it, and this says false
-    /// (C6). The same wrapper again is true, and changes nothing.
+    /// The same wrapper again is true, and changes nothing.
     pub fn set_registered(&self, binding: BindingId, spawn: u32, reg: &WrapperRegistration) -> Result<bool> {
         let n = self.tx.execute(
             "UPDATE wj_launches SET registered_block = ?3, registered_pid = ?4, registered_at = COALESCE(registered_at, ?5) \
@@ -893,8 +892,8 @@ impl Tx<'_> {
         Ok(n == 1)
     }
 
-    /// V6: fence a launch. Refused (false) when its binding's activation was
-    /// consumed: that one takes §8.6's NotAdmitted rows instead. A launch
+    /// Fence a launch. Refused (false) when its binding's activation was
+    /// consumed: that one takes the NotAdmitted path instead. A launch
     /// already void stays as it was (false).
     pub fn void_launch(&self, binding: BindingId, spawn: u32, reason: ReasonCode) -> Result<bool> {
         let consumed: bool =
@@ -941,7 +940,7 @@ impl Tx<'_> {
         self.launches_where("1", [])
     }
 
-    // ---- activations (§8.3 step 4, V6) ----
+    // ---- activations ----
 
     /// An Activate received: journaled before anything waits on it.
     pub fn put_activation(&self, control: ControlId, a: &Activate, boot: BootId, deadline_mono_ms: u64) -> Result<()> {
@@ -952,15 +951,15 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Consume a binding's activation, unless its launch is void (V6): the
+    /// Consume a binding's activation, unless its launch is void: the
     /// fence and the consume can't both win. True when it's consumed now.
     pub fn consume(&self, binding: BindingId, spawn: u32) -> Result<bool> {
         Ok(self.consume_at(binding, spawn, None)? == Consumed::Now)
     }
 
     /// Consume a binding's activation, checking in this one transaction
-    /// everything that refuses it (C4): a void launch (V6), a Cancel's fence
-    /// (S4), and, given this boot and its monotonic now, an activation from
+    /// everything that refuses it: a void launch, a Cancel's fence,
+    /// and, given this boot and its monotonic now, an activation from
     /// another boot or past its deadline. A consumed one stays consumed:
     /// its Launch goes again to the same wrapper, unless it's fenced since.
     pub fn consume_at(&self, binding: BindingId, spawn: u32, at: Option<(BootId, u64)>) -> Result<Consumed> {
@@ -1012,10 +1011,10 @@ impl Tx<'_> {
         Ok(())
     }
 
-    // ---- deliveries (§8.5) ----
+    // ---- deliveries ----
 
     /// A delivery's intent, before typing. False when `control` used the ID
-    /// before; another control plane's IDs are its own (M2-D r1).
+    /// before; another control plane's IDs are its own.
     pub fn put_delivery(&self, control: ControlId, d: crate::execution::ids::DeliveryId, binding: BindingId, generation: BindingGen) -> Result<bool> {
         let n = self.tx.execute(
             "INSERT OR IGNORE INTO wj_deliveries (control, delivery_id, binding_id, generation, intent_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1037,7 +1036,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// §8.6 step 4: deliveries with intent and no disposition are uncertain
+    /// At boot, deliveries with intent and no disposition are uncertain
     /// now. Each one's control plane, ID and binding, so it can be told.
     pub fn settle_deliveries(&self) -> Result<Vec<(ControlId, crate::execution::ids::DeliveryId, BindingId, DeliveryDisposition)>> {
         let rows: Vec<(String, String, String)> = {
@@ -1054,7 +1053,7 @@ impl Tx<'_> {
         Ok(out)
     }
 
-    // ---- the event outbox (§10.5) ----
+    // ---- the event outbox ----
 
     /// The seq the stream's next event gets.
     pub fn next_seq(&self, control: ControlId, stream: &Stream) -> Result<u64> {
@@ -1071,7 +1070,7 @@ impl Tx<'_> {
             as u64)
     }
 
-    /// How many events wait for `control`'s ack: the outbox's fill (§10.8's backpressure).
+    /// How many events wait for `control`'s ack: the outbox's fill, for backpressure.
     pub fn unacked_count(&self, control: ControlId) -> Result<u64> {
         Ok(self.tx.query_row("SELECT count(*) FROM wj_events WHERE control = ?1 AND acked = 0", [control.hex()], |r| r.get::<_, i64>(0))? as u64)
     }
@@ -1095,7 +1094,7 @@ impl Tx<'_> {
         Ok(WireEvent { stream: stream.clone(), seq: next as u64, event, lane, digest, bytes })
     }
 
-    // ---- results (`wj_results`, §26.6, M4r1-S16) ----
+    // ---- results (`wj_results`) ----
 
     /// Every journaled version of result `name` for `(control, attempt)`, in version order.
     pub fn result_versions(&self, control: ControlId, attempt: AttemptRef, name: &str) -> Result<Vec<ResultRecord>> {
@@ -1106,7 +1105,7 @@ impl Tx<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Record or look up a result snapshot by sequence (§26.6, r1-Nit):
+    /// Record or look up a result snapshot by sequence:
     /// - If the latest recorded version for `(control, attempt, name)` already
     ///   has `digest`, returns `(latest_version, already_sent)` so unchanged
     ///   content keeps its version across polls and restarts.
@@ -1198,7 +1197,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
-    /// §5.3: one live writer per mutable workspace (`wj_lock`); a folder
+    /// One live writer per mutable workspace (`wj_lock`); a folder
     /// isn't locked; a released reservation frees its workspace.
     #[test]
     fn the_workspace_lock_takes_one_live_writer() {
@@ -1243,7 +1242,7 @@ mod tests {
         assert!(j.written(c).unwrap().is_empty());
     }
 
-    /// §10.5: each stream's seq from 1 with no gaps, exact bytes and their
+    /// Each stream's seq from 1 with no gaps, exact bytes and their
     /// digest, resent until acked, then dropped; streams contiguous; lanes
     /// in order.
     #[test]
@@ -1279,7 +1278,7 @@ mod tests {
         assert_eq!(e.seq, 3);
     }
 
-    /// §10.5: `ack_commands` is the highest contiguous cmd_seq journaled.
+    /// `ack_commands` is the highest contiguous cmd_seq journaled.
     #[test]
     fn commands_acked_stops_at_a_gap() {
         let dir = temp_dir("cmds");
@@ -1305,7 +1304,7 @@ mod tests {
         assert_eq!(j.read(|t| t.command(c, &cmd(3))).unwrap(), None);
     }
 
-    /// V6: a fence and a consume can't both win, and a consumed activation
+    /// A fence and a consume can't both win, and a consumed activation
     /// is never voided.
     #[test]
     fn the_launch_fence_and_the_consume_exclude_each_other() {
@@ -1358,7 +1357,7 @@ mod tests {
         }
     }
 
-    /// C4: the consume reports what refused it, checked in its own
+    /// The consume reports what refused it, checked in its own
     /// transaction: a fence, a void launch, another boot, a passed deadline.
     #[test]
     fn the_consume_says_what_refused_it() {
@@ -1406,7 +1405,7 @@ mod tests {
         assert!(j.read(|t| t.launch(b, 1)).unwrap().unwrap().fenced, "the launch shows its fence");
     }
 
-    /// C6: a second registrant is refused; the same wrapper again isn't.
+    /// A second registrant is refused; the same wrapper again isn't.
     #[test]
     fn a_second_registrant_is_refused() {
         let dir = temp_dir("register");

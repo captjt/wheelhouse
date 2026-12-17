@@ -1,7 +1,6 @@
 //! What the owner API and the change feed serve for a worker, a provider and
-//! a pool (docs/fleet-v2.md §23.2, §19.6). The types live here and their
-//! builders in `control::views` (M3r1-B4), so the feed (M3-D) and the owner
-//! routes (M3-F) serve the same objects.
+//! a pool. The types live here and their builders in `control::views`, so
+//! the feed and the owner routes serve the same objects.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -14,17 +13,17 @@ use super::wire::{CapacityNow, Coverage, PoolOffer};
 use super::worker::{Capabilities, Grant, ProviderKind, WorkerKind, WorkerState};
 use super::workspace::Excluded;
 
-/// A worker, complete: every field present, `null` when unknown (§23.2).
+/// A worker, complete: every field present, `null` when unknown.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerView {
     pub worker: WorkerId,
     pub label: String,
     pub kind: WorkerKind,
     pub state: WorkerState,
-    pub enrollment: EnrollmentGen, // M2-A added it
-    pub revision: u64,             // §18.12
+    pub enrollment: EnrollmentGen,
+    pub revision: u64,
     pub observation: Observation,
-    pub capacity: Option<CapacityNow>, // its last report; none before its first since this control plane booted (M3r1-S6, r2-A5); slots_free is the control plane's (§18.7)
+    pub capacity: Option<CapacityNow>, // its last report; none before its first since this control plane booted; slots_free is the control plane's
     pub charged: u32,                  // allocations on slot:<worker>
     pub slots: Option<u32>,            // effective; none: unlimited
     pub capabilities: Option<Capabilities>, // in full (M2 sent a summary)
@@ -33,7 +32,7 @@ pub struct WorkerView {
     pub runtimes: Vec<RuntimeView>,        // per RuntimeCap: instance, boot, backend, coverage, quarantined
     pub link: Option<LinkView>,            // none for the embedded worker
     pub attempts: Vec<AttemptBrief>,       // live and held: {attempt, alias, phase, observation, held}
-    pub quarantine_reason: Option<String>, // why, when state is quarantined (r2 notes): "duplicate Rex mini (host_id …)", "cloned key"
+    pub quarantine_reason: Option<String>, // why, when state is quarantined: "duplicate Rex mini (host_id …)", "cloned key"
     pub last_seen_at: Option<String>,
 }
 
@@ -47,7 +46,7 @@ pub struct RuntimeView {
     pub quarantined: bool,
 }
 
-/// A remote worker's link: M2-A's `worker_api::Links`, through `LinkSource`.
+/// A remote worker's link: `worker_api::Links`, through `LinkSource`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LinkView {
     pub connection: ConnectionGen,
@@ -55,7 +54,7 @@ pub struct LinkView {
     pub minor: u16,
     pub features: BTreeSet<String>,
     pub commands_pending: u32, // exec_outbox rows not acked
-    pub events_held: u32,      // held past a hole (§10.5)
+    pub events_held: u32,      // held past a hole
     pub streams_stopped: u32,  // streams stopped by a conflict
     pub inventory_rev: u64,
     pub last_register_at: Option<String>,
@@ -71,8 +70,8 @@ pub struct AttemptBrief {
     pub held: bool,
 }
 
-/// A provider (§23.2): `WorkerView`'s shape, with its pools in full and no
-/// runtimes. A type only in M3; served from M5 (M3r1-S19).
+/// A provider: `WorkerView`'s shape, with its pools in full and no
+/// runtimes. A type only in M3; served from M5.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderView {
     pub provider: ProviderId,
@@ -80,7 +79,7 @@ pub struct ProviderView {
     pub kind: ProviderKind,
     pub state: WorkerState,
     pub enrollment: EnrollmentGen,
-    pub revision: u64, // §19.5's exec_providers.revision
+    pub revision: u64, // exec_providers.revision
     pub observation: Observation,
     pub grant: Grant,
     pub pools: Vec<PoolView>,
@@ -90,7 +89,7 @@ pub struct ProviderView {
     pub last_seen_at: Option<String>,
 }
 
-/// A pool (§19.1, §19.6): a host pool an owner defined, or a provider's.
+/// A pool: a host pool an owner defined, or a provider's.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PoolView {
     pub name: String,
@@ -123,9 +122,9 @@ pub struct PoolMember {
     pub state: WorkerState,
 }
 
-// ---- Lineages (§26.5, §28.4, M4) ----------------------------------------------
+// ---- Lineages (M4) --------------------------------------------------------------
 
-/// A writable workspace lineage's state (§26.5).
+/// A writable workspace lineage's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LineageState {
@@ -135,7 +134,7 @@ pub enum LineageState {
     Ended,
 }
 
-/// The verified checkpoint summary carried inside `LineageView` (§28.4).
+/// The verified checkpoint summary carried inside `LineageView`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LineageCheckpoint {
     pub digest: Digest,
@@ -147,7 +146,7 @@ pub struct LineageCheckpoint {
     pub at: String,
 }
 
-/// The `lineage:<name>` subject's object, and `GET /api/v1/lineages/{lineage}` (§28.4).
+/// The `lineage:<name>` subject's object, and `GET /api/v1/lineages/{lineage}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LineageView {
     pub lineage: String,

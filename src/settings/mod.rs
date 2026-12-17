@@ -900,9 +900,9 @@ fn apply_change_with_hooks<F: FnOnce()>(
             return Err(SettingsError::Conflict { error: msg, conflicts, version: meta.version });
         }
 
-        // Atomic V22 check under `settings_lock`, right before writing: a v2
-        // round that started after the early check in `settings_change` is
-        // still caught before `settings.json` changes (r3-3).
+        // Atomic linked-intake check under `settings_lock`, right before
+        // writing: a v2 round that started after the early check in
+        // `settings_change` is still caught before `settings.json` changes.
         if registry::control_from(&orig_settings) != registry::control_from(&cur_settings) {
             let v22 = crate::control::role::control_change_refusal(&shared.lock(), &orig_settings, &cur_settings);
             if let Some(msg) = v22 {
@@ -999,9 +999,9 @@ pub fn restore_history_with_hub(shared: &Shared, id: &str, base: &str) -> Result
     let io_lock = shared.lock().settings_lock.clone();
     let mut watch_state = io_lock.lock().unwrap_or_else(|e| e.into_inner());
     // A restored settings.json is checked as any change is: one that would
-    // stop the hub at its next start (a node id taken since) or violate V22 /
+    // stop the hub at its next start (a node id taken since) or violate the
     // linked intake rules is refused under `settings_lock` right before the
-    // restore writes (r3-3).
+    // restore writes.
     if history::is_settings(id) {
         let text = history::read(id).map_err(|_| SettingsError::RuntimeConflict(format!("History entry {id} can't be read, so restoring it is refused")))?;
         let old = parse_settings_json(&text).map_err(|_| SettingsError::RuntimeConflict(format!("History entry {id} can't be parsed, so restoring it is refused")))?;

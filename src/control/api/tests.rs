@@ -1,7 +1,7 @@
-//! The owner API's tests (§14.2, M1-E): each endpoint and status code
+//! The owner API's tests: each endpoint and status code
 //! against `tests/fixtures/execution/v1/api/`, byte for byte where the
 //! fixture gives bytes. A stand-in plays the dispatcher (`Dispatch`): it
-//! normalizes as vector A does and accepts through M1-B's real
+//! normalizes as vector A does and accepts through the real
 //! transaction, so the refusals and replays are the store's own.
 
 use std::sync::Mutex;
@@ -25,9 +25,9 @@ fn fixture(name: &str) -> Value {
 
 // ---- the stand-in dispatcher ----------------------------------------------------------
 
-/// Plays M1-D1's dispatcher: counts its calls, normalizes a request as
+/// Plays the dispatcher: counts its calls, normalizes a request as
 /// vector A does (enough for these fixtures), and accepts it through
-/// M1-B's accept. Its cancel commits R2 in the queue, or A20.
+/// the real accept. Its cancel commits R2 in the queue, or A20.
 #[derive(Default)]
 pub(crate) struct StandIn {
     pub submits: AtomicUsize,
@@ -86,7 +86,7 @@ impl Dispatch for StandIn {
             }
             let r = cs::run(tx.conn(), c.run)?.unwrap();
             anyhow::ensure!(r.revision == c.expected_revision, "stale");
-            // A run already canceled: a no-op (V11), its command kept.
+            // A run already canceled: a no-op, its command kept.
             if r.desired == Desired::Cancel {
                 return Ok((keep(tx.conn(), c.run, cmd)?, false));
             }
@@ -200,7 +200,7 @@ const REQ: &str = "d799ea38df6c4621924c0e6580551bf0";
 
 // ---- POST /api/v1/runs ---------------------------------------------------------------------
 
-/// T04 (success.json, replayed.json): 202 with the stored bytes and its
+/// success.json and replayed.json: 202 with the stored bytes and its
 /// `Location`; the same request again is the same bytes, `x-wh-replayed`;
 /// another intent under its ID is 409 `request_conflict`, naming the run.
 #[tokio::test]
@@ -234,7 +234,7 @@ async fn a_submit_is_accepted_replayed_and_refused_under_another_intent() {
     assert_eq!(hub.d.submits.load(Ordering::SeqCst), 3);
 }
 
-/// T04 (replayed.json's `concurrent`): identical submits at once make one
+/// replayed.json's `concurrent`: identical submits at once make one
 /// run, and every answer names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identical_submits_at_once_make_one_run() {
@@ -262,7 +262,7 @@ async fn identical_submits_at_once_make_one_run() {
     assert_eq!(rows(&hub.core(), "exec_runs"), 1);
 }
 
-/// T01, I04 (denied.json): a held docket's run is refused 409 with the
+/// denied.json: a held docket's run is refused 409 with the
 /// fixture's body; and so are a closed one, a role taken, and a missing
 /// docket (404). Nothing is kept.
 #[tokio::test]
@@ -305,9 +305,9 @@ async fn refusals_have_their_codes_and_keep_nothing() {
     assert_eq!(counts(&hub), before, "no rows, no entries");
 }
 
-/// §9.4's 400s and 422s come before the dispatcher, which is never asked:
+/// The submit's 400s and 422s come before the dispatcher, which is never asked:
 /// not JSON, a duplicate field, a bad ID, another version, a required
-/// feature this build doesn't know, and Herdr (Rex only, D8).
+/// feature this build doesn't know, and Herdr (Rex only).
 #[tokio::test]
 async fn what_isnt_a_request_never_reaches_the_dispatcher() {
     let hub = Hub::new(core());
@@ -344,7 +344,7 @@ async fn what_isnt_a_request_never_reaches_the_dispatcher() {
     assert_eq!(rows(&hub.core(), "exec_runs"), 0);
 }
 
-/// §6.4: a shared docket is refused 422 `invalid_spec` before the
+/// A shared docket is refused 422 `invalid_spec` before the
 /// dispatcher; its start stays on the legacy path.
 #[tokio::test]
 async fn a_shared_docket_is_refused_before_the_dispatcher() {
@@ -369,9 +369,9 @@ async fn a_shared_docket_is_refused_before_the_dispatcher() {
     assert_eq!(hub.d.submits.load(Ordering::SeqCst), 0);
 }
 
-// ---- this build's dispatcher (M1-D1's, review m1-d1 r1 §4) ---------------------------
+// ---- this build's dispatcher ---------------------------------------------------------
 
-/// This build's routes reach M1-D1's dispatcher: a submit is accepted and
+/// This build's routes reach the real dispatcher: a submit is accepted and
 /// placed in its own commit (A1), with no 503 stand-in.
 #[tokio::test]
 async fn this_builds_dispatcher_accepts_and_places() {
@@ -425,7 +425,7 @@ fn a_racing_duplicate_cancel_gets_the_stored_bytes() {
     assert_eq!(rows(&shared.lock(), "exec_owner_commands"), 1);
 }
 
-/// A retry is never placed inline (M3r1-S1): A28 and R5 commit with the
+/// A retry is never placed inline: A28 and R5 commit with the
 /// command, so its 200 shows the run queued again with attempt 1
 /// superseded; the dispatcher then places it, here on its fast path, as
 /// nothing else waits, so attempt 2 is offered right after.
@@ -442,7 +442,7 @@ async fn a_retry_is_queued_in_its_commit_and_placed_after_it() {
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["run"]["attempts"][0]["end"]["outcome"], "superseded");
     assert_eq!((v["run"]["status"].as_str(), v["run"]["attempts"].as_array().unwrap().len()), (Some("queued"), 1), "{v}");
-    // R5 enters the queue last: a new place, and aging from now (§27.2).
+    // R5 enters the queue last: a new place, and aging from now.
     let after = cs::run(shared.lock().store.conn(), acc.run).unwrap().unwrap();
     assert!(after.queue_seq > before.queue_seq, "{:?} after {:?}", after.queue_seq, before.queue_seq);
     let a2 = cs::attempt(shared.lock().store.conn(), AttemptRef { run: acc.run, n: 2 }).unwrap().expect("placed after the commit");
@@ -483,7 +483,7 @@ async fn a_run_reads_with_its_attempts_binding_and_what_it_permits() {
     }
 }
 
-/// §9.1: a GET carries an `ETag` and answers 304 to `If-None-Match`, on
+/// A GET carries an `ETag` and answers 304 to `If-None-Match`, on
 /// the hub's own router.
 #[tokio::test]
 async fn a_get_has_an_etag_and_honors_if_none_match() {
@@ -679,12 +679,12 @@ async fn a_cancel_passes_what_it_was_asked_and_a_second_is_a_no_op() {
     let rev = v["run"]["revision"].as_u64().unwrap();
     let (st, _, v) = hub.post(&uri, json!({ "command_id": "c1000000000000000000000000000002", "action": "cancel", "expected_revision": rev })).await;
     assert_eq!((st, v["run"]["revision"].as_u64()), (StatusCode::OK, Some(rev)), "{v}");
-    assert_eq!(hub.d.cancels.lock().unwrap().len(), 2, "asked again (V11): a no-op there");
+    assert_eq!(hub.d.cancels.lock().unwrap().len(), 2, "asked again: a no-op there");
     let (st, _, v) = hub.post(&uri, json!({ "command_id": "c1000000000000000000000000000003", "action": "cancel", "expected_revision": rev, "expected_attempt": 2 })).await;
     assert_eq!((st.as_u16(), v["error"]["code"].as_str(), v["error"]["revision"].as_u64()), (409, Some("stale_revision"), Some(rev)), "{v}");
 }
 
-/// V8, A28 (stalled.json's `mark_lost`): a quarantined attempt marked lost
+/// A28 (stalled.json's `mark_lost`): a quarantined attempt marked lost
 /// ends `lost` on your word, with no new attempt; its slot and lock stay
 /// held; the record has its release and `run ended` with `by`, as the
 /// fixture; your reason is kept in the audit. Without a reason it's 422; a
@@ -755,7 +755,7 @@ async fn a_quarantined_attempt_is_marked_lost_and_keeps_its_slot() {
     assert_eq!(rows(&hub.core(), "exec_owner_commands"), 0);
 }
 
-/// E2 (review r1): a command the run's state doesn't take is 409
+/// A command the run's state doesn't take is 409
 /// `invalid_state`, after a change; `stale_revision` is a revision (or
 /// attempt) that doesn't match, and nothing else.
 #[tokio::test]
@@ -796,7 +796,7 @@ async fn a_command_the_runs_state_doesnt_take_is_invalid_state() {
     assert_eq!(rows(&hub.core(), "exec_owner_commands"), 0, "nothing kept");
 }
 
-/// R5 after A28 `superseded` (§4.6's Retry): the quarantined attempt ends
+/// R5 after A28 `superseded` (a retry): the quarantined attempt ends
 /// superseded, the run is queued again for attempt 2, and the dispatcher
 /// is woken once the commit is in. Without `supersede` it's refused; a run
 /// marked lost is retried as it is; one that exited isn't.
@@ -833,7 +833,7 @@ async fn retry_supersedes_and_queues_the_run_again() {
                 ),
                 ("observed".to_string(), json!({ "what": "run", "v": 1, "event": "retried", "run": run, "attempt": 2, "by": "you" })),
             ],
-            "§6.2's order: release, run ended with by, then R5's run retried"
+            "the record's order: release, run ended with by, then R5's run retried"
         );
     }
 
@@ -907,7 +907,7 @@ async fn resolve_needs_its_words_and_stop_proof() {
     assert_eq!(ended.data["by"], "you");
 }
 
-/// E1 (review r1): an attempt with no pane on record (its create's reply
+/// An attempt with no pane on record (its create's reply
 /// lost, A9, then stalled, A33) may still run in Rex, so `resolve` never
 /// takes the missing pane as stop proof. It's refused, and nothing changes:
 /// the attempt stays quarantined, its slot claimed. Marking it lost works,
@@ -993,7 +993,7 @@ async fn the_embedded_worker_is_listed_with_its_live_attempts() {
         (w["worker"].as_str(), w["label"].as_str(), w["kind"].as_str(), w["state"].as_str()),
         (Some(worker().hex().as_str()), Some("mbp"), Some("embedded"), Some("active"))
     );
-    // M3: §23.2's view, in full (control::views).
+    // M3: the worker's view, in full (control::views).
     assert_eq!(w["attempts"][0]["attempt"], json!({ "run": me.run.hex(), "n": 1 }));
     assert_eq!((w["charged"].as_u64(), &w["slots"]), (Some(1), &Value::Null), "one slot charged, of no limit");
     assert_eq!(w["observation"]["quality"], "current", "the hub's own worker");
@@ -1022,7 +1022,7 @@ async fn next_run(rx: &mut tokio::sync::broadcast::Receiver<Value>) -> Value {
     }
 }
 
-/// §9.2: each new revision of a run is a `run` event on `/api/events`,
+/// Each new revision of a run is a `run` event on `/api/events`,
 /// whoever committed it: an accept (which writes entries), and A1, which
 /// writes none, within a tick.
 #[tokio::test]
@@ -1040,7 +1040,7 @@ async fn each_revision_of_a_run_is_an_event() {
     task.abort();
 }
 
-/// E3 (review r1): however many hub events come, the run event reads at
+/// However many hub events come, the run event reads at
 /// most once per gap (250 ms); and the change made among them still goes
 /// out, once.
 #[tokio::test]
@@ -1079,8 +1079,8 @@ async fn the_run_event_reads_at_most_once_per_gap() {
     assert_eq!(sent, [run_event(acc.run, &acc.docket, 1)], "the change, once");
 }
 
-/// E3: a read takes what changed since its mark through the
-/// `exec_runs_updated` index (§5.2, M1-E r2), never a scan of every run.
+/// A read takes what changed since its mark through the
+/// `exec_runs_updated` index, never a scan of every run.
 #[test]
 fn the_run_events_read_is_served_by_an_index() {
     let c = core();
@@ -1090,7 +1090,7 @@ fn the_run_events_read_is_served_by_an_index() {
     assert!(!plan.iter().any(|p| p.starts_with("SCAN exec_runs")), "{plan:?}");
 }
 
-/// E3: the high-water mark never misses a revision a read can see, and
+/// The high-water mark never misses a revision a read can see, and
 /// never sends one twice: two commits in the mark's own millisecond (the
 /// same run's next revision, and another run), a read again with nothing
 /// new, and a change stamped before the mark by a clock that went back.
@@ -1130,7 +1130,7 @@ fn the_mark_never_misses_a_revision_nor_sends_one_twice() {
     assert!(m.since(conn, &super::shift(&back, 2)).unwrap().is_empty());
 }
 
-/// E4 (review r1): the attention list's query reads only live attempts,
+/// The attention list's query reads only live attempts,
 /// through the partial index `exec_attempts_active`, never every attempt.
 #[test]
 fn the_quarantined_list_is_served_by_the_partial_index() {
@@ -1141,7 +1141,7 @@ fn the_quarantined_list_is_served_by_the_partial_index() {
     assert!(!plan.iter().any(|p| p == "SCAN exec_attempts"), "{plan:?}");
 }
 
-/// Review m1-d1 r3a (M2-E's line 1): a command's answer carries the run's
+/// A command's answer carries the run's
 /// `permitted`, as `GET /api/v1/runs/{run}` gives it, so a client needn't
 /// read the run again.
 #[tokio::test]

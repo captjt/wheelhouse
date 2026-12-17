@@ -1,12 +1,11 @@
-//! Whether this hub is its own control plane and takes new controller work
-//! (docs/fleet-v2.md §25.1, M4r1-B4, #23):
+//! Whether this hub is its own control plane and takes new controller work:
 //!
 //! - Intake = `control::role::intake(&Core) && controllers::on(&Core, ctl) && controllers::may_run(&shared, ctl)`.
 //! - `intake` is true when `execution.control` is unset (the Studio, or a fleet
 //!   of one), and false on a hub linked as another control plane's worker (the
-//!   laptop, S9).
+//!   laptop).
 //! - On a hub with `execution.control` set, `wh review on` and `wh build resume`
-//!   are refused; its in-flight work keeps going (D3).
+//!   are refused; its in-flight work keeps going.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -29,10 +28,10 @@ pub fn intake_from(settings: &Value) -> bool {
     registry::control_from(settings).is_none()
 }
 
-/// Whether this hub takes new Review and Build work (§25.1): true when
+/// Whether this hub takes new Review and Build work: true when
 /// settings load cleanly and `execution.control` is unset, false on a hub
 /// linked to another control plane or when settings cannot be read (fails
-/// closed, r1-S8).
+/// closed).
 pub fn intake(_core: &Core) -> bool {
     crate::settings::load().ok().is_some_and(|s| registry::control_from(&s).is_none())
 }
@@ -57,8 +56,8 @@ pub fn linked_refusal_from(core: &Core, settings: &Value) -> Option<String> {
 }
 
 /// The refusal message when this hub has `execution.control` set and cannot
-/// turn Review or Build on here (§25.1). Fails closed on unreadable settings,
-/// like [`intake`] (r2-nits). None when settings load cleanly and this hub is
+/// turn Review or Build on here. Fails closed on unreadable settings,
+/// like [`intake`]. None when settings load cleanly and this hub is
 /// its own control plane.
 pub fn linked_refusal(core: &Core) -> Option<String> {
     match crate::settings::load() {
@@ -68,7 +67,7 @@ pub fn linked_refusal(core: &Core) -> Option<String> {
 }
 
 /// Refusal check for a `POST /api/settings` patch evaluated against the
-/// settings **as patched** (r2-nits): a single patch setting both
+/// settings **as patched**: a single patch setting both
 /// `execution.control` and `review.enabled=true` (or `build.paused=false`) is
 /// refused, and unreadable settings fail closed.
 pub fn linked_refusal_for_patch(core: &Core, patch: &Value) -> Option<String> {
@@ -102,16 +101,16 @@ fn apply_control_from_patch(current: &Value, patch: &Value) -> Value {
     effective
 }
 
-// ---- V22: refuse execution.control changes while live v2 rounds exist --------------------
+// ---- refuse execution.control changes while live v2 rounds exist -------------------------
 
-/// One live v2 Review or Build round blocking a change to `execution.control` (V22).
+/// One live v2 Review or Build round blocking a change to `execution.control`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveRound {
     pub controller: String,
     pub label: String,
 }
 
-/// Controller-registered probe reading live v2 rounds from the store (V22).
+/// Controller-registered probe reading live v2 rounds from the store.
 pub type LiveRoundsProbe = Arc<dyn Fn(&Connection) -> Vec<LiveRound> + Send + Sync>;
 
 fn live_round_probes() -> &'static Mutex<BTreeMap<String, LiveRoundsProbe>> {
@@ -119,7 +118,7 @@ fn live_round_probes() -> &'static Mutex<BTreeMap<String, LiveRoundsProbe>> {
     P.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// Register a controller's live-v2-round probe (M4-D Review, M4-E Build, V22).
+/// Register a controller's live-v2-round probe (Review's and Build's).
 pub fn register_live_rounds(controller: &str, probe: LiveRoundsProbe) {
     live_round_probes().lock().unwrap_or_else(|e| e.into_inner()).insert(controller.to_ascii_lowercase(), probe);
 }
@@ -171,7 +170,7 @@ fn default_live_build_rounds(c: &Connection) -> Vec<LiveRound> {
     out
 }
 
-/// Every live v2 Review or Build round on this hub (V22): calls any registered
+/// Every live v2 Review or Build round on this hub: calls any registered
 /// controller probe and falls back to reading `review_prs` and `build_tasks`.
 pub fn live_v2_rounds(c: &Connection) -> Vec<LiveRound> {
     let probes: BTreeMap<String, LiveRoundsProbe> = live_round_probes().lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -204,7 +203,7 @@ fn format_live_rounds_refusal(rounds: &[LiveRound]) -> String {
 }
 
 /// Warning text when a hand edit to `settings.json` changed `execution.control`
-/// while live v2 rounds are active on this hub (r3-3).
+/// while live v2 rounds are active on this hub.
 pub fn control_change_hand_edit_warning(core: &Core, before: &Value, after: &Value) -> Option<String> {
     if registry::control_from(before) == registry::control_from(after) {
         return None;
@@ -216,7 +215,7 @@ pub fn control_change_hand_edit_warning(core: &Core, before: &Value, after: &Val
     Some(format!("settings: execution.control changed on disk while fleet rounds are live ({}): finish or cancel them first", format_live_rounds(&rounds)))
 }
 
-/// V22 refusal when `next` changes `execution.control` relative to `current`
+/// The refusal when `next` changes `execution.control` relative to `current`
 /// while live v2 Review or Build rounds exist on this hub.
 pub fn control_change_refusal(core: &Core, current: &Value, next: &Value) -> Option<String> {
     if registry::control_from(current) == registry::control_from(next) {
@@ -229,7 +228,7 @@ pub fn control_change_refusal(core: &Core, current: &Value, next: &Value) -> Opt
     Some(format_live_rounds_refusal(&rounds))
 }
 
-/// V22 refusal for a `POST /api/settings` patch that changes `execution.control`.
+/// The refusal for a `POST /api/settings` patch that changes `execution.control`.
 pub fn control_change_refusal_for_patch(core: &Core, patch: &Value) -> Option<String> {
     let touches_control = patch.get("execution").and_then(|e| e.get("control")).is_some();
     if !touches_control {
@@ -264,10 +263,10 @@ pub fn refuse_restored_settings(core: &Core, id: &str, current: Option<&Value>, 
 }
 
 /// Refuse restoring a `settings.json` history entry when it cannot be read or
-/// parsed (fails closed, r4-nits), when it changes `execution.control` while
-/// live v2 rounds exist (V22), or when the restored settings have
+/// parsed (fails closed), when it changes `execution.control` while
+/// live v2 rounds exist, or when the restored settings have
 /// `execution.control` set while Review or Build is turned on (in the restored
-/// document or already on in this hub's meta, r2-nits).
+/// document or already on in this hub's meta).
 pub fn refuse_history_restore(core: &Core, id: &str) -> anyhow::Result<()> {
     if !crate::settings::history::is_settings(id) {
         return Ok(());
@@ -278,7 +277,7 @@ pub fn refuse_history_restore(core: &Core, id: &str) -> anyhow::Result<()> {
     refuse_restored_settings(core, id, current.as_ref(), &restored)
 }
 
-/// The full §25.1 intake gate: `role::intake && publisher booted && controllers::on && controllers::may_run`.
+/// The full intake gate: `role::intake && publisher booted && controllers::on && controllers::may_run`.
 pub async fn may_intake(shared: &Shared, ctl: Ctl) -> bool {
     let local_ok = {
         let core = shared.lock();
@@ -328,13 +327,13 @@ mod tests {
         assert!(!intake(&core), "set execution.control disables intake");
         assert_eq!(linked_refusal(&core).as_deref(), Some("Review and Build take new work on the Studio (studio): turn them on there"));
 
-        // r1-S8 & r2-nits: unreadable/corrupt settings file fails closed for BOTH intake() and linked_refusal().
+        // An unreadable/corrupt settings file fails closed for BOTH intake() and linked_refusal().
         std::fs::write(&settings_path, "{not valid json").unwrap();
         assert!(!intake(&core), "corrupt settings must fail closed with intake() == false");
         assert!(linked_refusal(&core).is_some(), "corrupt settings must fail closed with linked_refusal().is_some()");
         assert!(linked_refusal_for_patch(&core, &json!({ "review": { "enabled": true } })).is_some(), "corrupt settings must fail closed for linked_refusal_for_patch");
 
-        // r2-nits: linked_refusal_for_patch checks settings as patched (both adding and clearing execution.control).
+        // linked_refusal_for_patch checks settings as patched (both adding and clearing execution.control).
         std::fs::write(&settings_path, "{}").unwrap();
         assert!(linked_refusal_for_patch(&core, &json!({ "review": { "enabled": true } })).is_none());
         assert_eq!(
@@ -344,7 +343,7 @@ mod tests {
         std::fs::write(&settings_path, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
         assert!(linked_refusal_for_patch(&core, &json!({ "execution": { "control": "" }, "review": { "enabled": true } })).is_none());
 
-        // r4-nits: refuse_history_restore fails closed on missing or corrupt settings.json history entries.
+        // refuse_history_restore fails closed on missing or corrupt settings.json history entries.
         assert!(refuse_history_restore(&core, "settings.json.20261213T000000Z").is_err(), "missing history entry must fail closed");
         let hist_dir = dir.join(".history");
         std::fs::create_dir_all(&hist_dir).unwrap();

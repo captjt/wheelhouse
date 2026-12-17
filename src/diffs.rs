@@ -235,7 +235,7 @@ fn label_of(kind: &str, body: Option<&str>, data: &Value) -> String {
     })
 }
 
-/// A run milestone's compact line (docs/fleet-v2.md §6.5, S7): "Run
+/// A run milestone's compact line: "Run
 /// D-12/r2 requested", "Run D-12/r2 ended: exited". `alias` is the run's,
 /// when the caller knows it (from its `requested` entry); else the entry's
 /// own, else its ID's first 8. The attempt's own events name the attempt
@@ -811,7 +811,7 @@ mod tests {
         assert_eq!(label_of("observed", None, &json!({ "what": "run", "v": 1, "event": "requested", "run": "7c1e5a0b9d2f", "alias": "D-12/r2" })), "Run D-12/r2 requested");
     }
 
-    /// §6.5, S7: every run milestone in record.json reads as one short
+    /// Every run milestone in record.json reads as one short
     /// line, named by its run's alias from its `requested` entry.
     #[test]
     fn run_milestones_read_as_one_short_line() {

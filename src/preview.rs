@@ -36,7 +36,7 @@ pub struct Live {
     pub block: Option<String>,
     pub misses: u32,
     task: tokio::task::JoinHandle<()>,
-    /// Shared from a remote run's pane (M2-C): its message is on the run's
+    /// Shared from a remote run's pane: its message is on the run's
     /// control plane, not here, and the worker's own sweep watches it.
     pub remote: bool,
 }
@@ -57,7 +57,7 @@ async fn tailscale(args: &[&str]) -> Result<()> {
 }
 
 /// A preview's message: its title, its body with the address, and its
-/// options, the same from a local pane and a remote run's (M2-C).
+/// options, the same from a local pane and a remote run's.
 pub fn words(app_port: u16, url: &str, title: Option<String>, ask: Option<String>, options: Vec<String>) -> (String, String, Vec<String>) {
     let options = if options.is_empty() { vec!["Looks right".to_string(), "Needs work".to_string()] } else { options };
     let title = title.unwrap_or_else(|| format!("Preview of :{app_port}"));
@@ -275,7 +275,7 @@ mod port_tests {
 
     /// A backend another process holds is skipped, not refused: the
     /// live hub's share held 127.0.0.1:8510 and a scratch hub's `wh share`
-    /// failed "Address already in use" (the lead, 2026-12-16).
+    /// failed "Address already in use" (2026-12-16).
     #[tokio::test]
     async fn a_backend_another_process_holds_is_skipped() {
         let (first, _, held) = bind_backend(&[]).await.unwrap();

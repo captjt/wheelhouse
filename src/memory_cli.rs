@@ -22,7 +22,7 @@ pub fn recall(words: Vec<String>, id: Option<String>, repo: Option<String>, limi
     let (block, cwd) = here();
     if client::run_token().is_some() {
         // A remote run's pane: its run's control plane can't see this
-        // folder, so the repo is read here (§9.6).
+        // folder, so the repo is read here.
         let repo = repo.or_else(|| cwd.as_deref().and_then(|c| crate::memory::repo_of_dir(std::path::Path::new(c))));
         let v = client::agent_json(
             "POST",
@@ -65,7 +65,7 @@ pub fn remember(
     let (block, cwd) = here();
     if client::run_token().is_some() {
         // A remote run's pane: a proposal on its run's control plane, the
-        // repo read here (§9.6).
+        // repo read here.
         let repo = repo.or_else(|| cwd.as_deref().and_then(|c| crate::memory::repo_of_dir(std::path::Path::new(c)))).unwrap_or_default();
         let v = client::agent_json(
             "POST",

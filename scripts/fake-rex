@@ -161,7 +161,7 @@ open_reply() { # json
 
 # Run a new pane's argv for real, in the background: its output goes to a
 # file standing for the terminal, never to this call's own output. Waits on
-# FD 4 until fake-rex writes this pane and its pid into $world (R3-1, S2),
+# FD 4 until fake-rex writes this pane and its pid into $world,
 # so a wrapper can never register and be closed before its pane exists, and
 # exits without running the program if fake-rex aborts or the world is gone.
 spawn_argv() { # block cwd tty argv... ; sets $pane_pid
@@ -184,7 +184,7 @@ spawn_argv() { # block cwd tty argv... ; sets $pane_pid
 }
 
 # Kill a pane's stand-in program only if the pid still names one owned by
-# this test world (R3-2, S3, N2): one `ps -ww -o ucomm=,args=` call checks
+# this test world: one `ps -ww -o ucomm=,args=` call checks
 # both the command and ownership (world dir or the pane's --correlation), so
 # a reused pid never kills a real `claude`, another test's wrapper, or an
 # unrelated process. `ucomm=` avoids macOS truncating path-prefixed `comm=`
@@ -319,7 +319,7 @@ follow_argv() { # session block
 # agent's argv kept for a test to read and never run. The played wrapper is
 # a shell of its own: the pane's pid is that shell's, and it registers that
 # pid, its curl children calling the worker (the worker takes the caller's
-# own pid or an ancestor's, M2-C r2). It lives on as the pane's agent until
+# own pid or an ancestor's). It lives on as the pane's agent until
 # the pane closes (a close hangs it up). Refused, or past the real
 # wrapper's 120 s, the pane closes, as it does when the real one exits.
 wrapper_pane_json() { # block label cwd pid argv...
@@ -353,7 +353,7 @@ play_wrapper_loop() { # session block pid argv...
     shift
   done
   # Run curl directly (no command-substitution subshell) so its direct parent
-  # pid is $pid, matching /register's direct-parent rule (r5-N5).
+  # pid is $pid, matching /register's direct-parent rule.
   call() { # route body: sets $out to the reply's body plus status on the last line
     curl -sS -m 30 --unix-socket "$sock" -H 'content-type: application/json' -X POST -d "$2" -w '\n%{http_code}' "http://localhost/worker/local/v1/$1" >"$resp" 2>/dev/null || printf '\n000' >"$resp"
     out=$(cat "$resp")
@@ -470,7 +470,7 @@ case "${1:-}" in
         echo '{"type":"session_world_changed"}'
         # Real Rex emits block_created and block_closed as panes open and
         # close: replay logged events (even within one 400 ms poll), plus
-        # any block IDs added or removed by direct world edits (review r4 B1).
+        # any block IDs added or removed by direct world edits.
         # Every query and prev_* update reads the same atomic $snap so an edit
         # right after block_created is never lost between reads.
         jq -c '(.block_events // [])[] | select(.seq > $since)

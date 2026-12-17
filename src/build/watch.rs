@@ -21,9 +21,9 @@ pub async fn run(shared: Shared) {
     let mut last_poll: Option<Instant> = None;
     loop {
         if let Ok(cfg) = super::config(&shared) {
-            // Intake = `control::role::intake && controllers::on && controllers::may_run`
-            // (docs/fleet-v2.md §25.1, M4r1-B4): only a control-plane hub
-            // (execution.control unset) takes new GitHub or Linear work.
+            // Intake = `control::role::intake && controllers::on && controllers::may_run`:
+            // only a control-plane hub (execution.control unset) takes new
+            // GitHub or Linear work.
             let (r, t) = crate::fleet::controllers::build_intake(&cfg);
             let has_intake = !r.is_empty() || !t.is_empty();
             let runs = has_intake && crate::control::role::may_intake(&shared, crate::fleet::controllers::Ctl::Build).await;

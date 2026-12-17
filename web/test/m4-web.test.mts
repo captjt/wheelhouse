@@ -447,7 +447,7 @@ test("M4 effect and lineage attention items stay distinct and route cleanly", ()
   assert.deepEqual(m4AttentionTarget(items[3]), { href: "/d/D-40", primaryLabel: "Inspect lineage" });
 });
 
-// ---- Round 2 behavior regression tests (r1-6, r1-7, nits) ----
+// ---- Behavior regression tests ----
 
 test("r1-6: effectNeedsAttention ignores suppressed invalidated reasons and superseded op_key versions", async () => {
   const { effectPermittedActions, isEffectSuperseded, parseOpKey } = await import("../src/effects.ts");

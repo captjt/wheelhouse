@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fleet v2 M4 qualification end to end (docs/fleet-v2.md §15.4, §25, §26, §29.4):
+# Fleet v2 M4 qualification end to end:
 # drives T13, T14, T15, T20 (provider half), and all 6 M4 kill points
 # (`checkpoint.cut`, `results.admit`, `lineage.move`, `publisher.sending`,
 # `publisher.sent`, `publisher.confirmed`) through the CLI, the owner API, and

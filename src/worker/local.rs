@@ -1,4 +1,4 @@
-//! The worker's local endpoint (docs/fleet-v2.md §8.1, §8.3): the
+//! The worker's local endpoint: the
 //! wrapper's routes, `/worker/local/v1/*`, on the hub's unix socket
 //! (`paths::socket`, mode 0600) only. A worker-only install serves the
 //! same routes on its own socket.
@@ -6,7 +6,7 @@
 //! - `register {correlation, block, pid}`: the wrapper proves its pane.
 //! - `activate {correlation}`: held up to 25 s; the `Launch` once an
 //!   Activate for its binding is consumed, or `{"wait": true}`.
-//! - `exec {correlation, ok, why?}`: admission before the agent runs (B2, N1).
+//! - `exec {correlation, ok, why?}`: admission before the agent runs.
 
 use axum::Json;
 use axum::Router;
@@ -53,7 +53,7 @@ pub struct ExecBody {
     pub why: Option<String>,
 }
 
-/// `{"error": ApiError}`, with its status (§3.5).
+/// `{"error": ApiError}`, with its status.
 pub fn error(code: ErrorCode, message: &str) -> Response {
     let correlation = super::journal::random_id().short();
     let e = ApiError {
@@ -84,7 +84,7 @@ fn wait() -> Response {
 const GONE: &str = "This launch was replaced: this pane gets nothing.";
 const CANCELED: &str = "This run was canceled: Wheelhouse didn't start this agent.";
 
-/// C6: a launch hands its Launch only to the wrapper in its own pane.
+/// A launch hands its Launch only to the wrapper in its own pane.
 /// Registered from another block than the one Rex made: 409.
 fn not_its_pane(l: &super::journal::Launch) -> Option<Response> {
     match (&l.create, &l.registered) {
@@ -95,7 +95,7 @@ fn not_its_pane(l: &super::journal::Launch) -> Option<Response> {
 
 /// How a refused exec is journaled: `exec: refused` with its reason's
 /// snake-case name first, so a reconciliation after a restart ends the
-/// launch the same way (C3). A canceled run is `canceled_by_owner`.
+/// launch the same way. A canceled run is `canceled_by_owner`.
 pub fn refusal_why(reason: ReasonCode, detail: &str) -> String {
     let code = serde_json::to_value(reason).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "other".into());
     if detail.is_empty() { code } else { format!("{code}: {detail}") }
@@ -108,13 +108,13 @@ pub fn refusal_of(why: &str) -> ReasonCode {
 }
 const DUPLICATE: &str = "Another pane already holds this launch: this one gets nothing.";
 
-/// §8.3 step 2. Void: 410, and the worker closes the pane. Another pane or
+/// A wrapper's registration. Void: 410, and the worker closes the pane. Another pane or
 /// pid holds it: 409. A registration before the create's reply proves the
 /// creation and fills in the identity.
 async fn register(State(w): State<Worker>, peer: SocketPeer, Json(b): Json<RegisterBody>) -> Response {
     // The pid it names is the caller's own, or its direct parent's, as the
-    // kernel and `ps` say (M2-C r2): never another process's, live or not.
-    // On a Unix socket (`OnSocket`), a missing peer pid fails closed (r5-S-D).
+    // kernel and `ps` say: never another process's, live or not.
+    // On a Unix socket (`OnSocket`), a missing peer pid fails closed.
     if peer.on_socket && peer.pid.is_none() {
         return error(ErrorCode::Forbidden, "Wheelhouse can't tell which process is registering on its socket.");
     }
@@ -158,7 +158,7 @@ impl Worker {
         };
         let reg = WrapperRegistration { block: b.block.clone(), pid: b.pid, at: crate::time::now_ms() };
         // The first registration wins, in its own transaction: a second
-        // wrapper racing it gets 409 (C6).
+        // wrapper racing it gets 409.
         let first = self.tx(|t| {
             if !t.set_registered(l.binding, l.spawn, &reg)? {
                 return Ok(false);
@@ -173,7 +173,7 @@ impl Worker {
             return Ok(error(ErrorCode::DuplicateWrapper, DUPLICATE));
         }
         crate::fault::point("wrapper.registered");
-        // Held for its control plane at once (M2-B r1, N5).
+        // Held for its control plane at once.
         self.hold_block(l.control, l.attempt, &b.block);
         self.made(&b.block);
         self.events.notify_waiters();
@@ -182,8 +182,8 @@ impl Worker {
 }
 
 /// Check that a socket peer calling `/activate` or `/exec` is the launch's
-/// live registered wrapper or a process under it (M2-C r2, r5-S-B). On a
-/// Unix socket (`OnSocket`), a missing peer pid fails closed (r5-S-D).
+/// live registered wrapper or a process under it. On a
+/// Unix socket (`OnSocket`), a missing peer pid fails closed.
 async fn check_wrapper_peer(w: &Worker, peer: SocketPeer, correlation: CorrelationId, message: &str) -> Option<Response> {
     if peer.on_socket && peer.pid.is_none() {
         return Some(error(ErrorCode::Forbidden, "Wheelhouse can't tell which process is calling on its socket."));
@@ -199,18 +199,18 @@ async fn check_wrapper_peer(w: &Worker, peer: SocketPeer, correlation: Correlati
     None
 }
 
-/// §8.3 steps 3 and 4: the same `Launch` to the same registered wrapper,
-/// consumed once (V6: never for a void launch).
+/// The same `Launch` to the same registered wrapper,
+/// consumed once (never for a void launch).
 async fn activate(State(w): State<Worker>, peer: SocketPeer, Json(b): Json<ActivateBody>) -> Response {
     // Only the live registered wrapper, or a process under it, asks for its
-    // Launch (M2-C r2). When the kernel's peer pid already equals the
+    // Launch. When the kernel's peer pid already equals the
     // registered wrapper's (`p == r.pid`), skip `ps`: a real wrapper connects
     // directly, so spawning `ps` proves nothing more and stalls `/activate`
     // past `launch.created` (leaving the activation unconsumed across a
     // restart, `ActivationExpired`). Any other caller checks `ps` via
     // `may_activate`; a dead wrapper's child is refused and the liveness
     // sweep takes it as gone (`WrapperGone`). On a Unix socket (`OnSocket`),
-    // a missing peer pid fails closed (r5-S-D).
+    // a missing peer pid fails closed.
     if let Some(resp) = check_wrapper_peer(&w, peer, b.correlation, "This launch's Launch goes to its own live wrapper.").await {
         return resp;
     }
@@ -247,7 +247,7 @@ impl Worker {
         if matches!(a.exec, Some(ExecReport::Refused { .. })) {
             return Ok(Some(error(ErrorCode::AlreadyEnded, "Wheelhouse didn't start this agent.")));
         }
-        // Every refusal is checked in the consume's own transaction (C4): a
+        // Every refusal is checked in the consume's own transaction: a
         // Cancel's fence can't slip in between a read and the consume.
         let at = Some((self.boot, self.mono_ms()));
         let fresh = match self.tx(|t| t.consume_at(l.binding, l.spawn, at))? {
@@ -264,14 +264,14 @@ impl Worker {
         let Some(act) = &a.activate else {
             return Ok(Some(error(ErrorCode::Gone, "This agent's activation is gone.")));
         };
-        // The Launch for the wrapper, with this worker's PATH (S6); a
+        // The Launch for the wrapper, with this worker's PATH; a
         // delivery after it is the worker's, not the wrapper's.
         let mut launch = act.launch.clone();
         launch.then_deliver = None;
         launch.env.insert("PATH".into(), self.path_env().await);
-        // A remote run's agent reaches `wh` through this worker (§9.6): its
+        // A remote run's agent reaches `wh` through this worker: its
         // socket, its run and binding, and its token's file. These are the
-        // worker's to say, and win over the Activate's (M2-C).
+        // worker's to say, and win over the Activate's.
         if self.is_remote(l.control) {
             launch.env.insert("WH_SOCKET".into(), self.settings.socket.to_string_lossy().into_owned());
             launch.env.insert("WH_RUN".into(), l.attempt.run.hex());
@@ -297,7 +297,7 @@ impl Worker {
     }
 }
 
-/// §8.3 step 5 (B2, N1, N10). Embedded: journal `admitting`, let go of the
+/// The wrapper's exec report. Embedded: journal `admitting`, let go of the
 /// journal, admit (A11, or A23a), then journal `started` and answer 200.
 /// The wrapper execs only after that 200.
 async fn exec(State(w): State<Worker>, peer: SocketPeer, Json(b): Json<ExecBody>) -> Response {
@@ -310,7 +310,7 @@ async fn exec(State(w): State<Worker>, peer: SocketPeer, Json(b): Json<ExecBody>
     {
         let post_admission = matches!(l.activation.as_ref().and_then(|a| a.exec.as_ref()), Some(ExecReport::Started | ExecReport::Failed { .. } | ExecReport::Refused { .. }));
         if !b.ok && post_admission {
-            // r6-1: once admitted, the wrapper's pid belongs to the agent and
+            // Once admitted, the wrapper's pid belongs to the agent and
             // its children. Accept a post-admission exec failure only from
             // the registered pid itself while its `ps comm` is still the
             // wrapper (`wh __activate` before `execvp` succeeds).
@@ -350,17 +350,17 @@ impl Worker {
             block: l.block().unwrap_or_default().to_string(),
         };
         if !b.ok {
-            // r6-1: a repeat `ok: false` after `Failed` or `Refused` is a no-op.
+            // A repeat `ok: false` after `Failed` or `Refused` is a no-op.
             if matches!(a.exec, Some(ExecReport::Failed { .. } | ExecReport::Refused { .. })) {
                 return Ok((StatusCode::OK, Json(json!({}))).into_response());
             }
             let why = b.why.clone().unwrap_or_else(|| "the agent didn't start".into());
             if l.ran() {
-                // N10: after its admission, the embedded tracker ends it
+                // After its admission, the embedded tracker ends it
                 // (A19t, failed). On a remote worker, journal `Failed` and
-                // `ExecFailed` in one transaction (r6-2), and never emit
+                // `ExecFailed` in one transaction, and never emit
                 // `Ended` or `Stopped` from this POST: `settle_remote` ends
-                // it once the wrapper process is actually seen gone (r6-1).
+                // it once the wrapper process is actually seen gone.
                 if self.is_remote(l.control) {
                     self.tx(|t| {
                         t.set_exec(l.binding, &ExecReport::Failed { why: why.clone() })?;
@@ -374,7 +374,7 @@ impl Worker {
                     }
                 }
             } else {
-                // C3: before its admission, nothing ran: the launch ends now,
+                // Before its admission, nothing ran: the launch ends now,
                 // its pane closed with proof, then `NotAdmitted {exec_failed}`
                 // (A12), or `Stopped {never_started}` if it was canceled.
                 let refused = ExecReport::Refused { why: refusal_why(ReasonCode::ExecFailed, &why) };
@@ -389,12 +389,12 @@ impl Worker {
             Some(ExecReport::Failed { .. } | ExecReport::Refused { .. }) => return Ok(error(ErrorCode::AlreadyEnded, "Wheelhouse didn't start this agent.")),
             _ => {}
         }
-        // C1: canceled before its admission: no admission now, the Cancel
+        // Canceled before its admission: no admission now, the Cancel
         // stops it.
         if l.fenced {
             return Ok(error(ErrorCode::AlreadyEnded, CANCELED));
         }
-        // A remote control plane's attempt: the worker admits it (§5.4 #3b).
+        // A remote control plane's attempt: the worker admits it.
         if self.is_remote(l.control) {
             self.exec_remote(&l, &a)?;
             return Ok((StatusCode::OK, Json(json!({}))).into_response());
@@ -404,7 +404,7 @@ impl Worker {
         };
         self.tx(|t| t.set_exec(l.binding, &ExecReport::Admitting))?;
         crate::fault::point("exec.admitting");
-        // No journal lock from here: admission takes the hub's (§5.4).
+        // No journal lock from here: admission takes the hub's.
         match admit.started(&start) {
             Admission::Admitted => {
                 crate::fault::point("exec.admitted");
@@ -441,7 +441,7 @@ impl Worker {
     /// An exec that won't happen (refused by the control plane, or failed
     /// before its admission): once the wrapper has gone, its pane closed
     /// with proof, then the end its journal says (`recover::end_unstarted`).
-    /// Without proof yet, the sweep tries again each pass (C2).
+    /// Without proof yet, the sweep tries again each pass.
     async fn end_refused(&self, l: &super::journal::Launch) {
         // The wrapper exits on its answer: give it a moment, then close.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -457,16 +457,16 @@ pub fn is_wait(v: &Value) -> bool {
     v["wait"] == json!(true)
 }
 
-// ---- the agent's `wh` through its worker (§9.6, §10.7) ----------------------------------
+// ---- the agent's `wh` through its worker ------------------------------------------------
 
-/// The variable that names a run token's file (§9.6).
+/// The variable that names a run token's file.
 pub const TOKEN_FILE: &str = "WH_RUN_TOKEN_FILE";
 
 /// A connection's peer on the socket: its process and user, from the
 /// kernel (`LOCAL_PEEREPID` and `getpeereid` on macOS, `SO_PEERCRED` on
 /// Linux), never from anything the caller says. One type with
-/// `crate::peer`'s, so the agent's routes (V15) and the agent-answer check
-/// (M3-F) read the same `ConnectInfo`.
+/// `crate::peer`'s, so the agent's routes and the agent-answer check
+/// read the same `ConnectInfo`.
 pub use crate::peer::Peer;
 
 /// Serve `app` on the socket, each request knowing its peer ([`Peer`]).
@@ -486,7 +486,7 @@ pub struct Agents {
 /// `app`, with `/agent/v1/*` answered by the worker for the run whose pane
 /// the caller is in: hooks as `Hook` events on its attempt's stream, a
 /// share and checks on this Mac, the rest forwarded to the run's control
-/// plane with its token, signed as this worker too (§10.7 step 2).
+/// plane with its token, signed as this worker too.
 pub fn with_agents(app: Router, w: Worker, hub: Option<crate::hub::Shared>) -> Router {
     app.layer(axum::middleware::from_fn_with_state(Agents { w, hub }, agent_routes))
 }
@@ -506,17 +506,17 @@ impl Worker {
     }
 
     /// The secret of a launch's run token, minted by this worker for its
-    /// binding and generation (V15): made again whenever it's needed,
+    /// binding and generation: made again whenever it's needed,
     /// never stored, never read back from the agent's file.
     pub fn run_secret(&self, l: &super::journal::Launch) -> String {
         crate::control::agent_api::mint(&self.signer.key(), l.control, l.binding, l.generation)
     }
 
-    /// §10.7 step 1 (V15): claim the launch's token (its hash only) and
+    /// Claim the launch's token (its hash only) and
     /// write the secret to `<run dir>/token` (0600). A claim is idempotent,
     /// so a reply lost on its way, or a restart, only claims it again; a
     /// repeated `/activate` on an already-consumed activation skips the
-    /// claim while it's fresh (`force == false`, r5-N3). `None` when the
+    /// claim while it's fresh (`force == false`). `None` when the
     /// control plane refuses it: the agent runs without one. An error when
     /// it can't be reached: ask again.
     pub async fn run_token(&self, l: &super::journal::Launch, force: bool) -> anyhow::Result<Option<std::path::PathBuf>> {
@@ -545,7 +545,7 @@ impl Worker {
     /// Claim, or renew, the launch's token at its generation: at its
     /// activation (`now`), and before an agent's request once the last
     /// claim is older than `RENEW_AFTER` (a live run's token is renewed
-    /// only by its worker, B2). True when the control plane holds it.
+    /// only by its worker). True when the control plane holds it.
     pub async fn claim_token(&self, l: &super::journal::Launch, now: bool) -> anyhow::Result<bool> {
         let key = (self.worker, l.binding, l.generation);
         if !now && claimed(|m| m.get(&key).is_some_and(|t| t.elapsed() < RENEW_AFTER)) {
@@ -564,7 +564,7 @@ impl Worker {
                 return Ok(false);
             }
         }
-        // Signed as an exchange's reply is (S4), for this link's session.
+        // Signed as an exchange's reply is, for this link's session.
         let sig = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow::anyhow!("a token's reply with no x-wh-control-sig: refused"))?;
         anyhow::ensure!(
             crate::control::enroll::verify_lines(&pin.key, &crate::execution::wire::exchange_reply_lines(pin.control, session, &bytes), sig),
@@ -576,7 +576,7 @@ impl Worker {
         Ok(true)
     }
 
-    /// S7: the token file of every run that isn't live here goes: one that
+    /// The token file of every run that isn't live here goes: one that
     /// ended or stopped, and, at boot, one from before it. A run's other
     /// files (its fetched images) stay. What this boot kept for such a run
     /// (its claims, its check runs) goes too.
@@ -613,9 +613,9 @@ fn claimed<R>(f: impl FnOnce(&mut Claims) -> R) -> R {
 
 impl Worker {
     /// A remote run's hook as a `Hook` event on its attempt's stream, after
-    /// its `Started` (§10.7 step 3). A `SessionStart` with a session other
-    /// than the pane's first ends the attempt, as `/clear` ends a local one
-    /// (B3): its `Ended` follows, and the pane is this Mac's own again.
+    /// its `Started`. A `SessionStart` with a session other
+    /// than the pane's first ends the attempt, as `/clear` ends a local one:
+    /// its `Ended` follows, and the pane is this Mac's own again.
     pub fn hook_event(&self, l: &super::journal::Launch, event: &str, agent: &str, payload: &Value) -> anyhow::Result<()> {
         let data = hook_data(agent, payload);
         let session = data["session_id"].as_str().or_else(|| data["conversationId"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
@@ -650,9 +650,9 @@ impl Worker {
     /// A hook for the pane `block`, if a remote run's agent runs there:
     /// made its `Hook` event, as `/agent/v1/hook` makes one. For a hook that
     /// reached this hub without its run's token (a Rex restore lost the
-    /// pane's variables), which `agents::hook` routes here by the partition
-    /// (B6, M2-B). `peer` is the caller's process, from the socket: it must
-    /// be in the pane, under its foreground process (M2-C r1, S3); a body's
+    /// pane's variables), which `agents::hook` routes here by the partition.
+    /// `peer` is the caller's process, from the socket: it must
+    /// be in the pane, under its foreground process; a body's
     /// block alone is never enough. False when no remote run holds the pane.
     pub async fn remote_hook(&self, block: &str, peer: i32, event: &str, agent: &str, payload: &Value) -> anyhow::Result<bool> {
         let l = self.read(super::open_launches)?.into_iter().find(|l| l.ran() && l.block() == Some(block) && self.is_remote(l.control));
@@ -669,7 +669,7 @@ impl Worker {
 }
 
 /// A request to a control plane, signed as this worker over its method,
-/// path and query, time and body (§10.2): its status, headers and body.
+/// path and query, time and body: its status, headers and body.
 pub(crate) async fn signed(
     w: &Worker,
     pin: &super::remote::Pin,
@@ -722,7 +722,7 @@ fn norm_proc_name(name: &str) -> &str {
 }
 
 /// Whether the mirror's foreground process name (`mirror_proc`, when Rex
-/// omitted `pid`) matches `ps comm` for a live launch (r5-N4, r6-nits).
+/// omitted `pid`) matches `ps comm` for a live launch.
 /// Handles brief post-exec wrapper lag, `mirror.rs`'s `pi` rewrite for
 /// `node`/`bun`, and macOS `/bin/sh` reporting `ucomm=bash`.
 pub fn pane_process_matches(mirror_proc: &str, ps_comm: &str, wrapper: &str) -> bool {
@@ -741,14 +741,14 @@ pub fn pane_process_matches(mirror_proc: &str, ps_comm: &str, wrapper: &str) -> 
     false
 }
 
-/// `/register`'s rule (M2-C r2, r5-N5): the pid a wrapper registers is the
+/// `/register`'s rule: the pid a wrapper registers is the
 /// caller's own, or its direct parent's (fake-rex's played wrapper is a
 /// shell whose direct `curl` child calls). Live or not, nothing else.
 pub fn may_register(anc: &Ancestry, caller: i32, pid: i32) -> bool {
     caller == pid || (anc.contains_key(&pid) && anc.get(&caller).is_some_and(|&(pp, _)| pp == pid))
 }
 
-/// `/activate`'s rule (M2-C r2): the registered wrapper is live, and the
+/// `/activate`'s rule: the registered wrapper is live, and the
 /// caller is it or under it.
 pub fn may_activate(anc: &Ancestry, caller: i32, wrapper: i32) -> bool {
     anc.contains_key(&wrapper) && descends(anc, caller, wrapper)
@@ -803,8 +803,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for PeerPid {
 }
 
 /// The socket peer's pid and whether the request came over a Unix socket
-/// marked [`crate::peer::OnSocket`] (which fails closed when `pid` is absent,
-/// r5-S-D).
+/// marked [`crate::peer::OnSocket`] (which fails closed when `pid` is absent).
 struct SocketPeer {
     pid: Option<i32>,
     on_socket: bool,
@@ -865,7 +864,7 @@ fn agent_error(code: ErrorCode, message: &str) -> Response {
 
 /// The fields of a hook's payload a `Hook` event carries, each text cut to
 /// `HOOK_TEXT_MAX`: what `control::live::hook` reads, and an event fits
-/// §10.8's 64 KiB.
+/// an event's 64 KiB.
 pub fn hook_data(agent: &str, p: &Value) -> Value {
     const KEEP: [&str; 12] = [
         "session_id", "conversationId", "source", "prompt", "lastUserInput", "invocationNum", "last_assistant_message", "stop_hook_active", "continuationActive",
@@ -892,7 +891,7 @@ pub fn hook_data(agent: &str, p: &Value) -> Value {
     Value::Object(out)
 }
 
-/// Parse an `/agent/v1/*` path into clean path segments (r5-S-A). Refuses
+/// Parse an `/agent/v1/*` path into clean path segments. Refuses
 /// any `.` or `..` segment, any percent-encoded `.`, `/`, or `\`, any
 /// literal `\`, or any empty segment, so nothing can escape `/agent/v1/`.
 pub(crate) fn parse_agent_segments(path: &str) -> Option<Vec<&str>> {
@@ -909,7 +908,7 @@ pub(crate) fn parse_agent_segments(path: &str) -> Option<Vec<&str>> {
 }
 
 /// Rebuild a known forwardable `/agent/v1/*` path (and query, for `wait`)
-/// from parsed segments (r5-S-A). Unknown routes and bad parameters return
+/// from parsed segments. Unknown routes and bad parameters return
 /// `None` so the worker answers 404 before any forward.
 pub(crate) fn forward_agent_target(method: &str, segs: &[&str], query: Option<&str>) -> Option<String> {
     match (method, segs) {
@@ -953,7 +952,7 @@ pub(crate) fn forward_agent_target(method: &str, segs: &[&str], query: Option<&s
     }
 }
 
-/// Constant-time equality over two byte slices (r5-N1): compares every byte
+/// Constant-time equality over two byte slices: compares every byte
 /// when lengths match to avoid timing leaks on the local bearer token.
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -972,14 +971,14 @@ impl Agents {
         let peer = req.extensions().get::<ConnectInfo<Peer>>().map(|c| c.0).unwrap_or_default();
         let (parts, body) = req.into_parts();
         let path = parts.uri.path().to_string();
-        // Who's asking first, from the kernel; only then the body (S5).
+        // Who's asking first, from the kernel; only then the body.
         let anc = ancestry().await;
         let launch = peer.pid.and_then(|pid| self.launch_of(pid, &anc));
         let limit = crate::control::agent_api::body_limit(&path);
         let Some(l) = launch else {
             // A hook from a pane that's no run's now (its attempt ended on a
-            // new session, B3): this hub's own tracker takes it, as any, but
-            // only from a process in that pane (S3).
+            // new session): this hub's own tracker takes it, as any, but
+            // only from a process in that pane.
             if path == "/agent/v1/hook"
                 && let (Some(hub), Some(pid)) = (&self.hub, peer.pid)
                 && let Ok(bytes) = axum::body::to_bytes(body, limit).await
@@ -990,7 +989,7 @@ impl Agents {
         };
         // The token the caller read from its run's file must be this pane's
         // run's. Never more than that: what goes on is the launch's own
-        // token, which this worker mints (B1, V15), never the caller's.
+        // token, which this worker mints, never the caller's.
         let own = self.w.run_secret(&l);
         let bearer = parts
             .headers
@@ -1004,7 +1003,7 @@ impl Agents {
             return agent_error(ErrorCode::Unauthenticated, "That run token isn't this pane's run's.");
         }
         // Validate the path and rebuild known routes from parsed segments
-        // before reading or forwarding anything (r5-S-A).
+        // before reading or forwarding anything.
         let Some(segs) = parse_agent_segments(&path) else {
             return agent_error(
                 ErrorCode::NotFound,
@@ -1050,7 +1049,7 @@ impl Agents {
                     say!("worker: renewing {}'s run token: {e:#}", l.attempt);
                 }
                 // Recall and remember are the run's repo's, as this worker
-                // reads it from the run's folder (S4): never the caller's.
+                // reads it from the run's folder: never the caller's.
                 let body = if matches!(segs.as_slice(), ["recall"] | ["memory"]) { self.run_repo_body(&l, &bytes).await } else { bytes.to_vec() };
                 // A wait holds as long as it asked, then some.
                 let secs = if segs.as_slice() == ["messages", "wait"] {
@@ -1064,7 +1063,7 @@ impl Agents {
     }
 
     /// A recall's or memory's body, its `repo` the run's folder's (what
-    /// `git` says its origin is, here) and `all` dropped (S4).
+    /// `git` says its origin is, here) and `all` dropped.
     async fn run_repo_body(&self, l: &super::journal::Launch, bytes: &[u8]) -> Vec<u8> {
         let mut v: Value = serde_json::from_slice(bytes).unwrap_or_else(|_| json!({}));
         let cwd = l.activation.as_ref().and_then(|a| a.activate.as_ref()).map(|a| std::path::PathBuf::from(&a.launch.cwd));
@@ -1098,8 +1097,8 @@ impl Agents {
                 // the mirror omits the pid (`pid: None`) but reports a
                 // foreground process name, normalize both sides and allow
                 // brief wrapper lag, `mirror.rs`'s `pi` rewrite for
-                // `node`/`bun`, and macOS `/bin/sh` reporting `ucomm=bash`
-                // (r5-N4, r6-nits). Under `Seen::Unknown` (transient Rex
+                // `node`/`bun`, and macOS `/bin/sh` reporting `ucomm=bash`.
+                // Under `Seen::Unknown` (transient Rex
                 // disconnect or partial coverage), the live pid check plus
                 // the 256-bit bearer token still hold.
                 let (_, comm) = anc.get(&p)?;
@@ -1119,7 +1118,7 @@ impl Agents {
         None
     }
 
-    /// §10.7 step 3: a hook becomes a `Hook` event on the attempt's stream,
+    /// A hook becomes a `Hook` event on the attempt's stream,
     /// after its `Started` (`Worker::hook_event`).
     fn hook(&self, l: &super::journal::Launch, body: &[u8]) -> Response {
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -1155,7 +1154,7 @@ impl Agents {
         }
     }
 
-    /// `wh share PORT` from a remote run's pane (WH-FLEET §9 step 4): the
+    /// `wh share PORT` from a remote run's pane: the
     /// preview opens here, on this Mac's loopback service, and its message
     /// goes to you from the run's control plane. It comes down when you
     /// answer, the pane closes, the app goes quiet, or the agent stops it.
@@ -1287,7 +1286,7 @@ impl Agents {
 }
 
 /// JSON body sent to `POST /agent/v1/checks`, carrying `timeout_s` so the
-/// control plane pins the exact check definition digest (§26.7).
+/// control plane pins the exact check definition digest.
 pub(crate) fn check_report_payload(ran: &crate::checks::Ran) -> Value {
     use base64::Engine;
     json!({
@@ -1311,10 +1310,10 @@ fn check_state(run: &str) -> Response {
 }
 
 /// A hook from a pane that holds no run now: as `/api/hook` takes one, only
-/// from a process in the pane it names, under its foreground process (S3):
+/// from a process in the pane it names, under its foreground process:
 /// a body's block alone is never enough. While a remote launch still holds
 /// the block in this worker's partition, refuse rather than falling through
-/// to the local tracker (r5-S-B).
+/// to the local tracker.
 fn legacy_hook(w: &Worker, hub: &crate::hub::Shared, peer: i32, anc: &Ancestry, body: &[u8]) -> Response {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let (Some(event), Some(block)) = (v["event"].as_str(), v["block"].as_str()) else { return (StatusCode::OK, Json(json!({}))).into_response() };

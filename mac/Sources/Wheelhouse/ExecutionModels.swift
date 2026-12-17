@@ -1,8 +1,7 @@
 import Foundation
 
 // Typed Swift models for Fleet v2 runs, attempts, workers, the change feed,
-// placement explanations and attention items (docs/fleet-v2.md §3, §9, §18.10,
-// §21.2, §23.2). Unknown fields are ignored by JSONDecoder, and enums that
+// placement explanations and attention items. Unknown fields are ignored by JSONDecoder, and enums that
 // may gain cases on a newer hub carry an `.other(String)` fallback so newer
 // servers never break decoding.
 
@@ -17,7 +16,7 @@ enum ExecutionTone: Equatable, Hashable, Sendable {
     case working, progress, warn, error, done, idle
 }
 
-// MARK: - Run & Attempt models (§3.3, §3.4, §3.7)
+// MARK: - Run & Attempt models
 
 enum Desired: Hashable, Sendable, Codable {
     case run
@@ -260,7 +259,7 @@ enum WakePolicy: Hashable, Sendable, Codable {
     }
 }
 
-/// How fresh the live view of an attempt or worker is (§3.4).
+/// How fresh the live view of an attempt or worker is.
 enum RunObservation: Hashable, Sendable, Codable {
     case current(ageMs: UInt64?)
     case stale(ageMs: UInt64?, reason: String?)
@@ -549,7 +548,7 @@ struct AttemptState: Hashable, Sendable, Codable, Identifiable {
     }
 }
 
-/// Owner commands a run can permit (§9.2).
+/// Owner commands a run can permit.
 enum RunAction: String, Hashable, Sendable, Codable, CaseIterable, Identifiable {
     case cancel
     case retry
@@ -868,7 +867,7 @@ struct RunCommandDraft: Hashable, Sendable {
 }
 
 /// Keeps one 32-hex command ID while a form's payload stays unchanged, so
-/// retrying after an uncertain response replays safely (§9.1).
+/// retrying after an uncertain response replays safely.
 final class StableCommandId {
     private var key: String?
     private var current = ""
@@ -904,7 +903,7 @@ struct RunAllocation: Hashable, Sendable, Codable {
     let state: String
 }
 
-/// Full response from `GET /api/v1/runs/{run}` (§23.1, §23.2).
+/// Full response from `GET /api/v1/runs/{run}`.
 struct RunDetailResponse: Hashable, Sendable, Codable {
     let run: RunState
     var allocations: [RunAllocation]
@@ -937,7 +936,7 @@ struct RunsListResponse: Hashable, Sendable, Codable {
     var next: String?
 }
 
-// MARK: - Placement & Explanation models (§18.10)
+// MARK: - Placement & Explanation models
 
 enum PlacementStage: Hashable, Sendable, Codable {
     case held, eligibility, capacity, permits, queue, provider, preparation, startup, placed, ended
@@ -1215,7 +1214,7 @@ struct PlacementTargets: Hashable, Sendable, Codable {
     let `default`: PlacementDefault
 }
 
-// MARK: - Worker, Capabilities, Pool models (§3.6, §19.6, §23.2)
+// MARK: - Worker, Capabilities, Pool models
 
 enum WorkerKind: Hashable, Sendable, Codable {
     case embedded, host, sandbox
@@ -1604,7 +1603,7 @@ struct AttemptBrief: Hashable, Sendable, Codable, Identifiable {
 }
 
 /// Complete worker view served by `GET /api/v1/workers`, `GET /api/v1/workers/{worker}`,
-/// and the change feed (§23.2).
+/// and the change feed.
 struct WorkerView: Hashable, Sendable, Codable, Identifiable {
     let worker: String
     let label: String
@@ -1782,7 +1781,7 @@ struct WorkersListResponse: Hashable, Sendable, Codable {
     let workers: [WorkerView]
 }
 
-// MARK: - Pools & Docket hints (§19.6, §21.1)
+// MARK: - Pools & Docket hints
 
 struct PoolMember: Hashable, Sendable, Codable {
     let worker: String
@@ -1847,7 +1846,7 @@ struct DocketHint: Hashable, Sendable, Codable {
     let status: String
 }
 
-// MARK: - Change feed (§21.2)
+// MARK: - Change feed
 
 enum FeedSubject: Hashable, Sendable, Codable {
     case run(String)
@@ -2091,7 +2090,7 @@ struct FeedChangesPage: Hashable, Sendable, Decodable {
     }
 }
 
-// MARK: - API Errors (§3.5)
+// MARK: - API Errors
 
 struct ApiErrorBody: Hashable, Sendable, Codable {
     let code: String
@@ -2113,7 +2112,7 @@ struct ApiErrorEnvelope: Hashable, Sendable, Codable {
     let error: ApiErrorBody
 }
 
-// MARK: - Attention items (§4.6, §23.3, M3-F)
+// MARK: - Attention items
 
 /// Typed model for quarantined-run, quarantined-worker, and fleet attention items.
 struct FleetAttentionItem: Hashable, Sendable, Codable {

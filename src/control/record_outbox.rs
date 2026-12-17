@@ -1,9 +1,9 @@
 //! Record entries a committed edge names that this hub can't sign now,
-//! because the docket's pen is away (docs/fleet-v2.md §5.2, §6.2, V2). The
+//! because the docket's pen is away. The
 //! edge's control rows always commit; its entries wait in
 //! `exec_record_outbox`, in order, and go on the record when the docket is
-//! writable here again: on the pen's return, before `agents::settle`
-//! (§5.4 #6), and at boot. Never dropped: `wh doctor` lists what waits.
+//! writable here again: on the pen's return, before `agents::settle`,
+//! and at boot. Never dropped: `wh doctor` lists what waits.
 
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -33,19 +33,19 @@ pub enum Written {
     Stored(Stored),
     /// Waiting for the docket's pen, at this place in the queue.
     Queued(i64),
-    /// Not kept: its docket was shared after the fact (V11d's backstop, which
-    /// V11d's own rule should leave unreached). Why, for the event's row.
+    /// Not kept: its docket was shared after the fact (a backstop, which
+    /// the sharing rule should leave unreached). Why, for the event's row.
     Dropped(String),
 }
 
-/// Sign `e` as the hub and store it; or queue it (V2): when its docket's
+/// Sign `e` as the hub and store it; or queue it: when its docket's
 /// pen is away, and whenever entries already wait for that docket, so it
 /// never goes on the record ahead of them. A queued entry is kept, so it
 /// isn't counted as a write this Mac skipped. Any other refusal is an
 /// error.
 pub fn write(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: RunEntry<'_>) -> Result<Written> {
     let writable = s.writable(tx, e.docket);
-    // V11d's backstop: an admitted transition never fails because its docket
+    // A backstop: an admitted transition never fails because its docket
     // was shared after the fact. It commits; its entry is dropped, and said.
     if let Err(Unwritable::Shared { .. }) = &writable {
         let what = e.data["event"].as_str().map(|ev| format!("{} {ev}", e.kind)).unwrap_or_else(|| e.kind.to_string());
@@ -120,7 +120,7 @@ pub fn waiting(c: &Connection) -> Result<Vec<(String, i64, String)>> {
     Ok(rows)
 }
 
-/// §5.4 #6: `docket` is writable here again. In one commit, each entry
+/// `docket` is writable here again. In one commit, each entry
 /// queued for it is signed as the hub in order, its `data` gaining
 /// `queued_at`, appended, and taken off the queue. A docket whose pen is
 /// still away keeps them all. The count drained.

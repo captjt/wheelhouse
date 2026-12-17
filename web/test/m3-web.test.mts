@@ -1,4 +1,4 @@
-// M3-G web and phone tests (docs/fleet-v2.md §21.8, §23.2, §24.1, §24.2, §29.2):
+// M3 web and phone tests:
 // regression tests for WorkerView/Capabilities/slots, RunBook on the change feed,
 // placement picker/preview/explanation, grant and rotation, pools, and fleet attention.
 import assert from "node:assert/strict";
@@ -101,7 +101,7 @@ test("regression: capabilities.agents formats AgentCap objects instead of [objec
   assert.equal(line, "macos/aarch64 · rex 1.0.1 · claude-code 2.1.341, codex");
 });
 
-// ---- RunBook on the change feed (§21.8) and `changes` hint (follow.ts) ----
+// ---- RunBook on the change feed and `changes` hint (follow.ts) ----
 
 test("follow.ts handles changes hint without triggering all/beyondRuns, while unknown events set all", () => {
   const c = addEvent(emptyChange(), JSON.stringify(feed.hint), 100);
@@ -192,7 +192,7 @@ test("RunBook replays m3/feed.json snapshot (2 pages), changes (seq ordering, co
   assert.equal(b.version, vBeforeChanges + 1);
   assert.equal(b.cursor, "c1.3f9a2c4e5b6d7081.1348");
   assert.equal(b.run(runId)?.revision, 3);
-  assert.equal(b.run(runId)?.attempts?.[0].observation.quality, "unreachable", "higher seq replaces same-revision run (M3r1-B1)");
+  assert.equal(b.run(runId)?.attempts?.[0].observation.quality, "unreachable", "higher seq replaces same-revision run");
   assert.equal(b.runSeq(runId), 1343);
   assert.equal(b.worker(mbpWorker.worker)?.state, "draining");
   assert.equal(b.workers()?.length, 2, "mini removed at seq 1348");
@@ -257,7 +257,7 @@ test("RunBook works both before and after server wires changes hints, and loops 
   assert.equal(b.hasChangesHint, true);
   assert.equal(pageCount, 2, "seq <= cursorSeq does not fetch");
 
-  // Now M1 `run` events are ignored (§21.8)
+  // Now M1 `run` events are ignored
   const m1After = addEvent(emptyChange(), JSON.stringify({ type: "run", run: "a".repeat(32), docket: "D-12", revision: 5 }), 120);
   await Promise.all(b.follow(m1After));
   assert.equal(pageCount, 2, "M1 run event ignored once changes hints are active");
@@ -268,12 +268,12 @@ test("RunBook works both before and after server wires changes hints, and loops 
   assert.equal(pageCount, 3);
 });
 
-// ---- placement picker, preview and explanation (§18.5, §18.10, §24.1, §24.2) ----
+// ---- placement picker, preview and explanation ----
 
 const targetsFixture: PlacementTargets = m3Fixture("targets").response.body;
 const placementFixture = m3Fixture("placement");
 
-test("WherePicker targets from m3/targets.json: Git offers all rows, folder offers only This Mac (§18.5)", () => {
+test("WherePicker targets from m3/targets.json: Git offers all rows, folder offers only This Mac", () => {
   const gitRows = targetsForWorkspace(targetsFixture.targets, "git");
   assert.deepEqual(
     gitRows.map((t) => t.label),
@@ -285,7 +285,7 @@ test("WherePicker targets from m3/targets.json: Git offers all rows, folder offe
   assert.equal(gitRows[4].kind, "pool");
   assert.deepEqual(gitRows[4].members, ["studio", "mbp", "mini"]);
 
-  // Folder offers only This Mac (§18.5)
+  // Folder offers only This Mac
   const folderRows = targetsForWorkspace(targetsFixture.targets, "folder");
   assert.equal(folderRows.length, 1);
   assert.equal(folderRows[0].label, "This Mac");
@@ -428,7 +428,7 @@ test("placement preview, targets, explanation and submit against m3/placement.js
   assert.equal(calls.at(-1)?.path, "/api/v1/runs");
 });
 
-// ---- Workers view in full, grant editing and rotation (§19.2–§19.4, §23.2, §24.2) ----
+// ---- Workers view in full, grant editing and rotation ----
 
 test("WorkerView full formatting against m3/feed.json: runtimes, link, disk, attempts", () => {
   const mbpAfter: WorkerView = feed.changes[0].response.body.changes[1].object;
@@ -450,7 +450,7 @@ test("WorkerView full formatting against m3/feed.json: runtimes, link, disk, att
   assert.equal(items[0].held, false);
 });
 
-test("grant editing: validation, embedded worker allowed, body and stale_revision retry (§19.2)", async () => {
+test("grant editing: validation, embedded worker allowed, body and stale_revision retry", async () => {
   assert.equal(canEditGrant(studioWorker), true, "embedded worker takes grants");
   assert.equal(canEditGrant({ state: "revoked" }), false);
   assert.equal(poolNameOk("mac-1"), true);
@@ -490,7 +490,7 @@ test("grant editing: validation, embedded worker allowed, body and stale_revisio
   assert.equal(res.kind, "done");
 });
 
-test("invite with pools and labels, and rotation invite for a live worker (§19.4)", async () => {
+test("invite with pools and labels, and rotation invite for a live worker", async () => {
   // Invite with pools and labels
   const ask = { ...emptyInvite(), label: "mbp", pools: ["mac"], labels: "gpu", max_slots: "6" };
   assert.equal(inviteProblem(ask), null);
@@ -519,7 +519,7 @@ test("invite with pools and labels, and rotation invite for a live worker (§19.
   assert.equal(sent.ok, true);
 });
 
-// ---- Pools (Settings › Pools, §19.1, §19.6, §24.2) ----
+// ---- Pools (Settings › Pools) ----
 
 test("host pool validation, PUT/DELETE bodies, stale_revision and invalid_state, and provider pool offer merge", async () => {
   const macPool: PoolView = feed.changes[0].response.body.changes[2].object;
@@ -589,7 +589,7 @@ test("host pool validation, PUT/DELETE bodies, stale_revision and invalid_state,
   assert.match(offerText, /tools: git, rust/);
 });
 
-// ---- Inbox fleet attention items (M3-F, §24.2) ----
+// ---- Inbox fleet attention items ----
 
 test("Inbox fleet attention items open the run or worker and never collapse distinct fleet alerts", () => {
   const wId = mbpWorker.worker;
@@ -670,7 +670,7 @@ test("Inbox fleet attention items open the run or worker and never collapse dist
   assert.equal(fleetAttentionTarget({ kind: "quarantined", text: "D-1/r1 stalled" }), null);
 });
 
-// ---- Round 2 regression tests (r1-B1, r1-S1..S10, nits) ----
+// ---- Regression tests ----
 
 const deferred = <T,>() => {
   let r!: (v: T) => void;

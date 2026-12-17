@@ -1,5 +1,4 @@
-//! M3-B's dispatcher tests (docs/fleet-v2.md §18.1, §18.8, §29.2): the
-//! pass off the lock, `commit_plan`'s rechecks, the fast path, the held
+//! M3's dispatcher tests: the pass off the lock, `commit_plan`'s rechecks, the fast path, the held
 //! dockets, A3w (`m3/withdraw.json`), T06's races, and a Git run prepared
 //! from a local clone.
 
@@ -14,7 +13,7 @@ thread_local! {
     pub(crate) static SETTINGS: std::cell::RefCell<Option<ExecutionSettings>> = const { std::cell::RefCell::new(None) };
 }
 
-/// §18.13's settings, as `f` changes them, for this test's thread.
+/// The execution settings, as `f` changes them, for this test's thread.
 fn settings(f: impl FnOnce(&mut ExecutionSettings)) {
     let mut s = execution_settings_from(&json!({}));
     f(&mut s);
@@ -101,7 +100,7 @@ fn to_worker(plan: &Plan) -> Vec<WorkerId> {
         .collect()
 }
 
-/// Whether the dispatcher was woken (one extra pass, M3r1-S2e).
+/// Whether the dispatcher was woken (one extra pass).
 async fn woken(core: &Core) -> bool {
     tokio::time::timeout(Duration::from_millis(20), core.runs.wake.notified()).await.is_ok()
 }
@@ -177,7 +176,7 @@ async fn t06_two_offers_race_the_last_slot_and_the_last_permit() {
     assert_eq!((q.code, q.text.as_str()), (ReasonCode::PermitExhausted, "Waiting · the claude account is at its limit (1 of 1)"));
 }
 
-/// §18.1's recheck (M3r1-S2): a placement whose run, worker or pool
+/// The recheck: a placement whose run, worker or pool
 /// revision changed between plan and commit, or whose account's `max` was
 /// lowered meanwhile, writes nothing, wakes the dispatcher once more, and
 /// is planned again.
@@ -231,7 +230,7 @@ async fn a_failed_recheck_writes_nothing_and_the_run_is_planned_again() {
 }
 
 /// A wait is written only when its code changed, and only if the run is
-/// still at the plan's revision (M3r1-S2d): one whose run moved is skipped.
+/// still at the plan's revision: one whose run moved is skipped.
 #[test]
 fn a_wait_whose_run_moved_is_skipped() {
     let mut core = at::core();
@@ -256,7 +255,7 @@ fn a_wait_whose_run_moved_is_skipped() {
     assert_eq!(run_of(&core, run).revision, rev, "the same code: no new revision");
 }
 
-/// r2-N8 and M3r1-B3: the pen hold is the one failed recheck that writes,
+/// The pen hold is the one failed recheck that writes,
 /// as a wait in its own savepoint, and its docket is held: its runs leave
 /// the demand until a `docket` event for it, or 60 s. Another offer whose
 /// recheck fails in the same commit writes nothing.
@@ -304,7 +303,7 @@ fn the_pen_hold_is_written_as_a_wait_and_holds_its_docket() {
     assert!(!shared.lock().runs.held().contains_key(&d) || shared.lock().runs.held()[&d] == ReasonCode::PenAway, "expired, then held again by this pass's own recheck");
 }
 
-/// §18.1's fast path (X2): a lone submit is placed in the submit's own
+/// The fast path: a lone submit is placed in the submit's own
 /// call; with another run queued it isn't, and the next pass places it in
 /// its turn. No start skips the queue.
 #[test]
@@ -327,8 +326,8 @@ fn a_lone_submit_is_placed_at_once_and_one_behind_others_waits_its_turn() {
     assert_eq!(run_of(&shared.lock(), waits.run).status, RunStatus::Queued, "a pin to a worker that isn't there never blocks its flow");
 }
 
-/// §18.11 on the control plane: a Git run on a worker with its clone is
-/// prepared from it (`LocalClone`), and its workspace key is §3.8's
+/// On the control plane: a Git run on a worker with its clone is
+/// prepared from it (`LocalClone`), and its workspace key is
 /// `git:<repo>:isolated:<run>.<n>`.
 #[test]
 fn a_git_run_is_prepared_from_a_local_clone() {
@@ -353,7 +352,7 @@ fn a_git_run_is_prepared_from_a_local_clone() {
     assert_eq!(a.workspace_key.as_deref(), Some(format!("folder:{}:/Users/you/git/api", at::worker()).as_str()));
 }
 
-/// `m3/withdraw.json` (§18.8, §27.1): an `auto` run offered to a laptop
+/// `m3/withdraw.json`: an `auto` run offered to a laptop
 /// that goes quiet is withdrawn at the start of the first pass 150 s after
 /// its last exchange, its pending Offer voided and a `ReleaseOffer` queued,
 /// its requeue uncounted with its place kept and nothing on the record; the
@@ -412,7 +411,7 @@ fn at_155_s(mut core: Core, studio: WorkerId, mbp: WorkerId) -> Shared {
     shared
 }
 
-/// `m3/withdraw.json` (§18.8, §27.1): an `auto` run offered to a laptop
+/// `m3/withdraw.json`: an `auto` run offered to a laptop
 /// that goes quiet is withdrawn at the start of the first pass 150 s after
 /// its last exchange, its pending Offer voided and a `ReleaseOffer` queued,
 /// its requeue uncounted with its place kept and nothing on the record; the
@@ -463,7 +462,7 @@ fn withdraw_json_replays_a3w() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    // V16: the pending Offer is rewritten in place as its ReleaseOffer, at 17, still pending.
+    // The pending Offer is rewritten in place as its ReleaseOffer, at 17, still pending.
     assert_eq!(rows.len(), 1, "no second row: {rows:?}");
     let release: wire::WireCommand = serde_json::from_str(&rows[0].2).unwrap();
     assert_eq!((rows[0].0, rows[0].1.as_str(), release.lane, release.command), (17, "pending", Lane::Run, offer.command), "its cmd_seq and command_id kept");
@@ -516,10 +515,10 @@ fn withdraw_json_keeps_a_pin_and_ends_a_stopping_run_canceled() {
     assert_eq!(cs::charged(core.store.conn(), "permit:claude").unwrap(), 1, "the pinned one's only");
 }
 
-/// §18.7 (r2-call1): `retry --supersede` of an Unknown attempt holds it as
+/// `retry --supersede` of an Unknown attempt holds it as
 /// `mark_lost` does: `held`, its slot still charged, until stop proof
 /// releases it. On a revoked worker, whose runtime is fenced, it releases
-/// at once (M3r1-S7).
+/// at once.
 #[tokio::test]
 async fn a_supersede_of_an_unknown_attempt_is_held_until_stop_proof() {
     use tower::ServiceExt;
@@ -559,7 +558,7 @@ async fn a_supersede_of_an_unknown_attempt_is_held_until_stop_proof() {
     }
 }
 
-/// B1, decision V16: A3w rewrites the pending Offer in place, so the
+/// A3w rewrites the pending Offer in place, so the
 /// laptop's command stream has no hole. Back from sleep, it journals what's
 /// pending and acks its highest contiguous `cmd_seq`: the acks pass the
 /// rewritten row and the command after it, and nothing stays pending. (At
@@ -629,7 +628,7 @@ fn writable_host(core: &mut Core, n: u8) -> WorkerId {
     w
 }
 
-/// S1 (the reviewer's probe): two writable runs on one lineage and an
+/// Two writable runs on one lineage and an
 /// unrelated isolated run, in one pass. The demand carries each writer's
 /// key, so the plan places one writer and the other waits
 /// `workspace_locked`; the unrelated run places. (At `35b5e4a` the plan
@@ -649,8 +648,8 @@ fn one_lineage_planned_twice_never_stalls_the_pass() {
     let _ = pass(&shared);
     let core = shared.lock();
     assert_eq!((run_of(&core, a).status, run_of(&core, b).status, run_of(&core, c).status), (RunStatus::Placing, RunStatus::Queued, RunStatus::Placing));
-    // Two plans made apart race one lineage: the second's recheck (§18.1
-    // item 6) skips it, and a constraint the store refuses is a skip too,
+    // Two plans made apart race one lineage: the second's recheck (its
+    // sixth check) skips it, and a constraint the store refuses is a skip too,
     // never the pass's error: the other offers in its plan commit.
     drop(core);
     let mut core = at::core();
@@ -666,7 +665,7 @@ fn one_lineage_planned_twice_never_stalls_the_pass() {
     assert_eq!((run_of(&core, b).status, run_of(&core, c).status), (RunStatus::Queued, RunStatus::Placing));
 }
 
-/// S1 (the reviewer's probe): a writer live on lineage `main` and another
+/// A writer live on lineage `main` and another
 /// queued on it: the queued one waits `workspace_locked` in the plan and
 /// takes no slot, and an unrelated run places. (At `35b5e4a` every pass's
 /// commit failed, and the unrelated run never placed.)
@@ -687,7 +686,7 @@ fn a_live_writer_never_blocks_the_fleet() {
     assert_eq!((run_of(&core, b).status, q.code, q.text.as_str()), (RunStatus::Queued, ReasonCode::WorkspaceLocked, "Waiting · its workspace is still held by an earlier attempt"));
 }
 
-/// S3 (the reviewer's probe): S10 applies in the pass. A queued basic run
+/// One driver per Rex applies in the pass. A queued basic run
 /// whose host's Rex was enrolled as a worker after the run was accepted
 /// waits `identity_conflict` (one driver per Rex); and one enrolled between
 /// plan and commit is skipped by the recheck. (At `35b5e4a` the pass never
@@ -738,7 +737,7 @@ fn a_basic_run_waits_when_its_rex_was_enrolled_since_accept() {
     assert!(cs::attempts(core.store.conn(), basic).unwrap().is_empty());
 }
 
-/// S5, decision V17: wait codes don't churn. Five normal runs on one host
+/// Wait codes don't churn. Five normal runs on one host
 /// of 2 slots (the reserve keeps one): over passes where a slot frees and
 /// is taken again, the waiting runs' live code moves between `fair_share`
 /// (eligible when the pass began, lost to an earlier placement) and
@@ -800,7 +799,7 @@ fn capacity_waits_are_written_once_while_their_code_moves() {
     }
 }
 
-/// S7: one clock (§18.14). A run's `queued_at` is the hub's clock's at
+/// One clock. A run's `queued_at` is the hub's clock's at
 /// accept, so aging follows a `FakeClock`; a decline admitted from a worker
 /// ends its attempt at the clock's time, so row 0's ten minutes follow it
 /// too. (At `35b5e4a` both were the system clock's: an advanced FakeClock
@@ -841,7 +840,7 @@ fn aging_and_row_0_follow_the_hubs_clock() {
     assert_eq!(declined(&core)[0].ago_ms, 10 * 60_000, "row 0 lets mbp go at 10 min of the hub's clock");
 }
 
-/// S6: `placement.json`'s `given.facts`, decoded, through `snapshot_on` on a
+/// `placement.json`'s `given.facts`, decoded, through `snapshot_on` on a
 /// store holding its workers, their live attempts and allocations, gives
 /// `given.snapshot`: reachability from each link's time since its last
 /// exchange (mini, 95 s: unreachable) and the embedded link; unmanaged
@@ -1008,7 +1007,7 @@ async fn call(shared: &Shared, method: &str, uri: &str, body: &str) -> (axum::ht
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-/// S6: placement's routes. `run_placement` is 404 for a run it doesn't know.
+/// Placement's routes. `run_placement` is 404 for a run it doesn't know.
 /// `preview_route` is 400 for a body that isn't one, 422 for a spec
 /// normalization or `check` refuses, and 200 with the explanation of a run
 /// not made: built as the pass's demand would be (its writer key, so a
@@ -1081,7 +1080,7 @@ async fn placement_routes_answer_as_section_28_4_says() {
     assert_eq!(v["default"], json!({ "kind": "worker", "worker": at::worker() }), "{v}");
 }
 
-/// S6: `explain_on` at each stage: queued (the plan's live code), Preparation
+/// `explain_on` at each stage: queued (the plan's live code), Preparation
 /// (A3w's words for a quiet worker and a draining one; a pin's), Startup,
 /// Placed (the placement note), and Ended.
 #[test]
@@ -1128,7 +1127,7 @@ fn a_runs_explanation_says_where_it_is() {
     assert_eq!((x.stage, x.text.as_str()), (crate::execution::placement::Stage::Ended, "Ended: canceled"));
 }
 
-/// S6: a v1 request accepted before M3 (a folder with `auto`, which M1 kept
+/// A v1 request accepted before M3 (a folder with `auto`, which M1 kept
 /// `auto`) replays through `submit` after the upgrade: normalized under the
 /// rules it was accepted with, its stored digest matches, and it gets its
 /// first answer. One accepted after `exec.m3_at` is normalized as M3 does.
@@ -1163,7 +1162,7 @@ fn a_request_accepted_before_m3_replays_through_submit() {
     assert!(matches!(e.code, ErrorCode::RequestConflict | ErrorCode::InvalidSpec), "after m3_at, M3's rules: {e:?}");
 }
 
-/// P02's shape (simulated, §29.3; with M3-Q): 50 workers of 4 slots and
+/// P02's shape (simulated): 50 workers of 4 slots and
 /// 100 queued runs across 10 projects and two roles. One pass (snapshot on
 /// the store, plan, commit) offers 64, the budget, keeping each worker's
 /// interactive reserve; its time is printed.
@@ -1252,7 +1251,7 @@ fn fairness_forgets_a_quiet_flow_after_an_hour() {
     assert_eq!(runs.fair_at.len(), 2);
 }
 
-/// S1's safety net: a constraint the store refuses inside one offer's
+/// The recheck's safety net: a constraint the store refuses inside one offer's
 /// savepoint (here a trigger refusing one run's attempt) skips that offer,
 /// and the rest of the plan commits; never the pass's error. (At
 /// `35b5e4a` it rolled back the whole commit, every pass.)
@@ -1274,10 +1273,10 @@ fn a_constraint_inside_one_offer_is_skipped_not_the_pass() {
     assert!(cs::attempts(core.store.conn(), a).unwrap().is_empty(), "nothing written for the refused one");
 }
 
-/// V18: an attempt still Offered whose Offer row in exec_outbox is still
+/// Early withdrawal: an attempt still Offered whose Offer row in exec_outbox is still
 /// pending is withdrawn at `execution.offer_unacked_after` (default 10 s)
 /// when the worker has not exchanged since it was queued, rewriting the Offer
-/// in place as ReleaseOffer (V16) and requeuing the run uncounted.
+/// in place as ReleaseOffer and requeuing the run uncounted.
 #[test]
 fn v18_unacked_offer_is_withdrawn_at_10_s_on_a_silent_worker() {
     let clock = std::sync::Arc::new(crate::clock::FakeClock::at("2026-12-14T10:00:00.000Z"));
@@ -1309,11 +1308,11 @@ fn v18_unacked_offer_is_withdrawn_at_10_s_on_a_silent_worker() {
     assert_eq!((r.status, r.requeues, r.queue_seq), (RunStatus::Queued, 2, Some(42)), "uncounted requeue keeps queue_seq");
     let rows = cs::outbox_of(core.store.conn(), me).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!((rows[0].cmd_seq, rows[0].command), (offer_row.cmd_seq, offer_row.command), "V16 rewritten in place");
+    assert_eq!((rows[0].cmd_seq, rows[0].command), (offer_row.cmd_seq, offer_row.command), "rewritten in place");
     assert!(matches!(rows[0].body, wire::Command::ReleaseOffer(_)));
 }
 
-/// V18: an unacked Offer is NOT withdrawn early when the worker exchanged
+/// An unacked Offer is NOT withdrawn early when the worker exchanged
 /// after the Offer was queued (even if it has not acked the Offer yet).
 #[test]
 fn v18_unacked_offer_stays_when_worker_exchanged_after_queue() {
@@ -1339,7 +1338,7 @@ fn v18_unacked_offer_stays_when_worker_exchanged_after_queue() {
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Offered);
 }
 
-/// V18: once the Offer row in exec_outbox is acked, V18 does not withdraw it
+/// Once the Offer row in exec_outbox is acked, it isn't withdrawn
 /// early even if the worker goes silent before sending Reserved.
 #[test]
 fn v18_acked_offer_is_not_withdrawn_early() {
@@ -1363,7 +1362,7 @@ fn v18_acked_offer_is_not_withdrawn_early() {
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Offered);
 }
 
-/// V18: a pinned run waits for its worker even when its Offer stays unacked
+/// A pinned run waits for its worker even when its Offer stays unacked
 /// past `execution.offer_unacked_after`.
 #[test]
 fn v18_pinned_unacked_offer_waits_for_its_worker() {
@@ -1384,7 +1383,7 @@ fn v18_pinned_unacked_offer_waits_for_its_worker() {
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Offered);
 }
 
-/// V18: after an unacked Offer is withdrawn from a silent worker, that worker
+/// After an unacked Offer is withdrawn from a silent worker, that worker
 /// stays ineligible (row 2) until it exchanges again, so the same pass places
 /// the run onto a healthy worker instead of looping back to the silent one.
 #[test]
@@ -1430,7 +1429,7 @@ fn v18_silent_worker_is_skipped_until_it_exchanges_again() {
     }
 }
 
-/// S1 (r2-S1): an A3w `withdrawn` attempt is never treated as a row-0 decline;
+/// An A3w `withdrawn` attempt is never treated as a row-0 decline;
 /// row 0 covers only a worker's `Declined` or `PrepareFailed` event.
 #[test]
 fn withdrawn_attempt_is_not_a_row0_decline() {
@@ -1452,8 +1451,8 @@ fn withdrawn_attempt_is_not_a_row0_decline() {
     assert!(dec.is_empty(), "A3w withdrawal must not become a row-0 decline: {dec:?}");
 }
 
-/// S4 (r2-S4): after a control-plane restart (`Runs` and `Links` fresh, so
-/// `offer_queued` is empty), V18's boot rule measures pending Offers from
+/// After a control-plane restart (`Runs` and `Links` fresh, so
+/// `offer_queued` is empty), early withdrawal's boot rule measures pending Offers from
 /// `boot_ms`: a worker that has not exchanged since boot loses its pending
 /// Offer at `boot + offer_unacked_after`, while one that has exchanged since
 /// boot keeps its Offer.

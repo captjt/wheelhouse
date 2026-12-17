@@ -13,7 +13,7 @@ use crate::runtime::Kind;
 pub const TERMINAL: &str = "com.superlogical.terminal";
 
 /// How much of a runtime's server, session or pane its follower's last read
-/// covered (WH-FLEET §9). What a read missed isn't taken as gone: it's kept
+/// covered. What a read missed isn't taken as gone: it's kept
 /// as last read, stale, until a read lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,8 +35,8 @@ impl Coverage {
     }
 }
 
-/// What the mirror shows of a tracked agent's pane, for its docket (WH-FLEET
-/// I07: evidence outranks liveness). Only `Gone` starts the grace before its
+/// What the mirror shows of a tracked agent's pane, for its docket
+/// (evidence outranks liveness). Only `Gone` starts the grace before its
 /// docket lets it go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seen {
@@ -71,14 +71,14 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     /// The pane's foreground process when the report arrived, as Rex keeps
-    /// it (`owner {pid, name}`): what a wrapper's record is checked against
-    /// (docs/fleet-v2.md §8.3, N5). Absent when Rex couldn't tell.
+    /// it (`owner {pid, name}`): what a wrapper's record is checked against.
+    /// Absent when Rex couldn't tell.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_owner")]
     pub owner: Option<Owner>,
 }
 
-/// An `owner` that doesn't read is no owner: the record itself is kept
-/// (C10). A reader that skipped the whole record would lose an agent's status.
+/// An `owner` that doesn't read is no owner: the record itself is kept.
+/// A reader that skipped the whole record would lose an agent's status.
 fn lenient_owner<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Owner>, D::Error> {
     let v = Option::<Value>::deserialize(d)?;
     Ok(v.and_then(|v| serde_json::from_value(v).ok()))
@@ -94,7 +94,7 @@ pub struct Owner {
 }
 
 /// The app a Wheelhouse wrapper reports as while it waits to start an
-/// agent (`wh __activate`, docs/fleet-v2.md §8.3). Never an agent's.
+/// agent (`wh __activate`). Never an agent's.
 pub const WRAPPER_APP: &str = "wh";
 
 impl Record {
@@ -102,7 +102,7 @@ impl Record {
         self.id.is_empty()
     }
 
-    /// Whether a Wheelhouse wrapper made this record (N4).
+    /// Whether a Wheelhouse wrapper made this record.
     pub fn is_wrapper(&self) -> bool {
         self.effective_app.as_deref().or(self.app.as_deref()) == Some(WRAPPER_APP)
     }
@@ -165,7 +165,7 @@ pub struct Pane {
     /// The foreground process's name, such as `claude` or `zsh`.
     pub process: Option<String>,
     /// The foreground process's id, when Rex gave it: with `process`, what
-    /// tells a live wrapper from another program (docs/fleet-v2.md §8.3, N5).
+    /// tells a live wrapper from another program.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub records: BTreeMap<String, Record>,
@@ -224,7 +224,7 @@ impl Pane {
     /// Before an agent reports anything, the program running says which. A
     /// Wheelhouse wrapper's record (`app: "wh"`) is never taken for the
     /// pane's app, so a wrapper waiting to start an agent isn't an agent,
-    /// and one whose record outlived its exec doesn't hide the agent (N4).
+    /// and one whose record outlived its exec doesn't hide the agent.
     pub fn app(&self) -> Option<&str> {
         fn app(r: &Record) -> Option<&str> {
             r.effective_app.as_deref().or(r.app.as_deref()).filter(|_| !r.is_wrapper())
@@ -302,7 +302,7 @@ pub struct Link {
     pub coverage: Coverage,
     /// Events from this server were missed (`EventsLost`): its session list
     /// and layouts are unread until a full re-read lands, even when no
-    /// sessions are in the mirror yet (review m1-f r4 S1).
+    /// sessions are in the mirror yet.
     #[serde(skip)]
     pub events_lost: bool,
 }
@@ -326,8 +326,8 @@ pub struct Mirror {
     #[serde(skip)]
     pub gone: BTreeSet<String>,
     /// Per-server full-read generation: raised when a full read starts, and
-    /// recorded in `full_read_seq` once that read lands with every layout read
-    /// (review m1-f r5 SF1). A never-shown tracked pane is judged by absence
+    /// recorded in `full_read_seq` once that read lands with every layout read.
+    /// A never-shown tracked pane is judged by absence
     /// only from a full read that started after its adoption.
     #[serde(skip)]
     read_seq: BTreeMap<(Kind, Option<String>), u64>,
@@ -420,7 +420,7 @@ impl Mirror {
         l.coverage != Coverage::Failed && self.panes.get(block).is_some_and(read)
     }
 
-    /// What the mirror shows of the agent in pane `block` (WH-FLEET I07). A
+    /// What the mirror shows of the agent in pane `block`. A
     /// pane that isn't here, or isn't an agent's, is shown gone only by a
     /// close, or by a full read: of the pane, while its server is followed,
     /// or of every session on its server. A failed or missing read shows
@@ -476,7 +476,7 @@ impl Mirror {
 
     /// As [`Mirror::settle_coverage`], with `fresh_list` distinguishing a real
     /// session-list read from a session-only resync: only a real session-list
-    /// read clears `events_lost` (review m1-f r5 N-b, probe S1a).
+    /// read clears `events_lost`.
     pub fn settle_coverage_list(&mut self, k: Kind, server: Option<&str>, listed: bool, fresh_list: bool) -> Coverage {
         let on = |runtime: Kind, host: Option<&str>| on_server(runtime, host, k, server);
         let unread = self.sessions.values().any(|s| on(s.runtime, s.host.as_deref()) && s.coverage == Coverage::Failed)
@@ -794,7 +794,7 @@ mod tests {
         assert!(m.panes["d"].is_agent());
     }
 
-    /// N4, N5: a Wheelhouse wrapper's status record (`app: "wh"`) is never
+    /// A Wheelhouse wrapper's status record (`app: "wh"`) is never
     /// the pane's app, before or after its exec; Rex's `owner` on a record
     /// and the foreground pid are kept.
     #[test]
@@ -825,7 +825,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&r).unwrap()["owner"], json!({ "pid": 7, "name": "wh" }));
     }
 
-    /// C10: an `owner` that doesn't read is no owner, and the record stays.
+    /// An `owner` that doesn't read is no owner, and the record stays.
     #[test]
     fn a_record_with_a_bad_owner_is_kept() {
         for owner in [json!({ "name": "claude" }), json!("garbage"), json!(null)] {

@@ -1,5 +1,5 @@
 {
-  "about": "M4: results (§26.6, §27.3), round 2. The claude reviewer hands in its draft (read stably, its version journaled in wj_results), then a second version after a delta moved the head; the codex reviewer's attempt ends with no draft. The checker gets the admitted draft as inputs; Review finishes the claude reviewer, which ends completed, and the codex one exited, result_missing.",
+  "about": "M4: results. The claude reviewer hands in its draft (read stably, its version journaled in wj_results), then a second version after a delta moved the head; the codex reviewer's attempt ends with no draft. The checker gets the admitted draft as inputs; Review finishes the claude reviewer, which ends completed, and the codex one exited, result_missing.",
   "wj_results": [
     {
       "control": "<the Studio>",
@@ -159,6 +159,6 @@
       ".tmp/inputs/draft/claude-review.json",
       ".tmp/inputs/draft/claude-report.md"
     ],
-    "note": "The delta moved the round head to 5555555 (§26.8), so the checker runs at it and gets the admitted version whose marker names it (v2), never v1."
+    "note": "The delta moved the round head to 5555555, so the checker runs at it and gets the admitted version whose marker names it (v2), never v1."
   }
 }

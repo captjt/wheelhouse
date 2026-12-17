@@ -1,5 +1,5 @@
 {
-  "about": "M1. The create call's reply is lost. The run stays uncertain, never failed, and reconciles without a second start. Proves T03 and T05 (a crash after creation).",
+  "about": "M1. The create call's reply is lost. The run stays uncertain, never failed, and reconciles without a second start. Proves the create's three outcomes and T05 (a crash after creation).",
   "steps": [
     {
       "step": "journal: launch intent (spawn 1), before the create call",
@@ -39,7 +39,7 @@
       ]
     },
     {
-      "step": "evidence: the pane's wrapper status record (B5)",
+      "step": "evidence: the pane's wrapper status record",
       "program_status": {
         "id": "wh",
         "state": "working",

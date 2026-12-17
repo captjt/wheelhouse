@@ -1,4 +1,4 @@
-//! Identifiers (docs/fleet-v2.md §2.1, §3.1): opaque 128-bit IDs, attempt
+//! Identifiers: opaque 128-bit IDs, attempt
 //! references, generations, digests and git object ids.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -62,7 +62,7 @@ impl Id128 {
     }
 }
 
-// §3.1's derive list has no Debug, but every ID type derives it.
+// By hand, as hex, so every ID type's derived Debug prints its hex.
 impl fmt::Debug for Id128 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.hex())

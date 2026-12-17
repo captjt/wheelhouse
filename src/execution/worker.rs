@@ -1,4 +1,4 @@
-//! Worker identity, capabilities and capacity (docs/fleet-v2.md §3.6).
+//! Worker identity, capabilities and capacity.
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -12,7 +12,7 @@ use super::spec::{AgentApp, IsolationMode, RoleKind};
 pub enum WorkerKind {
     Embedded, // inside the control plane's `wh serve`: direct typed calls, same contracts
     Host,     // an enrolled machine running `wh` in worker mode, driving its local Rex
-    Sandbox,  // [Yard 1] a provider's sandbox; its supervisor (deckhand) speaks this protocol
+    Sandbox,  // a provider's sandbox; its supervisor (deckhand) speaks this protocol
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -44,7 +44,7 @@ pub enum ProviderKind {
     Yard,
 }
 
-/// [Yard 1] The scheduler's two kinds of capacity.
+/// The scheduler's two kinds of capacity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Capacity {
@@ -97,12 +97,12 @@ pub struct RuntimeCap {
     pub kind: RuntimeKind,
     pub version: String,
     /// The runtime installation's own id: Rex's `server.status.host_id`, stable
-    /// across restarts (B5). Unique among live workers: a duplicate is
+    /// across restarts. Unique among live workers: a duplicate is
     /// quarantined (one driver per Rex). A Rex with no `host_id` (no state
     /// directory) isn't offered as a worker runtime.
     pub instance: String,
     /// The runtime's boot: Rex's `server.status.instance_id`. A change means a
-    /// Rex restart or restore, and re-runs §8.6's reconciliation (B4, B5).
+    /// Rex restart or restore, and re-runs the worker's reconciliation.
     pub boot: String,
     pub create_idempotency: CreateIdempotency,
     pub coverage: bool, // can report a complete inventory
@@ -117,7 +117,7 @@ pub enum RuntimeKind {
     Rex,
 }
 
-/// [Yard 9] Rex's `session.create`, `new_window`, `new_split`, `new_block` and
+/// Rex's `session.create`, `new_window`, `new_split`, `new_block` and
 /// `new_layer` take an `idempotency_key` through its API (rex-rs), not the CLI. The key
 /// holds for the same method and principal, a short time, and dies with the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,7 +129,7 @@ pub enum CreateIdempotency {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InputCaps {
-    pub readiness: bool, // can classify InputReadiness (§3.9)
+    pub readiness: bool, // can classify InputReadiness
     pub paste: bool,
     pub keys: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -152,7 +152,7 @@ pub struct WorkspaceCaps {
     pub modes: BTreeSet<IsolationMode>,
     pub local_clone: bool, // has configured roots with clones of its own
     pub bundles: bool,     // takes code in, and returns it, as git bundles
-    /// (M3) Each `owner/name` whose clone is configured on this Mac (§18.11).
+    /// (M3) Each `owner/name` whose clone is configured on this Mac.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub repos: BTreeSet<String>,
 }
@@ -174,9 +174,9 @@ pub struct Grant {
     pub roles: BTreeSet<RoleKind>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pools: BTreeSet<String>,
-    pub max_slots: u32, // 0 or u32::MAX: unlimited (M3r1-S6)
+    pub max_slots: u32, // 0 or u32::MAX: unlimited
     pub trust: TrustClass,
-    /// (M3) Owner-set labels a run's `requires: ["label:<x>"]` matches (§19.3).
+    /// (M3) Owner-set labels a run's `requires: ["label:<x>"]` matches.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub labels: BTreeSet<String>,
 }
@@ -197,12 +197,12 @@ pub enum WorkerState {
     Quarantined,
 }
 
-/// The domain line of a sandbox worker's derived ID (§10.3).
+/// The domain line of a sandbox worker's derived ID.
 pub const SANDBOX_WORKER_DOMAIN: &str = "wh-sandbox-worker/v1\n";
 
 impl WorkerId {
     /// A sandbox worker's ID, derived so a replaced pod is the same worker
-    /// and never counts as new capacity (§10.3): the first 16 bytes of
+    /// and never counts as new capacity: the first 16 bytes of
     /// SHA-256 of the domain line, the provider's ID, a newline and the
     /// provider's own sandbox ID. Never a name.
     pub fn for_sandbox(provider: ProviderId, sandbox: &str) -> WorkerId {

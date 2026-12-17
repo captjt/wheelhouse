@@ -1,5 +1,5 @@
 {
-  "about": "Run-spec digest vectors (docs/fleet-v2.md §3.2). `raw` decodes as RawRunSpec (or, for A, the legacy start body); `normalized` is the RunSpec; `canonical` is UTF-8; the digest is sha256 of \"wh-run-spec/v1\\n\" followed by it.",
+  "about": "Run-spec digest vectors. `raw` decodes as RawRunSpec (or, for A, the legacy start body); `normalized` is the RunSpec; `canonical` is UTF-8; the digest is sha256 of \"wh-run-spec/v1\\n\" followed by it.",
   "vectors": [
     {
       "name": "A: legacy wh start on this Mac",

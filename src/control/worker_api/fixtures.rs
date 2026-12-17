@@ -1,4 +1,4 @@
-//! The `wire/` contract fixtures (docs/fleet-v2.md §14.1), replayed through
+//! The `wire/` contract fixtures, replayed through
 //! this control plane byte for byte, signatures included.
 //!
 //! Each fixture's control plane is rebuilt from what the fixture fixes:
@@ -69,7 +69,7 @@ pub(super) fn studio() -> Shared {
         )
         .unwrap();
         c.execute("INSERT INTO exec_runtimes (runtime, instance, worker_id, seen_at) VALUES ('rex', '3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21', ?1, ?2)", params![WORKER, at]).unwrap();
-        // The nine commands it acknowledged before (§10.5: cmd_seq is never reused).
+        // The nine commands it acknowledged before (cmd_seq is never reused).
         for n in 1..=9u64 {
             let cmd = WireCommand {
                 cmd_seq: n,
@@ -172,7 +172,7 @@ pub(super) async fn to_running(shared: &Shared) {
 /// The writer (by hand: `cargo test write_the_wire_fixtures -- --ignored`):
 /// exchange.json's replies and their signatures as this control plane makes
 /// them from the fixture's requests, fixed keys and IDs; everything else in
-/// the file is kept. The lead reviews any change as a change to the contract.
+/// the file is kept. The lead reviews any change as a change to the wire format.
 #[tokio::test]
 #[ignore]
 async fn write_the_wire_fixtures() {
@@ -187,7 +187,7 @@ async fn write_the_wire_fixtures() {
         f["exchanges"][i]["headers"]["x-wh-control-sig"] = Value::String(sig);
     }
     write("exchange.json", &f);
-    // register-welcome.json: the reply's signature over its bytes (V14a).
+    // register-welcome.json: the reply's signature over its bytes.
     let shared = studio();
     to_running(&shared).await;
     shared.lock().store.conn().execute("UPDATE exec_workers SET connection = 2, boot_id = ?2 WHERE worker_id = ?1", params![WORKER, cs::new_id().hex()]).unwrap();
@@ -242,7 +242,7 @@ async fn register_welcome_json_replays_byte_for_byte() {
     let (w, sig) = reconnect(&shared, &f);
     assert_eq!(serde_json::to_value(&w).unwrap(), f["welcome"], "the Welcome, field for field");
     assert_eq!(w.signed_lines(), f["welcome_signed_lines"].as_str().unwrap());
-    assert_eq!(sig, f["headers"]["x-wh-control-sig"].as_str().unwrap(), "the reply's x-wh-control-sig over its exact bytes (V14a)");
+    assert_eq!(sig, f["headers"]["x-wh-control-sig"].as_str().unwrap(), "the reply's x-wh-control-sig over its exact bytes");
     let then = &f["then"];
     let (boot, connection, session): (String, i64, String) = shared
         .lock()
@@ -258,7 +258,7 @@ async fn register_welcome_json_replays_byte_for_byte() {
 }
 
 /// register-welcome.json's Register through `register`: the Welcome, and
-/// the signature its reply carries over its exact bytes (V14a).
+/// the signature its reply carries over its exact bytes.
 fn reconnect(shared: &Shared, f: &Value) -> (Welcome, String) {
     let reg: Register = serde_json::from_value(f["register"].clone()).unwrap();
     NEXT_SESSION.with(|n| *n.borrow_mut() = Some(id(SESSION)));
@@ -328,14 +328,14 @@ async fn lost_ack_json_replays_its_four_branches() {
     let other = event(&branches[1]["send"][0]);
     assert_ne!(other.digest, e13.digest);
     let r = send(&shared, vec![other]).await;
-    assert_eq!(r.acks, cursors(&branches[1]["reply_acks"]), "the place is acknowledged as stored: the worker trims it (M2-A r1)");
+    assert_eq!(r.acks, cursors(&branches[1]["reply_acks"]), "the place is acknowledged as stored: the worker trims it");
     let marker: (String, String) = shared
         .lock()
         .store
         .conn()
         .query_row("SELECT disposition, reason FROM exec_events WHERE stream LIKE '%!conflict' AND seq = 13", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
-    assert_eq!(marker, ("conflict".to_string(), "stream_conflict".to_string()), "stored conflict (§10.5)");
+    assert_eq!(marker, ("conflict".to_string(), "stream_conflict".to_string()), "stored conflict");
     assert_eq!(attempt(&shared).phase, AttemptPhase::Ended);
     assert_eq!(ended(&shared), results);
 

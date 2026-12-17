@@ -62,7 +62,7 @@ export const SUPPORTED_SCHEMA_KINDS: ReadonlySet<string> = new Set([
   "secret",
   "lua_file",
   "saved_views",
-  // Fleet v2's object settings (docs/fleet-v2.md §18.13): shown read-only
+  // Fleet v2's object settings: shown read-only
   // until their editors land; `wh settings` edits them.
   "accounts",
   "aging",

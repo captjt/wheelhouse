@@ -1,8 +1,8 @@
-//! The one clock everything that measures time reads (docs/fleet-v2.md
-//! §18.14, M3r1-S17): the dispatcher's facts and withdrawals, the links'
-//! last exchanges, the demand's waits and the liveness sweep. A test or the
-//! simulator gives a [`FakeClock`] and moves it by hand, so A3w's 150 s, row
-//! 0's 10 min and T22's 40-minute aging bound run in CI with no waiting.
+//! The one clock everything that measures time reads: the dispatcher's
+//! facts and withdrawals, the links' last exchanges, the demand's waits
+//! and the liveness sweep. A test or the simulator gives a [`FakeClock`]
+//! and moves it by hand, so A3w's 150 s, row 0's 10 min and T22's
+//! 40-minute aging bound run in CI with no waiting.
 //!
 //! Crate-level, with no I/O beyond the system clock.
 
@@ -31,7 +31,7 @@ impl Clock for SystemClock {
 }
 
 /// Both clocks moved by [`FakeClock::advance`] only: a test's or the
-/// simulator's (§29.3).
+/// simulator's.
 #[cfg(any(test, feature = "faults"))]
 pub struct FakeClock {
     /// Milliseconds since the clock was made.

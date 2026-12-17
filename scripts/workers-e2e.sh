@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # Fleet v2's worker transport, end to end, on two scratch hubs with
-# stand-ins (docs/fleet-v2.md §10, M2-A): hub A ("the Studio") is the
-# control plane; hub B ("mbp") enrolls its worker with A over loopback
-# HTTP. Each hub has its own WH_STATE, WH_SOCKET, WH_HTTP and fake-rex
+# stand-ins: hub A ("the Studio") is the control plane; hub B ("mbp")
+# enrolls its worker with A over loopback HTTP. Each hub has its own WH_STATE, WH_SOCKET, WH_HTTP and fake-rex
 # world, with WH_TAILNET=off and WH_NOTIFY=off. Nothing touches your Rex,
 # your hub, GitHub, Linear or ~/.config.
 #
 #   B enrolls; a run pinned to B goes Running and ends; a cancel follows
 #   the same path; A restarts mid-run, then B does: no second create, and
-#   the Welcome says continue, and B never makes a docket for A's panes
-#   (B6). The laptop (M2-B, §11): B's start on its own docket stays B's; a
+#   the Welcome says continue, and B never makes a docket for A's panes.
+#   The laptop: B's start on its own docket stays B's; a
 #   new docket started on B is A's S- docket and runs on B; B's wh run ls
 #   shows it, and wh run show and cancel reach A. B is drained, then
 #   revoked, and its starts are its own again.
@@ -147,7 +146,7 @@ start b
 # --- Enrollment ------------------------------------------------------------------
 
 # B's own docket, made before B's worker enrolls: once it has, a new docket
-# made on B is A's (the lead, M2-B r1).
+# made on B is A's.
 DB=$(on b "$wh" new "Laptop work" | grep -oE 'D-[0-9]+' | head -1)
 [ -n "$DB" ] || fail "B's own docket"
 
@@ -156,7 +155,7 @@ inv=$(on a "$wh" workers invite mbp --json) || fail "the invite: $inv"
 code=$(jq -r .code <<<"$inv")
 [[ $code == whinv1_*.* ]] || fail "the code: $code"
 grep -q "${code%%.*}" "$t/a.log" && fail "the code is in A's log"
-on b "$wh" worker enroll --server "$a_url" --code "$code" --name mbp >/dev/null 2>&1 && fail "a code in argv was taken (V14b)"
+on b "$wh" worker enroll --server "$a_url" --code "$code" --name mbp >/dev/null 2>&1 && fail "a code in argv was taken"
 out=$(printf '%s\n' "$code" | on b "$wh" worker enroll --server "$a_url" --code - --name mbp) || fail "enroll: $out"
 grep -q "Enrolled with $a_url as mbp" <<<"$out" || fail "enroll said: $out"
 until_ "B registers with A" 20 mbp_current
@@ -217,11 +216,11 @@ run_is "$RUN" running || fail "after B's restart: $(on a "$wh" run show "$RUN" -
 [ "$(on a "$wh" run show "$RUN" --json | jq '.attempts | length')" = 1 ] || fail "a second attempt"
 D=$(on a "$wh" run show "$RUN" --json | jq -r .docket)
 api a "/api/dockets/$D/record" | jq -e '[.entries[] | select(.kind == "release")] | length == 0' >/dev/null || fail "$D was released on A: $(api a "/api/dockets/$D/record" | jq -c '[.entries[] | {kind, data}]')"
-# B6 (M2-B): B's own hub never adopts A's panes, through both restarts.
+# B's own hub never adopts A's panes, through both restarts.
 api b "/api/state" | jq -e --arg d "$DB" '[.dockets[]? | .id] == [$d]' >/dev/null || fail "B's own hub adopted A's panes: $(api b /api/state | jq -c '[.dockets[]? | .id]')"
 ok "the run kept Running through both restarts, with one pane, one attempt, no release on A, and no docket of B's for it"
 
-# --- The laptop: B's own control plane beside A's (M2-B, §11, S9) ---------------------
+# --- The laptop: B's own control plane beside A's ---------------------
 
 step "the laptop: B's starts go where their docket is; B shows and cancels A's runs"
 jq -e --arg u "$a_url" '.execution.control == $u' "$t/b/settings.json" >/dev/null || fail "B's execution.control: $(cat "$t/b/settings.json")"

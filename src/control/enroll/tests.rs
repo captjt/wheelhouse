@@ -1,9 +1,8 @@
-//! Enrollment and the owner's worker commands (docs/fleet-v2.md §10.2,
-//! §10.3, §9.2's M2 rows): codes, invites kept by hash, 403 for a code
+//! Enrollment and the owner's worker commands: codes, invites kept by hash, 403 for a code
 //! that can't enroll, the signed `Enrolled`, enrolling again with a new
 //! key (T07: the old key dies), drain, undrain and revoke (with their
 //! audit, replay and stale enrollment), revoke's edges, and the sandbox
-//! credential (S5, contract only).
+//! credential (defined, unused).
 
 use super::*;
 use crate::control::worker_api::tests::{Caller, exchange_body, hub, laptop_key, pinned, register_http, send};
@@ -28,7 +27,7 @@ fn cmd(action: &str, enrollment: EnrollmentGen, reason: Option<&str>) -> WorkerC
 fn a_code_names_its_key_and_is_kept_only_by_hash() {
     let key = Key::from_seed("exec-control", &[7u8; 32]).unwrap();
     let fp = fingerprint(&key.keyid()).unwrap();
-    assert_eq!(fp.len(), 32, "128 bits (V14b)");
+    assert_eq!(fp.len(), 32, "128 bits");
     let (code, hash) = new_code(&fp);
     let (secret, f) = parse_code(&code).unwrap();
     assert_eq!(f, fp);
@@ -49,7 +48,7 @@ fn a_code_names_its_key_and_is_kept_only_by_hash() {
     assert_eq!(fingerprint("ed25519:nothex"), None);
 }
 
-/// §10.3 step 1: the invite's code is shown once; the store keeps its
+/// The invite's code is shown once; the store keeps its
 /// hash, never the secret; a label a live worker has is 409.
 #[tokio::test]
 async fn an_invite_shows_its_code_once_and_keeps_only_its_hash() {
@@ -70,7 +69,7 @@ async fn an_invite_shows_its_code_once_and_keeps_only_its_hash() {
     // Taken by a live worker: 409.
     enroll(&shared, &enroll_req(&i.code, &laptop_key())).unwrap();
     assert_eq!(invite(&shared, invite_req("mbp")).unwrap_err().code, ErrorCode::LabelTaken);
-    // A bad label, a provider, a pool there isn't (M3: §19.4), a TTL out of range: refused.
+    // A bad label, a provider, a pool there isn't (M3), a TTL out of range: refused.
     assert_eq!(invite(&shared, invite_req("no spaces")).unwrap_err().code, ErrorCode::Malformed);
     assert_eq!(invite(&shared, serde_json::from_value(json!({ "label": "yard", "kind": "provider" })).unwrap()).unwrap_err().code, ErrorCode::UnsupportedFeature);
     assert_eq!(invite(&shared, serde_json::from_value(json!({ "label": "y", "grant": { "pools": ["yard:x"] } })).unwrap()).unwrap_err().code, ErrorCode::InvalidSpec);
@@ -79,7 +78,7 @@ async fn an_invite_shows_its_code_once_and_keeps_only_its_hash() {
     assert_eq!(audit, 2);
 }
 
-/// §10.3: `Enrolled` is signed over its lines with the key the code names;
+/// `Enrolled` is signed over its lines with the key the code names;
 /// a used, expired, unknown or malformed code is 403 with nothing more
 /// said (the same body each time).
 #[tokio::test]
@@ -92,7 +91,7 @@ async fn a_code_enrolls_once_and_anything_else_is_403_with_nothing_more() {
     assert_eq!(fingerprint(&e.control_key).unwrap(), fp);
     assert!(verify_lines(&e.control_key, &e.signed_lines(&key.keyid(), &i.code), &e.signature));
     assert!(!verify_lines(&e.control_key, &e.signed_lines(&Key::from_seed("worker", &[1u8; 32]).unwrap().keyid(), &i.code), &e.signature), "it names the worker's key");
-    assert!(!verify_lines(&e.control_key, &e.signed_lines(&key.keyid(), &format!("{}x", i.code)), &e.signature), "it names the code it answers (V14h)");
+    assert!(!verify_lines(&e.control_key, &e.signed_lines(&key.keyid(), &format!("{}x", i.code)), &e.signature), "it names the code it answers");
     assert_eq!((e.enrollment, e.authority), (1, 1));
     // Expired: an invite whose time passed.
     let old = invite(&shared, invite_req("mini")).unwrap();
@@ -124,7 +123,7 @@ async fn a_code_enrolls_once_and_anything_else_is_403_with_nothing_more() {
     }
 }
 
-/// T07's key replacement (§10.3 "Rotation and re-enrollment"): revoked,
+/// T07's key replacement (rotation and re-enrollment): revoked,
 /// then invited again under its label, the worker enrolls with a new key
 /// and keeps its ID, at enrollment 2. Its old key's requests are 401 from
 /// then on; its old enrollment's commands died with it; it registers with
@@ -159,7 +158,7 @@ async fn enrolled_again_it_keeps_its_id_and_its_old_key_dies() {
     assert_eq!(rows, 1, "no double capacity");
 }
 
-/// §9.2: drain, undrain and revoke check the enrollment the owner saw,
+/// Drain, undrain and revoke check the enrollment the owner saw,
 /// take a command ID once (the same answer again; another command under
 /// it is a conflict), queue their command on the control lane, and are
 /// audited. Revoke needs a reason; the embedded worker can't be drained.
@@ -199,7 +198,7 @@ async fn owner_commands_check_the_enrollment_replay_and_are_audited() {
     assert_eq!(command(&shared, "this-mac", &cmd("drain", 1, None)).unwrap_err().code, ErrorCode::InvalidState);
 }
 
-/// §10.6 Revoke: an attempt not yet bound ends `not_started` (A3,
+/// Revoke: an attempt not yet bound ends `not_started` (A3,
 /// `worker_revoked`) and its run is queued again; a live one goes Unknown
 /// (A22) with that reason; the Revoke command waits on the control lane
 /// for the exchange that's waiting, and the worker's next request is 401.
@@ -244,7 +243,7 @@ async fn revoke_ends_what_isnt_bound_and_makes_live_attempts_unknown() {
     assert_eq!(send(&shared, c.request("POST", "/worker/v1/exchange", &exchange_body(&w.header, 0, vec![], 0))).await.0, StatusCode::UNAUTHORIZED);
 }
 
-/// §10.2's sandbox row (S5, contract only): the provider's signature, its
+/// The sandbox credential (defined, unused): the provider's signature, its
 /// control plane and provider, the derived worker, at most 15 minutes from
 /// issue, not expired (with the 5-minute allowance), a sandbox not gone.
 #[test]

@@ -165,7 +165,7 @@ pub fn redact_secrets(input: &str) -> String {
     redact_fleet_secrets(&s)
 }
 
-/// Fleet v2's own secrets, wherever they are (docs/fleet-v2.md §10.2): an
+/// Fleet v2's own secrets, wherever they are: an
 /// invite code (`whinv1_`), a run token (`whrun1_`) and a sandbox
 /// credential (`whsbx1.`), each to the end of its token.
 pub const FLEET_SECRET_PREFIXES: [&str; 3] = ["whinv1_", "whrun1_", "whsbx1."];

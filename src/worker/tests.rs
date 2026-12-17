@@ -1,9 +1,9 @@
-//! The worker end to end (docs/fleet-v2.md §14.2, M1-C): the real `wh`
+//! The worker end to end: the real `wh`
 //! binary as the wrapper, in panes `scripts/fake-rex` really runs
 //! (`exec_argv`), calling the worker's real local endpoint on a socket of
 //! the test's own, with the hub's real Rex follower keeping the mirror the
 //! worker reads. A stand-in control plane (`Admit`, and commands applied
-//! directly) plays M1-B's and M1-D's parts.
+//! directly) plays admission's and dispatch's parts.
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -34,7 +34,7 @@ fn wh_bin() -> PathBuf {
     bin.unwrap_or_else(|| panic!("no wh binary beside {}: run `cargo test` (or `cargo build`) so cargo builds it", exe.display()))
 }
 
-/// A stand-in for the control plane's admission (M1-B's `started_embedded`).
+/// A stand-in for the control plane's admission (`started_embedded`).
 #[derive(Default)]
 pub(super) struct FakeAdmit {
     answers: Mutex<VecDeque<Admission>>,
@@ -114,7 +114,7 @@ impl Drop for Harness {
     }
 }
 
-/// End a program a fake-rex pane runs (R3-2, S3, N2).
+/// End a program a fake-rex pane runs.
 fn kill9(pid: u32, owner: &Path) {
     crate::control::dispatch::tests::kill_pane_pid(u64::from(pid), owner);
 }
@@ -129,7 +129,7 @@ impl Harness {
     }
 
     /// As `new`, with the worker's socket not served yet: a wrapper retries
-    /// its registration while the socket is down (§8.3 step 2).
+    /// its registration while the socket is down.
     async fn unserved(tag: &str, world: Value, tune: impl FnOnce(&mut Settings)) -> Harness {
         let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-w{tag}-{}", random_id().short())));
         std::fs::create_dir_all(&dir.0).unwrap();
@@ -303,7 +303,7 @@ impl Harness {
     }
 
     /// The agent the tests start: it writes what it got, then waits in a
-    /// `sleep` symlink inside this harness's temp dir (S3).
+    /// `sleep` symlink inside this harness's temp dir.
     fn agent(&self, out: &Path) -> Vec<String> {
         let script = format!("echo \"run=$TEST_RUN_ID pwd=$(pwd) path=$PATH hc=${{HC_TERMINAL_ID:-none}}\" >> {}; exec '{}' 30", out.display(), self.sleep_bin().display());
         vec!["/bin/sh".into(), "-c".into(), script]
@@ -316,7 +316,7 @@ struct Started {
     correlation: CorrelationId,
 }
 
-/// The whole path, end to end (§8.3, B2, N4): the pane runs the real
+/// The whole path, end to end: the pane runs the real
 /// wrapper, which reports its OSC 7501 record and registers; the Activate
 /// is consumed by its poll; `/exec` admits it; it clears its record and
 /// execs the agent, with the Launch's environment, folder and this
@@ -328,7 +328,7 @@ async fn the_wrapper_registers_activates_execs_and_clears_its_record() {
     let s = h.start("D-7").await;
     let reg = h.registered(&s).await;
     let block = reg.block.clone();
-    // B5: the pane carries the wrapper's record, owned by the wrapper.
+    // The pane carries the wrapper's record, owned by the wrapper.
     h.until(
         "the mirror shows the wrapper, its record and its pid",
         || matches!(h.w.observe.pane(&block), Seen::Here(p) if p.wrapper_record(&s.correlation.hex()).is_some() && p.runs("wh", reg.pid)),
@@ -341,14 +341,14 @@ async fn the_wrapper_registers_activates_execs_and_clears_its_record() {
     assert_eq!(rec["owner"], json!({ "pid": reg.pid, "name": "wh" }), "Rex keeps who reported it");
     assert_eq!(b["process"], "wh");
     assert_eq!(b["label"], "D-7");
-    // N4: the wrapper isn't an agent, so nothing adopts its pane.
+    // The wrapper isn't an agent, so nothing adopts its pane.
     {
         let core = h.shared.lock();
         let p = &core.mirror.panes[&block];
         assert!(!p.is_agent() && p.app().is_none(), "{:?}", p.app());
-        assert_eq!(p.pid, Some(reg.pid), "the mirror keeps the wrapper's pid (N5)");
+        assert_eq!(p.pid, Some(reg.pid), "the mirror keeps the wrapper's pid");
     }
-    // The wrapper may register before the create's reply is in: either order (§8.3 step 2).
+    // The wrapper may register before the create's reply is in: either order.
     h.until("both are said", || h.kinds(s.a).len() == 4).await;
     let mut kinds = h.kinds(s.a);
     kinds[2..].sort();
@@ -356,7 +356,7 @@ async fn the_wrapper_registers_activates_execs_and_clears_its_record() {
     let events = h.events(s.a);
     let bound = &events.iter().find(|e| e["type"] == "bound").unwrap()["binding"];
     assert_eq!((bound["block"].as_str(), bound["label"].as_str(), bound["state"].as_str()), (Some(block.as_str()), Some("D-7"), Some("pending")));
-    assert_eq!(bound["instance"], "host-m1c", "the binding names Rex's host_id (B5)");
+    assert_eq!(bound["instance"], "host-m1c", "the binding names Rex's host_id");
     assert!(h.w.partition.contains(&block));
 
     let out = h.work.join("agent.out");
@@ -365,28 +365,28 @@ async fn the_wrapper_registers_activates_execs_and_clears_its_record() {
     let line = std::fs::read_to_string(&out).unwrap();
     assert!(line.contains(&format!("run={}", s.a.run.hex())), "{line}");
     assert!(line.contains(&format!("pwd={}", h.work.canonicalize().unwrap().display())) || line.contains(&format!("pwd={}", h.work.display())), "{line}");
-    assert!(line.contains("path=/usr/bin:/bin:/usr/sbin:/sbin"), "the worker's PATH (S6): {line}");
+    assert!(line.contains("path=/usr/bin:/bin:/usr/sbin:/sbin"), "the worker's PATH: {line}");
     assert!(line.contains("hc=none"), "the Launch's unset: {line}");
-    // B2: admitted once, before the exec, for this binding and activation.
+    // Admitted once, before the exec, for this binding and activation.
     let calls = h.admit.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
     assert_eq!((calls[0].binding, calls[0].activation, calls[0].block.as_str()), (s.binding, activation, block.as_str()));
     let l = h.launch(s.binding);
     assert!(matches!(l.activation.as_ref().and_then(|a| a.exec.clone()), Some(ExecReport::Started)));
-    // N4: the record was cleared before the exec; the pane runs the agent, same pid.
+    // The record was cleared before the exec; the pane runs the agent, same pid.
     let cleared = |b: &Value| !b["records"].as_array().unwrap().iter().any(|r| r["id"] == "wh");
     h.until("the pane runs the agent, its wrapper's record gone", || h.world.block(&block).is_some_and(|b| b["process"] == "sleep" && cleared(&b))).await;
     let b = h.world.block(&block).unwrap();
     assert_eq!(b["pid"].as_u64(), Some(u64::from(reg.pid)), "execvp keeps the pid");
-    // The worker sent nothing for the exec: A11 is the control plane's commit (B2).
+    // The worker sent nothing for the exec: A11 is the control plane's commit.
     assert_eq!(h.kinds(s.a).len(), 4);
-    // `/exec` again: 200, admitted already, no second admission (N1).
+    // `/exec` again: 200, admitted already, no second admission.
     let again = h.w.exec(&super::local::ExecBody { correlation: s.correlation, ok: true, why: None }).await.unwrap();
     assert_eq!(again.status(), 200);
     assert_eq!(h.admit.calls.lock().unwrap().len(), 1);
 }
 
-/// N1: a 5xx from admission sends the wrapper back to `/activate` for the
+/// A 5xx from admission sends the wrapper back to `/activate` for the
 /// same Launch, then `/exec` again; the agent runs once.
 #[tokio::test]
 async fn a_failed_admission_sends_the_wrapper_back_for_the_same_launch() {
@@ -405,7 +405,7 @@ async fn a_failed_admission_sends_the_wrapper_back_for_the_same_launch() {
     assert!(calls.windows(2).all(|w| w[0] == w[1]), "the same launch each time");
 }
 
-/// T03: the create's reply is lost (`drop_create_reply`): Unknown, never
+/// The create's reply is lost (`drop_create_reply`): Unknown, never
 /// failed. The wrapper's registration proves the creation and fills in the
 /// identity, and the agent starts with no second create.
 #[tokio::test]
@@ -427,7 +427,7 @@ async fn a_lost_create_reply_is_settled_by_the_wrappers_registration() {
     h.until("the agent runs", || out.is_file()).await;
 }
 
-/// B5: a lost create reply whose pane carries no wrapper record (here,
+/// A lost create reply whose pane carries no wrapper record (here,
 /// fake-rex runs no argv) stays Unknown through the sweeps: no event ends
 /// it until its wrapper registers or a full reconciliation proves absence.
 #[tokio::test]
@@ -444,7 +444,7 @@ async fn with_no_wrapper_record_a_lost_create_stays_unknown() {
     assert!(h.launch(s.binding).void.is_none());
 }
 
-/// V4: a wrapper that never registers (fake-rex runs Claude's stand-in,
+/// A wrapper that never registers (fake-rex runs Claude's stand-in,
 /// not the wrapper) is fenced past `register_deadline`, its pane closed
 /// with proof, and `WrapperGone {wrapper_timeout}` sent.
 #[tokio::test]
@@ -473,7 +473,7 @@ async fn a_wrapper_that_never_registers_is_fenced_and_closed() {
     assert_eq!(r.status(), 410);
 }
 
-/// B4: a wrapper killed after registering ends Starting through
+/// A wrapper killed after registering ends Starting through
 /// `WrapperGone`: fenced first, then its pane (a shell now) closed with proof.
 #[tokio::test]
 async fn a_wrapper_killed_after_registering_is_gone() {
@@ -503,9 +503,9 @@ async fn a_wrapper_killed_after_registering_is_gone() {
     assert_eq!(h.kinds(s.a).last().map(String::as_str), Some("activation_refused"));
 }
 
-/// M1-F's F2 (T05's `launch.intent`): the folder an attempt's Prepare
+/// T05's `launch.intent`: the folder an attempt's Prepare
 /// checked is kept in memory only. After a restart, the next spawn's Bind
-/// (A8a, once §8.6 row 2 found the first not created) was refused "this
+/// (A8a, once recovery found the first not created) was refused "this
 /// worker has no prepared folder", so the run ended `not_started` where
 /// T05 wants a new spawn that runs. The folder comes from the launched
 /// reservation's workspace key now, checked as Prepare checks it. A
@@ -559,7 +559,7 @@ async fn a_restarted_worker_creates_a_prepared_attempts_next_spawn() {
     assert_eq!(last["type"], "not_created", "{last}");
 }
 
-/// P01 (M1-F): the create takes the session the mirror knows, with no
+/// P01: the create takes the session the mirror knows, with no
 /// session list first; one closed since it was read is refused by Rex
 /// (a definite no), and the create asks the list and is made once, in the
 /// session that's there.
@@ -584,7 +584,7 @@ async fn the_create_takes_the_mirrors_session_and_a_closed_one_falls_back_to_the
 /// its two looks at it (`kill -0`, then `ps`). There `ps` fails, and under
 /// `set -e` that ended fake-rex's monitor: the pane never showed the shell
 /// (or closed), so `a_wrapper_killed_after_registering_is_gone` timed out
-/// now and then under load (M1-F). The `ps` here ends the program and
+/// now and then under load. The `ps` here ends the program and
 /// fails, as one that comes a moment too late does.
 #[test]
 fn fake_rex_follows_a_program_that_ends_while_its_name_is_read() {
@@ -618,7 +618,7 @@ fn fake_rex_follows_a_program_that_ends_while_its_name_is_read() {
     panic!("the pane never showed a shell after its program ended: {}", world.read());
 }
 
-/// R3-1 (M1-F): fake-rex writes a new pane (and its pid) into the world
+/// `fake-rex` writes a new pane (and its pid) into the world
 /// before running its program. Previously, `start_argv` spawned the wrapper
 /// before `edit` added the pane to the world, so under load a wrapper could
 /// register, run, and even be closed before its pane existed in the world,
@@ -660,7 +660,7 @@ fn fake_rex_writes_a_new_pane_to_the_world_before_running_its_program() {
     panic!("the pane's program never ran after the world write");
 }
 
-/// B1 (review r4): fake-rex's `events` emits `block_created` and
+/// `fake-rex`'s `events` emits `block_created` and
 /// `block_closed` even when a pane is opened and closed within one poll.
 #[test]
 fn r5_b1_fake_rex_emits_block_created_and_block_closed_for_short_lived_pane() {
@@ -753,7 +753,7 @@ fn r5_b1_fake_rex_emits_block_created_and_block_closed_for_short_lived_pane() {
     assert!(saw_direct_closed, "fake-rex events must emit block_closed for direct world edit");
 }
 
-/// S2 (review r4): when a world goes away while `fake-rex` waits on its lock,
+/// When a world goes away while `fake-rex` waits on its lock,
 /// the gated child exits instead of running the pane's program as an orphan.
 #[test]
 fn r5_s2_fake_rex_gate_does_not_orphan_when_world_goes() {
@@ -782,7 +782,7 @@ fn r5_s2_fake_rex_gate_does_not_orphan_when_world_goes() {
     assert!(!ran.exists(), "the gated child ran its program after the world was gone");
 }
 
-/// S3 (review r4): fake-rex's `block close` refuses to signal a pid whose
+/// `fake-rex`'s `block close` refuses to signal a pid whose
 /// process does not belong to this world's directory, even if its command is
 /// `sleep`, and still signals one that does.
 #[test]
@@ -839,7 +839,7 @@ fn r5_s3_fake_rex_refuses_to_kill_an_unowned_process() {
     assert!(exited, "fake-rex did not signal its own test world's sleep process");
 }
 
-/// N-a (review r5): fake-rex generates UUID-like block IDs rather than
+/// `fake-rex` generates UUID-like block IDs rather than
 /// 15-bit `$RANDOM` suffixes that can collide within one grace.
 #[test]
 fn r7_na_fake_rex_block_ids_are_uuid_like() {
@@ -871,7 +871,7 @@ fn r7_na_fake_rex_block_ids_are_uuid_like() {
     }
 }
 
-/// Item 8 (M4-Q): under `exec_argv: true`, `fake-rex new` passes the unique
+/// Under `exec_argv: true`, `fake-rex new` passes the unique
 /// session id chosen inside the locked edit into the spawned pane's
 /// `REX_SESSION`, not the colliding pre-lock name.
 #[test]
@@ -909,7 +909,7 @@ fn fake_rex_exec_argv_uses_unique_session_id_chosen_in_lock() {
     panic!("the pane's program never wrote its REX_SESSION");
 }
 
-/// B4, B5: a Rex restore that leaves a shell where the wrapper was, with a
+/// A Rex restore that leaves a shell where the wrapper was, with a
 /// new `instance_id`: the recovery on the changed instance ends it through
 /// `WrapperGone`.
 #[tokio::test]
@@ -951,7 +951,7 @@ async fn a_rex_restore_that_leaves_a_shell_ends_through_wrapper_gone() {
 
 /// The monotonic clock: an activation unconsumed past its TTL is refused
 /// to the wrapper (410), fenced, its pane closed, and `WrapperGone
-/// {activation_expired}` sent. A consumed one is never closed so (N5).
+/// {activation_expired}` sent. A consumed one is never closed so.
 #[tokio::test]
 async fn an_activation_unconsumed_past_its_ttl_expires() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -980,9 +980,9 @@ async fn an_activation_unconsumed_past_its_ttl_expires() {
     assert_eq!(h.kinds(s.a).last().map(String::as_str), Some("wrapper_gone"));
 }
 
-/// §8.3 step 2: a second wrapper with the same correlation gets 409
+/// A second wrapper with the same correlation gets 409
 /// `duplicate_wrapper`; the same wrapper registering again gets its wait;
-/// one from a replaced spawn gets 410 `gone` (V6).
+/// one from a replaced spawn gets 410 `gone`.
 #[tokio::test]
 async fn a_duplicate_wrapper_gets_nothing() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -1045,12 +1045,12 @@ async fn a_wrapper_rex_never_made_gets_nothing() {
     // The register flow from the capabilities' side: what Register says.
     let caps = h.w.capabilities();
     assert!(caps.features.contains("activation.exec_gate"));
-    assert_eq!(caps.runtimes[0].instance, "host-m1c", "RuntimeCap::instance is host_id (B5)");
-    assert_eq!(caps.runtimes[0].boot, "rex-boot-1", "RuntimeCap::boot is instance_id (B5)");
-    assert_eq!(caps.runtimes[0].create_idempotency, crate::execution::worker::CreateIdempotency::None, "the Cli backend has no key (§8.4)");
+    assert_eq!(caps.runtimes[0].instance, "host-m1c", "RuntimeCap::instance is host_id");
+    assert_eq!(caps.runtimes[0].boot, "rex-boot-1", "RuntimeCap::boot is instance_id");
+    assert_eq!(caps.runtimes[0].create_idempotency, crate::execution::worker::CreateIdempotency::None, "the Cli backend has no key");
 }
 
-/// A Cancel fences first (S4): a later Offer is declined, and an
+/// A Cancel fences first: a later Offer is declined, and an
 /// unconsumed activation's wrapper is refused; the pane of one that never
 /// started is closed with proof and `Stopped {never_started}` sent (A21).
 #[tokio::test]
@@ -1082,7 +1082,7 @@ async fn a_cancel_fences_and_stops_what_never_started() {
     assert_eq!(h.events(a).last().unwrap()["reason"], "canceled_by_owner");
 }
 
-/// Review m1-d1 r1, after D1-2: a Cancel that comes while Rex is still
+/// A Cancel that comes while Rex is still
 /// making the pane (the create runs beside the worker's other commands)
 /// ends nothing yet, as nothing proves no pane is coming. Once Rex answers,
 /// the pane it made is closed with proof, and only then is
@@ -1123,7 +1123,7 @@ async fn a_cancel_during_the_create_closes_the_pane_it_makes() {
     assert_eq!(h.kinds(a).iter().filter(|k| *k == "stopped").count(), 1);
 }
 
-/// N1: the control plane refuses the exec (the pen is gone): 409 to the
+/// The control plane refuses the exec (the pen is gone): 409 to the
 /// wrapper, which exits without exec; the pane is closed with proof and
 /// `NotAdmitted` sent (A12). A canceled run: `Stopped {never_started}` (A21).
 #[tokio::test]
@@ -1150,7 +1150,7 @@ async fn a_refused_exec_never_runs_the_agent() {
     }
 }
 
-/// N10: the agent's exec fails after its admission: the wrapper says so,
+/// The agent's exec fails after its admission: the wrapper says so,
 /// and the tracker ends the attempt (`exec_failed`, through `Admit`).
 #[tokio::test]
 async fn an_exec_failure_after_admission_goes_to_the_tracker() {
@@ -1166,7 +1166,7 @@ async fn an_exec_failure_after_admission_goes_to_the_tracker() {
     assert!(matches!(h.launch(s.binding).activation.and_then(|a| a.exec), Some(ExecReport::Failed { .. })));
 }
 
-/// §8.6 at boot: a new worker on the same journal votes the old boot's
+/// Recovery at boot: a new worker on the same journal votes the old boot's
 /// unused reservations void, keeps a registered wrapper that's alive, and
 /// the same wrapper polling again gets the same Launch.
 #[tokio::test]
@@ -1197,7 +1197,7 @@ async fn a_worker_restart_keeps_a_live_wrapper_and_its_launch() {
     let w2 = Worker::open(&dir, h.w.settings.clone(), Arc::new(MirrorObserve(h.shared.clone())), super::rex::RexAdapter::open(super::rex::RexSetting::Cli)).unwrap();
     assert_ne!(w2.boot, h.w.boot);
     assert_eq!(w2.worker, h.w.worker, "the same worker");
-    assert!(w2.partition.contains(&reg.block), "the partition is rebuilt (N8)");
+    assert!(w2.partition.contains(&reg.block), "the partition is rebuilt");
     let unused_ev = w2.journal(|j| j.unacked(h.control)).unwrap();
     let declined = unused_ev
         .iter()
@@ -1230,7 +1230,7 @@ async fn a_worker_restart_keeps_a_live_wrapper_and_its_launch() {
     assert_eq!(body(first).await, body(second).await, "the same Launch after a restart");
 }
 
-/// The link (§10.5): commands applied once in `cmd_seq` order and acked,
+/// The link: commands applied once in `cmd_seq` order and acked,
 /// every unacked event resent until it's acked, then dropped.
 #[tokio::test]
 async fn the_link_applies_commands_once_and_resends_until_acked() {
@@ -1329,11 +1329,11 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
     assert!(sent[0].bytes.contains("\"reserved\""));
     assert_eq!(h.w.journal(|j| j.commands_acked(h.control)).unwrap(), 2);
     let r = h.w.read(|t| t.reservation_of(h.control, a)).unwrap().unwrap();
-    assert_eq!(r.state, crate::execution::journal::ReservationState::Released, "Settle frees it (B1)");
+    assert_eq!(r.state, crate::execution::journal::ReservationState::Released, "Settle frees it");
     assert!(matches!(seen[0].header.principal, Principal::Worker { worker, .. } if worker == h.w.worker));
 }
 
-/// §8.5: deliveries. A stale generation is refused at once; at Ready the
+/// Deliveries. A stale generation is refused at once; at Ready the
 /// text is typed once; a repeat gets its first disposition; a draft is
 /// refused with the screen; a paste whose reply was lost is uncertain and
 /// never typed again.
@@ -1418,7 +1418,7 @@ async fn deliveries_follow_deckhands_rules() {
     assert!(h.kinds(s.a).iter().filter(|k| *k == "delivered").count() >= 5);
 }
 
-// ---- §8.6, row by row ---------------------------------------------------------
+// ---- recovery, row by row -----------------------------------------------------
 
 fn launch(create: CreateOutcome, registered: Option<u32>, activation: Option<(bool, Option<ExecReport>, u64)>) -> super::journal::Launch {
     let binding = BindingId(random_id());
@@ -1484,7 +1484,7 @@ fn facts(pane: Seen, record: Option<PaneView>, complete: bool, boot: BootId) -> 
     Facts { pane, record, complete, wrapper: "wh".into(), boot, now_mono: 1_000, register_late: false, settled: false, in_flight: false, labelled: None, ambiguous: false }
 }
 
-/// M1-F's F4 (T05's `launch.created`): the create's reply never
+/// T05's `launch.created`: the create's reply never
 /// journaled (the hub died first), and the wrapper registered before the
 /// mirror showed its pane, so the launch knows its block and no session,
 /// and no `Bound` was said. Where recovery finds it live (registered,
@@ -1513,11 +1513,11 @@ fn recovery_identifies_a_registered_launch_with_no_session() {
     assert_eq!(judge(&l, &facts(Seen::Here(agent.clone()), None, true, boot), Pass::Boot), Step::Keep(Some(Evidence::Live)));
 }
 
-/// §8.6's table, each row at boot (a full pass), with this boot's activations.
+/// Recovery's table, each row at boot (a full pass), with this boot's activations.
 #[test]
 fn recovery_judges_every_row_of_section_8_6() {
     let boot_of = |l: &super::journal::Launch| l.activation.as_ref().map_or(BootId(random_id()), |a| a.boot);
-    // Each row is judged at boot and on a changed instance_id alike (B4, B5).
+    // Each row is judged at boot and on a changed instance_id alike.
     let j = |l: &super::journal::Launch, pane: Seen, record: Option<PaneView>, complete: bool| {
         let f = facts(pane, record, complete, boot_of(l));
         let at_boot = judge(l, &f, Pass::Boot);
@@ -1530,20 +1530,20 @@ fn recovery_judges_every_row_of_section_8_6() {
     let l = launch(CreateOutcome::Pending, None, None);
     assert_eq!(j(&l, Seen::Unknown, Some(wrapper()), true), Step::Created(wrapper()), "a pane carries its record: created");
     assert_eq!(j(&l, Seen::Unknown, None, true), Step::NotCreated, "no record anywhere: not created");
-    assert_eq!(j(&l, Seen::Unknown, None, false), Step::Uncertain, "partial coverage: unknown (B5)");
+    assert_eq!(j(&l, Seen::Unknown, None, false), Step::Uncertain, "partial coverage: unknown");
     let l = launch(CreateOutcome::Unknown { why: "lost".into() }, None, None);
     assert_eq!(j(&l, Seen::Unknown, Some(wrapper()), true), Step::Created(wrapper()));
     // created, not registered
     let l = launch(created(), None, None);
     assert_eq!(j(&l, Seen::Here(wrapper()), None, true), Step::Keep(Some(Evidence::Live)), "the wrapper's there: it registers");
-    assert_eq!(j(&l, Seen::Here(shell()), None, true), Step::WrapperGone { reason: ReasonCode::WrapperTimeout, close: true }, "a shell (V4)");
+    assert_eq!(j(&l, Seen::Here(shell()), None, true), Step::WrapperGone { reason: ReasonCode::WrapperTimeout, close: true }, "a shell");
     assert_eq!(j(&l, Seen::Gone, None, true), Step::WrapperGone { reason: ReasonCode::WrapperGone, close: false }, "its pane gone: A12");
     let late = Facts { register_late: true, ..facts(Seen::Here(wrapper()), None, true, BootId(random_id())) };
-    assert_eq!(judge(&l, &late, Pass::Tick), Step::WrapperGone { reason: ReasonCode::WrapperTimeout, close: true }, "past register_deadline (V4)");
+    assert_eq!(judge(&l, &late, Pass::Tick), Step::WrapperGone { reason: ReasonCode::WrapperTimeout, close: true }, "past register_deadline");
     // registered, not activated
     let l = launch(created(), Some(48_213), None);
     assert_eq!(j(&l, Seen::Here(wrapper()), None, true), Step::Keep(Some(Evidence::Live)), "foreground wh with its pid");
-    assert_eq!(j(&l, Seen::Here(shell()), None, true), Step::WrapperGone { reason: ReasonCode::WrapperGone, close: true }, "a shell (B4)");
+    assert_eq!(j(&l, Seen::Here(shell()), None, true), Step::WrapperGone { reason: ReasonCode::WrapperGone, close: true }, "a shell");
     assert_eq!(j(&l, Seen::Here(pane("wh", 1, true)), None, true), Step::WrapperGone { reason: ReasonCode::WrapperGone, close: true }, "another pid");
     assert_eq!(j(&l, Seen::Gone, None, true), Step::WrapperGone { reason: ReasonCode::WrapperGone, close: false }, "its pane gone");
     // activation received, not consumed, past its deadline: anything
@@ -1554,18 +1554,18 @@ fn recovery_judges_every_row_of_section_8_6() {
     let f = facts(Seen::Here(wrapper()), None, true, BootId(random_id()));
     assert_eq!(judge(&other_boot, &f, Pass::Boot), Step::WrapperGone { reason: ReasonCode::ActivationExpired, close: true }, "received in another boot");
     other_boot.activation.as_mut().unwrap().consumed_at = Some("x".into());
-    assert_ne!(judge(&other_boot, &f, Pass::Boot), Step::WrapperGone { reason: ReasonCode::ActivationExpired, close: true }, "never a consumed one (N5)");
+    assert_ne!(judge(&other_boot, &f, Pass::Boot), Step::WrapperGone { reason: ReasonCode::ActivationExpired, close: true }, "never a consumed one");
     // activation consumed, exec admitting, Starting or Unknown
     let agent = pane("claude", 48_213, false);
     let l = launch(created(), Some(48_213), Some((true, Some(ExecReport::Admitting), 1_000_000)));
-    assert_eq!(j(&l, Seen::Here(wrapper()), None, true), Step::Readmit, "the wrapper alive: admission again (N1, V3)");
+    assert_eq!(j(&l, Seen::Here(wrapper()), None, true), Step::Readmit, "the wrapper alive: admission again");
     assert_eq!(j(&l, Seen::Here(agent.clone()), None, true), Step::Readmit, "or its agent");
     assert_eq!(j(&l, Seen::Here(shell()), None, true), Step::NotAdmitted { close: true }, "the wrapper gone: NotAdmitted");
     assert_eq!(j(&l, Seen::Gone, None, true), Step::NotAdmitted { close: false });
     // activation consumed, exec started
     let l = launch(created(), Some(48_213), Some((true, Some(ExecReport::Started), 1_000_000)));
     assert_eq!(j(&l, Seen::Here(agent), None, true), Step::Keep(Some(Evidence::Live)), "Continue");
-    assert_eq!(j(&l, Seen::Here(shell()), None, true), Step::Keep(Some(Evidence::Doubt)), "a shell: never Continue (C8); the tracker's grace ends it (B1)");
+    assert_eq!(j(&l, Seen::Here(shell()), None, true), Step::Keep(Some(Evidence::Doubt)), "a shell: never Continue; the tracker's grace ends it");
     assert_eq!(j(&l, Seen::Gone, None, true), Step::Keep(Some(Evidence::Doubt)), "the tracker's, never Continue");
     // activation consumed, no exec report
     let l = launch(created(), Some(48_213), Some((true, None, 1_000_000)));
@@ -1596,7 +1596,7 @@ fn a_tick_waits_out_the_grace_and_a_restart_does_not() {
     assert_eq!(judge(&intent, &facts(Seen::Unknown, None, true, BootId(random_id())), Pass::Tick), Step::Keep(None), "absence is proved only by a full pass");
 }
 
-/// B5, N4: the wrapper's bytes are the ones captured from Rex 1.0.1
+/// The wrapper's bytes are the ones captured from Rex 1.0.1
 /// (`tests/fixtures/execution/v1/rex/osc-7501.json`); Rex's answer reads
 /// into the mirror as a wrapper's record that's never the pane's app, its
 /// owner the foreground process; and fake-rex makes the same record from
@@ -1655,7 +1655,7 @@ async fn the_osc_7501_record_is_rexs() {
     }
 }
 
-/// §8.6 step 2: with Rex never read in full, the boot's reconciliation
+/// With Rex never read in full, the boot's reconciliation
 /// still runs once its wait is over, and a launch it can't show is
 /// Unknown (`create_uncertain`), never left pending.
 #[tokio::test]
@@ -1676,16 +1676,16 @@ async fn the_boots_reconciliation_runs_under_partial_coverage_after_its_wait() {
     assert!(matches!(w.read(|t| t.launch(b, 1)).unwrap().unwrap().create, CreateOutcome::Pending), "inside its wait");
     tokio::time::sleep(Duration::from_millis(400)).await;
     run.abort();
-    assert!(matches!(w.read(|t| t.launch(b, 1)).unwrap().unwrap().create, CreateOutcome::Unknown { .. }), "after it: Unknown (B5)");
+    assert!(matches!(w.read(|t| t.launch(b, 1)).unwrap().unwrap().create, CreateOutcome::Unknown { .. }), "after it: Unknown");
     let ev = w.journal(|j| j.unacked(control)).unwrap();
     assert!(ev.iter().any(|e| e.bytes.contains("\"create_uncertain\"")));
 }
 
-// ==== Round 2 regressions (review-m1-c-r1.md C1–C13) ====
+// ==== Round 2 regressions (the `r2_` tests) ====
 //
 // Each uses only what 0f9af04 had too (the Harness, these helpers, the
 // worker's public calls), so it ran against that commit to show it failing.
-// The C13 test sets one setting that commit lacks (`rex_check`).
+// The `r2_c13` test sets one setting that commit lacks (`rex_check`).
 
 /// A stand-in control plane over the link: it registers with a Welcome
 /// carrying `resume`, serves `commands` above the worker's ack, acks every
@@ -1755,7 +1755,7 @@ async fn r2_consumed_unadmitted(h: &Harness, label: &str) -> (Started, WrapperRe
     (s, reg, out)
 }
 
-/// C1: a Cancel of an attempt whose wrapper holds its Launch but was never
+/// A Cancel of an attempt whose wrapper holds its Launch but was never
 /// admitted ends it `Stopped {never_started}` (A21), never `NotAdmitted`
 /// (no edge from Stopping); its pane is closed and the agent never runs.
 #[tokio::test]
@@ -1781,7 +1781,7 @@ async fn r2_c1_a_cancel_of_a_consumed_unadmitted_activation_stops_it() {
     assert!(!out.exists(), "the agent never ran");
 }
 
-/// C1: Welcome's `Stop` for the same attempt does the same.
+/// Welcome's `Stop` for the same attempt does the same.
 #[tokio::test]
 async fn r2_c1_welcomes_stop_stops_a_consumed_unadmitted_activation() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -1817,7 +1817,7 @@ async fn r2_c1_welcomes_stop_stops_a_consumed_unadmitted_activation() {
     assert!(!out.exists());
 }
 
-/// C2: a Cancel whose close isn't proven yet is retried by the sweep until
+/// A Cancel whose close isn't proven yet is retried by the sweep until
 /// it is, then `Stopped {never_started}`.
 #[tokio::test]
 async fn r2_c2_a_cancel_whose_close_isnt_proven_is_retried() {
@@ -1838,7 +1838,7 @@ async fn r2_c2_a_cancel_whose_close_isnt_proven_is_retried() {
     assert!(h.world.block(&reg.block).is_none());
 }
 
-/// C2: a fenced launch never ends through `WrapperGone` (no edge from
+/// A fenced launch never ends through `WrapperGone` (no edge from
 /// Stopping), even when its wrapper dies before the close is proven.
 #[tokio::test]
 async fn r2_c2_a_fenced_launch_never_ends_through_wrapper_gone() {
@@ -1859,7 +1859,7 @@ async fn r2_c2_a_fenced_launch_never_ends_through_wrapper_gone() {
     assert!(h.kinds(s.a).iter().any(|k| k == "stopped") && !h.kinds(s.a).iter().any(|k| k == "wrapper_gone"), "{:?}", h.kinds(s.a));
 }
 
-/// C3: the wrapper can't apply its Launch (the folder is gone): nothing
+/// The wrapper can't apply its Launch (the folder is gone): nothing
 /// ran, and the launch ends now: its pane closed, `NotAdmitted
 /// {exec_failed}` (A12). No admission, no tracker call.
 #[tokio::test]
@@ -1896,7 +1896,7 @@ async fn r2_c3_an_exec_that_fails_before_admission_ends_the_launch() {
     h.until("its pane is closed", || h.world.block(&reg.block).is_none()).await;
 }
 
-/// C4: the consume itself refuses a fenced attempt: a Cancel committed
+/// The consume itself refuses a fenced attempt: a Cancel committed
 /// between a read and the consume can't let the Launch out.
 #[test]
 fn r2_c4_a_fenced_activation_is_never_consumed() {
@@ -1922,7 +1922,7 @@ fn r2_c4_a_fenced_activation_is_never_consumed() {
     assert!(!j.read(|t| t.launch(b, 1)).unwrap().unwrap().consumed());
 }
 
-/// C5: a full pass doesn't close a fresh, unregistered wrapper whose record
+/// A full pass doesn't close a fresh, unregistered wrapper whose record
 /// the mirror hasn't shown yet, nor a pane whose foreground isn't read yet:
 /// only a foreground known not to be the wrapper, or the deadline.
 #[test]
@@ -1937,11 +1937,11 @@ fn r2_c5_a_full_pass_leaves_a_fresh_wrapper_to_its_deadline() {
         }
     }
     let shell = judge(&l, &facts(Seen::Here(pane("zsh", 50_001, false)), None, true, BootId(random_id())), Pass::Boot);
-    assert_eq!(shell, Step::WrapperGone { reason: ReasonCode::WrapperTimeout, close: true }, "a shell from a restore still is (V4)");
+    assert_eq!(shell, Step::WrapperGone { reason: ReasonCode::WrapperTimeout, close: true }, "a shell from a restore still is");
 }
 
-/// C5: the link sends no Register, and so takes no offers, until the boot's
-/// reconciliation has run (§8.1).
+/// The link sends no Register, and so takes no offers, until the boot's
+/// reconciliation has run.
 #[tokio::test]
 async fn r2_c5_no_register_before_the_boots_reconciliation() {
     let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wr2c5-{}", random_id().short())));
@@ -1968,7 +1968,7 @@ async fn r2_c5_no_register_before_the_boots_reconciliation() {
     run.abort();
 }
 
-/// C6: the first registration wins, in its own transaction; a second
+/// The first registration wins, in its own transaction; a second
 /// wrapper's is refused and changes nothing.
 #[test]
 fn r2_c6_the_first_registration_wins() {
@@ -1991,7 +1991,7 @@ fn r2_c6_the_first_registration_wins() {
     assert_eq!((r.block.as_str(), r.pid), ("block:91", 48_213));
 }
 
-/// C6: a launch hands its Launch only to the wrapper in the pane Rex made:
+/// A launch hands its Launch only to the wrapper in the pane Rex made:
 /// registered from another block, `/activate` and `/exec` refuse it.
 #[tokio::test]
 async fn r2_c6_the_launch_goes_only_to_its_own_panes_wrapper() {
@@ -2025,7 +2025,7 @@ async fn r2_c6_the_launch_goes_only_to_its_own_panes_wrapper() {
     assert!(!w.read(|t| t.launch(b, 1)).unwrap().unwrap().consumed());
 }
 
-/// C7 (and C5): a create reply that comes after the journal says Created
+/// A create reply that comes after the journal says Created
 /// never downgrades it, and nothing says the create was uncertain after
 /// `Bound`. Here the reply is held while a reconciliation runs, then lost.
 #[tokio::test]
@@ -2049,8 +2049,8 @@ async fn r2_c7_a_late_create_reply_never_downgrades_created() {
     assert!(matches!(h.launch(s.binding).create, CreateOutcome::Created { .. }));
 }
 
-/// C8: after its exec, a shell or a foreign process in the pane is doubt at
-/// most, never Continue (§8.6).
+/// After its exec, a shell or a foreign process in the pane is doubt at
+/// most, never Continue.
 #[test]
 fn r2_c8_a_shell_after_the_exec_is_never_live() {
     let l = launch(created(), Some(48_213), Some((true, Some(ExecReport::Started), 1_000_000)));
@@ -2062,7 +2062,7 @@ fn r2_c8_a_shell_after_the_exec_is_never_live() {
     assert_eq!(agent, Step::Keep(Some(Evidence::Live)), "its own process: Continue");
 }
 
-/// C9: a word that isn't UTF-8 never panics `wh`, whatever the command.
+/// A word that isn't UTF-8 never panics `wh`, whatever the command.
 #[test]
 fn r2_c9_a_word_that_isnt_utf8_never_panics() {
     use std::os::unix::ffi::OsStrExt;
@@ -2074,7 +2074,7 @@ fn r2_c9_a_word_that_isnt_utf8_never_panics() {
     }
 }
 
-/// C10: a record whose `owner` doesn't read is kept, owner-less: an
+/// A record whose `owner` doesn't read is kept, owner-less: an
 /// agent's status never vanishes for it.
 #[test]
 fn r2_c10_a_bad_owner_keeps_its_record() {
@@ -2090,7 +2090,7 @@ fn r2_c10_a_bad_owner_keeps_its_record() {
     }
 }
 
-/// C11: the wrapper keeps to its 120 s budget, whatever a poll's hold: here
+/// The wrapper keeps to its 120 s budget, whatever a poll's hold: here
 /// the endpoint holds each `activate` for 29 s. Slow (two minutes): run it
 /// with `--ignored`.
 #[test]
@@ -2132,7 +2132,7 @@ fn r2_c11_the_wrapper_keeps_to_its_budget() {
     assert!(took < Duration::from_secs(123), "it took {took:?} of a 120 s budget");
 }
 
-/// C12: a command that fails to apply is journaled `rejected` and
+/// A command that fails to apply is journaled `rejected` and
 /// `CommandRejected` says so; the link goes on to the next one.
 #[tokio::test]
 async fn r2_c12_a_command_that_fails_to_apply_is_rejected() {
@@ -2187,7 +2187,7 @@ async fn r2_c12_a_command_that_fails_to_apply_is_rejected() {
     assert!(principal.iter().any(|e| e["type"] == "drained"), "the link went on past it");
 }
 
-/// An Observe the C13 test drives: one pane, always followed in full.
+/// An Observe the `r2_c13` test drives: one pane, always followed in full.
 struct R2Observe(Mutex<PaneView>);
 
 impl super::observe::Observe for R2Observe {
@@ -2206,7 +2206,7 @@ impl super::observe::Observe for R2Observe {
     }
 }
 
-/// C13: a Rex restart the follower recovers from between two looks at its
+/// A Rex restart the follower recovers from between two looks at its
 /// link (here it never looks disconnected) is still caught: the worker
 /// reads `instance_id` again, sees it changed, and reconciles at once.
 #[tokio::test]
@@ -2267,7 +2267,7 @@ async fn r2_c13_a_quick_rex_restart_is_caught() {
     }
     assert!(caught, "the restart's reconciliation ran within 3 s");
     // The fence comes first, then the pane's close through Rex, then
-    // `WrapperGone`: under load the close takes a while (M2-B).
+    // `WrapperGone`: under load the close takes a while.
     let mut said = false;
     for _ in 0..30 {
         if w.journal(|j| j.unacked(c)).unwrap().iter().any(|e| e.bytes.contains("\"wrapper_gone\"")) {
@@ -2282,9 +2282,9 @@ async fn r2_c13_a_quick_rex_restart_is_caught() {
 
 // ==== end of round 2 regressions ====
 
-// ==== Review m1-d1 r2: R2-3, R2-4 (the reviewer's probes) ====
+// ==== Round 3 regressions (the reviewer's probes, the `r3_` tests) ====
 
-/// Review m1-d1 r2 (the reviewer's probe): a Cancel during the create, then the worker restarts
+/// A Cancel during the create, then the worker restarts
 /// before Rex answers (its create task gone with it). The new boot's
 /// passes find the launch fenced, create Pending, no pane: does anything
 /// end it?
@@ -2333,7 +2333,7 @@ async fn r3_r2_4_a_cancel_during_the_create_then_a_restart_ends_with_proof() {
     assert!(events.contains(&"stopped".to_string()), "the new boot's passes never end the canceled launch: {events:?}");
 }
 
-/// Review m1-d1 r2 (the reviewer's probe): the last spawn's create (spawn 2 = MAX_SPAWN) is in
+/// The last spawn's create (spawn 2 = MAX_SPAWN) is in
 /// flight when the Cancel comes, and Rex refuses it (NotCreated). Does the
 /// worker still send `Stopped`, the only event that ends a Stopping attempt?
 #[tokio::test]
@@ -2385,7 +2385,7 @@ async fn r3_r2_3_a_cancel_during_the_last_spawns_refused_create_sends_stopped() 
     assert!(kinds.contains(&"stopped".to_string()), "no Stopped: the Stopping attempt has no event that ends it: {kinds:?}");
 }
 
-/// Review m1-d1 r2 (the reviewer's probe): a Cancel during the create, and Rex's reply is lost
+/// A Cancel during the create, and Rex's reply is lost
 /// after it made the pane (Unknown). Is `Stopped {never_started}` sent
 /// while that pane is still there?
 #[tokio::test]
@@ -2424,7 +2424,7 @@ async fn r3_r2_4_a_cancel_during_a_create_whose_reply_is_lost_closes_its_pane_fi
         h.world.blocks().iter().filter(|b| b["label"].as_str().is_some_and(|l| l.starts_with("D-79"))).map(|b| b["block_id"].as_str().unwrap().to_string()).collect();
     assert!(!(kinds.contains(&"stopped".to_string()) && !panes.is_empty()), "Stopped sent with the pane it made still open");
     // The sweep's rule: its pane, by the name it was given, is identified,
-    // then closed with proof, and only then is Stopped sent (R2-4, C2).
+    // then closed with proof, and only then is Stopped sent.
     h.eventually("Stopped once its pane is closed", async || {
         h.w.sweep(Pass::Tick).await;
         h.kinds(a).contains(&"stopped".to_string())
@@ -2434,7 +2434,7 @@ async fn r3_r2_4_a_cancel_during_a_create_whose_reply_is_lost_closes_its_pane_fi
     assert_eq!(h.kinds(a).iter().filter(|k| *k == "stopped").count(), 1);
 }
 
-/// R2-5 (review m1-d1 r2, found by reading): a Cancel reads its launch in
+/// A Cancel reads its launch in
 /// the fence's transaction; the create's task can commit `Created` and
 /// drop its name before `stop` looks. `stop` reads the launch again, so the
 /// pane Rex made is closed with proof before `Stopped` is sent. Before, it
@@ -2459,9 +2459,9 @@ async fn r3_r2_5_a_stop_that_read_its_launch_before_the_create_answered_closes_t
     assert_eq!(h.kinds(s.a).iter().filter(|k| *k == "stopped").count(), 1);
 }
 
-// ==== PROBES (review m1-d1 r3) ====
+// ==== PROBES (the `probe_r3_` tests) ====
 
-/// PROBE r3-W1: R2-3's other ordering. The control plane's cancel commits
+/// The other ordering of the `r3_r2_3` test. The control plane's cancel commits
 /// (Stopping) while the last spawn's create is in flight; Rex refuses it
 /// before the Cancel reaches the worker. `created` sees no fence yet, so it
 /// releases the reservation and sends NotCreated (refused from Stopping,
@@ -2502,7 +2502,7 @@ async fn probe_r3_cancel_after_the_last_spawns_refusal_sends_stopped() {
     h.w.apply(h.control, &bind2).await.unwrap();
     // Rex refuses spawn 2 before the Cancel gets here.
     h.w.until_created().await;
-    eprintln!("PROBE r3-W1: before the Cancel: {:?}", h.kinds(a));
+    eprintln!("PROBE: before the Cancel: {:?}", h.kinds(a));
     let cancel = h.cmd(Command::Cancel(Cancel { attempt: a, generation: None, reason: ReasonCode::CanceledByOwner, close_pane: true }));
     h.w.apply(h.control, &cancel).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2512,14 +2512,14 @@ async fn probe_r3_cancel_after_the_last_spawns_refusal_sends_stopped() {
     }
     let one = h.w.reconcile_one(h.control, a).await;
     let kinds = h.kinds(a);
-    eprintln!("PROBE r3-W1: after the Cancel and sweeps: {kinds:?}; reconcile_one: {one:?}");
-    // V13b: the control plane ends it on spawn 2's NotCreated (A8s),
+    eprintln!("PROBE: after the Cancel and sweeps: {kinds:?}; reconcile_one: {one:?}");
+    // The control plane ends it on spawn 2's NotCreated (A8s),
     // whether or not the Cancel had reached the worker then: what the worker
     // owes it is that NotCreated (control::admit::tests::r5_v13b_…).
     assert_eq!(kinds.iter().filter(|k| *k == "not_created").count(), 2, "both spawns' NotCreated: {kinds:?}");
 }
 
-/// PROBE r3-W2: R2-4's "a pane by the name its Bind gave it". A Cancel
+/// The `r3_r2_4` tests' "a pane by the name its Bind gave it". A Cancel
 /// during a create whose reply is lost, and Rex in fact made nothing (here
 /// its pane taken out of the world unseen): the fenced launch waits, with no
 /// block, for the absence grace. Meanwhile the next start on the same docket
@@ -2575,7 +2575,7 @@ async fn probe_r3_a_fenced_unknown_launch_takes_the_next_launchs_pane_by_its_nam
         w["open_reply"] = Value::Null;
     });
     h.until("the mirror shows no pane", || h.w.observe.panes().is_empty()).await;
-    eprintln!("PROBE r3-W2: A is {:?} with no block: {:?}", h.launch(ab).create, h.kinds(a));
+    eprintln!("PROBE: A is {:?} with no block: {:?}", h.launch(ab).create, h.kinds(a));
     // Attempt B, the next start on D-82: its reply held, so its pane shows first.
     let b = AttemptRef { run: RunId(random_id()), n: 1 };
     let (bb, bc) = (BindingId(random_id()), CorrelationId(random_id()));
@@ -2594,21 +2594,21 @@ async fn probe_r3_a_fenced_unknown_launch_takes_the_next_launchs_pane_by_its_nam
     h.w.apply(h.control, &bind_b).await.unwrap();
     h.until("B's pane shows", || h.w.observe.panes().iter().any(|p| p.label.starts_with("D-82"))).await;
     let b_pane = h.w.observe.panes().into_iter().find(|p| p.label.starts_with("D-82")).unwrap();
-    // V13c: A's open launch holds D-82, so B's pane gets a name of its own.
+    // A's open launch holds D-82, so B's pane gets a name of its own.
     assert_eq!(b_pane.label, "D-82-2", "B's own name");
     let b_block = b_pane.block.clone();
     for _ in 0..3 {
         h.w.sweep(Pass::Tick).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    eprintln!("PROBE r3-W2: A's launch now {:?}; A's events {:?}; B's pane {b_block} there: {}", h.launch(ab).create, h.kinds(a), h.world.block(&b_block).is_some());
+    eprintln!("PROBE: A's launch now {:?}; A's events {:?}; B's pane {b_block} there: {}", h.launch(ab).create, h.kinds(a), h.world.block(&b_block).is_some());
     h.world.edit(|w| w["hold_reply"] = json!(false));
     h.w.until_created().await;
-    eprintln!("PROBE r3-W2: B's launch {:?}; B's events {:?}", h.launch(bb).create, h.kinds(b));
-    assert!(h.world.block(&b_block).is_some(), "PROBE r3-W2: the canceled launch A took B's pane by its name and closed it");
+    eprintln!("PROBE: B's launch {:?}; B's events {:?}", h.launch(bb).create, h.kinds(b));
+    assert!(h.world.block(&b_block).is_some(), "PROBE: the canceled launch A took B's pane by its name and closed it");
 }
 
-/// PROBE r3-W3: V11b re-drives a stuck close for a basic or attached
+/// The sweep re-drives a stuck close for a basic or attached
 /// attempt only. An embedded agent that ran, canceled with close_pane: the
 /// worker's one close fails (`fail_close`). Does anything close it again?
 #[tokio::test]
@@ -2633,15 +2633,15 @@ async fn probe_r3_an_embedded_agent_whose_cancel_close_failed_is_closed_again() 
     let one = h.w.reconcile_one(h.control, s.a).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     eprintln!(
-        "PROBE r3-W3: fail_close left {}; pane {block} there: {}; reconcile_one: {one:?}; events {:?}",
+        "PROBE: fail_close left {}; pane {block} there: {}; reconcile_one: {one:?}; events {:?}",
         h.world.read()["fail_close"],
         h.world.block(&block).is_some(),
         h.kinds(s.a)
     );
-    assert!(h.world.block(&block).is_none(), "PROBE r3-W3: the canceled embedded agent keeps running; nothing closes it again");
+    assert!(h.world.block(&block).is_none(), "PROBE: the canceled embedded agent keeps running; nothing closes it again");
 }
 
-/// V13c (review m1-d1 r3): a fenced launch with no pane known looks for its
+/// A fenced launch with no pane known looks for its
 /// pane by its name only when the name is its own: with two panes carrying
 /// it (or another create in flight using it), the judge finds doubt and
 /// moves nothing, never taking the first; with one, it identifies it.
@@ -2662,7 +2662,7 @@ fn r5_v13c_a_name_two_panes_carry_moves_nothing() {
     assert_eq!(judge(&l, &f, Pass::Tick), Step::Created(one), "one pane by its name: its own");
 }
 
-/// M3's capabilities (docs/fleet-v2.md §18.11, §18.13, r2 notes): its
+/// M3's capabilities: its
 /// slots from `execution.slots` (0 sent as `u32::MAX`, unlimited), the
 /// repos it has clones of with `isolated` and `local_clone`, and the free
 /// disk of the volume holding `WH_STATE`, in its Register and inventory.
@@ -2693,7 +2693,7 @@ async fn capabilities_report_slots_repos_and_disk() {
     assert!(caps.limits.disk_free_mb > 0, "this Mac's disk reads");
     let inv = h.w.inventory(h.control).unwrap();
     assert_eq!((inv.capacity.slots_total, inv.capacity.slots_free), (6, 6));
-    // Whole GiB in Limits, 256 MiB steps in capacity (review r1, item 2).
+    // Whole GiB in Limits, 256 MiB steps in capacity.
     let (gib, live) = (caps.limits.disk_free_mb, inv.capacity.disk_free_mb);
     assert!(gib % 1024 == 0 && live % 256 == 0 && live >= gib && live - gib < 1024, "{gib} {live}");
 
@@ -2712,7 +2712,7 @@ async fn capabilities_report_slots_repos_and_disk() {
     assert!(wire.get("repos").is_none(), "an older control plane reads the same bytes");
 }
 
-/// §18.11, T09's clean Git, end to end: an isolated workspace prepared
+/// T09's clean Git, end to end: an isolated workspace prepared
 /// from the configured clone (a scratch one), its pane made in the
 /// worktree, and the real wrapper running the agent there, though the
 /// Activate's Launch named no folder. The tracker's `Settle` ends it with

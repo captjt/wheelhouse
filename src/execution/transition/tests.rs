@@ -149,7 +149,7 @@ fn every_combination_off_the_table_is_refused_with_no_edge() {
     }
 }
 
-/// The counts the report gives: edge ids against §4.2, rows, and keys.
+/// The table's counts: edge ids, rows, and keys.
 #[test]
 fn the_table_has_every_edge_of_section_4() {
     let in_rows: BTreeSet<Edge> = EDGES.iter().map(|r| r.edge).collect();
@@ -157,11 +157,9 @@ fn the_table_has_every_edge_of_section_4() {
     assert!(in_rows.is_disjoint(&begins));
     let used: BTreeSet<Edge> = in_rows.union(&begins).copied().collect();
     assert_eq!(used, Edge::ALL.into_iter().collect(), "every edge id is used, and none twice over");
-    // §4.2 lists A1–A32 with A8a, A19t, A20a, A20b, A23a, A31n and A31u, less
-    // A13 (removed, N10): 38. Round 4 adds A31a (V1) and A33 (V8), and A17's
-    // two targets need two ids (A17, A17w, V7): 41. V10 adds A31s, A31ns and
-    // A31us: 44. V11 adds A20u: 45. V13 adds A8s: 46. V14d adds A21u: 47.
-    // M3 adds A3w and A6r (§27.1): 49. M4 adds A3b (§27.1): 50.
+    // A1–A33 less A13: 32. With A8a, A8s, A17w, A19t, A20a, A20b, A20u, A21u,
+    // A23a, A31n, A31u, A31a, A31s, A31ns and A31us: 47. M3 adds A3w and A6r:
+    // 49. M4 adds A3b: 50.
     assert_eq!(Edge::ALL.len(), 50);
     assert_eq!((begins.len(), in_rows.len()), (3, 47));
     assert_eq!(EDGES.len(), 50, "A12, A20 and A29 take two rows each");
@@ -199,7 +197,7 @@ fn every_guard_is_named_and_defined_and_used() {
     }
 }
 
-// ---- §4.2's prose, checked against the table ------------------------------------
+// ---- The attempt machine's rules, checked against the table ---------------------
 
 #[test]
 fn nothing_leaves_ended() {
@@ -241,7 +239,7 @@ fn cancel_leaves_every_non_terminal_phase_but_stopping_and_quarantined() {
 #[test]
 fn a_conflict_quarantines_any_phase_but_ended_and_quarantined() {
     assert_eq!(from_of(Edge::A26), phases(|p| !p.is_terminal() && p != Quarantined));
-    // M1-A r1: a second conflict is refused (and stored so), with no second "run quarantined".
+    // A second conflict is refused (and stored so), with no second "run quarantined".
     for kind in AttemptKind::ALL {
         assert_eq!(edge(at(Quarantined, None, kind), Event::Conflict, Actor::Observer), Err(Refusal::NoEdge));
         assert_eq!(edge(at(Running, None, kind), Event::Conflict, Actor::Observer), Ok((Edge::A26, Quarantined)));
@@ -278,7 +276,7 @@ fn begin_gives_each_kind_its_first_phase() {
     }
 }
 
-// ---- Round 4's decisions ----------------------------------------------------------
+// ---- Edge cases: kinds, guards, stalls and late creates ---------------------------
 
 fn at(phase: AttemptPhase, prior: Option<AttemptPhase>, kind: AttemptKind) -> Attempt {
     Attempt { phase, prior, kind }
@@ -313,7 +311,7 @@ fn v3_an_unknown_attempt_that_left_starting_starts_or_ends_unstarted() {
         assert_eq!(edge(a, Event::Started, Actor::Worker), Ok((Edge::A23a, Running)));
         assert_eq!(edge(a, Event::NotAdmitted, Actor::Worker), Ok((Edge::A12, Ended)));
         assert_eq!(edge(a, Event::WrapperGone, Actor::Worker), Ok((Edge::A12, Ended)));
-        assert_eq!(edge(a, Event::ActivationRefused, Actor::Worker), Err(Refusal::NoEdge), "V3 names NotAdmitted and WrapperGone only");
+        assert_eq!(edge(a, Event::ActivationRefused, Actor::Worker), Err(Refusal::NoEdge), "only NotAdmitted and WrapperGone end it");
         let was_running = at(Unknown, Some(Running), kind);
         for e in [Event::Started, Event::NotAdmitted, Event::WrapperGone] {
             assert_eq!(edge(was_running, e, Actor::Worker), Err(Refusal::NoEdge), "{e:?} from Unknown (prior Running)");
@@ -371,7 +369,7 @@ fn v7_an_ambiguous_table_is_refused_never_guessed() {
 #[test]
 fn v8_a_stall_quarantines_and_a_quarantine_never_blocks_the_pen() {
     for kind in AttemptKind::ALL {
-        // V11: from Stopping too.
+        // From Stopping too.
         for (phase, prior) in [(Starting, None), (Unknown, Some(Starting)), (Unknown, Some(Running)), (Stopping, None)] {
             assert_eq!(edge(at(phase, prior, kind), Event::Stalled, Actor::Control), Ok((Edge::A33, Quarantined)), "{kind:?} {phase:?}");
         }
@@ -423,7 +421,7 @@ fn a_basic_unknown_attempt_never_blocks_the_pen() {
     }
 }
 
-// ---- B1: who ends an attempt --------------------------------------------------------
+// ---- Who ends an attempt ------------------------------------------------------------
 
 #[test]
 fn the_tracker_ends_its_own_attempts_and_a_remote_worker_its_own() {
@@ -438,7 +436,7 @@ fn the_tracker_ends_its_own_attempts_and_a_remote_worker_its_own() {
     assert_eq!(edge(r, Event::Ended, Actor::Worker), Ok((Edge::A19, Ended)));
     assert_eq!(edge(r, Event::Rebound, Actor::Worker), Ok((Edge::A29, Running)));
     assert_eq!(edge(r, Event::SessionStart, Actor::Tracker), Err(Refusal::NoEdge));
-    // A19 from Unknown too, on a verified receipt (N2).
+    // A19 from Unknown too, on a verified receipt.
     assert_eq!(edge(at(Unknown, Some(Running), Remote), Event::Ended, Actor::Worker), Ok((Edge::A19, Ended)));
 }
 
@@ -447,13 +445,13 @@ fn a_stop_needs_proof() {
     let stop = |kind, never_started, process_gone| edge(at(Stopping, None, kind), Event::Stopped { never_started, process_gone }, Actor::Worker);
     assert_eq!(stop(Remote, false, true), Ok((Edge::A21, Ended)));
     assert_eq!(stop(Remote, true, false), Ok((Edge::A21, Ended)));
-    assert_eq!(stop(Embedded, true, false), Ok((Edge::A21, Ended)), "an /exec refused because the run was canceled (N1)");
+    assert_eq!(stop(Embedded, true, false), Ok((Edge::A21, Ended)), "an /exec refused because the run was canceled");
     assert_eq!(stop(Embedded, false, true), Err(Refusal::NoEdge), "an embedded attempt that ran ends through A19t");
     assert_eq!(stop(Remote, false, false), Err(Refusal::NoEdge), "a deadline never proves an exit");
     assert_eq!(Edge::A21.outcomes(), [Outcome::Canceled]);
 }
 
-// ---- §4.4: the cancel and result race -------------------------------------------------
+// ---- The cancel and result race -------------------------------------------------------
 
 #[test]
 fn race_the_receipt_commits_first() {
@@ -504,7 +502,7 @@ fn race_a_late_event_never_advances_the_current_attempt() {
     assert!(is_late(1, None));
 }
 
-/// V11a: a cancel from Unknown keeps a basic attempt where it is (A20u),
+/// A cancel from Unknown keeps a basic attempt where it is (A20u),
 /// and stops any other (A20). The two rows share their keys, and their
 /// guards never both pass.
 #[test]
@@ -524,7 +522,7 @@ fn v11_a_canceled_basic_unknown_attempt_keeps_its_phase() {
     }
 }
 
-/// V13b: a create's `NotCreated` after the cancel committed ends the
+/// A create's `NotCreated` after the cancel committed ends the
 /// attempt `canceled` (A8s), whatever spawn it names; no spawn follows.
 #[test]
 fn v13_a_create_refused_after_the_cancel_ends_it_canceled() {
@@ -616,7 +614,7 @@ fn every_wire_event_is_a_transition_or_handled_beside() {
     assert_eq!(transitions, named);
 }
 
-// ---- Runs (§4.3) -------------------------------------------------------------------------
+// ---- Runs --------------------------------------------------------------------------------
 
 const STATUSES: [RunStatus; 10] = [
     RunStatus::Queued,
@@ -659,7 +657,7 @@ fn run_events() -> Vec<RunEvent> {
 
 #[test]
 fn run_edges_no_two_guards_pass_and_every_key_is_reachable() {
-    // RunStatus has no Hash (§3.3), so a Vec.
+    // RunStatus has no Hash, so a Vec.
     let mut reached: Vec<(RunEdge, RunStatus, RunOn, Actor)> = Vec::new();
     for r in runs() {
         for e in run_events() {
@@ -717,7 +715,7 @@ fn a_not_started_attempt_requeues_three_times_then_the_run_ends() {
     assert_eq!(run_step(&r, &exited, Actor::Control).map(|s| s.outcome), Ok(Some(Outcome::Exited)), "R6 copies the attempt's outcome");
 }
 
-/// §27.2: an uncounted requeue passes whatever the count, so a flapping
+/// An uncounted requeue passes whatever the count, so a flapping
 /// laptop can't use up a run's three automatic requeues; a counted one
 /// still ends the run at `MAX_REQUEUES`.
 #[test]
@@ -740,7 +738,7 @@ fn an_uncounted_requeue_passes_whatever_the_count() {
     assert_eq!(run_step(&r, &exited, Actor::Control).map(|s| s.edge), Ok(RunEdge::R6));
 }
 
-/// A3w (§18.8, §27.1): the scheduler withdraws a dispatched attempt that
+/// A3w: the scheduler withdraws a dispatched attempt that
 /// was never bound, from Offered, Reserved, Preparing or Stopping. It never
 /// passes from Starting: A5 issued a Bind there.
 #[test]
@@ -764,7 +762,7 @@ fn a3w_withdraws_only_what_was_never_bound() {
     assert_eq!(Edge::A3w.outcomes(), [Outcome::NotStarted, Outcome::Canceled]);
 }
 
-/// A6r (§27.1): a `PrepareFailed` from Reserved, sent from checking the
+/// A6r: a `PrepareFailed` from Reserved, sent from checking the
 /// Prepare alone, ends the attempt not started; from Preparing it's A6.
 #[test]
 fn a6r_ends_a_prepare_refused_before_preparing() {
@@ -780,7 +778,7 @@ fn a6r_ends_a_prepare_refused_before_preparing() {
     assert_eq!(Edge::A6r.outcomes(), [Outcome::NotStarted]);
 }
 
-/// A3b (§27.1): when the control plane can't make a bundle before sending
+/// A3b: when the control plane can't make a bundle before sending
 /// Prepare, Control ends the dispatched Offered or Reserved attempt
 /// not_started; never from Preparing or Starting, and never for basic or
 /// attached attempts.

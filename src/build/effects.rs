@@ -1,5 +1,4 @@
-//! Build's outward effects, `build::on_effect` hook, and `RetryHandler`
-//! (docs/fleet-v2.md §25.3, §25.8, §25.9, §26.9, M4-E):
+//! Build's outward effects, `build::on_effect` hook, and `RetryHandler`:
 //!
 //! - Opening a PR proposes a chain in one transaction: `push` -> `pr_create` ->
 //!   `reviewers_request` (using `ParentRef` for the PR number). Approving the
@@ -9,7 +8,7 @@
 //!   -> `issue_comment` -> `reviewers_request`. Approving the push gate
 //!   authorizes the whole chain with one `Basis`.
 //! - [`on_effect`] / [`BuildEffectHook`] handles every settled effect idempotently
-//!   with no hub lock held across awaits, implementing §25.8 and §25.9.
+//!   with no hub lock held across awaits.
 //! - [`BuildRetryHandler`] handles owner `retry` (including E14 from `Unknown`
 //!   at `MAX_SENDS`) inside the same transaction.
 
@@ -89,7 +88,7 @@ pub struct AddressChain {
 
 impl AddressChain {
     /// Blocking effects that must settle before the round finishes (everything
-    /// except `reviewers_request`, which §25.9 says never blocks).
+    /// except `reviewers_request`, which never blocks).
     fn blocking_ids(&self) -> Vec<EffectId> {
         let mut out = Vec::new();
         if let Some(p) = self.push {
@@ -253,7 +252,7 @@ fn render_pr_body(shared: &Shared, cfg: &Config, t: &Task, body: &str, login: &s
     Ok(full)
 }
 
-// ---- Open PR effect chain (§25.8, §26.9) ----
+// ---- Open PR effect chain ----
 
 /// Propose the open-PR effect chain (`push` -> `pr_create` -> optional
 /// `reviewers_request` with `ParentRef`), then either authorize immediately
@@ -440,7 +439,7 @@ pub async fn propose_and_ask_open(shared: &Shared, cfg: &Config, t: &mut Task) -
     steps::send_ask(shared, t, "open", &subject, &body, &["Open PR", "Needs changes", "Discard"])
 }
 
-/// Build's E2 checks and whole-chain authorization when the owner clicks "Open PR" (§25.8).
+/// Build's E2 checks and whole-chain authorization when the owner clicks "Open PR".
 pub async fn authorize_open(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     let chain = open_chain(t).ok_or_else(|| anyhow!("no proposed open-PR effect chain for {}", t.docket))?;
     let head = t.checked_head.clone().ok_or_else(|| anyhow!("no checked head"))?;
@@ -463,7 +462,7 @@ pub async fn authorize_open(shared: &Shared, cfg: &Config, t: &mut Task) -> Resu
         t.extra.insert("checks_override".into(), json!(head));
     }
 
-    // Verify stored push and pr_create payloads inside the authorizing transaction (§25.8 E2 checks).
+    // Verify stored push and pr_create payloads inside the authorizing transaction (E2's checks).
     {
         let mut core = shared.lock();
         let at = core.clock.wall();
@@ -556,7 +555,7 @@ pub async fn step_opening(shared: &Shared, _cfg: &Config, t: &mut Task) -> Resul
     Ok(None)
 }
 
-// ---- Address round effect chain (§25.8, §26.9) ----
+// ---- Address round effect chain ----
 
 /// Propose the address-round effect chain (`push` -> `comment_reply`... ->
 /// `issue_comment` -> `reviewers_request`), then either auto-authorize or ask
@@ -642,7 +641,7 @@ pub async fn propose_and_ask_push(shared: &Shared, cfg: &Config, t: &mut Task) -
 
             // Hang every reply, issue_comment, and reviewers_request directly off
             // the push (never off each other), so one failed reply leaves its
-            // siblings standing (§25.9).
+            // siblings standing.
             let mut reply_ids = Vec::new();
             for (cid_str, body) in &replies {
                 let cid: u64 = cid_str.parse().map_err(|_| anyhow!("invalid comment_id {cid_str:?}"))?;
@@ -888,7 +887,7 @@ pub fn invalidate_push(shared: &Shared, t: &mut Task, why: ReasonCode) -> Result
 
 /// Invalidate all pending Build effects for `t` AND write `t.state = "discarded"`
 /// (clearing any pending push retry) in the same SQLite transaction, eliminating
-/// any window where a concurrent retry could propose an untracked `v2` (r3-nit4).
+/// any window where a concurrent retry could propose an untracked `v2`.
 pub fn invalidate_all_and_discard(shared: &Shared, t: &mut Task, why: &str) -> Result<()> {
     let mut core = shared.lock();
     let at = core.clock.wall();
@@ -1070,7 +1069,7 @@ fn record_settled_gate_ask(t: &mut Task, gate: &str, message: i64, effect: Effec
 }
 
 /// Settle Build's open-gate or push-gate ask in the same transaction when the owner
-/// authorizes or confirms a Build effect directly via the Effects API (r5-2).
+/// authorizes or confirms a Build effect directly via the Effects API.
 /// Marks the ask `answered` with `why` naming the effect (never inventing a fake
 /// reply row) and advances `open_gate -> opening` or `push_gate -> pushing`.
 pub fn settle_gate_ask_for_effect(tx: &mut Tx<'_>, docket: &str, effect: EffectId, verb: &str, at: &str) -> Result<()> {
@@ -1170,7 +1169,7 @@ pub fn gate_effect_already_acted(shared: &Shared, t: &Task, gate: &str) -> Optio
 
 /// Reconcile any gate ask whose effect was already authorized or confirmed via
 /// the Effects API, and record a clear docket note if the owner sends a late
-/// reply to an already-settled gate ask (r5-2).
+/// reply to an already-settled gate ask.
 pub fn reconcile_gate_asks_from_effects(shared: &Shared, t: &mut Task) -> Result<()> {
     for (gate, gate_phase, next_phase) in [("open", "open_gate", "opening"), ("push", "push_gate", "pushing")] {
         if t.asks.contains_key(gate)
@@ -1277,7 +1276,7 @@ fn finish_address_round_in_task(t: &mut Task, record_key: &str, pending: &mut Pe
     t.extra.remove("asked_replies");
 }
 
-// ---- `build::on_effect` (`EffectHook` for `"build"`, §25.8, §25.9) ----
+// ---- `build::on_effect` (`EffectHook` for `"build"`) ----
 
 /// Durable idempotent hook called by the publisher whenever a `"build"` effect
 /// settles (`Confirmed`, `Failed`, `Invalidated`, `Denied`), with no hub lock held.
@@ -1502,7 +1501,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
             let detail = e.detail.as_deref().unwrap_or("GitHub refused the request");
             match e.kind {
                 EffectKind::Push => {
-                    // §25.9: Build's step stays at its gate; attention with GitHub's words.
+                    // Build's step stays at its gate; attention with GitHub's words.
                     let branch = t.branch.clone().unwrap_or_default();
                     if is_open_chain && t.phase() == "opening" {
                         t.phase = Some("open_gate".into());
@@ -1521,14 +1520,14 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                     attention = att("effect-failed", msg);
                 }
                 EffectKind::PrCreate => {
-                    // §25.9: Build stays `opening`; attention.
+                    // Build stays `opening`; attention.
                     if is_open_chain && !t.finished() && t.state != "open" {
                         t.phase = Some("opening".into());
                     }
                     attention = att("effect-failed", format!("Opening the PR failed: {detail}"));
                 }
                 EffectKind::CommentReply => {
-                    // §25.9: earlier effects stand; attention per reply. Treat permanently
+                    // Earlier effects stand; attention per reply. Treat permanently
                     // failed reply as settled for finishing the round so a 404 doesn't wedge it.
                     attention = att("effect-failed", format!("GitHub refused the reply on {}: {detail}", e.target));
                     if is_addr_chain && let Some(mut ac) = address_chain(&t) {
@@ -1542,7 +1541,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                     }
                 }
                 EffectKind::IssueComment => {
-                    // §25.9: attention; the round's replies stand; treat as settled for finishing.
+                    // Attention; the round's replies stand; treat as settled for finishing.
                     attention = att("effect-failed", format!("GitHub refused the answers comment on {}: {detail}", e.target));
                     if is_addr_chain && let Some(mut ac) = address_chain(&t) {
                         ac.failed_replies.insert(e.effect.hex().to_string());
@@ -1555,7 +1554,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                     }
                 }
                 EffectKind::ReviewersRequest => {
-                    // §25.9: attention, nothing blocks.
+                    // Attention, nothing blocks.
                     attention = att("effect-failed", format!("GitHub refused requesting reviewers on {}: {detail}", e.target));
                     if is_addr_chain
                         && let Some(ac) = address_chain(&t)
@@ -1611,7 +1610,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
         }
         EffectState::Denied => match e.kind {
             EffectKind::Push => {
-                // §25.9: Build's step stays at its gate.
+                // Build's step stays at its gate.
                 if is_open_chain && t.phase() == "opening" {
                     t.phase = Some("open_gate".into());
                 } else if is_addr_chain && t.phase() == "pushing" {
@@ -1619,7 +1618,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
                 }
             }
             EffectKind::PrCreate => {
-                // §25.9: stays `opening`.
+                // Stays `opening`.
                 if is_open_chain && !t.finished() && t.state != "open" {
                     t.phase = Some("opening".into());
                 }
@@ -1713,7 +1712,7 @@ pub async fn on_effect(shared: &Shared, e: &EffectView) -> Result<()> {
     Ok(())
 }
 
-/// [`EffectHook`] implementation for `"build"` (§25.8).
+/// [`EffectHook`] implementation for `"build"`.
 pub struct BuildEffectHook;
 
 impl EffectHook for BuildEffectHook {
@@ -1722,7 +1721,7 @@ impl EffectHook for BuildEffectHook {
     }
 }
 
-// ---- `RetryHandler` for `"build"` (§25.4 E14, §25.9) ----
+// ---- `RetryHandler` for `"build"` (E14) ----
 
 #[cfg(test)]
 tokio::task_local! {
@@ -1986,7 +1985,7 @@ pub async fn process_pending_push_retry_with_env(shared: &Shared, t: &mut Task, 
         let (nid, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
             // Re-load current task inside the transaction; verify it is not finished,
             // the current chain STILL points at `req.old_effect`, and `req.old_effect`
-            // is STILL in a retryable state BEFORE proposing `v<n+1>` (r3-nit1, r3-nit2).
+            // is STILL in a retryable state BEFORE proposing `v<n+1>`.
             let Some(mut cur): Option<Task> = tx
                 .conn()
                 .query_row("SELECT body FROM build_tasks WHERE docket = ?1", [&t.docket], |r| r.get::<_, String>(0))
@@ -2213,7 +2212,7 @@ impl RetryHandler for BuildRetryHandler {
         let mut task: Option<Task> =
             tx.conn().query_row("SELECT body FROM build_tasks WHERE docket = ?1", [&old.docket], |r| r.get::<_, String>(0)).optional()?.and_then(|s| serde_json::from_str(&s).ok());
 
-        // B3 / r2-2: refuse retrying any effect when the Build is missing/finished,
+        // Refuse retrying any effect when the Build is missing/finished,
         // when `old` is not in the current open or address chain, or when `old` ended
         // due to draft_changed, docket_closed, newer_version, or stood_down.
         let t = task.as_mut().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no active Build.", old.docket)))?;
@@ -2288,7 +2287,7 @@ impl RetryHandler for BuildRetryHandler {
             return Ok(None);
         }
 
-        // Resolve parent for non-push child effects (r2-5): never drop a failed push
+        // Resolve parent for non-push child effects: never drop a failed push
         // or pr_create parent and let a child post free-standing before its parent lands.
         let resolve_parent = |cur_parent: Option<EffectId>, retry_msg: &str| -> Result<Option<EffectId>> {
             let Some(pid) = cur_parent else {
@@ -2428,7 +2427,7 @@ impl effects::OwnerCommandHook for BuildOwnerCommandHook {
 }
 
 /// Register Build's [`EffectHook`], [`RetryHandler`] and [`OwnerCommandHook`]
-/// on the process-wide registries (§25.8, §25.9). Safe to call multiple times (idempotent).
+/// on the process-wide registries. Safe to call multiple times (idempotent).
 pub fn register() {
     hooks::register("build", Arc::new(BuildEffectHook));
     effects::register_retry("build", Arc::new(BuildRetryHandler));

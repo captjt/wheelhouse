@@ -1,7 +1,7 @@
 import SwiftUI
 
 // Effects views for Mac: standalone Effects screen, per-docket Effects panel,
-// Effect detail sheet/view, recent lookups, and owner commands (docs/fleet-v2.md §25, §28.4).
+// Effect detail sheet/view, recent lookups, and owner commands.
 
 /// Standalone Effects view in the sidebar.
 struct EffectsScreen: View {

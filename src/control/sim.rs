@@ -1,5 +1,4 @@
-//! In-process Fleet v2 simulator on an injectable `FakeClock` (docs/fleet-v2.md
-//! §29.3, M3-Q).
+//! In-process Fleet v2 simulator on an injectable `FakeClock`.
 //!
 //! Runs one control plane on a scratch SQLite store with a shared `FakeClock`
 //! and N in-process `ControlLink::Remote` workers over an in-memory axum
@@ -88,7 +87,7 @@ impl Rng {
     }
 }
 
-/// Scripted timing bounds for the simulated world (§29.3).
+/// Scripted timing bounds for the simulated world.
 #[derive(Clone, Copy, Debug)]
 pub struct SimTiming {
     pub prepare_min_ms: u64,
@@ -884,7 +883,7 @@ impl SimWorker {
         Ok(())
     }
 
-    /// Rotate this worker's key using a rotation invite code (§19.4), swapping
+    /// Rotate this worker's key using a rotation invite code, swapping
     /// signer and enrollment, retiring the old enrollment in the journal, and
     /// re-registering while keeping live attempts intact.
     pub async fn rotate(&mut self, code: &str) -> Result<(Key, EnrollmentGen)> {
@@ -1263,7 +1262,7 @@ mod tests {
         assert_eq!(w.current_attempt(run).unwrap().outcome, Some(Outcome::Exited));
     }
 
-    /// T06 (§29.3, simulated): two runs contend for one last slot, one last
+    /// T06 (simulated): two runs contend for one last slot, one last
     /// permit, and one writable lineage key; repeated killed at
     /// `dispatch.planned` and `dispatch.committed`, and with an offer that
     /// expires at the worker (A3, requeued).
@@ -1288,9 +1287,9 @@ mod tests {
             assert_eq!(wr.status, RunStatus::Queued);
             // Both runs contended in the same pass for 1 slot: the loser stores
             // `fair_share` ("other runs took the free slots first this pass"), and
-            // V17 keeps that stored capacity-class code without churning on later
+            // the run keeps that stored capacity-class code without churning on later
             // passes while live `/placement` computes `no_capacity`.
-            assert_eq!(wr.queue.as_ref().map(|q| q.code), Some(ReasonCode::FairShare), "slot loser stores fair_share (V17): {:?}", wr.queue);
+            assert_eq!(wr.queue.as_ref().map(|q| q.code), Some(ReasonCode::FairShare), "slot loser stores fair_share: {:?}", wr.queue);
             let (st, why, _) = w.api("GET", &format!("/api/v1/runs/{}/placement", wait.hex()), None).await;
             assert_eq!(st, StatusCode::OK);
             assert_eq!(why["code"], "no_capacity", "live explanation names no_capacity: {why}");
@@ -1408,7 +1407,7 @@ mod tests {
             assert_eq!(why["code"], "no_capacity");
         }
 
-        // 6. Offer expires at a real `worker::Worker` (S3: `worker/commands.rs:offer`
+        // 6. Offer expires at a real `worker::Worker` (`worker/commands.rs:offer`
         //    + `worker/commands.rs:638` `release_offer` -> `Declined { offer_expired }`,
         //    admitted as A3, requeued, then placed on attempt 2).
         {
@@ -1541,7 +1540,7 @@ mod tests {
         eprintln!("T06 (simulated, seed 0x{seed:08x}): slot/permit/lineage contention, dispatch.planned, dispatch.committed, and A3 offer_expired passed");
     }
 
-    /// T07 (M3 part, §29.3, simulated): rotation during live work keeps every
+    /// T07 (M3 part, simulated): rotation during live work keeps every
     /// attempt's phase and continues streams (new-key and old-key receipts);
     /// drained worker gets no offers and its unbound ones are withdrawn (A3w);
     /// revoked worker's go as A3 and A22.
@@ -1656,7 +1655,7 @@ mod tests {
         eprintln!("T07 (simulated, seed 0x{seed:08x}): rotation during live work, drain + A3w withdrawal, and revoke A3/A22 passed");
     }
 
-    /// T08 (M3 part, §29.3, simulated): a cursor below the floor resnapshots
+    /// T08 (M3 part, simulated): a cursor below the floor resnapshots
     /// and misses nothing; 1,000 queued runs give 429 with a wait; compaction
     /// during traffic loses no admitted event.
     #[tokio::test]
@@ -1732,7 +1731,7 @@ mod tests {
         }
         assert!(seen_runs.contains_key(&r_after.hex()), "client following after resnapshot saw new run");
 
-        // 2. Compaction during live traffic loses no admitted event (B3).
+        // 2. Compaction during live traffic loses no admitted event.
         // End the first wave of runs, age them past events_keep (7d) and events_drop (30d),
         // start wave 2 live traffic, snapshot every live stream's exec_events rows (and
         // admitted exec_changes rows), run compaction interleaved with live traffic, and
@@ -1852,7 +1851,7 @@ mod tests {
             let ra: u64 = hdrs.get("retry-after").expect("retry-after header").to_str().unwrap().parse().unwrap();
             assert!(ra >= 5, "retry-after header >= 5s: {ra}");
 
-            // Replaying an already-accepted request ID is never refused with 429 (§20.2).
+            // Replaying an already-accepted request ID is never refused with 429.
             let mut replay_spec = SimWorld::git_spec("acme/proj-0", Priority::Normal, auto());
             replay_spec.target = Target::Docket { docket: d.clone() };
             let replay_body = json!({ "v": 1, "request_id": first_rid, "spec": replay_spec });
@@ -1862,7 +1861,7 @@ mod tests {
         eprintln!("T08 (simulated, seed 0x{seed:08x}): 410 resnapshot, compaction during traffic, and 1,000-queued 429 passed");
     }
 
-    /// T22 (§29.3, simulated): every clause:
+    /// T22 (simulated): every clause:
     /// 1. 200 queued normal runs + late interactive run on 5×4 workers with account max 12;
     /// 2. Quota saturation queues work with free slots;
     /// 3. No run waits past its aging bound plus one pass under spare eligible capacity;
@@ -2041,7 +2040,7 @@ mod tests {
             eprintln!("T22 clause 6 (simulated, seed 0x{:08x}): 50 cold reconnects saw {total_429s} 429s and all 50 linked in {} ms", seed + 3, elapsed.as_millis());
         }
 
-        // Clause 7 (B4): no Unknown attempt's slot is ever offered.
+        // Clause 7: no Unknown attempt's slot is ever offered.
         // Drive r1 to Unknown through the real A9 edge (worker emits EventBody::CreateUncertain
         // -> exchange -> admit::apply), then have active w1 report its slot FREE (slots_free = 1,
         // Partial coverage). The control plane must still charge the Unknown attempt's slot and
@@ -2074,7 +2073,7 @@ mod tests {
         eprintln!("T22 (simulated, seed 0x{seed:08x}): all 7 clauses passed");
     }
 
-    /// P02 (§29.3, simulated): 5, 10, and 50 workers (4 slots each), 100 ready
+    /// P02 (simulated): 5, 10, and 50 workers (4 slots each), 100 ready
     /// roles across 10 projects, 3 concurrent client tasks submitting through
     /// the loopback HTTP API, sufficient permits. Reports p95 durable acceptance
     /// (< 250 ms), p95 eligible dispatch to reservation (< 1 s), and separately
@@ -2128,7 +2127,7 @@ mod tests {
                 per_client[i % 3].push((i, req_id, dockets[proj].clone(), repos[proj].clone()));
             }
 
-            // S2: run dispatcher passes concurrently while the 3 HTTP clients
+            // Run dispatcher passes concurrently while the 3 HTTP clients
             // submit all 100 runs so POST /api/v1/runs acceptance is measured
             // under real hub-lock contention.
             let submitting = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2197,7 +2196,7 @@ mod tests {
             server.abort();
             assert_eq!(accepted.len(), 100);
 
-            // S1: mark a run eligible at the first pass where scheduler::explain,
+            // Mark a run eligible at the first pass where scheduler::explain,
             // computed from control-plane facts, says it could place (stage past
             // Eligibility, with capacity and permits: code == None and a chosen
             // eligible candidate). Also count fast-path vs pass placements.
@@ -2235,7 +2234,7 @@ mod tests {
                 let now_sim = w.clock.mono_ms();
                 let now_wall = std::time::Instant::now();
 
-                // S1: evaluate the planner + scheduler::explain from control-plane
+                // Evaluate the planner + scheduler::explain from control-plane
                 // facts before the pass runs, marking newly placeable runs at `now_sim`.
                 let (f, snap, demand) = {
                     let core = w.shared.lock();
@@ -2346,7 +2345,7 @@ mod tests {
         }
     }
 
-    /// Per-trial stats for P03's pre-sweep mid-hold `auto` placement (B1 + S3).
+    /// Per-trial stats for P03's pre-sweep mid-hold `auto` placement.
     struct MidHoldStats {
         dead_hits: usize,
         healthy_hits: usize,
@@ -2358,14 +2357,14 @@ mod tests {
         mid_hold_dark_wakes: usize,
     }
 
-    /// Model real sleeping laptops in P03 (r2-B1, r2-S3): all 50 workers enter
+    /// Model real sleeping laptops in P03: all 50 workers enter
     /// a real `wait_ms = 10_000` held exchange on `server::router`; the first
     /// 10 workers go dark *mid-hold* (their open exchange wakes when an Offer
     /// arrives and writes into the dead connection; the worker drops the reply
     /// and never sends another request). Submits 40 `auto` runs in order and
-    /// verifies V18 recovers every dark-worker offer within `offer_unacked_after`
-    /// plus 2 passes (10.5 s per dark hop) with zero repeat offers to any
-    /// V18-withdrawn worker.
+    /// verifies an unacknowledged offer's withdrawal recovers every dark-worker
+    /// offer within `offer_unacked_after` plus 2 passes (10.5 s per dark hop)
+    /// with zero repeat offers to any withdrawn worker.
     async fn run_p03_midhold_pre_sweep(w: &mut SimWorld, label: &str) -> MidHoldStats {
         let n_workers = w.workers.len();
         assert_eq!(n_workers, 50);
@@ -2530,7 +2529,7 @@ mod tests {
         }
 
         assert_eq!(reserved_sim.len(), 40, "P03 ({label}): all 40 pre-sweep auto runs must reserve (got {})", reserved_sim.len());
-        assert_eq!(repeat_silent_offers, 0, "P03 ({label}): V18-withdrawn dark worker must never receive another offer");
+        assert_eq!(repeat_silent_offers, 0, "P03 ({label}): a withdrawn dark worker must never receive another offer");
         assert!(mid_hold_dark_wakes > 0, "P03 ({label}): expected at least 1 mid-hold dark worker wake");
         assert_eq!(
             mid_hold_dark_wakes, total_dead_attempts,
@@ -2561,23 +2560,23 @@ mod tests {
         let max_dead_ms = dead_pre_ms.iter().copied().max().unwrap_or(0);
         let max_hop_ms = attempt_hop_ms.iter().copied().max().unwrap_or(0);
         assert!(p95_healthy_ms < 1_000, "P03 ({label}): pre-sweep healthy auto p95 {p95_healthy_ms} ms >= 1000 ms");
-        assert!(max_hop_ms <= 10_500, "P03 ({label}): every dark-worker V18 withdrawal must stay within offer_unacked_after + 2 passes (10500 ms), got {max_hop_ms} ms");
+        assert!(max_hop_ms <= 10_500, "P03 ({label}): every dark-worker withdrawal must stay within offer_unacked_after + 2 passes (10500 ms), got {max_hop_ms} ms");
         assert!(min_dead_ms <= 10_500, "P03 ({label}): single-hop dead-worker recovery {min_dead_ms} ms > offer_unacked_after + 2 passes (10500 ms)");
 
         MidHoldStats { dead_hits: dead_pre_ms.len(), healthy_hits: healthy_pre_ms.len(), p95_healthy_ms, min_dead_ms, p50_dead_ms, max_dead_ms, max_hop_ms, mid_hold_dark_wakes }
     }
 
-    /// P03 (§29.3, simulated): 50 workers register at once, then 10 go dark
-    /// mid-hold during real `wait_ms = 10_000` long polls (r2-B1). Reports p95
-    /// healthy inventory within 5 s of a register slot opening, V18 mid-hold
-    /// recovery across 5 seeded runs (r2-S3), pinned and post-sweep auto
-    /// placements within 1 s, slow inventory inside the register gate (r1-B2),
+    /// P03 (simulated): 50 workers register at once, then 10 go dark
+    /// mid-hold during real `wait_ms = 10_000` long polls. Reports p95
+    /// healthy inventory within 5 s of a register slot opening, mid-hold
+    /// offer withdrawal across 5 seeded runs, pinned and post-sweep auto
+    /// placements within 1 s, slow inventory inside the register gate,
     /// and clock offsets of ±4 min (accepted) and ±6 min (refused, then fixed).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn p03_simulated_fifty_workers_reconnect_and_skew() {
         let seed = 0x9030_0001u64;
 
-        // Part 1 & Part 2: standard burst (seed) and slow inventory burst (seed + 1, B2).
+        // Part 1 & Part 2: standard burst (seed) and slow inventory burst (seed + 1).
         for (label, run_seed, slow_max_ms) in [("normal", seed, 0u64), ("slow-inventory", seed + 1, 1_500u64)] {
             let mut w = SimWorld::new(&format!("p03-{label}"), run_seed);
             let mut links = Vec::with_capacity(50);
@@ -2592,7 +2591,7 @@ mod tests {
             }
             // Restart so all 50 workers perform a cold register simultaneously.
             w.restart();
-            // B2: hold the register permit inside register_route for each worker's seeded
+            // Hold the register permit inside register_route for each worker's seeded
             // slow_inventory_ms (100-1500 ms), instead of sleeping before calling register.
             if slow_max_ms > 0 {
                 let wl = w.shared.lock().workers.clone();
@@ -2652,7 +2651,7 @@ mod tests {
 
             let dead: BTreeSet<WorkerId> = w.workers[0..10].iter().map(|wk| wk.worker_id).collect();
 
-            // B1 / V18: 40 `auto` runs submitted while 10 workers go dark mid long-poll (before 30 s staleness).
+            // 40 `auto` runs submitted while 10 workers go dark mid long-poll (before 30 s staleness).
             let st = run_p03_midhold_pre_sweep(&mut w, label).await;
 
             // Pinned case: 40 runs pinned to the 40 healthy workers while the 10 are gone (< 1 s).
@@ -2703,13 +2702,13 @@ mod tests {
             eprintln!(
                 "P03 {label} (simulated, seed=0x{run_seed:08x}): 50 registers ({total_429s} 429s) \
                  p95_slot_to_healthy={p95_slot_ms}ms p95_total_to_healthy={p95_total_ms}ms | \
-                 pre-sweep auto (mid-hold): {}/40 hit dead workers ({} mid-hold wakes, healthy {} p95={}ms sim, dead {} min={}ms p50={}ms max={}ms max_hop={}ms sim via V18) | \
+                 pre-sweep auto (mid-hold): {}/40 hit dead workers ({} mid-hold wakes, healthy {} p95={}ms sim, dead {} min={}ms p50={}ms max={}ms max_hop={}ms sim via withdrawal) | \
                  40 healthy pinned in {healthy_place_wall_ms}ms wall, 40 post-sweep auto in {auto_place_wall_ms}ms wall",
                 st.dead_hits, st.mid_hold_dark_wakes, st.healthy_hits, st.p95_healthy_ms, st.dead_hits, st.min_dead_ms, st.p50_dead_ms, st.max_dead_ms, st.max_hop_ms,
             );
         }
 
-        // Part 2b (r2-S3): 5-run reproducibility sweep of mid-hold pre-sweep auto
+        // Part 2b: 5-run reproducibility sweep of mid-hold pre-sweep auto
         // (because WorkerId/RunId use production OS randomness for tie-breaking).
         {
             let mut sweep_stats = Vec::with_capacity(5);

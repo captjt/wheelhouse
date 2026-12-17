@@ -100,13 +100,13 @@ pub enum Kind {
     Secret,
     LuaFile,
     SavedViews,
-    /// `execution.accounts` (docs/fleet-v2.md §18.9): a list of `{name,
+    /// `execution.accounts`: a list of `{name,
     /// apps, workers, max}`.
     Accounts,
-    /// `execution.aging` (§18.6): `{normal, background}`, each a duration
+    /// `execution.aging`: `{normal, background}`, each a duration
     /// (`10m`, `2h`, or seconds).
     Aging,
-    /// `execution.admission` (§20.1, r2-A3): `{submit_per_s, submit_burst,
+    /// `execution.admission`: `{submit_per_s, submit_burst,
     /// queued_max, queued_per_project}`, each a whole number, 0 for off.
     Admission,
 }
@@ -140,7 +140,7 @@ pub const REGISTRY: &[Setting] = &[
         restart: false,
         env: Some("WH_RUNTIME"),
     },
-    // ---- Fleet v2's worker (docs/fleet-v2.md §8) ----
+    // ---- Fleet v2's worker ----
     Setting {
         key: "execution.register_deadline",
         store: Store::Settings,
@@ -153,7 +153,7 @@ pub const REGISTRY: &[Setting] = &[
         restart: true,
         env: None,
     },
-    // ---- Fleet v2's control plane: the stall sweep (docs/fleet-v2.md §4.6, V8) ----
+    // ---- Fleet v2's control plane: the stall sweep ----
     Setting {
         key: "execution.starting_stall",
         store: Store::Settings,
@@ -190,7 +190,7 @@ pub const REGISTRY: &[Setting] = &[
         restart: true,
         env: None,
     },
-    // ---- Fleet v2's placement (docs/fleet-v2.md §18.13): this Mac's worker ----
+    // ---- Fleet v2's placement: this Mac's worker ----
     Setting {
         key: "execution.slots",
         store: Store::Settings,
@@ -203,7 +203,7 @@ pub const REGISTRY: &[Setting] = &[
         restart: true,
         env: None,
     },
-    // ---- Fleet v2's placement (§18.13): the control plane ----
+    // ---- Fleet v2's placement: the control plane ----
     Setting {
         key: "execution.accounts",
         store: Store::Settings,
@@ -372,7 +372,7 @@ pub const REGISTRY: &[Setting] = &[
         restart: false,
         env: None,
     },
-    // ---- Fleet v2: a second control plane for this Mac's worker (docs/fleet-v2.md §11, S9) ----
+    // ---- Fleet v2: a second control plane for this Mac's worker ----
     Setting {
         key: "execution.control",
         store: Store::Settings,
@@ -385,7 +385,7 @@ pub const REGISTRY: &[Setting] = &[
         restart: false,
         env: None,
     },
-    // ---- Fleet v2's publisher and lineages (docs/fleet-v2.md §28.5, M4) ----
+    // ---- Fleet v2's publisher and lineages (M4) ----
     Setting {
         key: "execution.publisher",
         store: Store::Settings,
@@ -2860,13 +2860,13 @@ impl Kind {
     }
 }
 
-/// `execution.aging`'s keys (§18.6).
+/// `execution.aging`'s keys.
 pub const AGING_KEYS: &[&str] = &["normal", "background"];
 
-/// `execution.admission`'s keys (§20.1, r2-A3).
+/// `execution.admission`'s keys.
 pub const ADMISSION_KEYS: &[&str] = &["submit_per_s", "submit_burst", "queued_max", "queued_per_project"];
 
-/// An account name, as a pool name: `^[a-z0-9][a-z0-9-]{0,31}$` (§19.1).
+/// An account name, as a pool name: `^[a-z0-9][a-z0-9-]{0,31}$`.
 fn name_ok(n: &str) -> bool {
     let b = n.as_bytes();
     (1..=32).contains(&b.len()) && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
@@ -2891,7 +2891,7 @@ pub fn duration_secs(v: &Value) -> Option<u64> {
     n.checked_mul(per)
 }
 
-/// An account whose concurrent agents are limited (docs/fleet-v2.md §18.9),
+/// An account whose concurrent agents are limited,
 /// as `execution.accounts` lists it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2903,8 +2903,8 @@ pub struct AccountSetting {
     pub max: u32,
 }
 
-/// `execution.admission` (§20.1): the run limits; 0 turns one off.
-#[allow(dead_code)] // M3-F's admission reads it.
+/// `execution.admission`: the run limits; 0 turns one off.
+#[allow(dead_code)] // Admission reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdmissionSetting {
     pub submit_per_s: u64,
@@ -2913,13 +2913,13 @@ pub struct AdmissionSetting {
     pub queued_per_project: u64,
 }
 
-/// §18.13's settings, as the control plane and this Mac's worker read
-/// them: each its default when unset, or when what's set isn't one this
+/// The fleet's placement settings, as the control plane and this Mac's
+/// worker read them: each its default when unset, or when what's set isn't one this
 /// build takes (a key missing from an object takes its default too).
 #[allow(dead_code)] // As `execution_settings_from`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecutionSettings {
-    /// This worker's slots (`Limits.slots`, §3.6): 0 is unlimited.
+    /// This worker's slots (`Limits.slots`): 0 is unlimited.
     pub slots: u32,
     pub accounts: Vec<AccountSetting>,
     pub interactive_reserve: u32,
@@ -2937,16 +2937,16 @@ pub struct ExecutionSettings {
     /// Never less than `events_keep_ms`.
     pub events_drop_ms: u64,
     pub changes_keep_ms: u64,
-    /// M4 (§28.5): true when `execution.publisher` is `"on"`, false when `"hold"`.
+    /// M4: true when `execution.publisher` is `"on"`, false when `"hold"`.
     pub publisher_on: bool,
-    /// M4 (§28.5): `execution.blob_grace`, in milliseconds.
+    /// M4: `execution.blob_grace`, in milliseconds.
     pub blob_grace_ms: u64,
-    /// M4 (§28.5): `execution.lineage_auto_move`, in milliseconds.
+    /// M4: `execution.lineage_auto_move`, in milliseconds.
     pub lineage_auto_move_ms: u64,
 }
 
 /// `ExecutionSettings` from what Settings set.
-#[allow(dead_code)] // The scheduler, the feed and admission read it (M3-B, M3-D, M3-F).
+#[allow(dead_code)] // The scheduler, the feed and admission read it.
 pub fn execution_settings_from(set: &Value) -> ExecutionSettings {
     let value = |key: &str| -> Value {
         let s = REGISTRY.iter().find(|s| s.key == key).expect("a registered key");
@@ -3302,7 +3302,7 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
     }
 }
 
-/// A per-repo `placement` setting (§26.2, §28.5): `auto`, `pool:<name>`, or `pin:<label>`.
+/// A per-repo `placement` setting: `auto`, `pool:<name>`, or `pin:<label>`.
 pub fn placement_setting_ok(p: &str) -> bool {
     if p == "auto" {
         return true;
@@ -3326,7 +3326,7 @@ pub fn control_url(u: &str) -> Option<String> {
 }
 
 /// `execution.control` from what Settings set: the Studio's URL, when one is
-/// set and reads as one (S9).
+/// set and reads as one.
 pub fn control_from(set: &Value) -> Option<String> {
     set.get("execution").and_then(|e| e.get("control")).and_then(Value::as_str).and_then(control_url)
 }
@@ -3448,7 +3448,7 @@ fn insert_path(root: &mut serde_json::Map<String, Value>, path: &[String], val: 
     }
 }
 
-/// The worker's two settings (docs/fleet-v2.md §8.3, §8.8), from what
+/// The worker's two settings, from what
 /// Settings set: `execution.register_deadline` and `execution.rex`, each
 /// its default when unset or not one this build takes.
 pub fn worker_settings_from(set: &Value) -> (std::time::Duration, crate::worker::rex::RexSetting) {
@@ -3469,7 +3469,7 @@ pub fn worker_settings_from(set: &Value) -> (std::time::Duration, crate::worker:
     (deadline, rex)
 }
 
-/// The stall sweep's settings (docs/fleet-v2.md §4.6): `execution.starting_stall`
+/// The stall sweep's settings: `execution.starting_stall`
 /// and `execution.unknown_stall` from what Settings set, each its default
 /// when unset or out of bounds. Read once, at the hub's start.
 pub fn liveness_settings_from(set: &Value) -> crate::control::liveness::Settings {
@@ -3486,7 +3486,7 @@ pub fn liveness_settings_from(set: &Value) -> crate::control::liveness::Settings
         out.starting_stall = std::time::Duration::from_secs(n);
     }
     // At least the register deadline and a minute: a wrapper still inside
-    // its deadline is never quarantined (review m1-d1 r2, R2-8).
+    // its deadline is never quarantined.
     let floor = worker_settings_from(set).0 + std::time::Duration::from_secs(60);
     out.starting_stall = out.starting_stall.max(floor);
     if let Some(n) = secs("execution.unknown_stall") {
@@ -3512,7 +3512,7 @@ pub fn worker_settings_with(wrapper: std::path::PathBuf, socket: std::path::Path
     let (register_deadline, rex) = worker_settings_from(set);
     let mut settings = crate::worker::Settings::new(wrapper, socket);
     settings.register_deadline = register_deadline;
-    // M3 (§18.13, §18.11): its slots (0, the default, is no limit: the
+    // M3: its slots (0, the default, is no limit: the
     // worker's `u32::MAX`), and the repos Build and Review configure here.
     settings.slots = match execution_settings_from(set).slots {
         0 => u32::MAX,
@@ -3524,7 +3524,7 @@ pub fn worker_settings_with(wrapper: std::path::PathBuf, socket: std::path::Path
 
 #[cfg(test)]
 mod tests {
-    /// E6 (review r1): `worker::boot` builds its settings through
+    /// `worker::boot` builds its settings through
     /// `worker_settings`, so the two keys reach the worker. Boot itself
     /// installs a process-wide worker, so this reads what it calls.
     #[test]
@@ -3536,17 +3536,16 @@ mod tests {
         assert!(boot.contains("rex::RexAdapter::open(rex_setting)"), "and drives Rex as they say:\n{boot}");
     }
 
-    /// The worker's two keys (M1-C's report): their defaults are the
-    /// contract's (60 s, auto); a value Settings saved is taken; one
-    /// this build doesn't take is its default.
+    /// The worker's two keys: their defaults are 60 s and auto; a value
+    /// Settings saved is taken; one this build doesn't take is its default.
     #[test]
     fn the_workers_settings_have_the_contracts_defaults() {
-        // E6 (review r1): a changed deadline reaches `worker::Settings`, the
-        // rest as `Settings::new` makes them; unset, the contract's 60 s.
+        // A changed deadline reaches `worker::Settings`, the rest as
+        // `Settings::new` makes them; unset, 60 s.
         let (wrapper, socket) = (std::path::PathBuf::from("/x/wh"), std::path::PathBuf::from("/x/wh.sock"));
         let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 150, "unknown_stall": 120 } }));
         assert_eq!((l.starting_stall, l.unknown_stall), (std::time::Duration::from_secs(150), std::time::Duration::from_secs(120)));
-        // R2-8: never under the register deadline and a minute.
+        // Never under the register deadline and a minute.
         let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 60 } }));
         assert_eq!(l.starting_stall, std::time::Duration::from_secs(120), "60 s deadline + 60 s");
         let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 120, "register_deadline": 300 } }));
@@ -3560,8 +3559,8 @@ mod tests {
         assert_eq!(worker_settings_with(wrapper, socket, &json!({})).0.register_deadline, std::time::Duration::from_secs(60));
         use crate::worker::rex::RexSetting;
         use std::time::Duration;
-        // §22.3: `auto` is the default since the Api backend's qualification
-        // on real hardware (the two-Mac session, 2026-12-17; X18 as written).
+        // `auto` is the default since the Api backend's qualification on
+        // real hardware (the two-Mac session, 2026-12-17).
         assert_eq!(worker_settings_from(&json!({})), (Duration::from_secs(60), RexSetting::Auto));
         assert_eq!(worker_settings_from(&json!({ "execution": { "register_deadline": 90, "rex": "auto" } })), (Duration::from_secs(90), RexSetting::Auto));
         assert_eq!(
@@ -3569,7 +3568,7 @@ mod tests {
             (Duration::from_secs(60), RexSetting::Auto),
             "out of bounds: the defaults"
         );
-        assert_eq!(crate::execution::transition::REGISTER_DEADLINE_MS, 60_000, "§10.8's default");
+        assert_eq!(crate::execution::transition::REGISTER_DEADLINE_MS, 60_000, "the register deadline's default");
         for (key, v) in [("execution.register_deadline", json!(600)), ("execution.rex", json!("api"))] {
             assert!(validate_patch(json!({ key.split('.').next().unwrap(): { key.split('.').nth(1).unwrap(): v } }).as_object().unwrap()).is_ok(), "{key}");
         }
@@ -3700,9 +3699,9 @@ mod tests {
         assert_eq!(cap.as_deref(), Some("acme/my.service"));
     }
 
-    /// §18.13's object settings: accounts, aging and admission refuse what
+    /// The placement settings that are objects: accounts, aging and admission refuse what
     /// isn't theirs, keyed; and the reader gives each default, takes a set
-    /// value, and fills a key an object leaves out (r2-A3).
+    /// value, and fills a key an object leaves out.
     #[test]
     fn fleet_placement_settings_validate_and_read_with_their_defaults() {
         let bad = |kind: Kind, key: &str, val: Value, needle: &str| match kind.validate(key, &val) {
@@ -3713,7 +3712,7 @@ mod tests {
             other => panic!("{key} {val}: {other:?}"),
         };
         let accounts = json!([{"name": "claude", "apps": ["claude-code"], "workers": ["*"], "max": 6}, {"name": "codex", "apps": ["codex"], "workers": ["studio"], "max": 2}]);
-        assert!(Kind::Accounts.validate("execution.accounts", &accounts).is_ok(), "§18.9's example");
+        assert!(Kind::Accounts.validate("execution.accounts", &accounts).is_ok(), "two accounts");
         bad(Kind::Accounts, "execution.accounts", json!({"claude": 6}), "list of {name, apps, workers, max}");
         bad(Kind::Accounts, "execution.accounts", json!([{"name": "claude", "apps": ["claude-code"], "workers": ["*"], "max": 6, "extra": 1}]), "unknown field");
         bad(Kind::Accounts, "execution.accounts", json!([{"name": "claude", "apps": ["vim"], "workers": ["*"], "max": 6}]), "list of");
@@ -3766,7 +3765,7 @@ mod tests {
                 blob_grace_ms: 600_000,
                 lineage_auto_move_ms: 1_800_000,
             },
-            "§18.13's defaults; §18.2's Tuning and §20.1 read the same numbers"
+            "the defaults; the scheduler's tuning and admission read the same numbers"
         );
         let set = json!({"execution": {
             "slots": 6, "accounts": accounts, "aging": {"background": "1h"}, "project_max_active": 3,
@@ -3778,7 +3777,7 @@ mod tests {
         assert_eq!(x.admission, AdmissionSetting { submit_per_s: 20, submit_burst: 100, queued_max: 0, queued_per_project: 200 });
         assert_eq!((x.events_keep_ms, x.events_drop_ms), (86_400_000, 86_400_000), "events are dropped no sooner than they're kept");
         assert_eq!(x.max_preparing, 4, "out of bounds: its default");
-        // Every §18.13 key is registered, and the worker's own two are each Mac's.
+        // Every placement key is registered, and the worker's own two are each Mac's.
         for key in [
             "execution.slots",
             "execution.accounts",
@@ -3799,7 +3798,7 @@ mod tests {
         ] {
             assert!(REGISTRY.iter().any(|s| s.key == key), "{key}");
         }
-        assert_eq!(REGISTRY.iter().find(|s| s.key == "execution.rex").and_then(|s| s.default), Some("\"auto\""), "§22.3: auto since the hardware qualification (2026-12-17)");
+        assert_eq!(REGISTRY.iter().find(|s| s.key == "execution.rex").and_then(|s| s.default), Some("\"auto\""), "auto since the hardware qualification (2026-12-17)");
     }
 
     #[test]
@@ -3840,7 +3839,7 @@ mod tests {
             assert!(check_value("build.repos.acme/api.placement", &json!(bad)).is_err(), "{bad}");
             assert!(check_value("review.repos.acme/api.placement", &json!(bad)).is_err(), "{bad}");
         }
-        // r1: lineage_auto_move minimum is 300 s (longer than withdraw_after's default).
+        // lineage_auto_move's minimum is 300 s (longer than withdraw_after's default).
         let (auto_move, _) = find("execution.lineage_auto_move").unwrap();
         assert!(auto_move.kind.validate("execution.lineage_auto_move", &json!(299)).is_err());
         assert!(auto_move.kind.validate("execution.lineage_auto_move", &json!(300)).is_ok());
@@ -4041,7 +4040,7 @@ mod tests {
 
     #[test]
     fn refuses_null_on_whole_sections_and_repos_reviewer_guide_fn_and_unsafe_branch_prefix() {
-        // S2: whole-section and repos-table null clears are refused.
+        // Whole-section and repos-table null clears are refused.
         for (patch, want_key) in [
             (json!({ "build": null }), "build"),
             (json!({ "review": null }), "review"),
@@ -4057,7 +4056,7 @@ mod tests {
         assert!(validate_patch(json!({ "review": { "repos": { "acme/api": null } } }).as_object().unwrap()).is_ok());
         assert!(validate_patch(json!({ "review": { "repos": { "acme/api": false } } }).as_object().unwrap()).is_ok());
 
-        // S3: review.reviewers[].guides validates slots and rejects $fn without echoing.
+        // review.reviewers[].guides validates slots and rejects $fn without echoing.
         assert!(validate_patch(json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "review": "~/g.md", "style": false } }] } }).as_object().unwrap()).is_ok());
         let fn_patch = json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "review": { "$fn": "os.execute('touch /tmp/pwn')" } } }] } });
         let err = validate_patch(fn_patch.as_object().unwrap()).unwrap_err();
@@ -4071,7 +4070,7 @@ mod tests {
         let bad_slot = json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "bogus": "~/g.md" } }] } });
         assert!(matches!(validate_patch(bad_slot.as_object().unwrap()), Err(SettingsError::Bad { .. })));
 
-        // S4: build.branch_prefix enforces safe git ref prefix rules.
+        // build.branch_prefix enforces safe git ref prefix rules.
         for good in ["wh/", "feat/bot-", "build/", "team/wh-1"] {
             assert!(validate_patch(json!({ "build": { "branch_prefix": good } }).as_object().unwrap()).is_ok(), "should accept {good:?}");
         }

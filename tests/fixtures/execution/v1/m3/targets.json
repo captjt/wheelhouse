@@ -1,5 +1,5 @@
 {
-  "about": "M3: where a new run on D-62 can go (§18.10 PlacementTarget, §24.1; M3r1-S16), read with the same snapshot as placement.json after its pass.",
+  "about": "M3: where a new run on D-62 can go (PlacementTarget), read with the same snapshot as placement.json after its pass.",
   "request": {
     "method": "GET",
     "path": "/api/v1/placement/targets?docket=D-62"
@@ -65,5 +65,5 @@
       }
     }
   },
-  "note": "default: D-62's last run asked for auto (its spec's placement), so the picker starts there; that the pass sent it to mbp is the run's explanation, not its placement (§24.1, r2-N7)."
+  "note": "default: D-62's last run asked for auto (its spec's placement), so the picker starts there; that the pass sent it to mbp is the run's explanation, not its placement."
 }

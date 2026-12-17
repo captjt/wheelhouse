@@ -1,7 +1,7 @@
 import SwiftUI
 
 // Docket runs panel, run detail view with read-only M3 placement explanation,
-// and permitted owner commands (docs/fleet-v2.md §9.2, §18.10, §24.3).
+// and permitted owner commands.
 
 extension K {
     static func execution(_ tone: ExecutionTone) -> Color {
@@ -225,7 +225,7 @@ struct RunDetailSheet: View {
 
 /// Full run view: `wh run show`'s facts, M3's read-only placement explanation,
 /// and the run's permitted owner commands. Re-reads placement when a change
-/// for the run arrives on the feed (§24.1).
+/// for the run arrives on the feed.
 struct RunDetailView: View {
     let runId: String
     var initialAction: RunAction? = nil
@@ -577,7 +577,7 @@ struct RunDetailView: View {
     }
 }
 
-// MARK: - Placement explanation (read-only, M3 §18.10)
+// MARK: - Placement explanation (read-only, M3)
 
 struct ExplanationPanel: View {
     let explanation: Explanation

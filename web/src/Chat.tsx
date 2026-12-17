@@ -346,7 +346,7 @@ export const ChatView = forwardRef<
   const tl = resolved.kind === "local" ? (target?.live ?? null) : resolved.kind === "none" ? d.live : null;
   const state = tl?.state;
   const reason = staleReason(hub.state, tl);
-  // An agent another Mac's worker drives (M2-D): typed to by its binding,
+  // An agent another Mac's worker drives: typed to by its binding,
   // only when it's ready, never queued, and blocked while a message to it
   // may have gone in (T11).
   const block = ra ? (blocks[ra.binding] ?? remoteBlockOf(ra)) : null;

@@ -1,5 +1,5 @@
 {
-  "about": "M2, on the Studio's control plane. A run pinned to the laptop, which isn't reporting, is accepted and waits, visibly. A valid queued run is accepted, never an error (WH-FLEET §4).",
+  "about": "M2, on the Studio's control plane. A run pinned to the laptop, which isn't reporting, is accepted and waits, visibly. A valid queued run is accepted, never an error.",
   "request": {
     "method": "POST",
     "path": "/api/v1/runs",

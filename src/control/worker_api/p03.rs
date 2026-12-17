@@ -1,4 +1,4 @@
-//! P03 on stand-ins, **simulated** (WH-FLEET P03, docs/fleet-v2.md §14.2):
+//! P03 on stand-ins, **simulated**:
 //! 50 in-process stand-in workers, each with its own key and enrollment,
 //! reconnect at once to a control plane serving `/worker/v1` on loopback
 //! HTTP; then 10 go quiet. Again with a slow inventory (each worker waits
@@ -222,7 +222,7 @@ async fn a_worker_six_minutes_off_is_refused_and_told_why() {
     server.abort();
 }
 
-/// Helper for V18 real-HTTP tests: register a worker advertising `acme/api`
+/// Helper for the real-HTTP tests of an unacked Offer's withdrawal: register a worker advertising `acme/api`
 /// with `slots` capacity so `auto` Git runs can be offered to it.
 async fn register_auto_worker(s: &Sim, instance: &str, slots: u32) -> Welcome {
     let mut caps: crate::execution::worker::Capabilities = serde_json::from_value(fixture("wire/register-welcome.json")["register"]["capabilities"].clone()).unwrap();
@@ -272,13 +272,13 @@ fn submit_auto_git(shared: &Shared) -> crate::execution::ids::RunId {
     .run
 }
 
-/// B1 regression (r2-B1): a worker goes dark *while its long poll is held*
+/// Regression: a worker goes dark *while its long poll is held*
 /// (real HTTP, real router, real `dispatch::run`, `wait_ms = 10_000`). The
 /// Offer wakes the held exchange and writes its reply into the dead
-/// connection; the worker never sees or acks it. Because V18 counts only
-/// request arrivals (`seen_now`), not reply completions, V18 still withdraws
+/// connection; the worker never sees or acks it. Because the withdrawal counts
+/// only request arrivals (`seen_now`), not reply completions, it still withdraws
 /// the unacked Offer after `offer_unacked_after` (~10 s), rewrites its
-/// outbox row in place as `ReleaseOffer` (V16), and places attempt 2 onto a
+/// outbox row in place as `ReleaseOffer`, and places attempt 2 onto a
 /// healthy worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v18_withdraws_offer_when_worker_goes_dark_mid_long_poll() {
@@ -336,10 +336,10 @@ async fn v18_withdraws_offer_when_worker_goes_dark_mid_long_poll() {
     let delivered_cmds = held.await.unwrap();
     assert_eq!(delivered_cmds, 1, "held exchange received the Offer into the dead connection");
 
-    // Register `healthy` so V18's requeue has somewhere to place attempt 2.
+    // Register `healthy` so the requeue has somewhere to place attempt 2.
     let _w_healthy = register_auto_worker(&healthy, "host-healthy", 4).await;
 
-    // Wait up to 16 s for V18 (default 10 s + dispatcher loop tick) to withdraw attempt 1 and re-offer on `healthy`.
+    // Wait up to 16 s for the withdrawal (default 10 s + dispatcher loop tick) to withdraw attempt 1 and re-offer on `healthy`.
     let t0 = Instant::now();
     let mut withdrawn = false;
     while t0.elapsed() < Duration::from_secs(16) {
@@ -357,7 +357,7 @@ async fn v18_withdraws_offer_when_worker_goes_dark_mid_long_poll() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(withdrawn, "V18 did not withdraw the mid-hold Offer from dark worker within 16 s");
+    assert!(withdrawn, "the mid-hold Offer was not withdrawn from dark worker within 16 s");
 
     {
         let core = shared.lock();
@@ -366,7 +366,7 @@ async fn v18_withdraws_offer_when_worker_goes_dark_mid_long_poll() {
         assert_eq!((a1.phase, a1.outcome, a1.end_reason), (AttemptPhase::Ended, Some(Outcome::NotStarted), Some(ReasonCode::Withdrawn)));
         let rows = cs::outbox_of(c, AttemptRef { run, n: 1 }).unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(matches!(rows[0].body, Command::ReleaseOffer(_)), "V16 pending Offer rewritten in place as ReleaseOffer");
+        assert!(matches!(rows[0].body, Command::ReleaseOffer(_)), "pending Offer rewritten in place as ReleaseOffer");
         let a2 = cs::attempt(c, AttemptRef { run, n: 2 }).unwrap().unwrap();
         assert_eq!(a2.worker_id, Some(healthy.worker));
     }
@@ -375,9 +375,9 @@ async fn v18_withdraws_offer_when_worker_goes_dark_mid_long_poll() {
     dispatcher.abort();
 }
 
-/// B1 healthy control (r2-B1): 6 healthy long-polling workers (`wait_ms = 10_000`)
+/// Healthy control: 6 healthy long-polling workers (`wait_ms = 10_000`)
 /// ack Offers only on their next exchange while 24 `auto` offers arrive at
-/// seeded points across their holds. V18 must never fire on any of them.
+/// seeded points across their holds. No Offer is ever withdrawn from them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v18_never_fires_on_healthy_long_polling_workers() {
     let shared = hub();
@@ -448,7 +448,7 @@ async fn v18_never_fires_on_healthy_long_polling_workers() {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
 
-    // Wait for all 24 offers to be delivered and acked, then one full V18 window + pass.
+    // Wait for all 24 offers to be delivered and acked, then one full withdrawal window + pass.
     let wait_deliv = Instant::now();
     while offers_got.load(std::sync::atomic::Ordering::SeqCst) < 24 {
         assert!(wait_deliv.elapsed() < Duration::from_secs(10), "only {} of 24 offers delivered", offers_got.load(std::sync::atomic::Ordering::SeqCst));
@@ -471,7 +471,7 @@ async fn v18_never_fires_on_healthy_long_polling_workers() {
                 }
             }
         }
-        assert_eq!(withdrawn, 0, "V18 must never fire on healthy long-polling workers");
+        assert_eq!(withdrawn, 0, "no Offer is withdrawn from healthy long-polling workers");
     }
 
     for t in tasks {

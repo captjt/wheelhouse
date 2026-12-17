@@ -1,6 +1,6 @@
 //! The scheduler's tests: `m3/placement.json` and `m3/fairness.json`
-//! replayed through `plan`, `explain` and `preview`; every row of §18.3;
-//! and §27.5's properties over seeded snapshots.
+//! replayed through `plan`, `explain` and `preview`; every eligibility row;
+//! and the scheduler's properties over seeded snapshots.
 
 use super::fixtures::{self, fair_json};
 use super::*;
@@ -46,7 +46,7 @@ fn placement_json_replays_through_plan_explain_and_preview() {
     let demand = fixtures::demand(&g["demand"]);
     let fair = fixtures::fair(&g["fair"]);
     let aliases = &g["aliases"];
-    // The held docket's run isn't in the demand (M3r1-B3).
+    // The held docket's run isn't in the demand.
     let held = RunId::parse(f["held"]["run"].as_str().unwrap()).unwrap();
     assert!(demand.iter().all(|d| d.run != held && d.docket != "D-65"));
     // Aging, as the fixture says.
@@ -147,7 +147,7 @@ fn plan_of(snap: &Snapshot, demand: &[Demand], fair: &Fair) -> PlanKey {
 }
 
 /// `m3/fairness.json`: four passes, each with its own demand (each run's
-/// wait at that pass, M3-A r1). The snapshot carries what earlier passes
+/// wait at that pass). The snapshot carries what earlier passes
 /// offered, less what ended; `Fair` carries over. A noisy project's normal
 /// runs keep one slot per worker for interactive work until they've waited
 /// 10 min; a late interactive run places in the pass it arrives.
@@ -317,7 +317,7 @@ fn codes(r: Result<(), Vec<ReasonCode>>) -> Vec<ReasonCode> {
     r.err().unwrap_or_default()
 }
 
-// ---- §18.3, row by row ---------------------------------------------------------------
+// ---- Eligibility, row by row ----------------------------------------------------------
 
 /// Each row fails with its code, and every failing row is listed in order.
 #[test]
@@ -346,7 +346,7 @@ fn each_row_fails_with_its_code() {
     assert_eq!(with(&|c| c.caps.as_mut().unwrap().workspace.modes.clear()), [ReasonCode::UnsupportedMode]);
     assert_eq!(with(&|c| c.repos.clear()), [ReasonCode::NoSource]);
     assert_eq!(with(&|c| c.disk_free_mb = Some(100)), [ReasonCode::DiskLow]);
-    assert_eq!(with(&|c| c.disk_free_mb = Some(0)), [], "a reported 0 is unknown: it passes (M3r1-S6)");
+    assert_eq!(with(&|c| c.disk_free_mb = Some(0)), [], "a reported 0 is unknown: it passes");
     assert_eq!(with(&|c| c.disk_free_mb = None), []);
     assert_eq!(with(&|c| c.charged = 4), [ReasonCode::NoCapacity]);
     assert_eq!(
@@ -444,7 +444,7 @@ fn pins_and_pools_choose_their_candidates() {
     assert_eq!(codes(eligible(&s, &folder, &s.workers[1])), [ReasonCode::WorkerDraining, ReasonCode::UnsupportedMode]);
 }
 
-/// Row 0 (M3r1-S3, r2-N6): a worker that declined the run waits out
+/// Row 0: a worker that declined the run waits out
 /// `declined_for_ms`, or for good when it was permanent; never for a pin,
 /// nor when it's the run's only candidate passing rows 1 to 11.
 #[test]
@@ -490,7 +490,7 @@ fn row_0_skips_a_pin_and_a_sole_candidate() {
     assert!(p.offers.len() == 1, "w2, the only one passing rows 1 to 11, is tried again");
 }
 
-/// §18.4: affinity, then the submitting worker, then load, then the tie;
+/// Affinity, then the submitting worker, then load, then the tie;
 /// the note says why it won.
 #[test]
 fn rank_orders_affinity_origin_load_then_tie() {
@@ -532,7 +532,7 @@ fn rank_orders_affinity_origin_load_then_tie() {
     assert_eq!(winners.len(), 2, "both win some");
 }
 
-/// Permits (§18.9): every applying account is charged; one at its limit
+/// Permits: every applying account is charged; one at its limit
 /// fails row 16 for every worker it covers, with free slots.
 #[test]
 fn permits_apply_by_app_and_worker() {
@@ -555,7 +555,7 @@ fn permits_apply_by_app_and_worker() {
     assert_eq!(stage_of(p.waits[0].code), Stage::Permits);
 }
 
-/// §18.6's cap: a project at `project_max_active` waits `project_cap`.
+/// The project cap: a project at `project_max_active` waits `project_cap`.
 #[test]
 fn a_project_cap_holds_its_project_only() {
     let mut s = snap_of(vec![worker(1, 8)]);
@@ -568,7 +568,7 @@ fn a_project_cap_holds_its_project_only() {
     assert_eq!((p.waits[0].code, p.waits[0].text.as_str()), (ReasonCode::ProjectCap, "Waiting · acme/api has 2 runs live, its limit"));
 }
 
-/// A basic placement is the hub's (A30), unless its Rex is enrolled (S10).
+/// A basic placement is the hub's (A30), unless its Rex is enrolled.
 #[test]
 fn basic_is_the_hubs_unless_its_rex_is_enrolled() {
     let mut s = snap_of(vec![worker(1, 4)]);
@@ -586,7 +586,7 @@ fn basic_is_the_hubs_unless_its_rex_is_enrolled() {
     assert_eq!(plan(&s, std::slice::from_ref(&d), &Fair::default()).waits[0].code, ReasonCode::IdentityConflict);
 }
 
-/// `check` refuses a pool nobody defined, before accept (§18.5).
+/// `check` refuses a pool nobody defined, before accept.
 #[test]
 fn an_unknown_pool_is_refused_before_accept() {
     let mut s = snap_of(vec![worker(1, 4)]);
@@ -596,7 +596,7 @@ fn an_unknown_pool_is_refused_before_accept() {
     assert_eq!(check(&s, &spec), Ok(()));
 }
 
-/// `any_other` (M3r1-S3): rows 1 and 3 to 11 for a worker not excluded.
+/// `any_other`: rows 1 and 3 to 11 for a worker not excluded.
 #[test]
 fn any_other_is_rows_1_and_3_to_11() {
     let mut ws = vec![worker(1, 4), worker(2, 4)];
@@ -623,7 +623,7 @@ fn any_other_is_rows_1_and_3_to_11() {
     assert!(!any_other(&ws, &BTreeMap::new(), &reviewer, &[wid(2)].into()), "a pool nobody defined: no candidate");
 }
 
-/// `eligible_pool` (M3: types and unit tests only, M3r1-S19).
+/// `eligible_pool` (M3: types and unit tests only).
 #[test]
 fn eligible_pool_checks_the_provider_and_its_offer() {
     let mut offer_caps = caps(&[]);
@@ -669,7 +669,7 @@ fn eligible_pool_checks_the_provider_and_its_offer() {
     assert_eq!(codes(eligible_pool(&s, &auto_run, &p)), [ReasonCode::NotInPool], "auto never spends a sandbox");
 }
 
-/// §18.2: `src/scheduler/` imports `crate::execution` and `sha2` only, and
+/// `src/scheduler/` imports `crate::execution` and `sha2` only, and
 /// nothing in it keeps time, reaches settings or the clock, or iterates a
 /// hash map (whose order would make a plan depend on more than its input).
 #[test]
@@ -696,7 +696,7 @@ fn the_scheduler_imports_execution_and_sha2_only() {
     }
 }
 
-// ---- §27.5's properties ----------------------------------------------------------------
+// ---- Properties -------------------------------------------------------------------------
 
 /// A small seeded generator (xorshift), so a failure names its seed.
 struct Rng(u64);
@@ -766,7 +766,7 @@ fn world(seed: u64) -> (Snapshot, Vec<Demand>) {
     (s, demand)
 }
 
-/// §27.5, over 1,000 seeded worlds: the same input gives the same plan;
+/// Over 1,000 seeded worlds: the same input gives the same plan;
 /// at most `max_offers_per_pass` offers, and no worker past its slots,
 /// its preparation room or an account's permits; an Unknown attempt's
 /// slot (it's charged) is never offered; a locked key never takes a slot;
@@ -894,7 +894,7 @@ fn a_background_run_ages_into_the_reserve() {
     assert!(at >= t.background_ages_ms + t.normal_ages_ms && at <= t.background_ages_ms + t.normal_ages_ms + pass, "placed at {at}");
 }
 
-/// §18.10's words for a wait, by code.
+/// The words for a wait, by code.
 #[test]
 fn waits_say_why_in_section_18_10s_words() {
     let mut s = snap_of(vec![worker(1, 4), worker(2, 4)]);
@@ -939,7 +939,7 @@ fn waits_say_why_in_section_18_10s_words() {
     assert_eq!(one(&ps, &pool), Some((ReasonCode::NotInPool, "Waiting · no worker in pool gpu can take it".into())));
 }
 
-/// S4 (the reviewer's P1): `os_mismatch`'s words name the platform
+/// `os_mismatch`'s words name the platform
 /// requirement that fails on the candidate, not the first in the list.
 /// (At `35b5e4a`, `arch:aarch64` and `os:linux` on a macOS arm64 worker
 /// said "no worker has aarch64".)
@@ -955,7 +955,7 @@ fn os_mismatch_names_the_requirement_that_fails() {
     assert_eq!(p.waits[0].text, "Waiting · no worker has x86_64");
 }
 
-/// Nit: the preview where it would start says §24.2's line: the worker,
+/// The preview where it would start says one line: the worker,
 /// the placement note's words, and the room it has.
 #[test]
 fn a_preview_says_where_it_would_start_and_the_room_there() {

@@ -3,7 +3,7 @@ import Testing
 @testable import Wheelhouse
 
 // Typed Swift models decoding tests/fixtures/execution/v1/ (api/, wire/, m3/)
-// and matching the CLI's and web's words (docs/fleet-v2.md §24.3, §29 M3-H).
+// and matching the CLI's and web's words.
 
 private func fixtureRoot() -> URL {
     URL(fileURLWithPath: #filePath)

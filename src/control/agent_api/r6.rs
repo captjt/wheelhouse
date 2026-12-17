@@ -1,11 +1,13 @@
-//! Review round 6 (spec/review-m2-c-r6.md) regression tests: r6-1 (Q3, Q4,
-//! real wrapper exec failure), r6-2 (Q5), and N4 interpreter normalization.
+//! Regression tests for a remote agent's exec report: a descendant's forged
+//! exec failure (while running and while stopping), a failure journaled
+//! with no end, and interpreter names when Rex gives no pid. The Q labels
+//! in test names and messages name each case.
 
 use super::tests::{Pane, driver};
 use super::*;
 use crate::worker::remote::tests::{entries, pair, until_phase};
 
-/// r6-2 (probe Q5): if a worker crashes with `exec: failed` journaled and
+/// If a worker crashes with `exec: failed` journaled and
 /// no `Ended` event emitted yet, `settle_remote` (and boot recovery) must
 /// still end the remote attempt `Failed/ExecFailed` once its process is gone,
 /// never leaving the control plane `Running` forever.
@@ -41,7 +43,7 @@ async fn r6_2_q5_exec_failed_journaled_without_end_recovers_once_gone() {
     );
 }
 
-/// r6-1 (probe Q3): after admission and exec, a tool/descendant inside the
+/// After admission and exec, a tool/descendant inside the
 /// agent's pane posting `/worker/local/v1/exec { ok: false }` (once or twice)
 /// must be refused with 403. The run must stay `Running`, `ran()` must stay
 /// true, the pane must stay open, and the agent's own `wh brief` and hooks
@@ -127,7 +129,7 @@ async fn r6_1_q3_descendant_exec_fail_while_running_is_refused() {
     );
 }
 
-/// r6-1 (probe Q4): during a `Pane::Keep` cancel (`Stopping`), a descendant
+/// During a `Pane::Keep` cancel (`Stopping`), a descendant
 /// posting `/worker/local/v1/exec { ok: false }` must be refused with 403 and
 /// must never emit `Stopped { process_gone: true }` while the agent is still
 /// running.
@@ -168,7 +170,7 @@ async fn r6_1_q4_descendant_exec_fail_while_stopping_never_forges_stop_proof() {
     assert_eq!(out.trim(), "still-here");
 }
 
-/// r6-1: a real `wh __activate` whose `execvp` fails posts `ok: false` from
+/// A real `wh __activate` whose `execvp` fails posts `ok: false` from
 /// its own wrapper pid (`comm == wh`), exits 127, and once the process is
 /// seen gone `settle_remote` ends the attempt `Failed/ExecFailed` on the
 /// control plane with one `ExecFailed` event.
@@ -197,7 +199,7 @@ async fn r6_1_real_wrapper_exec_failure_ends_remote_attempt_once_gone() {
     assert_eq!(exec_failed, 1, "exactly one ExecFailed event must reach control plane");
 }
 
-/// r6-nits (N4): when Rex omits `pid` (`pid: None`), `launch_of` normalizes
+/// When Rex omits `pid` (`pid: None`), `launch_of` normalizes
 /// process names so `/bin/sh` (`ps comm` = `bash` on macOS) and `pi`
 /// (`mirror.rs:655` rewrites `node`/`bun` to `"pi"`) match, while a shell
 /// like `zsh` against a non-shell process is still refused.

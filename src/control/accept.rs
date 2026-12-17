@@ -1,7 +1,7 @@
-//! Accept (docs/fleet-v2.md §5.4 #1): a submission becomes a durable run,
+//! Accept: a submission becomes a durable run,
 //! in one transaction under the hub lock, or nothing changes. The same
 //! request ID with the same intent gets the first answer back, byte for
-//! byte; with another intent, a conflict (T04, I05). No runtime is touched
+//! byte; with another intent, a conflict. No runtime is touched
 //! here: the dispatcher places the run after the commit.
 
 use anyhow::{Result, anyhow};
@@ -35,7 +35,7 @@ pub struct Submission {
     pub policy: Policy,
 }
 
-/// What a run's place in the queue starts from (R1's M3 columns, §18.12):
+/// What a run's place in the queue starts from (R1's M3 columns):
 /// its project, as normalization decided it, and the submitting endpoint's
 /// worker. None: the project by its workspace alone, and no worker.
 #[derive(Clone, Debug, Default)]
@@ -88,38 +88,38 @@ pub fn api_error(code: ErrorCode, message: impl Into<String>) -> ApiError {
 }
 
 /// `submit_in`, taking the hub's lock.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+#[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
 pub fn submit(shared: &Shared, sub: &Submission) -> std::result::Result<Accepted, ApiError> {
     submit_in(&mut shared.lock(), sub)
 }
 
-/// §5.4 #1, under the hub lock the caller holds: replay or conflict by
+/// Accept, under the hub lock the caller holds: replay or conflict by
 /// request ID; then, read inside the transaction, the docket's checks (it
 /// exists, it's open, not held, writable here, not shared) and the role
 /// instance's; a new docket opened for it; the run (queued, revision 1, the
 /// docket's next ordinal) and its request with the answer's bytes; and
 /// `run requested` on the record. A refusal leaves no row and no entry. A
 /// store error is `unavailable`, and nothing is kept.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+#[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
 pub fn submit_in(core: &mut Core, sub: &Submission) -> std::result::Result<Accepted, ApiError> {
     submit_with(core, sub, &Placing::default())
 }
 
 /// `submit_in`, with the run's project and submitting worker (M3).
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+#[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
 pub fn submit_with(core: &mut Core, sub: &Submission, placing: &Placing) -> std::result::Result<Accepted, ApiError> {
     let spec_bytes = digest::canonical(&sub.spec);
     let spec_digest = digest::spec_digest(&sub.spec);
     let policy = serde_json::to_string(&sub.policy).map_err(|e| api_error(ErrorCode::InvalidSpec, format!("its policy: {e}")))?;
-    // A basic attempt's end is signed with the control key (N7): made
-    // ready now, outside the transaction, never under one (B-3).
+    // A basic attempt's end is signed with the control key: made
+    // ready now, outside the transaction, never under one.
     if matches!(sub.spec.placement, Placement::Basic { .. })
         && let Err(e) = core.ready_control_key()
     {
         say!("runs: the control key isn't ready: {e:#}");
     }
     // The time a run is accepted and queued (`queued_at`, aging's start) is
-    // the hub's clock's (§18.14).
+    // the hub's clock's.
     let at = core.clock.wall();
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| accept(tx, s, sub, placing, &spec_bytes, &spec_digest, &policy, &at));
     match res {
@@ -234,7 +234,7 @@ fn accept(
             made_docket: made,
             parent_run: sub.supersede,
             at: &at,
-            // Normalization's project key and the submitting worker (§18.2, §18.4).
+            // Normalization's project key and the submitting worker.
             project: placing.project.as_deref(),
             origin_worker: placing.origin_worker,
         },

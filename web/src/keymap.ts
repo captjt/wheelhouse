@@ -224,7 +224,7 @@ export function inboxEntries(
 
 export type NeedsYouState = (Pick<HubState, "dockets" | "messages" | "review"> & Partial<Pick<HubState, "fleet_items" | "attention">>) | null | undefined;
 
-/** Agents on other Macs waiting on a permission prompt (kind `prompt` attention items, M2-D): asks, like a local agent's. */
+/** Agents on other Macs waiting on a permission prompt (kind `prompt` attention items): asks, like a local agent's. */
 export const remotePrompts = (state: NeedsYouState): number => (state?.attention ?? []).filter((a) => a.kind === "prompt").length;
 
 /** Visible (non-snoozed) Inbox entries for the given hub state. */

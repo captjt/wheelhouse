@@ -58,12 +58,12 @@ CREATE TABLE exec_attempts (
   enrollment INTEGER,
   boot_id TEXT,                            -- the boot that reserved it
   phase TEXT NOT NULL,                     -- AttemptPhase
-  prior_phase TEXT,                        -- set exactly while unknown: the phase it left, A23's target (V7)
+  prior_phase TEXT,                        -- set exactly while unknown: the phase it left, A23's target
   reason TEXT,
   revision INTEGER NOT NULL,
-  activation TEXT NOT NULL CHECK (activation IN ('required', 'not_required')),  -- N7
-  kind TEXT NOT NULL CHECK (kind IN ('remote', 'embedded', 'basic', 'attached')),  -- AttemptKind: set by begin(), never changed (M1-A r1)
-  held INTEGER NOT NULL DEFAULT 0,         -- V8: 1 while an attempt ended by mark_lost keeps its slot and workspace lock, until stop or absence proof
+  activation TEXT NOT NULL CHECK (activation IN ('required', 'not_required')),
+  kind TEXT NOT NULL CHECK (kind IN ('remote', 'embedded', 'basic', 'attached')),  -- AttemptKind: set by begin(), never changed
+  held INTEGER NOT NULL DEFAULT 0,         -- 1 while an attempt ended by mark_lost keeps its slot and workspace lock, until stop or absence proof
   offer_id TEXT UNIQUE,                    -- dispatched attempts only
   workspace_key TEXT,                      -- dispatched attempts only
   placement TEXT,                          -- PlacementNote, JSON
@@ -79,9 +79,9 @@ CREATE TABLE exec_attempts (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (run_id, n),
   CHECK (worker_id IS NOT NULL OR (provider_id IS NOT NULL AND phase IN ('offered', 'ended'))),
-  CHECK ((activation = 'required') = (offer_id IS NOT NULL AND workspace_key IS NOT NULL)),  -- N7
-  CHECK ((activation = 'required') = (kind IN ('remote', 'embedded'))),  -- M1-A r1
-  CHECK (held = 0 OR (phase = 'ended' AND outcome IS 'lost'))            -- V8
+  CHECK ((activation = 'required') = (offer_id IS NOT NULL AND workspace_key IS NOT NULL)),
+  CHECK ((activation = 'required') = (kind IN ('remote', 'embedded'))),
+  CHECK (held = 0 OR (phase = 'ended' AND outcome IS 'lost'))
 );
 CREATE TABLE exec_audit (    -- owner actions on workers, providers and invites
   at TEXT NOT NULL,
@@ -103,13 +103,13 @@ CREATE TABLE exec_bindings (
   block TEXT,
   label TEXT NOT NULL,
   agent_session TEXT,
-  activation TEXT NOT NULL CHECK (activation IN ('required', 'not_required')),  -- the attempt's (N7)
+  activation TEXT NOT NULL CHECK (activation IN ('required', 'not_required')),  -- the attempt's
   correlation TEXT UNIQUE,                 -- dispatched attempts only
   state TEXT NOT NULL,                     -- pending | live | stale | released
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY (run_id, n) REFERENCES exec_attempts(run_id, n),
-  CHECK ((activation = 'required') = (correlation IS NOT NULL))  -- N7
+  CHECK ((activation = 'required') = (correlation IS NOT NULL))
 );
 CREATE TABLE exec_cursors (
   principal TEXT NOT NULL,
@@ -136,7 +136,7 @@ CREATE TABLE exec_events (   -- every event taken or refused: dedupe and evidenc
   digest TEXT NOT NULL,
   bytes TEXT NOT NULL,                     -- exact; M3 compaction may keep only digest
   disposition TEXT NOT NULL,               -- admitted | late | refused | conflict
-  reason TEXT,                             -- V7: a ReasonCode. Refused: no_edge or ambiguous_edge (step()'s), or the failed check's; conflict: stream_conflict
+  reason TEXT,                             -- a ReasonCode. Refused: no_edge or ambiguous_edge (step()'s), or the failed check's; conflict: stream_conflict
   entry TEXT,                              -- the record entry it produced
   received_at TEXT NOT NULL,
   PRIMARY KEY (principal, stream, seq)
@@ -227,7 +227,7 @@ CREATE TABLE exec_runs (
   role_instance TEXT,                      -- NULL for agent
   spec TEXT NOT NULL,                      -- normalized RunSpec, canonical bytes
   spec_digest TEXT NOT NULL,
-  policy TEXT NOT NULL,                    -- effective policy, JSON (§7.2)
+  policy TEXT NOT NULL,                    -- effective policy, JSON
   principal TEXT NOT NULL,                 -- the Submitter: owner | controller:review | controller:build
   origin TEXT NOT NULL,                    -- api | start | join | review | build
   made_docket INTEGER NOT NULL DEFAULT 0,  -- 1: the accept opened the docket
@@ -245,9 +245,9 @@ CREATE TABLE exec_runs (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
-CREATE TABLE exec_runtimes (  -- one driver per runtime installation (I06)
-  runtime TEXT NOT NULL CHECK (runtime = 'rex'),  -- Rex only (§1)
-  instance TEXT NOT NULL,                  -- RuntimeCap::instance: Rex's server.status.host_id (B5)
+CREATE TABLE exec_runtimes (  -- one driver per runtime installation
+  runtime TEXT NOT NULL CHECK (runtime = 'rex'),  -- Rex only
+  instance TEXT NOT NULL,                  -- RuntimeCap::instance: Rex's server.status.host_id
   worker_id TEXT NOT NULL REFERENCES exec_workers(worker_id),
   seen_at TEXT NOT NULL,
   PRIMARY KEY (runtime, instance)
@@ -266,7 +266,7 @@ CREATE TABLE exec_tokens (   -- M2: run-scoped wh credentials
 );
 CREATE TABLE exec_workers (  -- every worker: embedded, enrolled hosts, sandboxes, basic hosts
   worker_id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL,                      -- embedded | host | sandbox (a basic placement names the embedded worker, N7)
+  kind TEXT NOT NULL,                      -- embedded | host | sandbox (a basic placement names the embedded worker)
   label TEXT NOT NULL,
   key TEXT,                                -- ed25519:<hex>: embedded, host
   provider_id TEXT,                        -- sandbox

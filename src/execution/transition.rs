@@ -1,5 +1,4 @@
-//! The state machine (docs/fleet-v2.md §4), as data, with round 4's edge
-//! model (V7) and its new edges (V1 A31a, V3, V8 A33).
+//! The attempt and run state machines, as data.
 //!
 //! An edge's key is `(phase, event, actor, guard)`. The guard is a named
 //! predicate over the attempt and the event. Each edge has its own [`Edge`]
@@ -10,7 +9,7 @@
 //! `ambiguous_edge`. A refused event changes nothing; the caller stores it
 //! with disposition `refused` and logs it.
 //!
-//! The guards here are the parts of §4's Guard column that choose between
+//! The guards here are the parts of an edge's condition that choose between
 //! edges or that depend only on the attempt's kind, its prior phase and the
 //! event's own facts. The rest is the caller's, checked before `step()`:
 //! identities (offer, binding, activation, generation), receipts'
@@ -32,21 +31,21 @@ pub const MAX_SPAWN: u32 = 2;
 /// R4: automatic requeues of a run before it ends instead.
 pub const MAX_REQUEUES: u32 = 3;
 
-/// V4: how long a wrapper has, from `Bound`, to register: the default of the
+/// How long a wrapper has, from `Bound`, to register: the default of the
 /// worker's `execution.register_deadline`.
 pub const REGISTER_DEADLINE_MS: u64 = 60_000;
 
-/// V8: no admitted progress in Starting for this long runs a reconciliation;
+/// No admitted progress in Starting for this long runs a reconciliation;
 /// one that can't settle the attempt quarantines it (A33, `stalled`). The
 /// default of `execution.starting_stall`.
 pub const STARTING_STALL_MS: u64 = 10 * 60_000;
 
-/// V8: the same for an attempt in Unknown: the default of `execution.unknown_stall`.
+/// The same for an attempt in Unknown: the default of `execution.unknown_stall`.
 pub const UNKNOWN_STALL_MS: u64 = 30 * 60_000;
 
 // ---- Actors and attempts ------------------------------------------------------
 
-/// Who advances a transition (§4.1).
+/// Who advances a transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Actor {
@@ -73,8 +72,8 @@ impl Actor {
 }
 
 /// How an attempt is driven: stored in `exec_attempts.kind`, set by `begin()`,
-/// never changed (M1-A r1). It decides which edges exist for it (N7), and who
-/// reports its end (B1). Basic and attached can't be told apart by `activation`.
+/// never changed. It decides which edges exist for it, and who
+/// reports its end. Basic and attached can't be told apart by `activation`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptKind {
@@ -91,12 +90,12 @@ pub enum AttemptKind {
 impl AttemptKind {
     pub const ALL: [AttemptKind; 4] = [AttemptKind::Remote, AttemptKind::Embedded, AttemptKind::Basic, AttemptKind::Attached];
 
-    /// An offer, a workspace, a wrapper and an activation (N7).
+    /// An offer, a workspace, a wrapper and an activation.
     pub fn dispatched(self) -> bool {
         matches!(self, AttemptKind::Remote | AttemptKind::Embedded)
     }
 
-    /// M0's tracker ends it (B1).
+    /// M0's tracker ends it.
     pub fn tracker_owned(self) -> bool {
         !matches!(self, AttemptKind::Remote)
     }
@@ -116,7 +115,7 @@ pub struct Attempt {
 }
 
 /// A pen move on the attempt's docket must wait: [`AttemptPhase::blocks_pen`],
-/// except that a basic attempt in Unknown never blocks it (N6), as M0's
+/// except that a basic attempt in Unknown never blocks it, as M0's
 /// ticket ends at `settle`.
 pub fn blocks_pen(phase: AttemptPhase, kind: AttemptKind) -> bool {
     phase.blocks_pen() && !(kind == AttemptKind::Basic && phase == Unknown)
@@ -124,7 +123,7 @@ pub fn blocks_pen(phase: AttemptPhase, kind: AttemptKind) -> bool {
 
 // ---- Events -------------------------------------------------------------------
 
-/// What a reconciliation found (§8.6, §10.4), for the Observer's edges.
+/// What a reconciliation found, for the Observer's edges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Evidence {
@@ -154,7 +153,7 @@ impl Evidence {
 /// plane's action. Carries only the facts a guard reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Event {
-    // worker events (§3.13)
+    // worker events
     Reserved,
     Declined,
     Preparing,
@@ -169,7 +168,7 @@ pub enum Event {
     CreateUncertain,
     Started,
     ActivationRefused,
-    /// B4, N5, and V4's registration timeout (`wrapper_timeout`).
+    /// The wrapper's pane went away, or it never registered in time (`wrapper_timeout`).
     WrapperGone,
     NotAdmitted,
     Waiting,
@@ -188,7 +187,7 @@ pub enum Event {
         process_gone: bool,
     },
     Rebound,
-    // provider events (§10.9)
+    // provider events
     CapacityReserved,
     CapacityDeclined,
     SandboxSuspended,
@@ -216,7 +215,7 @@ pub enum Event {
     Resolve,
     /// A28: an owner retries with `supersede`.
     Supersede,
-    /// A28 (V8): an owner marks it lost: no new attempt; its slot and lock stay held.
+    /// A28: an owner marks it lost: no new attempt; its slot and lock stay held.
     MarkLost,
     /// A31: M0's `Created` for a basic attempt.
     BasicCreated,
@@ -224,15 +223,15 @@ pub enum Event {
     BasicNotCreated,
     /// A31u: M0's `Unknown` for a basic attempt.
     BasicUnknown,
-    /// A31a (V1): the tracker adopted a basic attempt's pane by its label, with the agent shown.
+    /// A31a: the tracker adopted a basic attempt's pane by its label, with the agent shown.
     Adopted,
-    /// A33 (V8): a stall the reconciliation couldn't settle.
+    /// A33: a stall the reconciliation couldn't settle.
     Stalled,
     /// A3w (M3): the scheduler takes back an offer no Bind was issued for,
-    /// from a worker that stopped reporting, drains or was revoked (§18.8).
+    /// from a worker that stopped reporting, drains or was revoked.
     Withdraw,
     /// A3b (M4): the control plane couldn't make the attempt's bundle before
-    /// any Prepare was sent (§26.4, §27.1).
+    /// any Prepare was sent.
     SourceFailed,
 }
 
@@ -337,7 +336,7 @@ impl Event {
 
 // ---- Guards -------------------------------------------------------------------
 
-/// A named predicate over the attempt and the event (V7).
+/// A named predicate over the attempt and the event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Guard {
@@ -346,7 +345,7 @@ pub enum Guard {
     Remote,
     TrackerOwned,
     Basic,
-    /// V11: A20 from Unknown, beside A20u.
+    /// A20 from Unknown, beside A20u.
     NotBasic,
     SpawnLtMax,
     SpawnEqMax,
@@ -401,23 +400,23 @@ impl Guard {
         }
     }
 
-    /// What the guard means: §4.5's "Passes when", word for word.
+    /// What the guard means, in a sentence.
     pub fn definition(self) -> &'static str {
         match self {
             Guard::Always => "Always: nothing beyond the caller's checks of identity, generation and state.",
-            Guard::Dispatched => "The attempt was dispatched (embedded or remote): it has an offer, a workspace, a wrapper and an activation (N7).",
-            Guard::Remote => "The attempt is on a remote worker, whose own events end it (B1).",
-            Guard::TrackerOwned => "The attempt is embedded, basic or attached: M0's tracker owns its end (B1).",
+            Guard::Dispatched => "The attempt was dispatched (embedded or remote): it has an offer, a workspace, a wrapper and an activation.",
+            Guard::Remote => "The attempt is on a remote worker, whose own events end it.",
+            Guard::TrackerOwned => "The attempt is embedded, basic or attached: M0's tracker owns its end.",
             Guard::Basic => "The attempt is basic (A30): the hub drives a legacy Rex host itself.",
-            Guard::NotBasic => "The attempt isn't basic: it's embedded, remote or attached (V11).",
+            Guard::NotBasic => "The attempt isn't basic: it's embedded, remote or attached.",
             Guard::SpawnLtMax => "Dispatched, and the `NotCreated` names a spawn from 1 to `MAX_SPAWN - 1` (2 − 1): another spawn follows.",
             Guard::SpawnEqMax => "Dispatched, and the `NotCreated` names spawn `MAX_SPAWN`: none is left.",
-            Guard::PriorStarting => "Dispatched, and the attempt left Starting for Unknown (`prior_phase` is `starting`, V3).",
+            Guard::PriorStarting => "Dispatched, and the attempt left Starting for Unknown (`prior_phase` is `starting`).",
             Guard::AgentRunning => "The woken binding's agent isn't waiting on a person (`Woken {waiting: false}`, from the inventory's program status).",
             Guard::AgentWaiting => "The woken binding's agent waits on a person (`Woken {waiting: true}`).",
             Guard::StopProven => "The `Stopped` proves the stop: `never_started` for a dispatched attempt, or `process_gone` for a remote one.",
             Guard::Doubt => "The reconciliation found `doubt`.",
-            Guard::Restorable => "The reconciliation found `live`, the attempt isn't basic (V1), and its prior phase is one Unknown is entered from (`UNKNOWN_FROM`).",
+            Guard::Restorable => "The reconciliation found `live`, the attempt isn't basic, and its prior phase is one Unknown is entered from (`UNKNOWN_FROM`).",
             Guard::ProvedUnstarted => "The reconciliation found `unstarted`.",
             Guard::ProvedLost => "The reconciliation found `gone`.",
         }
@@ -455,7 +454,7 @@ pub const UNKNOWN_FROM: [AttemptPhase; 6] =
 
 // ---- Edges --------------------------------------------------------------------
 
-/// One edge of §4.2, by its number. A13 was removed in round 3 (N10).
+/// One edge of the attempt state machine, by its number. There is no A13.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Edge {
     A1,
@@ -467,7 +466,7 @@ pub enum Edge {
     A7,
     A8a,
     A8,
-    /// V13: a create refused after the cancel committed.
+    /// A create refused after the cancel committed.
     A8s,
     A9,
     A10,
@@ -482,12 +481,12 @@ pub enum Edge {
     A19,
     A19t,
     A20,
-    /// V11: a basic attempt canceled while its create's outcome is unknown.
+    /// A basic attempt canceled while its create's outcome is unknown.
     A20u,
     A20a,
     A20b,
     A21,
-    /// V14d: a canceled attempt in Unknown whose stop is proven.
+    /// A canceled attempt in Unknown whose stop is proven.
     A21u,
     A22,
     A23,
@@ -503,17 +502,17 @@ pub enum Edge {
     A31n,
     A31u,
     A31a,
-    /// V10: a basic create's outcomes after a cancel.
+    /// A basic create's outcomes after a cancel.
     A31s,
     A31ns,
     A31us,
     A32,
     A33,
-    /// M3: an offer withdrawn from a worker that stopped reporting (§18.8).
+    /// M3: an offer withdrawn from a worker that stopped reporting.
     A3w,
     /// M3: a prepare refused from the Prepare alone, before any Preparing.
     A6r,
-    /// M4: the control plane couldn't make the attempt's bundle before Prepare (§27.1).
+    /// M4: the control plane couldn't make the attempt's bundle before Prepare.
     A3b,
 }
 
@@ -575,7 +574,7 @@ impl Edge {
     pub fn outcomes(self) -> &'static [Outcome] {
         match self {
             Edge::A3 | Edge::A3b | Edge::A6 | Edge::A6r | Edge::A8 | Edge::A12 | Edge::A24 | Edge::A31n => &[Outcome::NotStarted],
-            // Not started from Offered, Reserved or Preparing; canceled from Stopping (§27.1).
+            // Not started from Offered, Reserved or Preparing; canceled from Stopping.
             Edge::A3w => &[Outcome::NotStarted, Outcome::Canceled],
             Edge::A19 => &[Outcome::Exited, Outcome::Completed, Outcome::Failed],
             Edge::A19t => &[Outcome::Exited, Outcome::Canceled, Outcome::Failed, Outcome::Completed],
@@ -598,9 +597,9 @@ impl fmt::Display for Edge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Phase(AttemptPhase),
-    /// The phase it's in (§4.2's "the same").
+    /// The phase it's in.
     Same,
-    /// The phase it held before Unknown (`prior_phase`, V7).
+    /// The phase it held before Unknown (`prior_phase`).
     Prior,
 }
 
@@ -623,14 +622,14 @@ use Actor::{Control, Controller, Observer, Owner, Provider, Scheduler, Tracker, 
 use Guard as G;
 use Target::{Phase, Prior, Same};
 
-/// Any phase but Ended and Quarantined: A26's From (M1-A r1).
+/// Any phase but Ended and Quarantined: A26's From.
 const CONFLICTABLE: &[AttemptPhase] = &[Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended, Finishing, Stopping, Unknown];
 
-/// §4.2, with round 4's V1, V3, V7 and V8, in its order. A1, A30 and A32
-/// create an attempt: they're [`BEGINS`], not rows.
+/// The attempt's edges, in order. A1, A30 and A32 create an attempt:
+/// they're [`BEGINS`], not rows.
 pub const EDGES: &[Row] = &[
     row(Edge::A2, &[Offered], &[(On::Reserved, Worker), (On::CapacityReserved, Provider)], G::Dispatched, Phase(Reserved)),
-    // `ReleaseOffer` is confirmed by a `Declined {reason: offer_expired}` (§10.6).
+    // `ReleaseOffer` is confirmed by a `Declined {reason: offer_expired}`.
     row(
         Edge::A3,
         &[Offered, Reserved, Preparing],
@@ -644,17 +643,17 @@ pub const EDGES: &[Row] = &[
     row(Edge::A7, &[Starting, Unknown], &[(On::Bound, Worker), (On::Registered, Worker)], G::Dispatched, Same),
     row(Edge::A8a, &[Starting], &[(On::NotCreated, Worker)], G::SpawnLtMax, Same),
     row(Edge::A8, &[Starting], &[(On::NotCreated, Worker)], G::SpawnEqMax, Phase(Ended)),
-    // V13: after the cancel, whatever spawn it names.
+    // After the cancel, whatever spawn it names.
     row(Edge::A8s, &[Stopping], &[(On::NotCreated, Worker)], G::Dispatched, Phase(Ended)),
     // A9's Observer half (a crash with a journaled intent and partial
     // coverage) is A22 from Starting: one key, one edge.
     row(Edge::A9, &[Starting], &[(On::CreateUncertain, Worker)], G::Dispatched, Phase(Unknown)),
     row(Edge::A10, &[Starting], &[(On::Activate, Control)], G::Dispatched, Same),
     row(Edge::A11, &[Starting], &[(On::Started, Worker)], G::Dispatched, Phase(Running)),
-    // V4: a wrapper that never registered by its deadline is `WrapperGone`
+    // A wrapper that never registered by its deadline is `WrapperGone`
     // (`wrapper_timeout`).
     row(Edge::A12, &[Starting], &[(On::ActivationRefused, Worker), (On::WrapperGone, Worker), (On::NotAdmitted, Worker)], G::Dispatched, Phase(Ended)),
-    row(Edge::A12, &[Unknown], &[(On::WrapperGone, Worker), (On::NotAdmitted, Worker)], G::PriorStarting, Phase(Ended)), // V3
+    row(Edge::A12, &[Unknown], &[(On::WrapperGone, Worker), (On::NotAdmitted, Worker)], G::PriorStarting, Phase(Ended)),
     row(Edge::A14, &[Running], &[(On::Waiting, Worker)], G::Always, Phase(Waiting)),
     row(Edge::A15, &[Waiting], &[(On::Resumed, Worker)], G::Always, Phase(Running)),
     row(Edge::A16, &[Running, Waiting], &[(On::Suspended, Worker), (On::SandboxSuspended, Provider)], G::Always, Phase(Suspended)),
@@ -664,7 +663,7 @@ pub const EDGES: &[Row] = &[
     row(Edge::A19, &[Running, Waiting, Finishing, Unknown], &[(On::Ended, Worker)], G::Remote, Phase(Ended)),
     row(Edge::A19t, &[Running, Waiting, Suspended, Stopping, Unknown], &[(On::Release, Tracker)], G::TrackerOwned, Phase(Ended)),
     row(Edge::A20, &[Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended, Finishing], &[(On::Cancel, Owner), (On::Cancel, Controller)], G::Always, Phase(Stopping)),
-    // V11: from Unknown, a basic attempt keeps its phase (A20u); any other stops.
+    // From Unknown, a basic attempt keeps its phase (A20u); any other stops.
     row(Edge::A20, &[Unknown], &[(On::Cancel, Owner), (On::Cancel, Controller)], G::NotBasic, Phase(Stopping)),
     row(Edge::A20u, &[Unknown], &[(On::Cancel, Owner), (On::Cancel, Controller)], G::Basic, Same),
     row(
@@ -688,34 +687,34 @@ pub const EDGES: &[Row] = &[
     row(Edge::A21u, &[Unknown], &[(On::Stopped, Worker)], G::StopProven, Phase(Ended)),
     row(Edge::A22, &[Starting, Running, Waiting, Suspended, Finishing, Stopping], &[(On::Reconcile, Observer)], G::Doubt, Phase(Unknown)),
     row(Edge::A23, &[Unknown], &[(On::Reconcile, Observer), (On::Reconcile, Tracker)], G::Restorable, Prior),
-    row(Edge::A23a, &[Unknown], &[(On::Started, Worker)], G::PriorStarting, Phase(Running)), // V3
+    row(Edge::A23a, &[Unknown], &[(On::Started, Worker)], G::PriorStarting, Phase(Running)),
     row(Edge::A24, &[Unknown], &[(On::Reconcile, Observer)], G::ProvedUnstarted, Phase(Ended)),
     row(Edge::A25, &[Unknown], &[(On::Reconcile, Observer)], G::ProvedLost, Phase(Ended)),
-    // A second conflict on a Quarantined attempt has no row: stored `refused` (M1-A r1).
+    // A second conflict on a Quarantined attempt has no row: stored `refused`.
     row(Edge::A26, CONFLICTABLE, &[(On::Conflict, Observer)], G::Always, Phase(Quarantined)),
     row(Edge::A27, &[Quarantined], &[(On::Resolve, Owner)], G::Always, Phase(Ended)),
-    // `supersede` ends it `superseded`; `mark_lost` ends it `lost` (V8).
+    // `supersede` ends it `superseded`; `mark_lost` ends it `lost`.
     row(Edge::A28, &[Unknown, Quarantined], &[(On::Supersede, Owner), (On::MarkLost, Owner)], G::Always, Phase(Ended)),
     row(Edge::A29, &[Running, Waiting], &[(On::Rebound, Worker)], G::Remote, Same),
     row(Edge::A29, &[Running, Waiting], &[(On::SessionStart, Tracker)], G::TrackerOwned, Same),
     row(Edge::A31, &[Starting], &[(On::BasicCreated, Control)], G::Basic, Phase(Running)),
     row(Edge::A31n, &[Starting], &[(On::BasicNotCreated, Control)], G::Basic, Phase(Ended)),
     row(Edge::A31u, &[Starting], &[(On::BasicUnknown, Control)], G::Basic, Phase(Unknown)),
-    row(Edge::A31a, &[Unknown], &[(On::Adopted, Tracker)], G::Basic, Phase(Running)), // V1
-    // V10: a basic create's outcome after the cancel committed.
+    row(Edge::A31a, &[Unknown], &[(On::Adopted, Tracker)], G::Basic, Phase(Running)),
+    // A basic create's outcome after the cancel committed.
     row(Edge::A31s, &[Stopping], &[(On::BasicCreated, Control)], G::Basic, Same),
     row(Edge::A31ns, &[Stopping], &[(On::BasicNotCreated, Control)], G::Basic, Phase(Ended)),
     row(Edge::A31us, &[Stopping], &[(On::BasicUnknown, Control)], G::Basic, Phase(Unknown)),
-    row(Edge::A33, &[Starting, Unknown, Stopping], &[(On::Stalled, Control)], G::Always, Phase(Quarantined)), // V8, V11
-    // M3 (§27.1): a withdrawn offer, nothing bound (§18.8); a prepare refused before Preparing.
+    row(Edge::A33, &[Starting, Unknown, Stopping], &[(On::Stalled, Control)], G::Always, Phase(Quarantined)),
+    // M3: a withdrawn offer, nothing bound; a prepare refused before Preparing.
     row(Edge::A3w, &[Offered, Reserved, Preparing, Stopping], &[(On::Withdraw, Scheduler)], G::Dispatched, Phase(Ended)),
     row(Edge::A6r, &[Reserved], &[(On::PrepareFailed, Worker)], G::Dispatched, Phase(Ended)),
-    // M4 (§27.1): the control plane couldn't make the attempt's bundle before Prepare.
+    // M4: the control plane couldn't make the attempt's bundle before Prepare.
     row(Edge::A3b, &[Offered, Reserved], &[(On::SourceFailed, Control)], G::Dispatched, Phase(Ended)),
 ];
 
-/// The edges that create an attempt (§4.2's "none →"). "None" is never an
-/// [`AttemptPhase`] (N6).
+/// The edges that create an attempt (from no phase). "None" is never an
+/// [`AttemptPhase`].
 #[derive(Clone, Copy, Debug)]
 pub struct Begin {
     pub edge: Edge,
@@ -727,9 +726,9 @@ pub struct Begin {
 pub const BEGINS: &[Begin] = &[
     // A1: an offer to a host or a pool, embedded included.
     Begin { edge: Edge::A1, actor: Actor::Scheduler, kinds: &[AttemptKind::Remote, AttemptKind::Embedded], to: AttemptPhase::Offered },
-    // A30: a basic placement: no offer, no worker to reserve (S3).
+    // A30: a basic placement: no offer, no worker to reserve.
     Begin { edge: Edge::A30, actor: Actor::Control, kinds: &[AttemptKind::Basic], to: AttemptPhase::Starting },
-    // A32: an attached pane, born live (S2, S3).
+    // A32: an attached pane, born live.
     Begin { edge: Edge::A32, actor: Actor::Control, kinds: &[AttemptKind::Attached], to: AttemptPhase::Running },
 ];
 
@@ -749,8 +748,8 @@ impl Step {
     }
 }
 
-/// Why `step()` refused (V7). Its `ReasonCode` is what `exec_events.reason`
-/// stores, one reason type for every refusal (M1-A r1).
+/// Why `step()` refused. Its `ReasonCode` is what `exec_events.reason`
+/// stores, one reason type for every refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
@@ -841,14 +840,14 @@ pub fn begin(kind: AttemptKind) -> &'static Begin {
     BEGINS.iter().find(|b| b.kinds.contains(&kind)).expect("every kind has a begin edge")
 }
 
-// ---- The cancel and result race (§4.4) ------------------------------------------
+// ---- The cancel and result race -----------------------------------------------
 
-/// What a cancel does to an attempt in `phase` (A20, §4.4).
+/// What a cancel does to an attempt in `phase` (A20).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CancelAnswer {
     /// A20: the cancel commits and the attempt goes to Stopping. (A
     /// tracker-owned attempt cancelled with `keep_pane` ends at once
-    /// through A19t instead, N3.)
+    /// through A19t instead.)
     Stops,
     /// A second cancel: a no-op, answered 200.
     AlreadyStopping,
@@ -868,7 +867,7 @@ pub fn cancel_answer(phase: AttemptPhase) -> CancelAnswer {
     }
 }
 
-/// What becomes of a worker's `Ended` with a receipt (§4.4).
+/// What becomes of a worker's `Ended` with a receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceiptFate {
     /// A19: it ends the attempt (`exec_receipts` `admitted`).
@@ -889,12 +888,12 @@ pub fn receipt_fate(a: &Attempt) -> ReceiptFate {
 }
 
 /// An event for an attempt that isn't its run's current one is `late`: it's
-/// stored and never advances anything (§4.2, §4.4 point 5, §10.5).
+/// stored and never advances anything.
 pub fn is_late(n: u32, current: Option<u32>) -> bool {
     current != Some(n)
 }
 
-// ---- Events that aren't transitions (§4.2) ---------------------------------------
+// ---- Events that aren't transitions ---------------------------------------------
 
 /// A wire event `step()` never runs on: it's handled beside the state
 /// machine, never refused for being edgeless.
@@ -908,31 +907,31 @@ pub enum Beside {
     SandboxResumed,
     SandboxGone,
     ExecFailed,
-    // M4, protocol minor 1 (§28.1)
+    // M4, protocol minor 1
     ResultReady,
     CheckpointReady,
     Refreshed,
     ChecksReported,
 }
 
-/// §4.2's table: the event, its stream, and what handles it.
+/// Each such event: the event, its stream, and what handles it.
 pub const NOT_TRANSITIONS: &[(Beside, &str, &str)] = &[
     (
         Beside::Hook,
         "attempt",
-        "Remote attempts only: control::live::hook, keyed by binding (B6, §10.7), writing the claim, turn and prompt note agents::hook would. An embedded pane's hooks reach agents::hook directly and never travel as events. A hook from a pane that isn't the binding's is refused.",
+        "Remote attempts only: control::live::hook, keyed by binding, writing the claim, turn and prompt note agents::hook would. An embedded pane's hooks reach agents::hook directly and never travel as events. A hook from a pane that isn't the binding's is refused.",
     ),
     (Beside::Delivered, "attempt", "exec_deliveries state; the composer and Inbox see the disposition."),
     (Beside::Drained, "principal", "exec_workers.state, exec_audit."),
     (Beside::CommandRejected, "principal", "The command's exec_outbox row becomes void; an attempt it named goes to Inspect."),
-    (Beside::CapacityQueued, "provider", "The offer's TTL renews; the run's queue says provider_queued (§10.9)."),
+    (Beside::CapacityQueued, "provider", "The offer's TTL renews; the run's queue says provider_queued."),
     (Beside::SandboxResumed, "provider", "The observation (A17 waits for the sandbox worker's own Woken)."),
     (Beside::SandboxGone, "provider", "A22 (Reconcile with doubt) for the attempts bound to it when the volume is gone; with volume_kept, the observation only."),
-    (Beside::ExecFailed, "attempt", "Remote only: informational; the worker's Ended with a failed receipt ends the attempt (A19, N10)."),
-    (Beside::ResultReady, "attempt", "control::results::admit: checks blobs and admits the result version into exec_results (§26.6)."),
-    (Beside::CheckpointReady, "attempt", "control::checkpoints::take: records exec_checkpoints pending and schedules verification (§26.5)."),
-    (Beside::Refreshed, "attempt", "Review's refresh handler: delivers the delta to the reviewer's binding (§26.8)."),
-    (Beside::ChecksReported, "principal", "control::checks::take: writes observed check-report entries and triggers the repeat (§26.7)."),
+    (Beside::ExecFailed, "attempt", "Remote only: informational; the worker's Ended with a failed receipt ends the attempt (A19)."),
+    (Beside::ResultReady, "attempt", "control::results::admit: checks blobs and admits the result version into exec_results."),
+    (Beside::CheckpointReady, "attempt", "control::checkpoints::take: records exec_checkpoints pending and schedules verification."),
+    (Beside::Refreshed, "attempt", "Review's refresh handler: delivers the delta to the reviewer's binding."),
+    (Beside::ChecksReported, "principal", "control::checks::take: writes observed check-report entries and triggers the repeat."),
 ];
 
 /// What a wire event is to the state machine.
@@ -986,9 +985,9 @@ pub fn classify(body: &EventBody) -> Classified {
     }
 }
 
-// ---- Runs (§4.3) --------------------------------------------------------------------
+// ---- Runs -------------------------------------------------------------------------
 
-/// One run edge of §4.3.
+/// One run edge, by its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RunEdge {
     R1,
@@ -1026,8 +1025,8 @@ pub enum RunEvent {
     Dispatch,
     /// R4 or R6: its current attempt ended. `retryable`: the end's reason
     /// allows a requeue; `requeues`: automatic requeues so far (a contended
-    /// workspace's hold never counts, S9); `counted`: whether this requeue
-    /// counts toward `MAX_REQUEUES` (M3, §27.2: a withdrawal, a grant
+    /// workspace's hold never counts); `counted`: whether this requeue
+    /// counts toward `MAX_REQUEUES` (M3: a withdrawal, a grant
     /// decline or a per-worker failure with another candidate doesn't).
     AttemptEnded { outcome: Outcome, retryable: bool, requeues: u32, counted: bool },
     /// R5: an owner's retry.
@@ -1067,7 +1066,7 @@ pub enum RunGuard {
 impl RunGuard {
     pub const ALL: [RunGuard; 5] = [RunGuard::Always, RunGuard::DesiredRun, RunGuard::Requeue, RunGuard::NoRequeue, RunGuard::RetryableOutcome];
 
-    /// What the guard means: §4.3's "Passes when", word for word.
+    /// What the guard means, in a sentence.
     pub fn definition(self) -> &'static str {
         match self {
             RunGuard::Always => "Always: nothing beyond the caller's checks.",
@@ -1079,7 +1078,7 @@ impl RunGuard {
     }
 
     pub fn passes(self, r: &Run, e: &RunEvent) -> bool {
-        // An uncounted requeue passes whatever the count (§27.2).
+        // An uncounted requeue passes whatever the count.
         let requeue = matches!(*e, RunEvent::AttemptEnded { outcome: Outcome::NotStarted, retryable: true, requeues, counted } if !counted || requeues < MAX_REQUEUES)
             && r.desired == Desired::Run;
         match self {
@@ -1116,7 +1115,7 @@ pub struct RunRow {
 const LIVE: &[RunStatus] =
     &[RunStatus::Placing, RunStatus::Starting, RunStatus::Running, RunStatus::Waiting, RunStatus::Suspended, RunStatus::Finishing, RunStatus::Uncertain, RunStatus::Stopping];
 
-/// §4.3. R1 makes the run: [`run_begin`].
+/// The run's edges, in order. R1 makes the run: [`run_begin`].
 pub const RUN_EDGES: &[RunRow] = &[
     RunRow {
         edge: RunEdge::R2,
@@ -1197,7 +1196,7 @@ pub fn run_step(r: &Run, event: &RunEvent, actor: Actor) -> Result<RunStep, RunR
     }
 }
 
-/// The run status a live attempt phase shows (§4.3); none for Ended.
+/// The run status a live attempt phase shows; none for Ended.
 pub fn status_of(phase: AttemptPhase) -> Option<RunStatus> {
     Some(match phase {
         Offered | Reserved | Preparing => RunStatus::Placing,
@@ -1212,7 +1211,7 @@ pub fn status_of(phase: AttemptPhase) -> Option<RunStatus> {
     })
 }
 
-/// A run's derived status (§4.3), from `desired`, its current attempt's
+/// A run's derived status, from `desired`, its current attempt's
 /// phase, and whether R4 requeued it after that attempt ended.
 pub fn run_status(desired: Desired, current: Option<AttemptPhase>, requeued: bool) -> RunStatus {
     match current {

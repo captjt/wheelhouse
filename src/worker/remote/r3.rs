@@ -1,6 +1,5 @@
-//! Round 3's regression tests on two hubs (spec/review-m2-a-r2.md): each
-//! fails at `57e0240`. Several are the verifier's probes
-//! (spec/m2a-r2-verify-probes.patch), asserting the fixed behavior.
+//! Round 3's regression tests on two hubs: each fails at `57e0240`.
+//! Several are a verifier's probes, asserting the fixed behavior.
 
 use super::tests::*;
 use super::*;
@@ -40,8 +39,7 @@ async fn exchanges_in(a: &Plane, w: WorkerId, ms: u64) -> usize {
     seen.len()
 }
 
-/// V14e (the verifier's probe `r2v_forged_final_401_stops_for_good`): an
-/// unsigned 401 that says `revoked`, from anything on the path, never
+/// An unsigned 401 that says `revoked`, from anything on the path, never
 /// stops a link: it registers again, and its pin is never marked stopped.
 #[tokio::test]
 async fn r3_v14e_an_unsigned_final_401_never_stops_a_link() {
@@ -61,7 +59,7 @@ async fn r3_v14e_an_unsigned_final_401_never_stops_a_link() {
     task.abort();
 }
 
-/// V14e: an unsigned refusal's `retry_after_ms` is never taken: asked to
+/// An unsigned refusal's `retry_after_ms` is never taken: asked to
 /// wait an hour by anything on the path, the worker tries again with its
 /// own backoff.
 #[tokio::test]
@@ -79,7 +77,7 @@ async fn r3_v14e_an_unsigned_wait_is_never_taken() {
     task.abort();
 }
 
-/// V14e: a signed refusal's wait is taken, at most a minute; an unsigned
+/// A signed refusal's wait is taken, at most a minute; an unsigned
 /// one's never.
 #[test]
 fn r3_v14e_a_signed_wait_is_at_most_a_minute() {
@@ -94,8 +92,7 @@ fn r3_v14e_a_signed_wait_is_at_most_a_minute() {
     assert!(!final_unsigned.is_final());
 }
 
-/// V14f (the verifier's probe `r2v_revoke_reaches_a_live_link_how`): a
-/// revoke reaches a linked worker as the signed `Revoke` on its waiting
+/// A revoke reaches a linked worker as the signed `Revoke` on its waiting
 /// exchange, and its handler marks the pin stopped with the owner's
 /// reason (through `stop_pin`).
 #[tokio::test]
@@ -130,8 +127,7 @@ fn enrolled_for(shared: &crate::hub::Shared, pin: &Pin, worker_key: &str, code: 
     e
 }
 
-/// V14h (the verifier's probe `r2v_old_enrolled_replayed_downgrades_pin`):
-/// an `Enrolled` the control plane signed for another code, replayed to
+/// An `Enrolled` the control plane signed for another code, replayed to
 /// this worker's enroll, is refused: the pin stays as it was.
 #[tokio::test]
 async fn r3_v14h_a_replayed_enrolled_never_takes_a_pin() {
@@ -161,7 +157,7 @@ async fn r3_v14h_a_replayed_enrolled_never_takes_a_pin() {
     task.abort();
 }
 
-/// V14h: an `Enrolled` at or below the enrollment pinned for the same
+/// An `Enrolled` at or below the enrollment pinned for the same
 /// control plane and key is refused, even signed for the code sent.
 #[tokio::test]
 async fn r3_v14h_an_older_enrollment_is_refused() {
@@ -189,7 +185,7 @@ async fn r3_v14h_an_older_enrollment_is_refused() {
     task.abort();
 }
 
-/// V14h: a code for this hub's own control plane is refused before it's
+/// A code for this hub's own control plane is refused before it's
 /// sent, so it isn't spent: the same code enrolls afterwards.
 #[tokio::test]
 async fn r3_v14h_a_code_for_its_own_hub_is_refused_before_it_is_sent() {
@@ -207,8 +203,7 @@ async fn r3_v14h_a_code_for_its_own_hub_is_refused_before_it_is_sent() {
     b.w.enroll(&a.url(), &code, Some("mbp"), None).await.expect("the code is still good");
 }
 
-/// N1 (the verifier's probe `r2v_dropped_events_are_never_acked`): after a
-/// revoke, a leave and an enrollment under another name (a new worker
+/// After a revoke, a leave and an enrollment under another name (a new worker
 /// ID), the old attempt's events are dropped by the control plane and
 /// their places acknowledged: the worker trims them and long-polls again.
 #[tokio::test]
@@ -221,7 +216,7 @@ async fn r3_n1_dropped_events_are_acked_and_never_sent_again() {
     b.until("its link stops", || b.w.link(pin.control).state == "stopped").await;
     let me = AttemptRef { run, n: 1 };
     b.w.emit(pin.control, me, Lane::Telemetry, EventBody::Preparing { lease_ms: 1000 }).unwrap();
-    // M2-B r1, S3: a revoked control plane is left only once its runs here
+    // A revoked control plane is left only once its runs here
     // have ended: its agent quits, and the worker ends it (spooled).
     let block = cs::binding_of(a.shared.lock().store.conn(), me).unwrap().unwrap().block.unwrap();
     assert!(b.w.leave(Some(pin.control)).is_err(), "left with its run live here");
@@ -238,7 +233,7 @@ async fn r3_n1_dropped_events_are_acked_and_never_sent_again() {
     assert!(n <= 4, "{n} exchanges in 1.5 s: it spins");
 }
 
-/// Proto-S5's edge: a signed 413 to an exchange with no events in it (its
+/// A signed 413 to an exchange with no events in it (its
 /// inventory too large, say) backs off as any failure does: it's never
 /// retried at once.
 #[tokio::test]
@@ -292,7 +287,7 @@ async fn r3_a_413_with_no_events_backs_off() {
     task.abort();
 }
 
-/// N8: `wh worker leave --new-key` makes the worker a new key, refused
+/// `wh worker leave --new-key` makes the worker a new key, refused
 /// while another control plane is still pinned; once made, it signs with
 /// it, `worker.seed` holds it, and it enrolls as a machine of its own.
 #[tokio::test]

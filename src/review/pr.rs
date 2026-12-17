@@ -136,7 +136,7 @@ pub struct Pr {
     /// the docket's intent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrated_at: Option<String>,
-    /// Execution engine for this PR: `"legacy"` or `"v2"` (§25.1, M4r1-S11).
+    /// Execution engine for this PR: `"legacy"` or `"v2"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
     /// Resolved 40-hex commit SHA of the PR's base branch, for v2 workspaces.
@@ -230,7 +230,7 @@ pub struct Reviewer {
     /// Head SHA for which the delta `Deliver` was sent after `Refreshed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_delivered_head: Option<String>,
-    /// True when this reviewer's v2 run ended without an admitted draft (§26.6).
+    /// True when this reviewer's v2 run ended without an admitted draft.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missing_draft: bool,
     #[serde(flatten)]
@@ -276,7 +276,7 @@ impl Pr {
         self.phase.as_deref().unwrap_or("reviewer")
     }
 
-    /// Resolve this PR's effective engine (§25.1, D8): explicit wins; missing
+    /// Resolve this PR's effective engine: explicit wins; missing
     /// is `"v2"`, except `"legacy"` when this hub's spawn runtime is Herdr.
     pub fn effective_engine(&self) -> &'static str {
         let herdr = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;

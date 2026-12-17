@@ -1,5 +1,5 @@
 {
-  "about": "M1, D-61/r1 on the Mac's own worker. Its attempt went Unknown (A22) when Rex's view kept failing and stayed there for unknown_stall. The sweep's reconciliation can't settle it, so A33 quarantines it (`stalled`, V8). It keeps its slot, doesn't block the pen, and shows an attention item. Then two branches: a pen move notes it; or the owner marks it lost (A28, V8).",
+  "about": "M1, D-61/r1 on the Mac's own worker. Its attempt went Unknown (A22) when Rex's view kept failing and stayed there for unknown_stall. The sweep's reconciliation can't settle it, so A33 quarantines it (`stalled`). It keeps its slot, doesn't block the pen, and shows an attention item. Then two branches: a pen move notes it; or the owner marks it lost (A28).",
   "given": {
     "attempt": {
       "attempt": {
@@ -28,7 +28,7 @@
   },
   "steps": [
     {
-      "step": "the sweep: stalled in Unknown; the §8.6 pass for this attempt (worker::reconcile_one) finds doubt again: no row takes it, nothing changes",
+      "step": "the sweep: stalled in Unknown; the reconciliation pass for this attempt (worker::reconcile_one) finds doubt again: no row takes it, nothing changes",
       "event": {
         "reconcile": "doubt"
       },
@@ -106,7 +106,7 @@
     }
   ],
   "pen_move": {
-    "about": "An ordinary give goes ahead; the move writes a note naming the quarantined attempt first, as a forced give does for a start (§7.4).",
+    "about": "An ordinary give goes ahead; the move writes a note naming the quarantined attempt first, as a forced give does for a start.",
     "request": {
       "method": "POST",
       "path": "/api/dockets/D-61/pen",
@@ -148,7 +148,7 @@
     ]
   },
   "mark_lost": {
-    "about": "Instead, with the pen here: the owner's word ends it lost, with no new attempt (A28 on mark_lost, V8).",
+    "about": "Instead, with the pen here: the owner's word ends it lost, with no new attempt (A28 on mark_lost).",
     "request": {
       "method": "POST",
       "path": "/api/v1/runs/6f8a0c2e4a6c8e0a2c4e6a8c0e2a4c6f/commands",

@@ -1,4 +1,4 @@
-//! The worker's side of rotation (§19.4, r2-call5) is proven against a
+//! The worker's side of rotation is proven against a
 //! real control plane in `worker::remote::m3`; here, what needs no peer.
 
 use super::*;

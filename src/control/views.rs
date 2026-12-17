@@ -1,12 +1,11 @@
-//! The builders of what the owner API and the change feed serve (docs/fleet-v2.md
-//! §21.1, §23.2, M3r1-B4): a run with what's permitted, a worker in full, a
-//! pool, a docket's hint. The types are `crate::execution::views`' (and
-//! §3.3's `RunState`); the builders read the store, on a reader or under
-//! the lock, so the feed (M3-D) and the owner routes (M3-F) serve the very
-//! same objects.
+//! The builders of what the owner API and the change feed serve: a run
+//! with what's permitted, a worker in full, a pool, a docket's hint. The
+//! types are `crate::execution::views`' (and `RunState`); the builders read
+//! the store, on a reader or under the lock, so the feed and the owner
+//! routes serve the very same objects.
 //!
-//! A link's facts aren't in the store: `LinkSource` gives them, and M3-E
-//! implements it on `worker_api::Links` (r2-N6).
+//! A link's facts aren't in the store: `LinkSource` gives them, and
+//! `worker_api::Links` implements it.
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension};
@@ -23,15 +22,15 @@ use crate::execution::wire::{CapacityNow, Coverage, PoolOffer};
 use crate::execution::worker::{Capabilities, CreateIdempotency, Grant, WorkerKind, WorkerState};
 use crate::execution::workspace::Checkpoint;
 
-/// src/control/views.rs (M3-A): the signature only. `worker_api::Links`
-/// implements it (M3-E).
+/// A worker's link facts, which the store doesn't hold. `worker_api::Links`
+/// implements it.
 pub trait LinkSource {
     fn capacity(&self, w: WorkerId) -> Option<CapacityNow>; // none before its first report since boot
     fn link(&self, w: WorkerId) -> Option<LinkView>; // none for the embedded worker, or with no session
-    fn runtimes(&self, w: WorkerId) -> Option<Vec<RuntimeSeen>>; // M3-A r1: its last inventory's; none before its first since boot
+    fn runtimes(&self, w: WorkerId) -> Option<Vec<RuntimeSeen>>; // its last inventory's; none before its first since boot
 }
 
-/// One runtime as a worker's link last saw it (M3-A r1): its `RuntimeCap`
+/// One runtime as a worker's link last saw it: its `RuntimeCap`
 /// and the coverage its last inventory reported for that instance.
 #[derive(Clone, Debug)]
 pub struct RuntimeSeen {
@@ -39,7 +38,7 @@ pub struct RuntimeSeen {
     pub coverage: Coverage,
 }
 
-/// No link facts at all: what a view shows of a worker before M3-E's
+/// No link facts at all: what a view shows of a worker before the hub's
 /// `Links` answers, and in tests.
 pub struct NoLinks;
 
@@ -59,8 +58,8 @@ impl LinkSource for NoLinks {
 
 // ---- runs ------------------------------------------------------------------------------
 
-/// The `run:<id>` subject's object (§21.1): `RunState` with its attempts
-/// and what a command may do now (§9.2's `permitted`), as
+/// The `run:<id>` subject's object: `RunState` with its attempts
+/// and what a command may do now (`permitted`), as
 /// `GET /api/v1/runs/{run}` answers it.
 #[derive(Clone, Debug, Serialize)]
 pub struct RunObject {
@@ -79,7 +78,7 @@ pub fn run_object(c: &Connection, id: RunId) -> Result<Option<RunObject>> {
     Ok(Some(RunObject { run: r.state_with(states, results), permitted }))
 }
 
-/// What a command may do to a run now (§9.2's `permitted`), in its order.
+/// What a command may do to a run now (`permitted`), in its order.
 pub fn permitted(r: &RunRow, current: Option<&AttemptRow>) -> Vec<&'static str> {
     let phase = current.map(|a| a.phase).filter(|p| *p != AttemptPhase::Ended);
     let uncertain = matches!(phase, Some(AttemptPhase::Unknown | AttemptPhase::Quarantined));
@@ -102,7 +101,7 @@ pub fn permitted(r: &RunRow, current: Option<&AttemptRow>) -> Vec<&'static str> 
 
 // ---- workers ----------------------------------------------------------------------------
 
-/// A worker's effective slots (§18.7): `min(grant.max_slots,
+/// A worker's effective slots: `min(grant.max_slots,
 /// caps.limits.slots)`, where 0 and `u32::MAX` are unlimited in either;
 /// none for unlimited.
 pub fn effective_slots(grant: &Grant, caps: Option<&Capabilities>) -> Option<u32> {
@@ -113,7 +112,7 @@ pub fn effective_slots(grant: &Grant, caps: Option<&Capabilities>) -> Option<u32
     }
 }
 
-/// The `worker:<id>` subject's object, complete (§23.2): every field
+/// The `worker:<id>` subject's object, complete: every field
 /// present, `null` when unknown. `now` is the control plane's wall clock
 /// (`Clock::wall`), which an observation's age counts to. None for a
 /// worker there isn't.
@@ -133,7 +132,7 @@ pub fn worker_view(c: &Connection, w: WorkerId, links: &dyn LinkSource, now: &st
     let slots = effective_slots(&grant, capabilities.as_ref());
     let charged = cs::charged(c, &cs::slot_class(w))?.min(u64::from(u32::MAX)) as u32;
     // Its last report, with the control plane's own numbers for its slots:
-    // the worker's never frees what the control plane charges (§18.7).
+    // the worker's never frees what the control plane charges.
     let capacity = links.capacity(w).map(|mut cap| {
         cap.slots_total = slots.unwrap_or(u32::MAX);
         cap.slots_free = match slots {
@@ -155,7 +154,7 @@ pub fn worker_view(c: &Connection, w: WorkerId, links: &dyn LinkSource, now: &st
         }
     };
     let quarantined = state == WorkerState::Quarantined;
-    // Its last inventory's runtimes, from the link (M3-E); until it says,
+    // Its last inventory's runtimes, from the link; until it says,
     // each RuntimeCap of its capabilities, its coverage what it can report.
     let seen = links.runtimes(w).unwrap_or_else(|| {
         capabilities
@@ -172,7 +171,7 @@ pub fn worker_view(c: &Connection, w: WorkerId, links: &dyn LinkSource, now: &st
         .map(|rt| RuntimeView {
             instance: rt.cap.instance,
             boot: rt.cap.boot,
-            // Only the Api backend creates with Rex's key (§8.4, §22.2).
+            // Only the Api backend creates with Rex's key.
             backend: match rt.cap.create_idempotency {
                 CreateIdempotency::ServerLifetime => "api".into(),
                 CreateIdempotency::None => "cli".into(),
@@ -229,7 +228,7 @@ fn age_ms(at: &str, now: &str) -> Option<u64> {
 
 // ---- pools --------------------------------------------------------------------------------
 
-/// The `pool:<name>` subject's object (§19.6): a host pool from
+/// The `pool:<name>` subject's object: a host pool from
 /// `exec_pools` with its members (workers not revoked whose grant names
 /// it), or a provider's pool (a name with a `:`), from its offer. None for
 /// a pool there isn't.
@@ -259,7 +258,7 @@ pub fn pool_view(c: &Connection, name: &str) -> Result<Option<PoolView>> {
 }
 
 /// Every pool, as `GET /api/v1/pools` lists them: host pools by name, then
-/// each provider's (§19.6).
+/// each provider's.
 pub fn pools(c: &Connection) -> Result<Vec<PoolView>> {
     let mut st = c.prepare("SELECT name FROM exec_pools ORDER BY name")?;
     let names = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -272,7 +271,7 @@ pub fn pools(c: &Connection) -> Result<Vec<PoolView>> {
 }
 
 /// A host pool's members: every worker not revoked whose grant names it,
-/// by worker ID, which a rename never moves (M3-D r1, the lead's call).
+/// by worker ID, which a rename never moves.
 fn members(c: &Connection, pool: &str) -> Result<Vec<PoolMember>> {
     let mut st = c.prepare(
         "SELECT worker_id, label, state FROM exec_workers
@@ -314,7 +313,7 @@ fn provider_pools(c: &Connection) -> Result<Vec<PoolView>> {
 
 // ---- dockets ------------------------------------------------------------------------------
 
-/// The `docket:<D-n>` subject's object (§21.1): a hint, `{docket, head,
+/// The `docket:<D-n>` subject's object: a hint, `{docket, head,
 /// status}`, where `head` is the journal number of its last entry, as the
 /// store reads it (`store::head_of`), the revision its change row carries;
 /// clients read the docket as they do today. None for a docket with no
@@ -326,9 +325,9 @@ pub fn docket_hint(c: &Connection, docket: &str) -> Result<Option<serde_json::Va
     Ok(Some(serde_json::json!({ "docket": docket, "head": head, "status": status })))
 }
 
-// ---- effects (§25.3, M4) ------------------------------------------------------------------
+// ---- effects (M4) -------------------------------------------------------------------------
 
-/// What owner actions an effect takes in its current state (§25.4, §25.9, §28.4).
+/// What owner actions an effect takes in its current state.
 pub fn effect_permitted(state: EffectState, sends: u32, absence_proved_at: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     match state {
@@ -337,7 +336,7 @@ pub fn effect_permitted(state: EffectState, sends: u32, absence_proved_at: Optio
             out.push("deny".into());
         }
         EffectState::Authorized => {
-            // E3 (M4r1-S18): an Authorized effect may be denied only before it has been sent.
+            // E3: an Authorized effect may be denied only before it has been sent.
             if sends == 0 {
                 out.push("deny".into());
             }
@@ -345,7 +344,7 @@ pub fn effect_permitted(state: EffectState, sends: u32, absence_proved_at: Optio
         EffectState::Unknown => {
             out.push("resolve".into());
             out.push("lookup".into());
-            // E14 (r2-N2, r1-S4): retry from Unknown at MAX_SENDS only once absence proof completed.
+            // E14: retry from Unknown at MAX_SENDS only once absence proof completed.
             if sends >= MAX_SENDS && absence_proved_at.is_some() {
                 out.push("retry".into());
             }
@@ -358,7 +357,7 @@ pub fn effect_permitted(state: EffectState, sends: u32, absence_proved_at: Optio
     out
 }
 
-/// The `effect:<id>` subject's object, and `GET /api/v1/effects/{effect}` (§25.3, §28.4).
+/// The `effect:<id>` subject's object, and `GET /api/v1/effects/{effect}`.
 /// None for an effect there isn't.
 pub fn effect_view(c: &Connection, id: EffectId) -> Result<Option<EffectView>> {
     type Row = (
@@ -450,7 +449,7 @@ pub fn effect_view(c: &Connection, id: EffectId) -> Result<Option<EffectView>> {
     let receipt: Option<ProviderReceipt> = receipt.map(|r| serde_json::from_str(&r).with_context(|| format!("effect {id}'s receipt"))).transpose()?;
     let reason: Option<ReasonCode> = reason.map(|r| cs::parse(&r)).transpose()?;
     let parent = parent.map(|p| EffectId::parse(&p).map_err(|e| anyhow!("{p:?}: {e}"))).transpose()?;
-    // r1-S5: target is resolved and stored when the parent confirms (`control::store::resolve_children`);
+    // The target is resolved and stored when the parent confirms (`control::store::resolve_children`);
     // the view reads only the stored target.
     let permitted = effect_permitted(state, sends, absence_proved_at.as_deref());
     Ok(Some(EffectView {
@@ -479,9 +478,9 @@ pub fn effect_view(c: &Connection, id: EffectId) -> Result<Option<EffectView>> {
     }))
 }
 
-// ---- lineages (§26.5, §28.4, M4) ----------------------------------------------------------
+// ---- lineages (M4) ------------------------------------------------------------------------
 
-/// The `lineage:<name>` subject's object, and `GET /api/v1/lineages/{lineage}` (§28.4).
+/// The `lineage:<name>` subject's object, and `GET /api/v1/lineages/{lineage}`.
 /// None for a lineage there isn't.
 pub fn lineage_view(c: &Connection, name: &str) -> Result<Option<LineageView>> {
     type Row = (String, String, Option<String>, Option<String>, u32, Option<String>, Option<String>, Option<u32>, String, Option<String>, i64);
@@ -525,7 +524,7 @@ fn checkpoint_summary(c: &Connection, digest_str: &str) -> Result<Option<Lineage
     let creator = AttemptRef { run: RunId::parse(&run_id).map_err(|e| anyhow!("{run_id:?}: {e}"))?, n };
     // Exclusions come from the checkpoint manifest blob (keyed by bare hex as
     // `worker_api::blob_put` stores it); surface a missing or corrupt blob as
-    // an error rather than hiding exclusions as an empty list (r1-S2).
+    // an error rather than hiding exclusions as an empty list.
     let bytes: Vec<u8> = c
         .query_row("SELECT bytes FROM blobs WHERE digest = ?1", [digest.hex()], |r| r.get(0))
         .optional()?

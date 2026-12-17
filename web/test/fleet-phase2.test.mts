@@ -1,4 +1,4 @@
-// M2-E phase 2 (docs/fleet-v2.md §9.2, §10.3, M2-B, M2-D): an invite's code
+// Fleet phase 2: an invite's code
 // shown once, drain, undrain and revoke as `wh workers` asks them, a remote
 // prompt's answer said honestly with one nonce per tap, a message to a
 // remote agent and T11's block, and the runs placed here by another control
@@ -124,7 +124,7 @@ test("an invite's code is shown once: Done drops it, and opening again starts a 
 test("the code's words: what to run on the other Mac never holds the code", () => {
   const w = inviteWords("mbp", INVITED);
   assert.equal(w.enroll, "wh worker enroll --server https://studio.tail1.ts.net:7500");
-  assert.ok(!w.enroll.includes("whinv1_") && !w.enroll.includes("--code"), "the code never goes in argv (V14b)");
+  assert.ok(!w.enroll.includes("whinv1_") && !w.enroll.includes("--code"), "the code never goes in argv");
   assert.equal(w.asks, "It asks for the code: paste it there. The code never goes on the command line.");
   assert.match(w.once, /won't be shown again/);
   assert.equal(w.fingerprint, "4f1c2a9be1d84f7aa0c3e6d1b2f49a77");
@@ -538,7 +538,7 @@ test("several remote agents on one docket: picker chooses the selected binding o
   assert.equal(remoteOptionLabel(a3), "S-61/r3 · air · working");
 });
 
-// ---- Round 2 (r1-S1, r1-S4, r1-S5, r1-N3, r1-N4, r1-N5) ----
+// ---- Regression tests ----
 
 test("r1-S1 & r1-S4: unreachable worker prefers observation and hides actions; blocked wording follows kind", () => {
   const workers = [{ worker: MBP.worker, kind: "host", label: "mbp" }];
@@ -576,7 +576,7 @@ test("r1-S1 & r1-S4: unreachable worker prefers observation and hides actions; b
   assert.equal(remotePromptAsk("S-61", unreach), null, "unreachable remote agent offers no prompt actions");
   assert.equal(promptOf({ ...ITEM, actions: [] }), null, "attention item with empty actions offers no prompt actions");
 
-  // S4: Chat line worded by kind (question vs blocked without prompt vs permission).
+  // Chat line worded by kind (question vs blocked without prompt vs permission).
   const [question] = remoteAgents(
     [{ ...baseRun, live: { state: "blocked", prompt: { ...ITEM.prompt, kind: "question" } }, attempts: [{ ...baseRun.attempts![0], observation: { quality: "current", age_ms: 0 } }] }],
     workers,
@@ -683,7 +683,7 @@ test("r1-N5: runDetailPrompts shows actions only when reachable and answerable (
   assert.equal(unreach.notices.length, 1);
   assert.match(unreach.notices[0], /Not heard from mbp/);
 
-  // Blocked without answerable prompt (S4) -> read-only notice, no answerable PromptAsk.
+  // Blocked without answerable prompt -> read-only notice, no answerable PromptAsk.
   const noPrompt = runDetailPrompts({ ...baseRun, live: { state: "blocked", prompt: null, seen: { quality: "current", age_ms: 0 } } }, []);
   assert.equal(noPrompt.asks.length, 0);
   assert.equal(noPrompt.notices.length, 1);

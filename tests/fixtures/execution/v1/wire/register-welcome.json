@@ -1,5 +1,5 @@
 {
-  "about": "M2. The laptop reconnects after its lid was closed, with a new boot and a live attempt on S-61. Proves T07's new-boot case and §10.4.",
+  "about": "M2. The laptop reconnects after its lid was closed, with a new boot and a live attempt on S-61. Proves T07's new-boot case.",
   "keys": {
     "worker": "ed25519:29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
     "control": "ed25519:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",

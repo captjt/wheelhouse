@@ -60,7 +60,7 @@ pub const TABLES: &[(&str, Class, &str)] = &[
     ("fleet_nodes", Class::Derived, "The fleet log's nodes as the pen's rule in the database reads them: each one's prefix, and whether it's revoked. Made again from F-0"),
     ("fleet_sent", Class::Local, "Messages this Mac sent another for one of its panes or you, for 30 days: a reply reaches only who sent one"),
     ("fleet_typed", Class::Local, "Messages another Mac typed into a pane in the last 6 hours: a prompt in their words is never written as yours"),
-    // Fleet v2's control plane (docs/fleet-v2.md §5.6): every table is this
+    // Fleet v2's control plane: every table is this
     // node's own, and each is still essential to recovery, since the signed
     // log can't rebuild runs in flight, cursors, pending commands or
     // unconsumed activations.
@@ -82,13 +82,13 @@ pub const TABLES: &[(&str, Class, &str)] = &[
     ("exec_deliveries", Class::Local, "Input sent to bindings, and how it went"),
     ("exec_tokens", Class::Local, "Run-scoped wh credentials, by hash only"),
     ("exec_audit", Class::Local, "Owner actions on workers, providers and invites"),
-    ("exec_canceled_lost", Class::Local, "Attempts marked lost while their run was canceled: their panes still close (R5-1)"),
-    ("exec_record_outbox", Class::Local, "Run entries waiting for their docket's pen to come back (V2). Essential for disaster recovery: they're on no record yet"),
-    // M3 (docs/fleet-v2.md §18.12, §19.5, §21.7, r2-A4).
+    ("exec_canceled_lost", Class::Local, "Attempts marked lost while their run was canceled: their panes still close"),
+    ("exec_record_outbox", Class::Local, "Run entries waiting for their docket's pen to come back. Essential for disaster recovery: they're on no record yet"),
+    // M3.
     ("exec_worker_keys", Class::Local, "Every key a worker held, by enrollment: the control plane's own"),
     ("exec_pools", Class::Local, "Host pools the owner defined"),
     ("exec_changes", Class::Local, "Change rows for clients' cursors; rebuilt as a new epoch if lost"),
-    // M4 (docs/fleet-v2.md §25.7, §26.10).
+    // M4.
     (
         "exec_effects",
         Class::Local,

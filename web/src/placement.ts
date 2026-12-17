@@ -1,5 +1,5 @@
-// Placement targets, previews, explanations and run submission
-// (docs/fleet-v2.md §18.5, §18.10, §24.1, §24.2). Pure, so `npm test` runs it.
+// Placement targets, previews, explanations and run submission.
+// Pure, so `npm test` runs it.
 import { duration } from "./evidence.ts";
 import { errorOf, newCommandId, runPath, type Fetcher, type Got, type RunState, type RunStatus, type Tone } from "./runs.ts";
 
@@ -56,7 +56,7 @@ export type PermitView = {
   max: number;
 };
 
-/** §18.10's Explanation, returned by `/runs/{run}/placement` and `/placement/preview`. */
+/** The scheduler's Explanation, returned by `/runs/{run}/placement` and `/placement/preview`. */
 export type Explanation = {
   run?: string | null;
   revision?: number | null;
@@ -72,7 +72,7 @@ export type Explanation = {
 
 export type TargetKind = "auto" | "worker" | "pool";
 
-/** One row in the placement picker (§18.10, §24.1). */
+/** One row in the placement picker. */
 export type PlacementTarget = {
   kind: TargetKind;
   worker?: string | null;
@@ -95,7 +95,7 @@ export type PlacementTargets = {
   default: PlacementDefault;
 };
 
-// ---- picker state and validation (§18.5, §24.2) ----
+// ---- picker state and validation ----
 
 export type WorkspaceChoice = "folder" | "git";
 
@@ -166,7 +166,7 @@ export function applyTargetsDefault(prev: WhereValue, res: PlacementTargets, fal
 
 /**
  * One `request_id` per serialized run spec: retrying after a timeout or error
- * replays the same ID instead of creating a second run (§9.1). Editing any
+ * replays the same ID instead of creating a second run. Editing any
  * field produces a fresh ID.
  */
 export class RequestIds {
@@ -205,14 +205,14 @@ export function isValidRepo(s: string): boolean {
   return part(t.slice(0, i)) && part(t.slice(i + 1));
 }
 
-/** Valid Git object ID: 40 or 64 lowercase hex digits (§3.1). */
+/** Valid Git object ID: 40 or 64 lowercase hex digits. */
 export function isValidGitOid(s: string): boolean {
   const t = s.trim().toLowerCase();
   return /^[0-9a-f]{40}$/.test(t) || /^[0-9a-f]{64}$/.test(t);
 }
 
 /**
- * The rows the picker offers for the selected workspace kind (§18.5, §24.2):
+ * The rows the picker offers for the selected workspace kind:
  * a folder offers only This Mac; a Git workspace offers Auto, This Mac, each
  * worker and each pool.
  */
@@ -240,7 +240,7 @@ export function choiceFromTarget(t: PlacementTarget): TargetChoice {
   return t.worker ? { mode: "pin", worker: t.worker, label: t.label } : { mode: "this_device" };
 }
 
-/** Convert the server's PlacementDefault into a TargetChoice, honoring §18.5 for folders. */
+/** Convert the server's PlacementDefault into a TargetChoice, honoring the folder rules. */
 export function choiceFromDefault(def: PlacementDefault, targets: PlacementTarget[], workspace: WorkspaceChoice): TargetChoice {
   if (workspace === "folder") {
     const local = targets.find((t) => t.kind === "worker" && t.label === "This Mac");
@@ -305,7 +305,7 @@ export function whereProblem(w: WhereValue): string | null {
   return null;
 }
 
-/** Build the RawPlacement object for a RawRunSpec. Folder pins to this device or names a Rex basic host (§18.5). */
+/** Build the RawPlacement object for a RawRunSpec. Folder pins to this device or names a Rex basic host. */
 export function buildRawPlacement(w: WhereValue): Record<string, unknown> {
   const reqs = parseRequires(w.requires);
   const extra = reqs.length > 0 ? { requires: reqs } : {};
@@ -420,7 +420,7 @@ export async function submitRun(f: Fetcher, spec: Record<string, unknown>, reque
   return { ok: false, code: err.code, message: err.message, retryAfterMs: err.retry_after_ms };
 }
 
-// ---- words for explanations, stages, candidates and queue codes (§18.10, §23.5) ----
+// ---- words for explanations, stages, candidates and queue codes ----
 
 const REASON_WORDS: Record<string, string> = {
   pinned_worker_offline: "pinned worker isn't reporting",
@@ -454,7 +454,7 @@ const REASON_WORDS: Record<string, string> = {
   docket_not_writable: "docket isn't writable here",
 };
 
-/** Plain-English words for a scheduler reason/queue code (§18.10). */
+/** Plain-English words for a scheduler reason/queue code. */
 export function reasonWord(code: string): string {
   return REASON_WORDS[code] ?? code.replace(/_/g, " ");
 }
@@ -496,7 +496,7 @@ export function previewTone(x: Explanation): Tone {
   return stageTone(x.stage);
 }
 
-/** Queue position line from Explanation.queue (§18.10). */
+/** Queue position line from Explanation.queue. */
 export function queueWords(q: QueueView): string {
   const pri = q.effective !== q.priority ? `${q.priority} (aged to ${q.effective})` : q.priority;
   const waited = q.waited_ms > 0 ? `waited ${duration(q.waited_ms)}` : null;
@@ -506,8 +506,8 @@ export function queueWords(q: QueueView): string {
 }
 
 /**
- * One-line queue text for RunsPanel (§24.2): uses the hub's stored text
- * without doubling "Waiting ·", or falls back to §18.10's code words when
+ * One-line queue text for RunsPanel: uses the hub's stored text
+ * without doubling "Waiting ·", or falls back to the code's words when
  * text is absent.
  */
 export function queueLine(r: Pick<RunState, "status" | "queue">): string | null {

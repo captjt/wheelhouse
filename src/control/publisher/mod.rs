@@ -1,5 +1,4 @@
-//! The single credentialed publisher (docs/fleet-v2.md §25.2, §25.5, §25.6,
-//! §25.8, #24):
+//! The single credentialed publisher:
 //!
 //! - Runs as one supervised task in `wh serve` (`publisher::run(shared)`) only
 //!   when `control::role::intake` is true.
@@ -39,27 +38,27 @@ use crate::execution::ids::{ControlId, EffectId, GitOid};
 use crate::hub::{Shared, Who};
 use crate::settings::registry;
 
-/// Meta key storing the publisher's monotonically increasing generation (§25.6).
+/// Meta key storing the publisher's monotonically increasing generation.
 pub const META_PUBLISHER_GEN: &str = "exec.publisher_gen";
 
-/// Meta key storing `exec.authority` as last seen by the publisher (§25.6, E13).
+/// Meta key storing `exec.authority` as last seen by the publisher (E13).
 pub const META_PUBLISHER_AUTHORITY: &str = "exec.publisher_authority";
 
-/// Meta key storing the boot time of the most recent E13 restore sweep (§25.5, r4-B1).
+/// Meta key storing the boot time of the most recent E13 restore sweep.
 pub const META_PUBLISHER_RESTORED_AT: &str = "exec.publisher_restored_at";
 
-/// Every provider call has a 60 s deadline (§25.5).
+/// Every provider call has a 60 s deadline.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default deferral delay when no `Retry-After` header is given (60 s).
 const DEFAULT_DEFER_MS: u64 = 60_000;
 
-/// Minimum continuous local-failure duration before raising publisher attention (10 min, §25.5).
+/// Minimum continuous local-failure duration before raising publisher attention (10 min).
 const LOCAL_FAIL_ATTENTION_MS: u64 = 10 * 60_000;
 
-// ---- HTTP response and Credential trait (§25.2, #24) -------------------------------------
+// ---- HTTP response and Credential trait --------------------------------------------------
 
-/// Parsed response from `gh api --include` (§25.5, M4r1-S8).
+/// Parsed response from `gh api --include`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
@@ -88,7 +87,7 @@ impl std::fmt::Display for ProviderError {
     }
 }
 
-/// The one credential interface the publisher uses (§25.2, #24).
+/// The one credential interface the publisher uses.
 /// Today: Jordan's `gh` login on the Studio ([`GhCredential`]).
 pub trait Credential: Send + Sync {
     /// Run `gh api --include` (method, path, optional JSON body) with a 60 s deadline.
@@ -110,18 +109,18 @@ pub trait Credential: Send + Sync {
         lease: Option<GitOid>,
     ) -> BoxFuture<'a, std::result::Result<(), push::PushError>>;
 
-    /// Environment for git subprocesses (injectable in tests, r1-S9).
+    /// Environment for git subprocesses (injectable in tests).
     fn git_env(&self) -> push::GitEnv {
         push::GitEnv::default()
     }
 
-    /// Pre-send V21 check: verify `gh config get http_unix_socket` is empty before any send.
+    /// Pre-send check: verify `gh config get http_unix_socket` is empty before any send.
     fn check_gh_socket<'a>(&'a self) -> BoxFuture<'a, std::result::Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
 
     /// Refresh publisher-owned `<WH_STATE>/publisher/gh` (`config.yml` + `hosts.yml`) at boot
-    /// and after an auth-expired result (V21, r5-B2).
+    /// and after an auth-expired result.
     fn refresh_gh_config(&self) -> std::result::Result<(), String> {
         Ok(())
     }
@@ -160,14 +159,14 @@ pub fn parse_http_include(raw: &str) -> std::result::Result<HttpResponse, String
     }
 }
 
-/// Production [`Credential`] backed by Jordan's `gh` login (V21, r5-B2: fixed absolute path,
+/// Production [`Credential`] backed by Jordan's `gh` login (fixed absolute path,
 /// publisher-owned `GH_CONFIG_DIR`, cleared `GH_*` and proxy env, and fail-closed
 /// `http_unix_socket` check before every `gh` call).
 #[derive(Default)]
 pub struct GhCredential {
     /// Optional absolute binary override for tests (defaults to `push::resolved_gh_bin()`).
     pub gh_override: Option<PathBuf>,
-    /// Publisher-owned `GH_CONFIG_DIR` (`<WH_STATE>/publisher/gh`, r5-B2).
+    /// Publisher-owned `GH_CONFIG_DIR` (`<WH_STATE>/publisher/gh`).
     pub gh_config_dir: Option<PathBuf>,
     /// Optional owner `gh` config dir override for tests (defaults to `$XDG_CONFIG_HOME/gh` or `$HOME/.config/gh`).
     pub owner_gh_dir: Option<PathBuf>,
@@ -177,7 +176,7 @@ pub struct GhCredential {
 
 impl GhCredential {
     pub fn new() -> Self {
-        // V21: production and unit-test builds always use fixed `gh` paths and
+        // Production and unit-test builds always use fixed `gh` paths and
         // the publisher's own `GH_CONFIG_DIR`, whatever `WH_GH` says. Only
         // `faults` e2e builds honor an absolute `WH_GH` stand-in path.
         #[cfg(feature = "faults")]
@@ -195,7 +194,7 @@ impl GhCredential {
         }
     }
 
-    /// Spawn `gh` directly with V21's cleared env and publisher-owned `GH_CONFIG_DIR`.
+    /// Spawn `gh` directly with the cleared env and publisher-owned `GH_CONFIG_DIR`.
     async fn run_gh_raw(&self, args: &[&str], stdin: Option<String>) -> std::result::Result<(bool, String, String), ProviderError> {
         #[cfg(test)]
         if self.gh_override.is_none() {
@@ -210,7 +209,7 @@ impl GhCredential {
         let mut cmd = Command::new(&bin);
         cmd.args(args);
 
-        // V21: strip all inherited GH_* and HTTP(S)_PROXY / ALL_PROXY / NO_PROXY variables
+        // Strip all inherited GH_* and HTTP(S)_PROXY / ALL_PROXY / NO_PROXY variables
         // before setting only what the publisher controls.
         for (k, _) in std::env::vars_os() {
             let up = k.to_string_lossy().to_ascii_uppercase();
@@ -247,7 +246,7 @@ impl GhCredential {
         Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
     }
 
-    /// Defense-in-depth V21 check (r5-B2, r5-N2): verify both top-level and `github.com`
+    /// Defense-in-depth check: verify both top-level and `github.com`
     /// `http_unix_socket` are empty before EVERY `gh` call, failing closed on any non-zero exit.
     async fn check_gh_socket_inner(&self) -> std::result::Result<(), ProviderError> {
         for args in [&["config", "get", "http_unix_socket"][..], &["config", "get", "-h", "github.com", "http_unix_socket"][..]] {
@@ -336,7 +335,7 @@ impl Credential for GhCredential {
     }
 }
 
-// ---- Publisher-level attention items (for M4-G, §25.5, §25.6) ----------------------------
+// ---- Publisher-level attention items -----------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -380,7 +379,7 @@ fn clear_alerts(control_id: ControlId) {
     local_fail_since().lock().unwrap_or_else(|e| e.into_inner()).remove(&control_id);
 }
 
-// ---- Boot readiness gate (M4-B note N1, r1-N1) ------------------------------------------
+// ---- Boot readiness gate ----------------------------------------------------------------
 
 fn required_boots() -> &'static Mutex<HashSet<ControlId>> {
     static R: OnceLock<Mutex<HashSet<ControlId>>> = OnceLock::new();
@@ -399,7 +398,7 @@ fn boot_notify() -> &'static Arc<tokio::sync::Notify> {
 
 /// Mark this hub's control plane as managed by the publisher supervisor: while
 /// `role::intake` is true and the publisher has not finished booting,
-/// controllers cannot propose effects (M4-B note N1, r1-N1).
+/// controllers cannot propose effects.
 pub fn require_boot(shared: &Shared) {
     let cid = {
         let core = shared.lock();
@@ -476,12 +475,12 @@ pub fn attention_for(control_id: ControlId) -> Vec<PublisherAlert> {
 }
 
 /// Active publisher-level attention items (sign-in expired, rate limited,
-/// persistent local failure), read by M4-G for Attention / `wh doctor`.
+/// persistent local failure), read for Attention / `wh doctor`.
 pub fn attention() -> Vec<PublisherAlert> {
     alerts_store().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
 }
 
-// ---- Active send tasks across generations (M4r1-S9) --------------------------------------
+// ---- Active send tasks across generations ------------------------------------------------
 
 struct ActiveTask {
     control_id: ControlId,
@@ -511,7 +510,7 @@ fn track_send_task(control_id: ControlId, generation: u64, abort: tokio::task::A
 
 /// Register a send task owned by `(control_id, generation)` so a newer
 /// generation of that control plane aborts and joins it before running its
-/// boot sweep (M4r1-S9).
+/// boot sweep.
 pub fn register_send_task(control_id: ControlId, generation: u64, handle: tokio::task::JoinHandle<()>) {
     let (tx, rx) = tokio::sync::watch::channel(false);
     let inner_abort = handle.abort_handle();
@@ -523,7 +522,7 @@ pub fn register_send_task(control_id: ControlId, generation: u64, handle: tokio:
 }
 
 /// Abort and join every active send task belonging to `control_id` with
-/// generation `< current_gen` (M4r1-S9: called before the boot sweep, off the
+/// generation `< current_gen` (called before the boot sweep, off the
 /// hub lock).
 pub async fn abort_and_join_older(control_id: ControlId, current_gen: u64) -> usize {
     let older: Vec<tokio::sync::watch::Receiver<bool>> = {
@@ -548,7 +547,7 @@ pub async fn abort_and_join_older(control_id: ControlId, current_gen: u64) -> us
     count
 }
 
-// ---- Failed lookup counter (1, 2, 5, 10, 30 min backoff, §25.4) --------------------------
+// ---- Failed lookup counter (1, 2, 5, 10, 30 min backoff) ---------------------------------
 
 fn failed_lookups() -> &'static Mutex<HashMap<EffectId, u32>> {
     static F: OnceLock<Mutex<HashMap<EffectId, u32>>> = OnceLock::new();
@@ -566,7 +565,7 @@ fn reset_failed_lookup(id: EffectId) {
     failed_lookups().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
-// ---- In-process monotonic timestamps for absence waits (r4-nits) -------------------------
+// ---- In-process monotonic timestamps for absence waits -----------------------------------
 
 type MonoSendMap = Mutex<HashMap<(ControlId, EffectId, String), u64>>;
 type MonoRestoreMap = Mutex<HashMap<(ControlId, String), u64>>;
@@ -618,7 +617,7 @@ fn lookup_mono_start(control_id: ControlId, effect_id: EffectId, eff_sent_at: &s
     }
 }
 
-// ---- Status classification (§25.5 table) -------------------------------------------------
+// ---- Status classification ---------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SendVerdict {
@@ -649,7 +648,7 @@ fn compact_detail(s: &str) -> String {
     if trimmed.chars().count() > 400 { format!("{clean}...") } else { clean }
 }
 
-/// Classify an HTTP response from a GitHub write against §25.5's status table.
+/// Classify an HTTP response from a GitHub write against the status table.
 pub fn classify_http(kind: EffectKind, payload: &Payload, resp: &HttpResponse) -> SendVerdict {
     let s = resp.status;
     if (200..300).contains(&s) {
@@ -753,7 +752,7 @@ fn parse_write_receipt(kind: EffectKind, payload: &Payload, body: &str) -> std::
 
 // ---- The Publisher -----------------------------------------------------------------------
 
-/// Snapshot of a row's CAS columns captured before an off-lock lookup (r2-S-1).
+/// Snapshot of a row's CAS columns captured before an off-lock lookup.
 #[derive(Clone, Debug)]
 struct RowStamp {
     effect_id: EffectId,
@@ -773,14 +772,14 @@ impl RowStamp {
     }
 }
 
-/// The control plane's single credentialed publisher (§25.2, §25.5, §25.6, §31 V20).
+/// The control plane's single credentialed publisher.
 #[derive(Clone)]
 pub struct Publisher {
     shared: Shared,
     cred: Arc<dyn Credential>,
     control_id: ControlId,
     generation: u64,
-    /// State root whose `publisher/<owner>/<name>.git` holds the publisher's own bare clones (V20).
+    /// State root whose `publisher/<owner>/<name>.git` holds the publisher's own bare clones.
     state_dir: PathBuf,
     /// Optional kill-switch override for tests (`None` reads `execution.publisher` from settings).
     kill_switch_override: Option<Arc<AtomicBool>>,
@@ -791,7 +790,7 @@ pub struct Publisher {
 impl Publisher {
     /// Start a new publisher generation:
     /// 1. Raise `exec.publisher_gen` in `meta`.
-    /// 2. Abort and join every active send task of any older generation (M4r1-S9).
+    /// 2. Abort and join every active send task of any older generation.
     /// 3. Run the boot sweep (E13 restore check, then E8 `publisher_restarted`).
     /// 4. Clean up leftover `refs/wh/publish/*` refs in the publisher's own bare clones.
     /// 5. Re-drive every unhandled settled effect's durable hook (`hooks::drive_unhandled`).
@@ -808,7 +807,7 @@ impl Publisher {
         kill_switch_override: Option<Arc<AtomicBool>>,
         hook_registry: Option<Arc<hooks::Registry>>,
     ) -> Result<Self> {
-        // 0. Resolve fixed absolute `git` and `gh` paths once at boot (V21, never via PATH).
+        // 0. Resolve fixed absolute `git` and `gh` paths once at boot (never via PATH).
         push::init_fixed_bins();
 
         // 1. Allocate the next publisher generation for this control plane.
@@ -820,7 +819,7 @@ impl Publisher {
             (cid, next)
         };
 
-        // 2. Abort and join every send task from older generations of this control plane before the boot sweep (M4r1-S9).
+        // 2. Abort and join every send task from older generations of this control plane before the boot sweep.
         let joined = abort_and_join_older(control_id, generation).await;
         if joined > 0 {
             say!("publisher: generation {generation} aborted and joined {joined} older send task(s)");
@@ -844,19 +843,19 @@ impl Publisher {
         let state_dir = state_dir.unwrap_or_else(crate::paths::state_dir);
         let pub_inst = Publisher { shared, cred, control_id, generation, state_dir, kill_switch_override, hook_registry };
 
-        // 3b. Refresh publisher-owned `<state_dir>/publisher/gh` config & hosts.yml at boot (V21, r5-B2).
+        // 3b. Refresh publisher-owned `<state_dir>/publisher/gh` config & hosts.yml at boot.
         if let Err(why) = pub_inst.cred.refresh_gh_config() {
             say!("publisher: failed to prepare gh config dir at boot: {why}");
         }
 
-        // 4. Clean up any leftover `refs/wh/publish/*` refs in the publisher's own bare clones (V20, r5-N5).
+        // 4. Clean up any leftover `refs/wh/publish/*` refs in the publisher's own bare clones.
         let (_, dir_alerts) = push::cleanup_all_publisher_refs(&pub_inst.state_dir).await;
         if let Some(first_alert) = dir_alerts.first() {
             let at = pub_inst.shared.lock().clock.wall();
             raise_alert(pub_inst.control_id, AlertKind::LocalFailure, first_alert.clone(), &at);
         }
 
-        // 5. Re-drive durable hooks for any settled effect missing `handled_at` (M4r1-S1).
+        // 5. Re-drive durable hooks for any settled effect missing `handled_at`.
         if let Err(e) = pub_inst.drive_unhandled_hooks().await {
             say!("publisher: boot hook redrive failed: {e:#}");
         }
@@ -902,7 +901,7 @@ impl Publisher {
         }
     }
 
-    /// Path to the publisher's own bare clone for `repo` (V20).
+    /// Path to the publisher's own bare clone for `repo`.
     /// Never reads worker or review/build checkouts.
     fn repo_clone_dir(&self, repo: &str) -> Option<PathBuf> {
         push::bare_clone_path(&self.state_dir, repo).ok()
@@ -927,7 +926,7 @@ impl Publisher {
         // 1. Durable hooks.
         let _ = self.drive_unhandled_hooks().await;
 
-        // 2. Unknown lookups (always run, even when kill switch is `hold`, §25.6).
+        // 2. Unknown lookups (always run, even when kill switch is `hold`).
         let unknown_rows = self.eligible_unknown()?;
         for row in unknown_rows {
             if !self.is_current_gen_now()? {
@@ -944,7 +943,7 @@ impl Publisher {
         }
         self.cascade_orphaned_children()?;
 
-        // 4. Authorized sends (only when kill switch is `on`, §25.6).
+        // 4. Authorized sends (only when kill switch is `on`).
         if !self.publisher_on() || !self.is_current_gen_now()? {
             return Ok(stepped);
         }
@@ -955,7 +954,7 @@ impl Publisher {
         }
 
         // Different repos run in parallel; each task is registered under `self.generation`
-        // so a supervisor restart aborts and joins every older-generation send task (M4r1-S9).
+        // so a supervisor restart aborts and joins every older-generation send task.
         let mut handles = Vec::with_capacity(to_send.len());
         for row in to_send {
             let eid = row.effect_id;
@@ -1078,7 +1077,7 @@ impl Publisher {
         Ok(())
     }
 
-    /// Pick the oldest eligible `Authorized` effect per repo (§25.5, M4r1-S19):
+    /// Pick the oldest eligible `Authorized` effect per repo:
     /// skips repos with a `Sending` effect, held dockets, unconfirmed parents, and `next_at > now`.
     fn eligible_authorized_per_repo(&self) -> Result<Vec<EffectRow>> {
         let core = self.shared.lock();
@@ -1097,11 +1096,11 @@ impl Publisher {
             if row.next_at.as_deref().is_some_and(|t| t > now.as_str()) {
                 continue;
             }
-            // Docket hold check (§25.4 E5, §25.6).
+            // Docket hold check (E5).
             if core.store.state(&row.docket)?.is_some_and(|st| st.hold.is_some()) {
                 continue;
             }
-            // Parent must be Confirmed (§25.4 E5, §25.5).
+            // Parent must be Confirmed (E5).
             if let Some(pid) = row.parent {
                 let pstate: Option<String> = c.query_row("SELECT state FROM exec_effects WHERE effect_id = ?1", [pid.hex()], |r| r.get(0)).optional()?;
                 if pstate.as_deref() != Some("confirmed") {
@@ -1114,7 +1113,7 @@ impl Publisher {
         Ok(chosen)
     }
 
-    /// Resolve `ParentRef` for a `ReviewersRequest` from its Confirmed parent's receipt (r2-N2b).
+    /// Resolve `ParentRef` for a `ReviewersRequest` from its Confirmed parent's receipt.
     fn resolve_pr_number(&self, row: &EffectRow, payload: &Payload) -> Result<Option<u64>> {
         let Payload::ReviewersRequest { pr, .. } = payload else { return Ok(None) };
         match pr {
@@ -1135,12 +1134,12 @@ impl Publisher {
         }
     }
 
-    /// Compute the effective `sent_at` for absence proof (§25.5, r4-B1, r5-S1):
+    /// Compute the effective `sent_at` for absence proof:
     /// `max(row.sent_at, exec.publisher_restored_at)` whenever `restored_at` is
     /// within `ABSENCE_AFTER_MS + ABSENCE_GAP_MS` of the preflight. Inside one
     /// boot (when a monotonic timestamp is recorded for `restored_at`), window
     /// membership uses the monotonic clock so a forward wall-clock step cannot
-    /// drop a re-proposed row out of the window (r5-S1).
+    /// drop a re-proposed row out of the window.
     fn effective_sent_at(&self, row: &EffectRow, started_at: &str, mono_now: u64) -> Result<Option<String>> {
         let restored_at = {
             let core = self.shared.lock();
@@ -1174,7 +1173,7 @@ impl Publisher {
     }
 
     /// Remaining monotonic wait (ms) before `ABSENCE_AFTER_MS` has elapsed inside this
-    /// process boot (r4-nits). Prevents a forward wall-clock step from shortening the wait
+    /// process boot. Prevents a forward wall-clock step from shortening the wait
     /// inside one boot, while keeping the wall clock across boots (when no in-process
     /// monotonic record exists).
     fn mono_wait_remaining_ms(&self, row: &EffectRow, eff_sent_at: Option<&str>, mono_now: u64) -> Option<u64> {
@@ -1188,7 +1187,7 @@ impl Publisher {
     }
 
     /// Remaining monotonic wait (ms) for the 60 s gap (`ABSENCE_GAP_MS`) between two
-    /// `Absent` reads inside this process boot (r5-S1).
+    /// `Absent` reads inside this process boot.
     fn mono_gap_remaining_ms(&self, row: &EffectRow, mono_now: u64) -> Option<u64> {
         if !lookup::needs_two_reads(row.kind) {
             return None;
@@ -1211,7 +1210,7 @@ impl Publisher {
         };
         let eff_sent_at = self.effective_sent_at(&row, &started_at, mono_started)?;
         // Whenever `effective_sent_at` is set (after E5, after E13 restore, or inside the
-        // post-restore window, r1-S10, r2-N-B1, r4-B1) and kind != ReviewersRequest, defer
+        // post-restore window) and kind != ReviewersRequest, defer
         // the lookup until `effective_sent_at + 2 min` on BOTH wall clock and in-boot monotonic clock.
         if row.kind != EffectKind::ReviewersRequest
             && let Some(ref sent) = eff_sent_at
@@ -1299,7 +1298,7 @@ impl Publisher {
                         Ok(false)
                     }
                     lookup::AbsenceVerdict::RecordFirstAbsent { absent_at, next_at } => {
-                        // Every write of `absent_at` raises `revision` (r1-S4) and is fenced (r2-S-1).
+                        // Every write of `absent_at` raises `revision` and is fenced.
                         if self.record_first_absent_fenced(&stamp, &absent_at, &next_at, &now)? {
                             record_mono_absent(self.control_id, row.effect_id, &absent_at, mono_started);
                             effects::notify(row.effect_id);
@@ -1310,7 +1309,7 @@ impl Publisher {
                     lookup::AbsenceVerdict::Proved => {
                         match outcome.precondition {
                             Err(why) => {
-                                // E11: Unknown -> Invalidated (fenced + CAS, r2-S-1).
+                                // E11: Unknown -> Invalidated (fenced + CAS).
                                 let view = self.commit_e11(&stamp, why, &now)?;
                                 if let Some(v) = view {
                                     effects::notify(row.effect_id);
@@ -1321,14 +1320,14 @@ impl Publisher {
                             }
                             Ok(()) => {
                                 if row.sends >= MAX_SENDS {
-                                    // At MAX_SENDS: record `absence_proved_at` (fenced + CAS, r2-S-1).
+                                    // At MAX_SENDS: record `absence_proved_at` (fenced + CAS).
                                     if self.record_absence_proved_fenced(&stamp, &now)? {
                                         effects::notify(row.effect_id);
                                         return Ok(true);
                                     }
                                     Ok(false)
                                 } else {
-                                    // E10 (basis set -> Authorized) or E10p (basis none -> Proposed), fenced + CAS (r2-S-1).
+                                    // E10 (basis set -> Authorized) or E10p (basis none -> Proposed), fenced + CAS.
                                     let changed = self.commit_e10_or_e10p(&stamp, &now)?;
                                     if changed {
                                         effects::notify(row.effect_id);
@@ -1372,7 +1371,7 @@ impl Publisher {
 
         let clone_dir = self.repo_clone_dir(&row.repo);
 
-        // 1. Preflight lookup off the hub lock (§25.5).
+        // 1. Preflight lookup off the hub lock.
         let outcome = lookup::check(&*self.cred, &payload, &row.op_key, row.sends == 0, resolved_pr, clone_dir.as_deref()).await;
         if !self.is_current_gen_now()? {
             return Ok(false);
@@ -1444,7 +1443,7 @@ impl Publisher {
             return Ok(false);
         }
 
-        // For Push: verify and fetch the bundle into the publisher's own bare clone BEFORE E5 (§25.5, V20).
+        // For Push: verify and fetch the bundle into the publisher's own bare clone BEFORE E5.
         let mut prepared_push_ref: Option<(PathBuf, String)> = None;
         if let Payload::Push { ref repo, ref new, ref bundle, ref lease, rewrite, .. } = payload {
             let Some(dir) = clone_dir.clone() else {
@@ -1526,7 +1525,7 @@ impl Publisher {
             None
         };
 
-        // V21 pre-send check: refuse to send if `gh config get http_unix_socket` is non-empty.
+        // Pre-send check: refuse to send if `gh config get http_unix_socket` is non-empty.
         if let Err(why) = self.cred.check_gh_socket().await {
             if let Some((dir, lref)) = prepared_push_ref {
                 push::cleanup_publish_ref(&dir, &lref).await;
@@ -1543,7 +1542,7 @@ impl Publisher {
             return Ok(false);
         }
 
-        // 2. Commit E5 (Authorized -> Sending) BEFORE the request leaves (§25.4).
+        // 2. Commit E5 (Authorized -> Sending) BEFORE the request leaves.
         let (sent_at, sent_mono) = {
             let core = self.shared.lock();
             (core.clock.wall(), core.clock.mono_ms())
@@ -1557,7 +1556,7 @@ impl Publisher {
         record_mono_send(self.control_id, row.effect_id, &sent_at, sent_mono);
         effects::notify(row.effect_id);
 
-        // Kill point 1 (§29.4): E5 committed, request not sent yet.
+        // Kill point 1: E5 committed, request not sent yet.
         crate::fault::point("publisher.sending");
 
         // 3. Execute the provider write off the hub lock.
@@ -1568,10 +1567,10 @@ impl Publisher {
             push::prune_unreferenced(&dir).await;
         }
 
-        // Kill point 2 (§29.4): provider answered, E6/E7/E7d/E8 not committed yet.
+        // Kill point 2: provider answered, E6/E7/E7d/E8 not committed yet.
         crate::fault::point("publisher.sent");
 
-        // 4. Handle 422 "A pull request already exists" by looking up at once (M4r1-B6).
+        // 4. Handle 422 "A pull request already exists" by looking up at once.
         let verdict = match verdict {
             SendVerdict::AlreadyExists => {
                 if let Payload::PrCreate { ref repo, ref branch, ref head, .. } = payload {
@@ -1588,14 +1587,14 @@ impl Publisher {
             other => other,
         };
 
-        // 5. Commit E6 / E7 / E7d / E8 guarded by `row.publisher == Some(self.gen)` (M4r1-S9).
+        // 5. Commit E6 / E7 / E7d / E8 guarded by `row.publisher == Some(self.gen)`.
         let done_at = self.shared.lock().clock.wall();
         match verdict {
             SendVerdict::Confirmed(receipt) => {
                 clear_alerts(self.control_id);
                 if let Some(v) = self.commit_e6(row.effect_id, receipt, &done_at)? {
                     effects::notify(row.effect_id);
-                    // Kill point 3 (§29.4): E6 committed, durable hook not run yet.
+                    // Kill point 3: E6 committed, durable hook not run yet.
                     crate::fault::point("publisher.confirmed");
                     let _ = self.drive_one_hook(&v).await;
                     return Ok(true);
@@ -1708,7 +1707,7 @@ impl Publisher {
     // ---- Transactional commits for publisher edges (E5, E5c, E5i, E6, E7, E7d, E8, E9, E10, E10p, E11) ----
 
     /// Check inside a write transaction that `exec.publisher_gen` in `meta` still
-    /// matches this publisher's generation (r1-S4, r2-S-1).
+    /// matches this publisher's generation.
     fn is_current_gen(&self, c: &rusqlite::Connection) -> Result<bool> {
         let meta_gen: Option<u64> = c.query_row("SELECT v FROM meta WHERE k = ?1", [META_PUBLISHER_GEN], |r| r.get::<_, String>(0)).optional()?.and_then(|s| s.parse().ok());
         Ok(meta_gen == Some(self.generation))
@@ -1879,7 +1878,7 @@ impl Publisher {
         Ok(view)
     }
 
-    /// E6: Sending -> Confirmed (guarded by `meta.exec.publisher_gen` and `row.publisher == Some(self.gen)`, M4r1-S9, r1-S4).
+    /// E6: Sending -> Confirmed (guarded by `meta.exec.publisher_gen` and `row.publisher == Some(self.gen)`).
     pub(crate) fn commit_e6(&self, id: EffectId, receipt: ProviderReceipt, at: &str) -> Result<Option<crate::execution::effect::EffectView>> {
         let mut core = self.shared.lock();
         let (view, _) = core.commit(&[Who::Hub], |tx, s| {
@@ -1910,7 +1909,7 @@ impl Publisher {
         Ok(view)
     }
 
-    /// E7: Sending -> Failed (`provider_refused`, guarded by `meta.exec.publisher_gen` and `self.gen`, M4r1-S9, r1-S4).
+    /// E7: Sending -> Failed (`provider_refused`, guarded by `meta.exec.publisher_gen` and `self.gen`).
     pub(crate) fn commit_e7(&self, id: EffectId, detail: &str, at: &str) -> Result<Option<crate::execution::effect::EffectView>> {
         let mut core = self.shared.lock();
         let (view, _) = core.commit(&[Who::Hub], |tx, s| {
@@ -1941,7 +1940,7 @@ impl Publisher {
         Ok(view)
     }
 
-    /// E7d: Sending -> Authorized (`sends - 1`: deferrals don't count, M4r1-S8; guarded by `meta.exec.publisher_gen` and `self.gen`, r1-S4).
+    /// E7d: Sending -> Authorized (`sends - 1`: deferrals don't count, guarded by `meta.exec.publisher_gen` and `self.gen`).
     pub(crate) fn commit_e7d(&self, id: EffectId, next_at: &str, detail: &str, at: &str) -> Result<bool> {
         let mut core = self.shared.lock();
         let (ok, _) = core.commit(&[Who::Hub], |tx, _s| {
@@ -1964,7 +1963,7 @@ impl Publisher {
         Ok(ok)
     }
 
-    /// E8 (Lost): Sending -> Unknown (`lookup_needed`, guarded by `meta.exec.publisher_gen` and `self.gen`, r1-S4).
+    /// E8 (Lost): Sending -> Unknown (`lookup_needed`, guarded by `meta.exec.publisher_gen` and `self.gen`).
     pub(crate) fn commit_e8_lost(&self, id: EffectId, detail: &str, next_at: &str, at: &str) -> Result<bool> {
         let mut core = self.shared.lock();
         let (ok, _) = core.commit(&[Who::Hub], |tx, s| {
@@ -1993,7 +1992,7 @@ impl Publisher {
         Ok(ok)
     }
 
-    /// E9: Unknown -> Confirmed (fenced on current gen, resolves children in the same transaction, r1-S5, r2-S-1).
+    /// E9: Unknown -> Confirmed (fenced on current gen, resolves children in the same transaction).
     fn commit_e9(&self, id: EffectId, receipt: ProviderReceipt, at: &str) -> Result<Option<crate::execution::effect::EffectView>> {
         let mut core = self.shared.lock();
         let (view, _) = core.commit(&[Who::Hub], |tx, s| {
@@ -2029,7 +2028,7 @@ impl Publisher {
     }
 
     /// E10 (basis set -> Authorized) or E10p (basis none -> Proposed), fenced on current gen
-    /// and CAS-checked against `stamp` (`sends`, `sent_at`, `revision`, r2-S-1).
+    /// and CAS-checked against `stamp` (`sends`, `sent_at`, `revision`).
     /// Clears `reason` (or sets `'restored'` for E10p), `absent_at`, `absence_proved_at`, and `sent_at`
     /// (so the next send's preflight runs immediately after proved absence).
     fn commit_e10_or_e10p(&self, stamp: &RowStamp, at: &str) -> Result<bool> {
@@ -2059,7 +2058,7 @@ impl Publisher {
         Ok(ok)
     }
 
-    /// E11: Unknown -> Invalidated (proved absent and precondition broken, fenced + CAS, r2-S-1).
+    /// E11: Unknown -> Invalidated (proved absent and precondition broken, fenced + CAS).
     fn commit_e11(&self, stamp: &RowStamp, why: ReasonCode, at: &str) -> Result<Option<crate::execution::effect::EffectView>> {
         let id = stamp.effect_id;
         let mut core = self.shared.lock();
@@ -2099,7 +2098,7 @@ impl Publisher {
     }
 }
 
-/// Boot sweep transaction (§25.6):
+/// Boot sweep transaction:
 /// - E13: if `exec.authority` differs from `exec.publisher_authority`, move every
 ///   `Authorized` and `Sending` row to `Unknown` (`restored`), leaving `Proposed` alone.
 /// - E8 (`restarted`): move every remaining `Sending` row to `Unknown` (`publisher_restarted`).
@@ -2114,7 +2113,7 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
         tx.conn().query_row("SELECT EXISTS(SELECT 1 FROM exec_effects WHERE state IN ('proposed', 'authorized', 'sending', 'unknown'))", [], |r| r.get(0))?;
     // E13 triggers when `exec.authority` differs from `exec.publisher_authority`, OR when
     // `exec.publisher_authority` is missing and either `exec.authority > 1` (pre-M4-upgrade
-    // backup restored, r5-S2) or any non-terminal row exists (r4-B1b).
+    // backup restored) or any non-terminal row exists.
     let is_restore = match prev_authority {
         Some(prev) => prev != authority,
         None => authority > 1 || has_non_terminal,
@@ -2124,15 +2123,15 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
 
     if is_restore {
         // Persist the restore timestamp so rows re-proposed after a restore (missing from
-        // the restored ledger) also require the full 2 min + two-read proof (r4-B1).
+        // the restored ledger) also require the full 2 min + two-read proof.
         tx.conn().execute("INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2", params![META_PUBLISHER_RESTORED_AT, at])?;
 
         // Rows created strictly after the last `exec.authority` bump were proposed after the
-        // restore and are not marked `restored` by E13 (r5-N1), though they still observe
+        // restore and are not marked `restored` by E13, though they still observe
         // `exec.publisher_restored_at` on preflight.
         let created_after_bump = |created_at: &str| authority_at.as_deref().is_some_and(|bump| created_at > bump);
 
-        // E13 (M4r1-B1, r1-S10, r2-N-B1):
+        // E13:
         // - Authorized and Sending rows move to Unknown (`restored`) with sent_at = boot time
         //   and absent_at / absence_proved_at cleared.
         // - Proposed and Unknown rows keep their state, but ALSO reset sent_at = boot time and
@@ -2195,10 +2194,10 @@ fn boot_sweep_tx(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, 
     Ok((moved, is_restore))
 }
 
-/// The supervised publisher loop spawned by `wh serve` (M4-G's boot line, §25.2, §25.6).
+/// The supervised publisher loop spawned by `wh serve`.
 /// Runs only when `control::role::intake` is true (this hub is its own control plane).
 /// Retries a failed boot with exponential backoff while raising an attention item,
-/// and re-boots if `execution.control` toggles at runtime (r1-N1).
+/// and re-boots if `execution.control` toggles at runtime.
 pub async fn run(shared: Shared) {
     let step_ms: u64 = std::env::var("WH_LOOP_STEP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000).max(50);
     let boot_shared = shared.clone();

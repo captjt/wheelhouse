@@ -27,7 +27,7 @@ import { LargeTitle } from "./mobile";
 import { newCommandId, runHref, type EffectAction, type EffectView } from "./runs";
 import { Modal, useToast } from "./ui";
 
-// Outward effects ledger views (docs/fleet-v2.md §25, §28.4, M4-H):
+// Outward effects ledger views:
 // standalone Effects list, per-docket Effects panel, and EffectDetail modal
 // with lookups, Unknown/Failed plain guidance, and owner commands.
 
@@ -187,7 +187,7 @@ function EffectRow({ e, showDocket, onOpen }: { e: EffectView; showDocket: boole
   );
 }
 
-/** Full Effect detail modal: Unknown/Failed guidance, facts, lookups, and owner commands (§25.4, §25.9, §28.4). */
+/** Full Effect detail modal: Unknown/Failed guidance, facts, lookups, and owner commands. */
 export function EffectDetail({
   id,
   initialAction,

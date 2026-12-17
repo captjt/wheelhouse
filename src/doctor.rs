@@ -209,7 +209,7 @@ pub fn run() -> Result<()> {
     finish(r)
 }
 
-/// Fleet v2's checks (docs/fleet-v2.md §23.3), as the hub reads them
+/// Fleet v2's checks, as the hub reads them
 /// (`GET /api/v1/doctor`, no hub lock): each line `ok`, `note`, `warn` or
 /// `bad`, with its fix. A hub older than M3 has none to give.
 fn fleet(r: &mut Report) {
@@ -318,7 +318,7 @@ fn store_files(r: &mut Report) {
     }
 }
 
-/// V2 (docs/fleet-v2.md §6.2): run entries a docket's pen took away
+/// Run entries a docket's pen took away
 /// wait in `exec_record_outbox` until it's back, and are never dropped.
 /// Each docket's are listed, with how many and how long, read straight
 /// from the store (read only, as the hub's own readers do), so they show
@@ -442,7 +442,7 @@ fn memory(r: &mut Report) {
 mod tests {
     use super::*;
 
-    /// V2 (pen-away.json's `never_returns`): a docket's queued run entries
+    /// pen-away.json's `never_returns`: a docket's queued run entries
     /// are listed by docket, with how many and how old.
     #[test]
     fn run_entries_waiting_for_a_pen_are_listed_by_docket_and_age() {
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!((lines[1].1.as_str(), lines[1].2.starts_with("3 days old")), ("D-9: 1 run entry waits for its pen, queued 2026-12-09T23:40:05.010Z", true));
     }
 
-    /// §23.3: each fleet check is a doctor line, its level and fix kept,
+    /// Each fleet check is a doctor line, its level and fix kept,
     /// shown under a short name.
     #[test]
     fn fleet_checks_are_doctor_lines() {
@@ -485,7 +485,7 @@ mod tests {
         assert_eq!(lines[1].3.as_deref(), Some("wake it, or wh workers drain mbp"));
     }
 
-    /// Review r1 Nit 7: a non-ok check with no fix keeps its level and
+    /// A non-ok check with no fix keeps its level and
     /// increments warn/bad rather than falling through to ok.
     #[test]
     fn a_non_ok_fleet_check_without_a_fix_is_not_ok() {
@@ -500,7 +500,7 @@ mod tests {
         assert_eq!((r.warn, r.bad), (1, 1));
     }
 
-    /// The list reads the store as M1-B's queue keeps it.
+    /// The list reads the store as the record outbox keeps it.
     #[test]
     fn the_list_comes_from_the_queue() {
         let core = crate::hub::test_core();

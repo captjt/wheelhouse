@@ -144,7 +144,7 @@ pub(crate) fn apply_for_test(shared: &Shared, o: &rules::Obs, intake: bool) -> R
 fn apply(shared: &Shared, o: &rules::Obs, intake_override: Option<bool>) -> Result<()> {
     let key = format!("{}#{}", o.repo, o.pr);
     let mut core = shared.lock();
-    // V22 (r3-3): read `role::intake` under the hub lock in the same critical
+    // Read `role::intake` under the hub lock in the same critical
     // section as saving a new PR or new round so a concurrent `execution.control`
     // change cannot fall between them.
     let intake = intake_override.unwrap_or_else(|| crate::control::role::intake(&core));
@@ -152,8 +152,8 @@ fn apply(shared: &Shared, o: &rules::Obs, intake_override: Option<bool>) -> Resu
     let (after, events) = rules::decide(before.clone(), o, &crate::time::now());
     let Some(mut after) = after else { return Ok(()) };
     let starting_new_round = before.as_ref().is_none_or(|b| b.finished() || matches!(b.state.as_str(), "posted" | "unrequested")) && after.state == "queued";
-    // §25.1: on a linked hub (`execution.control` set), never take new PRs or
-    // start a new round for a finished/posted PR; already-in-flight rounds keep advancing (D3).
+    // On a linked hub (`execution.control` set), never take new PRs or
+    // start a new round for a finished/posted PR; already-in-flight rounds keep advancing.
     if !intake && (before.is_none() || starting_new_round) {
         return Ok(());
     }

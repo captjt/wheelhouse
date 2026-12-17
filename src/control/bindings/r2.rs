@@ -1,5 +1,5 @@
-//! Review round 1's findings on the approval path, through a real worker
-//! on fake-rex (M2-A's two-hub harness), one test each: the TTL is checked
+//! Regressions on the approval path, through a real worker
+//! on fake-rex (the two-hub harness), one test each: the TTL is checked
 //! again right before the key; the keys come from the matched prompt's own
 //! agent; a second tap after an uncertain answer is told the key may not
 //! have gone in; a nonce is one control plane's, never another's; and
@@ -50,7 +50,7 @@ async fn r2_the_ttl_is_checked_again_right_before_the_key() {
     assert_eq!(keys(&b, &block).len(), base, "no key past its ttl");
 }
 
-/// Nit 8: the keys are the matched prompt's own agent's. The pane's first
+/// The keys are the matched prompt's own agent's. The pane's first
 /// record says Claude Code; the prompt is Codex's: nothing is pressed.
 #[tokio::test]
 async fn r2_the_keys_are_the_matched_prompts_own_agents() {
@@ -99,7 +99,7 @@ async fn r2_a_second_tap_after_an_uncertain_answer_is_told_so() {
     assert_eq!(approvals, 0, "an uncertain answer, and a refused one, write no approval");
 }
 
-/// Nit 5: another control plane naming this one's nonce or delivery ID gets
+/// Another control plane naming this one's nonce or delivery ID gets
 /// its own disposition there (stale: the binding isn't its), never this
 /// control plane's first one.
 #[tokio::test]
@@ -130,7 +130,7 @@ async fn r2_a_nonce_is_one_control_planes_never_anothers() {
     assert!(matches!(b.w.answer(pin.control, &replay).await, DeliveryDisposition::Duplicate { .. }), "its own control plane's replay: its first word");
 }
 
-/// Nit 11: a delivery the worker journaled and never settled (it restarted
+/// A delivery the worker journaled and never settled (it restarted
 /// while typing) is reported uncertain at its next boot, so the control
 /// plane's row settles.
 #[tokio::test]

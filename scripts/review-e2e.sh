@@ -367,7 +367,7 @@ JSON
 fi
 
 # ==============================================================================
-# Legacy path on Herdr (preserved unchanged for D8)
+# Legacy path on Herdr (preserved unchanged)
 # ==============================================================================
 wt1="$t/review/worktrees/acme/api/pr-45"
 wt2="$t/review/worktrees/acme/api/pr-45-claude-2"

@@ -1,4 +1,4 @@
-// Writable workspace lineage helpers and owner API commands (docs/fleet-v2.md §26.5, §28.4).
+// Writable workspace lineage helpers and owner API commands.
 // Pure logic except the command senders which take a `Fetcher`, so `node --test` runs it all.
 
 import {
@@ -78,7 +78,7 @@ export function isNonIgnoredExclusion(ex: Pick<Excluded, "why">): boolean {
   return ex.why !== "ignored";
 }
 
-/** Human description of a lost attempt, naming both the attempt and whose it was (§26.5, M4-H brief). */
+/** Human description of a lost attempt, naming both the attempt and whose it was. */
 export type LostAttemptInfo = {
   attempt: AttemptRef;
   alias: string;
@@ -110,7 +110,7 @@ export function describeLostAttempt(
   };
 }
 
-/** Plain guidance for parked or moving lineages (§26.5). */
+/** Plain guidance for parked or moving lineages. */
 export function lineageGuidance(l: Pick<LineageView, "state" | "reason" | "label" | "worker" | "checkpoint">): { tone: "warn" | "info"; headline: string; body: string } | null {
   if (l.state === "parked") {
     const canRevive = !!l.worker;
@@ -146,7 +146,7 @@ export type PreviewMoveResult =
 
 /**
  * Preview moving a lineage (`POST /api/v1/lineages/{lineage}/commands` with `action: "preview_move"`).
- * Writes nothing. Omits `to` because `control/lineages.rs` places the next builder via §18 with no pin.
+ * Writes nothing. Omits `to` because `control/lineages.rs` places the next builder via the scheduler with no pin.
  */
 export async function sendPreviewMove(
   f: Fetcher,
@@ -212,7 +212,7 @@ async function sendLineageWrite(
   return { kind: "stale", message: err.message, lineage: fresh, reread };
 }
 
-/** Commit a lineage move using `expected_checkpoint` from `preview_move` (§26.5 step 3–4). */
+/** Commit a lineage move using `expected_checkpoint` from `preview_move`. */
 export function sendMoveLineage(
   f: Fetcher,
   lineage: Pick<LineageView, "lineage" | "revision">,
@@ -232,7 +232,7 @@ export function sendMoveLineage(
   return sendLineageWrite(f, lineage.lineage, body);
 }
 
-/** Restore a parked lineage from a remote Git branch tip (§26.5, §28.4). */
+/** Restore a parked lineage from a remote Git branch tip. */
 export function sendRestoreFromBranch(
   f: Fetcher,
   lineage: Pick<LineageView, "lineage" | "revision">,

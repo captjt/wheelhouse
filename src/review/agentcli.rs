@@ -309,11 +309,11 @@ pub fn env_wrapper(wt: &Path, path: &[String]) -> Vec<String> {
     v
 }
 
-/// Environment wrapper for dispatched Fleet v2 runs (§25.2, §26.2): strips
+/// Environment wrapper for dispatched Fleet v2 runs: strips
 /// credentials and blocks `git push` without baking control-plane-local PATH or
 /// worktree paths into `argv` (the worker sets its own PATH and workspace cwd).
 /// Wall environment variables applied via `Launch.env` for v2 dispatched
-/// reviewers and checkers (§25.2, §26.2): blocks git pushes and disables
+/// reviewers and checkers: blocks git pushes and disables
 /// interactive credential prompts without wrapping `argv[0]` in `env` or
 /// leaking hub-local paths.
 pub fn dispatched_env() -> std::collections::BTreeMap<String, String> {
@@ -346,7 +346,7 @@ pub fn pi_wall_source() -> &'static str {
 }
 
 /// Wall environment for a dispatched agent (`Launch.env`), adding `WH_PI_DENY`
-/// for Pi runs (§25.2, §26.2).
+/// for Pi runs.
 pub fn dispatched_env_for(agent: &str, deny: &[&str]) -> std::collections::BTreeMap<String, String> {
     let mut env = dispatched_env();
     if agent == "pi" {
@@ -365,7 +365,7 @@ pub fn dispatched_checker_env(agent: &str) -> std::collections::BTreeMap<String,
     dispatched_env_for(agent, &["wh review dismiss", "wh review post"])
 }
 
-/// Build the argv for a dispatched v2 blind reviewer (§25.2, §26.2): runs in the
+/// Build the argv for a dispatched v2 blind reviewer: runs in the
 /// worker's prepared blind workspace with `argv[0]` as the agent name and
 /// the wall applied through `Launch.env` / `Launch.unset` and CLI flags.
 pub fn dispatched_reviewer(cfg: &Config, agent: &str, extra_args: &[String], effort: Option<&str>, title: &str) -> Vec<String> {
@@ -406,7 +406,7 @@ pub fn dispatched_reviewer(cfg: &Config, agent: &str, extra_args: &[String], eff
     argv
 }
 
-/// Build the argv for a dispatched v2 fresh checker (§25.2, §26.2, §26.3): runs in its
+/// Build the argv for a dispatched v2 fresh checker: runs in its
 /// own isolated workspace reading admitted drafts from `.tmp/inputs/draft/`,
 /// with no cross-worktree access and no `wh review post` permission (the
 /// publisher posts through effects).

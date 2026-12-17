@@ -47,7 +47,7 @@ import {
 } from "./placement";
 import { PromptCard } from "./Remote";
 
-// A docket's runs (docs/fleet-v2.md §3, §9): what `wh run ls --docket` and
+// A docket's runs: what `wh run ls --docket` and
 // `wh run show` say, with the commands a run permits. The runs come from the
 // owner API and follow its `run` event: only the run it names is read again.
 
@@ -254,7 +254,7 @@ function AttemptRow({ a, current, liveState }: { a: AttemptState; current: boole
 /**
  * A run in full, as `wh run show` and `wh run why` say it, with what it
  * permits now. Re-reads `GET /api/v1/runs/{run}/placement` whenever a feed
- * change for the run arrives (§24.1, §24.2). With `action`, that command's
+ * change for the run arrives. With `action`, that command's
  * form is open from the start (the Inbox's Retry and Mark lost).
  */
 export function RunDetail({ id, action, onClose }: { id: string; action?: Action; onClose: () => void }) {
@@ -266,7 +266,7 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
   const [explanation, setExplanation] = useState<Explanation | null>(null);
   const [whyOpen, setWhyOpen] = useState(false);
   const hub = useHub();
-  // Its agent on another Mac, waiting on a permission prompt or blocked without actions (M2-D, r1-N5).
+  // Its agent on another Mac, waiting on a permission prompt or blocked without actions.
   const { asks: prompts, notices: promptNotices } = runDetailPrompts(r, hub.state?.attention ?? []);
   const producedEffects = (docketEffects ?? []).filter((e) => e.run === id);
 
@@ -280,7 +280,7 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
     setWhyOpen(false);
   }, [id]);
 
-  // Re-read GET /api/v1/runs/{run}/placement on open and whenever a change for the run arrives (§24.1).
+  // Re-read GET /api/v1/runs/{run}/placement on open and whenever a change for the run arrives.
   useEffect(() => {
     if (resyncing) return;
     let live = true;
@@ -378,7 +378,7 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
   );
 }
 
-/** Admitted role results (`RunState.results`, §26.6). */
+/** Admitted role results (`RunState.results`). */
 function RunResultsBlock({ results }: { results: ResultView[] }) {
   return (
     <div className="run-results" aria-label="Admitted results">
@@ -419,7 +419,7 @@ function RunResultsBlock({ results }: { results: ResultView[] }) {
   );
 }
 
-/** Placement explanation (§18.10, §24.2): stage, one line, queue position, and "Why" folding candidates & permits. */
+/** Placement explanation: stage, one line, queue position, and "Why" folding candidates & permits. */
 function ExplanationBlock({ x, open, onToggle }: { x: Explanation; open: boolean; onToggle: () => void }) {
   const candidates = x.candidates ?? [];
   const permits = x.permits ?? [];

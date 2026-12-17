@@ -1,6 +1,5 @@
-//! Round 2's regression tests on two hubs (spec/review-m2-a-r1.md): each
-//! fails at `4aa3b86`. Most are the reviewers' probes, asserting the fixed
-//! behavior.
+//! Round 2's regression tests on two hubs: each fails at `4aa3b86`. Most
+//! are the reviewers' probes, asserting the fixed behavior.
 
 use super::tests::*;
 use super::*;
@@ -32,7 +31,7 @@ fn dead_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// Proto-B2 (protocol probe 3): after the Studio restarts, its tracker
+/// After the Studio restarts, its tracker
 /// never takes a remote agent's pane for its own: no release, the docket
 /// isn't done, the attempt stays Running.
 #[tokio::test]
@@ -58,7 +57,7 @@ async fn r2_proto_b2_a_studio_restart_never_releases_a_remote_agent() {
     assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Running);
 }
 
-/// Proto-B2: A27's stop proof for a remote attempt's pane is its worker's,
+/// A27's stop proof for a remote attempt's pane is its worker's,
 /// never this Mac's mirror: a quarantined remote attempt isn't resolved
 /// while this Mac's Rex, read in full, just doesn't show its pane.
 #[tokio::test]
@@ -97,7 +96,7 @@ async fn r2_proto_b2_resolve_takes_a_remote_panes_absence_only_from_its_worker()
     assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Quarantined);
 }
 
-/// V14c (protocol probe 1): a worker revoked while away never journals the
+/// A worker revoked while away never journals the
 /// Revoke; enrolled again, its commands start at 1, so its acks move: the
 /// new Offer is acknowledged, and its exchanges long-poll again.
 #[tokio::test]
@@ -123,7 +122,7 @@ async fn r2_v14c_reenrolled_after_an_undelivered_revoke_its_acks_move() {
     assert!(n <= 4, "{n} exchanges in 1.5 s: it spins");
 }
 
-/// V14d (protocol probe 5): a Stopping attempt a revoke moved to Unknown,
+/// A Stopping attempt a revoke moved to Unknown,
 /// enrolled again: the Welcome says `stop`, the worker closes its pane, and
 /// its `Stopped {process_gone}` ends it canceled (A21u).
 #[tokio::test]
@@ -156,7 +155,7 @@ async fn r2_v14d_a_canceled_attempt_in_unknown_ends_by_its_stop() {
     assert!(b.world.blocks(None).is_empty(), "its pane closed");
 }
 
-/// Proto-S1 (protocol probe 2): an attempt the control plane ended
+/// An attempt the control plane ended
 /// (superseded) while its worker was away and had launched it gets `stop`,
 /// not `void`: the agent there is stopped.
 #[tokio::test]
@@ -190,7 +189,7 @@ async fn r2_proto_s1_an_attempt_ended_while_away_is_stopped() {
     b.until("the superseded agent is stopped", || b.world.blocks(None).is_empty()).await;
 }
 
-/// Sec-2 and Proto-S6 (security probe W2): a 401 that isn't final (no
+/// A 401 that isn't final (no
 /// `revoked` or `not_enrolled`) never stops a link for good: it registers
 /// again once the control plane takes it.
 #[tokio::test]
@@ -219,7 +218,7 @@ async fn r2_sec2_a_401_that_isnt_final_never_stops_a_link() {
     server.abort();
 }
 
-/// Sec-6 (security probe W1): another control plane naming a pinned
+/// Another control plane naming a pinned
 /// control ID with another key is refused: the pin stays.
 #[tokio::test]
 async fn r2_sec6_another_key_never_takes_a_pin() {
@@ -241,7 +240,7 @@ async fn r2_sec6_another_key_never_takes_a_pin() {
     assert_eq!((pins[0].key.clone(), pins[0].endpoint.clone()), (pin_a.key.clone(), pin_a.endpoint.clone()), "A's pin stays");
 }
 
-/// Sec-6: a link of an older pin never marks a newer one stopped.
+/// A link of an older pin never marks a newer one stopped.
 #[tokio::test]
 async fn r2_sec6_a_stale_link_never_stops_a_new_pin() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -323,7 +322,7 @@ async fn gate(a: &Plane, pin: &Pin, most: usize, signed: bool) -> (u16, Arc<Mute
     (port, seen, task)
 }
 
-/// Proto-S5: a 413 halves the next batch, down to one event: what the
+/// A 413 halves the next batch, down to one event: what the
 /// control plane takes alone goes through, and every event is
 /// acknowledged, never the same batch resent forever.
 #[tokio::test]
@@ -360,7 +359,7 @@ fn quarantine(a: &Plane, run: crate::execution::ids::RunId) {
     .unwrap();
 }
 
-/// Proto-S1: a remote attempt marked lost stays held (its slot, its
+/// A remote attempt marked lost stays held (its slot, its
 /// workspace) until stop proof; its worker's verified `Ended` receipt is
 /// that proof, as `Stopped` is.
 #[tokio::test]

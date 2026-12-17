@@ -1,7 +1,6 @@
-//! The embedded link (docs/fleet-v2.md §8.1, §14.2, M1-D): admission's
-//! answers as the worker reads them (B2, N1), an exec failure ended by the
-//! tracker (N10), Register's Welcome (§10.4), and an exchange that admits
-//! a worker's events and waits for its commands (§10.5).
+//! The embedded link: admission's answers as the worker reads them, an
+//! exec failure ended by the tracker, Register's Welcome, and an exchange
+//! that admits a worker's events and waits for its commands.
 
 use super::*;
 use crate::control::admit::tests::{commands, entries, registered, running, send, submission, worker};
@@ -30,7 +29,7 @@ fn exec_start(core: &crate::hub::Core, a: AttemptRef) -> ExecStart {
     }
 }
 
-/// B2, N1: `started` is M1-B's admission, as the `/exec` handler reads it:
+/// `started` is the control plane's admission, as the `/exec` handler reads it:
 /// admitted (A11, with the claim, and again idempotently); admitted on a
 /// docket put on hold meanwhile, with a note (as M0's `settle`); refused for a
 /// run canceled meanwhile (the worker then stops it, A21); refused for a
@@ -50,7 +49,7 @@ async fn admission_answers_as_the_exec_handler_reads_it() {
         assert_eq!(entries(&core, &acc.docket).iter().filter(|e| e.kind == "claim").count(), 1);
         assert!(core.agents.by_block.contains_key("block:91"), "adopted after the commit");
     }
-    // Put on hold meanwhile (N1): it starts anyway, and the record says so.
+    // Put on hold meanwhile: it starts anyway, and the record says so.
     let mut core = crate::control::admit::tests::core();
     let (acc, me, _, _) = registered(&mut core, "1f2e3d4c5b6a79880a9b8c7d6e5f4a3b", "block:94");
     core.append(&acc.docket, "set", &Who::Owner, None, json!({ "hold": "waiting on review" })).unwrap();
@@ -88,7 +87,7 @@ async fn admission_answers_as_the_exec_handler_reads_it() {
     assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting, "nothing admitted");
 }
 
-/// Review m1-d1 r1 §4, Settle's wake: a tracker release of an embedded
+/// Settle's wake: a tracker release of an embedded
 /// attempt (its pane gone) queues a Settle, and the embedded link hands it
 /// to the worker at once, not after its idle exchange's 10 s.
 #[tokio::test]
@@ -117,7 +116,7 @@ async fn a_tracker_release_hands_its_settle_on_at_once() {
     assert!(t.elapsed() < Duration::from_secs(3), "the Settle waited {:?}: the link wasn't woken", t.elapsed());
 }
 
-/// N10: an exec that fails after its admission ends the attempt through
+/// An exec that fails after its admission ends the attempt through
 /// the tracker (A19t, `failed`, `exec_failed`), in one commit with its
 /// pane's release, with the worker's `observed_exit` receipt; `Settle`
 /// follows to the worker, and the tracker forgets the pane.
@@ -156,7 +155,7 @@ async fn an_exec_failure_after_admission_ends_through_the_tracker() {
     assert!(!core.agents.by_block.contains_key(&block));
 }
 
-/// A test link to a hub whose worker is M1-B's test worker.
+/// A test link to a hub whose worker is admission's test worker.
 pub(super) fn link(shared: &Shared) -> Embedded {
     let mut core = shared.lock();
     let control = core.store.write(|tx| cs::control_id(tx.conn())).unwrap();
@@ -186,7 +185,7 @@ pub(super) fn register(l: &Embedded, held: &[AttemptRef], written: Vec<StreamCur
     }
 }
 
-/// §10.4 on the embedded link: a new session and connection; the worker's
+/// Register on the embedded link: a new session and connection; the worker's
 /// Rex kept as its runtime (one driver per Rex); its streams' committed
 /// cursors; and a verdict per attempt it holds: `stop` for a run canceled
 /// meanwhile, `void` for one this control plane doesn't know, else
@@ -223,7 +222,7 @@ async fn register_answers_welcome_with_a_verdict_for_each_attempt() {
     assert_eq!((w.header.connection, w.header.control, w.header.principal), (1, l.control, crate::control::admit::tests::principal()));
     let verdict = |a: AttemptRef| w.resume.iter().find(|v| v.attempt == a).map(|v| v.verdict);
     assert_eq!((verdict(me), verdict(other), verdict(stranger)), (Some(Verdict::Continue), Some(Verdict::Stop), Some(Verdict::Void)));
-    assert_eq!(verdict(done), Some(Verdict::Void), "D1-6: an attempt that ended is no longer held: void, as §10.4 says");
+    assert_eq!(verdict(done), Some(Verdict::Void), "an attempt that ended is no longer held: void");
     assert_eq!(w.acks, [StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 4 }], "what's committed, not what it wrote");
     let core = shared.lock();
     let rt: String = core.store.conn().query_row("SELECT worker_id FROM exec_runtimes WHERE instance = 'host-studio'", [], |r| r.get(0)).unwrap();
@@ -237,7 +236,7 @@ async fn register_answers_welcome_with_a_verdict_for_each_attempt() {
     assert!(l.register(wrong).await.is_err());
 }
 
-/// §5.4 #4 on the embedded link: an exchange admits the worker's events in
+/// An exchange on the embedded link admits the worker's events in
 /// one commit and answers with the cursors and what waits for it (here the
 /// Prepare its reservation leads to); an idle one waits until a command is
 /// queued, then hands it over; the commands it journaled are acknowledged.
@@ -322,7 +321,7 @@ async fn t05_what_the_dispatcher_committed_reaches_the_worker_after_a_restart() 
 }
 
 /// When the worker says no `Bound` (its wrapper registered after the hub's
-/// mirror showed the pane, M1-C's C7), admission's A7 on `registered`
+/// mirror showed the pane), admission's A7 on `registered`
 /// writes the pending binding and activates it, and the exec fills in its
 /// session and window (the launch's, else the mirror's) and the name Rex
 /// shows: the run then answers as bound. (Found by the fleet suite's slow
@@ -368,7 +367,7 @@ async fn with_no_bound_the_exec_fills_in_the_pane_and_the_run_binds() {
     assert!(matches!(crate::control::dispatch::bound_now(core.store.conn(), acc.run).unwrap(), Some(crate::control::dispatch::Bound::Running { .. })));
 }
 
-/// M1-F's F4 (T05's `launch.created`, under load): the hub died after
+/// T05's `launch.created`, under load: the hub died after
 /// Rex made the pane and before the create's reply was journaled, and the
 /// wrapper had registered first, so no `Bound` came. After the restart
 /// its exec came before the hub's mirror read the pane again: the exec had
@@ -427,8 +426,8 @@ async fn an_exec_before_the_mirror_shows_the_pane_still_binds() {
     assert_eq!(b.session.as_deref(), Some("session:emb-here"), "kept on the binding");
 }
 
-/// R2-8 (review m1-d1 r2): a wrapper registered with no `Bound` after it
-/// (Finding 2): its binding has no session. An `/exec` the control plane
+/// A wrapper registered with no `Bound` after it: its binding has no
+/// session. An `/exec` the control plane
 /// refuses (here, its run canceled) fills in nothing; one it admits fills
 /// in the pane in its own commit.
 #[test]
@@ -451,7 +450,7 @@ fn r3_r2_8_a_refused_exec_fills_in_nothing() {
     assert!(cs::binding_of(shared.lock().store.conn(), me).unwrap().unwrap().session.is_none(), "refused: nothing filled in");
 }
 
-/// Review m1-d1 r3 (V11c before anything is accepted): the boot step runs in
+/// The dispatcher's boot step, before anything is accepted, runs in
 /// `install_booted`, which `serve` calls before it serves, so a run
 /// submitted in the boot window is never taken for one the last boot left.
 #[test]
@@ -466,7 +465,7 @@ fn r5_the_boot_step_runs_before_anything_is_served() {
     assert!(booted < served, "install_booted before the dispatcher and the server");
 }
 
-/// r2-nits: embedded Register writes `exec_workers.minor` and `features`,
+/// Embedded Register writes `exec_workers.minor` and `features`,
 /// returns the negotiated set in Welcome, preserves `features` when
 /// `capabilities` is None, and supersedes unsupported outbox rows on downgrade.
 #[tokio::test]

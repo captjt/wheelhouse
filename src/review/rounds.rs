@@ -741,9 +741,8 @@ fn expect(shared: &Shared, docket: &str, label: &str, role: &str) {
 }
 
 /// Track a pane this round opened on the PR's docket, and claim it once.
-/// The claim's commit records its attached run (docs/fleet-v2.md §7.2,
-/// S2): a reviewer's or the checker's role instance for this round
-/// (`review:<repo>#<pr>/r<round>/<name>`, `…/check`), so a pane opened
+/// The claim's commit records its attached run: a reviewer's or the
+/// checker's role instance for this round (`review:<repo>#<pr>/r<round>/<name>`, `…/check`), so a pane opened
 /// again for it gives up the one before.
 #[allow(clippy::too_many_arguments)]
 fn adopt(shared: &Shared, e: &Pr, docket: &str, agent: &str, created: &panes::Created, label: &str, cwd: &Path, prompt: &str, role: &str, round: i64, resumed: Option<&str>) {
@@ -2297,7 +2296,7 @@ pub async fn pickup(shared: &Shared, repo: &str, n: i64) -> Result<Value> {
         bail!("{repo}#{n} is {state}");
     }
     let mut core = shared.lock();
-    // V22 (r3-3): re-check `role::intake` under the hub lock in the same critical
+    // Re-check `role::intake` under the hub lock in the same critical
     // section as saving the queued PR so a control change during `pr_view` cannot slip in.
     if !crate::control::role::intake(&core) {
         let msg = crate::control::role::linked_refusal(&core).unwrap_or_else(|| "Review and Build cannot take new work on a linked hub".into());

@@ -1,5 +1,5 @@
 {
-  "about": "M4: a Build's checkpoint (§26.5), round 2. The builder's attempt on mbp (the lineage's last writer) ended with a changed file, a mode change, a deletion and an untracked file; the checkpoint is a thin bundle of base..tip, one tar of every written file, and the manifest: three blobs. Its tree covers what a restore produces (the untracked file in, the excluded tracked vendor/model.bin out), worked out line by line; the control plane recomputes it before the lineage points at it. The owner previews, then moves the lineage to the Studio; the restore matches. One whose src/lib.rs differs ends the attempt checkpoint_mismatch and parks the lineage.",
+  "about": "M4: a Build's checkpoint. The builder's attempt on mbp (the lineage's last writer) ended with a changed file, a mode change, a deletion and an untracked file; the checkpoint is a thin bundle of base..tip, one tar of every written file, and the manifest: three blobs. Its tree covers what a restore produces (the untracked file in, the excluded tracked vendor/model.bin out), worked out line by line; the control plane recomputes it before the lineage points at it. The owner previews, then moves the lineage to the Studio; the restore matches. One whose src/lib.rs differs ends the attempt checkpoint_mismatch and parks the lineage.",
   "files_after_restore": [
     {
       "path": "README.md",
@@ -105,7 +105,7 @@
   "checkpoint_bytes": "{\"v\":1,\"lineage\":\"build:D-40\",\"generation\":1,\"repo\":\"acme/api\",\"base\":\"1111111111111111111111111111111111111111\",\"tip\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\",\"bundle\":{\"digest\":\"sha256:984c05ebb497614e2e1cbbc56416f5a6444861f3ed870264b02b85e59deac69d\",\"bytes\":74,\"base\":\"1111111111111111111111111111111111111111\",\"refs\":{\"refs/heads/wh/D-40\":\"4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b\"}},\"dirty\":[{\"change\":\"delete\",\"path\":\"docs/old.md\"},{\"change\":\"write\",\"path\":\"notes.txt\",\"mode\":33188,\"digest\":\"sha256:10c58c8d15aa05fedeca1a203aef8be3ca94e4463677e2297cb721736e59d1b5\",\"bytes\":20,\"untracked\":true},{\"change\":\"write\",\"path\":\"scripts/run.sh\",\"mode\":33261,\"digest\":\"sha256:a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35\",\"bytes\":19},{\"change\":\"write\",\"path\":\"src/lib.rs\",\"mode\":33188,\"digest\":\"sha256:81f1a8f4cd0e7e701118fe88baf82987e4bac300c3969f89638ae64fcf284e85\",\"bytes\":32}],\"files\":\"sha256:166483f41a11f2881ad404a2d0eb6fce50ccc36161af2e9500ab0893aad7b5a8\",\"excluded\":[{\"path\":\".env\",\"why\":\"ignored\"},{\"path\":\"vendor/model.bin\",\"why\":\"oversized\"}],\"tree\":\"sha256:0cd120a171e486595579241a10d135cdc6c730d2d959e7908883ebc4aac0bb92\",\"creator\":{\"run\":\"f94c9a505f809e136adb174d89c121f0\",\"n\":1},\"worker\":\"a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3\",\"at\":\"2026-12-13T11:20:00.000Z\"}",
   "checkpoint_digest": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7",
   "tar": {
-    "format": "POSIX ustar, §26.5 (r2-N7): paths in byte order, mode from the Write & 0o7777, uid, gid and mtime 0, no extended headers, two zero blocks and no record padding",
+    "format": "POSIX ustar: paths in byte order, mode from the Write & 0o7777, uid, gid and mtime 0, no extended headers, two zero blocks and no record padding",
     "entries": [
       {
         "path": "notes.txt",
@@ -161,7 +161,7 @@
     "every blob present with its digest and size",
     "git fetch <bundle> refs/heads/wh/D-40:refs/wh/checkpoints/150cebf5db8c8231…: its tip is 4a5b6c7, which descends from 1111111",
     "a scratch worktree of the control plane's clone at the tip; the tar applied; docs/old.md deleted; the excluded paths removed; the tree digest recomputed: equal",
-    "the checkpoint's generation (1) is the lineage's, and its creator is the lineage's last writer: the pointer moves (M4r1-B5)"
+    "the checkpoint's generation (1) is the lineage's, and its creator is the lineage's last writer: the pointer moves"
   ],
   "verified": {
     "exec_checkpoints": {
@@ -193,7 +193,7 @@
       "n": 1,
       "lineage_seq": 3
     },
-    "note": "The creator's lineage_seq (3) is the lineage's writer_seq: it is the last writer, so the pointer moves (r2-N4)."
+    "note": "The creator's lineage_seq (3) is the lineage's writer_seq: it is the last writer, so the pointer moves."
   },
   "preview": {
     "request": {
@@ -295,7 +295,7 @@
         "checkpoint": "sha256:150cebf5db8c8231611ee762c5fce3631f5ae2ec391ff8163a421167299186b7"
       }
     },
-    "note": "The Studio has acme/api, so the bundle is thin (base set); a worker without it would get a full bundle of the tip (M4r1-S3)."
+    "note": "The Studio has acme/api, so the bundle is thin (base set); a worker without it would get a full bundle of the tip."
   },
   "restored": {
     "prepared": {
@@ -315,7 +315,7 @@
       "permanent": true,
       "detail": "restored tree differs from the checkpoint's"
     },
-    "edge": "A6: the attempt ends not_started (M4r1-S6)",
+    "edge": "A6: the attempt ends not_started",
     "exec_lineages_after": {
       "state": "parked",
       "reason": "checkpoint_mismatch",
@@ -323,7 +323,7 @@
       "worker_id": null
     },
     "after": [
-      "every candidate fails row 11 with checkpoint_mismatch while it is parked (r2-N4)",
+      "every candidate fails row 11 with checkpoint_mismatch while it is parked",
       "mbp coming back revives nothing: it holds generation 1, and the lineage is at 2; its ReleaseLineage {generation: 1} releases that worktree",
       "only the owner's move with accept_loss, or restore_from_branch, leaves parked"
     ]

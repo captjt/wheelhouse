@@ -1,4 +1,4 @@
-// Host pools and provider pools (docs/fleet-v2.md §19.1, §19.6, §24.2):
+// Host pools and provider pools:
 // listing, creating, editing and removing host pools, and summarizing
 // provider pool offers. Pure: no React, no fetch.
 import { patternOk, poolNameOk, ROLES, tokensOf, type Role } from "./enroll.ts";
@@ -27,7 +27,7 @@ export function poolAskFrom(p: PoolView): PoolAsk {
   };
 }
 
-/** Why a host pool form cannot be submitted yet, or null when valid (§19.1, §19.6). */
+/** Why a host pool form cannot be submitted yet, or null when valid. */
 export function poolProblem(a: PoolAsk, editing = false): string | null {
   if (!editing) {
     if (!a.name.trim()) return "Name the pool (for example, mac or gpu).";
@@ -39,7 +39,7 @@ export function poolProblem(a: PoolAsk, editing = false): string | null {
   return null;
 }
 
-/** `PUT /api/v1/pools/{name}` body (§19.6). Sends `""` when description is cleared so the server clears it. */
+/** `PUT /api/v1/pools/{name}` body. Sends `""` when description is cleared so the server clears it. */
 export function putPoolBody(a: PoolAsk, commandId: string, expectedRevision?: number): Record<string, unknown> {
   const body: Record<string, unknown> = {
     command_id: commandId,
@@ -51,7 +51,7 @@ export function putPoolBody(a: PoolAsk, commandId: string, expectedRevision?: nu
   return body;
 }
 
-/** `DELETE /api/v1/pools/{name}` body (§19.6). */
+/** `DELETE /api/v1/pools/{name}` body. */
 export function deletePoolBody(commandId: string, expectedRevision: number): { command_id: string; expected_revision: number } {
   return { command_id: commandId, expected_revision: expectedRevision };
 }
@@ -64,7 +64,7 @@ export type PoolPutResult =
   | { kind: "refused"; code: string; message: string }
   | { kind: "unknown"; message: string };
 
-/** Create (`expectedRevision` omitted) or update a host pool (§19.6). */
+/** Create (`expectedRevision` omitted) or update a host pool. */
 export async function sendPutPool(
   f: Fetcher,
   name: string,
@@ -94,7 +94,7 @@ export type PoolDeleteResult =
   | { kind: "refused"; code: string; message: string }
   | { kind: "unknown"; message: string };
 
-/** Remove a host pool (§19.6). 409 `invalid_state` names any members or live runs. */
+/** Remove a host pool. 409 `invalid_state` names any members or live runs. */
 export async function sendDeletePool(
   f: Fetcher,
   name: string,
@@ -120,7 +120,7 @@ export async function sendDeletePool(
 
 /**
  * Merge live host pools from RunBook's change feed with provider pools from
- * `GET /api/v1/pools` (snapshot omits provider pools until M5, §21.3 item 5).
+ * `GET /api/v1/pools` (snapshot omits provider pools until M5).
  */
 export function mergePools(feedPools: PoolView[] | undefined, apiPools: PoolView[] | undefined): PoolView[] | undefined {
   if (feedPools === undefined) return apiPools;
@@ -135,7 +135,7 @@ export function mergePools(feedPools: PoolView[] | undefined, apiPools: PoolView
   });
 }
 
-/** Human summary of a provider pool's offer (`src/execution/wire.rs`, §3.13, §24.2). */
+/** Human summary of a provider pool's offer (`src/execution/wire.rs`). */
 export function providerOfferWords(offer: PoolOffer | null | undefined): string {
   if (!offer) return "";
   const parts: string[] = [];

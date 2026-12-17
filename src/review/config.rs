@@ -38,9 +38,9 @@ pub struct Repo {
     pub notes: String,
     /// This repo's own `post`, over the config's.
     pub post: Option<Post>,
-    /// Placement mode for v2 roles (`auto`, `pool:<name>`, or `pin:<label>`, §26.2).
+    /// Placement mode for v2 roles (`auto`, `pool:<name>`, or `pin:<label>`).
     pub placement: String,
-    /// Required worker tools/labels/tags for v2 roles (§26.2).
+    /// Required worker tools/labels/tags for v2 roles.
     pub requires: Vec<String>,
 }
 
