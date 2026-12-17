@@ -280,9 +280,14 @@ st403_cmd=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'x-wheelhouse: 1'
 CURSOR=$(api "/api/v1/snapshot?kinds=provider" | jq -r .cursor)
 on a "$wh" providers revoke yard --reason "test revoke" --json | jq -e '.state == "revoked"' >/dev/null || fail "revoke yard"
 
-until_ "fake-yard received ReleaseSandbox(keep_volume=false) and Revoke (S3/P5)" 15 bash -c "
-  curl -fsS '$yard_url/status' | jq -e --arg s '$SBX_NAME' '.revoked == true and (.releases | any(.sandbox == \$s and .keep_volume == false))'
+until_ "fake-yard received ReleaseSandbox(keep_volume=false) and Revoke via command (S3/P5)" 15 bash -c "
+  curl -fsS '$yard_url/status' | jq -e --arg s '$SBX_NAME' '
+    .revoked == true and .dropped_replies == 0 and .released_via_final_401 == false
+    and (.releases | any(.sandbox == \$s and .keep_volume == false and .released_by == \"command\"))
+  '
 "
+sleep 0.5
+yard_api "/status" | jq -e '.revoked == true and .dropped_replies == 0 and .released_via_final_401 == false' >/dev/null || fail "normal revoke erroneously fell through to final 401"
 
 rev_probe=$(yard_api "/probe" -X POST -d "{\"sandbox\":\"$SBX_NAME\"}" | jq -r .status)
 [ "$rev_probe" = 401 ] || fail "revoked provider's sandbox probe returned $rev_probe, expected 401"
@@ -335,10 +340,11 @@ on a "$wh" providers revoke yard2 --reason "lost 200 reply test" --json | jq -e 
 curl -fsS -H 'content-type: application/json' "$yard2_url/drop-next-reply" -X POST -d '{"count":1}' >/dev/null
 curl -fsS -H 'content-type: application/json' "$yard2_url/go-quiet" -X POST -d '{"quiet":false}' >/dev/null
 
-until_ "yard2 released sandbox via final 401 revoked" 15 bash -c "
+until_ "yard2 dropped 1 signed 200 reply and released sandbox via final 401 revoked" 15 bash -c "
   curl -fsS '$yard2_url/status' | jq -e --arg s '$SBX2' '
-    .revoked == true and .released_via_final_401 == true and .last_provider_status == 401
-    and (.releases | any(.sandbox == \$s and .keep_volume == false))
+    .dropped_replies == 1 and .revoked == true and .released_via_final_401 == true and .last_provider_status == 401
+    and (.releases | any(.sandbox == \$s and .keep_volume == false and .released_by == \"final_401\"))
+    and ((.releases | any(.sandbox == \$s and .released_by == \"command\")) | not)
     and .sandboxes[\$s].gone == true
   '
 "

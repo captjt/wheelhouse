@@ -390,6 +390,8 @@ class FakeYard:
         self.delete_volume_flag = bool(args.delete_volume)
 
         self.lock = threading.RLock()
+        self.poll_cond = threading.Condition(self.lock)
+        self.poll_in_flight = False
         self.stop_event = threading.Event()
         self.seed = os.urandom(32)
         self.pub_hex = ed25519_public(self.seed).hex()
@@ -413,6 +415,7 @@ class FakeYard:
         self.revoked = False
         self.released_via_final_401 = False
         self.drop_next_replies = 0
+        self.dropped_replies = 0
         self.last_provider_status: int | None = None
         self._last_time_ms = 0
 
@@ -563,7 +566,7 @@ class FakeYard:
         self.header = None
         for sname, sbx in self.sandboxes.items():
             if not sbx.gone:
-                self.releases.append({"sandbox": sname, "keep_volume": False})
+                self.releases.append({"sandbox": sname, "keep_volume": False, "released_by": "final_401"})
             sbx.suspended = True
             sbx.gone = True
             sbx.header = None
@@ -614,7 +617,7 @@ class FakeYard:
 
     def _poll_provider(self) -> None:
         with self.lock:
-            if self.go_quiet:
+            if self.go_quiet or self.revoked:
                 return
             # Flush ready queued offers and renew CapacityQueued every 10 s (P2).
             now = time.monotonic()
@@ -635,104 +638,112 @@ class FakeYard:
                         if all(a["started"] and (now - a["last_activity"]) >= self.idle_suspend_s for a in sbx.attempts.values()):
                             self._suspend_locked(sbx.name)
             need_reg = self.header is None
-        if need_reg:
-            st = self.register_provider()
-            if st != 200:
-                return
-        with self.lock:
-            if self.header is None:
-                return
-            req_obj = {
-                "header": self.header,
-                "ack_commands": self.cmd_acked,
-                "events": list(self.pending_events),
-                "wait_ms": 200,
-            }
-        body = json.dumps(req_obj, separators=(",", ":")).encode("utf-8")
-        hdrs = self._sign_provider("POST", "/worker/v1/exchange", body)
-        st, resp = http_req(f"{self.server}/worker/v1/exchange", "POST", hdrs, body)
-        with self.lock:
-            self.last_provider_status = st
-            if st == 200 and self.drop_next_replies > 0:
-                self.drop_next_replies -= 1
-                return
-            if st == 401:
-                self.header = None
-                if self._is_final_revoked(resp):
-                    self._release_all_on_revoke_locked()
-                return
-            if st != 200:
-                return
-            data = json.loads(resp)
-            for ack in data.get("acks", []):
-                if ack["stream"]["kind"] == "principal":
-                    aseq = int(ack["seq"])
-                    self.pending_events = [e for e in self.pending_events if int(e["seq"]) > aseq]
-            for cmd in data.get("commands", []):
-                seq = int(cmd["cmd_seq"])
-                self.seen_cmd_seqs.add(seq)
-                while self.cmd_acked + 1 in self.seen_cmd_seqs:
-                    self.cmd_acked += 1
-                cid = cmd["command"]
-                if cid in self.seen_cmds:
-                    continue
-                self.seen_cmds.add(cid)
-                cb = cmd["body"]
-                ctype = cb["type"]
-                cbody = cb.get("body", {})
-                if ctype == "reserve_capacity":
-                    if self.queue_s > 0:
-                        now_q = time.monotonic()
-                        self._queue_provider_event("run", {"type": "capacity_queued", "offer": cbody["offer"], "position": 1})
-                        self.queued_offers.append(
-                            {
-                                "offer": cbody["offer"],
-                                "attempt": cbody["attempt"],
-                                "affinity_key": cbody["affinity_key"],
-                                "ready_at": now_q + self.queue_s,
-                                "last_queued": now_q,
-                            }
-                        )
-                    else:
-                        self._emit_capacity_reserved(cbody["offer"], cbody["attempt"], cbody["affinity_key"])
-                elif ctype == "wake":
-                    sname = cbody["sandbox"]
-                    sbx = self.sandboxes.get(sname)
-                    if sbx is not None and not sbx.gone:
-                        sbx.suspended = False
-                        sbx.boot = id128()
-                        sbx.header = None
-                        if self.delete_volume_flag:
-                            sbx.volume_wiped = True
-                        if not sbx.volume_wiped:
-                            self._queue_provider_event("run", {"type": "sandbox_resumed", "sandbox": sname})
-                elif ctype == "release_offer":
-                    self.released_offers.append(cbody["offer"])
-                    self.queued_offers = [q for q in self.queued_offers if q["offer"] != cbody["offer"]]
-                elif ctype == "release_sandbox":
-                    sname = cbody["sandbox"]
-                    keep = bool(cbody["keep_volume"])
-                    reason = cbody.get("reason")
-                    self.releases.append({"sandbox": sname, "keep_volume": keep, "reason": reason})
-                    if reason == "sandbox_refused":
-                        self.refused_names.add(sname)
-                    sbx = self.sandboxes.get(sname)
-                    if sbx is not None:
-                        sbx.suspended = True
-                        sbx.header = None
-                        if not keep:
-                            sbx.attempts.clear()
-                            sbx.volume_wiped = True
-                            if reason == "sandbox_refused":
-                                sbx.gone = True
-                elif ctype == "drain":
-                    self.draining = True
-                    self._queue_provider_event("control", {"type": "drained", "active": []})
-                elif ctype == "undrain":
-                    self.draining = False
-                elif ctype == "revoke":
-                    self.revoked = True
-                    break
+            self.poll_in_flight = True
+        try:
+            if need_reg:
+                st = self.register_provider()
+                if st != 200:
+                    return
+            with self.lock:
+                if self.go_quiet or self.revoked or self.header is None:
+                    return
+                req_obj = {
+                    "header": self.header,
+                    "ack_commands": self.cmd_acked,
+                    "events": list(self.pending_events),
+                    "wait_ms": 200,
+                }
+            body = json.dumps(req_obj, separators=(",", ":")).encode("utf-8")
+            hdrs = self._sign_provider("POST", "/worker/v1/exchange", body)
+            st, resp = http_req(f"{self.server}/worker/v1/exchange", "POST", hdrs, body)
+            with self.lock:
+                self.last_provider_status = st
+                if st == 200 and self.drop_next_replies > 0:
+                    self.drop_next_replies -= 1
+                    self.dropped_replies += 1
+                    return
+                if st == 401:
+                    self.header = None
+                    if self._is_final_revoked(resp):
+                        self._release_all_on_revoke_locked()
+                    return
+                if st != 200:
+                    return
+                data = json.loads(resp)
+                for ack in data.get("acks", []):
+                    if ack["stream"]["kind"] == "principal":
+                        aseq = int(ack["seq"])
+                        self.pending_events = [e for e in self.pending_events if int(e["seq"]) > aseq]
+                for cmd in data.get("commands", []):
+                    seq = int(cmd["cmd_seq"])
+                    self.seen_cmd_seqs.add(seq)
+                    while self.cmd_acked + 1 in self.seen_cmd_seqs:
+                        self.cmd_acked += 1
+                    cid = cmd["command"]
+                    if cid in self.seen_cmds:
+                        continue
+                    self.seen_cmds.add(cid)
+                    cb = cmd["body"]
+                    ctype = cb["type"]
+                    cbody = cb.get("body", {})
+                    if ctype == "reserve_capacity":
+                        if self.queue_s > 0:
+                            now_q = time.monotonic()
+                            self._queue_provider_event("run", {"type": "capacity_queued", "offer": cbody["offer"], "position": 1})
+                            self.queued_offers.append(
+                                {
+                                    "offer": cbody["offer"],
+                                    "attempt": cbody["attempt"],
+                                    "affinity_key": cbody["affinity_key"],
+                                    "ready_at": now_q + self.queue_s,
+                                    "last_queued": now_q,
+                                }
+                            )
+                        else:
+                            self._emit_capacity_reserved(cbody["offer"], cbody["attempt"], cbody["affinity_key"])
+                    elif ctype == "wake":
+                        sname = cbody["sandbox"]
+                        sbx = self.sandboxes.get(sname)
+                        if sbx is not None and not sbx.gone:
+                            sbx.suspended = False
+                            sbx.boot = id128()
+                            sbx.header = None
+                            if self.delete_volume_flag:
+                                sbx.volume_wiped = True
+                            if not sbx.volume_wiped:
+                                self._queue_provider_event("run", {"type": "sandbox_resumed", "sandbox": sname})
+                    elif ctype == "release_offer":
+                        self.released_offers.append(cbody["offer"])
+                        self.queued_offers = [q for q in self.queued_offers if q["offer"] != cbody["offer"]]
+                    elif ctype == "release_sandbox":
+                        sname = cbody["sandbox"]
+                        keep = bool(cbody["keep_volume"])
+                        reason = cbody.get("reason")
+                        self.releases.append({"sandbox": sname, "keep_volume": keep, "reason": reason, "released_by": "command"})
+                        if reason == "sandbox_refused":
+                            self.refused_names.add(sname)
+                        sbx = self.sandboxes.get(sname)
+                        if sbx is not None:
+                            sbx.suspended = True
+                            sbx.header = None
+                            if not keep:
+                                sbx.attempts.clear()
+                                sbx.volume_wiped = True
+                                if reason == "sandbox_refused":
+                                    sbx.gone = True
+                    elif ctype == "drain":
+                        self.draining = True
+                        self._queue_provider_event("control", {"type": "drained", "active": []})
+                    elif ctype == "undrain":
+                        self.draining = False
+                    elif ctype == "revoke":
+                        self.revoked = True
+                        self.header = None
+                        break
+        finally:
+            with self.lock:
+                self.poll_in_flight = False
+                self.poll_cond.notify_all()
 
     def _sbx_auth_headers(self, sbx: FakeSandbox) -> dict[str, str]:
         ttl = -600 if self.stale_cred else CRED_TTL_S
@@ -1000,6 +1011,7 @@ class FakeYard:
                 "draining": self.draining,
                 "revoked": self.revoked,
                 "released_via_final_401": self.released_via_final_401,
+                "dropped_replies": self.dropped_replies,
                 "go_quiet": self.go_quiet,
                 "stale_cred": self.stale_cred,
                 "last_provider_status": self.last_provider_status,
@@ -1079,8 +1091,12 @@ def start_control_server(yard: FakeYard, port: int) -> ThreadingHTTPServer:
                 yard.delete_volume(body["sandbox"], bool(body.get("emit_gone", True)))
                 self._send(200, {"ok": True})
             elif self.path == "/go-quiet":
+                quiet = bool(body.get("quiet", True))
                 with yard.lock:
-                    yard.go_quiet = bool(body.get("quiet", True))
+                    yard.go_quiet = quiet
+                    if quiet:
+                        while yard.poll_in_flight:
+                            yard.poll_cond.wait(timeout=0.5)
                 self._send(200, {"go_quiet": yard.go_quiet})
             elif self.path == "/stale-cred":
                 with yard.lock:
