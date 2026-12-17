@@ -885,6 +885,15 @@ pub const M5_COLUMNS: &[(&str, &str)] = &[
     ("exec_workers", "volume_released_at TEXT"),
 ];
 
+/// M5's indexes for the closed-docket sandbox sweep (R6-3, §10.9).
+pub const M5_INDEXES: &str = r"
+CREATE INDEX IF NOT EXISTS exec_workers_unreleased_sandbox
+  ON exec_workers(worker_id)
+  WHERE kind = 'sandbox' AND state <> 'revoked' AND volume_released_at IS NULL;
+CREATE INDEX IF NOT EXISTS exec_attempts_worker_latest
+  ON exec_attempts(worker_id, created_at DESC);
+";
+
 /// M5's change-feed triggers: provider pool upserts and removals, plus
 /// provider observation quality transitions (§21.1, §21.7).
 pub const M5_TRIGGERS: &str = r"
@@ -948,6 +957,7 @@ pub fn migrate_m5(c: &Connection, now: &str) -> Result<()> {
             tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column}"))?;
         }
     }
+    tx.execute_batch(M5_INDEXES)?;
     tx.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?1, ?2)", params![META_M5_AT, now])?;
     for (name, statement) in m5_triggers() {
         tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {name};\n{statement};"))?;

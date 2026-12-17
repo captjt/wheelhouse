@@ -186,6 +186,7 @@ impl SimProviderBuilder {
             unreachable: false,
             queued_offers: Vec::new(),
             sandboxes: BTreeMap::new(),
+            boot_keys: BTreeMap::new(),
             refused_names: BTreeSet::new(),
             releases: Vec::new(),
             released_offers: Vec::new(),
@@ -432,6 +433,9 @@ pub struct SimProvider {
     pub unreachable: bool,
     queued_offers: Vec<QueuedOffer>,
     pub sandboxes: BTreeMap<String, SimSandbox>,
+    /// Per-incarnation `(sandbox, boot) -> receipt_key` map so `mint_credential`
+    /// always mints for that incarnation's own key, never by sandbox name (R6-2, V26).
+    boot_keys: BTreeMap<(String, BootId), String>,
     /// Sandbox names refused by the control plane (`ReleaseSandbox.reason == "sandbox_refused"`, R4-4).
     pub refused_names: BTreeSet<String>,
     /// History of `ReleaseSandbox { sandbox, keep_volume }` commands received.
@@ -474,10 +478,16 @@ impl SimProvider {
     }
 
     /// Mint a `whsbx1.` bearer credential signed by this provider's key using
-    /// the simulated world's `FakeClock` (P10) and bound to the sandbox's
-    /// receipt key fingerprint (V26).
+    /// the simulated world's `FakeClock` (P10) and bound to that incarnation's
+    /// receipt key fingerprint (V26, R6-2). Never looks up a newer incarnation's
+    /// key by sandbox name.
     pub fn mint_credential(&self, sandbox: &str, boot: BootId, ttl_s: i64) -> String {
-        let receipt_key = self.sandboxes.get(sandbox).map(|s| s.receipt_key()).unwrap_or_else(|| self.key.keyid());
+        let receipt_key = self
+            .boot_keys
+            .get(&(sandbox.to_string(), boot))
+            .cloned()
+            .or_else(|| self.sandboxes.get(sandbox).filter(|s| s.boot == boot).map(|s| s.receipt_key()))
+            .unwrap_or_else(|| self.key.keyid());
         self.mint_credential_with_key(sandbox, boot, &receipt_key, ttl_s)
     }
 
@@ -716,10 +726,13 @@ impl SimProvider {
                 {
                     sbx.suspended = false;
                     sbx.boot = BootId(random_id());
+                    let new_boot = sbx.boot;
+                    let rk = sbx.receipt_key();
                     sbx.header = None;
                     for a in sbx.attempts.values_mut() {
                         a.last_activity_ms = now_mono;
                     }
+                    self.boot_keys.insert((w.sandbox.clone(), new_boot), rk);
                     self.queue_principal_event(Lane::Control, &EventBody::SandboxResumed { sandbox: w.sandbox })?;
                 }
             }
@@ -816,6 +829,7 @@ impl SimProvider {
             let mut created_or_woken = false;
             if !self.sandboxes.contains_key(&sbx_name) || self.sandboxes.get(&sbx_name).is_some_and(|s| s.gone) {
                 let sbx = SimSandbox::new(self.provider_id, sbx_name.clone(), self.rng.seed32())?;
+                self.boot_keys.insert((sbx_name.clone(), sbx.boot), sbx.receipt_key());
                 self.sandboxes.insert(sbx_name.clone(), sbx);
                 created_or_woken = true;
             }
@@ -826,11 +840,13 @@ impl SimProvider {
                 sbx.header = None;
                 created_or_woken = true;
             }
+            let sbx_boot = sbx.boot;
+            let sbx_rk = sbx.receipt_key();
             if created_or_woken {
                 sbx.register_after_ms = now_mono.saturating_add(self.sandbox_register_delay_ms);
             }
             let worker = sbx.worker_id;
-            let receipt_key = sbx.receipt_key();
+            let receipt_key = sbx_rk.clone();
             sbx.attempts.insert(
                 q.attempt,
                 SandboxAttempt {
@@ -848,6 +864,7 @@ impl SimProvider {
                     fetched_bundle: false,
                 },
             );
+            self.boot_keys.insert((sbx_name.clone(), sbx_boot), sbx_rk);
             self.queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: sbx_name, worker, receipt_key })?;
         }
         // 2. Idle-suspend active sandboxes when configured.
@@ -3017,5 +3034,293 @@ mod tests {
         };
         let shown = crate::runs_cli::show_text(&view);
         assert!(shown.contains("sandbox never started"), "wh run show must explain that the sandbox never started, got:\n{shown}");
+    }
+
+    /// R6 Item 1 (`m5a5_probe_v26_new_pod_registers_before_reserved_lands`):
+    /// a new incarnation (key K2, never seen by the control plane) that registers
+    /// before its provider's `CapacityReserved{K2}` is admitted gets a **transient**
+    /// 401 (no `refusal: "not_enrolled"`), retries with backoff, and succeeds once
+    /// A2 lands. Meanwhile, a retired key (K1 in `exec_worker_keys`) still gets a
+    /// **final** `401 not_enrolled`.
+    #[tokio::test]
+    async fn r6_1_v26_new_pod_ahead_of_reserved_gets_transient_401_then_registers() {
+        let mut world = SimWorld::new("m5-r6-1", 601);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "R6-1 race", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&docket, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        let k1 = world.providers[pidx].sandboxes[&name].receipt_key();
+        let old_boot = world.providers[pidx].sandboxes[&name].boot;
+        let a1 = world.current_attempt(run1).unwrap();
+        world.providers[pidx].complete_attempt(&name, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run1).status == RunStatus::Ended).await.unwrap();
+        world.step(500).await.unwrap();
+
+        // Provider recreates the sandbox (row stays active with K1). Cut off the
+        // provider right after ReserveCapacity arrives so CapacityReserved{K2}
+        // is queued on the provider but not yet admitted by the control plane.
+        world.providers[pidx].sandboxes.get_mut(&name).unwrap().gone = true;
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&docket, spec, &req2).unwrap();
+        for _ in 0..40 {
+            world.step(250).await.unwrap();
+            if !world.providers[pidx].queued_offers.is_empty() {
+                break;
+            }
+        }
+        assert!(!world.providers[pidx].queued_offers.is_empty(), "provider must have received ReserveCapacity");
+        world.providers[pidx].set_unreachable(true);
+        world.step(250).await.unwrap();
+
+        let k2 = world.providers[pidx].sandboxes[&name].receipt_key();
+        assert_ne!(k2, k1, "recreated sandbox must have a fresh key K2");
+        let new_boot = world.providers[pidx].sandboxes[&name].boot;
+        let wid = enroll::sandbox_worker(world.providers[pidx].provider_id, &name);
+        let cred_k2 = world.providers[pidx].mint_credential_with_key(&name, new_boot, &k2, SIM_CRED_TTL_S);
+        let reg_k2 = Register {
+            v: 1,
+            minor_min: 0,
+            minor_max: 1,
+            control: world.providers[pidx].control,
+            principal: Principal::Worker { worker: wid, enrollment: 0 },
+            boot: new_boot,
+            capabilities: Some(sandbox_capabilities(&format!("sbx-yard-{name}"), "activation.delivery_gate")),
+            pools: vec![],
+            inventory: world.providers[pidx].sandboxes.get_mut(&name).unwrap().inventory(&format!("sbx-yard-{name}")),
+            cursors: Cursors { commands_acked: 0, written: vec![] },
+        };
+        let (st_race, body_race) =
+            post_raw(world.shared.clone(), "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred_k2}"))], serde_json::to_vec(&reg_k2).unwrap()).await.unwrap();
+        let v_race: serde_json::Value = serde_json::from_slice(&body_race).unwrap_or_default();
+        assert_eq!(st_race, StatusCode::UNAUTHORIZED);
+        assert!(v_race["refusal"].is_null(), "new incarnation K2 ahead of CapacityReserved must get transient 401 (no refusal), got {v_race}");
+
+        // Once the provider reconnects and CapacityReserved{K2} lands, K2 registers cleanly.
+        world.providers[pidx].set_unreachable(false);
+        world.run_until(10_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        let row2 = cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap();
+        assert_eq!(row2.enrollment, 2);
+        assert_eq!(row2.key.as_deref(), Some(k2.as_str()));
+
+        // Retired key K1 still gets a FINAL `401 not_enrolled`.
+        let cred_k1 = world.providers[pidx].mint_credential_with_key(&name, old_boot, &k1, SIM_CRED_TTL_S);
+        let reg_k1 = Register {
+            v: 1,
+            minor_min: 0,
+            minor_max: 1,
+            control: world.providers[pidx].control,
+            principal: Principal::Worker { worker: wid, enrollment: 0 },
+            boot: old_boot,
+            capabilities: Some(sandbox_capabilities(&format!("sbx-yard-{name}"), "activation.delivery_gate")),
+            pools: vec![],
+            inventory: Inventory {
+                revision: 1,
+                base: None,
+                runtimes: vec![],
+                reservations: vec![],
+                launches: vec![],
+                capacity: CapacityNow { slots_free: 1, slots_total: 1, unmanaged_agents: 0, disk_free_mb: 32768, draining: false },
+            },
+            cursors: Cursors { commands_acked: 0, written: vec![] },
+        };
+        let (st_old, body_old) =
+            post_raw(world.shared.clone(), "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred_k1}"))], serde_json::to_vec(&reg_k1).unwrap()).await.unwrap();
+        let v_old: serde_json::Value = serde_json::from_slice(&body_old).unwrap_or_default();
+        assert_eq!(st_old, StatusCode::UNAUTHORIZED);
+        assert_eq!(v_old["refusal"].as_str(), Some("not_enrolled"), "retired key K1 must still get final 401 not_enrolled, got {v_old}");
+    }
+
+    /// R6 Item 2 (round-4 P2z probe, minted via `SimProvider::mint_credential`):
+    /// `SimProvider::mint_credential` mints per incarnation key (tracked by `(sandbox, boot)`),
+    /// never by name. Re-running the round-4 P2z stale-incarnation probe after a recreate
+    /// must now refuse with final `401 not_enrolled`, keep the new session, and leave the row active.
+    #[tokio::test]
+    async fn r6_2_p2z_stale_incarnation_minted_via_sim_refused_by_rk() {
+        let mut world = SimWorld::new("m5-r6-2", 602);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "R6-2 P2z", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&docket, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        let old_boot = world.providers[pidx].sandboxes[&name].boot;
+        let a1 = world.current_attempt(run1).unwrap();
+        world.providers[pidx].complete_attempt(&name, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run1).status == RunStatus::Ended).await.unwrap();
+        world.providers[pidx].delete_volume(&name, true).unwrap();
+        world.step(1_000).await.unwrap();
+
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&docket, spec, &req2).unwrap();
+        world.run_until(10_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        let wid = enroll::sandbox_worker(world.providers[pidx].provider_id, &name);
+        let session_before = world.shared.lock().workers.session_of(wid);
+
+        // Mint via `SimProvider::mint_credential` AFTER recreate, passing `old_boot`:
+        // must mint for `old_boot`'s incarnation key (K1), NOT the new incarnation's key (K2).
+        let cred = world.providers[pidx].mint_credential(&name, old_boot, SIM_CRED_TTL_S);
+        let reg = Register {
+            v: 1,
+            minor_min: 0,
+            minor_max: 1,
+            control: world.providers[pidx].control,
+            principal: Principal::Worker { worker: wid, enrollment: 0 },
+            boot: old_boot,
+            capabilities: Some(sandbox_capabilities(&format!("sbx-yard-{name}"), "activation.delivery_gate")),
+            pools: vec![],
+            inventory: Inventory {
+                revision: 1,
+                base: None,
+                runtimes: vec![],
+                reservations: vec![],
+                launches: vec![],
+                capacity: CapacityNow { slots_free: 1, slots_total: 1, unmanaged_agents: 0, disk_free_mb: 32768, draining: false },
+            },
+            cursors: Cursors { commands_acked: 0, written: vec![] },
+        };
+        let (st, body) =
+            post_raw(world.shared.clone(), "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred}"))], serde_json::to_vec(&reg).unwrap()).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "stale incarnation minted via SimProvider must be refused, got {st} {v}");
+        assert_eq!(v["refusal"].as_str(), Some("not_enrolled"));
+        assert_eq!(world.shared.lock().workers.session_of(wid), session_before, "new incarnation's session must stay intact");
+        for _ in 0..6 {
+            world.step(5_000).await.unwrap();
+        }
+        let row2 = cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap();
+        assert_eq!(row2.state, "active", "recreated sandbox must not be quarantined");
+    }
+
+    /// R6 Item 3 (`m5a5_probe_sweep_cost_big_store`): `has_closed_docket_sandboxes`
+    /// starts from the indexed candidate sandbox rows rather than scanning `exec_attempts`,
+    /// so a host-only store with 20k closed-docket attempts pays < 5 ms.
+    #[tokio::test]
+    async fn r6_3_closed_docket_sweep_fast_on_20k_host_attempts() {
+        let mut world = SimWorld::new("m5-r6-3", 603);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "R6-3 cost", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run1 = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        let a1 = world.current_attempt(run1).unwrap();
+        world.providers[pidx].complete_attempt(&name, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run1).status == RunStatus::Ended).await.unwrap();
+        world.step(500).await.unwrap();
+        let wid = enroll::sandbox_worker(world.providers[pidx].provider_id, &name);
+
+        let core = world.shared.lock();
+        let c = core.store.conn();
+        let cols = |t: &str| -> Vec<String> {
+            let mut st = c.prepare(&format!("PRAGMA table_info({t})")).unwrap();
+            st.query_map([], |r| r.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let clone = |t: &str, wher: &str, n: usize, over: &[(&str, &str)]| {
+            let cs_ = cols(t);
+            let sel: Vec<String> = cs_.iter().map(|col| over.iter().find(|(k, _)| k == col).map(|(_, e)| e.to_string()).unwrap_or_else(|| col.clone())).collect();
+            let sql = format!(
+                "WITH RECURSIVE k(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM k WHERE i < {}) INSERT INTO {t} ({}) SELECT {} FROM {t}, k WHERE {wher}",
+                n - 1,
+                cs_.join(", "),
+                sel.join(", ")
+            );
+            c.execute(&sql, []).unwrap();
+        };
+        let (nw, m) = (2_000usize, 10usize);
+        clone("dockets", &format!("id = '{docket}'"), nw, &[("id", "'DX-' || i")]);
+        clone(
+            "exec_workers",
+            &format!("worker_id = '{}'", wid.hex()),
+            nw,
+            &[("worker_id", "printf('%032x', 1000000 + i)"), ("sandbox", "'sbx-' || i"), ("label", "'yard:sbx-' || i"), ("key", "key || '-' || i"), ("session_id", "NULL")],
+        );
+        clone(
+            "exec_runs",
+            &format!("run_id = '{}'", run1.hex()),
+            nw * m,
+            &[("run_id", "printf('%032x', 2000000 + i)"), ("docket", &format!("'DX-' || (i / {m})")), ("ordinal", &format!("1000 + (i % {m})")), ("role_instance", "NULL")],
+        );
+        clone(
+            "exec_attempts",
+            &format!("run_id = '{}' AND n = 1", run1.hex()),
+            nw * m,
+            &[
+                ("run_id", "printf('%032x', 2000000 + i)"),
+                ("worker_id", &format!("printf('%032x', 1000000 + (i / {m}))")),
+                ("offer_id", "printf('o%031x', i)"),
+                ("workspace_key", "'wk-' || i"),
+                ("created_at", "printf('2026-01-01T00:%02d:%02d.%03dZ', (i / 3600) % 60, (i / 60) % 60, i % 1000)"),
+            ],
+        );
+        // Convert the 20k attempts to host-only history on closed dockets with 20 KB states.
+        c.execute("UPDATE exec_workers SET kind = 'host', sandbox = NULL, provider_id = NULL WHERE sandbox LIKE 'sbx-%'", []).unwrap();
+        c.execute("UPDATE dockets SET state = json_set(state, '$.status', 'done', '$.pad', printf('%.20000c', 'x')) WHERE id LIKE 'DX-%'", []).unwrap();
+
+        // Assert query plan drives from the partial index with no full SCAN of exec_attempts.
+        let plan: Vec<String> = {
+            let sql = format!("EXPLAIN QUERY PLAN SELECT EXISTS ({})", crate::control::providers::CLOSED_DOCKET_SANDBOXES_SQL);
+            let mut st = c.prepare(&sql).unwrap();
+            st.query_map([], |r| r.get::<_, String>(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert!(!plan.iter().any(|p| p.contains("SCAN a") || p.contains("SCAN exec_attempts")), "closed-docket sweep must not full-scan exec_attempts, got plan {plan:?}");
+
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            assert!(!crate::control::providers::has_closed_docket_sandboxes(c).unwrap());
+            best = best.min(t.elapsed());
+        }
+        assert!(best.as_millis() < 5, "host-only 20k-attempt sweep pre-check must be < 5 ms, took {best:?}");
+    }
+
+    /// R6 Item 4: `sandbox_refused` on an idle quarantined row stamps `volume_released_at`
+    /// so closing the docket later does not send a second `ReleaseSandbox { keep_volume: false }`.
+    #[tokio::test]
+    async fn r6_4_sandbox_refused_marks_volume_released_so_docket_close_does_not_double_release() {
+        let mut world = SimWorld::new("m5-r6-4", 604);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "R6-4 refused once", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&docket, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        let a1 = world.current_attempt(run1).unwrap();
+        world.providers[pidx].complete_attempt(&name, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run1).status == RunStatus::Ended).await.unwrap();
+        world.step(500).await.unwrap();
+
+        // Quarantine the idle sandbox row (not revoked, so docket-close queries still consider it).
+        let wid = enroll::sandbox_worker(world.providers[pidx].provider_id, &name);
+        world.shared.lock().store.conn().execute("UPDATE exec_workers SET state = 'quarantined' WHERE worker_id = ?1", [wid.hex()]).unwrap();
+
+        // Start run 2: A2 refuses `sb-d-1` with `sandbox_refused` (sending keep_volume=false once),
+        // provider rotates to `sb-d-1-2` and runs run 2 to completion.
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&docket, spec, &req2).unwrap();
+        world.run_until(10_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        let a2 = world.current_attempt(run2).unwrap();
+        let name2 = format!("{name}-2");
+        world.providers[pidx].complete_attempt(&name2, a2.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run2).status == RunStatus::Ended).await.unwrap();
+        world.step(500).await.unwrap();
+
+        // Close the docket and run several sweep passes: `sb-d-1` was ALREADY released by
+        // `sandbox_refused`, so it must never be released a second time.
+        world.shared.lock().append(&docket, "set", &crate::hub::Who::Owner, None, serde_json::json!({ "status": "done" })).unwrap();
+        for _ in 0..5 {
+            world.step(1_000).await.unwrap();
+        }
+        let drops_old: Vec<_> = world.providers[pidx].releases.iter().filter(|(n, keep)| n == &name && !keep).collect();
+        assert_eq!(drops_old.len(), 1, "sandbox_refused row {name} must not receive a second ReleaseSandbox on docket close, got {:?}", world.providers[pidx].releases);
     }
 }

@@ -585,62 +585,45 @@ pub fn release_docket_sandboxes(c: &Connection, docket: &str, at: &str) -> Resul
     Ok(providers)
 }
 
+/// R6-3 (§10.9): candidate-driven query for idle sandboxes whose latest attempt's
+/// docket is closed (`done`) or dropped (`dropped`). Starts from the partial index
+/// `exec_workers_unreleased_sandbox`, checks `exec_attempts_worker` for live attempts,
+/// seeks the single latest attempt via `exec_attempts_worker_latest`, and only then
+/// reads that docket's status (paying ~0 on host-only stores).
+pub(crate) const CLOSED_DOCKET_SANDBOXES_SQL: &str = "
+  SELECT w.worker_id
+  FROM exec_workers w
+  WHERE w.kind = 'sandbox'
+    AND w.state <> 'revoked'
+    AND w.volume_released_at IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM exec_attempts live
+      WHERE live.worker_id = w.worker_id AND live.phase <> 'ended'
+    )
+    AND (
+      SELECT CASE WHEN json_valid(d.state) THEN COALESCE(json_extract(d.state, '$.status'), '') ELSE '' END
+      FROM exec_attempts a
+      JOIN exec_runs r ON r.run_id = a.run_id
+      JOIN dockets d ON d.id = r.docket
+      WHERE a.worker_id = w.worker_id
+      ORDER BY a.created_at DESC, a.rowid DESC
+      LIMIT 1
+    ) IN ('done', 'dropped')
+";
+
 /// Read-only check for whether `sweep_closed_docket_sandboxes` has work to do.
 pub fn has_closed_docket_sandboxes(c: &Connection) -> Result<bool> {
-    Ok(c.query_row(
-        "SELECT EXISTS (
-           SELECT 1
-           FROM exec_workers w
-           JOIN exec_attempts a ON a.worker_id = w.worker_id
-           JOIN exec_runs r ON r.run_id = a.run_id
-           JOIN dockets d ON d.id = r.docket
-           WHERE w.kind = 'sandbox'
-             AND w.state <> 'revoked'
-             AND w.volume_released_at IS NULL
-             AND json_valid(d.state)
-             AND COALESCE(json_extract(d.state, '$.status'), '') IN ('done', 'dropped')
-             AND NOT EXISTS (
-               SELECT 1 FROM exec_attempts live
-               WHERE live.worker_id = w.worker_id AND live.phase <> 'ended'
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM exec_attempts newer
-               WHERE newer.worker_id = w.worker_id
-                 AND (newer.created_at > a.created_at OR (newer.created_at = a.created_at AND newer.rowid > a.rowid))
-             )
-         )",
-        [],
-        |r| r.get(0),
-    )?)
+    let sql = format!("SELECT EXISTS ({CLOSED_DOCKET_SANDBOXES_SQL})");
+    Ok(c.query_row(&sql, [], |r| r.get(0))?)
 }
 
-/// R5-3 (§10.9): idempotent periodic sweep for idle sandboxes whose latest
+/// R5-3 / R6-3 (§10.9): idempotent periodic sweep for idle sandboxes whose latest
 /// attempt's docket is closed (`done`) or dropped (`dropped`), catching closes
 /// that arrived by replication (`store.insert_ordered_batch` / `insert_ordered`)
 /// without passing through `Core::commit`.
 pub fn sweep_closed_docket_sandboxes(c: &Connection, at: &str) -> Result<Vec<ProviderId>> {
     let workers: Vec<String> = {
-        let mut st = c.prepare(
-            "SELECT DISTINCT w.worker_id
-             FROM exec_workers w
-             JOIN exec_attempts a ON a.worker_id = w.worker_id
-             JOIN exec_runs r ON r.run_id = a.run_id
-             JOIN dockets d ON d.id = r.docket
-             WHERE w.kind = 'sandbox'
-               AND w.state <> 'revoked'
-               AND w.volume_released_at IS NULL
-               AND json_valid(d.state)
-               AND COALESCE(json_extract(d.state, '$.status'), '') IN ('done', 'dropped')
-               AND NOT EXISTS (
-                 SELECT 1 FROM exec_attempts live
-                 WHERE live.worker_id = w.worker_id AND live.phase <> 'ended'
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM exec_attempts newer
-                 WHERE newer.worker_id = w.worker_id
-                   AND (newer.created_at > a.created_at OR (newer.created_at = a.created_at AND newer.rowid > a.rowid))
-               )",
-        )?;
+        let mut st = c.prepare(CLOSED_DOCKET_SANDBOXES_SQL)?;
         st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
     let mut providers = Vec::new();

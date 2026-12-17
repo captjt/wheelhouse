@@ -418,10 +418,15 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
                     return Err(unauthenticated("The sandbox is gone.").into());
                 }
                 // V26 (§10.2, §10.3): bind `whsbx1` to the sandbox row's current receipt key.
-                // A mismatch means this credential belongs to an older incarnation: refuse
-                // with final 401 `not_enrolled` across register, exchange, blobs, and tokens/claim.
+                // A retired key in `exec_worker_keys` gets a final `401 not_enrolled`; an unseen
+                // key (e.g. a new incarnation racing ahead of `CapacityReserved`) gets a transient
+                // 401 so the pod backs off and retries.
                 if !wr.key.is_empty() && enroll::receipt_key_fingerprint(&wr.key) != claim.rk {
-                    return Err(final_401("This sandbox credential's receipt key does not match the current enrollment.", NOT_ENROLLED));
+                    let retired = rk_matches_retired_key(c, claim.worker, &claim.rk).map_err(|e| Deny::from(unavailable("reading retired sandbox keys", &e)))?;
+                    if retired {
+                        return Err(final_401("This sandbox credential's receipt key belongs to a retired enrollment.", NOT_ENROLLED));
+                    }
+                    return Err(unauthenticated("This sandbox credential's receipt key is not current yet; try again after CapacityReserved.").into());
                 }
                 true
             }
@@ -444,6 +449,20 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
         label,
         kind: AuthedKind::Sandbox { provider: claim.provider, sandbox: claim.sandbox, boot: claim.boot, rk: claim.rk, row_exists: wrow_exists },
     })
+}
+
+/// V26 (§10.2): true when `rk` matches any retired receipt key previously held
+/// by `worker` in `exec_worker_keys`.
+fn rk_matches_retired_key(c: &rusqlite::Connection, worker: WorkerId, rk: &str) -> Result<bool> {
+    let mut st = c.prepare("SELECT key FROM exec_worker_keys WHERE worker_id = ?1 AND retired_at IS NOT NULL")?;
+    let mut rows = st.query([worker.hex()])?;
+    while let Some(r) = rows.next()? {
+        let k: String = r.get(0)?;
+        if enroll::receipt_key_fingerprint(&k) == rk {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// §10.2's host, provider, and sandbox authentication, from headers alone (V14g):
@@ -1819,7 +1838,10 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
             if let Some(k) = row_key.as_deref().filter(|k| !k.is_empty())
                 && enroll::receipt_key_fingerprint(k) != *rk
             {
-                return Ok(Err(final_401("This sandbox credential's receipt key does not match the current enrollment.", NOT_ENROLLED)));
+                if rk_matches_retired_key(c, w, rk)? {
+                    return Ok(Err(final_401("This sandbox credential's receipt key belongs to a retired enrollment.", NOT_ENROLLED)));
+                }
+                return Ok(Err(unauthenticated("This sandbox credential's receipt key is not current yet; try again after CapacityReserved.").into()));
             }
             if claimed_enrollment != 0 && i64::from(claimed_enrollment) != enrollment {
                 return Ok(Err(final_401("This sandbox enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED)));

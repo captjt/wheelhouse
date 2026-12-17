@@ -920,6 +920,7 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                         Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox: sandbox.clone(), keep_volume: false, reason: Some("sandbox_refused".into()) }),
                         at,
                     )?;
+                    c.execute("UPDATE exec_workers SET volume_released_at = ?2 WHERE worker_id = ?1", params![worker.hex(), at])?;
                 }
                 let end = End { retryable: true, counted: true, ..End::new(Outcome::NotStarted, reason) };
                 apply(tx, s, &run, &a, a3, Effects { end: Some(end), at: Some(at.to_string()), ..Default::default() })?;
