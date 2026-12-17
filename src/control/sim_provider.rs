@@ -2918,4 +2918,64 @@ mod tests {
         assert_eq!(world.run_row(run2).status, RunStatus::Ended, "counted refusal must still end run2 at MAX_REQUEUES");
         assert_eq!(world.run_row(run2).requeues, crate::execution::transition::MAX_REQUEUES);
     }
+
+    /// R5 Item 3: a docket close that arrives by replication (`store.insert_ordered_batch`,
+    /// bypassing `Core::commit`, as `src/fleet/follow.rs:725` does) is picked up by
+    /// A3w's periodic sweep (`dispatch::withdraw_with`), releasing the idle sandbox
+    /// with `keep_volume: false` exactly ONCE (idempotent across subsequent passes).
+    #[tokio::test]
+    async fn r5_3_replicated_docket_close_releases_sandbox_once_on_sweep() {
+        let mut world = SimWorld::new("m5-r5-3", 503);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "R5-3 replicated close", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        let a = world.current_attempt(run).unwrap();
+        world.providers[pidx].complete_attempt(&name, a.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run).status == RunStatus::Ended).await.unwrap();
+        world.step(500).await.unwrap();
+        assert_eq!(world.providers[pidx].releases, vec![(name.clone(), true)], "review docket keeps volume after run end");
+
+        // Ingest a replicated `set { status: "done" }` via `store.insert_ordered_batch`
+        // (as `fleet/follow.rs` / `team/member.rs` do), bypassing `Core::commit`.
+        {
+            let mut core = world.shared.lock();
+            let prev = core.store.entries(&docket).unwrap().last().cloned().unwrap();
+            let prev_chain = crate::record::chain::parse_chain(&prev.chain).unwrap();
+            let peer_key = Key::from_seed("peer-mac", &[53u8; 32]).unwrap();
+            let at = crate::time::now_ms();
+            let entry = crate::record::Entry::new(&docket, "set", &at, crate::record::entry::Actor::new("person", "peer-owner")).data(serde_json::json!({ "status": "done" }));
+            let env = crate::record::envelope::Envelope::sign(&serde_json::to_vec(&entry).unwrap(), &peer_key);
+            let raw_env = serde_json::to_string(&env).unwrap();
+            let id_bytes = crate::record::chain::entry_id(raw_env.as_bytes());
+            let chain = crate::record::hex::encode(&crate::record::chain::next(&prev_chain, &id_bytes));
+            let node = prev.node.clone();
+            let stored =
+                crate::record::Stored { id: crate::record::chain::id_string(&id_bytes), docket: docket.clone(), node: node.clone(), seq: prev.seq + 1, chain, envelope: raw_env };
+            core.store
+                .insert_ordered_batch(
+                    Some(node.as_str()),
+                    &[stored],
+                    |_| Ok(crate::store::Opened { kind: "set".into(), at: at.clone(), keyid: peer_key.keyid(), with: entry.clone() }),
+                    |s, e, st| {
+                        st.get_or_insert_with(|| crate::record::DocketState::new(&s.docket)).apply(&s.node, s.seq, &s.chain, e);
+                        true
+                    },
+                )
+                .unwrap();
+            assert_eq!(core.store.state(&docket).unwrap().map(|s| s.status.clone()), Some("done".into()));
+        }
+
+        // Run multiple passes: A3w's sweep must release the idle sandbox with keep_volume=false
+        // exactly ONCE, never sending duplicates across later passes.
+        for _ in 0..5 {
+            world.step(1_000).await.unwrap();
+        }
+        let drops: Vec<_> = world.providers[pidx].releases.iter().filter(|(n, keep)| n == &name && !keep).collect();
+        assert_eq!(drops.len(), 1, "replicated docket close must release idle sandbox exactly once, got {:?}", world.providers[pidx].releases);
+    }
 }

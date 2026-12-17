@@ -289,7 +289,10 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
                     let w = WorkerId::parse(&wid).map_err(|e| anyhow!("{e}"))?;
                     let wp = cs::worker_principal(w);
                     tx.conn().execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&wp])?;
-                    tx.conn().execute("UPDATE exec_workers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE worker_id = ?1", params![w.hex(), at])?;
+                    tx.conn().execute(
+                        "UPDATE exec_workers SET state = 'revoked', session_id = NULL, volume_released_at = ?2, updated_at = ?2 WHERE worker_id = ?1",
+                        params![w.hex(), at],
+                    )?;
                     super::agent_api::revoke_worker(tx.conn(), w, &at)?;
                     ended_attempts.extend(enroll::revoked(tx, s, w)?);
                     for a in cs::held_on_worker(tx.conn(), w)? {
@@ -439,7 +442,7 @@ pub fn upsert_sandbox_worker(
                     "UPDATE exec_workers SET label = ?2, key = ?3, enrollment = ?4, state = 'active', grant_json = ?5,
                        capabilities = COALESCE(?6, capabilities), provider_id = ?7, sandbox = ?8,
                        session_id = NULL, boot_id = NULL, connection = 0, commands_acked = 0, inventory_rev = 0,
-                       obs_quality = 'unknown', updated_at = ?9 WHERE worker_id = ?1",
+                       obs_quality = 'unknown', volume_released_at = NULL, updated_at = ?9 WHERE worker_id = ?1",
                     params![worker.hex(), label, receipt_key, i64::from(next), grant_s, caps_s, provider.hex(), sandbox, at],
                 )?;
                 next
@@ -510,12 +513,21 @@ pub fn release_sandbox_if_idle(c: &Connection, worker: WorkerId, keep_volume: bo
     if prov.state == "revoked" {
         return Ok(None);
     }
+    if !keep_volume {
+        let already_released: bool = c.query_row("SELECT volume_released_at IS NOT NULL FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| r.get(0))?;
+        if already_released {
+            return Ok(None);
+        }
+    }
     let live: i64 = c.query_row("SELECT COUNT(*) FROM exec_attempts WHERE worker_id = ?1 AND phase <> 'ended'", [worker.hex()], |r| r.get(0))?;
     if live > 0 {
         return Ok(None);
     }
     let principal = cs::provider_principal(provider);
     cs::outbox_push(c, &principal, Lane::Run, None, None, Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox, keep_volume, reason: None }), at)?;
+    if !keep_volume {
+        c.execute("UPDATE exec_workers SET volume_released_at = ?2 WHERE worker_id = ?1", params![worker.hex(), at])?;
+    }
     Ok(Some(provider))
 }
 
@@ -531,6 +543,7 @@ pub fn release_docket_sandboxes(c: &Connection, docket: &str, at: &str) -> Resul
              JOIN exec_runs r ON r.run_id = a.run_id
              WHERE w.kind = 'sandbox'
                AND w.state <> 'revoked'
+               AND w.volume_released_at IS NULL
                AND r.docket = ?1
                AND NOT EXISTS (
                  SELECT 1 FROM exec_attempts live
@@ -563,6 +576,76 @@ pub fn release_docket_sandboxes(c: &Connection, docket: &str, at: &str) -> Resul
         if already {
             continue;
         }
+        if let Some(p) = release_sandbox_if_idle(c, w, false, at)?
+            && !providers.contains(&p)
+        {
+            providers.push(p);
+        }
+    }
+    Ok(providers)
+}
+
+/// Read-only check for whether `sweep_closed_docket_sandboxes` has work to do.
+pub fn has_closed_docket_sandboxes(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (
+           SELECT 1
+           FROM exec_workers w
+           JOIN exec_attempts a ON a.worker_id = w.worker_id
+           JOIN exec_runs r ON r.run_id = a.run_id
+           JOIN dockets d ON d.id = r.docket
+           WHERE w.kind = 'sandbox'
+             AND w.state <> 'revoked'
+             AND w.volume_released_at IS NULL
+             AND json_valid(d.state)
+             AND COALESCE(json_extract(d.state, '$.status'), '') IN ('done', 'dropped')
+             AND NOT EXISTS (
+               SELECT 1 FROM exec_attempts live
+               WHERE live.worker_id = w.worker_id AND live.phase <> 'ended'
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM exec_attempts newer
+               WHERE newer.worker_id = w.worker_id
+                 AND (newer.created_at > a.created_at OR (newer.created_at = a.created_at AND newer.rowid > a.rowid))
+             )
+         )",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// R5-3 (§10.9): idempotent periodic sweep for idle sandboxes whose latest
+/// attempt's docket is closed (`done`) or dropped (`dropped`), catching closes
+/// that arrived by replication (`store.insert_ordered_batch` / `insert_ordered`)
+/// without passing through `Core::commit`.
+pub fn sweep_closed_docket_sandboxes(c: &Connection, at: &str) -> Result<Vec<ProviderId>> {
+    let workers: Vec<String> = {
+        let mut st = c.prepare(
+            "SELECT DISTINCT w.worker_id
+             FROM exec_workers w
+             JOIN exec_attempts a ON a.worker_id = w.worker_id
+             JOIN exec_runs r ON r.run_id = a.run_id
+             JOIN dockets d ON d.id = r.docket
+             WHERE w.kind = 'sandbox'
+               AND w.state <> 'revoked'
+               AND w.volume_released_at IS NULL
+               AND json_valid(d.state)
+               AND COALESCE(json_extract(d.state, '$.status'), '') IN ('done', 'dropped')
+               AND NOT EXISTS (
+                 SELECT 1 FROM exec_attempts live
+                 WHERE live.worker_id = w.worker_id AND live.phase <> 'ended'
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM exec_attempts newer
+                 WHERE newer.worker_id = w.worker_id
+                   AND (newer.created_at > a.created_at OR (newer.created_at = a.created_at AND newer.rowid > a.rowid))
+               )",
+        )?;
+        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    let mut providers = Vec::new();
+    for wid in workers {
+        let w = WorkerId::parse(&wid).map_err(|e| anyhow!("{e}"))?;
         if let Some(p) = release_sandbox_if_idle(c, w, false, at)?
             && !providers.contains(&p)
         {

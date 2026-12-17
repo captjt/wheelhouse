@@ -925,6 +925,7 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                 apply(tx, s, &run, &a, a3, Effects { end: Some(end), at: Some(at.to_string()), ..Default::default() })?;
                 return Ok((Disposition::Refused, Some(reason), None));
             }
+            c.execute("UPDATE exec_workers SET volume_released_at = NULL WHERE worker_id = ?1 AND volume_released_at IS NOT NULL", [worker.hex()])?;
             c.execute(
                 "UPDATE exec_attempts SET worker_id = ?3, enrollment = ?4, first_enrollment = ?4, obs_quality = 'current', obs_reason = NULL, obs_at = ?5
                  WHERE run_id = ?1 AND n = ?2",

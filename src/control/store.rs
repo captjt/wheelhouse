@@ -882,6 +882,7 @@ pub const M5_COLUMNS: &[(&str, &str)] = &[
     ("exec_providers", "minor INTEGER NOT NULL DEFAULT 0"),
     ("exec_providers", "features TEXT"),
     ("exec_workers", "owner_revoked INTEGER NOT NULL DEFAULT 0"),
+    ("exec_workers", "volume_released_at TEXT"),
 ];
 
 /// M5's change-feed triggers: provider pool upserts and removals, plus

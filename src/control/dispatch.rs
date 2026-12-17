@@ -1276,11 +1276,12 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
             prov_due.push((me, p, label, "whose offer expired".to_string(), ReasonCode::OfferExpired));
         }
     }
-    if due.is_empty() && prov_due.is_empty() {
+    let sweep_closed = super::providers::has_closed_docket_sandboxes(core.store.conn())?;
+    if due.is_empty() && prov_due.is_empty() && !sweep_closed {
         return Ok(Vec::new());
     }
     let at = clock.wall();
-    let (moved, _) = core.commit(&[Who::Hub], |tx, s| {
+    let ((moved, release_providers), _) = core.commit(&[Who::Hub], |tx, s| {
         let mut moved = Vec::new();
         for (me, w, label, why, counted) in &due {
             if withdraw_one(tx, s, *me, *w, label, why, *counted, &at)? {
@@ -1292,7 +1293,8 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                 moved.push(*me);
             }
         }
-        Ok(moved)
+        let release_providers = if sweep_closed { super::providers::sweep_closed_docket_sandboxes(tx.conn(), &at)? } else { Vec::new() };
+        Ok((moved, release_providers))
     })?;
     for me in &moved {
         core.runs.offer_queued.remove(me);
@@ -1309,8 +1311,11 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
             }
         }
     }
-    if !moved.is_empty() {
+    if !moved.is_empty() || !release_providers.is_empty() {
         core.runs.outbox.notify_waiters();
+        for p in &release_providers {
+            core.workers.poke(&cs::provider_principal(*p));
+        }
     }
     Ok(moved.into_iter().map(|me| me.run).collect())
 }
