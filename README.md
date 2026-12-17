@@ -60,8 +60,8 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
   each agent on whichever of your Macs you choose, or wherever it fits.
   Answer them all from one Inbox, on any Mac or your phone; a laptop that
   sleeps mid-run picks up where it was; and only the Studio writes to
-  GitHub. Or pair two hubs, and hand a docket to the other Mac with its
-  unpushed commits and uncommitted changes.
+  GitHub. Paired hubs and the pen, the old way, still work until they're
+  removed.
 - **Teams.** A wheelhouse of wheelhouses: share the dockets you choose
   with your teammates, see who's on each, people and agents alike, and let
   your agents work with theirs across Macs, on one signed record. Your

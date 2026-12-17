@@ -1,6 +1,6 @@
 ---
 title: Pair two hubs
-description: Pair the hubs on two Macs so each follows the other's own dockets, read only, and answers its agents. Give each Mac its node id and prefix, make the fleet on one, back up its root key, pair the other by six words read off its screen, and choose what each serves.
+description: The old way, until it is removed. Pair the hubs on two Macs so each follows the other's own dockets, read only, and answers its agents. Give each Mac its node id and prefix, make the fleet on one, back up its root key, pair the other by six words read off its screen, and choose what each serves.
 ---
 
 import { Aside, Steps } from "@astrojs/starlight/components";
@@ -8,6 +8,13 @@ import FleetDiagram from "../../../components/FleetDiagram.astro";
 import Experimental from "../../../components/Experimental.astro";
 
 <Experimental of="fleet" />
+
+<Aside type="caution" title="The old way">
+Paired hubs are the old way to make a fleet, and will be removed. For a new
+fleet, [enroll your other Macs as workers](/fleet/workers/): the Studio keeps
+every docket and runs work on whichever Mac fits, with no pen to hand over.
+These pages are for Macs that are paired today.
+</Aside>
 
 [Workers](/fleet/workers/) run the Studio's work on your other Macs. Pairing
 is for each Mac's **own** dockets: the two hubs each keep their own record,

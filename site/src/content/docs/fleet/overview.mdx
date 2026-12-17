@@ -53,14 +53,14 @@ from then on.
   places each role on a worker that can run it, and is the one Mac that
   posts and pushes. See [Review and Build in a fleet](/fleet/controllers/).
 
-## Paired hubs
+## Paired hubs, the old way
 
 Before workers, two Macs in a fleet were **paired**: each hub keeps its own
 dockets, follows the other's read only, answers its agents, and hands a
 docket's **pen** (who writes it, with its work) between them. Pairing still
-works, and it doesn't depend on workers. Pair the hubs to read and answer
-each other's own dockets; enroll a worker to run the Studio's work. See
-[Pair two hubs](/fleet/pair/).
+works for Macs already paired, but it's the old way and will be removed.
+Workers do what it did, with no pen to hand over: set up a new fleet with
+them. See [Pair two hubs](/fleet/pair/) if you have paired Macs today.
 
 ## Words this section uses
 
@@ -74,7 +74,7 @@ each other's own dockets; enroll a worker to run the Studio's work. See
 | Pool | A name for a group of workers, such as `mac` |
 | Invite | A one-use code, made on the Studio, that lets one Mac enroll |
 | Node id, prefix | A Mac's short name (`studio`) and the letter it numbers its dockets under (`S`) |
-| Pen | For paired hubs: which Mac writes a docket now |
+| Pen | For paired hubs, the old way: which Mac writes a docket now |
 
 ## What you need
 

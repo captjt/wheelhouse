@@ -1,16 +1,18 @@
 # Fleets
 
-A fleet is your Macs working as one. Wheelhouse makes one in two ways, which
-work together or apart:
+A fleet is your Macs working as one: a control plane and its workers.
+Paired hubs, the older way, still work beside it until they're removed:
 
 - **A control plane and its workers.** One Mac's hub, called the Studio
   here, is the **control plane**. It keeps the dockets, decides where each
   run goes, holds your approvals, and makes every write to GitHub. Your
   other Macs **enroll** as its **workers**. Each runs the agents the Studio
   places on it, in that Mac's own Rex, and reports on them.
-- **Paired hubs.** Two hubs, each with its own dockets, follow each other
-  read only, answer each other's agents, and hand a docket's **pen** (which
-  Mac writes it, with its work) between them, with no server in between.
+- **Paired hubs (legacy).** Two hubs, each with its own dockets, follow
+  each other read only, answer each other's agents, and hand a docket's
+  **pen** (which Mac writes it, with its work) between them, with no server
+  in between. They're the old way, kept while existing paired Macs move to
+  a control plane, and will be removed: don't build new work on them.
 
 This page is for whoever keeps a fleet running or works on its code: how
 it works, what to run, and what happens when something fails. The user's
@@ -991,7 +993,13 @@ folds each docket as before. To go back to the store exactly as
 it was, stop the hub and put `wheelhouse.db.pre-strands` in place of
 `wheelhouse.db`: anything written since is lost on this Mac.
 
-## Paired hubs
+## Paired hubs (legacy)
+
+Paired hubs are the old way to have a fleet, and will be removed. A control
+plane with workers does what they did: one Mac keeps the dockets, and runs
+go to whichever Mac fits, with no pen to hand over. They stay for now so
+paired Macs keep working while they move to a control plane: set up a new
+fleet with workers, and don't build new work on pairing or the pen.
 
 Two hubs, each with its node id and prefix, pair into a fleet. Each keeps
 its own dockets and its own control plane, copies what the other serves it,

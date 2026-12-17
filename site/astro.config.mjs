@@ -102,10 +102,11 @@ export default defineConfig({
             { label: "Start runs on any Mac", slug: "fleet/runs" },
             { label: "When a Mac sleeps", slug: "fleet/asleep" },
             { label: "Review and Build in a fleet", slug: "fleet/controllers" },
-            { label: "Pair two hubs", slug: "fleet/pair" },
-            { label: "Answer from either Mac", slug: "fleet/answer" },
-            { label: "Hand off work with the pen", slug: "fleet/pen" },
             { label: "How it stays correct", slug: "fleet/correct" },
+            // Paired hubs: the old way, until they're removed.
+            { label: "Pair two hubs (legacy)", slug: "fleet/pair" },
+            { label: "Answer from either Mac (legacy)", slug: "fleet/answer" },
+            { label: "Hand off work with the pen (legacy)", slug: "fleet/pen" },
           ],
         },
         {
