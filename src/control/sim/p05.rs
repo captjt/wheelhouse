@@ -405,19 +405,18 @@ impl PublishEnv {
         let work_dir = root.join("work");
         std::fs::create_dir_all(&state_dir)?;
         std::fs::create_dir_all(&gh_dir)?;
-        std::fs::create_dir_all(&bare)?;
+        std::fs::create_dir_all(bare.parent().unwrap())?;
         std::fs::create_dir_all(&work_dir)?;
         std::fs::write(gh_dir.join("login"), "you\n")?;
         sync_fake_gh_clock(&gh_dir, clock)?;
 
-        git_sync(&bare, &["init", "--bare", "-b", "main"]);
         git_sync(&work_dir, &["init", "-b", "main"]);
         std::fs::write(work_dir.join("README.md"), "p05 soak\n")?;
         git_sync(&work_dir, &["add", "README.md"]);
         git_sync(&work_dir, &["commit", "-m", "init"]);
         let base_sha = GitOid::parse(&git_sync(&work_dir, &["rev-parse", "HEAD"])).unwrap();
+        git_sync(root, &["clone", "--bare", work_dir.to_str().unwrap(), bare.to_str().unwrap()]);
         git_sync(&work_dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
-        git_sync(&work_dir, &["push", "origin", "main"]);
 
         // Seed 30 open PRs in fake-gh (PR #101..#130) + review comments (IDs 1001..1030)
         // for Review rounds to post reviews and comment replies against.
