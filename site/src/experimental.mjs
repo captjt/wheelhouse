@@ -8,7 +8,8 @@
 export const experimental = {
   // Calls: a call's transcript, and what the Listener proposes from it.
   calls: true,
-  // Two Macs: the fleet, pairing, answering across Macs, and the pen.
+  // The fleet: workers and runs on other Macs, paired hubs, answering
+  // across Macs, and the pen.
   fleet: true,
   // The composer's commands: @agent and @all, /ask, /decide and /task.
   // Plain messages and notes in the composer aren't experimental.

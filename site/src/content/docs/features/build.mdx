@@ -4,6 +4,7 @@ description: A docket's intent becomes a pull request. A builder plans and build
 ---
 
 import { Aside, Steps } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
 
 Build turns a docket into a pull request. The docket's **intent** is the spec:
 what must be true when it's done, and what's out of scope. A Linear or GitHub
@@ -148,6 +149,11 @@ reviewers do that.
 
 Each person's review and comment on the PR also comes home to the docket, so it
 reads as the whole story, and the next round starts from there.
+
+Each push, PR, reply and reviewer request is an **effect**: kept before it's
+sent, sent once, and listed under **Effects** in the sidebar. In a
+[fleet](/fleet/controllers/) <Experimental of="fleet" tag />, the builder can
+run on any Mac, its work moves with it, and the Studio pushes.
 
 <Aside>
 A round merges the base in by default, never a force-push. With

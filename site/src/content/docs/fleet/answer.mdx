@@ -1,6 +1,6 @@
 ---
 title: Answer from either Mac
-description: One Inbox across both Macs. Approve the other Mac's agents, answer their questions, see when a Mac is asleep, and keep one app on your phone for both Macs.
+description: With paired hubs, one Inbox across both Macs. Approve the other Mac's agents, answer their questions, see when a Mac is asleep, and keep one app on your phone for both Macs.
 ---
 
 import { Aside } from "@astrojs/starlight/components";
@@ -10,9 +10,14 @@ import Experimental from "../../../components/Experimental.astro";
 
 <Experimental of="fleet" />
 
-Once the Macs are paired, each Mac's Inbox lists what waits on you on both.
-The other Mac's items carry its name, such as **Mac Studio**. You answer
-most of them where you are.
+Once the hubs are [paired](/fleet/pair/), each Mac's Inbox lists what
+waits on you on both. The other Mac's items carry its name, such as **Mac
+Studio**. You answer most of them where you are.
+
+This page is about each Mac's own dockets. A [run](/fleet/runs/) the Studio
+placed on a worker is the Studio's: answer it in the Studio's app, as
+[Answer it from anywhere](/fleet/runs/#answer-it-from-anywhere) says,
+whether or not the hubs are paired.
 
 What shows is only what the other Mac [serves](/fleet/pair/#choose-what-each-mac-serves)
 this one. With the default, memory only, nothing of its agents crosses.
@@ -48,9 +53,10 @@ Some things are answered only on the Mac that runs them:
 - **Wheelhouse's own asks**, such as a Build's "Build it?" or a plan to
   approve. They never go to the other Mac.
 - **Reviews and stopped builds**, as above.
-- **Starting an agent**, bringing its pane to the front, or taking back a
-  message queued there. Do those in that Mac's app. From here, **View
-  pane** shows its screen.
+- **Starting an agent on one of its dockets**, bringing its pane to the
+  front, or taking back a message queued there. Do those in that Mac's app.
+  From here, **View pane** shows its screen. To start an agent on another
+  Mac, enroll it as a [worker](/fleet/workers/).
 
 Some of Claude Code's permission prompts don't say what they ask. One of
 those reads "Mac Studio's agent asks permission; it didn't say for what".

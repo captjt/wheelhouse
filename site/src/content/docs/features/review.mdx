@@ -4,6 +4,7 @@ description: A PR that requests you becomes a Review docket. Blind reviewers, a 
 ---
 
 import { Aside, Steps } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
 import Shot from "../../../components/Shot.astro";
 
 A PR that requests you by name, in a repo your review config lists, becomes one
@@ -180,6 +181,12 @@ Whoever posts, a review is refused when:
 
 Only you, the PR's own checker in `auto` mode, or the hub when your rule holds,
 can post. Only you can dismiss.
+
+Each post, and each reply and reviewer request, is an **effect**: kept before
+it's sent, sent once, and listed under **Effects** in the sidebar. If GitHub
+doesn't answer, Wheelhouse looks for it there before it would ever send it
+again. In a [fleet](/fleet/controllers/) <Experimental of="fleet" tag />, the
+reviewers can run on any Mac, and the Studio posts.
 
 ## Effort and guides
 

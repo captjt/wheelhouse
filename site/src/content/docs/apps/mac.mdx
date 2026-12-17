@@ -6,6 +6,7 @@ description: The native Mac app. Opens on the Inbox, with native Display control
 import { Aside } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 import Shots from "../../../components/Shots.astro";
+import Experimental from "../../../components/Experimental.astro";
 
 On the Mac, Wheelhouse is a native app, written in SwiftUI. It opens on your
 **Inbox** by default and follows the hub on this Mac, so everything you do in
@@ -20,7 +21,9 @@ your phone, and `wh`.
 
 - **A sidebar** with your places in one unified order: **Inbox**, **Reviews**,
   **Builds**, **Active**, **All dockets**, **Done**, **Agents**, **Traffic**,
-  **Team** (when in a workspace), **Memory**, and **Recap**. ⌘1 to ⌘9 jump to
+  **Team** (when in a workspace), **Memory**, **Recap**, and **Effects**, the
+  GitHub writes Review and Build make (see [Only the Studio writes to
+  GitHub](/fleet/controllers/#only-the-studio-writes-to-github)). ⌘1 to ⌘9 jump to
   each except Traffic (⌘8 is Memory, ⌘9 is Recap); `G` then `F` opens Traffic. Below those sit your **Views** (saved views) and your
   Rex sessions (and Herdr's, if you run it), with **Customize Sidebar…** at the bottom.
 - **Each list beside its docket,** as Mail does. Pick a row and its docket
@@ -182,6 +185,8 @@ the web app, `wh settings`, or disk:
 | **General** | Appearance (System, Light, or Dark), menu bar icon, ⌥⌘K, open at login, and custom model prices |
 | **Standing Orders** | Review's and Build's switches, Review posting rules, and Build gates |
 | **Agents** | Runtimes (Rex or Herdr), Build and Review agents, model pins, limits, and protocol options |
+| **Workers** | This hub's workers, **Invite a Mac**, and drain, grant or revoke <Experimental of="fleet" tag />. See [Add a Mac as a worker](/fleet/workers/) |
+| **Pools** | Named groups of workers, for placing runs <Experimental of="fleet" tag /> |
 | **Repos** | Per-repo notes, base branch, plan on PR, witnessed checks, posting rules, effort, and guides |
 | **Guides & Briefs** | Edit guides and briefs with **Compare with Built-in**, history, and **Reset** |
 | **Memory** | Session mode, auto hand-outs, budgets, embedding model, and Anthropic API key |

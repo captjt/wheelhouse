@@ -79,6 +79,26 @@ gets that machine's PATH. Its docket follows its status, and you approve,
 message and read it from Wheelhouse; for the agent to run `wh brief` itself,
 `wh` and its hooks have to be on that machine too.
 
+A Rex host is a terminal server the hub follows. A Mac that runs its own
+Wheelhouse can be more: enrolled as a [worker](/fleet/workers/)
+<Experimental of="fleet" tag />, it starts and watches the agents itself, in
+its own Rex, and the Studio places runs on it. A worker's Rex is its own:
+the Studio doesn't follow it as a Rex host. A fleet runs agents in Rex only.
+
+## How Wheelhouse drives Rex
+
+The hub reads and drives Rex in one of two ways: Rex's own API, or the `rex`
+command. `execution.rex`, in Settings → **Agents**, picks:
+
+| Value | Means |
+| --- | --- |
+| `auto` (the default) | The API when Rex answers on it, and the `rex` command otherwise, or when `WH_REX` names a `rex` binary. After 3 failed reconnects to the API, it goes back to the command |
+| `cli` | Always the `rex` command |
+| `api` | Always the API, with no fallback |
+
+It takes effect when the hub starts again. `wh worker status` says which is
+in use, and why; `wh workers ls` shows it for each worker.
+
 ## Addresses
 
 When an agent messages another with `wh send --to`, it names it by an address:
