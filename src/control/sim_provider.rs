@@ -1710,37 +1710,36 @@ mod tests {
         assert_eq!(world.phase(run), Some(AttemptPhase::Running), "provider attempt-stream event must not move the attempt");
     }
 
-    /// P9: `keep_volume` is decided from the docket's state BEFORE A19's writes:
-    /// an ordinary open docket keeps its volume (`keep_volume == true`), and a
-    /// closed docket drops it (`keep_volume == false`).
+    /// §10.9 (P9 / R4-1): a Review/Build docket stays open after A19 and keeps its
+    /// volume (`keep_volume == true`), while an ordinary docket closes `done` on A19
+    /// and drops its volume (`keep_volume == false`), as does a pre-closed docket.
     #[tokio::test]
     async fn r2_p9_keep_volume_reads_docket_before_a19_writes() {
         let mut world = SimWorld::new("m5-r2-p9", 209);
         seed_default_bundle(&world);
         let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
-        // Plain ordinary docket (`protocol: none`), NOT a review docket!
-        let d_open = world.open_docket("P9 ordinary open docket");
+        // Review docket stays open after A19 -> keep_volume == true.
+        let d_review = world.shared.lock().open(&crate::hub::Who::Hub, "P9 review open docket", serde_json::json!({ "protocol": "review" })).unwrap();
         let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
         let req1 = world.rng.req_id();
-        let run1 = world.submit(&d_open, spec.clone(), &req1).unwrap();
+        let run1 = world.submit(&d_review, spec.clone(), &req1).unwrap();
         world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
         let a1 = world.current_attempt(run1).unwrap();
-        let s1 = format!("sb-{}", d_open.to_ascii_lowercase());
+        let s1 = format!("sb-{}", d_review.to_ascii_lowercase());
         world.providers[pidx].complete_attempt(&s1, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
         world.run_until(5_000, 250, |w| !w.providers[pidx].releases.is_empty()).await.unwrap();
-        assert_eq!(world.providers[pidx].releases[0], (s1, true), "ordinary open docket keeps volume before A19's writes");
+        assert_eq!(world.providers[pidx].releases[0], (s1, true), "review docket stays open and keeps volume");
 
-        // Second docket closed before A19 arrives -> keep_volume == false.
-        let d_closed = world.open_docket("P9 closed docket");
+        // Ordinary docket closes `done` when its last run ends -> keep_volume == false.
+        let d_ord = world.open_docket("P9 ordinary docket");
         let req2 = world.rng.req_id();
-        let run2 = world.submit(&d_closed, spec, &req2).unwrap();
+        let run2 = world.submit(&d_ord, spec, &req2).unwrap();
         world.run_until(5_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
         let a2 = world.current_attempt(run2).unwrap();
-        let s2 = format!("sb-{}", d_closed.to_ascii_lowercase());
-        world.shared.lock().append_with(&d_closed, "set", &crate::hub::Who::Owner, None, serde_json::json!({ "status": "done" }), vec![]).unwrap();
+        let s2 = format!("sb-{}", d_ord.to_ascii_lowercase());
         world.providers[pidx].complete_attempt(&s2, a2.attempt_ref(), Outcome::Exited, 0).unwrap();
         world.run_until(5_000, 250, |w| w.providers[pidx].releases.len() >= 2).await.unwrap();
-        assert_eq!(world.providers[pidx].releases[1], (s2, false), "closed docket drops volume");
+        assert_eq!(world.providers[pidx].releases[1], (s2, false), "ordinary docket auto-closes done and drops volume");
     }
 
     /// P10: SimProvider mints `whsbx1` `exp` from its FakeClock so a 24-hour
@@ -2324,9 +2323,11 @@ mod tests {
         assert!(msg.to_ascii_lowercase().contains("new sandbox name"), "CLI revoke message for sandbox must tell provider to use a new sandbox name, got: {msg}");
     }
 
-    /// R3 P3: an ordinary docket's sandbox volume is kept (`keep_volume: true`) when
-    /// its run ends, then released (`keep_volume: false`) when the docket is closed
-    /// or dropped.
+    /// R3 P3 / R4 Item 1: an ordinary docket auto-closes `done` when its last run
+    /// ends and releases its sandbox volume (`keep_volume: false`) at once with NO
+    /// manual `set`; a Review docket stays open after its run (`keep_volume: true`)
+    /// and releases (`keep_volume: false`) when later closed or dropped (including a
+    /// direct staged drop inside `core.commit`).
     #[tokio::test]
     async fn r3_p3_kept_volume_released_when_docket_closes_or_drops() {
         let mut world = SimWorld::new("m5-r3-p3", 315);
@@ -2334,8 +2335,26 @@ mod tests {
         let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
         let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
 
+        // 1. Ordinary docket: A19 auto-closes `done` -> volume released (`keep_volume: false`) with NO manual `set`.
+        let d_ord = world.open_docket("R4-1 ordinary auto-close");
+        let req0 = world.rng.req_id();
+        let run0 = world.submit(&d_ord, spec.clone(), &req0).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run0) == Some(AttemptPhase::Running)).await.unwrap();
+        let s_ord = format!("sb-{}", d_ord.to_ascii_lowercase());
+        let a0 = world.current_attempt(run0).unwrap();
+        world.providers[pidx].complete_attempt(&s_ord, a0.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run0).status == RunStatus::Ended).await.unwrap();
+        world.step(500).await.unwrap();
+        assert_eq!(world.shared.lock().store.state(&d_ord).unwrap().map(|s| s.status.clone()), Some("done".into()));
+        assert!(
+            world.providers[pidx].releases.contains(&(s_ord.clone(), false)),
+            "ordinary docket auto-closed by A19 must release volume (keep_volume=false) with no manual set, got {:?}",
+            world.providers[pidx].releases
+        );
+
+        // 2. Review dockets: stay open after run end (`keep_volume: true`), then release on close/drop.
         for (i, target_status) in ["done", "dropped"].iter().enumerate() {
-            let docket = world.open_docket(&format!("R3 P3 ordinary {target_status} {i}"));
+            let docket = world.shared.lock().open(&crate::hub::Who::Hub, &format!("R4-1 review {target_status} {i}"), serde_json::json!({ "protocol": "review" })).unwrap();
             let req = world.rng.req_id();
             let run = world.submit(&docket, spec.clone(), &req).unwrap();
             world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
@@ -2344,15 +2363,27 @@ mod tests {
             world.providers[pidx].complete_attempt(&name, a.attempt_ref(), Outcome::Exited, 0).unwrap();
             world.run_until(5_000, 250, |w| w.run_row(run).status == RunStatus::Ended).await.unwrap();
             world.step(500).await.unwrap();
-            assert!(world.providers[pidx].releases.contains(&(name.clone(), true)), "sandbox kept when run ends on open ordinary docket");
-            assert!(!world.providers[pidx].releases.contains(&(name.clone(), false)), "volume not dropped yet before docket close/drop");
+            assert!(world.providers[pidx].releases.contains(&(name.clone(), true)), "review docket keeps volume after run end");
+            assert!(!world.providers[pidx].releases.contains(&(name.clone(), false)), "review docket volume not dropped before close/drop");
 
-            // Owner closes or drops the docket -> ReleaseSandbox { keep_volume: false } queued & delivered.
-            world.shared.lock().append(&docket, "set", &crate::hub::Who::Owner, None, serde_json::json!({ "status": target_status })).unwrap();
+            if *target_status == "done" {
+                world.shared.lock().append(&docket, "set", &crate::hub::Who::Owner, None, serde_json::json!({ "status": "done" })).unwrap();
+            } else {
+                // Direct staged `set { status: "dropped" }` inside `core.commit` (as `start.rs:1167` does).
+                world
+                    .shared
+                    .lock()
+                    .commit(&[crate::hub::Who::Hub], |tx, s| {
+                        let set = s.sign(tx, &docket, "set", &crate::hub::Who::Hub, None, serde_json::json!({ "status": "dropped" }), Vec::new())?;
+                        tx.append_staged(&set)?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
             world.step(500).await.unwrap();
             assert!(
                 world.providers[pidx].releases.contains(&(name.clone(), false)),
-                "setting docket to {target_status} must send ReleaseSandbox{{keep_volume:false}} for idle sandbox {name}"
+                "setting review docket to {target_status} must send ReleaseSandbox{{keep_volume:false}} for idle sandbox {name}"
             );
         }
     }

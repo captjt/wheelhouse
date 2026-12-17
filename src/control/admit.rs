@@ -1423,10 +1423,6 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     if remote_start {
         remote_started(tx, s, &run, binding.as_ref())?;
     }
-    // P9 (§10.9): decide `keep_volume` from the docket's state read BEFORE
-    // A19's own status rule runs: keep the volume while the docket stays open,
-    // whatever its kind; drop it only when the docket is already closed/dropped.
-    let keep_volume = if step.to == AttemptPhase::Ended && a.provider_id.is_some() { tx.state(&run.docket)?.is_some_and(|st| st.is_open()) } else { false };
     // A remote end of an agent that ran (A19, and A21 or A21u with its
     // process gone): the tracker's status rule for a release, the one the
     // embedded path's A19t takes, V12's included (Proto-S4).
@@ -1437,7 +1433,12 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     if a.kind == AttemptKind::Remote && matches!(step.edge, Edge::A19 | Edge::A21 | Edge::A21u) && ran {
         super::agent_tx::status_on_release(tx, s, &run.docket, "done")?;
     }
+    // §10.9 (R4-1): decide `keep_volume` from the docket's state AFTER A19's
+    // status rule runs: an ordinary docket closes `done` when its last run ends,
+    // releasing its sandbox (`keep_volume: false`) at once; Review and Build
+    // dockets stay open (`keep_volume: true`) until closed or dropped later.
     if step.to == AttemptPhase::Ended && a.provider_id.is_some() {
+        let keep_volume = tx.state(&run.docket)?.is_some_and(|st| st.is_open());
         let _ = super::providers::release_sandbox_if_idle(tx.conn(), worker, keep_volume, at)?;
     }
     follow_up(tx, s, &run, &applied, step, &body)?;

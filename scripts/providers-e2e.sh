@@ -211,11 +211,11 @@ until_ "run 1 wakes to running" 20 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCK
 until_ "delivered text reached sandbox" 15 bash -c "curl -fsS '$yard_url/status' | jq -e --arg s '$SBX_NAME' '.sandboxes[\$s].delivered_texts | index(\"wake up yard sandbox\") != null'"
 ok "suspended sandbox woke on Deliver (A17) and received the delivered text"
 
-step "complete run 1 (open docket -> keep_volume=true per P9), reuse derived worker on run 2"
+step "complete run 1 (ordinary docket auto-closes -> keep_volume=false), reuse derived worker on run 2"
 yard_api "/complete" -X POST -d "{\"sandbox\":\"$SBX_NAME\",\"run\":\"$RUN1\",\"outcome\":\"exited\",\"exit\":0}" >/dev/null
 until_ "run 1 ends" 15 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN1' --json | jq -r .status)\" = ended ]"
 [ "$(on a "$wh" run show "$RUN1" --json | jq -r .outcome)" = exited ] || fail "run 1 outcome != exited"
-until_ "ReleaseSandbox(keep_volume=true) received on open docket" 15 bash -c "curl -fsS '$yard_url/status' | jq -e --arg s '$SBX_NAME' '.releases | any(.sandbox == \$s and .keep_volume == true)'"
+until_ "ReleaseSandbox(keep_volume=false) received on ordinary docket auto-close" 15 bash -c "curl -fsS '$yard_url/status' | jq -e --arg s '$SBX_NAME' '.releases | any(.sandbox == \$s and .keep_volume == false)'"
 
 api "/api/dockets/$D1/set" -X POST -d '{"status":"in_progress"}' >/dev/null || fail "reopen docket $D1"
 r2=$(on a "$wh" run start --docket "$D1" --repo acme/api --head "$SHA" --pool yard:rex-claude --json "Second run on same docket") || fail "start run 2: $r2"
