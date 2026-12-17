@@ -1120,9 +1120,13 @@ impl Links {
         lock(&self.0.sandbox_reserved_at).get(&me).copied()
     }
 
-    /// Whether sandbox worker `w` has completed a `Register` at or after `since_mono` (P1).
+    /// Whether sandbox worker `w` has completed an authenticated `Register` or
+    /// `Exchange` at or after `since_mono` (P1).
     pub fn sandbox_registered_since(&self, w: WorkerId, since_mono: u64) -> bool {
-        lock(&self.0.facts).get(&PeerKey::Worker(w)).and_then(|f| f.link.as_ref()).is_some_and(|l| l.session_at >= since_mono)
+        let peer = PeerKey::Worker(w);
+        let reg_at = lock(&self.0.facts).get(&peer).and_then(|f| f.link.as_ref()).map(|l| l.session_at);
+        let last_at = lock(&self.0.last).get(&peer).copied();
+        reg_at.is_some_and(|t| t >= since_mono) || last_at.is_some_and(|t| t >= since_mono)
     }
 
     /// Quiet time for a sandbox that registered after A2: measured from the later of
@@ -2671,7 +2675,16 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
                 }
                 wire::EventBody::CapacityReserved { offer, .. } => {
                     if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
-                        links.record_sandbox_reserved(a.attempt_ref());
+                        if a.phase == AttemptPhase::Reserved {
+                            links.record_sandbox_reserved(a.attempt_ref());
+                        } else {
+                            links.clear_offer_tracking(a.attempt_ref());
+                        }
+                    }
+                }
+                wire::EventBody::CapacityDeclined { offer, .. } => {
+                    if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
+                        links.clear_offer_tracking(a.attempt_ref());
                     }
                 }
                 _ => {}
@@ -2793,7 +2806,16 @@ fn take_provider(shared: &Shared, links: &Links, who: &Authed, p: ProviderId, pr
                 }
                 wire::EventBody::CapacityReserved { offer, .. } => {
                     if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
-                        links.record_sandbox_reserved(a.attempt_ref());
+                        if a.phase == AttemptPhase::Reserved {
+                            links.record_sandbox_reserved(a.attempt_ref());
+                        } else {
+                            links.clear_offer_tracking(a.attempt_ref());
+                        }
+                    }
+                }
+                wire::EventBody::CapacityDeclined { offer, .. } => {
+                    if let Ok(Some(a)) = cs::attempt_by_offer(core.store.conn(), offer) {
+                        links.clear_offer_tracking(a.attempt_ref());
                     }
                 }
                 _ => {}

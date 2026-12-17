@@ -1130,6 +1130,7 @@ pub fn withdraw(core: &mut Core, clock: &dyn Clock) -> Result<Vec<RunId>> {
 pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) -> Result<Vec<RunId>> {
     let limit = settings.stale_after_ms.saturating_add(settings.exec.withdraw_after_ms);
     let unacked_limit = settings.exec.offer_unacked_after_ms;
+    let start_allowance = settings.exec.sandbox_start_after_ms;
     let now_mono = clock.mono_ms();
     let boot_mono = core.workers.boot_ms();
     #[allow(clippy::type_complexity)]
@@ -1149,12 +1150,19 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
         let w = WorkerId::parse(&worker).map_err(|e| anyhow!("{e}"))?;
         let me = AttemptRef { run: RunId::parse(&run).map_err(|e| anyhow!("{e}"))?, n };
         if kind == "sandbox" {
-            // P1: until the sandbox registers after A2, judge Reserved/Preparing by
-            // its provider's link. After it registers, measure quiet time from the
+            // P1 + S2: a revoked or quarantined sandbox row is gone at once.
+            // Otherwise, until the sandbox registers or exchanges after A2 —
+            // capped at `execution.sandbox_start_after` (default 600 s) — judge
+            // by the provider's link. Once it checks in or the allowance elapses,
+            // judge by the sandbox's own link with quiet time counted from the
             // later of its last exchange and the A2 time.
+            let sgone = matches!(state.as_str(), "quarantined" | "revoked");
             let reserved_at = core.workers.sandbox_reserved_at(me).unwrap_or(boot_mono);
             let registered = core.workers.sandbox_registered_since(w, reserved_at);
-            let (gone, quiet, gone_state) = if !registered {
+            let in_grace = !registered && now_mono.saturating_sub(reserved_at) < start_allowance;
+            let (gone, quiet, gone_state) = if sgone {
+                (true, false, state.clone())
+            } else if in_grace {
                 let p = provider_id.as_deref().and_then(|s| ProviderId::parse(s).ok());
                 match p {
                     Some(pid) => {
@@ -1163,12 +1171,11 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                         let plf = provider_link_facts(core, pid);
                         (pgone, plf.since_last_exchange_ms >= limit, pstate)
                     }
-                    None => (matches!(state.as_str(), "quarantined" | "revoked"), false, state.clone()),
+                    None => (false, false, state.clone()),
                 }
             } else {
-                let sgone = matches!(state.as_str(), "quarantined" | "revoked");
                 let squiet = core.workers.sandbox_quiet_ms(w, reserved_at) >= limit;
-                (sgone, squiet, state.clone())
+                (false, squiet, state.clone())
             };
             if gone || quiet {
                 let why = if gone { format!("which is {gone_state}") } else { "which stopped reporting".to_string() };

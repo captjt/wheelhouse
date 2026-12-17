@@ -1811,4 +1811,216 @@ mod tests {
         let ch_after: i64 = c.query_row("SELECT COUNT(*) FROM exec_changes WHERE subject = ?1", [format!("provider:{pid}")], |r| r.get(0)).unwrap();
         assert_eq!(ch_after, ch_before + 1, "obs_quality flip still emits a feed change row");
     }
+
+    fn attempt_allocs(world: &SimWorld, me: AttemptRef) -> i64 {
+        world
+            .shared
+            .lock()
+            .store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM exec_allocations WHERE run_id = ?1 AND n = ?2 AND state IN ('provisional', 'claimed')", rusqlite::params![me.run.hex(), me.n], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    /// R3 P1-a: provider stays linked while the sandbox never registers. The
+    /// provider-link grace ends at `execution.sandbox_start_after` (default 600 s),
+    /// and the attempt is withdrawn within the allowance plus one pass with its
+    /// `slot:` and `pool:` allocations released.
+    #[tokio::test]
+    async fn r3_p1a_sandbox_never_registers_ends_within_start_allowance() {
+        let mut world = SimWorld::new("m5-r3-p1a", 301);
+        seed_default_bundle(&world);
+        let _pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).sandbox_register_delay_ms(1_000_000_000).build(&mut world).await.unwrap();
+        let docket = world.open_docket("R3 P1a");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Reserved)).await.unwrap();
+        let a1_ref = world.attempts(run)[0].attempt_ref();
+        // Before 600 s, provider link keeps it alive.
+        for _ in 0..55 {
+            world.step(10_000).await.unwrap();
+        }
+        assert_eq!(world.attempts(run)[0].phase, AttemptPhase::Reserved, "stays Reserved inside sandbox_start_after grace");
+        // Advance past 600 s + one pass -> attempt 1 ends via A3w and releases allocations.
+        for _ in 0..6 {
+            world.step(10_000).await.unwrap();
+        }
+        let a1 = &world.attempts(run)[0];
+        assert_eq!(a1.phase, AttemptPhase::Ended, "unregistered sandbox attempt must end within sandbox_start_after + one pass");
+        assert_eq!(a1.outcome, Some(Outcome::NotStarted));
+        assert_eq!(attempt_allocs(&world, a1_ref), 0, "attempt 1 slot: and pool: allocations must be released");
+    }
+
+    /// R3 P1-b: a sandbox that registered BEFORE `CapacityReserved` and then died
+    /// (never exchanged again) is withdrawn within `sandbox_start_after`; and one
+    /// that registered before A2, exchanged once after A2, then died is judged by
+    /// its own link immediately and withdrawn within `stale_after + withdraw_after`.
+    #[tokio::test]
+    async fn r3_p1b_sandbox_registered_before_a2_then_dies_is_withdrawn() {
+        let mut world = SimWorld::new("m5-r3-p1b", 302);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.open_docket("R3 P1b");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec.clone(), &req).unwrap();
+        let _ = crate::control::dispatch::pass(&world.shared);
+        world.providers[pidx].exchange().await.unwrap();
+        let q = world.providers[pidx].queued_offers.remove(0);
+        let name = format!("sb-{}", q.affinity_key.to_ascii_lowercase());
+        let seed = world.providers[pidx].rng.seed32();
+        let sbx = SimSandbox::new(world.providers[pidx].provider_id, name.clone(), seed).unwrap();
+        let (worker, rk) = (sbx.worker_id, sbx.receipt_key());
+        world.providers[pidx].sandboxes.insert(name.clone(), sbx);
+        // Sandbox registers before A2 lands.
+        world.providers[pidx].drive_sandbox(&name).await.unwrap();
+        world.clock.advance(1_000);
+        world.providers[pidx].queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: name.clone(), worker, receipt_key: rk }).unwrap();
+        world.providers[pidx].exchange().await.unwrap();
+        assert_eq!(world.phase(run), Some(AttemptPhase::Reserved));
+        let a1_ref = world.attempts(run)[0].attempt_ref();
+        // Sandbox dies immediately after A2 without exchanging again.
+        world.providers[pidx].sandboxes.get_mut(&name).unwrap().suspended = true;
+        for _ in 0..61 {
+            world.step(10_000).await.unwrap();
+        }
+        let a1 = &world.attempts(run)[0];
+        assert_eq!(a1.phase, AttemptPhase::Ended, "sandbox registered before A2 then dead must end within sandbox_start_after");
+        assert_eq!(attempt_allocs(&world, a1_ref), 0, "allocations released");
+
+        // Sub-case 2: sandbox registered before A2, exchanges ONCE after A2, then dies -> withdrawn at ~150 s (not 600 s).
+        let mut world2 = SimWorld::new("m5-r3-p1b2", 303);
+        seed_default_bundle(&world2);
+        let pidx2 = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world2).await.unwrap();
+        world2.providers[pidx2].hold_activation = true;
+        let docket2 = world2.open_docket("R3 P1b2");
+        let req2 = world2.rng.req_id();
+        let run2 = world2.submit(&docket2, spec, &req2).unwrap();
+        let _ = crate::control::dispatch::pass(&world2.shared);
+        world2.providers[pidx2].exchange().await.unwrap();
+        let q2 = world2.providers[pidx2].queued_offers.remove(0);
+        let name2 = format!("sb-{}", q2.affinity_key.to_ascii_lowercase());
+        let seed2 = world2.providers[pidx2].rng.seed32();
+        let sbx2 = SimSandbox::new(world2.providers[pidx2].provider_id, name2.clone(), seed2).unwrap();
+        let (worker2, rk2) = (sbx2.worker_id, sbx2.receipt_key());
+        world2.providers[pidx2].sandboxes.insert(name2.clone(), sbx2);
+        // Register before A2.
+        world2.providers[pidx2].drive_sandbox(&name2).await.unwrap();
+        world2.clock.advance(1_000);
+        world2.providers[pidx2]
+            .queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q2.offer, sandbox: name2.clone(), worker: worker2, receipt_key: rk2 })
+            .unwrap();
+        world2.providers[pidx2].exchange().await.unwrap();
+        // Exchange once after A2 (without re-registering), then die before binding.
+        world2.clock.advance(1_000);
+        world2.providers[pidx2].drive_sandbox(&name2).await.unwrap();
+        world2.providers[pidx2].sandboxes.get_mut(&name2).unwrap().suspended = true;
+        // 160 s is past stale_after + withdraw_after (150 s) and well below 600 s.
+        for _ in 0..16 {
+            world2.step(10_000).await.unwrap();
+        }
+        let a2 = &world2.attempts(run2)[0];
+        assert_eq!(a2.phase, AttemptPhase::Ended, "any authenticated exchange after A2 counts as registering -> withdrawn at 150 s");
+    }
+
+    /// R3 P1-c: canceling a Reserved attempt whose sandbox never registers moves
+    /// it to Stopping and ends it through A3w as `canceled` once `sandbox_start_after`
+    /// elapses, releasing slot and pool charges.
+    #[tokio::test]
+    async fn r3_p1c_cancel_while_reserved_unregistered_ends_canceled_within_allowance() {
+        let mut world = SimWorld::new("m5-r3-p1c", 304);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).sandbox_register_delay_ms(1_000_000_000).build(&mut world).await.unwrap();
+        let docket = world.open_docket("R3 P1c");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Reserved)).await.unwrap();
+        let a1_ref = world.attempts(run)[0].attempt_ref();
+        crate::control::dispatch::cancel(
+            &world.shared,
+            &crate::control::dispatch::Submitter::Owner,
+            run,
+            crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, None),
+        )
+        .unwrap();
+        assert_eq!(world.phase(run), Some(AttemptPhase::Stopping));
+        for _ in 0..61 {
+            world.step(10_000).await.unwrap();
+        }
+        let a1 = &world.attempts(run)[0];
+        assert_eq!(a1.phase, AttemptPhase::Ended, "Stopping on unregistered sandbox must end via A3w past allowance");
+        assert_eq!(a1.outcome, Some(Outcome::Canceled));
+        assert_eq!(world.run_row(run).status, RunStatus::Ended);
+        assert_eq!(world.run_row(run).outcome, Some(Outcome::Canceled));
+        assert_eq!(attempt_allocs(&world, a1_ref), 0, "slot: and pool: allocations released");
+        let pclass = cs::pool_class(world.providers[pidx].provider_id, "yard:rex-claude");
+        assert_eq!(cs::charged(world.shared.lock().store.conn(), &pclass).unwrap(), 0, "pool charge is 0");
+    }
+
+    /// R3 P1-d + S2: `CapacityReserved` naming a sandbox whose row is `revoked` or
+    /// `quarantined` after the upsert is refused via A3 with `ReleaseOffer` and
+    /// requeue; and `withdraw_with` immediately treats a revoked or quarantined
+    /// sandbox row as gone even before the sandbox registers.
+    #[tokio::test]
+    async fn r3_p1d_s2_reserved_onto_revoked_or_quarantined_sandbox_row_refused_and_withdrawn() {
+        for (i, state) in ["revoked", "quarantined"].iter().enumerate() {
+            let mut world = SimWorld::new(&format!("m5-r3-p1d-{i}"), 305 + i as u64);
+            seed_default_bundle(&world);
+            let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).queue_delay_ms(1_000_000_000).build(&mut world).await.unwrap();
+            let provider = world.providers[pidx].provider_id;
+            let sbx = "sb-bad";
+            let w = enroll::sandbox_worker(provider, sbx);
+            let k1 = Key::from_seed("k1", &[7u8; 32]).unwrap();
+            let at = crate::time::now_ms();
+            providers::upsert_sandbox_worker(world.shared.lock().store.conn(), provider, sbx, w, Some(&k1.keyid()), None, &at).unwrap();
+            world.shared.lock().store.conn().execute("UPDATE exec_workers SET state = ?2 WHERE worker_id = ?1", rusqlite::params![w.hex(), state]).unwrap();
+
+            let docket = world.open_docket(&format!("R3 P1d {state}"));
+            let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+            let req = world.rng.req_id();
+            let run = world.submit(&docket, spec, &req).unwrap();
+            world.run_until(3_000, 250, |w| !w.providers[pidx].queued_offers.is_empty()).await.unwrap();
+            let q = world.providers[pidx].queued_offers.remove(0);
+            world.providers[pidx]
+                .queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: sbx.into(), worker: w, receipt_key: k1.keyid() })
+                .unwrap();
+            world.providers[pidx].exchange().await.unwrap();
+
+            let a1 = &world.attempts(run)[0];
+            assert_eq!(a1.phase, AttemptPhase::Ended, "A2 onto {state} sandbox row must be refused via A3");
+            assert_eq!(a1.outcome, Some(Outcome::NotStarted));
+            assert_eq!(attempt_allocs(&world, a1.attempt_ref()), 0, "allocations released after refused A2");
+            let pending = cs::outbox_pending(world.shared.lock().store.conn(), &cs::provider_principal(provider)).unwrap();
+            let rel_sent =
+                world.providers[pidx].released_offers.iter().any(|o| *o == q.offer) || pending.iter().any(|c| matches!(&c.body, Command::ReleaseOffer(ro) if ro.offer == q.offer));
+            assert!(rel_sent, "provider must receive ReleaseOffer when A2 onto {state} row is refused");
+            assert_eq!(world.run_row(run).status, RunStatus::Queued, "run requeues after refused A2");
+
+            // Also verify withdraw_with treats a Reserved attempt whose sandbox row is
+            // later quarantined/revoked as gone immediately (even inside start_after).
+            let mut world2 = SimWorld::new(&format!("m5-r3-p1d-w-{i}"), 308 + i as u64);
+            seed_default_bundle(&world2);
+            let _pidx2 = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).sandbox_register_delay_ms(1_000_000_000).build(&mut world2).await.unwrap();
+            let d2 = world2.open_docket(&format!("R3 P1d withdraw {state}"));
+            let spec2 = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+            let req2 = world2.rng.req_id();
+            let run2 = world2.submit(&d2, spec2, &req2).unwrap();
+            world2.run_until(5_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Reserved)).await.unwrap();
+            let a_res = world2.attempts(run2)[0].clone();
+            let wid = a_res.worker_id.unwrap();
+            world2.shared.lock().store.conn().execute("UPDATE exec_workers SET state = ?2 WHERE worker_id = ?1", rusqlite::params![wid.hex(), state]).unwrap();
+            let moved = {
+                let mut core = world2.shared.lock();
+                let clock = core.clock.clone();
+                crate::control::dispatch::withdraw(&mut core, clock.as_ref()).unwrap()
+            };
+            assert!(moved.contains(&run2), "withdraw_with must immediately withdraw Reserved attempt on {state} sandbox row");
+            assert_eq!(world2.attempts(run2)[0].phase, AttemptPhase::Ended);
+            assert_eq!(attempt_allocs(&world2, a_res.attempt_ref()), 0);
+        }
+    }
 }

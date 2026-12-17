@@ -3420,7 +3420,7 @@ A provider is one enrolled principal speaking the same `register` and `exchange`
 | --- | --- | --- | --- |
 | Reserve | A1 makes the attempt; `ReserveCapacity {offer, pool, affinity_key: docket}` | Finds or claims the docket's sandbox (Yard: resume if paused, claim from the warm pool) | |
 | Queue | Attempt stays Offered with observation `unknown {provider_queued}`; the offer's TTL renews while `CapacityQueued` keeps coming | `CapacityQueued {position}` | |
-| Reserved | A2 with the sandbox's derived worker ID | `CapacityReserved {sandbox, worker, receipt_key}`, and writes the sandbox's Secret: its credential and receipt key (§10.3, S5) | Starts, `register`s with the credential |
+| Reserved | A2 with the sandbox's derived worker ID (refused via A3 with `ReleaseOffer` and requeue if the sandbox row is `revoked` or `quarantined` after the upsert). Until the sandbox registers or exchanges after A2, capped at `execution.sandbox_start_after` (default 600 s), A3w judges the attempt by the provider's link (or a `revoked`/`quarantined` sandbox row at once); after the sandbox checks in or the allowance elapses, A3w judges by the sandbox's own link, counting quiet time from the later of its last exchange and A2 (including a `Stopping` attempt, which ends `canceled`) | `CapacityReserved {sandbox, worker, receipt_key}`, and writes the sandbox's Secret: its credential and receipt key (§10.3, S5) | Starts, `register`s with the credential |
 | Prepare, Bind, Activate | As for a host, addressed to the sandbox worker; code as `Bundle` only | | Clones from the bundle, creates with the idempotency key, `DeliveryGate` activation |
 | Pause | A16 on `SandboxSuspended` | Idle pause (pod deleted, volume kept) | Stops exchanging (paused) |
 | Wake | `Wake {sandbox}` when a command or a person needs it | Resumes the pod | New boot: `register`, inventory, A17 or A17w |
@@ -4479,6 +4479,7 @@ Owned by M3-A in `src/settings/registry.rs`, beside `execution.starting_stall`. 
 | `execution.min_disk` | `2048` (MB) | control plane | Row 12. |
 | `execution.withdraw_after` | `120` (s) | control plane | §18.8: withdrawn at `stale_after` + this after the last exchange. |
 | `execution.offer_unacked_after` | `10` (s) | control plane | §18.8 (V18): an unacknowledged `Offered` attempt on a silent worker is withdrawn early after this long with no exchange since it was queued. |
+| `execution.sandbox_start_after` | `600` (s) | control plane | §10.9: cap on the provider-link grace after `CapacityReserved` before a sandbox attempt is judged by the sandbox's own link. |
 | `execution.declined_for` | `600` (s) | control plane | Row 0 (M3r1-S3). |
 | `execution.rex` | `cli` | each worker | §22.3: `cli` until the Api backend is qualified on real hardware, then `auto` (M3-C r1, the lead's decision). |
 | `execution.admission` | `{"submit_per_s": 20, "submit_burst": 100, "queued_max": 1000, "queued_per_project": 200}` | control plane | §20.1 (r2-A3). An object: a missing key takes its default; 0 turns that limit off; any other key, or a value that isn't a non-negative integer, is refused when it's set. |

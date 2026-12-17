@@ -895,6 +895,26 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                 offers.into_iter().find(|o| o.pool == want).map(|o| o.capabilities)
             });
             let enrollment = super::providers::upsert_sandbox_worker(c, provider, &sandbox, worker, Some(&receipt_key), pool_caps.as_ref(), at)?;
+            // S2 / P1-d: if the derived sandbox row is revoked or quarantined after the
+            // upsert, refuse A2: end the attempt via A3, queue ReleaseOffer for the
+            // provider, and requeue the run uncounted.
+            let wstate = cs::worker(c, worker)?.map(|w| w.state).unwrap_or_else(|| "revoked".into());
+            if matches!(wstate.as_str(), "revoked" | "quarantined") {
+                let reason = if wstate == "quarantined" { ReasonCode::WorkerQuarantined } else { ReasonCode::WorkerRevoked };
+                let a3 = tr::step(&a.attempt(), &Event::Revoked, Actor::Observer).map_err(|e| anyhow!("{e}"))?;
+                cs::outbox_push(
+                    c,
+                    &cs::provider_principal(provider),
+                    Lane::Run,
+                    Some(a.attempt_ref()),
+                    None,
+                    Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: a.attempt_ref() }),
+                    at,
+                )?;
+                let end = End { retryable: true, counted: false, ..End::new(Outcome::NotStarted, reason) };
+                apply(tx, s, &run, &a, a3, Effects { end: Some(end), at: Some(at.to_string()), ..Default::default() })?;
+                return Ok((Disposition::Refused, Some(reason), None));
+            }
             c.execute(
                 "UPDATE exec_attempts SET worker_id = ?3, enrollment = ?4, first_enrollment = ?4, obs_quality = 'current', obs_reason = NULL, obs_at = ?5
                  WHERE run_id = ?1 AND n = ?2",
