@@ -18,11 +18,24 @@ t=$(cd "$(mktemp -d)" && pwd -P)
 port=${PORT:-7644}
 base="http://127.0.0.1:$port"
 hub=""
+# Wait until nothing answers on a hub socket after its hub is stopped, so the
+# next `wh serve` doesn't refuse to start beside it ("a hub is already
+# running"). If something still answers after 10 s, say who holds it.
+sock_quiet() { # socket
+  local s=$1
+  for _ in $(seq 100); do
+    [ -S "$s" ] && nc -U -z "$s" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  echo "e2e: $s still answers 10 s after its hub stopped; held by:" >&2
+  lsof -nP -U 2>/dev/null | grep -F -- "$s" >&2 || true
+}
 stop_hub() {
   if [ -n "$hub" ]; then
     kill "$hub" 2>/dev/null || true
     wait "$hub" 2>/dev/null || true
     hub=""
+    sock_quiet "${sock:-}"
   fi
 }
 cleanup() {
