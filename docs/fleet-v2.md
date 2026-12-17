@@ -3083,7 +3083,7 @@ impl RexAdapter {
     pub async fn close(&self, block: &str) -> Result<()>;
 }
 
-pub enum RexSetting { Auto, Api, Cli } // `execution.rex` in settings; default Cli until the Api backend's hardware qualification (§22.3, M3-C r1)
+pub enum RexSetting { Auto, Api, Cli } // `execution.rex` in settings; default Auto since the Api backend's hardware qualification (§22.3)
 ```
 
 | Operation | Api backend (rex-rs) | Cli backend (`src/runtime/rex.rs`) |
@@ -4480,7 +4480,7 @@ Owned by M3-A in `src/settings/registry.rs`, beside `execution.starting_stall`. 
 | `execution.withdraw_after` | `120` (s) | control plane | §18.8: withdrawn at `stale_after` + this after the last exchange. |
 | `execution.offer_unacked_after` | `10` (s) | control plane | §18.8 (V18): an unacknowledged `Offered` attempt on a silent worker is withdrawn early after this long with no exchange since it was queued. |
 | `execution.declined_for` | `600` (s) | control plane | Row 0 (M3r1-S3). |
-| `execution.rex` | `cli` | each worker | §22.3: `cli` until the Api backend is qualified on real hardware, then `auto` (M3-C r1, the lead's decision). |
+| `execution.rex` | `auto` | each worker | §22.3: `auto` since the Api backend's qualification on real hardware (2026-12-17); `cli` before it (M3-C r1). |
 | `execution.admission` | `{"submit_per_s": 20, "submit_burst": 100, "queued_max": 1000, "queued_per_project": 200}` | control plane | §20.1 (r2-A3). An object: a missing key takes its default; 0 turns that limit off; any other key, or a value that isn't a non-negative integer, is refused when it's set. |
 | `execution.events_keep`, `execution.events_drop` | `604800`, `2592000` (s: 7 and 30 days) | control plane | §21.6. |
 | `execution.changes_keep` | `604800` (s: 7 days) | control plane | §21.5. |
@@ -5061,7 +5061,7 @@ pub struct ApiRex {
 
 ### 22.3 Choosing the backend, and falling back
 
-`execution.rex` (`auto`, `api`, `cli`) keeps its default, `cli`, in this release (M3-C r1, the lead's decision, amending X18). `auto` moves every hub's local follower to rex-rs, not only fleet runs, and the Api backend has no end-to-end coverage yet (`WH_REX` keeps the CLI in e2e) and hasn't run against real Claude Code or Antigravity. The default moves to `auto` after that qualification on the user's hardware. `auto` and `api` work as built meanwhile, and M3-Q's P01 on the Api backend stays.
+`execution.rex` (`auto`, `api`, `cli`) defaults to `auto`. Until the Api backend's qualification on real hardware its default was `cli` (M3-C r1, the lead's decision, amending X18), because `auto` moves every hub's local follower to rex-rs, not only fleet runs. The two-Mac session on 2026-12-17 qualified it: P01 on real Rex (the Api backend's start p95 70 ms against the CLI's 89 ms), real Claude Code agents on the Api backend on both Macs (prompts answered from the phone, a cancel, a hub restart mid-run on each Mac), and `auto` choosing `api` on both. `WH_REX` still keeps the CLI in e2e. Antigravity hasn't yet run on the Api backend on real hardware; `execution.rex: cli` keeps a Mac on the command.
 
 | Setting | At worker boot, and after every Rex restart (a new `instance_id`) |
 | --- | --- |
@@ -6324,7 +6324,7 @@ Decided in round 1 (X1 to X26), each marked **[decided here]** in its section; i
 | X15 | The change feed's rows are written by SQLite triggers; the snapshot reads current objects after fixing its starting cursor (§21; ordering by X27). | No code path can forget a change row, and no read transaction spans HTTP requests. |
 | X16 | Event-store compaction: tombstones after 7 days, rows dropped and a per-stream floor after 30; a resend below the floor is acked and admits nothing (§21.6). | §10.5's "M3", keeping dedupe as long as a worker could resend. |
 | X17 | rex-rs from crates.io, `=0.1.1` (tag `v0.1.1`), no default features, with `serde`, `serde_json` and `bytes` raised to what it needs (§22.1). | Builds from a clean clone; the same library as deckhand; exact because it speaks exactly one API revision. |
-| X18 | `execution.rex` defaults to `auto`, which is Cli whenever `WH_REX` is set (§22.3). **Amended (M3-C r1, lead):** the default stays `cli` in this release, and moves to `auto` after the Api backend's hardware qualification. | Every e2e suite keeps its stand-in; real Rex gets rex-rs. Amended: `auto` would move every hub's follower to rex-rs on upgrade, before the Api backend has run end to end or against real agents. |
+| X18 | `execution.rex` defaults to `auto`, which is Cli whenever `WH_REX` is set (§22.3). **Amended (M3-C r1, lead):** the default stayed `cli` until the Api backend's hardware qualification; **restored (2026-12-17)** after the two-Mac session qualified it. | Every e2e suite keeps its stand-in; real Rex gets rex-rs. Amended: `auto` would move every hub's follower to rex-rs on upgrade, before the Api backend has run end to end or against real agents. |
 | X19 | The key is best-effort: a create is resent once, only to the same `instance_id`, only after the connection closed and `session.view` shows nothing, never on a timeout (§22.5, M3r1-S13). | Rex states no dedupe window; across a restart, and whenever in doubt, the journal decides. |
 | X20 | Controllers take new work only where `execution.control` is unset, and where `controllers::on` and `may_run` allow (§25.1, M4r1-B4). Jordan confirmed it (#23). | One consumer per source; the laptop's in-flight `D-` work finishes where it is (D3). |
 | X21 | Every outward write is an effect; a preflight lookup before every send, by X47's rules; leases on every push; one in flight per repo (§25). | T15 and T14 without trusting the ledger's own memory; a restore is safe (T20). |

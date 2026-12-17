@@ -182,9 +182,9 @@ pub const REGISTRY: &[Setting] = &[
         key: "execution.rex",
         store: Store::Settings,
         kind: Kind::Choice(REX_BACKENDS),
-        default: Some("\"cli\""),
+        default: Some("\"auto\""),
         label: "Worker drives Rex by",
-        help: "How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. cli (the default) runs the rex command for each. api uses Rex's own API, with no fallback. auto uses the API when Rex answers on it and the command otherwise, or when WH_REX is set (docs/fleet-v2.md §22.3).",
+        help: "How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. auto (the default) uses Rex's own API when Rex answers on it, and the rex command otherwise or when WH_REX is set. api uses the API, with no fallback. cli runs the rex command for each (docs/fleet-v2.md §22.3).",
         section: "Agents",
         access: Access::Edit,
         restart: true,
@@ -3560,13 +3560,13 @@ mod tests {
         assert_eq!(worker_settings_with(wrapper, socket, &json!({})).0.register_deadline, std::time::Duration::from_secs(60));
         use crate::worker::rex::RexSetting;
         use std::time::Duration;
-        // §18.13: `cli` stays the default until the Api backend is qualified
-        // on real hardware (the lead's decision, M3-C r1, amending X18).
-        assert_eq!(worker_settings_from(&json!({})), (Duration::from_secs(60), RexSetting::Cli));
+        // §22.3: `auto` is the default since the Api backend's qualification
+        // on real hardware (the two-Mac session, 2026-12-17; X18 as written).
+        assert_eq!(worker_settings_from(&json!({})), (Duration::from_secs(60), RexSetting::Auto));
         assert_eq!(worker_settings_from(&json!({ "execution": { "register_deadline": 90, "rex": "auto" } })), (Duration::from_secs(90), RexSetting::Auto));
         assert_eq!(
             worker_settings_from(&json!({ "execution": { "register_deadline": 1, "rex": "telnet" } })),
-            (Duration::from_secs(60), RexSetting::Cli),
+            (Duration::from_secs(60), RexSetting::Auto),
             "out of bounds: the defaults"
         );
         assert_eq!(crate::execution::transition::REGISTER_DEADLINE_MS, 60_000, "§10.8's default");
@@ -3799,7 +3799,7 @@ mod tests {
         ] {
             assert!(REGISTRY.iter().any(|s| s.key == key), "{key}");
         }
-        assert_eq!(REGISTRY.iter().find(|s| s.key == "execution.rex").and_then(|s| s.default), Some("\"cli\""), "§22.3: cli until the hardware qualification (M3-C r1)");
+        assert_eq!(REGISTRY.iter().find(|s| s.key == "execution.rex").and_then(|s| s.default), Some("\"auto\""), "§22.3: auto since the hardware qualification (2026-12-17)");
     }
 
     #[test]
