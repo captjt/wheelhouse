@@ -1199,7 +1199,7 @@ mod tests {
 
     /// This thread's CPU time: what a pass costs, whatever else the Mac
     /// runs meanwhile. A wall clock also counts the time the thread waited
-    /// for a core, and under load a linear pass went past the bound (M1-F).
+    /// for a core, and under load a linear pass went past the bound.
     fn thread_cpu() -> std::time::Duration {
         #[repr(C)]
         struct Timespec {

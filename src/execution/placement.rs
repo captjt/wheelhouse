@@ -1,5 +1,5 @@
-//! Why a run is or isn't placed, as data (docs/fleet-v2.md §18.10), and the
-//! choices a client's placement picker shows (§24.1). Pure types, shared
+//! Why a run is or isn't placed, as data, and the choices a client's
+//! placement picker shows. Pure types, shared
 //! with clients: the CLI, the web, the phone and the Mac read the same.
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use super::state::RunStatus;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Explanation {
     /// The run, its revision and status when this was computed; all three
-    /// none for a preview of a run not made (M3r1-S16).
+    /// none for a preview of a run not made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -20,10 +20,10 @@ pub struct Explanation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<RunStatus>,
     pub stage: Stage,
-    /// The live computation, never the stored `exec_runs.queue_code` (M3r1-S16).
+    /// The live computation, never the stored `exec_runs.queue_code`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<ReasonCode>,
-    pub text: String, // one line, by §18.10's tables
+    pub text: String, // one line, from the stage and code
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<QueueView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -33,7 +33,7 @@ pub struct Explanation {
     pub at: String,
 }
 
-/// Where a run is in its way to an agent: WH-FLEET §7 step 6's separation.
+/// Where a run is on its way to an agent: the stage that holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
@@ -66,12 +66,12 @@ pub struct CandidateView {
     pub worker: Option<WorkerId>,
     pub eligible: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reasons: Vec<ReasonCode>, // every failing row, in §18.3's order
+    pub reasons: Vec<ReasonCode>, // every failing eligibility row, in order
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<(u32, u32)>, // (charged + unmanaged, slots); none: unlimited
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<Rank>,
-    pub score: u32, // §18.4's display score; 0 when not eligible
+    pub score: u32, // the display score; 0 when not eligible
     pub chosen: bool,
 }
 
@@ -82,14 +82,14 @@ pub struct PermitView {
     pub max: u32,
 }
 
-/// A candidate's place in the order (§18.4). Compared field by field, the
+/// A candidate's place in the order. Compared field by field, the
 /// greater first, except `tie`, which is reversed in the comparison (lower first).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rank {
     pub affinity: u8,       // 2 holds the lineage, 1 has the repo locally, 0 neither
     pub origin: bool,       // the submitting endpoint's worker
     pub free_permille: u16, // slots free after this run, per 1,000 of its slots; 1,000 when unlimited
-    pub tie: String,        // §18.4's hash: 16 lowercase hex digits; lower wins. A string, so JavaScript clients compare it exactly
+    pub tie: String,        // the tie-break hash: 16 lowercase hex digits; lower wins. A string, so JavaScript clients compare it exactly
 }
 
 impl Rank {
@@ -100,7 +100,7 @@ impl Rank {
     }
 }
 
-/// One choice in a client's placement picker (§24.1, M3r1-S16).
+/// One choice in a client's placement picker.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlacementTarget {
     pub kind: TargetKind,

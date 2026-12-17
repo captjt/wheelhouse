@@ -1,5 +1,5 @@
-//! The worker journal's records (docs/fleet-v2.md §3.11): rows of the
-//! worker's device-local database (§5.3), as types, so `wh worker status
+//! The worker journal's records: rows of the worker's device-local
+//! database, as types, so `wh worker status
 //! --json` and tests share them.
 
 use serde::{Deserialize, Serialize};
@@ -46,22 +46,22 @@ pub struct JournalLaunch {
     pub registered: Option<WrapperRegistration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation: Option<ActivationUse>,
-    /// V6: the launch's fence (`wj_launches.void`, `void_reason`, `voided_at`).
-    /// Set by `WrapperGone`, a registration timeout (V4) or a replacement
+    /// The launch's fence (`wj_launches.void`, `void_reason`, `voided_at`).
+    /// Set by `WrapperGone`, a registration timeout or a replacement
     /// spawn, in a journal transaction that first checks the activation isn't
     /// consumed. Consuming an activation refuses a voided launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub void: Option<LaunchVoid>,
 }
 
-/// V6: why and when a launch was fenced (§5.3).
+/// Why and when a launch was fenced.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LaunchVoid {
     pub reason: ReasonCode, // `not_created`, `runtime_restarted`, `wrapper_gone`, `activation_expired`, `wrapper_timeout`
     pub at: String,
 }
 
-/// T03: three outcomes for every create path.
+/// Three outcomes for every create path.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "create", rename_all = "snake_case")]
 pub enum CreateOutcome {
@@ -95,7 +95,7 @@ pub struct ActivationUse {
     pub exec: Option<ExecReport>,
 }
 
-/// N1: `started` only after A11 commits.
+/// `started` only after A11 commits.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "exec", rename_all = "snake_case")]
 pub enum ExecReport {

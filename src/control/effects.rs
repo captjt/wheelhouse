@@ -1,4 +1,4 @@
-//! The effect ledger (docs/fleet-v2.md §25.3, §25.4, §25.8, §25.9, §27.4, §28.4):
+//! The effect ledger:
 //!
 //! - [`EDGES`] and [`step`]: the pure effect state machine table (E1 to E14,
 //!   including E5c, E5i, E7d, E10p, E12, E13, E14) with an exhaustive walk test.
@@ -9,10 +9,10 @@
 //!   `GET /api/v1/effects/{effect}`, and `POST /api/v1/effects/{effect}/commands`.
 //!
 //! Every record entry (`observed {what: "effect"}`) goes through
-//! `record_outbox::write`, so entries queue while a docket's pen is away
-//! (M4r1-S10). Every parent confirmation calls `control::store::resolve_children`
-//! in the same transaction (r1-S5). Every write of `absent_at` or
-//! `absence_proved_at` raises `revision` (r1-S4).
+//! `record_outbox::write`, so entries queue while a docket's pen is away.
+//! Every parent confirmation calls `control::store::resolve_children`
+//! in the same transaction. Every write of `absent_at` or
+//! `absence_proved_at` raises `revision`.
 
 #![allow(clippy::result_large_err)]
 
@@ -44,9 +44,9 @@ use crate::execution::ids::{CommandId, Digest, EffectId, GitOid, Id128, RunId};
 use crate::hub::{Shared, Signer, Unwritable, Who};
 use crate::store::Tx;
 
-// ---- State machine table (§25.4, §27.4) --------------------------------------------------
+// ---- State machine table -----------------------------------------------------------------
 
-/// Who drives an effect transition (§25.4).
+/// Who drives an effect transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EffectActor {
     Controller,
@@ -59,7 +59,7 @@ impl EffectActor {
     pub const ALL: [EffectActor; 4] = [EffectActor::Controller, EffectActor::Owner, EffectActor::Publisher, EffectActor::Control];
 }
 
-/// The trigger of an effect transition (§25.4).
+/// The trigger of an effect transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EffectOn {
     Propose,
@@ -101,7 +101,7 @@ impl EffectOn {
     ];
 }
 
-/// Every named row of §25.4's table.
+/// Every named row of the effect state machine's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EffectEdge {
     E1,
@@ -149,7 +149,7 @@ impl EffectEdge {
     ];
 }
 
-/// What a lookup produced for `effects::step` (§27.4).
+/// What a lookup produced for `effects::step`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LookupFact {
     Found,
@@ -173,7 +173,7 @@ impl ResolveAs {
     pub const ALL: [ResolveAs; 2] = [ResolveAs::Confirmed, ResolveAs::Failed];
 }
 
-/// Facts read by `effects::step`'s guards (§27.4).
+/// Facts read by `effects::step`'s guards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffectFacts {
     pub lookup: LookupFact,
@@ -239,7 +239,7 @@ impl EffectGuard {
     }
 }
 
-/// One row of §25.4's effect state machine table.
+/// One row of the effect state machine's table.
 #[derive(Clone, Copy, Debug)]
 pub struct EdgeRow {
     pub edge: EffectEdge,
@@ -253,7 +253,7 @@ pub struct EdgeRow {
 use EffectActor::{Control, Controller, Owner, Publisher};
 use EffectState::{Authorized, Confirmed, Denied, Failed, Invalidated, Proposed, Sending, Unknown};
 
-/// §25.4's table as data (E1 to E14 with E5c, E5i, E7d, E10p, E12, E13, E14).
+/// The effect state machine's table as data (E1 to E14 with E5c, E5i, E7d, E10p, E12, E13, E14).
 pub const EDGES: &[EdgeRow] = &[
     EdgeRow { edge: EffectEdge::E1, from: &[None], to: Proposed, on: EffectOn::Propose, actors: &[Controller, Owner], guard: EffectGuard::Always },
     EdgeRow { edge: EffectEdge::E2, from: &[Some(Proposed)], to: Authorized, on: EffectOn::Authorize, actors: &[Owner, Controller], guard: EffectGuard::HasBasis },
@@ -308,7 +308,7 @@ impl std::fmt::Display for StepRefusal {
     }
 }
 
-/// Evaluate §25.4's table for `(state, on, actor)` against `facts` (§27.4).
+/// Evaluate the table for `(state, on, actor)` against `facts`.
 pub fn step(state: Option<EffectState>, on: EffectOn, actor: EffectActor, facts: &EffectFacts) -> std::result::Result<EffectStep, StepRefusal> {
     let mut matched: Option<EffectStep> = None;
     for row in EDGES {
@@ -359,7 +359,7 @@ pub fn wake_publisher() {
     publisher_notify().notify_one();
 }
 
-/// One lookup record kept for `GET /api/v1/effects/{effect}` (§28.4: last 10).
+/// One lookup record kept for `GET /api/v1/effects/{effect}` (the last 10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookupRecord {
     pub at: String,
@@ -414,7 +414,7 @@ pub fn clear_lookups(effect: EffectId) {
 }
 
 /// Controller callback for `POST /api/v1/effects/{effect}/commands {action: "retry"}`
-/// so E14 and `v<n+1>` proposal commit in the same transaction (§25.4, §25.9, r2-N2).
+/// so E14 and `v<n+1>` proposal commit in the same transaction.
 pub trait RetryHandler: Send + Sync {
     /// Propose `v<n+1>` (`next_op_key`) for `old` inside `tx`, or return `Ok(None)`
     /// when the retry is queued asynchronously and clients should re-read effects.
@@ -729,7 +729,7 @@ pub fn payload_of(c: &Connection, digest: &Digest) -> Result<Payload> {
     serde_json::from_slice(&bytes).with_context(|| format!("effect payload blob {digest}"))
 }
 
-/// Split an `op_key` into `(action_base, version)` where it ends in `:v<n>` (`n >= 1`, §25.3).
+/// Split an `op_key` into `(action_base, version)` where it ends in `:v<n>` (`n >= 1`).
 pub fn parse_op_key(op_key: &str) -> Option<(&str, u32)> {
     let (base, ver) = op_key.rsplit_once(":v")?;
     if base.is_empty() || ver.is_empty() {
@@ -748,7 +748,7 @@ pub fn next_op_key(op_key: &str) -> Option<String> {
     Some(format!("{base}:v{}", n.checked_add(1)?))
 }
 
-/// Validate a `review_post` marker string against §25.3 (`round=R head=SHA v=N`, r1-S6, r2-nits):
+/// Validate a `review_post` marker string (`round=R head=SHA v=N`):
 /// requires exactly one valid `round=<n>` (`n >= 1`), one `head=<sha>` matching `head`, and one
 /// `v=<v>` matching `expected_v`.
 fn validate_review_marker(marker: &str, head: &GitOid, expected_v: u32) -> Result<()> {
@@ -817,7 +817,7 @@ pub fn branch_ok(branch: &str) -> bool {
     true
 }
 
-/// Rewrite version-bound markers inside `payload` when bumping from `old_op_key` to `new_op_key` (r1-S6).
+/// Rewrite version-bound markers inside `payload` when bumping from `old_op_key` to `new_op_key`.
 /// Refuses a `ReviewPost` marker that has no valid `v=<n>` token.
 pub fn bump_payload_version(old_op_key: &str, new_op_key: &str, payload: &Payload) -> Result<Payload> {
     let old_marker = effect_marker(old_op_key);
@@ -864,19 +864,19 @@ fn payload_repo(p: &Payload) -> &str {
 }
 
 /// Write an `observed {what: "effect", ...}` record entry via `record_outbox::write`
-/// so entries queue when the docket's pen is away (§25.8, M4r1-S10).
+/// so entries queue when the docket's pen is away.
 pub(crate) fn write_effect_entry(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, run_id: Option<RunId>, data: Value) -> Result<Written> {
     record_outbox::write(tx, s, RunEntry { docket, kind: "observed", body: None, data, blobs: Vec::new(), run: run_id.unwrap_or(RunId(Id128::from_bytes([0; 16]))), n: None })
 }
 
-/// Check if `docket` has an active hold on the record (§25.4 E2, E5).
+/// Check if `docket` has an active hold on the record (E2, E5).
 pub(crate) fn docket_held(tx: &Tx<'_>, docket: &str) -> Result<bool> {
     Ok(tx.state(docket)?.is_some_and(|st| st.hold.is_some()))
 }
 
-// ---- Controller door (§25.8) -------------------------------------------------------------
+// ---- Controller door ---------------------------------------------------------------------
 
-/// A new effect proposed by a controller or owner (§25.8).
+/// A new effect proposed by a controller or owner.
 #[derive(Clone, Debug)]
 pub struct Proposal {
     pub op_key: String,
@@ -889,7 +889,7 @@ pub struct Proposal {
     pub parent: Option<EffectId>,
 }
 
-/// E1: propose an outward effect (§25.4, §25.8).
+/// E1: propose an outward effect.
 pub fn propose(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal) -> Result<EffectId> {
     propose_at(tx, s, p, &crate::time::now_ms())
 }
@@ -900,7 +900,7 @@ pub fn propose_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal, at: &str) -
         return Err(refused(ErrorCode::Unavailable, "Publisher has not finished booting yet; try again shortly."));
     }
     // 1. Validate op_key ends in :v<n>, repo is strictly owner/name, branches pass
-    //    git check-ref-format, and payloads carry their required markers (r1-S6).
+    //    git check-ref-format, and payloads carry their required markers.
     let Some((base, ver)) = parse_op_key(&p.op_key) else {
         return Err(refused(ErrorCode::InvalidSpec, format!("Effect op_key {:?} must end in :v<n> (n >= 1).", p.op_key)));
     };
@@ -942,7 +942,7 @@ pub fn propose_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal, at: &str) -
         Payload::ReviewersRequest { .. } => {}
     }
 
-    // 2. Check docket is writable here or queues its entries (pen away is allowed, M4r1-S10).
+    // 2. Check docket is writable here or queues its entries (pen away is allowed).
     match s.writable(tx, &p.docket) {
         Ok(()) | Err(Unwritable::PenAway { .. }) => {}
         Err(Unwritable::Shared { docket }) => {
@@ -960,7 +960,7 @@ pub fn propose_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal, at: &str) -
     let payload_bytes = p.payload.to_bytes();
     let payload_digest = Digest::of(&payload_bytes);
 
-    // 3. Validate parent & ParentRef (r2-N2b).
+    // 3. Validate parent & ParentRef.
     let parent_row = match p.parent {
         Some(pid) => Some(get(tx.conn(), pid)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("Parent effect {} does not exist.", pid.short())))?),
         None => None,
@@ -970,7 +970,7 @@ pub fn propose_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal, at: &str) -
         return Err(refused(ErrorCode::InvalidSpec, "ParentRef is only allowed on reviewers_request whose parent is a pr_create effect."));
     }
 
-    // 4. Same op_key idempotency / conflict check (§25.3, §25.4 E1).
+    // 4. Same op_key idempotency / conflict check (E1).
     let existing: Option<(String, String)> =
         tx.conn().query_row("SELECT effect_id, payload FROM exec_effects WHERE op_key = ?1", [&p.op_key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     if let Some((existing_id, existing_digest)) = existing {
@@ -981,7 +981,7 @@ pub fn propose_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal, at: &str) -
     }
 
     // 5. Check other versions of the same action (<base>:v*).
-    // M4r1-B3: refuse while any older (or other) version is Sending or Unknown;
+    // Refuse while any older (or other) version is Sending or Unknown;
     // invalidate any older Proposed or Authorized version (E4, newer_version).
     let like_pat = format!("{base}:v%");
     let siblings = list_where(tx.conn(), "WHERE op_key LIKE ?1 ORDER BY created_at, effect_id", &[&like_pat])?;
@@ -1059,12 +1059,12 @@ fn default_target(payload: &Payload, repo: &str) -> String {
 }
 
 /// E2: authorize an effect and every waiting (`Proposed`) child in its chain in
-/// the same transaction with the same `basis` (§25.4, §25.8, M4r1-S7).
+/// the same transaction with the same `basis`.
 pub fn authorize(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, basis: Basis) -> Result<()> {
     authorize_checked(tx, s, e, basis, None, &crate::time::now_ms())
 }
 
-/// E2 at an explicit timestamp `at`, with optional payload digest check (`seen`, M4r1-S7).
+/// E2 at an explicit timestamp `at`, with optional payload digest check (`seen`).
 pub fn authorize_checked(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, basis: Basis, expected_digest: Option<&Digest>, at: &str) -> Result<()> {
     let row = get(tx.conn(), e)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There is no effect {}.", e.short())))?;
     if docket_held(tx, &row.docket)? {
@@ -1119,7 +1119,7 @@ pub fn authorize_checked(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, basis
     Ok(())
 }
 
-/// E4: invalidate a Proposed or Authorized effect (§25.4, §25.8), cascading
+/// E4: invalidate a Proposed or Authorized effect, cascading
 /// `parent_failed` to any waiting children in the same transaction.
 pub fn invalidate(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, why: ReasonCode) -> Result<()> {
     invalidate_at(tx, s, e, why, &crate::time::now_ms())
@@ -1159,14 +1159,14 @@ pub fn invalidate_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, why: Reas
 /// Whether `child` is an `Unknown` `ReviewersRequest` referencing its parent's
 /// PR number (`PrRef::Parent`). Such a child cannot have been sent without a
 /// `Confirmed` parent, so it is safe to invalidate when the parent ends
-/// `Failed`, `Denied`, or `Invalidated` (§25.5).
+/// `Failed`, `Denied`, or `Invalidated`.
 pub(crate) fn is_parent_ref_unknown_child(c: &Connection, child: &EffectRow) -> bool {
     child.state == Unknown && child.kind == EffectKind::ReviewersRequest && matches!(payload_of(c, &child.payload), Ok(Payload::ReviewersRequest { pr: PrRef::Parent(_), .. }))
 }
 
 /// Invalidate every waiting (`Proposed`, `Authorized`, or `Unknown`
 /// `ReviewersRequest { pr: PrRef::Parent }`) descendant of a parent that ended
-/// `Failed`, `Denied`, or `Invalidated` (§25.5, `parent_failed`).
+/// `Failed`, `Denied`, or `Invalidated` (`parent_failed`).
 pub(crate) fn cascade_parent_failed(tx: &mut Tx<'_>, s: &mut Signer<'_>, parent: EffectId, at: &str) -> Result<Vec<EffectId>> {
     let mut invalidated = Vec::new();
     let mut queue = VecDeque::new();
@@ -1204,7 +1204,7 @@ pub(crate) fn cascade_parent_failed(tx: &mut Tx<'_>, s: &mut Signer<'_>, parent:
     Ok(invalidated)
 }
 
-/// E3: deny a Proposed effect, or an Authorized effect not yet sent (§25.4, M4r1-S18).
+/// E3: deny a Proposed effect, or an Authorized effect not yet sent.
 pub fn deny(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, at: &str) -> Result<()> {
     let row = get(tx.conn(), e)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There is no effect {}.", e.short())))?;
     let facts = EffectFacts { sends: row.sends, ..Default::default() };
@@ -1240,7 +1240,7 @@ pub fn deny(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, at: &str) -> Resul
     Ok(())
 }
 
-/// E12: owner resolves an Unknown effect as Confirmed or Failed (§25.4, M4r1-S17).
+/// E12: owner resolves an Unknown effect as Confirmed or Failed.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, as_state: ResolveAs, reason: &str, by: &str, receipt: Option<ProviderReceipt>, at: &str) -> Result<()> {
     if reason.trim().is_empty() {
@@ -1288,7 +1288,7 @@ pub fn resolve(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, as_state: Resol
 }
 
 /// E14 (from Unknown at `MAX_SENDS` with `absence_proved_at`) and retry from
-/// Failed / Invalidated (§25.4, §25.9, r2-N2, r1-S4).
+/// Failed / Invalidated.
 ///
 /// For E14, ends the old row `Failed` (`reason: retried`) and calls `make_next`
 /// to propose `v<n+1>` in the SAME transaction, so the v+1 rule holds without a 409.
@@ -1300,7 +1300,7 @@ where
 }
 
 /// Like [`retry_in`], allowing a controller's retry handler to return `Ok(None)`
-/// when the retry is queued asynchronously (r3-nit3).
+/// when the retry is queued asynchronously.
 pub fn retry_in_opt<F>(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, at: &str, make_next: F) -> Result<Option<EffectId>>
 where
     F: FnOnce(&mut Tx<'_>, &mut Signer<'_>, &EffectView, &str) -> Result<Option<EffectId>>,
@@ -1352,7 +1352,7 @@ where
             cascade_parent_failed(tx, s, e, at)?;
         }
         Failed | Invalidated => {
-            // Old row stays as it ended (§25.4).
+            // Old row stays as it ended.
         }
         other => {
             return Err(refused(ErrorCode::InvalidState, format!("Effect {} is {:?} and cannot be retried.", e.short(), other)));
@@ -1363,7 +1363,7 @@ where
     make_next(tx, s, &old_view, &next_key)
 }
 
-/// Wait for `e` to reach a terminal state, up to `timeout`, on its watch (§25.8).
+/// Wait for `e` to reach a terminal state, up to `timeout`, on its watch.
 /// Returns an error if `e` does not exist or cannot be read.
 pub async fn settled(shared: &Shared, e: EffectId, timeout: Duration) -> Result<EffectView> {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -1387,11 +1387,11 @@ pub async fn settled(shared: &Shared, e: EffectId, timeout: Duration) -> Result<
     }
 }
 
-// ---- Owner API routes (§28.4) ------------------------------------------------------------
+// ---- Owner API routes --------------------------------------------------------------------
 
 const PAGE_MAX: u32 = 200;
 
-/// `/api/v1/effects*` routes, merged into `router()` by M4-G (§15.4, §28.4).
+/// `/api/v1/effects*` routes, merged into `router()`.
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/v1/effects", axum_get(list_route))
@@ -1411,7 +1411,7 @@ struct ListQ {
     after: Option<String>,
 }
 
-/// `POST /api/v1/effects/{effect}/commands` body (§28.4).
+/// `POST /api/v1/effects/{effect}/commands` body.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EffectCommand {
@@ -1424,7 +1424,7 @@ pub struct EffectCommand {
     pub receipt: Option<ProviderReceipt>,
     #[serde(default)]
     pub reason: Option<String>,
-    /// Managed-pane caller tag: any command carrying a `block` is refused (M4r1 notes).
+    /// Managed-pane caller tag: any command carrying a `block` is refused.
     #[serde(default)]
     pub block: Option<String>,
 }
@@ -1646,7 +1646,7 @@ pub fn apply_owner_command(shared: &Shared, id: EffectId, req: &EffectCommand) -
 }
 
 /// Test helper: apply an owner command using an explicit `Option<Arc<dyn RetryHandler>>`
-/// instead of reading the process-global retry registry (r3-2).
+/// instead of reading the process-global retry registry.
 #[cfg(test)]
 pub(crate) fn apply_owner_command_with_retry(
     shared: &Shared,
@@ -1740,7 +1740,7 @@ fn apply_owner_command_with_retry_lookup(
                     return Err(refused(ErrorCode::InvalidState, format!("Effect {} is {:?}; lookup is only allowed on unknown effects.", id.short(), row.state)));
                 }
                 // Clear both `next_at` and `absence_proved_at` so an explicit lookup runs
-                // even at `MAX_SENDS` with absence previously proved (r1-S7).
+                // even at `MAX_SENDS` with absence previously proved.
                 tx.conn().execute(
                     "UPDATE exec_effects SET next_at = NULL, absence_proved_at = NULL, revision = revision + 1, updated_at = ?2 WHERE effect_id = ?1",
                     params![id.hex(), at],
@@ -1764,7 +1764,7 @@ fn apply_owner_command_with_retry_lookup(
                 } else if ctrl == "build" {
                     return Err(refused(ErrorCode::InvalidState, "Build hasn't taken over this effect yet."));
                 } else {
-                    // Owner effects keep the version-bumped fallback (r1-Open2).
+                    // Owner effects keep the version-bumped fallback.
                     let old_payload = payload_of(tx.conn(), &row.payload)?;
                     let old_op_key = row.op_key.clone();
                     let old_parent = row.parent;
@@ -1886,7 +1886,7 @@ mod tests {
         }
     }
 
-    /// §27.4 & §27.5: exhaustive walk over every `(state, on, actor)` with every
+    /// Exhaustive walk over every `(state, on, actor)` with every
     /// combination of guard facts. Proves:
     /// - no two rows ever pass at once (`AmbiguousEdge` never occurs);
     /// - every edge E1..E14 is reached;
@@ -1918,23 +1918,23 @@ mod tests {
                                                     assert_ne!(res, Err(StepRefusal::AmbiguousEdge), "ambiguous edge for ({state:?}, {on:?}, {actor:?}, {facts:?})");
                                                     if let Ok(s) = res {
                                                         seen_edges.insert(s.edge);
-                                                        // Restore invariant (M4r1-B1): Proposed is never moved by E13.
+                                                        // Restore invariant: Proposed is never moved by E13.
                                                         if on == EffectOn::Restored {
                                                             assert_ne!(state, Some(Proposed), "E13 must never move Proposed");
                                                         }
-                                                        // Basis invariant (M4r1-B1): Unknown with no basis never reaches Authorized.
+                                                        // Basis invariant: Unknown with no basis never reaches Authorized.
                                                         if state == Some(Unknown) && !has_basis {
                                                             assert_ne!(s.to, Authorized, "Unknown with no basis must never reach Authorized");
                                                         }
-                                                        // Lookup invariant (M4r1-B2): failed lookup never leaves Unknown.
+                                                        // Lookup invariant: failed lookup never leaves Unknown.
                                                         if state == Some(Unknown) && on == EffectOn::Absent {
                                                             assert_eq!(lookup, LookupFact::ProvedAbsent);
                                                         }
-                                                        // Generation invariant (M4r1-S9): older gen never commits E6/E7/E7d/E8(Lost).
+                                                        // Generation invariant: older gen never commits E6/E7/E7d/E8(Lost).
                                                         if matches!(on, EffectOn::Sent | EffectOn::Refused | EffectOn::Deferred | EffectOn::Lost) {
                                                             assert!(current_gen);
                                                         }
-                                                        // E3 invariant (M4r1-S18): Authorized with sends > 0 never denied.
+                                                        // E3 invariant: Authorized with sends > 0 never denied.
                                                         if state == Some(Authorized) && on == EffectOn::Deny {
                                                             assert_eq!(sends, 0);
                                                         }
@@ -1956,8 +1956,8 @@ mod tests {
         }
     }
 
-    /// E1, E2 (whole chain), ParentRef validation (r2-N2b), repo lower-casing (M4r1-S19),
-    /// and op_key idempotency / v+1 invalidation (M4r1-B3).
+    /// E1, E2 (whole chain), ParentRef validation, repo lower-casing,
+    /// and op_key idempotency / v+1 invalidation.
     #[test]
     fn propose_validates_parent_ref_chains_authorize_and_v_plus_one() {
         let mut core = test_core();
@@ -1973,7 +1973,7 @@ mod tests {
                 let row = get(tx.conn(), push_id)?.unwrap();
                 assert_eq!(row.repo, "acme/api");
 
-                // ParentRef under Push parent must be refused (invalid_spec, r2-N2b).
+                // ParentRef under Push parent must be refused (invalid_spec).
                 let bad_parent = reviewers_proposal(
                     "build:D-40:open:rerequest:v1",
                     "D-40",
@@ -2028,7 +2028,7 @@ mod tests {
     }
 
     /// E3 (deny Proposed, deny Authorized unsent, refuse deny after send), E4, E12 (resolve + resolve_children),
-    /// and E14 (retry at MAX_SENDS with absence_proved_at proposing v<n+1> in one transaction, r2-N2).
+    /// and E14 (retry at MAX_SENDS with absence_proved_at proposing v<n+1> in one transaction).
     #[test]
     fn deny_resolve_and_e14_retry_in_one_transaction() {
         let mut core = test_core();
@@ -2062,7 +2062,7 @@ mod tests {
             assert_eq!(pr_after.resolved_by.as_deref(), Some("owner"));
             assert_eq!(get(tx.conn(), rev)?.unwrap().target, "acme/api#88");
 
-            // E14 (r2-N2): Unknown at MAX_SENDS without absence_proved_at refused;
+            // E14: Unknown at MAX_SENDS without absence_proved_at refused;
             // with absence_proved_at set, E14 marks Failed (retried) and proposes v2 in the SAME tx.
             let reply_v1 = propose_at(
                 tx,
@@ -2117,7 +2117,7 @@ mod tests {
         .unwrap();
     }
 
-    /// §28.4 routes: list, detail (with lookups), command replay, stale_revision,
+    /// Owner routes: list, detail (with lookups), command replay, stale_revision,
     /// and 403 refusal from a managed pane (`block`) or run token (`Bearer`).
     #[tokio::test]
     async fn routes_serve_effects_replay_commands_and_refuse_panes() {
@@ -2146,7 +2146,7 @@ mod tests {
         assert_eq!(body["lookups"][0]["found"], "absent");
 
         let cmd_id = CommandId(cs::new_id()).hex();
-        // Refused with `block` in body (managed pane, M4r1 notes).
+        // Refused with `block` in body (managed pane).
         let req_block = Request::post(format!("/api/v1/effects/{}/commands", id.hex()))
             .header("content-type", "application/json")
             .body(Body::from(json!({ "command_id": cmd_id, "action": "authorize", "expected_revision": 1, "block": "b1" }).to_string()))
@@ -2198,7 +2198,7 @@ mod tests {
         clear_lookups(id);
     }
 
-    /// r1-S6 & repo/branch validation: propose_at refuses missing/mismatched markers,
+    /// Marker and repo/branch validation: propose_at refuses missing/mismatched markers,
     /// invalid repos, and invalid git branch names; bump_payload_version refuses missing `v=`.
     #[test]
     fn r1_s6_markers_and_repo_branch_validation() {
@@ -2271,7 +2271,7 @@ mod tests {
             };
             assert_eq!(propose_at(tx, s, &bad_rev_ver, AT).unwrap_err().downcast_ref::<Refused>().unwrap().0.code, ErrorCode::InvalidSpec);
 
-            // 4b. ReviewPost with missing/bad round= or missing/mismatched head= -> InvalidSpec (r2-nits).
+            // 4b. ReviewPost with missing/bad round= or missing/mismatched head= -> InvalidSpec.
             let other_sha = "5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c";
             for bad_marker in [
                 format!("head={SHA1} v=1"),
@@ -2335,7 +2335,7 @@ mod tests {
         .unwrap();
     }
 
-    /// r1-Open2 & settled() nit: retry without a registered handler answers 409 invalid_state
+    /// Retry without a registered handler answers 409 invalid_state
     /// for review/build effects, keeps fallback for owner effects, and settled() returns Err on unknown ID.
     #[tokio::test]
     async fn r1_open2_retry_handler_and_settled_returns_err() {
@@ -2411,7 +2411,7 @@ mod tests {
             || EffectCommand { command_id: CommandId(cs::new_id()), action: "retry".into(), expected_revision: 1, resolve_as: None, receipt: None, reason: None, block: None };
 
         // Review and build without a RetryHandler answer 409 invalid_state (tested
-        // via explicit `None` so this never depends on global registry state, r3-2).
+        // via explicit `None` so this never depends on global registry state).
         let err_r = apply_owner_command_with_retry(&shared, rev_id, &make_retry(), None).err().expect("review retry without handler must fail");
         assert_eq!(err_r.code, ErrorCode::InvalidState);
         assert!(err_r.message.contains("Review hasn't taken over"));
@@ -2428,7 +2428,7 @@ mod tests {
         assert_eq!(new_row.state, Proposed);
     }
 
-    /// Review r1-S2: the owner's plain shell in a Rex pane can authorize an
+    /// The owner's plain shell in a Rex pane can authorize an
     /// effect and act on a lineage, while an agent pane (in `agents.by_block`
     /// or `mirror.panes` with `is_agent()`) or a run token is refused with 403.
     #[tokio::test]

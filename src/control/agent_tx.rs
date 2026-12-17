@@ -1,5 +1,4 @@
-//! The tracker's record-writing cores (docs/fleet-v2.md §5.5, §7.3, S1,
-//! B1): what `agents::release_only`, `release_as`, `claim_in` and `join`
+//! The tracker's record-writing cores: what `agents::release_only`, `release_as`, `claim_in` and `join`
 //! write, as functions over one transaction, so a pane's release and its
 //! attempt's end (A19t), or a join and its attached run (A32), commit
 //! together. The tracker's memory (`core.agents`) stays `agents.rs`'s:
@@ -24,14 +23,14 @@ use crate::record::fold::AgentRef;
 use crate::store::Tx;
 
 /// Signs an embedded attempt's `observed_exit` receipt with the worker's
-/// key, on request (B1, V9): `worker::ReceiptSigner` (M1-C), a lock-free
+/// key, on request: `worker::ReceiptSigner`, a lock-free
 /// handle with no journal read. It fills in its own boot.
 pub trait SignReceipt {
     /// The receipt's DSSE envelope, exact bytes.
     fn observed_exit(&self, r: Receipt) -> Result<String>;
 }
 
-/// Why the tracker let a pane go (§7.3's table), for the attempt it ends.
+/// Why the tracker let a pane go, for the attempt it ends.
 #[derive(Clone, Copy)]
 pub struct TrackerEnd<'a> {
     /// `pane_closed`, `agent_exited`, `new_session`, `left`,
@@ -40,7 +39,7 @@ pub struct TrackerEnd<'a> {
     /// The embedded worker's receipt signer, when there is one.
     pub receipts: Option<&'a dyn SignReceipt>,
     /// True for a deliberate let-go (e.g. dropping a Rex host) that must not
-    /// sign an `observed_exit` or `control_observed` receipt (N1).
+    /// sign an `observed_exit` or `control_observed` receipt.
     pub no_receipt: bool,
 }
 
@@ -67,7 +66,7 @@ impl<'a> TrackerEnd<'a> {
 pub struct Released {
     /// The attempt the release ended (A19t), if the pane had one.
     pub ended: Option<AttemptRef>,
-    /// Attempts `mark_lost` kept that this showing the pane gone let go (V8).
+    /// Attempts `mark_lost` kept that this showing the pane gone let go.
     pub let_go: Vec<AttemptRef>,
     /// The entries, in order, stored or queued for the pen.
     pub written: Vec<Written>,
@@ -88,21 +87,20 @@ fn control_boot() -> BootId {
 /// attempt has none. `exited`, or `canceled` when the run's cancel came
 /// first, or `failed` on an exec failure. A Quarantined attempt has no row:
 /// refused, said in the log, and the release stays plain. While the pen is
-/// away, the entries wait in `exec_record_outbox` (V2). And an attempt
-/// `mark_lost` kept on this pane lets go of its slot and lock (V8).
+/// away, the entries wait in `exec_record_outbox`. And an attempt
+/// `mark_lost` kept on this pane lets go of its slot and lock.
 pub fn release_only(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &str, reason: &str, end: TrackerEnd<'_>) -> Result<Released> {
     release_with(tx, s, docket, block, json!({ "reason": reason, "block": block }), end)
 }
 
 /// `release_only`, with the release's own `data` (its `reason` and
-/// `block`, and what more the caller says, such as `via: "share"`, M1-D2
-/// round 2's T4).
+/// `block`, and what more the caller says, such as `via: "share"`).
 pub fn release_with(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &str, release: Value, end: TrackerEnd<'_>) -> Result<Released> {
     let mut out = Released::default();
     let c = tx.conn();
     let at = crate::time::now_ms();
     // The pane shown gone, or its agent's process gone, is the absence
-    // proof an attempt `mark_lost` kept charged waits for (V8); a pane that
+    // proof an attempt `mark_lost` kept charged waits for; a pane that
     // only left its docket isn't.
     if matches!(end.why, ReasonCode::PaneClosed | ReasonCode::AgentExited) {
         out.let_go = cs::held_on_block(c, block)?;
@@ -149,7 +147,7 @@ pub fn release_with(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &s
 /// `agents::release_as`'s record: `release_only`, then, when that was the
 /// last agent on a docket whose status is its own to set (not a Review's
 /// or a Build's), the status. A status is never queued for a pen that's
-/// away (§6.2): the drain writes the release and the run's entries only.
+/// away: the drain writes the release and the run's entries only.
 pub fn release_as(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &str, reason: &str, status: &str, end: TrackerEnd<'_>) -> Result<Released> {
     let out = release_only(tx, s, docket, block, reason, end)?;
     status_on_release(tx, s, docket, status)?;
@@ -158,11 +156,11 @@ pub fn release_as(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &str
 
 /// The status a release sets on `docket` when it was the last agent there:
 /// only on a docket whose status is its own to set (not a Review's or a
-/// Build's), only while its pen is here (a status is never queued, §6.2),
-/// and not while a run on it hasn't ended (V12: this release's own run, if
+/// Build's), only while its pen is here (a status is never queued),
+/// and not while a run on it hasn't ended (this release's own run, if
 /// it ended, doesn't count; one requeued does). One rule for the tracker's
 /// release of an embedded, basic or attached run (A19t) and a remote
-/// worker's end of one that ran (A19, A21, A21u; M2-A r1, Proto-S4).
+/// worker's end of one that ran (A19, A21, A21u).
 /// Whether it set it.
 pub fn status_on_release(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, status: &str) -> Result<bool> {
     if s.writable(tx, docket).is_err() {
@@ -181,7 +179,7 @@ pub fn status_on_release(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, stat
 }
 
 /// `agents::claim_in`'s record: the pane claims its session on its docket.
-/// `rebind`: a resume of the binding's own session (B3), which keeps the
+/// `rebind`: a resume of the binding's own session, which keeps the
 /// attempt and raises its binding's generation (A29); the claim then names
 /// the run. Any other new session ends the attempt instead (the caller's
 /// `release_as` with `new_session`).
@@ -209,8 +207,8 @@ pub fn claim_in(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, block: &str, 
     Ok(())
 }
 
-/// A pane that's already there, recorded as a run born Running (A32,
-/// S2, S3): `wh join` from a Rex pane, or Review and Build recording the
+/// A pane that's already there, recorded as a run born Running (A32):
+/// `wh join` from a Rex pane, or Review and Build recording the
 /// pane they opened. No create, no wrapper, no activation.
 #[derive(Clone, Debug)]
 pub struct Attach<'a> {
@@ -239,16 +237,16 @@ pub struct Attached {
     pub attempt: AttemptRef,
     pub binding: BindingId,
     /// `run`, `attempt`, `binding`, `generation`, `worker`: what the
-    /// pane's one claim adds (§6.2).
+    /// pane's one claim adds.
     pub fields: Value,
 }
 
 /// A32: the run, its attempt (attached, Running, `activation:
-/// not_required`, naming the embedded worker, N7) and its live binding (no
+/// not_required`, naming the embedded worker) and its live binding (no
 /// correlation), in the caller's commit; the caller's own claim carries the
 /// returned fields. A role instance a live run holds is given up by that
-/// run here (`holds_role = 0`): its pane closes, and the tracker ends it
-/// (S2). None while there's no embedded worker yet: the pane is tracked as
+/// run here (`holds_role = 0`): its pane closes, and the tracker ends it.
+/// None while there's no embedded worker yet: the pane is tracked as
 /// today, with no run.
 pub fn attach(tx: &mut Tx<'_>, s: &mut Signer<'_>, x: &Attach<'_>) -> Result<Option<Attached>> {
     let _ = s;
@@ -339,7 +337,7 @@ pub fn attach(tx: &mut Tx<'_>, s: &mut Signer<'_>, x: &Attach<'_>) -> Result<Opt
 /// join`), with the run fields of `attach` when it made one, then `set
 /// in_progress` from `todo`. A pane a dispatched run is bound to is
 /// refused (`binding_managed`); a join run's isn't: the caller ends it
-/// first with `release_as` (`joined_elsewhere`), in the same commit (B3).
+/// first with `release_as` (`joined_elsewhere`), in the same commit.
 #[allow(clippy::too_many_arguments)]
 pub fn join(
     tx: &mut Tx<'_>,
@@ -400,7 +398,7 @@ impl std::fmt::Display for Managed {
 
 impl std::error::Error for Managed {}
 
-/// The fields a claim gains for its run (§6.2).
+/// The fields a claim gains for its run.
 fn add_fields(c: &rusqlite::Connection, d: &mut Value, run: &RunRow, n: u32, binding: BindingId, generation: u32, worker: Option<WorkerId>) -> Result<()> {
     let label = match worker {
         Some(w) => cs::worker(c, w)?.map(|x| x.label).unwrap_or_default(),
@@ -414,7 +412,7 @@ fn add_fields(c: &rusqlite::Connection, d: &mut Value, run: &RunRow, n: u32, bin
     Ok(())
 }
 
-/// The receipt the tracker's end carries (V9): `observed_exit` signed by
+/// The receipt the tracker's end carries: `observed_exit` signed by
 /// the worker's key for an embedded attempt, `control_observed` signed by
 /// the hub's `exec-control` key for a basic one, none for an attached one.
 #[allow(clippy::too_many_arguments)]
@@ -454,7 +452,7 @@ fn receipt(
         class,
         control: cs::control_id(c).expect("the control ID is made on first ask"),
         worker,
-        // Its worker's enrollment as it moved (an embedded rekey raises it, §19.4 r2-N1).
+        // Its worker's enrollment as it moved (an embedded rekey raises it).
         enrollment: a.enrollment.unwrap_or(1),
         boot: control_boot(),
         attempt: a.attempt_ref(),

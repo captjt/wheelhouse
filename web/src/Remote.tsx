@@ -20,7 +20,7 @@ import { fetchV1, since, useDocketRuns } from "./book";
 import { currentAttempt, type RunState, type WorkerView } from "./runs";
 import { useToast } from "./ui";
 
-// A run's agent on another Mac (docs/fleet-v2.md §9.2's binding rows, M2-D):
+// A run's agent on another Mac:
 // its permission prompt answered from here, by its binding, once per tap;
 // and the block on typing to it while a message may have gone in (T11).
 
@@ -30,7 +30,7 @@ const followRuns = (c: Change) => c.runs.size > 0 || c.changesSeq !== null;
  * A docket's agents that another Mac's worker drives: its live runs bound
  * on a worker that isn't this hub's own, enriched with each run's
  * `control::live` state/prompt/seen and any T11 `blocked_by` from one
- * `GET /api/v1/runs?docket=…&status=live` read (r1-S5: no per-run fan-out
+ * `GET /api/v1/runs?docket=…&status=live` read (no per-run fan-out
  * and no `placement::explain_on`).
  */
 export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: RemoteAgent[]; reload: () => void } {

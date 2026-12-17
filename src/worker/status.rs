@@ -1,13 +1,13 @@
-//! `wh worker status` (docs/fleet-v2.md §23.4): this Mac's worker as its own
+//! `wh worker status`: this Mac's worker as its own
 //! journal and memory have it, never a control plane's view. Built from
-//! read-only accessors each owner keeps (M3r1-B4): the Rex adapter's backend
-//! and why (M3-C), each pin's link and the rotation (M3-E, `Worker::status`),
-//! the isolated worktrees (M3-I, `workspace::list`), and the journal's
+//! read-only accessors each owner keeps: the Rex adapter's backend
+//! and why, each pin's link and the rotation (`Worker::status`),
+//! the isolated worktrees (`workspace::list`), and the journal's
 //! reservations, launches and partition.
 //!
 //! `GET /api/v1/worker/status` serves it on the hub's own listeners. M2's
 //! `controls` (each pin with its link and outbox, as `Worker::status`
-//! gives them) stay beside §23.4's `links`, for older readers.
+//! gives them) stay beside `links`, for older readers.
 
 use anyhow::Result;
 use axum::Router;
@@ -24,14 +24,14 @@ use crate::execution::ids::{BootId, ControlId, WorkerId};
 use crate::execution::journal::{JournalLaunch, JournalReservation, ReservationState};
 use crate::execution::wire::Coverage;
 
-/// §23.4's `WorkerStatus`, with M2's per-pin view kept beside it.
+/// The worker's status, with M2's per-pin view kept beside it.
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkerStatus {
     pub worker: WorkerId,
     /// Its key's ID, as its control planes pinned it.
     pub key: String,
     pub boot: BootId,
-    /// `api` or `cli`, and why (§22.3): `cli: execution.rex is cli`.
+    /// `api` or `cli`, and why: `cli: execution.rex is cli`.
     pub backend: String,
     pub rex: RexStatus,
     pub coverage: Coverage,
@@ -42,9 +42,9 @@ pub struct WorkerStatus {
     pub reservations: Vec<JournalReservation>,
     /// Launched and not ended.
     pub launches: Vec<JournalLaunch>,
-    /// Panes held for remote control planes (B6).
+    /// Panes held for remote control planes.
     pub partition: u32,
-    /// Isolated worktrees under its `ws/` (§18.11): in use, kept, foreign.
+    /// Isolated worktrees under its `ws/`: in use, kept, foreign.
     pub workspaces: Vec<WorkspaceStatus>,
     /// Its attempts not ended, every control plane's.
     pub live: u64,
@@ -65,7 +65,7 @@ pub struct RexStatus {
     pub setting: String,
 }
 
-/// The worker's journal (§5.3): where it is, how big, and whether it reads.
+/// The worker's journal: where it is, how big, and whether it reads.
 #[derive(Clone, Debug, Serialize)]
 pub struct JournalStatus {
     pub path: String,
@@ -76,7 +76,7 @@ pub struct JournalStatus {
     pub fault: Option<String>,
 }
 
-/// One link to a control plane (§23.4).
+/// One link to a control plane.
 #[derive(Clone, Debug, Serialize)]
 pub struct LinkStatus {
     pub control: ControlId,
@@ -98,7 +98,7 @@ pub struct LinkStatus {
     pub draining: bool,
 }
 
-/// The `state` §23.4 names for the link's own word (`Worker::status`):
+/// The `state` shown for the link's own word (`Worker::status`):
 /// connecting → registering; waiting, failed → backing off.
 fn link_state(pin_stopped: bool, state: &str) -> &'static str {
     match (pin_stopped, state) {
@@ -109,7 +109,7 @@ fn link_state(pin_stopped: bool, state: &str) -> &'static str {
     }
 }
 
-/// §23.4's links, from M2's per-pin view: `now_ms` is the wall clock (Unix
+/// The links, from M2's per-pin view: `now_ms` is the wall clock (Unix
 /// ms) the last exchange's age counts back from.
 pub fn links_of(controls: &[Value], now_ms: i64) -> Vec<LinkStatus> {
     controls
@@ -157,7 +157,7 @@ fn journal_status(w: &Worker) -> JournalStatus {
     JournalStatus { path: path.to_string_lossy().into_owned(), bytes, ok: fault.is_none(), fault }
 }
 
-/// §23.4's `worker::status::status()`: read-only, and blocking (it sizes
+/// The worker's status: read-only, and blocking (it sizes
 /// each worktree), so call it off the async threads.
 pub fn status(w: &Worker) -> Result<WorkerStatus> {
     let m2 = w.status()?;
@@ -201,7 +201,7 @@ pub fn status(w: &Worker) -> Result<WorkerStatus> {
     })
 }
 
-/// Why this worker's rotation finisher stopped, if it did (M3-E r1 N1):
+/// Why this worker's rotation finisher stopped, if it did:
 /// from its memory alone, no journal read, so the attention list can ask
 /// under the hub lock.
 pub fn rotation_stopped(w: &Worker) -> Option<String> {
@@ -234,7 +234,7 @@ pub fn rotation_stopped_since(w: &Worker, now: &str) -> Option<(String, String)>
     }
 }
 
-/// `GET /api/v1/worker/status`: this hub's worker's status (§23.4).
+/// `GET /api/v1/worker/status`: this hub's worker's status.
 pub fn routes() -> Router<crate::hub::Shared> {
     Router::new().route("/api/v1/worker/status", get(status_route))
 }

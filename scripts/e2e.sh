@@ -39,13 +39,13 @@ suites=(
   "fleet|7740|0 1 2|scripts/fleet-e2e.sh"
   # T05's kill matrix (M1 + M3): a scratch hub per fault point, a few at a time.
   "t05|7750|0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15|scripts/t05-e2e.sh"
-  # Fleet v2's runs through the owner API and the CLI (T04 first).
+  # Fleet v2's runs through the owner API and the CLI (one run per request first).
   "runs|7770|0 1 2|scripts/runs-e2e.sh"
-  # Fleet v2's worker transport: a second hub's worker enrolls with the first (M2-A).
+  # Fleet v2's worker transport: a second hub's worker enrolls with the first.
   "workers|7790|0 1|scripts/workers-e2e.sh"
-  # Fleet v2's placement, pools, wh run why and change feed (M3-Q, §29.3).
+  # Fleet v2's placement, pools, wh run why and change feed.
   "placement|7800|0 1 2|scripts/placement-e2e.sh"
-  # Fleet v2's M4 effects, checkpoints, blind review, Build, T20 and M4 kill points (M4-Q, §29.4).
+  # Fleet v2's M4 effects, checkpoints, blind review, Build, T20 and M4 kill points.
   "effects|7810|0 1 2 3 4 5|scripts/effects-e2e.sh"
   # Fleet v2's provider path, sandboxes, suspend/wake, and V25 revoke (M5-A, §10.9).
   "providers|7820|0 1 2|scripts/providers-e2e.sh"

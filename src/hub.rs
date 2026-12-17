@@ -52,14 +52,14 @@ pub struct Core {
     /// Fleet v2's dispatcher, for this boot: its embedded worker, its wakes
     /// and the runs callers wait on (`control::dispatch`).
     pub runs: crate::control::dispatch::Runs,
-    /// The worker transport's memory (docs/fleet-v2.md §10): requests seen,
+    /// The worker transport's memory: requests seen,
     /// waiting exchanges, events held past a hole, when each worker last
     /// exchanged. Cloned out and used off the hub lock.
     pub workers: crate::control::worker_api::Links,
-    /// Remote bindings' views, fed by their workers' events (B6,
-    /// `control::live`); a remote block never enters `agents.by_block`.
+    /// Remote bindings' views, fed by their workers' events
+    /// (`control::live`); a remote block never enters `agents.by_block`.
     pub live: crate::control::live::Bindings,
-    /// The clock Fleet v2's timers read (docs/fleet-v2.md §18.14): the
+    /// The clock Fleet v2's timers read: the
     /// system's in `serve`, a `FakeClock` in a test or the simulator.
     pub clock: Arc<dyn crate::clock::Clock>,
     /// Previews up now, by their tailnet port.
@@ -71,7 +71,7 @@ pub struct Core {
     /// Something live changed since the last `live` event went out: events
     /// go out at most a few times a second (`run_live`), not once per change.
     pub live_dirty: Arc<std::sync::atomic::AtomicBool>,
-    /// Dockets whose live state changed without a global live sweep (r1-S5):
+    /// Dockets whose live state changed without a global live sweep:
     /// emitted as `{"type": "live", "dockets": [...]}` when `live_dirty` isn't set.
     pub live_dockets: Arc<Mutex<BTreeSet<String>>>,
     /// Monotonic settings version (starts at 1, bumped on every settings change).
@@ -134,8 +134,8 @@ impl Drop for TestDir {
 #[derive(Clone)]
 pub struct Shared {
     core: Arc<Mutex<Core>>,
-    /// Run admission's token buckets (docs/fleet-v2.md §20.1): behind their
-    /// own leaf lock, never taken under the hub lock (S6).
+    /// Run admission's token buckets: behind their
+    /// own leaf lock, never taken under the hub lock.
     admission: Arc<crate::control::admission::Admission>,
 }
 
@@ -145,7 +145,7 @@ impl Shared {
         Shared { core: Arc::new(Mutex::new(core)), admission }
     }
 
-    /// Run admission's limits and buckets (§20.1), taken without the hub lock.
+    /// Run admission's limits and buckets, taken without the hub lock.
     pub fn admission(&self) -> &crate::control::admission::Admission {
         &self.admission
     }
@@ -229,7 +229,7 @@ impl Core {
     /// time, so a later start under another one is refused.
     pub fn new_as(store: Store, keys: Keyring, owner: &str, fleet: crate::fleet::Identity) -> Result<Self> {
         let (events, _) = broadcast::channel(256);
-        // One clock for every Fleet v2 timer (§18.14): the links read it too.
+        // One clock for every Fleet v2 timer: the links read it too.
         let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::SystemClock);
         let mut core = Core {
             store,
@@ -451,7 +451,7 @@ impl Core {
     /// Count a write skipped because `docket` is another Mac's: what looks
     /// only at `writable` dockets (Review, Linear) and so never tries one.
     /// Beside the writes refused, it's what says whether two Macs need to
-    /// write one docket at once (docs/fleet.md, "The count"). Nothing for
+    /// write one docket at once. Nothing for
     /// this hub's own dockets.
     pub fn count_skipped(&self, docket: &str, kind: &str, via: &str) {
         if let Some(home) = self.pen_away(docket)
@@ -502,8 +502,8 @@ impl Core {
         Ok(stored)
     }
 
-    /// Several entries and other writes in one commit (docs/fleet-v2.md
-    /// §5.5, S1). First, outside any transaction, each signer in `as_` gets
+    /// Several entries and other writes in one commit. First, outside any
+    /// transaction, each signer in `as_` gets
     /// its key, in the order `append` has always made one: the keyring, the
     /// store's `keys`, then the fleet log, so the log names a key before
     /// anything it signs is stored. Then `f` gets the store's transaction
@@ -587,7 +587,7 @@ impl Core {
         Ok(())
     }
 
-    /// Make the hub's `exec-control` key ready (docs/fleet-v2.md §5.1), the
+    /// Make the hub's `exec-control` key ready, the
     /// way `commit` makes a signer's: before any transaction, never under
     /// one. It signs Fleet v2's control messages and a basic attempt's
     /// receipts, never a record entry, so it isn't on the fleet log. Once
@@ -621,7 +621,7 @@ impl Core {
         self.live_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Something live changed only on `dockets` (r1-S5). When no global
+    /// Something live changed only on `dockets`. When no global
     /// `live_changed()` also fired before the next beat, `run_live` sends
     /// `{"type": "live", "dockets": [...]}` so other dockets don't refetch.
     pub fn live_changed_for(&self, dockets: &[String]) {
@@ -875,7 +875,7 @@ pub async fn run_live(shared: Shared) {
 }
 
 /// Why this hub doesn't write `docket`: `holder` does now.
-/// The control plane's key in the hub keyring (docs/fleet-v2.md §5.1): it
+/// The control plane's key in the hub keyring: it
 /// signs Welcome and enrollment replies, and a basic attempt's receipts.
 pub const CONTROL_KEY: &str = "exec-control";
 
@@ -969,10 +969,10 @@ struct Refusal {
 #[allow(dead_code)] // Until Fleet v2's control plane (src/control/) calls `writable`.
 pub enum Unwritable {
     /// Its pen is another Mac's now. An edge that must commit queues its
-    /// entries in `exec_record_outbox` on this one (V2, §6.2).
+    /// entries in `exec_record_outbox` on this one.
     PenAway { docket: String, holder: String },
     /// A shared docket: its entries go through its workspace's outbox,
-    /// never a `Core::commit` (§6.4).
+    /// never a `Core::commit`.
     Shared { docket: String },
     /// The fleet's log, not a docket to work on.
     FleetLog,
@@ -1007,7 +1007,7 @@ pub struct Staged {
     pub stored: Option<Stored>,
 }
 
-/// What `append` checks and signs, without storing (S1): everything it
+/// What `append` checks and signs, without storing: everything it
 /// reads besides the store, borrowed from `Core` beside the store's
 /// transaction (`Core::commit`).
 #[allow(dead_code)] // Until Fleet v2's control plane (src/control/) signs with it.
@@ -1030,8 +1030,8 @@ impl Signer<'_> {
     /// `append`'s checks, then the signature: the entry, signed as `who`,
     /// for `tx.append_staged`. Reads the docket's state through `tx`. A
     /// shared docket, a docket whose pen is away (`Unwritable`, which an
-    /// edge that must commit takes as its cue to queue the entry instead,
-    /// V2), and one that isn't this hub's are refused here, before anything
+    /// edge that must commit takes as its cue to queue the entry instead),
+    /// and one that isn't this hub's are refused here, before anything
     /// is stored. A docket `next_docket` just made is this hub's own and
     /// passes. Never makes a key: one `commit` didn't make ready is an
     /// error.
@@ -1088,7 +1088,7 @@ impl Signer<'_> {
         Ok(staged)
     }
 
-    /// Accept's and A1's recheck (S1, S8): this hub writes `docket` now
+    /// Accept's and A1's recheck: this hub writes `docket` now
     /// (its own, or one whose pen is here; not a shared docket, and not a
     /// shared docket's local alias).
     pub fn writable(&self, tx: &Tx<'_>, docket: &str) -> std::result::Result<(), Unwritable> {
@@ -1121,8 +1121,8 @@ impl Signer<'_> {
     }
 
     /// Sign `payload` under `payload_type` with this hub's `exec-control`
-    /// key (docs/fleet-v2.md §5.1): a basic attempt's `control_observed`
-    /// receipt (N7). Never a record entry. The key is made before any
+    /// key: a basic attempt's `control_observed`
+    /// receipt. Never a record entry. The key is made before any
     /// transaction (`Core::ready_control_key`); one that isn't ready is
     /// refused, never made here under the transaction.
     pub fn sign_control(&mut self, payload_type: &str, payload: &[u8]) -> Result<String> {
@@ -1238,7 +1238,7 @@ mod tests {
         assert!(core.verify(&id).unwrap().ok);
     }
 
-    /// `Core::commit` (docs/fleet-v2.md §5.5, S1): several entries, on two
+    /// `Core::commit`: several entries, on two
     /// dockets and by two signers, and rows of the caller's own, commit
     /// together; each is folded and announced once it has. One that fails
     /// keeps nothing, and announces nothing.
@@ -3935,7 +3935,7 @@ pub(crate) mod fleet_tests {
     }
 
     /// A stand-in `rex` that keeps every call it gets, and makes nothing:
-    /// what a refused start must never reach (T01).
+    /// what a refused start must never reach.
     fn recorder(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let log = dir.join("calls.log");
         let bin = dir.join("runtime-recorder");
@@ -3949,7 +3949,7 @@ pub(crate) mod fleet_tests {
         (bin, log)
     }
 
-    /// I04, T01: a start on a docket this hub holds only a copy of, or one
+    /// A start on a docket this hub holds only a copy of, or one
     /// that's closed or on hold, is refused before any runtime call: no
     /// pane, no task, and no start left in flight.
     #[tokio::test]
@@ -4010,7 +4010,7 @@ pub(crate) mod fleet_tests {
         assert_eq!(studio.lock().store.entries(&d).unwrap().len(), mbp.lock().store.entries(&d).unwrap().len(), "nothing written on the copy");
     }
 
-    /// §7.4 with M1-D1's cancel (review m1-d1 r1 §4): a run starting on a
+    /// With a cancel: a run starting on a
     /// docket holds its pen; given with force, the run is canceled first
     /// (A20, on the record before the pen), and the reply names it.
     #[tokio::test]
@@ -4043,7 +4043,7 @@ pub(crate) mod fleet_tests {
         assert_eq!(core.pen_away(&d).as_deref(), Some("studio"));
     }
 
-    /// T01: a docket's pen doesn't move from under an agent starting on it.
+    /// A docket's pen doesn't move from under an agent starting on it.
     /// Given from here, or asked for from the other Mac, it's refused while
     /// the start is in flight, saying so (and counting it, for the apps).
     /// Forced, it goes, said on the record first; the start, once its pane
@@ -4218,7 +4218,7 @@ pub(crate) mod fleet_tests {
 
     /// A docket whose pen is away is refused by the signer, as `append`
     /// refuses it, with `Unwritable::PenAway` (an edge that must commit
-    /// queues its entries on it, V2); the refusal is counted after the
+    /// queues its entries on it); the refusal is counted after the
     /// transaction, though it didn't commit. `writable` says so first.
     #[test]
     fn the_signer_refuses_a_docket_whose_pen_is_away_and_counts_it() {

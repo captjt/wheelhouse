@@ -1,5 +1,4 @@
-//! Review through the Fleet v2 dispatcher and single publisher
-//! (docs/fleet-v2.md §25, §26.1–§26.3, §26.6, §26.8, T14).
+//! Review through the Fleet v2 dispatcher and single publisher (T14).
 //!
 //! Each `engine = "v2"` PR runs reviewers as blind dispatched runs
 //! (`IsolationMode::Blind`), the checker as a fresh isolated run
@@ -40,16 +39,16 @@ use crate::execution::wire::{InputRef, Place};
 use crate::hub::{Core, Shared, Signer, Who};
 use crate::store::Tx;
 
-/// Environment variables stripped from every v2 Review `Launch` (§25.2).
+/// Environment variables stripped from every v2 Review `Launch`.
 pub const LAUNCH_UNSET: [&str; 8] = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GH_HOST", "GIT_ASKPASS", "SSH_AUTH_SOCK", "LINEAR_API_KEY", "WH_LINEAR_KEY"];
 
-/// Protocol minor-1 features required for Review roles (§26.2, r1-S3).
+/// Protocol minor-1 features required for Review roles.
 pub const REVIEW_FEATURES: [&str; 4] = ["inputs.v1", "results.v1", "finish.v1", "refresh.v1"];
 
 const REVIEWER_PROMPT_V2: &str = "Read .tmp/inputs/brief/ground-rules.md, then .tmp/inputs/brief/{name}.md, and do the task.";
 const CHECKER_PROMPT_V2: &str = "Read .tmp/inputs/brief/check.md and do it.";
 
-/// Register Review's durable `EffectHook` and `RetryHandler` (§25.8, §25.9).
+/// Register Review's durable `EffectHook` and `RetryHandler`.
 /// Safe to call more than once (overwrites with the same stateless handlers).
 pub fn register_hooks() {
     crate::control::hooks::register("review", Arc::new(ReviewEffectHook));
@@ -129,7 +128,7 @@ fn context_blob_text(core: &Core, e: &Pr, name: &str) -> Option<String> {
     read_blob_text(core, inp.digest.as_str())
 }
 
-/// Resolve a repo's configured `placement` and `requires` into `RawPlacement` (§26.2).
+/// Resolve a repo's configured `placement` and `requires` into `RawPlacement`.
 pub(crate) fn resolve_placement(core: &Core, repo: &config::Repo) -> Result<RawPlacement> {
     let requires = repo.requires.clone();
     if repo.placement == "auto" || repo.placement.is_empty() {
@@ -333,7 +332,7 @@ impl std::ops::Deref for TempDir {
 }
 
 /// Fetch the PR head and base into the hub's checkout and store the round's
-/// context files as blobs (`e.context_blobs`, §26.3). Creates no worktrees.
+/// context files as blobs (`e.context_blobs`). Creates no worktrees.
 pub async fn prep(shared: &Shared, key: &str) -> Result<()> {
     let cfg = super::config(shared)?;
     let mut e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
@@ -572,12 +571,12 @@ fn run_before_start_save_hook(key: &str) {
 }
 
 /// Start a v2 round by submitting one blind reviewer run per configured
-/// reviewer through the dispatcher (§26.1, §26.2, §26.3).
+/// reviewer through the dispatcher.
 pub async fn start(shared: &Shared, key: &str) -> Result<()> {
     let cfg = super::config(shared)?;
     let (mut e, docket) = {
         let core = shared.lock();
-        // V22 (r3-3): do not start a new v2 round on a linked hub.
+        // Do not start a new v2 round on a linked hub.
         if !crate::control::role::intake(&core) {
             let msg = crate::control::role::linked_refusal(&core).unwrap_or_else(|| "Review and Build cannot take new work on a linked hub".into());
             bail!("{msg}");
@@ -665,7 +664,7 @@ pub async fn start(shared: &Shared, key: &str) -> Result<()> {
     run_before_start_save_hook(key);
     let (cancel_err, event_err): (Option<(&'static str, anyhow::Error)>, Option<anyhow::Error>) = {
         let mut core = shared.lock();
-        // V22 (r3-3): re-check `role::intake` under the hub lock in the same
+        // Re-check `role::intake` under the hub lock in the same
         // critical section as saving the live v2 round.
         if !crate::control::role::intake(&core) {
             let msg = crate::control::role::linked_refusal(&core).unwrap_or_else(|| "Review and Build cannot take new work on a linked hub".into());
@@ -674,7 +673,7 @@ pub async fn start(shared: &Shared, key: &str) -> Result<()> {
             (Some(("round start failed", err)), None)
         } else {
             // Once `save` succeeded, the PR is saved as reviewing with these
-            // runs, so an `event("started")` failure must not cancel them (r5-nits).
+            // runs, so an `event("started")` failure must not cancel them.
             let ev = super::event(&mut core, &e, "started", json!({ "round": round, "head": head, "note": note, "effort": effort }), &Who::Hub).err();
             (None, ev)
         }
@@ -726,7 +725,7 @@ pub struct ProgressV2 {
 }
 
 /// Inspect admitted `draft` results and `RunState` for every reviewer in the
-/// round (§26.1, §26.6). Never reads a worktree on disk.
+/// round. Never reads a worktree on disk.
 pub fn progress(shared: &Shared, e: &mut Pr) -> Result<ProgressV2> {
     let names = e.round_reviewers.clone();
     let mut p = ProgressV2 { total: names.len() as i64, ..Default::default() };
@@ -764,7 +763,7 @@ pub fn progress(shared: &Shared, e: &mut Pr) -> Result<ProgressV2> {
     Ok(p)
 }
 
-/// Retry one reviewer whose v2 run ended without an admitted draft (§26.6).
+/// Retry one reviewer whose v2 run ended without an admitted draft.
 pub async fn retry_reviewer(shared: &Shared, key: &str, reviewer_name: &str) -> Result<RunId> {
     let cfg = super::config(shared)?;
     let (mut e, docket) = {
@@ -774,7 +773,7 @@ pub async fn retry_reviewer(shared: &Shared, key: &str, reviewer_name: &str) -> 
         (e, d)
     };
     if !e.is_v2() || e.state != "reviewing" {
-        bail!("{key} has no v2 round in progress");
+        bail!("{key} has no fleet round in progress");
     }
     let head = e.round_head.clone().ok_or_else(|| anyhow!("{key} has no round head"))?;
     let round = e.round;
@@ -803,19 +802,19 @@ pub async fn retry_reviewer(shared: &Shared, key: &str, reviewer_name: &str) -> 
     Ok(run_id)
 }
 
-/// Start the checker immediately with whatever drafts have been admitted (§26.6
+/// Start the checker immediately with whatever drafts have been admitted (the
 /// "Check now" action for partial drafts).
 pub async fn check_now(shared: &Shared, key: &str) -> Result<()> {
     start_checker_inner(shared, key, true).await
 }
 
-/// Route entry point for `POST /api/review/retry` (§26.6): retries the named
+/// Route entry point for `POST /api/review/retry`: retries the named
 /// reviewer (or the first missing-draft reviewer, or the checker when in phase
 /// `checking`).
 pub async fn retry_action(shared: &Shared, key: &str, reviewer: Option<&str>) -> Result<Value> {
     let e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
     if !e.is_v2() || e.state != "reviewing" {
-        bail!("{key} has no v2 round in progress");
+        bail!("{key} has no fleet round in progress");
     }
     let target = reviewer.map(str::trim).filter(|s| !s.is_empty());
     if target == Some("checker") || (target.is_none() && e.phase() == "checking") {
@@ -831,7 +830,7 @@ pub async fn retry_action(shared: &Shared, key: &str, reviewer: Option<&str>) ->
     Ok(json!({ "ok": true, "reviewer": name, "run": run_id.hex() }))
 }
 
-/// Route entry point for `POST /api/review/check` with a PR key (§26.6).
+/// Route entry point for `POST /api/review/check` with a PR key.
 pub async fn check_now_action(shared: &Shared, key: &str) -> Result<Value> {
     check_now(shared, key).await?;
     let run = super::get(&shared.lock(), key)?.and_then(|p| p.checker_run);
@@ -841,7 +840,7 @@ pub async fn check_now_action(shared: &Shared, key: &str) -> Result<Value> {
 // ---- Checker ----
 
 /// Start the fresh v2 checker run (`IsolationMode::Isolated`) with admitted
-/// drafts materialized under `.tmp/inputs/draft/` (§26.2, §26.3).
+/// drafts materialized under `.tmp/inputs/draft/`.
 pub async fn start_checker(shared: &Shared, key: &str) -> Result<()> {
     start_checker_inner(shared, key, false).await
 }
@@ -861,7 +860,7 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
     let base_oid = e.base_head.as_deref().and_then(|b| GitOid::parse(b).ok());
     let rs = e.round_reviewer_list();
 
-    // Finish live reviewer runs whose drafts are admitted (§26.2, M4r1-S15).
+    // Finish live reviewer runs whose drafts are admitted.
     for r in &rs {
         if r.draft_review.is_some()
             && let Some(run_id) = r.run.as_deref().and_then(|s| RunId::parse(s).ok())
@@ -934,7 +933,7 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
         if cfg.checker == "pi" {
             inputs.push(put_input_blob(&mut core, "pi-wall.ts", "brief", agentcli::pi_wall_source().as_bytes())?);
         }
-        // Admitted drafts as `purpose = "draft"` (§26.3).
+        // Admitted drafts as `purpose = "draft"`.
         for r in &admitted {
             if let Some(rev_str) = &r.draft_review
                 && let Ok(dig) = Digest::parse(rev_str)
@@ -1053,8 +1052,8 @@ fn push_note_v2(e: &Pr, rs: &[Reviewer], head: &str, v: &Vars) -> Option<String>
 // ---- Mid-round head moves, Refresh, and checker-only refresh ----
 
 /// Invalidate every still-open (`Proposed` or `Authorized`) `review_post`
-/// for `e`'s current round (r4-1, Probe R5; r5-1, Probe S1). Child replies of
-/// those invalidated posts cascade via `effects::invalidate_at`, while pending
+/// for `e`'s current round. Child replies of those invalidated posts
+/// cascade via `effects::invalidate_at`, while pending
 /// replies of a `Confirmed` review are left alone so the posted review keeps
 /// its replies. Propagates commit errors and bails before invalidating
 /// anything if any `review_post` of the round is `Sending` or `Unknown`.
@@ -1085,7 +1084,7 @@ fn invalidate_open_effects(core: &mut Core, e: &mut Pr, why: ReasonCode) -> Resu
 /// Stand down the v2 checker when the head moves: check and invalidate any
 /// un-sent review effect first (bailing before touching the checker if an
 /// effect is `Sending` or `Unknown`), then cancel the live checker run and keep
-/// any admitted verified draft blob for the next checker to start from (§26.8).
+/// any admitted verified draft blob for the next checker to start from.
 fn stand_down(shared: &Shared, e: &mut Pr, old: &str) -> Result<()> {
     {
         let mut core = shared.lock();
@@ -1112,7 +1111,7 @@ fn stand_down(shared: &Shared, e: &mut Pr, old: &str) -> Result<()> {
     Ok(())
 }
 
-/// Follow a head move mid-round on a v2 PR (§26.8): stands down the checker,
+/// Follow a head move mid-round on a v2 PR: stands down the checker,
 /// refreshes context blobs, handles base-merge repoint, checker-only refresh,
 /// or reviewer deltas via `Command::Refresh` + `Deliver`.
 pub async fn follow_head(shared: &Shared, key: &str) -> Result<&'static str> {
@@ -1227,7 +1226,7 @@ async fn write_push_blobs(shared: &Shared, e: &mut Pr, checkout: &std::path::Pat
     }))
 }
 
-/// Send mid-round deltas to v2 reviewers (§26.8):
+/// Send mid-round deltas to v2 reviewers:
 /// - Live bound reviewer: queue `Command::Refresh` to `refs/wh/round-head`;
 ///   once `EventBody::Refreshed { head }` is admitted, deliver the delta
 ///   message via `control::bindings::deliver`.
@@ -1398,7 +1397,7 @@ pub async fn step_reviewing(shared: &Shared, _cfg: &Config, mut e: Pr) -> Result
                 start_checker(shared, &key).await?;
                 return Ok(None);
             }
-            // §26.6 Partial drafts: a reviewer ended without an admitted draft.
+            // Partial drafts: a reviewer ended without an admitted draft.
             if let Some(name) = p.missing_draft.first() {
                 let text = if p.done > 0 {
                     format!("{name} ended without a draft: retry it, or check with the drafts there are")
@@ -1518,7 +1517,7 @@ pub fn draft_summary(core: &Core, p: &Pr) -> Value {
     let total = d["findings"].as_array().map_or(0, Vec::len);
     let blocking = post::blocking_count(&d);
     let risk = if d["merge_risk"].is_object() { post::risk_level(&d["merge_risk"]).ok() } else { None };
-    // Prefer the current proposed/open review_post payload digest from the ledger (M4r1-S7, r2-S5).
+    // Prefer the current proposed/open review_post payload digest from the ledger.
     let digest = current_review_effect(core.store.conn(), p)
         .ok()
         .flatten()
@@ -1579,7 +1578,7 @@ fn round_reply_effects(c: &rusqlite::Connection, repo: &str, pr: i64, round: i64
 }
 
 /// Return a blocking `review_post` for this PR's round if one is already
-/// `Confirmed`, `Sending`, or `Unknown` (r3-1(b), r4-1(a)).
+/// `Confirmed`, `Sending`, or `Unknown`.
 fn blocking_round_review_post(c: &rusqlite::Connection, repo: &str, pr: i64, round: i64) -> Result<Option<effects::EffectRow>> {
     let rows = round_post_effects(c, repo, pr, round)?;
     for wanted in [EffectState::Confirmed, EffectState::Sending, EffectState::Unknown] {
@@ -1591,7 +1590,7 @@ fn blocking_round_review_post(c: &rusqlite::Connection, repo: &str, pr: i64, rou
 }
 
 /// Resolve the current `review_post` effect for `e`'s current round and head
-/// directly from `exec_effects` (r2-S5, r3-1), preferring any `Confirmed`
+/// directly from `exec_effects`, preferring any `Confirmed`
 /// review for the round over a newer `Proposed` one.
 pub(crate) fn current_review_effect(c: &rusqlite::Connection, e: &Pr) -> Result<Option<effects::EffectRow>> {
     if e.round <= 0 {
@@ -1618,7 +1617,7 @@ pub(crate) fn current_review_effect(c: &rusqlite::Connection, e: &Pr) -> Result<
 }
 
 /// Resolve the newest `comment_reply` effect per comment ID for `e`'s current
-/// round from `exec_effects`, scoped to `parent_review` when provided (r2-S5).
+/// round from `exec_effects`, scoped to `parent_review` when provided.
 pub(crate) fn current_reply_effects(c: &rusqlite::Connection, e: &Pr, parent_review: Option<EffectId>) -> Result<Vec<effects::EffectRow>> {
     if e.round <= 0 {
         return Ok(Vec::new());
@@ -1644,7 +1643,7 @@ pub(crate) fn current_reply_effects(c: &rusqlite::Connection, e: &Pr, parent_rev
 }
 
 /// Derive owner attention from the current round's review and reply effects in
-/// the ledger (r2-S6, §25.9) so hook-raised refusals survive `watch::advance`.
+/// the ledger so hook-raised refusals survive `watch::advance`.
 pub(crate) fn effect_attention(core: &Core, e: &Pr) -> Result<Option<Attention>> {
     let c = core.store.conn();
     let Some(rev) = current_review_effect(c, e)? else { return Ok(None) };
@@ -1716,7 +1715,7 @@ struct RenderedProposal {
 }
 
 /// Render the verified draft off the hub lock and build the `review_post` and
-/// `comment_reply` effect payloads with versioned markers (§25.3, §25.8).
+/// `comment_reply` effect payloads with versioned markers.
 async fn prepare_proposals(shared: &Shared, cfg: &Config, e: &Pr, draft: &Value, dry: bool) -> Result<RenderedProposal> {
     let require_risk = cfg.merge_risk_enabled(&e.repo, &serde_json::to_value(e)?);
     let risk = post::check(draft, require_risk).map_err(|m| anyhow!("{m}"))?;
@@ -1813,7 +1812,7 @@ fn commit_proposals(
     let repo_lower = e.repo.to_ascii_lowercase();
     let target = format!("{repo_lower}#{}", e.pr);
     let ((review_id, reply_ids), _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
-        // r4-1(a): refuse proposing another review_post when this round already has
+        // Refuse proposing another review_post when this round already has
         // a Confirmed, Sending, or Unknown review_post.
         if let Some(blocker) = blocking_round_review_post(tx.conn(), &e.repo, e.pr, e.round)? {
             bail!("round {} already has a {:?} review post ({}); cannot propose another", e.round, blocker.state, blocker.effect_id.short());
@@ -1896,7 +1895,7 @@ fn commit_proposals(
     Ok((review_id, reply_ids))
 }
 
-/// Preview (`dry: true`) or post (`dry: false`) a v2 PR's checked review (§25.8).
+/// Preview (`dry: true`) or post (`dry: false`) a v2 PR's checked review.
 pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Option<&str>) -> Result<Value> {
     let cfg = super::config(shared)?;
     let (mut e, docket, mode) = {
@@ -1919,7 +1918,7 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
         {
             bail!("{} moved to {} after this review was checked at {}; wait for Wheelhouse to follow it before previewing", e.short(), short(seen_head), short(round_head));
         }
-        // r4-1(a): refuse preview when this round already has a Confirmed, Sending, or Unknown review_post.
+        // Refuse preview when this round already has a Confirmed, Sending, or Unknown review_post.
         let blocker = blocking_round_review_post(shared.lock().store.conn(), &e.repo, e.pr, e.round)?;
         if let Some(blocker) = blocker {
             bail!("round {} already has a {:?} review post ({}); cannot preview another", e.round, blocker.state, blocker.effect_id.short());
@@ -1947,7 +1946,7 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
         }));
     }
 
-    // §25.4 E2: authorizing from an agent pane is always refused.
+    // E2: authorizing from an agent pane is always refused.
     match &asker {
         Asker::Agent(_) | Asker::Checker => bail!("only you can authorize posting {}'s review; managed panes cannot authorize effects", e.short()),
         Asker::Owner | Asker::Hub => {}
@@ -1956,7 +1955,7 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
         bail!("{} round {} isn't waiting for you (posting is {mode} and its phase is {}); nothing was posted", e.short(), e.round, e.phase());
     }
 
-    // Resolve the current review and reply effects from the ledger (r2-S5).
+    // Resolve the current review and reply effects from the ledger.
     let (row, reply_hexes) = {
         let core = shared.lock();
         let row = current_review_effect(core.store.conn(), &e)?.ok_or_else(|| anyhow!("preview the checked review first (wh review preview), then post it; nothing was posted"))?;
@@ -2071,8 +2070,8 @@ pub async fn post(shared: &Shared, key: &str, dry: bool, asker: Asker, seen: Opt
     }))
 }
 
-/// Evaluate `auto` or `rule` standing orders once a v2 round enters `awaiting`
-/// (§25.8, §26.8). Returns `Decided::Posted` once an effect is authorized/live.
+/// Evaluate `auto` or `rule` standing orders once a v2 round enters `awaiting`.
+/// Returns `Decided::Posted` once an effect is authorized/live.
 pub async fn auto_or_rule(shared: &Shared, key: &str) -> Result<Decided> {
     let cfg = super::config(shared)?;
     let (mut e, docket, rule) = {
@@ -2162,7 +2161,7 @@ pub async fn auto_or_rule(shared: &Shared, key: &str) -> Result<Decided> {
     }
 }
 
-// ---- Durable EffectHook (`review::on_effect`, §25.8, §25.9) ----
+// ---- Durable EffectHook (`review::on_effect`) ----
 
 /// Durable `EffectHook` registered for `"review"`.
 pub struct ReviewEffectHook;
@@ -2204,7 +2203,7 @@ fn find_pr_key_for_effect(core: &Core, e: &EffectView) -> Option<(String, i64)> 
 }
 
 /// Handle a settled Review effect (`Confirmed`, `Failed`, `Invalidated`,
-/// `Denied`) with no hub lock held (§25.8, §25.9). Idempotent so crashes
+/// `Denied`) with no hub lock held. Idempotent so crashes
 /// between E6 and `mark_handled` lose nothing.
 pub async fn on_effect(shared: &Shared, eff: &EffectView) -> Result<()> {
     let Some((key, eff_round)) = ({
@@ -2542,7 +2541,7 @@ fn keep_round_v2(core: &mut Core, e: &Pr, posted: Option<&str>) {
     }
 }
 
-// ---- RetryHandler for `"review"` (§25.4 E14, §25.9) ----
+// ---- RetryHandler for `"review"` (E14) ----
 
 /// Look up a `review_prs` row case-insensitively by `op_key`'s PR slug or by
 /// docket, returning `(stored_key, docket, Pr)`.
@@ -2568,14 +2567,14 @@ fn lookup_pr_conn(c: &rusqlite::Connection, op_key: &str, docket: &str) -> Resul
 }
 
 /// Re-proposes a fresh `v<n+1>` of a `review_post` or `comment_reply` effect
-/// inside `retry_in`'s transaction (§25.4 E14, §25.9): renders fresh from the
+/// inside `retry_in`'s transaction (E14): renders fresh from the
 /// current admitted verified draft and head rather than re-sending an unchanged
 /// refused payload.
 pub struct ReviewRetryHandler;
 
 impl RetryHandler for ReviewRetryHandler {
     fn retry(&self, tx: &mut Tx<'_>, s: &mut Signer<'_>, old: &EffectView, next_op_key: &str, at: &str) -> Result<Option<EffectId>> {
-        // S3: refuse dead chains whose reason says the effect was superseded or
+        // Refuse dead chains whose reason says the effect was superseded or
         // abandoned, and refuse effects from older rounds.
         if let Some(reason) = old.reason
             && matches!(reason, ReasonCode::DraftChanged | ReasonCode::DocketClosed | ReasonCode::NewerVersion | ReasonCode::StoodDown)
@@ -2585,7 +2584,7 @@ impl RetryHandler for ReviewRetryHandler {
                 format!("cannot retry {}: that effect ended with {} and is no longer current; preview the round again if needed", old.effect.short(), cs::word(&reason)),
             ));
         }
-        // r3-1(a): refuse retrying an effect that is not the newest version of its chain.
+        // Refuse retrying an effect that is not the newest version of its chain.
         if let Some((base, ver)) = effects::parse_op_key(&old.op_key)
             && let Some((latest_v, latest_row)) = latest_version_for_base(tx.conn(), base)?
             && (latest_v > ver || latest_row.effect_id != old.effect)
@@ -2610,7 +2609,7 @@ impl RetryHandler for ReviewRetryHandler {
             if pr.state != "reviewing" {
                 return Err(effects::refused(ErrorCode::InvalidState, format!("{} has no round in progress; cannot retry {}", pr.short(), old.effect.short())));
             }
-            // r3-1(b), r4-1(a): refuse when any review_post for this round is already Confirmed, Sending, or Unknown.
+            // Refuse when any review_post for this round is already Confirmed, Sending, or Unknown.
             if let Some(row) = blocking_round_review_post(tx.conn(), &pr.repo, pr.pr, pr.round)? {
                 return Err(effects::refused(
                     ErrorCode::InvalidState,
@@ -2618,7 +2617,7 @@ impl RetryHandler for ReviewRetryHandler {
                 ));
             }
             let head = pr.round_head.clone().ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("{} has no round head", pr.short())))?;
-            // r3-1(c): refuse when the old payload was rendered for a different head than the round's current head.
+            // Refuse when the old payload was rendered for a different head than the round's current head.
             if let Payload::ReviewPost { head: old_head, .. } = &old_payload
                 && old_head.as_str() != head
             {
@@ -2676,7 +2675,7 @@ impl RetryHandler for ReviewRetryHandler {
             )?;
 
             // Propose fresh comment_reply children from the newly rendered draft.
-            // Effect pointers are resolved from the ledger (r2-S5), so
+            // Effect pointers are resolved from the ledger, so
             // ReviewRetryHandler never mutates `review_prs` behind `review::lock`
             // or `Store`'s parsed-PR cache.
             for (id_val, body) in &rendered.replies {
@@ -2713,7 +2712,7 @@ impl RetryHandler for ReviewRetryHandler {
             return Err(effects::refused(ErrorCode::InvalidState, format!("ReviewRetryHandler does not handle {:?} effects", old.kind)));
         }
 
-        // S4: a reply retry renders fresh from the current verified draft or
+        // A reply retry renders fresh from the current verified draft or
         // refuses; requires matching round (checked above), a Confirmed parent
         // review, and that comment_id still present in the current draft.
         let (_actual_key, _docket, pr) = pr_row.ok_or_else(|| effects::refused(ErrorCode::InvalidState, format!("no tracked PR found for reply effect {}", old.effect.short())))?;
@@ -2792,7 +2791,7 @@ pub async fn dismiss(shared: &Shared, key: &str) -> Result<Value> {
             });
             Some(json!({ "already": true, "message": "already posted", "effect": row.effect_id.hex(), "round": e.round, "url": url }))
         } else {
-            // r5-nits: call `invalidate_open_effects` unconditionally when the
+            // Call `invalidate_open_effects` unconditionally when the
             // round is not confirmed (bails on Sending/Unknown and invalidates
             // every open Proposed/Authorized review_post of the round).
             invalidate_open_effects(&mut core, &mut e, ReasonCode::StoodDown)?;

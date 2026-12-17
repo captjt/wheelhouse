@@ -26,7 +26,7 @@ fn pen_back(core: &Core, docket: &str, studio: &crate::record::Key) -> crate::fl
     crate::fleet::store::Wire { journal: 1, docket: docket.into(), node: "studio".into(), seq: head.entries + 1, chain, envelope: env }
 }
 
-/// V2 (pen-away.json): a run's pane closes while its docket's pen is at
+/// pen-away.json: a run's pane closes while its docket's pen is at
 /// the studio. The tracker's release (A19t) commits its control rows; the
 /// two entries it can't sign now wait in `exec_record_outbox`, in order,
 /// and no status is queued. When the pen comes back, they go on the
@@ -84,7 +84,7 @@ async fn a_run_that_ends_while_its_pen_is_away_goes_on_the_record_when_it_comes_
     assert!(core.verify(&d).unwrap().ok);
 }
 
-/// Review m1-f r2, item 6: a quarantined attempt's pane, while its
+/// A quarantined attempt's pane, while its
 /// docket's pen is at the studio, is marked lost (A28, its `release` and
 /// `run ended` queued) and closes (the tracker's plain release, as A19t
 /// has no row from Quarantined, refused while the pen is away), in either
@@ -161,7 +161,7 @@ async fn a_mark_lost_while_the_pen_is_away_and_its_return_release_the_pane_once(
     }
 }
 
-/// §5.4 #6: at boot, what waits for a docket written here goes on the
+/// At boot, what waits for a docket written here goes on the
 /// record; a docket still away keeps its rows.
 #[test]
 fn at_boot_what_waits_for_a_writable_docket_goes_on_the_record() {
@@ -197,7 +197,7 @@ fn ended(run: crate::execution::ids::RunId) -> RunEntry<'static> {
     }
 }
 
-/// B-4a (review round 1): while entries wait for a docket, a new run entry
+/// While entries wait for a docket, a new run entry
 /// for it waits behind them, whether or not its pen is here now: it never
 /// overtakes them on the record.
 #[test]

@@ -1,11 +1,10 @@
-//! Durable controller hooks for settled effects (docs/fleet-v2.md §25.8,
-//! M4r1-S1, M4r1-S12): Review and Build register an [`EffectHook`] at boot;
+//! Durable controller hooks for settled effects: Review and Build register an [`EffectHook`] at boot;
 //! after an effect settles (`Confirmed`, `Failed`, `Invalidated`, `Denied`),
 //! the publisher calls its controller's hook with no hub lock held and then
 //! marks `exec_effects.handled_at`. At boot and on every pass, every settled
 //! row still missing `handled_at` (`exec_effects_unhandled`) is re-driven.
 //!
-//! An effect with `controller = "owner"` has no hook (r2 notes): its settling
+//! An effect with `controller = "owner"` has no hook: its settling
 //! commit sets `handled_at` itself (and [`Registry::drive_one`] marks it if
 //! still unset).
 
@@ -24,7 +23,7 @@ use crate::hub::Shared;
 /// A boxed `Send` future returned by [`EffectHook::settled`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// What a controller does once one of its effects settles (§25.8).
+/// What a controller does once one of its effects settles.
 pub trait EffectHook: Send + Sync {
     /// Called after an effect is Confirmed, Failed, Invalidated or Denied, with
     /// no lock held. Idempotent: it may run again after a crash. It returns
@@ -32,7 +31,7 @@ pub trait EffectHook: Send + Sync {
     fn settled<'a>(&'a self, shared: &'a Shared, e: &'a EffectView) -> BoxFuture<'a, Result<()>>;
 }
 
-/// Controller name for owner-initiated effects, which have no hook (r2 notes).
+/// Controller name for owner-initiated effects, which have no hook.
 pub const OWNER_CONTROLLER: &str = "owner";
 
 /// A map of controller name (`review`, `build`, ...) to its [`EffectHook`].
@@ -126,12 +125,12 @@ impl Registry {
 
 static GLOBAL: OnceLock<Registry> = OnceLock::new();
 
-/// The process-wide hook registry, filled at boot by M4-G (`review`, `build`).
+/// The process-wide hook registry, filled at boot (`review`, `build`).
 pub fn global() -> &'static Registry {
     GLOBAL.get_or_init(Registry::new)
 }
 
-/// Register a controller's [`EffectHook`] on the process-wide registry (§25.8).
+/// Register a controller's [`EffectHook`] on the process-wide registry.
 pub fn register(controller: &'static str, hook: Arc<dyn EffectHook>) {
     global().register(controller, hook);
 }
@@ -152,7 +151,7 @@ pub async fn drive_unhandled(shared: &Shared) -> Result<usize> {
 }
 
 /// Every settled effect with `handled_at IS NULL`, using the partial index
-/// `exec_effects_unhandled` (§25.7, §25.8).
+/// `exec_effects_unhandled`.
 pub fn unhandled(c: &Connection) -> Result<Vec<EffectId>> {
     let mut st = c.prepare(
         "SELECT effect_id FROM exec_effects
@@ -164,7 +163,7 @@ pub fn unhandled(c: &Connection) -> Result<Vec<EffectId>> {
 }
 
 /// Record `handled_at` for an effect that is still unhandled, bumping
-/// `revision` and `updated_at` so the feed publishes the change (§21.1, §25.8).
+/// `revision` and `updated_at` so the feed publishes the change.
 /// Returns `true` when the row was updated.
 pub fn mark_handled(c: &Connection, id: EffectId, at: &str) -> Result<bool> {
     let n = c.execute(
@@ -220,7 +219,7 @@ mod tests {
     impl EffectHook for RecordingHook {
         fn settled<'a>(&'a self, shared: &'a Shared, e: &'a EffectView) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
-                // Verify the hub lock is NOT held while the hook runs (§25.8).
+                // Verify the hub lock is NOT held while the hook runs.
                 let _core = shared.lock();
                 drop(_core);
                 self.calls.fetch_add(1, Ordering::SeqCst);
@@ -233,7 +232,7 @@ mod tests {
         }
     }
 
-    /// §25.8 (M4r1-S1): a settled effect runs its controller's hook with no
+    /// A settled effect runs its controller's hook with no
     /// hub lock held, then sets `handled_at` and bumps revision; a failing
     /// hook leaves `handled_at` NULL so a later boot pass re-drives it.
     #[tokio::test]
@@ -273,7 +272,7 @@ mod tests {
         assert_eq!(build.calls.load(Ordering::SeqCst), 2);
     }
 
-    /// r2 notes: an owner effect has no hook and marks `handled_at` itself;
+    /// An owner effect has no hook and marks `handled_at` itself;
     /// an unregistered controller stays unhandled until registered.
     #[tokio::test]
     async fn owner_effects_need_no_hook_and_unregistered_controllers_wait() {

@@ -1,0 +1,225 @@
+---
+title: Add a Mac as a worker
+description: Invite a Mac from the Studio, enroll its worker with the one-use code, and choose what it may run. Drain it, revoke it, give it a new key, or have it leave.
+---
+
+import { Aside, Steps } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
+import Shot from "../../../components/Shot.astro";
+
+<Experimental of="fleet" />
+
+This page calls the Macs the Studio, the control plane, and the MacBook Pro,
+the worker you add, named `mbp`. Enrolling takes a few minutes, with both
+Macs awake.
+
+## Before you start
+
+- **Wheelhouse on both Macs, with their hubs up** (`wh up`), on the same
+  build. The laptop's worker runs inside its own hub.
+- **Tailscale on both, signed in as you.** The Studio takes the laptop's
+  requests as yours because the laptop is your own device: a tagged device
+  can enroll, but the runs you start from it are refused.
+- **The Studio's web app published.** On the Studio, run `wh web --publish`
+  and note the address, such as `https://studio.<tailnet>.ts.net:7500`.
+- **A letter for the Studio's dockets.** The laptop keeps its own `D-`
+  dockets. Your dockets are easier to tell apart when the Studio numbers
+  under its own letter: `S-12` there, `D-12` on the laptop. A hub's letter is
+  set before its first start, as [Give each Mac its
+  name](/fleet/pair/#give-each-mac-its-name) shows. You don't need to pair
+  the hubs. If both Macs already number `D-`, it still works: a run's name on
+  the laptop means the laptop's own first, and a name both Macs have is
+  refused, asking for the run's ID.
+
+## Enroll the MacBook Pro
+
+<Steps>
+
+1. **Make an invite**, on the Studio:
+
+   ```sh
+   wh workers invite mbp
+   ```
+
+   ```txt
+   Invite for mbp, good until 2026-12-17 09:15:02.120Z:
+     whinv1_…
+   On mbp: wh worker enroll --server https://studio.<tailnet>.ts.net:7500
+   It asks for the code (or give --code - and pipe it in): it never goes on the command line. The control key's fingerprint is 3f9a…. The code is shown once: Wheelhouse keeps only its hash.
+   ```
+
+   Or, in the app, Settings → **Workers** → **Invite a Mac**: name it,
+   choose what it may run, then **Make the invite**. The code shows once,
+   with **Copy** and the command to run on the laptop.
+
+   <Shot name="fleet-invite" alt="Settings, Workers, on the Mac Studio, with Invite a Mac open: its name, as runs will say it, mini; the projects it may run, acme/*; of the roles reviewer, checker, builder and helper, only agent ticked; the host pool mac ticked; no labels; the slot limit left at its default of 4; and the code working for 15 minutes. Cancel and Make the invite at its foot, and below it the workers mbp and studio, both active, each with 1 live run" />
+
+2. **Enroll**, on the MacBook Pro, with the address the invite named:
+
+   ```sh
+   wh worker enroll --server https://studio.<tailnet>.ts.net:7500
+   ```
+
+   It asks for the code, without showing it. Paste it there.
+
+   ```txt
+   Enrolled with https://studio.<tailnet>.ts.net:7500 as mbp (worker 5f0c2a9b, enrollment 1). Its key is pinned: wh worker status shows the link.
+   ```
+
+</Steps>
+
+A code works once, for 15 minutes (`--ttl` sets up to a day). The Studio
+keeps only its hash.
+
+- **Never put the code on a command line, in a docket, a message, or an
+  agent's pane.** Paste it at the prompt, or pipe it in with `--code -`.
+  Carry it across with Universal Clipboard if you like.
+- **The code also names the Studio's key.** The laptop checks the Studio's
+  answer against it before it keeps anything, so a code can't enroll the
+  laptop with some other hub.
+
+Enrolling sets `execution.control` on the laptop to the Studio's address.
+
+## Check it
+
+- On the Studio, `wh workers ls`:
+
+  ```txt
+  WORKER     KIND      STATE       SEEN           POOLS        SLOTS   BACKEND  LIVE
+  studio     embedded  active      current        -            0/-     api      0
+  mbp        host      active      current        -            0/4     api      0
+  ```
+
+  Settings → **Workers** shows the same, with each worker's link and live
+  runs.
+
+  <Shot name="fleet-workers" alt="Settings, Workers, on the Mac Studio: mbp active, in the pool mac, a Mac, seen current, 3 of 4 slots free, with 1 live run. Open, it lists its kind (a host its owner trusts), its slots, its pool, no labels, its grant (agent, acme/*), what it runs on (macOS on Apple silicon, Rex, Claude Code, Codex, Antigravity and Pi), its repos acme/api and acme/storefront, its link and when it was last heard, then its live attempt, S-6 r1.1 running, with Edit grant, Rotate key, Drain and Revoke. Below it studio, this Mac's own, active with 1 live run, then Pools with mac" />
+
+In Wheelhouse.app, it's the **Workers** tab of Settings:
+
+<Shot name="mac-fleet-workers" alt="Wheelhouse.app's Settings window, on its Workers tab: 2 workers and Invite a Mac. studio, this Mac's own, active; mbp, active, in the pool mac, open to show the same as the web app, its kind, slots, pool, projects acme/*, role agent, link, runtimes, what it runs on and when it was last heard, its attempt S-6/r1.1 running, and Edit grant, Rotate key, Drain and Revoke" />
+
+- On the laptop, `wh worker status`:
+
+  ```txt
+  Worker 5f0c2a9b · 0 live
+    Rex: api · host 9d41c7e2a0b3
+    https://studio.<tailnet>.ts.net:7500 as mbp · linked · last exchange 4 s ago · enrollment 1
+  ```
+
+- Start a run on it, from the Studio:
+
+  ```sh
+  wh run start --on mbp -C ~/code/acme-api "Read README.md and say what it's for. Then stop."
+  ```
+
+  It opens in the laptop's Rex, and its docket is the Studio's. See [Start
+  runs on any Mac](/fleet/runs/).
+
+## What changes on the laptop
+
+- **New work is the Studio's.** A new docket, `wh start`, or `wh run start`
+  without a `--docket` the laptop writes: each is made on the Studio, and,
+  unless you place it elsewhere, runs here on the laptop. So a docket you
+  start on the laptop is `S-13`, not `D-13`.
+- **Its own dockets stay its own.** A run on a `D-` docket the laptop writes
+  stays with the laptop's own hub, as before.
+- **New work needs the Studio.** While the laptop can't reach the Studio, a
+  new docket or a start is refused, and nothing starts on the laptop alone.
+  Its own dockets keep working.
+- **The Studio's runs here show here.** `wh run ls` lists them under "Placed
+  on this Mac by another control plane". `wh run show` and `wh run cancel`
+  reach the Studio for them. Their dockets are on the Studio: open its app
+  to see them whole.
+- **Review and Build take new work on the Studio.** On the laptop, `wh review
+  on` and `wh build resume` are refused: "Review and Build take new work on
+  the Studio (studio): turn them on there". See [Review and Build in a
+  fleet](/fleet/controllers/).
+- **One driver per Rex.** The laptop's worker drives the laptop's Rex. The
+  Studio doesn't follow it as a [Rex host](/concepts/runtimes/#agents-on-other-hosts)
+  any more, and refuses to start an agent there that way: use the worker.
+
+## What a worker may run
+
+Each worker has a **grant**: what the Studio may send it. Set it in the
+invite, or change it later in Settings → **Workers** or with `wh workers
+grant`.
+
+| Option | Means | Unless you set it |
+| --- | --- | --- |
+| `--projects` | Repos it may run for, such as `'acme/*'` | Folders only |
+| `--roles` | Which runs it takes: `agent`, `reviewer`, `checker`, `builder`, `helper` | `agent` |
+| `--slots` | How many runs it takes at once | 4 |
+| `--pool` | A host pool it's in. Repeat it for more | None |
+| `--label` | A label it carries, which a run's `--requires label:NAME` matches. Repeat it for more | None |
+
+```sh
+wh workers invite mbp --projects 'acme/*' --roles agent,reviewer,checker
+wh workers grant mbp --labels gpu --reason "has the eGPU"
+```
+
+`wh workers grant` changes only the options you give, and a list option
+with nothing after it clears that list. It takes effect at the next
+placement. Runs already placed keep going: a narrower grant ends nothing.
+
+Labels come only from you: a worker can't claim one to draw work. What a
+worker has (its OS, `git`, `rust`, `xcode`) it reports itself. A run's
+`--requires` matches either.
+
+### Pools
+
+A **pool** is a name for a group of workers. A run placed in a pool goes to
+one of its members. Make the pool, then add workers to it by their grant:
+
+```sh
+wh pools set mac --description "The Macs" --projects 'acme/*'
+wh workers grant mbp --pools mac
+wh pools ls
+```
+
+A pool can narrow what its runs may be for (`--projects`, `--roles`) beyond
+what each member's grant allows. `wh pools rm mac` removes it, and is
+refused while a worker, an unused invite or a live run names it. Settings →
+**Pools** does the same.
+
+<Shot name="fleet-pools" alt="Settings, Pools, on the Mac Studio: the host pool mac, The Macs, with 1 member, for projects acme/* and any role, its member mbp, and Edit and Remove; Add host pool above it" />
+
+## Drain, revoke, leave
+
+| You want | Run |
+| --- | --- |
+| No new runs for it, while what it runs goes on | `wh workers drain mbp`, on the Studio. `wh workers undrain mbp` sends it runs again |
+| It gone for good, or no longer trusted | `wh workers revoke mbp --reason "…"`, on the Studio. Its key and session stop working at once, and its live runs go uncertain until you settle them: see [When a Mac sleeps](/fleet/asleep/#a-mac-that-doesnt-come-back) |
+| The laptop to stop taking the Studio's work | `wh worker leave`, on the laptop. Refused while the Studio's runs there haven't ended. It clears `execution.control` |
+| A new key for the laptop's worker | `wh workers invite mbp --rotate` on the Studio, then `wh worker rotate` on the laptop, which proves the new key with its old one. Its runs keep going |
+
+<Aside type="caution" title="A Mac copied from another">
+  Two Macs with one worker key, say one restored from the other's backup,
+  are both quarantined: they take nothing. Revoke the worker on the Studio,
+  run `wh worker leave --new-key` on each Mac, then enroll each with an
+  invite of its own.
+</Aside>
+
+## Commands
+
+On the Studio:
+
+| Command | Does |
+| --- | --- |
+| `wh workers ls` | Every worker: its kind, state, when it was last heard, pools, slots, Rex backend, live runs |
+| `wh workers show mbp` | One worker, with its live runs |
+| `wh workers invite NAME [--projects P] [--roles R] [--slots N] [--pool P] [--label L] [--ttl 15m]` | A one-use code for a Mac to enroll as NAME |
+| `wh workers grant NAME [--projects P] [--roles R] [--slots N] [--pools P] [--labels L] [--reason "…"]` | Change what it may run |
+| `wh workers drain NAME`, `wh workers undrain NAME` | Stop sending it runs, or start again |
+| `wh workers revoke NAME --reason "…"` | Revoke it: its key stops working |
+| `wh pools ls`, `wh pools show NAME` | The host pools, with their members |
+| `wh pools set NAME [--description D] [--projects P] [--roles R]`, `wh pools rm NAME` | Make or change a pool, or remove one |
+
+On the worker:
+
+| Command | Does |
+| --- | --- |
+| `wh worker enroll --server URL [--name NAME]` | Enroll with the Studio. It asks for the code; `--code -` reads it from stdin |
+| `wh worker status` | Its link to the Studio, its Rex backend and why, what it holds and runs |
+| `wh worker rotate` | Take a new key, with a code from `wh workers invite NAME --rotate` |
+| `wh worker leave [--new-key]` | Stop taking the Studio's work. `--new-key` also makes it a new key, for a copied Mac |

@@ -1,8 +1,8 @@
-//! The Rex adapter on rex-rs (docs/fleet-v2.md §22, §29.2's M3-C row):
-//! every operation on `rex::testing::MockServer`, §22.5's resend rule, and
-//! the backend's choice and fallback (§22.3). MockServer doesn't implement
+//! The Rex adapter on rex-rs: every operation on
+//! `rex::testing::MockServer`, the resend rule for a lost create reply, and
+//! the backend's choice and fallback. MockServer doesn't implement
 //! Rex's idempotency key, so these test the adapter's rules, not Rex's
-//! dedupe (§22.5 step 6).
+//! dedupe.
 
 use super::mock::MockRex;
 use super::*;
@@ -58,8 +58,8 @@ async fn api(m: &MockRex) -> RexAdapter {
     a
 }
 
-/// Every operation on the Api backend (§22.2), each by the call §22.2
-/// names, with what it answers.
+/// Every operation on the Api backend, each by its rex-rs call, with what
+/// it answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_operation_goes_through_rex_rs() {
     let m = MockRex::start(world()).await;
@@ -76,7 +76,7 @@ async fn every_operation_goes_through_rex_rs() {
     a.refresh().await.unwrap();
     let cap = a.capability();
     assert_eq!((cap.instance.as_str(), cap.boot.as_str()), ("host-m3c", "rex-boot-1"));
-    assert_eq!(matches!(cap.create_idempotency, CreateIdempotency::ServerLifetime), KEYS_WIRED, "Rex's key claimed once the creates send one (M3-C r1 S1)");
+    assert_eq!(matches!(cap.create_idempotency, CreateIdempotency::ServerLifetime), KEYS_WIRED, "Rex's key claimed once the creates send one");
 
     // create: in a session that's there, a tab of its own, with the key.
     let argv = argv();
@@ -92,7 +92,7 @@ async fn every_operation_goes_through_rex_rs() {
     assert_eq!(nw[0]["layout"]["block"]["label"], "D-1");
     assert_eq!(nw[0]["layout"]["block"]["options"]["command"], json!(argv));
     assert_eq!(nw[0]["layout"]["block"]["options"]["cwd"], "/w");
-    assert!(nw[0]["layout"]["block"]["options"].get("env").is_none(), "nothing per-run in Rex's saved environment (§3.12)");
+    assert!(nw[0]["layout"]["block"]["options"].get("env").is_none(), "nothing per-run in Rex's saved environment");
     assert!(a.api.keys_in_flight().is_empty(), "the key is in flight only during its call");
 
     // create: beside an anchor, a split.
@@ -153,7 +153,7 @@ async fn every_operation_goes_through_rex_rs() {
     assert!(a.close("session:wh", "block:ship").await.is_err(), "a pane that's gone");
 }
 
-/// M0's three outcomes on the Api backend (§22.2): Created with its ids;
+/// M0's three outcomes on the Api backend: Created with its ids;
 /// NotCreated only when Rex refused (or nothing was sent); Unknown when a
 /// reply names no pane, or Rex fails in a way that may come after the pane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -185,7 +185,7 @@ async fn a_create_is_created_not_created_or_unknown() {
     assert!(matches!(a.create(&tab).await, CreateOutcome::NotCreated { .. }));
 }
 
-/// §22.5 step 2: on a timeout the first call may still finish, so it's
+/// On a timeout the first call may still finish, so it's
 /// never sent again; the outcome is Unknown once the hard wait is out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_create_that_times_out_is_never_sent_again() {
@@ -206,7 +206,7 @@ async fn a_create_that_times_out_is_never_sent_again() {
     assert!(m.calls("session.list_blocks").is_empty(), "no look either: the connection never closed");
 }
 
-/// §22.5 step 3: the reply is lost with its connection. Rex made the pane:
+/// The reply is lost with its connection. Rex made the pane:
 /// the look finds it by its name, and nothing is sent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_reply_is_looked_for_and_its_pane_found() {
@@ -227,7 +227,7 @@ async fn a_lost_reply_is_looked_for_and_its_pane_found() {
     assert!(!m.calls("session.list_blocks").is_empty(), "the look read the session");
 }
 
-/// §22.5 step 3, by the wrapper's record: a pane Rex named otherwise is
+/// A lost reply, found by the wrapper's record: a pane Rex named otherwise is
 /// found by the `wh` record whose title is the launch's correlation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_reply_is_found_by_the_wrappers_record() {
@@ -247,7 +247,7 @@ async fn a_lost_reply_is_found_by_the_wrappers_record() {
     assert_eq!(m.calls("session.new_window").len(), 1);
 }
 
-/// §22.5 step 3: the reply is lost, and a complete read on the same
+/// The reply is lost, and a complete read on the same
 /// server shows nothing made. Only then is the same call sent again, with
 /// the same key, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -285,7 +285,7 @@ async fn a_resend_comes_only_after_the_look_shows_nothing() {
     assert_eq!(calls[0]["idempotency_key"], "wh-b7-1");
 }
 
-/// §22.5: a second failure, or a look that fails, is Unknown; nothing is
+/// A second failure, or a look that fails, is Unknown; nothing is
 /// sent a third time, nor sent again without a complete look.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_failure_or_a_failed_look_is_unknown() {
@@ -315,7 +315,7 @@ async fn a_second_failure_or_a_failed_look_is_unknown() {
     assert_eq!(m.calls("session.new_window").len(), 1, "a look that fails sends nothing again");
 }
 
-/// §22.5 step 3 with no key (a caller that journaled none): the look still
+/// A lost reply with no key (a caller that journaled none): the look still
 /// runs, but a create Rex couldn't dedupe is never sent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_reply_with_no_key_is_never_sent_again() {
@@ -333,9 +333,9 @@ async fn a_lost_reply_with_no_key_is_never_sent_again() {
     assert!(!m.calls("session.list_blocks").is_empty(), "it looked first");
 }
 
-/// §22.5 step 4: Rex restarted between the call and the look (another
-/// `instance_id`): never sent again, whatever the look would show. §8.6's
-/// recovery settles it by the wrapper's record.
+/// Rex restarted between the call and the look (another `instance_id`):
+/// never sent again, whatever the look would show. The worker's recovery
+/// settles it by the wrapper's record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_reply_across_a_restart_is_never_sent_again() {
     let m = MockRex::start(world()).await;
@@ -354,7 +354,7 @@ async fn a_lost_reply_across_a_restart_is_never_sent_again() {
     assert_eq!(a.ids().boot, "rex-boot-2", "the reconnect read the new instance");
 }
 
-/// T03 on the Api backend: a create that Rex made is Created with its ids
+/// On the Api backend, a create that Rex made is Created with its ids
 /// even when naming the pane afterwards fails, since a rename is cosmetic
 /// and the Api backend names the pane in its create call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -370,7 +370,7 @@ async fn a_failed_rename_never_undoes_a_create() {
     assert!(m.calls("session.set_block_label").len() <= 1);
 }
 
-// ---- Choosing the backend (§22.3) -----------------------------------------------
+// ---- Choosing the backend -------------------------------------------------------
 
 /// `auto` with `WH_REX` set is the CLI: the stand-in speaks only the CLI,
 /// so every e2e suite runs unchanged. Rex's API isn't even tried.
@@ -436,8 +436,8 @@ async fn api_never_falls_back() {
     assert!(matches!(a.create(&req("wheelhouse", "D-11", &argv, &Place::Tab, None, None)).await, CreateOutcome::NotCreated { .. }));
 }
 
-/// Under `auto`, three reconnects in a row that fail switch to the CLI
-/// (§22.3): `RuntimeCap` says `none` now, and a link waiting in
+/// Under `auto`, three reconnects in a row that fail switch to the CLI:
+/// `RuntimeCap` says `none` now, and a link waiting in
 /// `until_switched` ends, to register again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_failed_reconnects_fall_back_to_the_cli_and_re_register() {
@@ -468,7 +468,7 @@ async fn three_failed_reconnects_fall_back_to_the_cli_and_re_register() {
 }
 
 /// A Rex restart, under `auto` on the CLI with no stand-in, makes the
-/// choice again; nothing else does (§22.3).
+/// choice again; nothing else does.
 #[test]
 fn a_new_instance_makes_the_choice_again_only_under_auto_on_the_cli() {
     use RexSetting::*;
@@ -482,7 +482,7 @@ fn a_new_instance_makes_the_choice_again_only_under_auto_on_the_cli() {
     assert!(!choose_again(Api, false, false, "boot-1", "boot-2"));
 }
 
-/// The create key (§8.4 rule 1, §22.5 steps 1 and 5): on the Api backend
+/// The create key: on the Api backend
 /// only, one per spawn, within Rex's 128 bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_create_key_is_the_bindings_and_spawns_on_the_api_only() {
@@ -551,7 +551,7 @@ async fn on_a_scratch_rex_server() {
         blocks["blocks"].as_array().unwrap().iter().map(|b| (b["block_id"].as_str().unwrap().to_string(), b["label"].as_str().unwrap_or_default().to_string())).collect();
     assert_eq!((labels[&first].as_str(), labels[&second].as_str(), labels[&third].as_str()), ("D-1", "D-2", "D-3"), "named as the create asked: {blocks}");
 
-    // Rex's own dedupe (§22.5): the same call with the same key, a moment
+    // Rex's own dedupe: the same call with the same key, a moment
     // later, makes nothing and answers the first call's pane.
     let again = req("wh-scratch", "D-2", &argv, &Place::Tab, None, Some(&k2));
     let replay = Call::of(&again, Some(&session)).unwrap().send(&c).await.unwrap();
@@ -560,7 +560,7 @@ async fn on_a_scratch_rex_server() {
     assert_eq!(after["blocks"].as_array().unwrap().len(), 3, "the key made nothing new: {after}");
     assert_eq!(made(&replay).map(|(_, _, b)| b.to_string()), Some(second.clone()), "and answered the first call's pane");
 
-    // §22.5's look finds a pane by its name.
+    // The look finds a pane by its name.
     let found = a.api.look(&c, &req("wh-scratch", "D-2", &argv, &Place::Tab, None, None), Some(&session)).await.unwrap();
     assert!(matches!(&found, Look::Found(o) if made(o).map(|(_, _, b)| b) == Some(second.as_str())), "found by its name");
     assert!(matches!(a.api.look(&c, &req("wh-scratch", "D-9", &argv, &Place::Tab, None, None), Some(&session)).await.unwrap(), Look::Absent));
@@ -586,7 +586,7 @@ async fn on_a_scratch_rex_server() {
     api_call(&c, "session.destroy", json!({ "session_id": session })).await.unwrap();
 }
 
-// ---- Review round 1 (spec/review-m3-c-r1.md) ------------------------------------
+// ---- review regressions ---------------------------------------------------------
 
 /// A Claude Code screen at its prompt, below `n` lines of output: what a
 /// long-lived agent's pane holds.
@@ -596,7 +596,7 @@ fn long_screen(n: usize) -> String {
     s
 }
 
-/// B1: a pane whose screen and scrollback are larger than one reply (Rex
+/// A pane whose screen and scrollback are larger than one reply (Rex
 /// caps a control message at 1 MiB) is read in parts, through `max_bytes`
 /// and `blob_read`, and its readiness still classifies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -614,8 +614,8 @@ async fn a_screen_larger_than_one_reply_is_read_in_parts() {
     assert!(m.calls(&format!("{}.blob_read", crate::mirror::TERMINAL)).len() > 1, "the rest read with blob_read");
 }
 
-/// S1: `RuntimeCap` says `server_lifetime` only when the worker's creates
-/// carry Rex's key, which M3-I's line in `worker::commands` passes.
+/// `RuntimeCap` says `server_lifetime` only when the worker's creates
+/// carry Rex's key, which `worker::commands` passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_capability_claims_a_key_only_when_creates_send_one() {
     let m = MockRex::start(world()).await;
@@ -625,9 +625,9 @@ async fn the_capability_claims_a_key_only_when_creates_send_one() {
     assert_eq!(claims, sends, "the capability says what the creates do");
 }
 
-/// S2: a create that outlived its wait may still run on the server after
+/// A create that outlived its wait may still run on the server after
 /// its connection closed, so it's never sent again, even to the same
-/// instance after a look that shows nothing: Unknown, for §8.6.
+/// instance after a look that shows nothing: Unknown, for recovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_create_that_outlived_its_wait_is_never_sent_again() {
     let m = MockRex::start(world()).await;
@@ -645,7 +645,7 @@ async fn a_create_that_outlived_its_wait_is_never_sent_again() {
     assert_eq!(m.calls("session.new_window").len(), 1, "never sent again");
 }
 
-/// S3: the look takes a pane by its name only as the sweep does: one pane
+/// The look takes a pane by its name only as the sweep does: one pane
 /// with that name, and no wrapper's record on it. Two panes with the name
 /// may be someone else's and ours: Unknown, never a guess.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -668,7 +668,7 @@ async fn a_name_two_panes_share_is_never_taken_for_the_launchs() {
     assert_eq!(m.calls("session.new_window").len(), 1, "and never sent again");
 }
 
-/// S3: a pane named as the launch but carrying another launch's wrapper
+/// A pane named as the launch but carrying another launch's wrapper
 /// record isn't this launch's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pane_with_another_wrappers_record_is_never_taken_by_its_name() {
@@ -695,7 +695,7 @@ async fn a_pane_with_another_wrappers_record_is_never_taken_by_its_name() {
     assert_ne!(made(&o).map(|(_, _, b)| b), Some("block:other"), "another launch's pane: {o:?}");
 }
 
-/// S4: keys go as Rex's key events, a press then a release, as `rex
+/// Keys go as Rex's key events, a press then a release, as `rex
 /// send-key` sends them (so a pane in the kitty keyboard protocol gets what
 /// the CLI would send), and so does the Enter after a paste.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -738,7 +738,7 @@ async fn keys_go_as_rex_send_key_sends_them() {
     );
 }
 
-/// N2: the Enter after a paste is tried again on a new connection when its
+/// The Enter after a paste is tried again on a new connection when its
 /// connection dropped, as the CLI tries again with a new process; the
 /// paste is never sent twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -781,7 +781,7 @@ fn push_json(v: &mut Value, item: Value) {
     }
 }
 
-/// N4: a call never waits long behind a connect under way: it fails fast,
+/// A call never waits long behind a connect under way: it fails fast,
 /// and the connect goes on for the next.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_never_waits_long_behind_a_slow_connect() {
@@ -811,7 +811,7 @@ async fn a_call_never_waits_long_behind_a_slow_connect() {
     assert!(first.await.unwrap().is_ok_and(|on| on), "the connect itself goes on");
 }
 
-/// N5: a hard wait shorter than the soft one never panics.
+/// A hard wait shorter than the soft one never panics.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hard_wait_below_the_soft_one_never_panics() {
     let m = MockRex::start(world()).await;
@@ -827,7 +827,7 @@ async fn a_hard_wait_below_the_soft_one_never_panics() {
     assert!(matches!(o, CreateOutcome::Unknown { .. }), "{o:?}");
 }
 
-/// B1 on a scratch Rex: a pane with about 2 MB of output reads its last
+/// On a scratch Rex: a pane with about 2 MB of output reads its last
 /// lines, and its readiness classifies (run as `on_a_scratch_rex_server`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a scratch Rex server at REX_SCRATCH_SERVER"]
@@ -855,7 +855,7 @@ async fn on_a_scratch_rex_a_long_pane_reads() {
     api_call(&c, "session.destroy", json!({ "session_id": session })).await.unwrap();
 }
 
-/// S4 on a scratch Rex: what a raw-mode program reads from the Api
+/// On a scratch Rex: what a raw-mode program reads from the Api
 /// backend's keys is byte for byte what it reads from `rex send-key`, with
 /// the kitty keyboard protocol off, in mode 1, and in mode 31. `WH_REX`
 /// names the same server for the CLI. The program keeps the bytes as hex,
@@ -901,7 +901,7 @@ async fn on_a_scratch_rex_keys_are_what_rex_send_key_sends() {
     api_call(&c, "session.destroy", json!({ "session_id": session.unwrap() })).await.unwrap();
 }
 
-/// S1: Rex's key lasts as long as its server, claimed only on the Api
+/// Rex's key lasts as long as its server, claimed only on the Api
 /// backend whose creates send one.
 #[test]
 fn a_key_is_claimed_only_on_the_api_with_keys_sent() {
@@ -911,7 +911,7 @@ fn a_key_is_claimed_only_on_the_api_with_keys_sent() {
     assert!(matches!(create_idempotency(false, false), CreateIdempotency::None));
 }
 
-/// N3: a switch after the count was taken (the follower read the backend,
+/// A switch after the count was taken (the follower read the backend,
 /// then the switch landed, then it waited) ends the wait at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_switch_since_the_count_was_taken_ends_the_wait_at_once() {
@@ -926,7 +926,7 @@ async fn a_switch_since_the_count_was_taken_ends_the_wait_at_once() {
     assert_eq!(a.until_switched_from(seen, async { Ok(7) }).await.unwrap(), 7);
 }
 
-/// S3: a pane named as the launch but held for another launch (the
+/// A pane named as the launch but held for another launch (the
 /// worker's partition) isn't this launch's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pane_held_for_another_launch_is_never_taken_by_its_name() {
@@ -946,7 +946,7 @@ async fn a_pane_held_for_another_launch_is_never_taken_by_its_name() {
     assert!(matches!(&o, CreateOutcome::Unknown { why } if why.contains("no key")), "not taken for its name: {o:?}");
 }
 
-/// M3-Q (M3-C's line): a resent create with the same key makes one pane on
+/// A resent create with the same key makes one pane on
 /// the Api backend (MockServer), and `worker::commands::bind` journals and
 /// sends that key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1054,7 +1054,7 @@ async fn a_resent_create_with_the_same_key_makes_one_pane_on_the_api_backend() {
     assert_eq!(m.blocks().len(), before_bind + 1, "resent create with Bind's key made no second pane");
 }
 
-/// Nit 6 (r1): `worker::commands::bind` automatically resends on a dropped
+/// `worker::commands::bind` automatically resends on a dropped
 /// reply with the same create key, and after a worker restart on the same
 /// journal directory, the restarted worker reads that persisted key from
 /// `wj_launches` and resends the exact same key so Rex deduplicates to one pane.

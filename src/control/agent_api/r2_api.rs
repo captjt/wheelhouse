@@ -1,12 +1,12 @@
-//! Review round 1's regression tests that need round 2's own APIs (the
-//! V15 claim, `Rates`, the sweep with no renewal). At 8294ef0 the review's
-//! probes show each hole (probe 1's claim after a generation move: 410).
+//! Regression tests that need newer APIs (the token claim keyed by
+//! binding and generation, `Rates`, the sweep with no renewal). At 8294ef0
+//! each shows a hole (a claim after a generation move: 410).
 
 use super::tests::{Pane, bound, driver, token_of};
 use super::*;
 use crate::worker::remote::tests::{pair, until_phase};
 
-/// S6 (V15): the worker mints the secret and sends its hash. A claim is
+/// The worker mints the secret and sends its hash. A claim is
 /// keyed by (binding, generation): the same hash again (a reply lost on its
 /// way) is the same token, renewed, with its scope's `expires_at`; another
 /// hash is 410. A generation move gives a new token, the old one refused,
@@ -46,7 +46,7 @@ async fn r2_s6_a_lost_claim_reply_and_a_new_generation() {
     assert_eq!(ctx.scope.generation, 2);
 }
 
-/// B2: the sweep revokes a revoked worker's tokens, and renews nothing.
+/// The sweep revokes a revoked worker's tokens, and renews nothing.
 #[tokio::test]
 async fn r2_b2_the_sweep_revokes_and_never_renews() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -64,7 +64,7 @@ async fn r2_b2_the_sweep_revokes_and_never_renews() {
     assert_eq!(sweep(c().store.conn()).unwrap(), 1);
 }
 
-/// Nit: `GET /agent/v1/checks/{run}` on the worker is the caller's run's only.
+/// `GET /agent/v1/checks/{run}` on the worker is the caller's run's only.
 #[tokio::test]
 async fn r2_nit_a_check_run_is_its_runs_own() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -81,7 +81,7 @@ async fn r2_nit_a_check_run_is_its_runs_own() {
     assert_eq!(out.trim(), "404", "{out}");
 }
 
-/// Nit: a per-binding rate: a burst, then a wait, per binding.
+/// A per-binding rate: a burst, then a wait, per binding.
 #[test]
 fn r2_nit_a_bindings_rate_is_its_own() {
     let r = Rates::default();
@@ -94,7 +94,7 @@ fn r2_nit_a_bindings_rate_is_its_own() {
     r.take(two, "note", 1.0, 3.0).unwrap();
 }
 
-/// Nit: a hook over its binding's rate is 429 with `retry_after_ms`.
+/// A hook over its binding's rate is 429 with `retry_after_ms`.
 #[tokio::test]
 async fn r2_nit_too_fast_says_when_to_try_again() {
     let r = crate::worker::local::too_fast_for_tests(250);

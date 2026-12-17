@@ -37,8 +37,8 @@ impl Envelope {
     }
 
     /// Sign `payload` under another payload type than an entry's: a Fleet
-    /// v2 receipt (`application/vnd.wheelhouse.receipt+json`,
-    /// docs/fleet-v2.md §3.10) is a DSSE envelope like an entry.
+    /// v2 receipt (`application/vnd.wheelhouse.receipt+json`) is a DSSE
+    /// envelope like an entry.
     pub fn sign_as(payload_type: &str, payload: &[u8], key: &Key) -> Envelope {
         let sig = key.sign(&pae(payload_type, payload));
         Envelope { payload_type: payload_type.to_string(), payload: B64.encode(payload), signatures: vec![Signature { keyid: key.keyid(), sig: B64.encode(sig) }] }

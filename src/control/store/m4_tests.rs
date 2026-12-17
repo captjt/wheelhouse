@@ -1,4 +1,4 @@
-//! M4's storage (docs/fleet-v2.md §25.7, §26.10, §21.7, §29.4's M4-A row):
+//! M4's storage:
 //! `exec_effects`, `exec_lineages`, `exec_checkpoints`, `exec_results`,
 //! `finish_requested_at`, `lineage_seq`, `wj_results`, the feed triggers,
 //! and the `engine` migration helper for in-flight PRs and Builds.
@@ -42,7 +42,7 @@ fn insert_effect(c: &Connection, id: EffectId, op_key: &str, repo: &str, state: 
     )
 }
 
-/// §25.7: `exec_effects` enforces its state CHECK, NULL-safe confirmed CHECK,
+/// `exec_effects` enforces its state CHECK, NULL-safe confirmed CHECK,
 /// unique `op_key`, and one-sending-per-repo unique partial index.
 #[test]
 fn exec_effects_checks_and_unique_sending_per_repo() {
@@ -79,7 +79,7 @@ fn exec_effects_checks_and_unique_sending_per_repo() {
     insert_effect(c, eid(6), "build:D-43:open:push:wh/D-43:ddd:v1", "acme/web", "sending").unwrap();
 }
 
-/// §21.7, §25.7, §26.10, r2-N3: `exec_effects` writes `effect:` rows,
+/// `exec_effects` writes `effect:` rows,
 /// `exec_lineages` writes `lineage:` rows (and follows worker renames), and
 /// `exec_results` writes a `run:` row without touching `exec_runs.revision`.
 #[test]
@@ -91,7 +91,7 @@ fn m4_triggers_write_effect_lineage_and_result_run_rows() {
     let r = rid(7);
     run_on(c, r, "D-42", None).unwrap();
 
-    // exec_results writes a run: row without changing exec_runs.revision (§29.4, r2-N3).
+    // exec_results writes a run: row without changing exec_runs.revision.
     let rev_before = run(c, r).unwrap().unwrap().revision;
     let res_changes = writes(c, |c| {
         c.execute(
@@ -136,7 +136,7 @@ fn m4_triggers_write_effect_lineage_and_result_run_rows() {
         }),
         []
     );
-    // r1-S4: writing `absent_at` or `absence_proved_at` raises `revision` and writes a change row.
+    // Writing `absent_at` or `absence_proved_at` raises `revision` and writes a change row.
     assert_eq!(
         writes(c, |c| {
             c.execute("UPDATE exec_effects SET absent_at = ?2, revision = 3, updated_at = ?2 WHERE effect_id = ?1", params![e.hex(), AT]).unwrap();
@@ -189,7 +189,7 @@ fn m4_triggers_write_effect_lineage_and_result_run_rows() {
     assert!(renamed.iter().any(|c| c.0 == "lineage:build:D-40" && c.1 == 3 && c.3.as_deref() == Some("D-40")), "worker rename reaches active lineage: {renamed:?}");
 }
 
-/// §25.1 (M4r1-S11), §29.4: upgrading an M3 store marks every PR and Build in
+/// Upgrading an M3 store marks every PR and Build in
 /// flight as `engine: "legacy"`, leaves finished and already-set rows alone,
 /// converges on a fresh store's schema, writes no change rows, and a second
 /// open changes nothing.
@@ -264,7 +264,7 @@ fn migrate_m4_on_an_m3_store_marks_in_flight_legacy_and_converges() {
     assert_eq!(changes, 0);
 }
 
-/// §26.10: `finish_requested_at` on `RunRow` and `lineage_seq` on `AttemptRow`
+/// `finish_requested_at` on `RunRow` and `lineage_seq` on `AttemptRow`
 /// round-trip through the store's column plumbing.
 #[test]
 fn finish_requested_at_and_lineage_seq_round_trip() {
@@ -289,7 +289,7 @@ fn finish_requested_at_and_lineage_seq_round_trip() {
     assert_eq!(a.lineage_seq, Some(3));
 }
 
-/// §26.10: the worker journal creates `wj_results` on open with its composite primary key.
+/// The worker journal creates `wj_results` on open with its composite primary key.
 #[test]
 fn worker_journal_has_wj_results_table() {
     let d = scratch("wj-results");
@@ -309,17 +309,7 @@ fn worker_journal_has_wj_results_table() {
     assert!(dup.is_err(), "duplicate (control, run_id, n, name, version) must fail PK");
 }
 
-/// r1: `M4_TRIGGERS` (including `exec_changes_result`) matches §21.7's M4 SQL block word for word.
-#[test]
-fn m4_triggers_are_section_21_7s() {
-    let doc = include_str!("../../../docs/fleet-v2.md");
-    let a = doc.find("### 21.7 Tables and triggers").unwrap();
-    let b = doc.find("### 21.8 What clients do").unwrap();
-    let block = doc[a..b].split("```sql\n").skip(1).map(|x| x.split("```").next().unwrap()).find(|x| x.contains("exec_changes_result")).expect("§21.7 has M4's triggers block");
-    assert_eq!(M4_TRIGGERS.trim(), block.trim(), "src/control/store.rs M4_TRIGGERS and docs/fleet-v2.md §21.7 differ");
-}
-
-/// §25.1 (r1): a missing `engine` reads as `v2`, except `legacy` on a Herdr spawn runtime (D8).
+/// A missing `engine` reads as `v2`, except `legacy` on a Herdr spawn runtime.
 #[test]
 fn effective_engine_defaults_to_v2_or_legacy_on_herdr() {
     assert_eq!(effective_engine(Some(ENGINE_LEGACY), false), ENGINE_LEGACY);
@@ -328,7 +318,7 @@ fn effective_engine_defaults_to_v2_or_legacy_on_herdr() {
     assert_eq!(effective_engine(None, true), ENGINE_LEGACY);
 }
 
-/// r2-nits: enrollment rotation renumbering a pending superseded outbox row
+/// Enrollment rotation renumbering a pending superseded outbox row
 /// updates `cmd_seq` inside `superseded_body` as well as `body`.
 #[test]
 fn r2_nit3_rotation_updates_superseded_body_cmd_seq() {

@@ -1,5 +1,5 @@
 {
-  "about": "M3: fairness and aging over four passes (§18.6). Two workers of 2 slots, an interactive reserve of 1, no accounts. A noisy project queues 12 normal reviewers; a late interactive agent of another project arrives at 60 s and places in that pass; normal runs use one slot per worker until they have waited 10 min, then count as interactive and take the reserved slots. Computed from the rules.",
+  "about": "M3: fairness and aging over four passes. Two workers of 2 slots, an interactive reserve of 1, no accounts. A noisy project queues 12 normal reviewers; a late interactive agent of another project arrives at 60 s and places in that pass; normal runs use one slot per worker until they have waited 10 min, then count as interactive and take the reserved slots. Computed from the rules.",
   "given": {
     "snapshot": {
       "embedded": "5f0c2a9be1d84f7aa0c3e6d1b2f49a77",
@@ -754,7 +754,7 @@
       "e1cae66ea1250107658ca352e5fec317": "D-80/r12",
       "ba18a31cfad1b5fc2edfc0868e67291d": "D-81/r1"
     },
-    "demand_note": "noisy and late are each run as it enters the queue (waited_ms 0, its queue_seq its order). Each pass's demand is plan's input at that pass: the runs that have arrived and weren't offered before it, each with waited_ms = the pass's at_ms − its arrival (§18.2: now − queued_at; M3-A r1)."
+    "demand_note": "noisy and late are each run as it enters the queue (waited_ms 0, its queue_seq its order). Each pass's demand is plan's input at that pass: the runs that have arrived and weren't offered before it, each with waited_ms = the pass's at_ms − its arrival (now − queued_at)."
   },
   "passes": [
     {

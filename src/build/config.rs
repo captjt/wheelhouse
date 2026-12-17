@@ -19,15 +19,15 @@ pub struct Repo {
     pub plan: Option<String>,
     /// The repo's own checks, which the hub runs itself and witnesses.
     pub checks: Vec<CheckSpec>,
-    /// Per-repo placement: `auto`, `pool:<name>`, or `pin:<label>` (§26.2).
+    /// Per-repo placement: `auto`, `pool:<name>`, or `pin:<label>`.
     pub placement: Option<String>,
-    /// Per-repo worker requirements (labels/tools, §26.2).
+    /// Per-repo worker requirements (labels/tools).
     pub requires: Vec<String>,
 }
 
 impl Repo {
     /// Resolve this repo's `placement` and `requires` into a [`RawPlacement`]
-    /// for Build's dispatched roles (§26.2).
+    /// for Build's dispatched roles.
     pub fn raw_placement(&self, c: &rusqlite::Connection) -> Result<crate::execution::spec::RawPlacement> {
         use crate::execution::ids::WorkerId;
         use crate::execution::spec::RawPlacement;

@@ -328,7 +328,7 @@ export function inboxItems(
   );
 }
 
-/** A quarantined run's three actions (§4.6, as `wh attention` lists them): Inspect shows it as `wh run show` does. */
+/** A quarantined run's three actions (as `wh attention` lists them): Inspect shows it as `wh run show` does. */
 const QUARANTINED_ACTIONS: { label: string; action?: Action }[] = [
   { label: "Inspect" },
   { label: "Retry", action: "retry" },
@@ -637,9 +637,9 @@ export function InboxView() {
     seq: number;
   } | null>(null);
   const [sheetKey, setSheetKey] = useState<string | null>(null);
-  // A quarantined run's Inspect, Retry or Mark lost (§4.6): its detail, over the Inbox.
+  // A quarantined run's Inspect, Retry or Mark lost: its detail, over the Inbox.
   const [runAsk, setRunAsk] = useState<{ id: string; action?: Action } | null>(null);
-  // An M4 effect attention item's Inspect / Resolve / Look again / Retry / Authorize modal (§25.6).
+  // An M4 effect attention item's Inspect / Resolve / Look again / Retry / Authorize modal.
   const [effectAsk, setEffectAsk] = useState<{ id: string; action?: EffectAction } | null>(null);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 

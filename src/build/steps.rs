@@ -58,7 +58,7 @@ pub(super) fn slug(s: &str, max: usize) -> String {
 
 /// Refuse starting a new Build or v2 Build round under an already-held hub lock
 /// when this hub is linked to another control plane (`execution.control` set) or
-/// settings cannot be read (§25.1, V22).
+/// settings cannot be read.
 pub(crate) fn refuse_if_not_intake_locked(core: &crate::hub::Core) -> Result<()> {
     if crate::control::role::intake(core) {
         return Ok(());
@@ -70,7 +70,7 @@ pub(crate) fn refuse_if_not_intake_locked(core: &crate::hub::Core) -> Result<()>
 }
 
 /// Refuse starting a new Build on a hub that is linked to another control plane
-/// (`execution.control` set) or when settings cannot be read (§25.1, `role::intake`).
+/// (`execution.control` set) or when settings cannot be read (`role::intake`).
 pub fn refuse_if_not_intake(shared: &Shared) -> Result<()> {
     let core = shared.lock();
     refuse_if_not_intake_locked(&core)
@@ -78,7 +78,7 @@ pub fn refuse_if_not_intake(shared: &Shared) -> Result<()> {
 
 /// Insert a newly queued Build task while holding the hub lock, reading
 /// `role::intake` in the same critical section so a concurrent `execution.control`
-/// change can never slip between the check and the insert (V22).
+/// change can never slip between the check and the insert.
 pub(crate) fn insert_queued_build_locked(core: &mut crate::hub::Core, t: &mut Task) -> Result<Value> {
     refuse_if_not_intake_locked(core)?;
     if let Some(old) = super::get(core, &t.docket)?
@@ -415,8 +415,8 @@ pub(super) async fn open_role(shared: &Shared, cfg: &Config, t: &mut Task, role:
             pane: label.clone(),
             cwd: Some(crate::paths::tilde(&w.to_string_lossy())),
         };
-        // The one claim records the role's attached run in its commit
-        // (docs/fleet-v2.md §7.2, S2): the pane a label closed above was
+        // The one claim records the role's attached run in its commit:
+        // the pane a label closed above was
         // the run before, which gives up `build:<docket>/<role>` here and
         // ends when the tracker lets its pane go.
         let kind = match role {
@@ -1303,7 +1303,7 @@ fn ask_open(shared: &Shared, t: &mut Task, failed: Option<&str>) -> Result<()> {
 // ---- Opening the PR ----
 
 /// Push the checked head and open the PR on M1's legacy path (renamed
-/// `legacy_open_pr` for §25.2's GitHub-write grep rule).
+/// `legacy_open_pr` for the publisher tests' GitHub-write grep rule).
 pub async fn legacy_open_pr(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     let w = wt(t);
     let branch = t.branch.clone().unwrap_or_default();

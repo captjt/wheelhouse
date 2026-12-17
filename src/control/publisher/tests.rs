@@ -46,7 +46,7 @@ fn git_sync(cwd: &Path, args: &[&str]) -> String {
 
 /// Stand up an isolated test world: FakeClock, Shared hub, fake-gh state dir,
 /// bare repo at `$WH_GIT_BASE/acme/api.git`, an agent checkout (which the
-/// publisher must never touch under V20), a publisher `state_dir`, and a
+/// publisher must never touch), a publisher `state_dir`, and a
 /// verified git bundle with a real commit on `wh/D-40`.
 struct TestWorld {
     _dir: TestDir,
@@ -89,7 +89,7 @@ impl TestWorld {
         git_sync(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
         git_sync(&work, &["push", "origin", "main"]);
 
-        // Agent-reachable checkout (never used by the publisher under V20).
+        // Agent-reachable checkout (never used by the publisher).
         git_sync(&dir.0, &["clone", bare.to_str().unwrap(), checkout.to_str().unwrap()]);
 
         // Feature commit on `wh/D-40` packed into a bundle (never pushed yet).
@@ -180,7 +180,7 @@ impl CountingHook {
 impl EffectHook for CountingHook {
     fn settled<'a>(&'a self, shared: &'a Shared, e: &'a EffectView) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            // Confirm no hub lock is held across hooks (§25.8).
+            // Confirm no hub lock is held across hooks.
             let _g = shared.lock();
             drop(_g);
             self.calls.fetch_add(1, AtomicOrdering::SeqCst);
@@ -190,10 +190,10 @@ impl EffectHook for CountingHook {
     }
 }
 
-/// §29.4 M4-B: replay `m4/effects.json`'s `t15` scenario end-to-end against
+/// Replay `m4/effects.json`'s `t15` scenario end-to-end against
 /// `scripts/fake-gh` and a local bare repo (`WH_GIT_BASE`), including the
 /// `publisher.sent` kill point, 2 min absence deferral, E9 confirmation,
-/// `ParentRef` resolution at send (r2-N2b), and durable hook execution.
+/// `ParentRef` resolution at send, and durable hook execution.
 #[tokio::test]
 async fn m4_effects_fixture_t15_replay_against_fake_gh_and_bare_repo() {
     let fx: Value = serde_json::from_str(include_str!("../../../tests/fixtures/execution/v1/m4/effects.json")).unwrap();
@@ -322,7 +322,7 @@ async fn m4_effects_fixture_t15_replay_against_fake_gh_and_bare_repo() {
     assert_eq!(pr_wait.next_at.as_deref(), Some("2026-12-13T11:32:03.000Z"));
 
     // At 11:32:03: lookup finds PR #88 by head (E9, reused: false), resolves child ReviewersRequest target,
-    // and then next tick sends ReviewersRequest resolving ParentRef at send (r2-N2b).
+    // and then next tick sends ReviewersRequest resolving ParentRef at send.
     w.clock.advance(63_000);
     assert!(p2.tick().await.unwrap() >= 1);
     let pr_done = effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap();
@@ -340,7 +340,7 @@ async fn m4_effects_fixture_t15_replay_against_fake_gh_and_bare_repo() {
     assert_eq!(build_hook.calls.load(AtomicOrdering::SeqCst), 3);
 }
 
-/// §29.4 M4-B: `m4/effects.json`'s `t14_lost_reply` + `lookup_fails` + `retry_at_cap`
+/// `m4/effects.json`'s `t14_lost_reply` + `lookup_fails` + `retry_at_cap`
 /// replayed against `scripts/fake-gh` with `drop-after-write` and `list-5xx`.
 #[tokio::test]
 async fn m4_effects_fixture_t14_lookup_fails_absence_rules_and_e14() {
@@ -562,7 +562,7 @@ async fn m4_effects_fixture_t14_lookup_fails_absence_rules_and_e14() {
     assert_eq!(effects::get(w.shared.lock().store.conn(), v2_id).unwrap().unwrap().op_key, "review:acme/api#61:r3:reply:9001:v2");
 }
 
-/// §29.4 M4-B & T20 provider half: `t20_restore` — store restored after push & PR
+/// T20's provider half: `t20_restore` — store restored after push & PR
 /// went out (`exec.authority` 1 -> 2). E13 moves Authorized rows to Unknown
 /// (`restored`), leaves Proposed review untouched, and lookups find what GitHub
 /// already has (E9) with zero duplicate writes!
@@ -678,7 +678,7 @@ async fn m4_effects_fixture_t20_restore_leaves_proposed_and_confirms_via_lookup(
     // Simulate store restore: exec.authority rises 1 -> 2.
     w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
 
-    // Boot publisher: E13 moves push & PR to Unknown (`restored`) with `sent_at` = boot time (r1-S10);
+    // Boot publisher: E13 moves push & PR to Unknown (`restored`) with `sent_at` = boot time;
     // Proposed review stays Proposed!
     let boot_wall = w.clock.wall();
     let p_restored = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
@@ -686,13 +686,13 @@ async fn m4_effects_fixture_t20_restore_leaves_proposed_and_confirms_via_lookup(
     let pr_u = effects::get(w.shared.lock().store.conn(), pr_id).unwrap().unwrap();
     assert_eq!(push_u.state, EffectState::Unknown);
     assert_eq!(push_u.reason, Some(ReasonCode::Restored));
-    assert_eq!(push_u.sent_at.as_deref(), Some(boot_wall.as_str()), "E13 sets sent_at to boot time (r1-S10)");
+    assert_eq!(push_u.sent_at.as_deref(), Some(boot_wall.as_str()), "E13 sets sent_at to boot time");
     assert_eq!(pr_u.state, EffectState::Unknown);
     assert_eq!(pr_u.reason, Some(ReasonCode::Restored));
-    assert_eq!(pr_u.sent_at.as_deref(), Some(boot_wall.as_str()), "E13 sets sent_at to boot time (r1-S10)");
+    assert_eq!(pr_u.sent_at.as_deref(), Some(boot_wall.as_str()), "E13 sets sent_at to boot time");
     assert_eq!(effects::get(w.shared.lock().store.conn(), review_id).unwrap().unwrap().state, EffectState::Proposed);
 
-    // Before 2 min after boot: lookups defer until boot_time + 2 min (r1-S10).
+    // Before 2 min after boot: lookups defer until boot_time + 2 min.
     assert_eq!(p_restored.tick().await.unwrap(), 0);
     assert_eq!(effects::get(w.shared.lock().store.conn(), push_id).unwrap().unwrap().state, EffectState::Unknown);
 
@@ -712,7 +712,7 @@ async fn m4_effects_fixture_t20_restore_leaves_proposed_and_confirms_via_lookup(
     assert!(w.writes().is_empty(), "restore reconciliation must make zero duplicate writes");
 }
 
-/// §29.4 M4-B: kill points `publisher.sending` and `publisher.confirmed`
+/// Kill points `publisher.sending` and `publisher.confirmed`
 /// (`publisher.sent` is proved in `m4_effects_fixture_t15_replay_against_fake_gh_and_bare_repo`).
 #[tokio::test]
 async fn kill_points_publisher_sending_and_publisher_confirmed() {
@@ -795,9 +795,9 @@ async fn kill_points_publisher_sending_and_publisher_confirmed() {
     assert!(effects::get(w.shared.lock().store.conn(), eff_id).unwrap().unwrap().handled_at.is_some());
 }
 
-/// 422 "A pull request already exists" counts as Found (`reused: true`, M4r1-B6),
+/// 422 "A pull request already exists" counts as Found (`reused: true`),
 /// and rate-limit deferrals (429 / 403 `x-ratelimit-remaining: 0`) take E7d and
-/// do NOT count toward `sends` (M4r1-S8). Also verifies E7 (`provider_refused`),
+/// do NOT count toward `sends`. Also verifies E7 (`provider_refused`),
 /// E5c (preflight Found), E5i (`branch_moved`), E10p (Unknown with no basis -> Proposed),
 /// E11 (Unknown absent + broken precondition -> Invalidated), and `list-lag-s`.
 #[tokio::test]
@@ -1064,7 +1064,7 @@ async fn already_exists_422_deferrals_e5c_e5i_e7_e10p_e11_and_list_lag() {
     .unwrap();
     std::fs::write(w.gh_dir.join("refuse"), "422 Invalid comment").unwrap();
 
-    // Boot a fresh current-generation publisher after `race_pub` (gen 2) so E5 is fenced to current gen (r1-S4).
+    // Boot a fresh current-generation publisher after `race_pub` (gen 2) so E5 is fenced to current gen.
     let pub_inst = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
 
     // Tick 1: handles Unknowns (E10p, E11) + oldest Authorized (`stale_push` -> E5i branch_moved).
@@ -1100,7 +1100,7 @@ async fn already_exists_422_deferrals_e5c_e5i_e7_e10p_e11_and_list_lag() {
     assert!(matches!(chk2.lookup, Lookup::Found { receipt: ProviderReceipt::Comment { .. } }));
 }
 
-/// §25.6 (M4r1-S9): older generation's answer is dropped, and older send tasks
+/// An older generation's answer is dropped, and older send tasks
 /// are aborted and joined before the new generation's boot sweep.
 #[tokio::test]
 async fn older_generation_answer_is_dropped_and_old_tasks_are_joined() {
@@ -1172,7 +1172,7 @@ async fn older_generation_answer_is_dropped_and_old_tasks_are_joined() {
     assert_eq!(effects::get(w.shared.lock().store.conn(), eff_id).unwrap().unwrap().state, EffectState::Confirmed);
 }
 
-/// §25.5 & §25.6: one effect in flight per repo (case-insensitive, oldest eligible
+/// One effect in flight per repo (case-insensitive, oldest eligible
 /// first, different repos in parallel) and the kill switch (`execution.publisher = hold`
 /// pauses E5 while still running Unknown lookups).
 #[tokio::test]
@@ -1290,7 +1290,7 @@ async fn one_in_flight_per_repo_and_kill_switch() {
     assert_eq!(effects::get(w.shared.lock().store.conn(), api2).unwrap().unwrap().state, EffectState::Confirmed);
 }
 
-/// V19 producer side: `outbox::try_push` defers on `UnsupportedFeature`,
+/// Producer side of feature-gated commands: `outbox::try_push` defers on `UnsupportedFeature`,
 /// and `outbox::requeue_all` re-queues superseded minor-1 commands via
 /// `outbox_superseded` once the worker re-registers with the feature restored
 /// (while clearing `Prepare` / ended-attempt rows without re-pushing).
@@ -1361,7 +1361,7 @@ fn v19_producer_defers_unsupported_and_requeues_superseded_when_feature_returns(
     assert!(cs::outbox_superseded(store.conn(), &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty());
 }
 
-/// r1-Open1: Register automatically re-queues superseded minor-1 commands via
+/// Register automatically re-queues superseded minor-1 commands via
 /// `control::outbox::requeue_superseded` whenever negotiated features grow,
 /// without running inside the publisher's tick loop.
 #[tokio::test]
@@ -1441,7 +1441,7 @@ async fn r1_open1_register_requeues_superseded_when_features_grow() {
     }
 }
 
-// ---- §25.2 Grep rule (M4r1-S11, M4r1-S12, r1-S3) -----------------------------------------
+// ---- Grep rule: who may write to GitHub --------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokKind {
@@ -1716,7 +1716,7 @@ fn find_matching_delim(toks: &[Tok], open_idx: usize, open: char, close: char) -
 /// If `toks[i..]` starts with `#[cfg(test)]` (followed optionally by more
 /// attributes and `pub(...)`) AND targets a `mod ... { ... }` (or `mod ...;`),
 /// return the index immediately after that test module so only `#[cfg(test)] mod`
-/// blocks are skipped (never fields or subsequent items, r1-S3).
+/// blocks are skipped (never fields or subsequent items).
 fn try_skip_cfg_test_mod(toks: &[Tok], start: usize) -> Option<usize> {
     if !is_cfg_test_attr(toks, start) {
         return None;
@@ -1799,7 +1799,7 @@ fn try_skip_macro(toks: &[Tok], i: usize) -> Option<usize> {
 }
 
 /// Collect simple `const`/`static`/`let` string literal bindings and array/vec string lists
-/// from non-skipped tokens so variables/consts passed to `gh`/`git`/`reqwest` resolve (r2-S-2).
+/// from non-skipped tokens so variables/consts passed to `gh`/`git`/`reqwest` resolve.
 fn collect_string_bindings(toks: &[Tok], skip: &[bool]) -> (HashMap<String, Vec<String>>, HashMap<String, Vec<String>>) {
     let mut strs: HashMap<String, Vec<String>> = HashMap::new();
     let mut lists: HashMap<String, Vec<String>> = HashMap::new();
@@ -2135,7 +2135,7 @@ fn check_gh_args(
     }
 }
 
-/// Token- and item-aware §25.2 scanner (r1-S3, r2-S-2):
+/// Token- and item-aware scanner for the GitHub write rule:
 /// - Skips ONLY `#[cfg(test)] mod ... { ... }` blocks (never struct fields or later items).
 /// - Resolves local `const`/`static`/`let` string and array/vec bindings.
 /// - Catches `gh` writes across any `Command` chain or helper (`-X`/`--method` literal or variable,
@@ -2146,7 +2146,7 @@ fn check_gh_args(
 /// - Bans `pr merge`, `PUT .../merge`, `enablePullRequestAutoMerge`, and `mergePullRequest`
 ///   everywhere in `src/`, publisher included.
 /// - Ignores `json!` (including `serde_json::json!`) and logging macros (`say!`, etc.).
-/// - Allow-lists `src/control/publisher/` (for non-merge writes) and the three §25.2
+/// - Allow-lists `src/control/publisher/` (for non-merge writes) and the three
 ///   legacy functions (`review/post.rs::legacy_run`, `build/steps.rs::legacy_open_pr`,
 ///   `build/address.rs::legacy_push`).
 fn scan_non_test_code(rel_path: &str, src: &str, check_writes: bool) -> Vec<String> {
@@ -2312,7 +2312,7 @@ fn scan_non_test_code(rel_path: &str, src: &str, check_writes: bool) -> Vec<Stri
                 }
             }
 
-            // E. HTTP client (`reqwest` or any client) non-GET requests to `api.github.com` (r2-S-2).
+            // E. HTTP client (`reqwest` or any client) non-GET requests to `api.github.com`.
             let is_http_method_call = idx > 0 && toks[idx - 1].kind == TokKind::Punct('.') && matches!(callee.as_str(), "post" | "put" | "patch" | "delete" | "request");
             if is_http_method_call {
                 let is_write_http = if callee == "request" {
@@ -2365,7 +2365,7 @@ fn walk_src_rs(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// §25.2 (M4r1 notes): merge forms (`pr merge`, `PUT .../merge`,
+/// Merge forms (`pr merge`, `PUT .../merge`,
 /// `enablePullRequestAutoMerge`) are banned EVERYWHERE in `src/`, publisher included.
 #[test]
 fn no_merge_forms_anywhere_in_src() {
@@ -2379,7 +2379,7 @@ fn no_merge_forms_anywhere_in_src() {
     assert!(bad.is_empty(), "banned merge forms found in src/:\n{}", bad.join("\n"));
 }
 
-/// Verify the §25.2 grep scanner detects every banned pattern (including r1-S3
+/// Verify the grep scanner detects every banned pattern (including its
 /// blind spots: writes after `#[cfg(test)]` fields, rustfmt-wrapped calls,
 /// `--method=POST`, `-XPOST`, `Command::new("git").arg("push")`, and the real
 /// `build/address.rs:841-854` push), does not false-positive on JSON keys or
@@ -2398,26 +2398,26 @@ fn grep_rule_scanner_catches_banned_writes_and_allows_exemptions() {
     assert!(scan_non_test_code("review/post.rs", "pub async fn legacy_run() {\n    gh(&[\"api\", \"-X\", \"POST\", \"repos/a/b/pulls/1/reviews\"]);\n}\n", true).is_empty());
     assert!(scan_non_test_code("build/address.rs", "pub async fn legacy_push() {\n    git(&w, &[\"-c\", \"push\", &url]);\n}\n", true).is_empty());
 
-    // r1-S3 blind spot 1: write after a #[cfg(test)] struct field must be caught.
+    // Blind spot 1: write after a #[cfg(test)] struct field must be caught.
     let after_cfg_field =
         "struct Core {\n    #[cfg(test)]\n    pub test_dir: Option<u8>,\n}\nasync fn post() {\n    gh(&[\"api\", \"-X\", \"POST\", \"repos/a/b/pulls/1/reviews\"]);\n}\n";
     assert!(!scan_non_test_code("hub.rs", after_cfg_field, true).is_empty(), "must catch writes after #[cfg(test)] field");
 
-    // r1-S3 blind spot 2: rustfmt-wrapped multi-line git push and gh POST must both be caught.
+    // Blind spot 2: rustfmt-wrapped multi-line git push and gh POST must both be caught.
     let wrapped = "async fn p() {\n    git(\n        &w,\n        &[\n            \"-c\",\n            \"push\",\n            &url,\n        ],\n    )\n    .await?;\n    gh(&[\n        \"api\",\n        \"-X\",\n        \"POST\",\n        &path,\n    ]);\n}\n";
     let wrapped_hits = scan_non_test_code("other.rs", wrapped, true);
     assert!(wrapped_hits.len() >= 2, "must catch rustfmt-wrapped git push and gh POST, got: {wrapped_hits:?}");
 
-    // r1-S3 blind spot 3: JSON keys must never false-positive.
+    // Blind spot 3: JSON keys must never false-positive.
     assert!(scan_non_test_code("other.rs", "let d = json!({\"pr\": 1, \"source\": \"review\"});\n", true).is_empty(), "must not false-positive on JSON");
 
-    // r1-S3 real file checks: review/links.rs has zero hits; build/address.rs:841-854 IS flagged!
+    // Real file checks: review/links.rs has zero hits; build/address.rs:841-854 IS flagged!
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let links_src = std::fs::read_to_string(root.join("review/links.rs")).unwrap();
     let links_hits = scan_non_test_code("review/links.rs", &links_src, true);
     assert!(links_hits.is_empty(), "review/links.rs must not false-positive: {links_hits:?}");
 
-    // M4-E renamed build/address.rs::push -> legacy_push: under its real path it is exempted;
+    // build/address.rs::push was renamed legacy_push: under its real path it is exempted;
     // scanned under an unexempted path the scanner still catches the real --force-with-lease push inside it.
     let addr_src = std::fs::read_to_string(root.join("build/address.rs")).unwrap();
     let addr_exempt = scan_non_test_code("build/address.rs", &addr_src, true);
@@ -2430,7 +2430,7 @@ fn grep_rule_scanner_catches_banned_writes_and_allows_exemptions() {
     // Read-only GraphQL query in build/address.rs:56 must NOT be flagged!
     assert!(!addr_hits.iter().any(|h| h.contains("other.rs:56:")), "read-only GraphQL query must not be flagged: {addr_hits:?}");
 
-    // r2-S-2 (probe2_e): every GitHub write spelling is caught, including widened reqwest + graphql rules.
+    // Every GitHub write spelling is caught, including widened reqwest + graphql rules.
     let sneaks: &[(&str, &str)] = &[
         ("gh -X PATCH via args()", r#"fn f() { let _ = Command::new("gh").args(["api", "-X", "PATCH", "repos/a/b/pulls/1"]).output(); }"#),
         ("gh chained .arg() -X POST", r#"fn f() { let _ = Command::new("gh").arg("api").arg("-X").arg("POST").arg(&p).output(); }"#),
@@ -2452,14 +2452,14 @@ fn grep_rule_scanner_catches_banned_writes_and_allows_exemptions() {
     ];
     for (name, src) in sneaks {
         let hits = scan_non_test_code("other.rs", src, true);
-        assert!(!hits.is_empty(), "scanner missed r2-S-2 case {name:?}");
+        assert!(!hits.is_empty(), "scanner missed case {name:?}");
     }
 
     // mergePullRequest is banned EVERYWHERE, including inside src/control/publisher/.
     let pub_gql_merge = r#"fn f() { gh(&["api", "graphql", "-f", "query=mutation { mergePullRequest(input: {}) { clientMutationId } }"]); }"#;
     assert!(!scan_non_test_code("control/publisher/mod.rs", pub_gql_merge, true).is_empty(), "mergePullRequest must be banned even in publisher");
 
-    // r2-S-2 false-positive checks: ordinary code and read-only calls stay clean.
+    // False-positive checks: ordinary code and read-only calls stay clean.
     let clean_cases: &[(&str, &str)] = &[
         ("json! with -X key", r#"fn f() { let v = json!({"-X": "POST"}); }"#),
         ("serde_json::json!", r#"fn f() { let v = serde_json::json!(["pr", "create"]); }"#),
@@ -2475,7 +2475,7 @@ fn grep_rule_scanner_catches_banned_writes_and_allows_exemptions() {
     }
 }
 
-/// §25.2 (M4r1-S11, M4r1-S12): only `src/control/publisher/` and the three named
+/// Only `src/control/publisher/` and the three named
 /// legacy functions (`review::post::legacy_run`, `build::steps::legacy_open_pr`,
 /// `build::address::legacy_push`) may write to GitHub.
 #[test]
@@ -2490,7 +2490,7 @@ fn only_publisher_and_legacy_functions_write_to_github() {
     assert!(bad.is_empty(), "GitHub writes found outside publisher and named legacy functions:\n{}", bad.join("\n"));
 }
 
-// ---- Regression test (r1-B1): E5 and E8 clear absent_at and absence_proved_at so a
+// ---- Regression test: E5 and E8 clear absent_at and absence_proved_at so a
 // pre-send absence mark never lets one post-send Absent read prove absence and duplicate.
 #[tokio::test]
 async fn r1_b1_stale_absent_at_cleared_on_e5_and_e8() {
@@ -2610,7 +2610,7 @@ async fn r1_b1_stale_absent_at_cleared_on_e5_and_e8() {
     assert_eq!(w.writes_of("reply"), 1, "reply confirmed without duplication");
 }
 
-// ---- Regression test (r1-B2 & r1-S9): SAFE_GIT prevents hooks from running
+// ---- Regression test: SAFE_GIT prevents hooks from running
 // on both push::prepare_bundle_ref / push::git_push_with and GhCredential::git_push.
 #[tokio::test]
 async fn r1_b2_and_s9_push_never_runs_checkout_hooks() {
@@ -2636,7 +2636,7 @@ async fn r1_b2_and_s9_push_never_runs_checkout_hooks() {
     push::cleanup_publish_ref(&pc, &lref).await;
 }
 
-// ---- Regression test (r1-S5): origin fetch precedes bundle fetch; failed bundle fetch
+// ---- Regression test: origin fetch precedes bundle fetch; failed bundle fetch
 // or missing commit (merge-base exit 128) defers E7d (Local), while real non-ff is
 // NotFastForward (`branch_moved`) and bad digest/tip is BundleBad (`bundle_bad`).
 #[tokio::test]
@@ -2702,7 +2702,7 @@ async fn r1_s5_bundle_fetch_and_missing_commit_defer_while_non_ff_and_bad_bundle
     assert!(matches!(err, push::BundleCheckError::BundleBad(_)), "digest mismatch must return BundleBad, got: {err:?}");
 }
 
-// ---- Regression test (push nits): auth-expired push defers E7d with AlertKind::AuthExpired,
+// ---- Regression test: auth-expired push defers E7d with AlertKind::AuthExpired,
 // and Publisher::boot_with cleans up leftover refs/wh/publish/* refs in the publisher's bare clones.
 #[tokio::test]
 async fn r1_push_nits_auth_expired_push_and_boot_ref_cleanup() {
@@ -2794,7 +2794,7 @@ async fn r1_push_nits_auth_expired_push_and_boot_ref_cleanup() {
     assert!(pub_inst.alerts().iter().any(|a| a.kind == AlertKind::AuthExpired), "auth-expired push must raise AuthExpired alert");
 }
 
-// ---- Regression test (r1-S4): older generation instance cannot send after newer gen boots.
+// ---- Regression test: older generation instance cannot send after newer gen boots.
 #[tokio::test]
 async fn r1_s4_older_generation_instance_cannot_send() {
     let w = TestWorld::new("r1-s4-gen", "2026-12-13T12:00:00.000Z");
@@ -2845,7 +2845,7 @@ async fn r1_s4_older_generation_instance_cannot_send() {
     assert_eq!(w.writes_of("comment"), 0, "older gen {} must not send after gen {} booted", p1.generation(), p2.generation());
 }
 
-// ---- Regression test (r1-S7): owner `lookup` command clears absence_proved_at so an
+// ---- Regression test: owner `lookup` command clears absence_proved_at so an
 // Unknown effect at MAX_SENDS really runs another lookup and confirms a lagging write.
 #[tokio::test]
 async fn r1_s7_owner_lookup_runs_at_max_sends_and_confirms_lagging_write() {
@@ -2936,7 +2936,7 @@ async fn r1_s7_owner_lookup_runs_at_max_sends_and_confirms_lagging_write() {
     assert_eq!(w.writes_of("comment"), 0);
 }
 
-// ---- Regression test (r1-S10): E13 restore sets sent_at to boot time even for sends = 0,
+// ---- Regression test: E13 restore sets sent_at to boot time even for sends = 0,
 // so a lagging list waits 2 min + 2 reads 60 s apart and confirms without duplicating.
 #[tokio::test]
 async fn r1_s10_restore_with_lagging_list_never_duplicates() {
@@ -3029,7 +3029,7 @@ async fn r1_s10_restore_with_lagging_list_never_duplicates() {
     assert_eq!(w.writes_of("comment"), 0, "restore with lagging list must never duplicate");
 }
 
-// ---- Regression tests (lookup & tick nits):
+// ---- Regression tests: lookups and ticks:
 // 1. fetch_paginated_list sends per_page=100 and treats >100 pages as Failed (never Absent).
 // 2. evaluate_absence fails closed on unparseable timestamps.
 // 3. check_pr_create URL-encodes head={owner}:{branch}.
@@ -3185,7 +3185,7 @@ async fn r1_lookup_and_tick_nits() {
     assert_eq!(row.reason, Some(ReasonCode::LookupNeeded));
 }
 
-// ---- Regression test (fake-gh nits): Link pagination, 503 with Retry-After,
+// ---- Regression test: fake-gh's Link pagination, 503 with Retry-After,
 // secondary rate-limit wording, rate-limited lists, and automatic 422 on a
 // second open PR for the same head branch.
 #[tokio::test]
@@ -3259,7 +3259,7 @@ async fn r1_fake_gh_nits_pagination_503_secondary_list_rate_limit_and_auto_422()
     assert_eq!(classify_http(EffectKind::PrCreate, &pr_payload, &resp_422), SendVerdict::AlreadyExists);
 }
 
-// ---- Regression test (r2-N-B1): E13 resets sent_at and clears absent_at / absence_proved_at
+// ---- Regression test: E13 resets sent_at and clears absent_at / absence_proved_at
 // on EVERY non-terminal row (Proposed and Unknown included), and evaluate_absence rejects any
 // absent_at earlier than sent_at + ABSENCE_AFTER_MS.
 #[tokio::test]
@@ -3274,7 +3274,7 @@ async fn r2_nb1_restore_resets_unknown_and_proposed_and_rejects_early_absent_at(
         "absent_at earlier than sent_at + 2 min must never prove absence"
     );
 
-    // 2. Probe 2B: an Unknown row in the backup with pre-restore sent_at & absent_at (plus a
+    // 2. An Unknown row in the backup with pre-restore sent_at & absent_at (plus a
     //    Proposed row) both get reset to boot_time with proofs cleared, so a lagging list waits
     //    2 min + 2 reads and confirms via E9 without duplicating.
     let w = TestWorld::new("r2-nb1", "2026-12-13T12:00:00.000Z");
@@ -3391,7 +3391,7 @@ async fn r2_nb1_restore_resets_unknown_and_proposed_and_rejects_early_absent_at(
     assert_eq!(w.writes_of("comment"), 0);
 }
 
-// ---- Regression test (r2-S-1, probe2_a): generation fencing + CAS on every publisher write
+// ---- Regression test: generation fencing + CAS on every publisher write
 // (commit_e5c, commit_e5i, commit_e9, commit_e10_or_e10p, commit_e11, absent_at, absence_proved_at,
 // next_at) prevents a stale generation's lookup straddling a resend from duplicating writes.
 #[tokio::test]
@@ -3530,7 +3530,7 @@ async fn r2_s1_stale_gen_lookup_straddling_resend_never_duplicates() {
     assert!(p1.commit_e5i(&stamp, ReasonCode::PrClosed, &now).unwrap().is_none());
 }
 
-// ---- Regression test (r2-N-B2, V20, probe2_c): publisher uses its own bare clone under
+// ---- Regression test: publisher uses its own bare clone under
 // <state_dir>/publisher/<owner>/<name>.git, ignoring any url.insteadOf / hooks planted in
 // an agent-reachable checkout, and lands the real push on the canonical bare remote.
 #[tokio::test]
@@ -3596,7 +3596,7 @@ async fn r2_nb2_v20_publisher_bare_clone_ignores_checkout_insteadof_and_lands_re
     assert!(!pc.join(".git").exists(), "publisher clone must be bare");
 }
 
-// ---- Regression test (r2-N-B2, V20, probe2_d): hardened git flags (-c core.askPass=,
+// ---- Regression test: hardened git flags (-c core.askPass=,
 // -c http.proxy=, -c http.sslCAInfo=, cleared GIT_*/*ASKPASS env) prevent planted askPass
 // or proxy config from running, and remote.origin.url / local url.insteadOf tampering in
 // the publisher's bare clone is refused before any network call.
@@ -3660,7 +3660,7 @@ async fn r2_nb2_v20_hardened_git_blocks_askpass_proxy_and_tampered_origin() {
     let _ = child.wait();
 
     // 3. verify_origin_url refuses tampered remote.origin.url or local url.*.insteadOf, while
-    //    ls_remote_with rewrites config whole from V21's fixed template back to the canonical URL.
+    //    ls_remote_with rewrites config whole from the fixed template back to the canonical URL.
     let pc = w.pub_clone();
     std::fs::create_dir_all(pc.parent().unwrap()).unwrap();
     git_sync(&w.state_dir, &["clone", "--bare", "-q", w.bare.to_str().unwrap(), pc.to_str().unwrap()]);
@@ -3679,12 +3679,12 @@ async fn r2_nb2_v20_hardened_git_blocks_askpass_proxy_and_tampered_origin() {
     let err2 = push::verify_origin_url(&pc, &env.remote_url("acme/api"), &env).await.unwrap_err();
     assert!(err2.contains("url.insteadOf"), "expected url.insteadOf refusal, got: {err2}");
 
-    // Under V21, ls_remote_with rewrites config whole before the network call and succeeds against canonical origin.
+    // ls_remote_with rewrites config whole before the network call and succeeds against canonical origin.
     let tip = push::ls_remote_with(&pc, "acme/api", "main", &env).await.unwrap();
     assert_eq!(tip, Some(w.base_sha.clone()));
 }
 
-// ---- Regression test (r4-B1, probe4_a & r4-B1b, probe4_c):
+// ---- Regression test:
 // 1. E13 persists `exec.publisher_restored_at`; a row missing from the restored ledger and
 //    re-proposed after restore still requires 2 min + two reads, so a lagging list never duplicates.
 // 2. A missing `exec.publisher_authority` with any non-terminal row present triggers E13 (fail closed).
@@ -3735,7 +3735,7 @@ async fn r4_b1_and_b1b_restore_window_and_missing_authority_prevent_duplicates()
         .0
     };
 
-    // 1. B1 (probe4_a): row missing from backup, re-proposed 10 s after E13 restore boot.
+    // 1. Row missing from backup, re-proposed 10 s after E13 restore boot.
     let w = TestWorld::new("r4-b1", "2026-12-13T12:00:00.000Z");
     let _p1 = w.boot_publisher(Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await;
     w.clock.advance(600_000);
@@ -3791,7 +3791,7 @@ async fn r4_b1_and_b1b_restore_window_and_missing_authority_prevent_duplicates()
     assert_eq!(effects::get(w2.shared.lock().store.conn(), id2).unwrap().unwrap().state, EffectState::Confirmed);
     assert_eq!(w2.writes_of("comment"), 1);
 
-    // 2. B1b (probe4_c): backup taken before publisher's first boot (no exec.publisher_authority)
+    // 2. Backup taken before publisher's first boot (no exec.publisher_authority)
     //    with a non-terminal Authorized row present MUST trigger E13 on boot!
     let w3 = TestWorld::new("r4-b1b", "2026-12-13T12:00:00.000Z");
     let id3 = propose_comment(&w3, op);
@@ -3811,7 +3811,7 @@ async fn r4_b1_and_b1b_restore_window_and_missing_authority_prevent_duplicates()
     assert_eq!(w3.writes_of("comment"), 0, "E13 must prevent duplicate send when publisher_authority was missing");
 }
 
-// ---- Regression test (r4-B2, V21, probe4_b & globalcfg.sh):
+// ---- Regression test:
 // GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1 neutralize global url.insteadOf
 // and [http "https://github.com/"] proxy / sslVerify=false / extraHeader overrides.
 #[tokio::test]
@@ -3921,7 +3921,7 @@ async fn r4_b2_global_gitconfig_insteadof_and_http_overrides_ignored() {
     assert_eq!(check_http("http.extraHeader"), "");
 }
 
-// ---- Regression test (r4-B3, V21, probe4_e & urlnamed_remote.sh):
+// ---- Regression test:
 // Whole-file config rewrite and `git ls-remote --get-url` neutralize both `include.path`
 // and `[remote "<canonical URL>"]` planted inside the clone's own config.
 #[tokio::test]
@@ -3944,14 +3944,14 @@ async fn r4_b3_clone_config_rewrite_and_get_url_defeat_include_path_and_urlnamed
     git_sync(&w.state_dir, &["clone", "--bare", "-q", &canon, pc.to_str().unwrap()]);
     w.chmod_0700_pub_chain(&pc);
 
-    // 1. Probe 4E: plant `include.path` pointing at an insteadOf file.
+    // 1. Plant `include.path` pointing at an insteadOf file.
     let inc = w.gh_dir.join("inc.cfg");
     let base = w.git_base.to_string_lossy().trim_end_matches('/').to_string();
     std::fs::write(&inc, format!("[url \"{}/\"]\n\tinsteadOf = {base}/\n", evil_base.display())).unwrap();
     git_sync(&pc, &["config", "include.path", inc.to_str().unwrap()]);
     assert!(push::verify_origin_url(&pc, &canon, &env).await.is_err(), "verify_origin_url must reject include.path insteadOf");
 
-    // 2. urlnamed_remote.sh: plant `[remote "<canonical URL>"]` (with file:// URL, matching
+    // 2. Plant `[remote "<canonical URL>"]` (with file:// URL, matching
     //    https://github.com/...) with url & pushurl pointing to evil.
     let file_base = format!("file://{}", w.git_base.display());
     let file_env = push::GitEnv { gh_bin: w.cred.gh_override.clone(), gh_config_dir: w.cred.gh_config_dir.clone(), extra_env: vec![("WH_GIT_BASE".into(), file_base)] };
@@ -3972,7 +3972,7 @@ async fn r4_b3_clone_config_rewrite_and_get_url_defeat_include_path_and_urlnamed
     assert_eq!(w.bare_ref("wh/D-40").as_deref(), Some(w.tip_sha.as_str()));
 }
 
-// ---- Regression test (r4-S3 & r4-nits): bundle ref check-ref-format, malformed bundle -> BundleBad,
+// ---- Regression test: bundle ref check-ref-format, malformed bundle -> BundleBad,
 // bundle size cap, symlink refusal, and 0700 mode check on publisher dirs.
 #[tokio::test]
 async fn r4_s3_and_nits_bundle_validation_size_cap_symlinks_and_0700_dirs() {
@@ -3999,13 +3999,13 @@ async fn r4_s3_and_nits_bundle_validation_size_cap_symlinks_and_0700_dirs() {
     let err2 = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &bad_ref_bundle, &bad_ref_digest, &w.tip_sha, None, false, &env).await.unwrap_err();
     assert!(matches!(err2, push::BundleCheckError::BundleBad(_)), "option-like bundle head ref must be refused as BundleBad, got: {err2:?}");
 
-    // 4. Non-0700 directory owned by this uid (e.g. 0755 from an older build, probe5_f / r5-N5)
+    // 4. Non-0700 directory owned by this uid (e.g. 0755 from an older build)
     //    is repaired to 0700 and succeeds instead of blocking every push forever!
     let pub_root = w.state_dir.join("publisher");
     std::fs::set_permissions(&pub_root, std::fs::Permissions::from_mode(0o755)).unwrap();
     let tip = push::ls_remote_with(&pc, "acme/api", "main", &env).await.unwrap();
     assert_eq!(tip, Some(w.base_sha.clone()));
-    assert_eq!(std::fs::symlink_metadata(&pub_root).unwrap().permissions().mode() & 0o777, 0o700, "r5-N5: owned 0755 publisher dir must be repaired to 0700");
+    assert_eq!(std::fs::symlink_metadata(&pub_root).unwrap().permissions().mode() & 0o777, 0o700, "owned 0755 publisher dir must be repaired to 0700");
 
     // 5. Symlink under <state_dir>/publisher/ is still refused (and flagged by boot cleanup)!
     let sym_target = w._dir.0.join("elsewhere");
@@ -4016,10 +4016,10 @@ async fn r4_s3_and_nits_bundle_validation_size_cap_symlinks_and_0700_dirs() {
     let err4 = push::ls_remote_with(&sym_clone, "symowner/api", "main", &env).await.unwrap_err();
     assert!(err4.to_string().contains("symlink"), "symlink under publisher/ must be refused, got: {err4}");
     let (_, boot_alerts) = push::cleanup_all_publisher_refs(&w.state_dir).await;
-    assert!(boot_alerts.iter().any(|a| a.contains("symlink")), "r5-N5: boot cleanup must alert on symlink under publisher/");
+    assert!(boot_alerts.iter().any(|a| a.contains("symlink")), "boot cleanup must alert on symlink under publisher/");
     std::fs::remove_file(&sym_owner).unwrap();
 
-    // 6. r5-S3 (probe5_g): bundle head name containing whitespace (`refs/heads/wh/D 40`) ends BundleBad (E5i), NOT Local!
+    // 6. Bundle head name containing whitespace (`refs/heads/wh/D 40`) ends BundleBad (E5i), NOT Local!
     let b = &w.bundle_bytes;
     let i = b.windows(2).position(|x| x == b"\n\n").unwrap();
     let hdr = String::from_utf8(b[..i].to_vec()).unwrap().replace("refs/heads/wh/D-40", "refs/heads/wh/D 40");
@@ -4027,9 +4027,9 @@ async fn r4_s3_and_nits_bundle_validation_size_cap_symlinks_and_0700_dirs() {
     spaced.extend_from_slice(&b[i..]);
     let spaced_digest = Digest::of(&spaced);
     let err5 = push::prepare_bundle_ref(&pc, "acme/api", EffectId(cs::new_id()), &spaced, &spaced_digest, &w.tip_sha, None, false, &env).await.unwrap_err();
-    assert!(matches!(err5, push::BundleCheckError::BundleBad(_)), "r5-S3: bundle head with space must end BundleBad, got: {err5:?}");
+    assert!(matches!(err5, push::BundleCheckError::BundleBad(_)), "bundle head with space must end BundleBad, got: {err5:?}");
 
-    // 7. r5-N3: rewrite_clone_config preserves safe core.repositoryformatversion & extensions.* while wiping untrusted keys.
+    // 7. rewrite_clone_config preserves safe core.repositoryformatversion & extensions.* while wiping untrusted keys.
     let canon = env.remote_url("acme/api");
     std::fs::write(
         pc.join("config"),
@@ -4038,12 +4038,12 @@ async fn r4_s3_and_nits_bundle_validation_size_cap_symlinks_and_0700_dirs() {
     .unwrap();
     push::rewrite_clone_config(&pc, &canon).unwrap();
     let rewritten = std::fs::read_to_string(pc.join("config")).unwrap();
-    assert!(rewritten.contains("repositoryformatversion = 1"), "r5-N3 must preserve repositoryformatversion: {rewritten}");
-    assert!(rewritten.contains("objectformat = sha1") && rewritten.contains("refstorage = files"), "r5-N3 must preserve safe extensions.*: {rewritten}");
-    assert!(!rewritten.contains("evil") && !rewritten.contains("include"), "r5-N3 rewrite must wipe untrusted config: {rewritten}");
+    assert!(rewritten.contains("repositoryformatversion = 1"), "rewrite must preserve repositoryformatversion: {rewritten}");
+    assert!(rewritten.contains("objectformat = sha1") && rewritten.contains("refstorage = files"), "rewrite must preserve safe extensions.*: {rewritten}");
+    assert!(!rewritten.contains("evil") && !rewritten.contains("include"), "rewrite must wipe untrusted config: {rewritten}");
 }
 
-// ---- Regression test (r4-S1 & r4-S2, V21):
+// ---- Regression test:
 // 1. Pre-send `gh config get http_unix_socket` non-empty refuses to send and raises attention
 //    "gh is set to route requests through a socket".
 // 2. GhCredential rejects non-absolute override paths and strips inherited GH_* / proxy env vars.
@@ -4088,7 +4088,7 @@ async fn r4_s1_s2_gh_socket_refusal_absolute_path_and_env_stripping() {
         .0
     };
 
-    // Tick must refuse to send (0 writes, stays Authorized) and raise the V21 socket attention item.
+    // Tick must refuse to send (0 writes, stays Authorized) and raise the socket attention item.
     w.sync_fake_gh_now();
     p.tick().await.unwrap();
     assert_eq!(w.writes_of("comment"), 0, "non-empty http_unix_socket must prevent sending");
@@ -4111,7 +4111,7 @@ async fn r4_s1_s2_gh_socket_refusal_absolute_path_and_env_stripping() {
     let helper_err = rel_cred.git_env().credential_helper_arg().unwrap_err();
     assert!(helper_err.contains("must be absolute"), "relative gh credential helper must be refused, got: {helper_err}");
 
-    // V21 env clearing: GH_HOST, GH_TOKEN, HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY are never passed to gh.
+    // Env clearing: GH_HOST, GH_TOKEN, HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY are never passed to gh.
     use std::os::unix::fs::PermissionsExt;
     let probe_gh = w.gh_dir.join("env-probe-gh.sh");
     std::fs::write(
@@ -4134,7 +4134,7 @@ async fn r4_s1_s2_gh_socket_refusal_absolute_path_and_env_stripping() {
     assert_eq!(v["prompt"], "1");
 }
 
-// ---- Regression test (r4-nits): inside one boot, absence timing also requires the hub's
+// ---- Regression test: inside one boot, absence timing also requires the hub's
 // monotonic clock to show ABSENCE_AFTER_MS since the send, so a forward wall-clock step
 // cannot shorten the wait; across boots (no in-process monotonic record), wall clock applies.
 #[tokio::test]
@@ -4232,7 +4232,7 @@ async fn r4_nits_monotonic_clock_blocks_wall_step_shortening_absence_wait() {
     assert!(r3.absent_at.is_some(), "once monotonic clock shows ABSENCE_AFTER_MS, first Absent is recorded");
 }
 
-// ---- Regression test (r5-B1): git credential fill with the real helper argv and
+// ---- Regression test: git credential fill with the real helper argv and
 // run_git_in's exact environment (no XDG_CONFIG_HOME=/dev/null, with GH_CONFIG_DIR)
 // returns a username and password.
 #[tokio::test]
@@ -4281,12 +4281,12 @@ async fn r5_b1_git_credential_fill_succeeds_under_exact_publisher_git_env() {
     assert!(stdout.contains("password=FAKE_PROBE_TOKEN"), "expected password in {stdout:?}");
 }
 
-// ---- Regression test (r5-B2 & r5-N2, V21, gh_socket.sh & probe5_c):
+// ---- Regression test:
 // 1. Publisher owns GH_CONFIG_DIR=<state_dir>/publisher/gh (0700): config.yml comes from a fixed
 //    template, hosts.yml copies ONLY github.com's user & git_protocol (stripping http_unix_socket
 //    and tokens); a planted socket in owner config.yml or hosts.yml receives zero requests.
 // 2. run_gh checks http_unix_socket BEFORE every gh call (including preflight lookups and E9
-//    Unknown lookups), and fails closed on any non-zero exit (N2).
+//    Unknown lookups), and fails closed on any non-zero exit.
 #[tokio::test]
 async fn r5_b2_n2_publisher_gh_config_dir_and_every_call_socket_check() {
     use std::os::unix::fs::PermissionsExt;
@@ -4384,7 +4384,7 @@ sys.exit(1)
     assert!(listener.accept().is_err(), "planted Unix socket must receive zero connections");
     drop(listener);
 
-    // 2. probe5_c (Authorized preflight + Unknown E9 lookup): logging wrapper proves `config get http_unix_socket`
+    // 2. Authorized preflight + Unknown E9 lookup: a logging wrapper proves `config get http_unix_socket`
     //    runs BEFORE any `api` call, so ZERO `api` calls execute when a socket is configured!
     let wrapper = w.gh_dir.join("gh-logging");
     let log_path = w.gh_dir.join("gh-calls.log");
@@ -4448,16 +4448,16 @@ sys.exit(1)
     assert_eq!(effects::get(w.shared.lock().store.conn(), id_unk).unwrap().unwrap().state, EffectState::Unknown);
     assert!(p.alerts().iter().any(|a| a.text == "gh is set to route requests through a socket"));
 
-    // 3. N2: check_gh_socket fails closed on ANY non-zero exit (even if stderr says "key not found").
+    // 3. check_gh_socket fails closed on ANY non-zero exit (even if stderr says "key not found").
     let failing_gh = w.gh_dir.join("fail-config-gh.sh");
     std::fs::write(&failing_gh, "#!/bin/sh\necho 'key not found' >&2\nexit 1\n").unwrap();
     std::fs::set_permissions(&failing_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let fail_cred = GhCredential { gh_override: Some(failing_gh), gh_config_dir: Some(pub_gh), owner_gh_dir: Some(owner_gh), extra_env: Vec::new() };
-    assert!(fail_cred.check_gh_socket().await.is_err(), "N2: non-zero exit from gh config get must fail closed");
-    assert!(fail_cred.api("GET", "user", None).await.is_err(), "N2: api call must fail closed when socket check exits non-zero");
+    assert!(fail_cred.check_gh_socket().await.is_err(), "non-zero exit from gh config get must fail closed");
+    assert!(fail_cred.api("GET", "user", None).await.is_err(), "api call must fail closed when socket check exits non-zero");
 }
 
-// ---- Regression test (r5-S1, probe5_a): inside one boot, restore-window membership AND
+// ---- Regression test: inside one boot, restore-window membership AND
 // the 60 s gap between the two Absent reads both use the monotonic clock, so a forward
 // wall-clock step cannot drop a re-proposed row out of the restore window or collapse the 60 s gap.
 #[tokio::test]
@@ -4503,7 +4503,7 @@ async fn r5_s1_monotonic_restore_window_and_60s_gap_defeat_wall_steps() {
     )
     .unwrap();
 
-    // 1. probe5_a: E13 restore, then wall jumps +4 min (mono unchanged), then row re-proposed 10 s later.
+    // 1. E13 restore, then wall jumps +4 min (mono unchanged), then row re-proposed 10 s later.
     let _p1 = w.boot_publisher(Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await;
     c.both(600_000);
     let op = "build:D-40:a1:answers:v1";
@@ -4576,10 +4576,10 @@ async fn r5_s1_monotonic_restore_window_and_60s_gap_defeat_wall_steps() {
     assert_eq!(w.writes_of("comment"), 0);
 }
 
-// ---- Regression test (r5-S2, probe5_b & r5-N1):
+// ---- Regression test:
 // 1. Pre-publisher backup with exec.authority > 1 and NO live rows still triggers E13 and
 //    sets exec.publisher_restored_at so a re-proposed row cannot duplicate on one lagging read.
-// 2. A row whose created_at is after exec.authority_at is not marked `restored` by E13 (N1).
+// 2. A row whose created_at is after exec.authority_at is not marked `restored` by E13.
 #[tokio::test]
 async fn r5_s2_and_n1_pre_publisher_backup_without_live_rows_and_post_bump_row() {
     let w = TestWorld::new("r5-s2", "2026-12-13T12:00:00.000Z");
@@ -4637,10 +4637,10 @@ async fn r5_s2_and_n1_pre_publisher_backup_without_live_rows_and_post_bump_row()
     };
     w.sync_fake_gh_now();
     p.tick().await.unwrap();
-    assert_eq!(w.writes_of("comment"), 0, "probe5_b: re-proposed row must not duplicate on lagging read");
+    assert_eq!(w.writes_of("comment"), 0, "re-proposed row must not duplicate on lagging read");
     assert_eq!(effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap().state, EffectState::Authorized);
 
-    // N1: a row created after rotation (`rowid > exec.authority_effects_hwm`) is NOT marked `restored` by E13 on boot.
+    // A row created after rotation (`rowid > exec.authority_effects_hwm`) is NOT marked `restored` by E13 on boot.
     let w2 = TestWorld::new("r5-n1", "2026-12-13T12:00:00.000Z");
     cs::rotate_meta(w2.shared.lock().store.conn()).unwrap();
     w2.clock.advance(5_000);
@@ -4672,12 +4672,12 @@ async fn r5_s2_and_n1_pre_publisher_backup_without_live_rows_and_post_bump_row()
     };
     let _p2 = w2.boot_publisher(Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(Registry::new()))).await;
     let fresh_row = effects::get(w2.shared.lock().store.conn(), fresh_id).unwrap().unwrap();
-    assert_eq!(fresh_row.state, EffectState::Authorized, "N1: row created after exec.authority_at must stay Authorized (not restored)");
+    assert_eq!(fresh_row.state, EffectState::Authorized, "row created after exec.authority_at must stay Authorized (not restored)");
     assert_ne!(fresh_row.reason, Some(ReasonCode::Restored));
 }
 
-// ---- Regression test (r1-N1): failed Publisher::boot retries with backoff instead of
-// dying forever, surfaces an attention item while it cannot boot, and holds N1 across
+// ---- Regression test: failed Publisher::boot retries with backoff instead of
+// dying forever, surfaces an attention item while it cannot boot, and holds the boot readiness gate across
 // runtime execution.control changes.
 #[tokio::test]
 async fn r1_n1_failed_boot_retries_instead_of_dying() {
@@ -4719,9 +4719,9 @@ async fn r1_n1_failed_boot_retries_instead_of_dying() {
     handle.abort();
 }
 
-// ---- Regression test (r1-N1): boot failure raises AlertKind::BootFailed (surfaced in
+// ---- Regression test: boot failure raises AlertKind::BootFailed (surfaced in
 // attention and doctor) and clears on retry success; runtime execution.control changes
-// hold N1 so controllers cannot propose until Publisher::boot finishes.
+// hold the boot readiness gate so controllers cannot propose until Publisher::boot finishes.
 #[tokio::test]
 async fn r1_n1_boot_failure_raises_attention_and_runtime_control_switch_holds_n1() {
     use std::sync::atomic::AtomicUsize;
@@ -4789,7 +4789,7 @@ async fn r1_n1_boot_failure_raises_attention_and_runtime_control_switch_holds_n1
     assert!(!attention_for(cid1).iter().any(|a| a.kind == AlertKind::BootFailed), "BootFailed alert must clear on boot");
     h1.abort();
 
-    // Part 2: runtime execution.control change (linked -> control plane) holds N1 until Publisher::boot completes.
+    // Part 2: runtime execution.control change (linked -> control plane) holds the boot readiness gate until Publisher::boot completes.
     std::fs::write(&settings_file, r#"{"execution":{"control":"https://studio.ts.net"}}"#).unwrap();
     let shared2 = Shared::new(crate::hub::test_core());
     let (cid2, docket) = {
@@ -4827,7 +4827,7 @@ async fn r1_n1_boot_failure_raises_attention_and_runtime_control_switch_holds_n1
     effects::wake_publisher();
     tokio::time::timeout(Duration::from_secs(2), boot_started.notified()).await.expect("publisher must start booting on runtime switch");
 
-    // Before Publisher::boot finishes, proposing an effect MUST be refused (N1) and may_intake MUST be false.
+    // Before Publisher::boot finishes, proposing an effect MUST be refused and may_intake MUST be false.
     let op = format!("build:{docket}:rt:v1");
     let prop = Proposal {
         op_key: op.clone(),
@@ -4854,7 +4854,7 @@ async fn r1_n1_boot_failure_raises_attention_and_runtime_control_switch_holds_n1
     h2.abort();
 }
 
-// ---- Regression test (r1-N6): update_next_at_fenced raises `revision` (and emits a
+// ---- Regression test: update_next_at_fenced raises `revision` (and emits a
 // change-feed row) when it writes `detail`, while leaving `revision` unchanged when
 // `detail` is None.
 #[tokio::test]
@@ -5047,7 +5047,7 @@ async fn unknown_parent_ref_child_waits_without_backoff_and_confirms_on_parent_c
     assert_eq!(child.state, EffectState::Confirmed, "child must confirm right after its parent confirms");
 }
 
-/// Round 3 item 1 (§25.5): when a parent effect ends Failed, Denied, or
+/// When a parent effect ends Failed, Denied, or
 /// Invalidated after an E13 restore, its Unknown `ReviewersRequest { pr: PrRef::Parent }`
 /// child must also be invalidated (`parent_failed`) — both on owner resolve and
 /// via `cascade_orphaned_children` — while an Unknown `PrRef::Number` child is left alone.

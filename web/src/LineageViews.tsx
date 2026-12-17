@@ -18,7 +18,7 @@ import { useClock, useHub } from "./live";
 import { newCommandId, type LineageView, type PreviewMove, type RunState } from "./runs";
 import { Modal, useToast } from "./ui";
 
-// Writable workspace lineage panel and move / restore modals (docs/fleet-v2.md §26.5, §28.4, M4-H).
+// Writable workspace lineage panel and move / restore modals.
 
 export function LineageChip({ state }: { state: LineageView["state"] }) {
   return <span className={`run-chip run-${lineageTone(state)}`}>{lineageStateLabel(state)}</span>;

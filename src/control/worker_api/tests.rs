@@ -1,5 +1,4 @@
-//! The worker transport on the control plane (docs/fleet-v2.md §10.2,
-//! §10.4–§10.8): signed requests taken once and only in their window,
+//! The worker transport on the control plane: signed requests taken once and only in their window,
 //! sessions, negotiation, the signed replies, a duplicate Rex, the
 //! register limit, events past a hole, lanes and limits, inventory
 //! deltas, freshness and blobs. T07 and T08 on the control plane's side.
@@ -130,7 +129,7 @@ fn acked(r: &ExchangeResponse) -> u64 {
     r.acks.iter().find(|a| a.stream == Stream::Principal).map_or(0, |a| a.seq)
 }
 
-/// §10.2 and T07's replay: a request is taken once, by the worker's own
+/// T07's replay: a request is taken once, by the worker's own
 /// key at its enrollment, within 5 minutes of this clock. Anything else
 /// is 401: unsigned, another key, another enrollment, the same request
 /// again, a clock 7 minutes off (said in words), a revoked worker.
@@ -179,7 +178,7 @@ fn c_clone(c: &Caller) -> Caller {
     Caller { key: c.key.clone(), worker: c.worker, enrollment: c.enrollment, control: c.control, skew_ms: c.skew_ms }
 }
 
-/// §10.4, §28.1: the minor is the overlap's top; no overlap, or another major,
+/// The minor is the overlap's top; no overlap, or another major,
 /// is 400 `unsupported_version`. Minor-0 peers negotiate minor 0 and keep
 /// working; minor-1 peers negotiate minor 1 and intersect minor-1 features.
 #[tokio::test]
@@ -224,13 +223,12 @@ async fn negotiation_takes_the_overlap_and_an_incompatible_version_is_400() {
     assert_eq!(w.features.into_iter().collect::<Vec<_>>(), ["activation.exec_gate", "inputs.v1", "results.v1"]);
 }
 
-/// §28.1, §29.4: a minor-0 worker is never sent a minor-1 command during
+/// A minor-0 worker is never sent a minor-1 command during
 /// exchange, while minor-0 commands still travel; once it registers at minor 1,
-/// the minor-1 command travels. A minor-0 worker is ineligible for roles that
-/// §28.1, V19, r1-S3, §29.4: `outbox_push` gates commands by negotiated feature
+/// the minor-1 command travels. `outbox_push` gates commands by negotiated feature
 /// (refusing unsupported ones with `OutboxError::UnsupportedFeature`), Register
 /// rewrites pending unsupported commands in place as minor-0 no-op
-/// `ReleaseOffer` rows so `ack_commands` never stalls on a hole (P4), `exchange`
+/// `ReleaseOffer` rows so `ack_commands` never stalls on a hole, `exchange`
 /// never filters, and a minor-0 worker is ineligible for roles requiring minor-1
 /// features (`missing_feature`).
 #[tokio::test]
@@ -251,7 +249,7 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
     let w0: Welcome = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(w0.header.minor, 0);
 
-    // V19 + r1-S3: outbox_push refuses ReleaseLineage for a worker without `lineages.v1`.
+    // outbox_push refuses ReleaseLineage for a worker without `lineages.v1`.
     let at = crate::time::now_ms();
     {
         let core = shared.lock();
@@ -334,7 +332,7 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
     assert_eq!(planned.waits.len(), 1);
     assert_eq!(planned.waits[0].code, ReasonCode::MissingFeature);
 
-    // 2. r1-S3: register at minor 1 with `inputs.v1` only (NO `lineages.v1`):
+    // 2. Register at minor 1 with `inputs.v1` only (NO `lineages.v1`):
     // `ReleaseLineage` is still refused because gating is by feature, not minor.
     r.minor_min = 0;
     r.minor_max = 1;
@@ -380,7 +378,7 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
         rel
     };
 
-    // 4. V19 + P4: before acking seq 2 or 3, the worker rolls back to minor 0 and re-registers.
+    // 4. Before acking seq 2 or 3, the worker rolls back to minor 0 and re-registers.
     // Register rewrites seq 2 in place as minor-0 ReleaseOffer (same cmd_seq and command_id, still pending),
     // marks it superseded = "feature" with original body queryable, and exchange sends BOTH seq 2 and seq 3.
     r.minor_max = 0;
@@ -420,7 +418,7 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
         t.put_command(w_back.header.control, &resp_back.commands[1], "accepted")
     })
     .unwrap();
-    assert_eq!(j.commands_acked(w_back.header.control).unwrap(), 3, "V19: worker acks past rewritten row and later commands");
+    assert_eq!(j.commands_acked(w_back.header.control).unwrap(), 3, "worker acks past rewritten row and later commands");
 
     // Exchange with ack_commands = 3 clears exec_outbox pending rows.
     let ex_ack = ExchangeRequest { header: w_back.header.clone(), ack_commands: 3, events: vec![], inventory: None, wait_ms: 0 };
@@ -436,7 +434,7 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
     }
 }
 
-/// §10.2 (S4): Welcome is signed over its lines and every exchange reply
+/// Welcome is signed over its lines and every exchange reply
 /// over its exact bytes, by the `exec-control` key; a changed byte fails.
 #[tokio::test]
 async fn welcome_and_every_exchange_reply_are_signed() {
@@ -459,7 +457,7 @@ async fn welcome_and_every_exchange_reply_are_signed() {
 
 /// T07's replay of an old session: a new Register makes a new session and
 /// connection; the older session's exchanges are 401, and the one it had
-/// waiting is answered at once. S4: a newer exchange of one session
+/// waiting is answered at once. A newer exchange of one session
 /// answers the one waiting, empty but for acks.
 #[tokio::test]
 async fn an_older_sessions_exchanges_are_401_and_a_newer_exchange_answers_the_waiting_one() {
@@ -474,7 +472,7 @@ async fn an_older_sessions_exchanges_are_401_and_a_newer_exchange_answers_the_wa
     tokio::time::sleep(Duration::from_millis(200)).await;
     let t = Instant::now();
     let w2 = register_http(&shared, &c, BootId(cs::new_id()), "host-mbp").await;
-    assert_eq!(waiting.await.unwrap(), StatusCode::UNAUTHORIZED, "its session is over: 401, with no command (Proto-S7)");
+    assert_eq!(waiting.await.unwrap(), StatusCode::UNAUTHORIZED, "its session is over: 401, with no command");
     assert!(t.elapsed() < Duration::from_secs(2), "answered at once, not after its wait: {:?}", t.elapsed());
     assert_eq!((w2.header.connection, w1.header.connection), (2, 1));
     assert_ne!(w2.header.session, w1.header.session);
@@ -499,7 +497,7 @@ async fn an_older_sessions_exchanges_are_401_and_a_newer_exchange_answers_the_wa
     assert!(r.commands.is_empty(), "empty but for acks");
 }
 
-/// T07's duplicate runtime (I06): a Rex two live workers say they drive
+/// T07's duplicate runtime: a Rex two live workers say they drive
 /// quarantines both (no offers: a pin waits); an owner's revoke of one
 /// makes the other active again, and its Rex its own.
 #[tokio::test]
@@ -532,7 +530,7 @@ async fn a_rex_two_workers_drive_quarantines_both_until_one_is_revoked() {
     assert!(audit.iter().filter(|a| *a == "quarantine").count() >= 2 && audit.contains(&"revoke".to_string()) && audit.contains(&"resolve".to_string()), "{audit:?}");
 }
 
-/// §10.4 and §20.1: at most 8 registers at once; the ninth gets 429 with
+/// At most 8 registers at once; the ninth gets 429 with
 /// `retry_after_ms` = 500 + 250 × min(6, refused in the last second) + 0 to
 /// 500 ms of jitter, and `retry-after` in whole seconds.
 #[tokio::test]
@@ -552,7 +550,7 @@ async fn the_ninth_register_at_once_gets_429_with_jitter() {
         let base = 500 + 250 * k.min(6);
         assert!((base..=base + 500).contains(&ms), "refusal {k}: {ms}");
         assert_eq!(headers["retry-after"], ms.div_ceil(1000).to_string().as_str());
-        assert!(headers.contains_key("x-wh-control-sig"), "signed (V14e)");
+        assert!(headers.contains_key("x-wh-control-sig"), "signed");
         jitters.insert(ms - base);
     }
     assert!(jitters.len() > 1, "jittered: {jitters:?}");
@@ -609,10 +607,10 @@ async fn events_past_a_hole_are_held_and_no_ack_crosses_it() {
     other.bytes = serde_json::to_string(&EventBody::Drained { active: vec![AttemptRef { run: RunId(cs::new_id()), n: 1 }] }).unwrap();
     other.digest = Digest::of(other.bytes.as_bytes());
     let r = go(vec![other]).await;
-    assert_eq!(acked(&r), 3 + 1 + HOLD_MAX as u64, "the place is acknowledged as stored: the worker trims it (M2-A r1)");
+    assert_eq!(acked(&r), 3 + 1 + HOLD_MAX as u64, "the place is acknowledged as stored: the worker trims it");
     let marker: String =
         shared.lock().store.conn().query_row("SELECT disposition FROM exec_events WHERE principal = ?1 AND stream = 'principal!conflict'", [&principal], |r| r.get(0)).unwrap();
-    assert_eq!(marker, "conflict", "stored conflict (§10.5)");
+    assert_eq!(marker, "conflict", "stored conflict");
     // The stream stopped: what comes next is refused, kept with no bytes, its place acknowledged.
     let next = ev[3 + 1 + HOLD_MAX].clone();
     let r = go(vec![next.clone()]).await;
@@ -631,7 +629,7 @@ async fn events_past_a_hole_are_held_and_no_ack_crosses_it() {
     assert_eq!(committed as u64, next.seq);
 }
 
-/// §10.8: an exchange carries at most 256 events of at most 64 KiB, in a
+/// An exchange carries at most 256 events of at most 64 KiB, in a
 /// body of at most 1 MiB; more is refused before anything is taken.
 #[tokio::test]
 async fn an_exchange_over_its_limits_is_refused() {
@@ -661,7 +659,7 @@ async fn an_exchange_over_its_limits_is_refused() {
     assert_eq!(committed, None, "nothing taken");
 }
 
-/// §10.8: a reply's commands go in lane order, control first, each lane by
+/// A reply's commands go in lane order, control first, each lane by
 /// `cmd_seq`; every control command goes, the rest while they fit.
 #[test]
 fn commands_go_control_first_and_never_left_out_for_room() {
@@ -694,7 +692,7 @@ fn commands_go_control_first_and_never_left_out_for_room() {
     assert!(run.windows(2).all(|w| w[0] < w[1]) && run[0] == 1, "each lane by cmd_seq");
 }
 
-/// §10.4 step 4: a delta on the control plane's last revision is taken; one
+/// A delta on the control plane's last revision is taken; one
 /// on another base asks for a snapshot; the snapshot is taken.
 #[tokio::test]
 async fn an_inventory_delta_on_another_base_asks_for_a_snapshot() {
@@ -734,8 +732,8 @@ pub(crate) fn pinned(shared: &Shared, worker: WorkerId) -> AttemptRef {
     AttemptRef { run: acc.run, n: 1 }
 }
 
-/// §10.8's freshness: a worker quiet for `stale_after` has its live
-/// attempts `unreachable` (they keep their phase, D2); its next exchange
+/// Freshness: a worker quiet for `stale_after` has its live
+/// attempts `unreachable` (they keep their phase); its next exchange
 /// makes them current.
 #[tokio::test]
 async fn a_quiet_workers_attempts_are_unreachable_until_it_exchanges() {
@@ -758,7 +756,7 @@ async fn a_quiet_workers_attempts_are_unreachable_until_it_exchanges() {
     assert!(matches!(obs(), crate::execution::state::Observation::Current { .. }), "{:?}", obs());
 }
 
-/// §10.1's blobs: GET only an input its attempt's Prepare named, to its
+/// Blobs: GET only an input its attempt's Prepare named, to its
 /// own worker; PUT only bytes that hash to the digest, for its own attempt.
 #[tokio::test]
 async fn blobs_are_only_what_its_prepare_named() {
@@ -810,7 +808,7 @@ async fn the_tailnet_listener_takes_a_worker_without_a_login_but_checks_its_host
     assert_eq!(tailnet.oneshot(owner).await.unwrap().status(), StatusCode::FORBIDDEN, "the owner's routes still need the owner");
 }
 
-/// r2-SF1 (probes Q3, Q4): when Register supersedes a pending `Prepare`
+/// When Register supersedes a pending `Prepare`
 /// (with `checkpoint`) because `checkpoints.v1` was lost, the rewritten
 /// `ReleaseOffer` names `p.offer` (not nil) so the worker releases its
 /// reservation and sends `Declined`, ending the attempt (A3) and requeuing the
@@ -913,7 +911,7 @@ async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_req
 
     // Superseded Prepare carries the REAL offer; superseded ReleaseLineage carries nil.
     let Command::ReleaseOffer(ro_prep) = &prep_cmd.body else { panic!("expected ReleaseOffer for Prepare, got {:?}", prep_cmd.body) };
-    assert_eq!(ro_prep.offer, offer, "r2-SF1: superseded Prepare must name its real offer");
+    assert_eq!(ro_prep.offer, offer, "superseded Prepare must name its real offer");
     assert_eq!(ro_prep.attempt, me);
     let Command::ReleaseOffer(ro_rel) = &rel_cmd.body else { panic!("expected ReleaseOffer for ReleaseLineage, got {:?}", rel_cmd.body) };
     assert_eq!(ro_rel.offer, crate::execution::ids::OfferId(crate::execution::ids::Id128::from_bytes([0; 16])), "command with no offer still uses nil");
@@ -942,7 +940,7 @@ async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_req
     assert_eq!(run.requeues, 1);
 }
 
-/// r2-nits: `principal_features` fallback filters by the control plane's
+/// `principal_features` fallback filters by the control plane's
 /// `FEATURES`, and `worker_api::register` keeps `features` when `capabilities`
 /// is `None` (just as `capabilities` is kept), without superseding pending rows.
 #[tokio::test]

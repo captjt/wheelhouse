@@ -1,4 +1,4 @@
-//! Remote bindings on the control plane (docs/fleet-v2.md §7.3, §10.7, B6).
+//! Remote bindings on the control plane.
 //!
 //! A binding on a remote worker never enters `core.agents.by_block`: its
 //! pane is on another Mac, and its block ID means nothing in this hub's
@@ -10,7 +10,7 @@
 //!   holds across a restart.
 //! - [`Bindings`]: what its worker's events said lately (the agent's
 //!   session, working or between turns, its last turn), for the web's and
-//!   the CLI's run views (M2-E phase 2 reads it). In memory, per boot.
+//!   the CLI's run views. In memory, per boot.
 //! - [`hook`]: a remote `Hook` event, applied in the exchange's commit. It
 //!   writes the entries `agents::hook` would for a local pane: the claim
 //!   with the agent's session, a prompt's note, a turn.
@@ -55,7 +55,7 @@ pub struct Agent {
 /// What a message to or from a remote agent names as its pane: its
 /// binding, never its block, which another Mac's Rex may also use. This
 /// hub's own delivery never finds such a pane in its mirror, so nothing it
-/// types can reach a local pane by mistake; a binding's delivery (M2-D)
+/// types can reach a local pane by mistake; a binding's delivery
 /// reads the binding back with [`binding_of_key`].
 pub fn message_key(binding: BindingId) -> String {
     format!("binding:{}", binding.hex())
@@ -122,7 +122,7 @@ pub fn agent_of(c: &Connection, a: AttemptRef) -> Result<Option<Agent>> {
     }
 }
 
-// ---- what the worker's events said lately (B6) ---------------------------------------
+// ---- what the worker's events said lately --------------------------------------------
 
 /// One remote binding as its worker's events left it.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -166,8 +166,8 @@ const PROMPT_RECORD_MAX: usize = 256;
 const PROMPT_TIME_MAX: usize = 64;
 const PROMPT_WORDS_MAX: usize = 4096;
 
-/// Verify a worker-reported permission prompt before the hub ever displays it
-/// (r1-S2): plain characters only, bounded lengths, permission kind, and exact
+/// Verify a worker-reported permission prompt before the hub ever displays
+/// it: plain characters only, bounded lengths, permission kind, and exact
 /// digest match (`approve::prompt_digest`) over `(record, updated_at, words)`.
 fn valid_prompt(mut p: PromptSeen) -> Option<PromptSeen> {
     if p.kind != "permission" {
@@ -204,7 +204,7 @@ fn valid_prompt(mut p: PromptSeen) -> Option<PromptSeen> {
 pub struct InventoryLive {
     /// Dockets whose waiting permission prompt (or blocked state) appeared, changed or cleared.
     pub prompt_dockets: Vec<String>,
-    /// Dockets whose live state changed (r1-S5: scoped `live` event).
+    /// Dockets whose live state changed (for a docket-scoped `live` event).
     pub state_dockets: Vec<String>,
 }
 
@@ -343,7 +343,7 @@ impl Bindings {
     }
 }
 
-// ---- hooks (§10.7 step 3) --------------------------------------------------------------
+// ---- hooks -----------------------------------------------------------------------------
 
 /// The most of a hook's text that's kept from one event: a prompt, or a
 /// turn's last message. The worker cuts them too, to fit an event (64 KiB).
@@ -351,8 +351,8 @@ pub const HOOK_TEXT_MAX: usize = 16 * 1024;
 
 /// A remote `Hook` event on attempt `a`'s stream, applied in the exchange's
 /// commit: the entries `agents::hook` writes for a local pane, keyed by the
-/// binding (B6). `SessionStart` claims the session the first time (a later,
-/// different one is the worker's to end, B3: its `Ended` comes next);
+/// binding. `SessionStart` claims the session the first time (a later,
+/// different one is the worker's to end: its `Ended` comes next);
 /// `UserPromptSubmit` notes the prompt (the run's own first prompt is on the
 /// record already, A11); `Stop` writes the turn. Nothing for an attempt
 /// that ended, or a docket this hub can't write now. Returns the entry it
@@ -470,8 +470,8 @@ enum DeliveryMatch {
     AlreadyNoted,
 }
 
-/// Match `prompt` against a recent Wheelhouse delivery for this binding
-/// (r1-N1, r1-N2): trims both ends, uses one digest, bounds matches to the
+/// Match `prompt` against a recent Wheelhouse delivery for this binding:
+/// trims both ends, uses one digest, bounds matches to the
 /// delivery's time window, and updates `exec_deliveries.noted` inside the
 /// transaction so both arrival orders note it once and survive rollbacks.
 fn match_delivery(c: &Connection, b: BindingId, generation: u32, prompt: &str) -> Result<DeliveryMatch> {
@@ -524,7 +524,7 @@ fn claim(tx: &mut Tx<'_>, s: &mut Signer<'_>, agent: &mut Agent, session: &str, 
 
 /// One entry of a remote hook's, as `agents::hook` writes it, plus
 /// `reported_by`: it rests on the worker's report, so it's marked said,
-/// never witnessed, whatever its actor (M2-C r1, S2).
+/// never witnessed, whatever its actor.
 fn put(tx: &mut Tx<'_>, s: &mut Signer<'_>, agent: &Agent, kind: &str, who: &Who, body: Option<String>, mut data: Value) -> Result<String> {
     data["reported_by"] = json!({ "worker": agent.worker, "label": agent.worker_label });
     let st = s.sign(tx, &agent.docket, kind, who, body, data, Vec::new())?;

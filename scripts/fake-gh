@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A made-up GitHub CLI, for tests (docs/fleet-v2.md §15.4): answers the `gh`
+"""A made-up GitHub CLI, for tests: answers the `gh`
 calls Build, Review and the publisher make from files in $WH_FAKE_GH, and
 records every write in writes.jsonl instead of touching GitHub.
 

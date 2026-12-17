@@ -13,7 +13,7 @@ import {
 } from "./runs";
 
 // The owner API from the browser, and the one book every view of runs,
-// workers and pools reads through (docs/fleet-v2.md §9, §21.8): a snapshot
+// workers and pools reads through: a snapshot
 // page by page, then changes from its cursor, driven by `changes` hints
 // (or M1 `run` events until the server sends hints).
 
@@ -118,7 +118,7 @@ export function useRun(id: string | null): { run: RunState | undefined; seq: num
   return { run, seq, resyncing: runBook.resyncing, error };
 }
 
-/** Workers from the change feed, refreshed every 10 s while open (§21.1, §21.8). */
+/** Workers from the change feed, refreshed every 10 s while open. */
 export function useWorkers(): { workers: WorkerView[] | undefined; resyncing: boolean; error: string | null; reload: () => void } {
   useBook();
   const [error, setError] = useState<string | null>(null);
@@ -136,7 +136,7 @@ export function useWorkers(): { workers: WorkerView[] | undefined; resyncing: bo
   return { workers: runBook.workers(), resyncing: runBook.resyncing, error, reload };
 }
 
-/** Pools from the change feed, refreshed every 10 s while open (§21.8). */
+/** Pools from the change feed, refreshed every 10 s while open. */
 export function usePools(): { pools: PoolView[] | undefined; resyncing: boolean; error: string | null; reload: () => void } {
   useBook();
   const [error, setError] = useState<string | null>(null);

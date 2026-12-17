@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Wheelhouse
 
-// Run milestones in the Activity (docs/fleet-v2.md §6.5): one short line
+// Run milestones in the Activity: one short line
 // each, as the hub's `wh show` and the web app say them.
 
 @Test func runMilestonesReadAsOneShortLine() throws {
@@ -25,7 +25,7 @@ import Testing
     #expect(runLine(JSON(any: ["what": "blocked"])) == nil)
 }
 
-// E5 (review r1): a run milestone's line in a docket's Activity is named by
+// A run milestone's line in a docket's Activity is named by
 // its run's alias, from the page's entries: the row, as DocketView makes it.
 @Test func aRunMilestoneInTheActivityIsNamedByItsRunsAlias() throws {
     let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../tests/fixtures/execution/v1/record.json").standardized

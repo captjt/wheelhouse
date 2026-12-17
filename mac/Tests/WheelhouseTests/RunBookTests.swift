@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Wheelhouse
 
-// RunBook on the change feed (docs/fleet-v2.md §21.8, §29 M3-H):
+// RunBook on the change feed:
 // snapshot -> changes by cursor, 410 resnapshot, repeated-change no-op,
 // unknown event type -> everything, `changes` hint, and command flows.
 
@@ -284,7 +284,7 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
 }
 
 @Test @MainActor func changesHintAndUnknownEventsInStoreReach() {
-    // M3-D line 6 & brief item 2: changes hint does not trigger .everything,
+    // A changes hint does not trigger .everything,
     // while unknown event types still return .everything.
     let hint = JSON(any: ["type": "changes", "seq": 1348])
     #expect(Store.reach(hint) == .dockets([]))
@@ -524,7 +524,7 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
     #expect(book.worker(mbp.worker) == nil)
 }
 
-// MARK: - Round 1 review regressions
+// MARK: - Regressions
 
 @Test @MainActor func runBookResetDuringInFlightPollDropsStaleResultAndResnapshots() async throws {
     let feed = try loadFeedFixture()

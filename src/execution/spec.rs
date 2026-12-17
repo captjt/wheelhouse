@@ -1,4 +1,4 @@
-//! The run spec and request (docs/fleet-v2.md §3.2), and run tokens (§3.12).
+//! The run spec and request, and run tokens.
 //! Normalization from a `RawRunSpec` to a `RunSpec` lives in
 //! `src/control/normalize.rs`: it reads the filesystem and other modules' rules.
 
@@ -208,7 +208,7 @@ pub enum Placement {
     },
     /// A legacy basic Rex host (`rex:<label>`): no worker, no activation,
     /// the brief goes in the prompt (`start::prompt_elsewhere`). Herdr hosts
-    /// aren't a placement: they stay on the legacy path (§7.2).
+    /// aren't a placement: they stay on the legacy path.
     Basic { host: String },
 }
 
@@ -225,7 +225,7 @@ pub enum Priority {
     Background,
 }
 
-// ---- Run tokens (§3.12) ------------------------------------------------------
+// ---- Run tokens ---------------------------------------------------------------
 
 /// What a run token lets a managed agent's `wh` do. Never: approve or deny a
 /// prompt, change Settings, pass a pen, start, cancel or publish.
@@ -262,15 +262,15 @@ pub enum AgentGrant {
 /// base64url (32 random bytes). Only its SHA-256 is kept (`exec_tokens.hash`).
 pub const RUN_TOKEN_PREFIX: &str = "whrun1_";
 
-// ---- Results (§26.6, M4) -----------------------------------------------------
+// ---- Results (M4) -------------------------------------------------------------
 
-/// What files and marker a role hands back (`exec_runs.policy.results`, §26.6).
+/// What files and marker a role hands back (`exec_runs.policy.results`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResultSpec {
     pub name: String,       // `draft`, `verified`, `plan`, `built`, `verdict`, `replies`
     pub files: Vec<String>, // workspace-relative, checked locally as InputRef names are
     pub marker: Marker,
-    pub required: bool, // the role is `completed` only with it (§27.3)
+    pub required: bool, // the role is `completed` only with it
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bundle: bool, // also cut a ReturnBundle of base..HEAD (Build)
 }

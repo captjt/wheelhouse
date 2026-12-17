@@ -794,7 +794,7 @@ async fn end_round(shared: &Shared, t: &mut Task) {
 }
 
 /// Push the approved round, then post its replies on M1's legacy path
-/// (renamed `legacy_push` for §25.2's GitHub-write grep rule).
+/// (renamed `legacy_push` for the publisher tests' GitHub-write grep rule).
 pub async fn legacy_push(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<Option<Attention>> {
     let w = wt(t);
     let branch = t.branch.clone().unwrap_or_default();

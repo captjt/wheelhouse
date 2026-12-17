@@ -144,7 +144,7 @@ export type FleetAttentionTarget = {
   runAlias?: string;
 };
 
-/** Extract the run or worker route for M3-F's fleet and quarantined-worker attention items (§24.2). */
+/** Extract the run or worker route for the fleet and quarantined-worker attention items. */
 export function fleetAttentionTarget(a: Pick<Attention, "kind" | "worker" | "subject" | "actions" | "text">): FleetAttentionTarget | null {
   if (a.kind !== "worker" && a.kind !== "fleet") return null;
   const workerId = a.worker || (a.subject?.startsWith("worker:") ? a.subject.slice("worker:".length) : null);
@@ -171,7 +171,7 @@ export function fleetAttentionTarget(a: Pick<Attention, "kind" | "worker" | "sub
   };
 }
 
-/** Route for an M4 effect or lineage attention item (M4-G `evidence::attention`). */
+/** Route for an M4 effect or lineage attention item (`evidence::attention`). */
 export function m4AttentionTarget(a: Pick<Attention, "kind" | "docket" | "effect" | "alert" | "lineage">): { href: string; primaryLabel: string } | null {
   if (a.kind === "effect") {
     if (a.effect) {

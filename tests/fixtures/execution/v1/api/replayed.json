@@ -1,5 +1,5 @@
 {
-  "about": "M1. The same request ID twice returns the first response byte for byte; another intent under it is a conflict. Proves T04 and I05.",
+  "about": "M1. The same request ID twice returns the first response byte for byte; another intent under it is a conflict.",
   "first": {
     "request": {
       "v": 1,

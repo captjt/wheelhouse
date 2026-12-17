@@ -1,6 +1,5 @@
-//! Round 4's regression tests on two hubs (step 2 of
-//! spec/review-m2-a-r1.md, after M1-D1's merge): each fails at `8a56c94`,
-//! the merge.
+//! Round 4's regression tests on two hubs (after M1's dispatch merged):
+//! each fails at `8a56c94`, the merge.
 
 use super::tests::*;
 use super::*;
@@ -40,7 +39,7 @@ fn cancel(a: &Plane, run: RunId) {
     .unwrap();
 }
 
-/// Proto-S4 and V12: a remote run's end takes the embedded path's status
+/// A remote run's end takes the embedded path's status
 /// rule. Its docket isn't closed while another run on it hasn't ended (one
 /// queued here); with none left, it's set done.
 #[tokio::test]
@@ -60,15 +59,15 @@ async fn r4_proto_s4_a_remote_end_leaves_a_docket_open_while_another_run_is_live
     b.quit(&block);
     until_phase(&b, &a, run, 1, AttemptPhase::Ended).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_ne!(status(&a, &docket), "done", "a run on it is live (V12)");
+    assert_ne!(status(&a, &docket), "done", "a run on it is live");
     // The second ends too: nothing live, but closing it is the owner's or
-    // the next release's, never the queue's (V12).
+    // the next release's, never the queue's.
     cancel(&a, second);
     b.until("the second ended", || a.run(second).status == crate::execution::state::RunStatus::Ended).await;
     assert_ne!(status(&a, &docket), "done");
 }
 
-/// Proto-S4: a remote cancel's end (A21, its process gone) sets the docket
+/// A remote cancel's end (A21, its process gone) sets the docket
 /// done when it was the last agent and no run is live, as the embedded
 /// path's A19t does for a canceled run.
 #[tokio::test]
@@ -85,7 +84,7 @@ async fn r4_proto_s4_a_remote_cancel_sets_its_docket_done_as_an_embedded_one_doe
     b.until("its docket is done", || status(&a, &docket) == "done").await;
 }
 
-/// V13a for a remote attempt: a cancel is a standing order on its worker
+/// For a remote attempt, a cancel is a standing order on its worker
 /// too. Its closes fail; then the worker forgets what a restart forgets
 /// (its memory of closes to try again): its journal's fence, which keeps
 /// `close_pane`, still has the pane closed again once closes work, and the

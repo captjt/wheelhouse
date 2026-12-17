@@ -1,4 +1,4 @@
-//! Compaction (docs/fleet-v2.md §21.5, §21.6): the change feed's floor,
+//! Compaction: the change feed's floor,
 //! and the event store's tombstones and stream floors. Hourly, in batches
 //! of 5,000 rows, each in its own transaction under the hub lock.
 //!
@@ -13,16 +13,16 @@
 //!   `event_id`, `disposition`, `reason` and `entry` (a tombstone), so a
 //!   resend is still a duplicate or a conflict, as before. After
 //!   `execution.events_drop`, those rows go, and so do an archived
-//!   enrollment's (V14c); each stream's `exec_cursors.floor` says how far.
+//!   enrollment's; each stream's `exec_cursors.floor` says how far.
 //!   A resend at or below it is acknowledged and admits nothing
 //!   (`below_floor`, admission's check, which counts them).
-//! - A held attempt (V8: Ended by mark-lost or a supersede, and still
+//! - A held attempt (Ended by mark-lost or a supersede, and still
 //!   charged) keeps its events whole until it's released: its stop proof
 //!   may still come.
 //! - A live stream a conflict stopped keeps its marker
 //!   (`<stream>!conflict`), as a tombstone, so it stays stopped.
 //!
-//! M3-F supervises `run` in `serve`.
+//! `serve` supervises `run`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -33,13 +33,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::changes::META_CHANGES_FLOOR;
 use crate::hub::Shared;
 
-/// The newest change rows always kept (§21.5).
+/// The newest change rows always kept.
 pub const KEEP_NEWEST: u64 = 100_000;
 
-/// Rows per transaction (§21.5, §21.6).
+/// Rows per transaction.
 pub const BATCH: u64 = 5_000;
 
-/// Event bytes per transaction, beside its rows (M3-D r1): 2 MiB.
+/// Event bytes per transaction, beside its rows: 2 MiB.
 pub const BATCH_BYTES: u64 = 2 << 20;
 
 /// How often compaction runs.
@@ -48,7 +48,7 @@ const EVERY: Duration = Duration::from_secs(3600);
 /// The first pass waits this long after the hub starts, out of boot's way.
 const FIRST_AFTER: Duration = Duration::from_secs(60);
 
-/// How long each kind is kept, in milliseconds (§18.13).
+/// How long each kind is kept, in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Keep {
     pub changes_ms: u64,
@@ -75,7 +75,7 @@ pub struct Pass {
     pub dropped: u64,
 }
 
-/// Every hour for as long as the hub runs: supervised in `serve` (M3-F).
+/// Every hour for as long as the hub runs: supervised in `serve`.
 pub async fn run(shared: Shared) {
     tokio::time::sleep(FIRST_AFTER).await;
     let mut t = tokio::time::interval(EVERY);
@@ -97,7 +97,7 @@ pub async fn run(shared: Shared) {
 }
 
 /// Compaction's hourly line, with the resends acknowledged at or below a
-/// floor since the last one (§21.6's `stale` count); none for an hour with
+/// floor since the last one (the `stale` count); none for an hour with
 /// nothing to say.
 pub fn summary(p: &Pass, resends: u64) -> Option<String> {
     if *p == Pass::default() && resends == 0 {
@@ -109,7 +109,7 @@ pub fn summary(p: &Pass, resends: u64) -> Option<String> {
     ))
 }
 
-/// Compaction's index (M3-D r1): Ended attempts by when they ended, for
+/// Compaction's index: Ended attempts by when they ended, for
 /// finding those past a cut. Partial, so no query of another phase reads
 /// it (the attention list keeps `exec_attempts_active`). Made at every
 /// open, right after `migrate_m3`, which may rebuild `exec_attempts`
@@ -160,7 +160,7 @@ fn before(now: &str, ms: u64) -> Option<String> {
     crate::time::from_unix_ms((t.unix_timestamp_nanos() / 1_000_000) as i64 - i64::try_from(ms).unwrap_or(i64::MAX / 2))
 }
 
-// ---- the change feed (§21.5) --------------------------------------------------------------
+// ---- the change feed ----------------------------------------------------------------------
 
 /// The feed's floor: meta `exec.changes_floor`, 0 when nothing was compacted.
 pub fn changes_floor(c: &Connection) -> Result<u64> {
@@ -170,7 +170,7 @@ pub fn changes_floor(c: &Connection) -> Result<u64> {
 
 /// One batch of the feed's compaction: at most `batch` of the oldest
 /// change rows, each older than `keep_ms` and outside the newest
-/// `keep_newest` (at least one: the feed is never emptied, M3-D r1),
+/// `keep_newest` (at least one: the feed is never emptied),
 /// deleted as a prefix by `seq`; then the floor raised to the lowest kept
 /// `seq` − 1. How many it deleted.
 pub fn changes_batch(c: &Connection, now: &str, keep_ms: u64, keep_newest: u64, batch: u64) -> Result<u64> {
@@ -189,7 +189,7 @@ pub fn changes_batch(c: &Connection, now: &str, keep_ms: u64, keep_newest: u64, 
     // it, which can be older than the row (an observation's flip keeps the
     // attempt's `updated_at`). Such a row may go sooner than 7 days after
     // it was written, which is never a silent hole, at worst an earlier
-    // 410 for a client whose cursor is that old (M3-D r1, N3).
+    // 410 for a client whose cursor is that old.
     let young: Option<i64> = c.query_row("SELECT seq FROM exec_changes WHERE at >= ?1 ORDER BY seq LIMIT 1", [&cut], |r| r.get(0)).optional()?;
     let upto = young.map_or(newest_kept, |y| y.min(newest_kept)) - 1;
     let end: i64 = c
@@ -207,7 +207,7 @@ pub fn changes_batch(c: &Connection, now: &str, keep_ms: u64, keep_newest: u64, 
     Ok(n)
 }
 
-// ---- the event store (§21.6) --------------------------------------------------------------
+// ---- the event store ----------------------------------------------------------------------
 
 /// What one batch of the event store's compaction did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -219,11 +219,11 @@ pub struct Events {
 /// Resends acknowledged at or below a floor since the hub started.
 static BELOW_FLOOR: AtomicU64 = AtomicU64::new(0);
 
-/// Admission's check (§21.6, a line in `admit::batch`): a resend at `seq`
+/// Admission's check (a line in `admit::batch`): a resend at `seq`
 /// on a stream at or below the floor compaction left, whose row is gone.
 /// It's acknowledged (the cursor answered again), admitted nowhere,
 /// counted `stale` (here: `below_floor_seen`) and logged `below_floor`.
-#[allow(dead_code)] // `admit::batch` calls it (M3-B's line).
+#[allow(dead_code)] // `admit::batch` calls it.
 pub fn below_floor(c: &Connection, principal: &str, stream: &str, seq: u64) -> Result<bool> {
     let below = stream_floor(c, principal, stream)?;
     let below = below > 0 && seq <= below;
@@ -234,7 +234,7 @@ pub fn below_floor(c: &Connection, principal: &str, stream: &str, seq: u64) -> R
 }
 
 /// How many resends `below_floor` found since the hub started: compaction's
-/// hourly line says each hour's, and `wh doctor` (M3-F) may show it.
+/// hourly line says each hour's, and `wh doctor` may show it.
 pub fn below_floor_seen() -> u64 {
     BELOW_FLOOR.load(Ordering::Relaxed)
 }
@@ -245,7 +245,7 @@ pub fn stream_floor(c: &Connection, principal: &str, stream: &str) -> Result<u64
     Ok(floor.unwrap_or(0).max(0) as u64)
 }
 
-/// What a batch may still touch: rows, and the bytes they carry (M3-D r1).
+/// What a batch may still touch: rows, and the bytes they carry.
 struct Budget {
     rows: u64,
     bytes: u64,
@@ -365,7 +365,7 @@ fn ended_attempts(c: &Connection, cut: &str, tombstones: bool) -> Result<Vec<(St
     Ok(out)
 }
 
-/// Every principal with a principal stream, live or archived (V14c).
+/// Every principal with a principal stream, live or archived.
 fn principals(c: &Connection) -> Result<Vec<String>> {
     let mut st = c.prepare("SELECT principal FROM exec_cursors WHERE stream = 'principal' ORDER BY principal")?;
     let out = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;

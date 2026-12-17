@@ -1,4 +1,4 @@
-//! Workspaces and code (docs/fleet-v2.md §3.8), and Build checkpoints (§26.5).
+//! Workspaces and code, and Build checkpoints.
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -16,7 +16,7 @@ use super::ids::{AttemptRef, Digest, GitOid, WorkerId};
 #[serde(transparent)]
 pub struct WorkspaceKey(pub String);
 
-/// [Yard 7] How code reaches a worker. Chosen by policy, never by the caller.
+/// How code reaches a worker. Chosen by policy, never by the caller.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CodeSource {
@@ -29,13 +29,13 @@ pub enum CodeSource {
         digest: Digest,
         bytes: u64,
         refs: BTreeMap<String, GitOid>,
-        /// (M4, M4r1-S3) The prerequisite of a thin bundle; none: a full one.
+        /// (M4) The prerequisite of a thin bundle; none: a full one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<GitOid>,
     },
 }
 
-/// [Yard 7] Commits a worker hands back. The control plane's publisher pushes them;
+/// Commits a worker hands back. The control plane's publisher pushes them;
 /// no worker holds provider (GitHub) credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReturnBundle {
@@ -45,7 +45,7 @@ pub struct ReturnBundle {
     pub refs: BTreeMap<String, GitOid>, // `refs/heads/wh/D-40` → tip
 }
 
-// ---- Checkpoints (§26.5, M4) --------------------------------------------------
+// ---- Checkpoints (M4) -----------------------------------------------------------
 
 pub const CHECKPOINT_VERSION: u32 = 1;
 
@@ -58,10 +58,10 @@ pub struct Checkpoint {
     pub repo: String,
     pub base: GitOid,         // the Build's base: the bundle's prerequisite
     pub tip: GitOid,          // HEAD at the cut
-    pub bundle: ReturnBundle, // §3.8: a thin bundle of base..tip, refs `refs/heads/wh/<docket>` → tip
+    pub bundle: ReturnBundle, // a thin bundle of base..tip, refs `refs/heads/wh/<docket>` → tip
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirty: Vec<FileChange>, // what differs from `tip` in the worktree, in path order
-    /// One tar of every `Write`'s bytes, by path (M4r1-S2): one blob per checkpoint, not one per file.
+    /// One tar of every `Write`'s bytes, by path: one blob per checkpoint, not one per file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Digest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -76,7 +76,7 @@ pub struct Checkpoint {
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum FileChange {
     /// mode: 0o100644, 0o100755 or 0o120000 (a symlink: its target is the content).
-    /// `untracked`: a file git doesn't track and doesn't ignore (M4r1-S5): carried, so nothing is lost without consent.
+    /// `untracked`: a file git doesn't track and doesn't ignore: carried, so nothing is lost without consent.
     Write {
         path: String,
         mode: u32,
@@ -109,10 +109,10 @@ pub enum ExcludeWhy {
     UnsafePath,
 }
 
-/// §26.5's tree digest domain line (`wh-tree/v1\n`).
+/// The tree digest's domain line (`wh-tree/v1\n`).
 pub const TREE_DOMAIN: &str = "wh-tree/v1\n";
 
-/// Compute §26.5's tree digest over `(mode, content_digest, path)` entries,
+/// Compute a checkpoint's tree digest over `(mode, content_digest, path)` entries,
 /// sorted in byte order of `path`.
 pub fn tree_digest<'a>(entries: impl IntoIterator<Item = (u32, &'a Digest, &'a str)>) -> Digest {
     let mut rows: Vec<(u32, &Digest, &str)> = entries.into_iter().collect();
@@ -126,7 +126,7 @@ pub fn tree_digest<'a>(entries: impl IntoIterator<Item = (u32, &'a Digest, &'a s
     Digest::parse(&format!("sha256:{}", super::ids::hex(&h.finalize()))).expect("sha256 hex")
 }
 
-/// Split a path for POSIX ustar into `(prefix, name)` (§26.5, r2-N7, r1):
+/// Split a path for POSIX ustar into `(prefix, name)`:
 /// `name` up to 100 bytes; else split at the leftmost `/` that fits into
 /// `prefix` (up to 155) and `name` (up to 100), as Python's `tarfile` does.
 /// None when it cannot fit (excluded as `oversized`).
@@ -148,8 +148,8 @@ pub fn ustar_split(path: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Pack `(path, mode, bytes)` entries into §26.5's reproducible POSIX ustar
-/// tar (r2-N7): sorted by path bytes, regular file entries (`0`), mode
+/// Pack `(path, mode, bytes)` entries into a reproducible POSIX ustar
+/// tar: sorted by path bytes, regular file entries (`0`), mode
 /// `mode & 0o7777`, uid/gid/mtime/devmajor/devminor 0, `ustar\0` + `00`,
 /// padded to 512 bytes per entry, ending with two zero blocks.
 pub fn pack_ustar<'a>(entries: impl IntoIterator<Item = (&'a str, u32, &'a [u8])>) -> Result<Vec<u8>, String> {

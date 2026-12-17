@@ -1,8 +1,7 @@
-//! M3's owner routes (§23.1, §23.2, §28.4): workers in full from
+//! M3's owner routes: workers in full from
 //! `control::views`, the same objects the feed serves; a run's
 //! allocations; the list's project, worker and queued filters; a worker
-//! command's answer; a mark-lost on a revoked worker letting go at once
-//! (M3r1-S7).
+//! command's answer; a mark-lost on a revoked worker letting go at once.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -34,13 +33,13 @@ async fn get(shared: &Shared, uri: &str) -> (StatusCode, Value) {
     call(shared, "GET", uri, Value::Null).await
 }
 
-/// §23.2's `WorkerView`, every field present.
+/// `WorkerView`, every field present.
 const WORKER_FIELDS: [&str; 18] = [
     "worker", "label", "kind", "state", "enrollment", "revision", "observation", "capacity", "charged", "slots", "capabilities", "grant", "pools", "runtimes", "link", "attempts",
     "quarantine_reason", "last_seen_at",
 ];
 
-/// §23.2: `GET /api/v1/workers` and `…/{worker}` serve the complete
+/// `GET /api/v1/workers` and `…/{worker}` serve the complete
 /// `WorkerView`, every field present (null when unknown), built by
 /// `control::views` as the feed's worker object is: the two are the same.
 /// One worker adds `live`, its attempts as `wh run show` shows them.
@@ -86,7 +85,7 @@ async fn workers_are_served_in_full_as_the_feed_serves_them() {
     assert_eq!((st.as_u16(), v["error"]["code"].as_str()), (404, Some("not_found")));
 }
 
-/// §23.1: `GET /api/v1/runs/{run}` adds the run's `placement` (`Explanation`)
+/// `GET /api/v1/runs/{run}` adds the run's `placement` (`Explanation`)
 /// and `allocations`, what each attempt holds; a command's 200 carries the
 /// run object as before.
 #[tokio::test]
@@ -103,7 +102,7 @@ async fn a_run_shows_its_allocations() {
     assert_eq!((v["project"].as_str(), v["priority"].as_str()), (Some("folder:/Users/you/git/api"), Some("interactive")), "RunState's M3 fields");
 }
 
-/// §23.1, §24.1, §28.4: `control::placement::routes()` is mounted in
+/// `control::placement::routes()` is mounted in
 /// `server::router`, and `GET /api/v1/runs/{run}` carries the same live
 /// `Explanation` as `GET /api/v1/runs/{run}/placement`.
 #[tokio::test]
@@ -151,7 +150,7 @@ async fn placement_routes_are_mounted_and_match_the_runs_placement_field() {
     assert_eq!(t["default"], json!({ "kind": "worker", "worker": worker().hex() }), "{t}");
 }
 
-/// §23.1's `wh run ls --project P --worker W --status queued`: the list
+/// `wh run ls --project P --worker W --status queued`: the list
 /// filters by the project key (`owner/name` for a repo's), by the worker
 /// its current attempt is on (ID or label), and to the queued runs.
 #[tokio::test]
@@ -182,7 +181,7 @@ async fn the_list_filters_by_project_worker_and_queued() {
     assert_eq!(st.as_u16(), 400);
 }
 
-/// §28.4: a worker command answers the worker's full view, as the GET does.
+/// A worker command answers the worker's full view, as the GET does.
 #[tokio::test]
 async fn a_worker_command_answers_its_full_view() {
     let shared = crate::control::worker_api::tests::hub();
@@ -251,11 +250,11 @@ fn remote_running(shared: &Shared, w: WorkerId) -> AttemptRef {
     a
 }
 
-/// M3r1-S7 (§18.7, §23.5): revoking a worker leaves its running attempt
+/// Revoking a worker leaves its running attempt
 /// Unknown (A22); `wh run mark-lost` then ends it lost and, the revoke
 /// being isolation proof, lets go of its slot and permits at once: not
 /// held. On a worker that isn't revoked, the same command keeps it held
-/// (V8), as before.
+/// as before.
 #[tokio::test]
 async fn a_mark_lost_on_a_revoked_worker_releases_at_once() {
     use crate::control::worker_api::tests::{Caller, hub, laptop_key};
@@ -272,7 +271,7 @@ async fn a_mark_lost_on_a_revoked_worker_releases_at_once() {
     let phase = |a: AttemptRef| cs::attempt(shared.lock().store.conn(), a).unwrap().unwrap();
     assert_eq!(phase(gone).phase, crate::execution::state::AttemptPhase::Unknown, "A22");
     let charged = |class: &str| cs::charged(shared.lock().store.conn(), class).unwrap();
-    assert_eq!((charged(&cs::slot_class(mbp.worker)), charged(&cs::permit_class("claude"))), (1, 2), "Unknown stays charged (I07)");
+    assert_eq!((charged(&cs::slot_class(mbp.worker)), charged(&cs::permit_class("claude"))), (1, 2), "Unknown stays charged");
 
     let at = "2026-12-14T08:00:00.000Z";
     shared.lock().clock = std::sync::Arc::new(crate::clock::FakeClock::at(at));
@@ -292,7 +291,7 @@ async fn a_mark_lost_on_a_revoked_worker_releases_at_once() {
     assert_eq!((v["run"]["status"].as_str(), v["run"]["outcome"].as_str()), (Some("ended"), Some("lost")));
     let a = phase(gone);
     assert!(!a.held, "released at once: its worker is revoked");
-    assert_eq!(a.updated_at, at, "release stamps Core.clock (review r1 Nit 6)");
+    assert_eq!(a.updated_at, at, "release stamps Core.clock");
     let rel_at: String = shared.lock().store.conn().query_row("SELECT updated_at FROM exec_allocations WHERE run_id = ?1 LIMIT 1", [gone.run.hex()], |r| r.get(0)).unwrap();
     assert_eq!(rel_at, at, "released allocation stamps Core.clock");
     assert!(tokio::time::timeout(std::time::Duration::from_millis(50), notified).await.is_ok(), "dispatcher woken when revoked mark_lost frees allocations");

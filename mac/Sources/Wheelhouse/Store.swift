@@ -87,7 +87,7 @@ final class Store {
     static let shared = Store()
 
     let hub = HubClient()
-    /// Fleet v2 runs, workers and pools on the change feed (§21.8).
+    /// Fleet v2 runs, workers and pools on the change feed.
     let runBook: RunBook
 
     init() {
@@ -282,7 +282,7 @@ final class Store {
             // Messages are in /api/state; a docket page shows them from there.
             return .dockets([])
         case "changes", "run":
-            // The change feed hint (§21.4) and M1 run hint: RunBook follows the feed,
+            // The change feed hint and M1 run hint: RunBook follows the feed,
             // while /api/state stays up to date via delta/ETag for attention items.
             return .dockets([])
         case "memory":
@@ -816,7 +816,7 @@ final class Store {
     func create(title: String, note: String) async -> String? {
         guard let r = await act("/api/dockets", ["title": title]), let id = r["docket"].str else { return nil }
         if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { _ = await self.note(id, note) }
-        // Made on the Studio when this Mac's worker serves one (fleet v2 §11).
+        // Made on the Studio when this Mac's worker serves one.
         if let on = r["control"].str { toast("\(id) created on \(on)") } else { toast("\(id) created") }
         return id
     }

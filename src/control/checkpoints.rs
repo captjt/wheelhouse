@@ -1,17 +1,17 @@
 //! Control-plane checkpoint admission, verification and blob GC
-//! (docs/fleet-v2.md §26.5, §29.4, M4r1-B5, M4r1-S6, r2-N4).
+//! for writable lineages.
 //!
 //! - [`take`] admits `EventBody::CheckpointReady` into `exec_checkpoints` as
 //!   `pending`.
 //! - [`verify`] runs off the hub lock: checks every blob's presence, digest
 //!   and size; fetches the bundle into the control plane's own clone and checks
 //!   `tip` descends from `base`; checks out a scratch worktree at `tip`,
-//!   applies the tar, deletions and exclusions, and recomputes §26.5's
+//!   applies the tar, deletions and exclusions, and recomputes the checkpoint's
 //!   `tree_digest`. Under the lock, marks `verified` and advances
 //!   `exec_lineages.checkpoint` only for the current generation and a creator
 //!   that is `last_writer` or has a higher `lineage_seq`.
 //! - [`pinned_blobs`] and [`gc_blobs`] ensure blob GC always preserves every
-//!   lineage's current checkpoint manifest and its referenced blobs (r1-S2).
+//!   lineage's current checkpoint manifest and its referenced blobs.
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -39,11 +39,11 @@ pub enum VerifyOutcome {
 }
 
 /// Admit `EventBody::CheckpointReady { checkpoint }` in `admit::batch`'s
-/// transaction (§26.5, §28.1). Inserts a `pending` row in `exec_checkpoints`
+/// transaction. Inserts a `pending` row in `exec_checkpoints`
 /// only when the attempt's workspace key names `:writable:<cp.lineage>`,
 /// `cp.repo` equals the lineage's repo, and `cp.generation` equals the
 /// lineage's current generation; otherwise stores the event `late` and never
-/// runs hub scratch verification for it (r1-B2).
+/// runs hub scratch verification for it.
 pub fn take(tx: &mut Tx<'_>, worker: WorkerId, attempt: AttemptRef, digest: &Digest, at: &str) -> Result<(Disposition, Option<ReasonCode>)> {
     let c = tx.conn();
     let Some(a) = cs::attempt(c, attempt)? else {
@@ -65,7 +65,7 @@ pub fn take(tx: &mut Tx<'_>, worker: WorkerId, attempt: AttemptRef, digest: &Dig
     if cp.v != CHECKPOINT_VERSION || cp.creator != attempt || cp.worker != worker {
         return Ok((Disposition::Refused, Some(ReasonCode::IdentityConflict)));
     }
-    // Tie the checkpoint to the attempt's own lineage, repo, and current generation (r1-B2).
+    // Tie the checkpoint to the attempt's own lineage, repo, and current generation.
     let Some((lin_repo, lin_gen)): Option<(String, u32)> =
         c.query_row("SELECT repo, generation FROM exec_lineages WHERE lineage = ?1", [&cp.lineage], |r| Ok((r.get(0)?, r.get(1)?))).optional()?
     else {
@@ -94,14 +94,14 @@ pub fn take(tx: &mut Tx<'_>, worker: WorkerId, attempt: AttemptRef, digest: &Dig
     Ok((Disposition::Admitted, None))
 }
 
-/// Verify a `pending` checkpoint off the hub lock (§26.5, M4r1-S6).
+/// Verify a `pending` checkpoint off the hub lock.
 pub async fn verify(shared: &Shared, digest: &Digest) -> Result<VerifyOutcome> {
     let settings = bundles::current_settings();
     verify_with(shared, &settings, digest).await
 }
 
 /// `verify` with explicit clone [`Settings`]. Large blob reads and SHA-256
-/// hashes run off the hub lock via [`Store::readers`] (r1-SF4).
+/// hashes run off the hub lock via [`Store::readers`].
 pub async fn verify_with(shared: &Shared, settings: &Settings, digest: &Digest) -> Result<VerifyOutcome> {
     // Step 1a: quick metadata check under the lock (no large reads or hashes).
     let (readers, lin_meta, mem_fallback) = {
@@ -228,7 +228,7 @@ pub async fn verify_with(shared: &Shared, settings: &Settings, digest: &Digest) 
     };
 
     // Step 4: under the lock, mark verified and conditionally move the lineage pointer
-    // (lifting a step-2 park if the home worker is online, r1-SF9).
+    // (lifting a step-2 park if the home worker is online).
     let mut core = shared.lock();
     let at = core.clock.wall();
     let workers = core.workers.clone();
@@ -294,7 +294,7 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
     let lock = bundles::clone_lock(&clone);
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    // §26.5 step 3: scratch worktree under `<WH_STATE>/checkpoints/<digest>`
+    // Step 3: scratch worktree under `<WH_STATE>/checkpoints/<digest>`
     // (cleaned up before returning). Use a unique subdir inside it if concurrent
     // verifications ever touch the same digest; in tests when `WH_STATE` isn't
     // overridden, keep it under `temp_dir` so live `~/.local/state/wheelhouse`
@@ -347,7 +347,7 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
         return Err(ReasonCode::CheckpointMismatch);
     }
 
-    // Scratch worktree at `cp.tip` to recompute tree digest (§26.5 step 3, r4-Nit: disable LFS smudge).
+    // Scratch worktree at `cp.tip` to recompute tree digest (LFS smudge disabled).
     let wt: PathBuf = tmp_dir.join("wt");
     let wt_str = wt.to_string_lossy().into_owned();
     let checkout_env = no_lfs_env(&settings.env);
@@ -377,7 +377,7 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
 
     let verified = crate::worker::checkpoint::apply_and_verify(&wt, cp, tar_bytes);
 
-    // Clean up scratch worktree and prune stale admin entries before returning (r2-Nit).
+    // Clean up scratch worktree and prune stale admin entries before returning.
     let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "remove", "-f", "-f", &wt_str]);
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "prune"]);
@@ -391,7 +391,7 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
     }
 }
 
-/// §26.5 pointer rule (M4r1-B5, r2-N4): move `exec_lineages.checkpoint` only if:
+/// The pointer rule: move `exec_lineages.checkpoint` only if:
 /// - `cp.generation == lineage.generation`, AND
 /// - `cp.creator` is `last_writer` OR its `exec_attempts.lineage_seq` is
 ///   strictly greater than the current pointer's creator's `lineage_seq` (and
@@ -450,7 +450,7 @@ fn advance_pointer(c: &Connection, cp: &Checkpoint, digest: &Digest, at: &str, h
         return Ok(false);
     }
     // Lift a step-2 park (`state = 'parked'` with `worker_id IS NOT NULL`) when
-    // the pointer moves to a verified checkpoint while its home is online (r1-SF9).
+    // the pointer moves to a verified checkpoint while its home is online.
     let lift_park =
         lin_state == "parked" && (is_last_writer || last_writer.is_none()) && lin_worker_s.as_deref().and_then(|s| WorkerId::parse(s).ok()).is_some_and(|w| home_online(c, w));
     if lift_park {
@@ -477,7 +477,7 @@ fn attempt_lineage_seq(c: &Connection, a: AttemptRef) -> Result<Option<u64>> {
 
 /// Every blob digest (bare lowercase hex) that must be kept by blob GC:
 /// - every lineage's current `exec_lineages.checkpoint` manifest and its
-///   `bundle` and `files` blobs (M4-A Round 4 / r1-S2);
+///   `bundle` and `files` blobs;
 /// - every verified/pending checkpoint of non-ended lineages;
 /// - every admitted/late `exec_results` file and bundle blob;
 /// - every `exec_receipts` blob;
@@ -556,7 +556,7 @@ pub fn pinned_blobs(c: &Connection) -> Result<BTreeSet<String>> {
 
 /// Garbage-collect unreferenced blobs older than `older_than` (RFC 3339),
 /// always preserving [`pinned_blobs`] (including every lineage's current
-/// checkpoint manifest, r1-S2) and any blob referenced by record entries.
+/// checkpoint manifest) and any blob referenced by record entries.
 pub fn gc_blobs(c: &Connection, older_than: &str) -> Result<usize> {
     let mut pinned = pinned_blobs(c)?;
     // Also preserve blobs referenced by record entries.
@@ -582,8 +582,8 @@ pub fn gc_blobs(c: &Connection, older_than: &str) -> Result<usize> {
     Ok(removed)
 }
 
-/// Periodic hourly blob GC task, supervised beside compaction in `main.rs`
-/// (§26.5, r1-S2, r1-Nit). Removes unpinned blobs older than 24 h while always
+/// Periodic hourly blob GC task, supervised beside compaction in `main.rs`.
+/// Removes unpinned blobs older than 24 h while always
 /// keeping every lineage's current checkpoint manifest and referenced blobs.
 pub async fn run_gc(shared: Shared) {
     const FIRST_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
@@ -689,7 +689,7 @@ pub(crate) fn make_branch_checkpoint(
 }
 
 /// Clone `env` with `GIT_LFS_SKIP_SMUDGE=1` so verify and restore checkouts
-/// never invoke Git LFS smudge/process filters (r4-Nit).
+/// never invoke Git LFS smudge/process filters.
 fn no_lfs_env(env: &[(String, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = env.iter().filter(|(k, _)| k != "GIT_LFS_SKIP_SMUDGE").cloned().collect();
     out.push(("GIT_LFS_SKIP_SMUDGE".into(), "1".into()));

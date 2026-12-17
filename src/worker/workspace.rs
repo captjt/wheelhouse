@@ -1,5 +1,4 @@
-//! Isolated Git workspaces from the clones this Mac already has
-//! (docs/fleet-v2.md §18.11, M3-I; WH-FLEET §8).
+//! Isolated Git workspaces from the clones this Mac already has.
 //!
 //! - **Prepare.** `Prepare { source: LocalClone { repo } }` resolves `repo`
 //!   to the checkout Build or Review configures for it here, never to a path
@@ -13,7 +12,7 @@
 //!   and Review checkout, so this worker's fetches and worktree changes on it
 //!   are serialized by a lock per clone (by its common git dir). A git lock
 //!   error (another git ran there) is `workspace_locked`, retried, never
-//!   permanent (M3r1-S15).
+//!   permanent.
 //! - **Release on every end, never while in use.** A worktree under `ws/`
 //!   stays while a live reservation names it (held, preparing or launched),
 //!   a prepare is making it, a pane of its attempt may still be open, or an
@@ -22,7 +21,7 @@
 //!   `Settle`, `Void`, `ReleaseOffer`, a decline, a new boot, a failed
 //!   preparation), so no end path has to remember to; a pane's close is what
 //!   lets the worktree of an ended attempt go.
-//! - **Only what it made** (M3-I r1). It removes a name under `ws/` only when
+//! - **Only what it made.** It removes a name under `ws/` only when
 //!   it parses as an attempt this journal reserved: a link is removed itself
 //!   and never followed; a worktree only when git registered it at exactly
 //!   that path, in a configured clone; and of a clone's worktree entries,
@@ -61,7 +60,7 @@ pub const LINEAGES: &str = "lineages";
 /// bare repositories cloned from full bundles: `bundle-cache/<owner>/<name>.git`.
 pub const BUNDLE_CACHE: &str = "bundle-cache";
 
-/// Allowed `InputRef.purpose` values (§26.3, M4r1 notes).
+/// Allowed `InputRef.purpose` values.
 pub const INPUT_PURPOSES: [&str; 6] = ["image", "brief", "file", "context", "draft", "snapshot"];
 
 /// `wj_meta` key prefix for per-attempt workspace metadata (survives restarts).
@@ -69,10 +68,10 @@ const META_PREFIX: &str = "wsmeta.";
 /// `wj_meta` key prefix for a writable lineage's active generation on this worker.
 const LINEAGE_GEN_PREFIX: &str = "lineage.gen.";
 
-/// How often [`run`] sweeps (§18.11).
+/// How often [`run`] sweeps.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 
-/// How long a kept worktree (`retained`, or M4's `kept`) stays (§18.11).
+/// How long a kept worktree (`retained`, or M4's `kept`) stays.
 pub const RETAIN_MS: i64 = 7 * 24 * 3600 * 1000;
 
 /// How long [`run`] waits for an end before it looks anyway.
@@ -115,7 +114,7 @@ pub struct Settings {
     /// git config out with it.
     pub env: Vec<(String, String)>,
     /// The free space, in MiB, `ws/`'s volume keeps: below it a worktree
-    /// isn't made (`disk_low`, retried). §18.13's `execution.min_disk`.
+    /// isn't made (`disk_low`, retried). The setting `execution.min_disk`.
     pub min_disk_mb: u64,
 }
 
@@ -205,7 +204,7 @@ impl Refusal {
 }
 
 /// Validate `Prepare.inputs` names and purposes before any git or download
-/// runs (§26.3, A6r: `invalid_input`, permanent).
+/// runs (A6r: `invalid_input`, permanent).
 pub fn validate_inputs(inputs: &[crate::execution::wire::InputRef]) -> std::result::Result<(), Refusal> {
     for i in inputs {
         if !INPUT_PURPOSES.contains(&i.purpose.as_str()) {
@@ -256,8 +255,7 @@ pub fn check(
     Ok(())
 }
 
-/// Whether an Offer's workspace key is the one its workspace has (§3.8,
-/// M3-I r1, M4):
+/// Whether an Offer's workspace key is the one its workspace has:
 /// - `isolated`: `git:<repo>:isolated:<attempt>`
 /// - `blind`: `git:<repo>:blind:<attempt>`
 /// - `writable`: `git:<repo>:writable:<lineage>`
@@ -403,7 +401,7 @@ impl Git {
         self
     }
 
-    /// Set `GIT_LFS_SKIP_SMUDGE=1` so restore checkouts never execute LFS filters (r4-Nit).
+    /// Set `GIT_LFS_SKIP_SMUDGE=1` so restore checkouts never execute LFS filters.
     fn skip_lfs_smudge(mut self) -> Git {
         self.env.retain(|(k, _)| k != "GIT_LFS_SKIP_SMUDGE");
         self.env.push(("GIT_LFS_SKIP_SMUDGE".into(), "1".into()));
@@ -421,7 +419,7 @@ fn resolve_in(base: &Path, p: &str) -> PathBuf {
 }
 
 /// The `gitdir:` a `.git` file names, resolved. Read via `safe_fs` (`O_NOFOLLOW | O_NONBLOCK`,
-/// `S_IFREG`, bounded) so a FIFO `.git` can never hang the worker (r5-Nit).
+/// `S_IFREG`, bounded) so a FIFO `.git` can never hang the worker.
 fn gitdir_of(dotgit: &Path) -> Option<PathBuf> {
     let bytes = super::safe_fs::read_regular_file_at_path(dotgit, 64 * 1024).ok()?;
     let text = String::from_utf8(bytes).ok()?;
@@ -430,7 +428,7 @@ fn gitdir_of(dotgit: &Path) -> Option<PathBuf> {
 }
 
 /// A checkout's common git dir, real path: what its worktrees share, and
-/// what the lock is by (M3-I r1, N4). Read from the files, without git.
+/// what the lock is by. Read from the files, without git.
 fn common_dir_of(checkout: &Path) -> Option<PathBuf> {
     let dotgit = checkout.join(".git");
     let meta = std::fs::symlink_metadata(&dotgit).ok()?;
@@ -590,19 +588,19 @@ impl Worker {
         self.journal(|j| Ok(j.path().parent().map(|d| d.join(WS)))).ok().flatten().unwrap_or_default()
     }
 
-    /// `<WH_STATE>/worker/lineages`: writable lineage worktrees by generation (§26.4).
+    /// `<WH_STATE>/worker/lineages`: writable lineage worktrees by generation.
     pub fn lineages_root(&self) -> PathBuf {
         self.journal(|j| Ok(j.path().parent().map(|d| d.join(LINEAGES)))).ok().flatten().unwrap_or_default()
     }
 
     /// Encode a lineage name for a single path segment (`/` -> `%2F`, `%` -> `%25`)
-    /// so lineage paths never nest (r1-Nit).
+    /// so lineage paths never nest.
     pub fn encode_lineage_segment(lineage: &str) -> String {
         lineage.replace('%', "%25").replace('/', "%2F")
     }
 
-    /// `<WH_STATE>/worker/lineages/<encoded-lineage>/<generation>` (§26.4, M4r1-S4, r1-Nit).
-    /// Exported for M4-F (`worker::checks`).
+    /// `<WH_STATE>/worker/lineages/<encoded-lineage>/<generation>`.
+    /// Exported for `worker::checks`.
     pub fn lineage_dir(&self, lineage: &str, generation: u32) -> PathBuf {
         self.lineages_root().join(Self::encode_lineage_segment(lineage)).join(generation.to_string())
     }
@@ -749,7 +747,7 @@ impl Worker {
 
     /// The folder an Activate's `Launch` runs its agent in. A folder's is
     /// the Launch's own (its Prepare checked it). A Git workspace's is this
-    /// worker's own path for it, never one the control plane names (WH-FLEET §8):
+    /// worker's own path for it, never one the control plane names:
     /// an empty `cwd` (the control plane doesn't know it) or that path is it;
     /// any other is `None`, refused.
     pub(super) fn launch_cwd(&self, control: ControlId, a: AttemptRef, asked: &str) -> Option<String> {
@@ -764,7 +762,7 @@ impl Worker {
     }
 
     /// Materialize `Prepare.inputs` into `<cwd>/.tmp/inputs/<purpose>/<name>`
-    /// when `inputs.v1` was negotiated, else `<worker_state>/runs/<run>/<name>` (§26.3).
+    /// when `inputs.v1` was negotiated, else `<worker_state>/runs/<run>/<name>`.
     pub(super) async fn materialize_inputs(&self, control: ControlId, a: AttemptRef, cwd: &Path, inputs: &[crate::execution::wire::InputRef]) -> std::result::Result<(), Refusal> {
         if inputs.is_empty() {
             return Ok(());
@@ -808,8 +806,8 @@ impl Worker {
         Ok(())
     }
 
-    /// Release exactly one generation's worktree for `lineage` (`Command::ReleaseLineage`,
-    /// §26.5, M4r1-S4). Newer or older generations are never touched.
+    /// Release exactly one generation's worktree for `lineage` (`Command::ReleaseLineage`).
+    /// Newer or older generations are never touched.
     pub(super) async fn release_lineage(&self, lineage: &str, generation: u32) -> Result<bool> {
         if !valid_lineage(lineage) {
             return Ok(false);
@@ -841,10 +839,10 @@ impl Worker {
         Ok(removed)
     }
 
-    /// Apply `Command::Refresh` (§26.8, §28.1): fetch `r.head` from `r.source`
+    /// Apply `Command::Refresh`: fetch `r.head` from `r.source`
     /// into `r.git_ref` (`refs/wh/round-head`) in the attempt's workspace without
     /// touching its working tree, then journal `EventBody::Refreshed { head }`
-    /// when `refresh.v1` was negotiated (V19).
+    /// when `refresh.v1` was negotiated.
     pub(super) async fn refresh_workspace(&self, control: ControlId, r: &crate::execution::wire::Refresh) -> Result<()> {
         if !r.git_ref.starts_with("refs/wh/") || r.git_ref.contains("..") || r.git_ref.chars().any(char::is_whitespace) {
             anyhow::bail!("unsafe refresh git_ref {:?}", r.git_ref);
@@ -930,21 +928,21 @@ impl Worker {
                 self.materialize_inputs(control, a, &path, &req.inputs).await?;
                 Ok(PreparedOutcome { cwd: path, head: head.clone(), tree: None, generation: None })
             }
-            // M4 blind from LocalClone: its own `git clone --shared`, no shared worktree list (§26.3, M4r1-S13).
+            // M4 blind from LocalClone: its own `git clone --shared`, no shared worktree list.
             (IsolationMode::Blind, Some(CodeSource::LocalClone { .. }), None) => {
                 let path = self.ws_path(a);
                 self.prepare_blind_local(control, offer, a, repo, head, &path, lease_ms).await?;
                 self.materialize_inputs(control, a, &path, &req.inputs).await?;
                 Ok(PreparedOutcome { cwd: path, head: head.clone(), tree: None, generation: None })
             }
-            // M4 isolated or blind from Bundle (§26.4).
+            // M4 isolated or blind from Bundle.
             (IsolationMode::Isolated | IsolationMode::Blind, Some(CodeSource::Bundle { digest, bytes, refs, base }), None) => {
                 let path = self.ws_path(a);
                 self.prepare_from_bundle(control, offer, a, repo, head, mode, digest, *bytes, refs, base.as_ref(), &path, lease_ms, false).await?;
                 self.materialize_inputs(control, a, &path, &req.inputs).await?;
                 Ok(PreparedOutcome { cwd: path, head: head.clone(), tree: None, generation: None })
             }
-            // M4 writable lineage: restore from checkpoint (`moving`), or reuse/create live worktree (§26.5).
+            // M4 writable lineage: restore from checkpoint (`moving`), or reuse/create live worktree.
             (IsolationMode::Writable, source, checkpoint) => {
                 let lin = req.lineage.clone().unwrap_or_else(|| a.run.hex());
                 if !valid_lineage(&lin) {
@@ -956,7 +954,7 @@ impl Worker {
         }
     }
 
-    /// Prepare a `blind` workspace as its own `git clone --shared` (M4r1-S13).
+    /// Prepare a `blind` workspace as its own `git clone --shared`.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_blind_local(
         &self,
@@ -1055,7 +1053,7 @@ impl Worker {
         }
     }
 
-    /// Prepare an `isolated`, `blind`, or `writable` worktree from a `CodeSource::Bundle` (§26.4).
+    /// Prepare an `isolated`, `blind`, or `writable` worktree from a `CodeSource::Bundle`.
     /// When `already_preparing` is true, `Preparing` was already emitted by the caller.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_from_bundle(
@@ -1123,7 +1121,7 @@ impl Worker {
             let _ = tokio::fs::remove_dir_all(path).await;
         }
         if let Some(base_oid) = base {
-            // Thin bundle (§26.4): find a local repo (configured clone or bundle cache) that has `base_oid`.
+            // Thin bundle: find a local repo (configured clone or bundle cache) that has `base_oid`.
             let clones = self.clones_now().await;
             let cache = self.bundle_cache_dir(repo);
             let mut target_repo = None;
@@ -1223,7 +1221,7 @@ impl Worker {
                     .map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("worktree add failed: {}", e.text())))?;
             }
         } else {
-            // Full bundle (§26.4): works on an empty worker with no local clone,
+            // Full bundle: works on an empty worker with no local clone,
             // whatever custom ref name (`refs/wh/head`, `refs/heads/wh/D-40`, etc.) the bundle carries.
             let bad_reason = if is_restore { ReasonCode::CheckpointIncomplete } else { ReasonCode::BundleBad };
             if mode == IsolationMode::Blind {
@@ -1363,7 +1361,7 @@ impl Worker {
         Ok(PreparedOutcome { cwd: path, head: req.head.clone(), tree: None, generation: Some(generation) })
     }
 
-    /// Restore a `moving` writable lineage from `Prepare.checkpoint` (§26.5 step 5):
+    /// Restore a `moving` writable lineage from `Prepare.checkpoint`:
     /// downloads manifest, prepares clean worktree at `cp.tip` in `lineages/<lin>/<gen>`,
     /// downloads files tar, applies dirty changes and exclusions, verifies tree digest.
     async fn prepare_writable_restore(&self, req: &GitPrepareReq, lin: &str, cp_digest: &crate::execution::ids::Digest) -> std::result::Result<PreparedOutcome, Refusal> {
@@ -1437,7 +1435,7 @@ impl Worker {
             None => None,
         };
 
-        // Apply tar, deletions, exclusions and verify recomputed tree digest (§26.5 step 5).
+        // Apply tar, deletions, exclusions and verify recomputed tree digest.
         let tree = match super::checkpoint::apply_and_verify(&path, &cp, tar_bytes.as_deref()) {
             Ok(t) => t,
             Err(r) => {
@@ -1480,7 +1478,7 @@ impl Worker {
         })?;
         if said && let Ok(out) = &outcome {
             let cwd_s = out.cwd.to_string_lossy().into_owned();
-            // Pin one workspace root fd at Prepare time for subsequent result polls (r5-SF3).
+            // Pin one workspace root fd at Prepare time for subsequent result polls.
             let _ = self.results.pin_root(req.attempt, &out.cwd);
             self.mem(|m| {
                 if let Some(s) = m.spaces.get_mut(&req.offer) {
@@ -1523,7 +1521,7 @@ impl Worker {
             Ok(None) => return Err(Refusal::new(ReasonCode::PrepareFailed, false, "the worker's ws folder couldn't be made")),
             Err(why) => return Err(Refusal::new(ReasonCode::PrepareFailed, true, why)),
         };
-        // Resolved here, never from the control plane (WH-FLEET §8).
+        // Resolved here, never from the control plane.
         let clones = self.clones_now().await;
         let Some(clone) = clones.get(repo).filter(|c| c.is_dir()).cloned() else {
             return Err(Refusal::new(ReasonCode::NoSource, true, format!("{repo} has no clone configured on this Mac")));
@@ -1550,7 +1548,7 @@ impl Worker {
             }
             Err(e) => return Err(Refusal::new(ReasonCode::NoSource, true, format!("the clone for {repo} at {} has no origin: {}", clone.display(), e.text()))),
         };
-        // The clone's own object format (WH-FLEET §8): a git too old to say is sha1.
+        // The clone's own object format: a git too old to say is sha1.
         let format = git.run(&clone, &["rev-parse", "--show-object-format"], GIT_TIMEOUT).await.unwrap_or_default();
         let has = if format.trim() == "sha256" { "sha256" } else { "sha1" };
         let wanted = if head.as_str().len() == 64 { "sha256" } else { "sha1" };
@@ -1710,7 +1708,7 @@ impl Worker {
     // ---- what names a worktree ----------------------------------------------------
 
     /// Why each of `attempts` keeps its folder: the journal first, then the
-    /// mirror, with the journal's lock let go (§5.4).
+    /// mirror, with the journal's lock let go.
     fn names(&self, attempts: &HashSet<AttemptRef>) -> Result<Names> {
         let mut n = Names::default();
         // Each ended attempt's panes: by block, or one whose create isn't settled.
@@ -1819,7 +1817,7 @@ enum Found {
 }
 
 /// What `path` (`<root>/<name>`, `root` real) is, and whether git would
-/// remove this folder, of a configured clone, if asked to (M3-I r1, S2).
+/// remove this folder, of a configured clone, if asked to.
 fn inspect(path: &Path, commons: &BTreeMap<PathBuf, PathBuf>, is_blind: bool) -> Found {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return Found::Missing };
     if !meta.is_dir() {
@@ -1961,7 +1959,7 @@ pub async fn release(w: &Worker) -> Result<Vec<PathBuf>> {
     Ok(sweep_with(w, None).await?.0)
 }
 
-/// The hourly sweep (§18.11): as [`release`]; and a kept worktree 7 days
+/// The hourly sweep: as [`release`]; and a kept worktree 7 days
 /// old goes too (unless a pane is open), a keep with no worktree is
 /// forgotten, and this worker's own entries whose folder is gone are
 /// dropped from the configured clones.
@@ -2083,7 +2081,7 @@ pub async fn run(w: Worker) {
     }
 }
 
-// ---- what `wh worker status` shows (§23.4, M3-F) ----------------------------------
+// ---- what `wh worker status` shows ----------------------------------------------
 
 /// One worktree under `ws/`, for `wh worker status --json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2108,7 +2106,7 @@ pub struct WorkspaceStatus {
 }
 
 /// Every entry under `ws/`, read-only: the journal, the mirror and the
-/// folder, never a control plane (§23.4). Walks each one for its size, so
+/// folder, never a control plane. Walks each one for its size, so
 /// it's blocking.
 pub fn list(w: &Worker) -> Result<Vec<WorkspaceStatus>> {
     let found = entries(&w.ws_root());
@@ -2150,12 +2148,12 @@ fn bytes_of(path: &Path) -> u64 {
     std::fs::symlink_metadata(path).map(|m| if m.is_dir() { 0 } else { m.len() }).unwrap_or(0)
 }
 
-// ---- re-registering when the repos change (§18.11) --------------------------------
+// ---- re-registering when the repos change ----------------------------------------
 
 /// The repos a Register sent, checked again at most once a minute: when
 /// Build's or Review's config changes them, the link registers again, so
 /// the control plane offers by what's here now. `worker::link`'s pump
-/// holds one (M3-A's file: a line sent).
+/// holds one.
 #[cfg_attr(not(test), allow(dead_code))]
 pub struct RepoWatch {
     sent: BTreeSet<String>,

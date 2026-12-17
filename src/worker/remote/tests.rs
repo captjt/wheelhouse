@@ -1,4 +1,4 @@
-//! Two hubs on stand-ins, in process (docs/fleet-v2.md §14.2, M2-A): a
+//! Two hubs on stand-ins, in process (M2): a
 //! control plane ("the Studio", A) serving `/worker/v1` on loopback HTTP,
 //! and a worker ("mbp", B) on its own fake-rex world whose only link is
 //! remote. B enrolls with A's invite; a run pinned to B goes Running with a
@@ -275,7 +275,7 @@ impl Mac {
         let _ = std::fs::remove_file(&sock);
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         // As `serve` mounts it: the agents' `/agent/v1/*` through the worker,
-        // each request knowing its peer's process (M2-C).
+        // each request knowing its peer's process.
         let app =
             super::super::local::with_agents(super::super::local::router(self.w.clone()), self.w.clone(), Some(self.hub.clone())).layer(axum::Extension(crate::peer::OnSocket));
         self.worker_tasks.push(tokio::spawn(async move {
@@ -394,7 +394,7 @@ async fn a_pinned_run_goes_running_on_the_remote_worker_and_ends() {
     let e = entries(&a, &r.docket);
     let claims: Vec<_> = e.iter().filter(|x| x.kind == "claim").collect();
     assert_eq!(claims.len(), 1, "one claim");
-    assert_eq!(claims[0].data["agent"]["host"], "worker:mbp", "never a Rex host's or this Mac's (Proto-B2)");
+    assert_eq!(claims[0].data["agent"]["host"], "worker:mbp", "never a Rex host's or this Mac's");
     assert_eq!(claims[0].data["agent"]["block"], block.as_str());
     assert_eq!(b.world.blocks(None).len(), 1, "one pane");
     // Quit the agent: the worker's receipt ends it (A19).
@@ -536,7 +536,7 @@ async fn t08_lost_replies_and_a_slow_link_take_nothing_twice_and_cancel_stays_qu
     assert_eq!(a.attempt(run, 1).outcome, Some(crate::execution::codes::Outcome::Canceled));
 }
 
-/// T08's full outbox (§10.8): while the worker's outbox for the Studio is
+/// T08's full outbox: while the worker's outbox for the Studio is
 /// full, its offers are declined `disk_low` (visible in `wh worker
 /// status`), and the run is requeued, then ends `not_started` after R4's
 /// three requeues; control traffic still flows both ways (a Drain and its
@@ -568,7 +568,7 @@ async fn t08_a_full_outbox_declines_offers_and_control_still_flows() {
 /// T08's slow client: a request whose body doesn't come is cut off at the
 /// request deadline (408, the connection closed), not held. Its headers
 /// name an enrolled worker in the window: an unknown one's body is never
-/// read at all (Sec-7).
+/// read at all.
 #[tokio::test]
 async fn t08_a_slow_client_is_disconnected() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -584,7 +584,7 @@ async fn t08_a_slow_client_is_disconnected() {
     .unwrap();
     crate::control::worker_api::DEADLINE.with(|d| *d.borrow_mut() = Some(Duration::from_millis(400)));
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", a.port)).await.unwrap();
-    // Signed for its whole body (V14g: checked before the body), then only
+    // Signed for its whole body (checked before the body), then only
     // the body's first bytes come.
     let body = vec![b' '; 100_000];
     let signed = crate::control::worker_api::sign_request(&k, e.control, e.worker, e.enrollment, "POST", "/worker/v1/exchange", &body, crate::fleet::link::now_ms());
@@ -679,7 +679,7 @@ async fn the_link_takes_the_fixtures_signed_replies_and_refuses_a_changed_byte()
     };
     let link = RemoteLink::new(&w, pin.clone()).unwrap();
     // Register: the fixture's Welcome is taken with its reply's signature;
-    // with none, with a changed byte (verdicts and acks included, V14a), or
+    // with none, with a changed byte (verdicts and acks included), or
     // another control plane's, refused.
     let reply_sig = rw["headers"]["x-wh-control-sig"].as_str().unwrap().to_string();
     *lock(&served) = (serde_json::to_vec(&rw["welcome"]).unwrap(), Some(reply_sig.clone()), Vec::new());

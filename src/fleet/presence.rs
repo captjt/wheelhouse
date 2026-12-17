@@ -517,7 +517,7 @@ mod tests {
     /// Its servers changed again within the minute (its Rex read a moment
     /// after its own names): that's asked about at once, not a minute
     /// later, so this hub keeps off the peer's Rex as soon as it says so
-    /// (the fleet e2e's "mbp still follows the studio's Rex", M1-F).
+    /// (the fleet e2e's "mbp still follows the studio's Rex").
     #[test]
     fn a_mark_said_since_the_last_ask_is_asked_about_at_once() {
         let mut core = crate::hub::test_core();

@@ -1,5 +1,4 @@
-//! M3's storage (docs/fleet-v2.md §18.12, §19.5, §21.5–§21.7, §29.2's
-//! M3-A row): the change feed's triggers, V8's widened CHECK, the columns
+//! M3's storage: the change feed's triggers, the widened `held` CHECK, the columns
 //! and their plumbing, and the store-instance check.
 
 use super::tests::{AT, attempt_on, fixtures, rid, run_on, scratch, store, wid, worker_row};
@@ -50,9 +49,9 @@ fn host(c: &Connection, w: WorkerId, label: &str, grant: &str) {
     .unwrap();
 }
 
-/// §21.7, M3r1-B1: the run row and every row below it that its object
+/// The run row and every row below it that its object
 /// shows (attempts, bindings, allocations) write the run's change row, and
-/// the worker's they charge (r2-N3), at their own revisions. None of them
+/// the worker's they charge, at their own revisions. None of them
 /// touches `exec_runs.revision`, so `put_run_moved`'s compare still holds.
 /// A write of the same value writes nothing.
 #[test]
@@ -80,7 +79,7 @@ fn a_run_and_every_row_below_it_write_change_rows_and_never_touch_its_revision()
         c.execute("UPDATE exec_attempts SET obs_quality = 'unreachable', obs_reason = 'unreachable', obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![r.hex(), 1, at]).unwrap();
     };
     assert_eq!(writes(c, |c| flip(c, AT)), [run1.clone(), wk(c)], "an observation");
-    assert_eq!(writes(c, |c| flip(c, "2026-12-12T18:05:00.000Z")), [], "the same observation, later: no row (§21.1)");
+    assert_eq!(writes(c, |c| flip(c, "2026-12-12T18:05:00.000Z")), [], "the same observation, later: no row");
 
     // A binding: made, then live, then live again.
     let b = BindingId(new_id());
@@ -134,7 +133,7 @@ fn a_run_and_every_row_below_it_write_change_rows_and_never_touch_its_revision()
     assert_eq!(writes(c, |c| drop(put_run(c, &run(c, r).unwrap().unwrap(), &run(c, r).unwrap().unwrap(), AT).unwrap())), [], "no change, no revision, no row");
 }
 
-/// §21.7: a worker's column trigger raises its revision and writes its row
+/// A worker's column trigger raises its revision and writes its row
 /// on a change to a column a client shows, once per change; its heartbeat
 /// and the rest of a register write nothing. A revoke is a removal, and so
 /// is the worker's row its attempt writes afterwards.
@@ -173,7 +172,7 @@ fn a_worker_row_per_watched_column_and_none_for_its_heartbeat() {
         ("boot_id", "'b1'"),
         ("updated_at", "'2026-12-12T18:07:00.000Z'"),
     ] {
-        assert_eq!(writes(c, |c| exec(c, &format!("UPDATE exec_workers SET {col} = {v} WHERE worker_id = '{}'", w.hex()))), [], "{col}: untracked (§21.1)");
+        assert_eq!(writes(c, |c| exec(c, &format!("UPDATE exec_workers SET {col} = {v} WHERE worker_id = '{}'", w.hex()))), [], "{col}: untracked");
     }
     let revoked = writes(c, |c| exec(c, &format!("UPDATE exec_workers SET state = 'revoked' WHERE worker_id = '{}'", w.hex())));
     assert_eq!(revoked, [(key.clone(), 10, "remove".to_string(), None)], "a revoke removes it");
@@ -183,7 +182,7 @@ fn a_worker_row_per_watched_column_and_none_for_its_heartbeat() {
     assert_eq!(rows[1], (key, 10, "remove".to_string(), None));
 }
 
-/// §19.5, §21.7, r2-N3: a pool writes its row when made, changed and
+/// A pool writes its row when made, changed and
 /// removed; a member's state or grant writes a row for each pool in its
 /// grant before or after; nothing else of a member's does.
 #[test]
@@ -216,7 +215,7 @@ fn a_pool_row_per_change_and_per_members_state_or_grant() {
     let other = wid(6);
     host(c, other, "odd", "not json");
     assert_eq!(writes(c, |c| exec(c, &format!("UPDATE exec_workers SET state = 'revoked' WHERE worker_id = '{}'", other.hex()))).len(), 1);
-    // A pool removed, at the clock's time (review r1's nit).
+    // A pool removed, at the clock's time.
     let gone = writes(c, |c| assert!(delete_pool(c, "mac", "2026-12-13T11:00:00.000Z").unwrap()));
     assert_eq!(gone, [("pool:mac".to_string(), 2, "remove".to_string(), None)]);
     let at: String = c.query_row("SELECT at FROM exec_changes ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
@@ -224,7 +223,7 @@ fn a_pool_row_per_change_and_per_members_state_or_grant() {
     assert!(!delete_pool(c, "mac", AT).unwrap(), "no such pool");
 }
 
-/// A provider's column trigger, as a worker's (§21.7; its routes are M5's).
+/// A provider's column trigger, as a worker's (its routes are M5's).
 #[test]
 fn a_provider_row_per_watched_column() {
     let s = store();
@@ -245,7 +244,7 @@ fn a_provider_row_per_watched_column() {
     assert_eq!(gone, [(format!("provider:{p}"), 3, "remove".to_string(), None)]);
 }
 
-/// r2-call1: V8's CHECK holds a superseded attempt as it holds a lost one,
+/// The `held` CHECK holds a superseded attempt as it holds a lost one,
 /// and refuses any other held end (a NULL outcome included, as M1's `IS`
 /// did), on a new store and on one whose `exec_attempts` was rebuilt.
 #[test]
@@ -286,7 +285,7 @@ fn v8s_widened_check_holds_a_superseded_attempt_on_a_new_store_and_a_rebuilt_one
         assert!(refused.is_err(), "M1 refused it");
     }
     let s = crate::store::Store::open(&path).unwrap();
-    // The held attempt the fixture has (marked lost, V8) is still held.
+    // The held attempt the fixture has (marked lost) is still held.
     let lost = attempt(s.conn(), AttemptRef { run: rid(20), n: 1 }).unwrap().unwrap();
     assert!(lost.held && lost.outcome == Some(Outcome::Lost));
     s.conn().execute("UPDATE exec_attempts SET outcome = 'superseded' WHERE run_id = ?1 AND n = 1", [rid(20).hex()]).unwrap();
@@ -295,7 +294,7 @@ fn v8s_widened_check_holds_a_superseded_attempt_on_a_new_store_and_a_rebuilt_one
     assert_eq!(fks, 0, "every binding still has its attempt");
 }
 
-/// §18.12's backfills and meta keys, on M1's store with runs in every
+/// M3's backfills and meta keys, on M1's store with runs in every
 /// phase: a key row per keyed worker, `first_enrollment`, a place in the
 /// queue for each queued run, and meta that a second open keeps.
 #[test]
@@ -334,7 +333,7 @@ fn migrate_m3_backfills_an_older_store_and_a_second_open_keeps_it() {
         assert_eq!((queued.queue_seq, queued.queued_at.as_deref()), (Some(rowid as u64), Some("2026-12-12T18:00:00.000Z")));
         let placing = run(c, rid(3)).unwrap().unwrap();
         let placing_rowid: i64 = c.query_row("SELECT rowid FROM exec_runs WHERE run_id = ?1", [rid(3).hex()], |r| r.get(0)).unwrap();
-        assert_eq!(placing.queue_seq, Some(placing_rowid as u64), "every run that hasn't ended takes a place (review r1, item 3)");
+        assert_eq!(placing.queue_seq, Some(placing_rowid as u64), "every run that hasn't ended takes a place");
         let ended: i64 = c.query_row("SELECT COUNT(*) FROM exec_runs WHERE status = 'ended' AND queue_seq IS NOT NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(ended, 0, "an ended run takes none");
         let git = run(c, rid(2)).unwrap().unwrap();
@@ -354,7 +353,7 @@ fn migrate_m3_backfills_an_older_store_and_a_second_open_keeps_it() {
 
 /// R1 gives a run its project, priority, origin and place in the queue;
 /// `put_run_moved` writes the queue's stage and place (R5 sets a new one,
-/// R4 keeps it, §27.2).
+/// R4 keeps it).
 #[test]
 fn a_run_keeps_its_project_priority_origin_and_place_in_the_queue() {
     let s = store();
@@ -366,7 +365,7 @@ fn a_run_keeps_its_project_priority_origin_and_place_in_the_queue() {
         (Some("folder:/Users/you/git/api"), Some(crate::execution::spec::Priority::Interactive), Some(1), Some(AT))
     );
     let st = a.state(vec![]);
-    assert_eq!((st.project.as_deref(), st.priority), (Some("folder:/Users/you/git/api"), Some(crate::execution::spec::Priority::Interactive)), "RunState shows them (§28.2)");
+    assert_eq!((st.project.as_deref(), st.priority), (Some("folder:/Users/you/git/api"), Some(crate::execution::spec::Priority::Interactive)), "RunState shows them");
     let sp = super::tests::spec(None);
     let d = Digest::of(b"x");
     let w = wid(9);
@@ -406,7 +405,7 @@ fn a_run_keeps_its_project_priority_origin_and_place_in_the_queue() {
     assert_eq!(back.state(vec![]).queue.and_then(|q| q.stage), Some(Stage::Capacity), "QueueReason.stage reads it");
 }
 
-/// The allocation helpers (§18.7, §18.9): a class's charge counts what
+/// The allocation helpers: a class's charge counts what
 /// isn't released; A16 releases one class; a revoke finds the held.
 #[test]
 fn charges_count_every_allocation_not_released() {
@@ -441,7 +440,7 @@ fn charges_count_every_allocation_not_released() {
     assert_eq!(held_on_worker(c, w).unwrap(), []);
 }
 
-/// §21.5, M3r1-S14: a store copied from elsewhere isn't the one the file
+/// A store copied from elsewhere isn't the one the file
 /// beside it names, so its feed starts a new epoch and its authority rises
 /// before anything is served; `Store::restore_from` does the same, said.
 #[test]
@@ -505,7 +504,7 @@ fn tables_and(path: &std::path::Path, k: &str) -> (Vec<String>, Option<String>) 
     (tables, v)
 }
 
-/// Review r1 item 1: `restore_from` checks the copy before anything is
+/// `restore_from` checks the copy before anything is
 /// replaced. A SQLite file that isn't a Wheelhouse store, or a file that
 /// isn't SQLite, is refused, and the live store and its folder are as they
 /// were: no copy left, nothing moved aside.
@@ -537,7 +536,7 @@ fn restore_from_refuses_what_isnt_a_store_and_leaves_the_live_one() {
     }
 }
 
-/// Review r1 item 1: a restore moves the live store aside (with its
+/// A restore moves the live store aside (with its
 /// write-ahead files) before the checked copy takes its place, rotates the
 /// copy, and says when the copy is another control plane's.
 #[test]
@@ -575,7 +574,7 @@ fn restore_from_moves_the_live_store_aside_and_says_whose_the_copy_is() {
     assert!(aside.exists());
 }
 
-/// Review r1 item 6: a store older than M3 copied over an M3 one (a hand
+/// A store older than M3 copied over an M3 one (a hand
 /// restore of an older backup) has no instance, while the file beside it
 /// names the store it replaced. That's a restore: rotated, with the copy's
 /// authority raised by one.
@@ -602,7 +601,7 @@ fn a_store_older_than_m3_copied_over_an_m3_one_is_rotated() {
     assert_eq!(check_instance(&c, &fresh.join(STORE_INSTANCE_FILE)).unwrap(), Instance::Made);
 }
 
-/// Review r1 item 3: every run that hasn't ended takes its place in the
+/// Every run that hasn't ended takes its place in the
 /// queue at the upgrade, by rowid, once; runs made later come after it; a
 /// second open changes no place; and R4 gives a place to a run that has
 /// none (one an older build made after the upgrade), never a rowid.
@@ -653,7 +652,7 @@ fn every_live_run_keeps_its_queue_order_across_the_upgrade() {
     assert_eq!((next.queue_seq, next.queued_at.as_deref()), (Some(last + 1), Some("2026-12-13T09:00:00.000Z")), "after every place issued");
 }
 
-/// Review r1 item 5: a worker's label shows in its pools' `members` and in
+/// A worker's label shows in its pools' `members` and in
 /// the runs whose live (or held) attempts it holds (`worker_label`), so a
 /// rename writes their rows too; a run whose attempt there ended doesn't
 /// get one. A binding's `instance` shows in its run, so it's watched.
@@ -702,7 +701,7 @@ fn a_workers_rename_reaches_its_pools_and_its_runs() {
 }
 
 /// A store an earlier build migrated keeps no older text of a trigger: each
-/// is made again at every open (review r1, item 5's triggers).
+/// is made again at every open.
 #[test]
 fn every_open_makes_the_triggers_as_this_build_has_them() {
     let names: Vec<&str> = m3_triggers().iter().map(|(n, _)| *n).collect();
@@ -730,8 +729,8 @@ fn m2_store(name: &str) -> (crate::hub::TestDir, std::path::PathBuf) {
     (d, path)
 }
 
-/// Review r1's nits on the rebuild: a row whose parent was gone before the
-/// upgrade (the reviewer's orphan probe) doesn't stop the store opening,
+/// The rebuild: a row whose parent was gone before the upgrade (an
+/// orphan) doesn't stop the store opening,
 /// and stays as it was; only what the copy itself would break fails it.
 #[test]
 fn an_orphan_from_before_the_upgrade_never_stops_the_store_opening() {
@@ -774,7 +773,7 @@ fn a_column_the_rebuild_doesnt_know_fails_it_whole() {
     assert_eq!(made, 0, "nothing of M3's left");
 }
 
-/// Review r1's nit: a priority or queue stage this build doesn't know (a
+/// A priority or queue stage this build doesn't know (a
 /// newer build's, read after a rollback) reads as none, never an error.
 #[test]
 fn an_unknown_priority_or_stage_reads_as_none() {

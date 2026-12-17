@@ -1,7 +1,7 @@
-//! The liveness safety net (docs/fleet-v2.md §4.6, V8): it bounds every
-//! stuck state §4.2's rows leave. An attempt that stays in Starting with no
+//! The liveness safety net: it bounds every
+//! stuck state the transition table leaves. An attempt that stays in Starting with no
 //! committed change for `starting_stall`, or in Unknown for
-//! `unknown_stall`, gets the §8.6 pass for that one attempt; whatever the
+//! `unknown_stall`, gets the reconciliation pass for that one attempt; whatever the
 //! pass proves moves it by its own row. If a later sweep finds it still in
 //! the same phase at the same revision, the pass couldn't settle it, and
 //! A33 moves it to Quarantined (actor Control, reason `stalled`), where a
@@ -10,7 +10,7 @@
 //!
 //! The sweep runs every 60 s beside the dispatcher (`run`, supervised in
 //! `serve`). Its clock is this control plane's monotonic one, `Core.clock`'s
-//! `mono_ms` (§18.14, r2-N6), from the later of the attempt's last
+//! `mono_ms`, from the later of the attempt's last
 //! committed change, as the sweep saw it, and this boot.
 
 use anyhow::Result;
@@ -29,7 +29,7 @@ use crate::execution::state::AttemptPhase;
 use crate::execution::transition::{self as tr, Actor, AttemptKind, Edge, Event, Evidence};
 use crate::hub::{Core, Shared, Who};
 
-/// A moment on the sweep's clock: `Clock::mono_ms` (§18.14, r2-N6). An
+/// A moment on the sweep's clock: `Clock::mono_ms`. An
 /// `Instant` reads as one too, for a caller that still keeps time with it.
 pub trait At: Copy {
     fn ms(self) -> u64;
@@ -63,14 +63,13 @@ impl Default for Settings {
     }
 }
 
-/// The §8.6 pass for one embedded attempt (§4.6 step 2), in process on the
+/// The reconciliation pass for one embedded attempt, in process on the
 /// embedded worker: `worker::reconcile_one`. Called with no lock held.
 pub type Pass = Arc<dyn Fn(ControlId, AttemptRef) -> Pin<Box<dyn Future<Output = Ran> + Send>> + Send + Sync>;
 
 /// What a pass came to: it ran, finding what it found (or nothing it can
 /// prove), or it didn't run at all (no worker to ask, M2's remote worker
-/// unreached). Only a pass that ran lets the next sweep quarantine (§4.6
-/// step 3).
+/// unreached). Only a pass that ran lets the next sweep quarantine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ran {
     Found(Option<Evidence>),
@@ -99,7 +98,7 @@ pub struct Sweep {
     pass: Pass,
     seen: HashMap<AttemptRef, Seen>,
     /// The Inspect each remote attempt's pass sent, at the phase and
-    /// revision it was sent for (Open 3).
+    /// revision it was sent for.
     inspects: HashMap<AttemptRef, Inspected>,
 }
 
@@ -127,7 +126,7 @@ struct Seen {
 /// What a sweep does for one stalled attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    /// Run the §8.6 pass for it.
+    /// Run the reconciliation pass for it.
     Pass,
     /// The pass ran, and it's still where it was: A33.
     Quarantine,
@@ -153,7 +152,7 @@ pub struct Swept {
     pub moved: Vec<(AttemptRef, Edge)>,
     /// Attempts A33 quarantined.
     pub quarantined: Vec<AttemptRef>,
-    /// Basic or attached attempts in Stopping whose close went again (V11b).
+    /// Basic or attached attempts in Stopping whose close went again.
     pub closed: Vec<AttemptRef>,
 }
 
@@ -180,7 +179,7 @@ impl Sweep {
             if s.phase != a.phase || s.revision != a.revision {
                 *s = Seen { phase: a.phase, revision: a.revision, since, passed: false };
             }
-            // V11b: Stopping is bounded as Starting is.
+            // Stopping is bounded as Starting is.
             let stall = match a.phase {
                 AttemptPhase::Starting | AttemptPhase::Stopping => self.settings.starting_stall,
                 _ => self.settings.unknown_stall,
@@ -205,7 +204,7 @@ impl Sweep {
     }
 }
 
-/// The current attempts in Starting, Unknown or Stopping (V11b), with
+/// The current attempts in Starting, Unknown or Stopping, with
 /// their runs.
 fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
     let c = core.store.conn();
@@ -223,13 +222,13 @@ fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
     Ok(out)
 }
 
-/// One sweep (§4.6): the stalled attempts' passes, off the hub's lock, then
+/// One sweep: the stalled attempts' passes, off the hub's lock, then
 /// what they proved, then A33 for those a pass already ran for that are
 /// still where they were.
 pub async fn sweep(shared: &Shared, st: &mut Sweep, now: impl At) -> Swept {
     let now = now.ms();
     let mut out = Swept::default();
-    // V13a: a cancel is a standing order. A basic or attached attempt of a
+    // A cancel is a standing order. A basic or attached attempt of a
     // canceled run, in any live phase, whose binding has a block gets its
     // close again, on every sweep (the first at boot), until the tracker
     // ends it: a close that failed, or a restart between the cancel's (or
@@ -273,7 +272,7 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: impl At) -> Swept {
     };
     for d in due.iter().filter(|d| d.act == Act::Quarantine) {
         // A remote attempt whose worker is unreachable now isn't quarantined:
-        // its phase waits for its worker (D2, Open 3).
+        // its phase waits for its worker.
         if d.kind == AttemptKind::Remote && unreachable(&shared.lock(), d.attempt) {
             continue;
         }
@@ -291,17 +290,17 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: impl At) -> Swept {
                 None => Ran::No,
             },
             // A basic or attached attempt in Stopping: its pass is the close
-            // this sweep issued again (V11b).
+            // this sweep issued again.
             AttemptKind::Basic | AttemptKind::Attached if d.phase == AttemptPhase::Stopping => Ran::Found(None),
             // A basic attempt has no journal: its way back is its pane found
-            // by its label (A31a, V1), which the pass looks for once more.
+            // by its label (A31a), which the pass looks for once more.
             AttemptKind::Basic => {
                 basic_pass(&mut shared.lock(), d);
                 Ran::Found(None)
             }
-            // A remote attempt's pass is an `Inspect` to its worker (Open 3):
+            // A remote attempt's pass is an `Inspect` to its worker:
             // it has run once the worker acknowledged it, never before, and
-            // none is sent while the worker is unreachable (D2: one unreached
+            // none is sent while the worker is unreachable (one unreached
             // keeps its phase).
             AttemptKind::Remote => remote_pass(&mut shared.lock(), st, d),
             // An attached one is born Running and has no pass.
@@ -324,13 +323,13 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: impl At) -> Swept {
     out
 }
 
-/// Open 3 (lead, M2-A r1): a remote attempt's pass is `Inspect {attempt}`
+/// A remote attempt's pass is `Inspect {attempt}`
 /// to its worker, one pending at a time per attempt. It counts as run once
 /// the worker's `ack_commands` passes that command: what the worker finds
-/// comes back as its own events, which move the attempt by their rows
-/// (§8.6), so the pass itself proves nothing here. While the worker is
+/// comes back as its own events, which move the attempt by their rows,
+/// so the pass itself proves nothing here. While the worker is
 /// unreachable nothing is sent, and nothing counts. A sent Inspect that was
-/// voided, or left with an old enrollment (V14c), is sent again.
+/// voided, or left with an old enrollment, is sent again.
 fn remote_pass(core: &mut Core, st: &mut Sweep, d: &Due) -> Ran {
     match remote_pass_in(core, st, d) {
         Ok(r) => r,
@@ -365,7 +364,7 @@ fn remote_pass_in(core: &mut Core, st: &mut Sweep, d: &Due) -> Result<Ran> {
     Ok(Ran::No)
 }
 
-/// Whether a remote attempt's worker is unreachable now (§10.8's
+/// Whether a remote attempt's worker is unreachable now (by
 /// `stale_after`, `obs_quality`).
 fn unreachable(core: &Core, a: AttemptRef) -> bool {
     core.store
@@ -374,9 +373,8 @@ fn unreachable(core: &Core, a: AttemptRef) -> bool {
         .is_ok_and(|q| q == "unreachable")
 }
 
-/// V13a (replacing V11b's Stopping only): the basic and attached attempts,
-/// in any live phase, of a run whose `desired` is `cancel`, whose binding has
-/// a block: (attempt, session, block), to close again. Running included
+/// The basic and attached attempts, in any live phase, of a run whose
+/// `desired` is `cancel`, whose binding has a block: (attempt, session, block), to close again. Running included
 /// (A31a after the cancel). An Ended one isn't: the tracker ended it.
 fn stuck_closes(core: &Core) -> Result<Vec<(AttemptRef, String, String)>> {
     let c = core.store.conn();
@@ -413,7 +411,7 @@ fn still_stuck(core: &Core, a: AttemptRef, block: &str) -> bool {
 }
 
 /// A basic attempt's pass: its pane looked for by its label once more, as
-/// the follower does when the pane changes (A31a, V1).
+/// the follower does when the pane changes (A31a).
 fn basic_pass(core: &mut Core, d: &Due) {
     let docket = cs::run(core.store.conn(), d.attempt.run).ok().flatten().map(|r| r.docket);
     if let Some(docket) = docket {
@@ -421,7 +419,7 @@ fn basic_pass(core: &mut Core, d: &Due) {
     }
 }
 
-/// What a pass proved, by the Observer's row for it (§4.5): A22 for doubt
+/// What a pass proved, by the Observer's row for it: A22 for doubt
 /// from Starting, A23 for a live binding from Unknown, A24 for one proved
 /// unstarted from Unknown. Any other is no row: it changes nothing (an
 /// Unknown attempt found in doubt again stays as it is), and the worker's
@@ -444,8 +442,8 @@ fn prove(core: &mut Core, d: &Due, ev: Evidence) -> Result<Option<Edge>> {
             Edge::A22 => Effects { reason: Some(ReasonCode::Unreconciled), ..Default::default() },
             Edge::A24 => Effects { end: Some(End::new(Outcome::NotStarted, ReasonCode::Stalled)), ..Default::default() },
             Edge::A23 => Effects::default(),
-            // A25 is a remote attempt's alone (§8.6): an embedded one's end
-            // is the tracker's (B1).
+            // A25 is a remote attempt's alone: an embedded one's end
+            // is the tracker's.
             _ => return Ok(None),
         };
         admit::apply(tx, s, &run, &a, step, fx)?;
@@ -454,9 +452,9 @@ fn prove(core: &mut Core, d: &Due, ev: Evidence) -> Result<Option<Edge>> {
     Ok(moved)
 }
 
-/// A33 (V8): the pass ran, and the attempt is still in the same phase at
+/// A33: the pass ran, and the attempt is still in the same phase at
 /// the same revision: Quarantined, reason `stalled`. It keeps its slot and
-/// workspace (I07), doesn't block the pen, and the owner sees it
+/// workspace, doesn't block the pen, and the owner sees it
 /// (`evidence::attention`). False when it moved meanwhile.
 pub fn quarantine(core: &mut Core, d: &Due) -> Result<bool> {
     let (done, _) = core.commit(&[Who::Hub], |tx, s| {
@@ -479,7 +477,7 @@ pub fn quarantine(core: &mut Core, d: &Due) -> Result<bool> {
 /// The sweep, every `every`, for as long as the hub runs: supervised in
 /// `serve` beside the dispatcher.
 pub async fn run(shared: Shared) {
-    // `execution.starting_stall` and `execution.unknown_stall` (§4.6).
+    // `execution.starting_stall` and `execution.unknown_stall`.
     let clock = shared.lock().clock.clone();
     let mut st = Sweep::new(crate::settings::registry::liveness_settings(), embedded_pass(), clock.mono_ms());
     let mut t = tokio::time::interval(st.settings.every);

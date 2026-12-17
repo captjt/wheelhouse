@@ -1,4 +1,4 @@
-//! Review round 2 (spec/review-m2-c-r2.md): the wrapper's pid checks are
+//! The wrapper's pid checks are
 //! strict. `/register` takes the caller's own pid or an ancestor's, live
 //! or not nothing else; `/activate` only from the live registered wrapper
 //! or below it.
@@ -64,7 +64,7 @@ async fn r3_the_worker_socket_holds_the_strict_rule() {
     assert_eq!(status, 403, "outside the wrapper's tree: {resp}");
 }
 
-/// Round 5 (`t05`'s `launch.created`): when the socket peer equals the
+/// `t05`'s `launch.created`: when the socket peer equals the
 /// registered wrapper's pid, `/activate` skips `ps` (just as `/register`
 /// does). Spawning `ps` adds ~30 ms to every real wrapper's activate and
 /// stalls it past `launch.created`, leaving the activation unconsumed

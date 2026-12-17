@@ -1,24 +1,23 @@
-//! Run admission limits (docs/fleet-v2.md §20): an overloaded control plane
+//! Run admission limits: an overloaded control plane
 //! answers 429 `admission_pressure` to a new run, with how long to wait.
 //!
 //! - A token bucket per submitter principal (`owner`, `controller:review`,
 //!   `controller:build`): `execution.admission.submit_per_s` and
 //!   `submit_burst`.
 //! - The queued runs, fleet-wide (`queued_max`) and per project
-//!   (`queued_per_project`), by the project key normalization made (§18.2,
-//!   M3r1-S18).
+//!   (`queued_per_project`), by the project key normalization made.
 //!
 //! The check runs in `dispatch::submit_spec` and in the legacy start route
-//! before it takes the hub lock, off that lock (S6): its counts are a
+//! before it takes the hub lock, off that lock: its counts are a
 //! reader's, and the buckets sit behind their own leaf `Mutex`
 //! (`Shared.admission`), taken alone. The counts are approximate by design:
 //! two submits can both pass a count of 999, and the bucket bounds how far
-//! over that goes (§20.1).
+//! over that goes.
 //!
-//! Never refused (§20.2): a replay of a request already accepted (checked
+//! Never refused: a replay of a request already accepted (checked
 //! first, so it answers its stored body), owner commands on runs and
 //! workers, a worker's exchanges, reads. Registers have their own limit in
-//! `worker_api::Links` (M3-E).
+//! `worker_api::Links`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -33,10 +32,10 @@ use crate::execution::spec::RunSpec;
 use crate::hub::Shared;
 use crate::settings::registry::AdmissionSetting;
 
-/// The most jitter on a bucket's wait (§20.1): 0 to 250 ms.
+/// The most jitter on a bucket's wait: 0 to 250 ms.
 pub const BUCKET_JITTER_MS: u64 = 250;
 
-/// A queue cap's wait: 5 s, plus 0 to 1 s of jitter (§20.1).
+/// A queue cap's wait: 5 s, plus 0 to 1 s of jitter.
 pub const QUEUE_WAIT_MS: u64 = 5_000;
 pub const QUEUE_JITTER_MS: u64 = 1_000;
 
@@ -96,7 +95,7 @@ impl Admission {
     }
 }
 
-/// The project key the per-project cap counts by (§18.2): `repo:<owner/name>`
+/// The project key the per-project cap counts by: `repo:<owner/name>`
 /// for a Git workspace or a folder inside a configured checkout, and
 /// `folder:<path>` for any other folder.
 pub fn project_key(spec: &RunSpec) -> String {
@@ -124,14 +123,14 @@ fn jitter(most: u64) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) % (most + 1)
 }
 
-/// The 429 (§20.3): `admission_pressure`, `retry: later`, with its wait.
+/// The 429: `admission_pressure`, `retry: later`, with its wait.
 pub fn pressure(message: impl Into<String>, retry_after_ms: u64) -> ApiError {
     let mut e = crate::control::accept::api_error(ErrorCode::AdmissionPressure, message);
     e.retry_after_ms = Some(retry_after_ms);
     e
 }
 
-/// `retry-after` for a wait: whole seconds, rounded up (§20.3).
+/// `retry-after` for a wait: whole seconds, rounded up.
 pub fn retry_after_secs(ms: u64) -> u64 {
     ms.div_ceil(1000)
 }
@@ -157,10 +156,10 @@ pub fn counts(c: &Connection, principal: &str, request: RequestId, project: &str
     Ok(Counts { replay, queued: queued.max(0) as u64, in_project: in_project.max(0) as u64 })
 }
 
-/// §20.1's decision on what was counted, with `jitter(most)` for each
+/// The admission decision on what was counted, with `jitter(most)` for each
 /// wait: none, or the 429. The queue caps come before the bucket, so a
 /// refusal by a count spends no token.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+#[allow(clippy::result_large_err)] // The API's own error body.
 pub fn decide(a: &Admission, principal: &str, project: &str, n: &Counts, l: &AdmissionSetting, jitter: impl Fn(u64) -> u64) -> std::result::Result<(), ApiError> {
     if n.replay {
         return Ok(());
@@ -176,10 +175,10 @@ pub fn decide(a: &Admission, principal: &str, project: &str, n: &Counts, l: &Adm
 }
 
 /// The check, off the hub lock: a replay passes; then the queue caps, then
-/// the principal's bucket (§20.1). `spec` is normalized: its project key is
+/// the principal's bucket. `spec` is normalized: its project key is
 /// the one accept keeps. A failure to read is no refusal: the submit goes
 /// on, and accept reads the store again under the lock.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+#[allow(clippy::result_large_err)] // The API's own error body.
 pub fn admit(shared: &Shared, principal: &str, request: RequestId, spec: &RunSpec) -> std::result::Result<(), ApiError> {
     let project = project_key(spec);
     let n = match read(shared, |c| counts(c, principal, request, &project)) {
@@ -194,7 +193,7 @@ pub fn admit(shared: &Shared, principal: &str, request: RequestId, spec: &RunSpe
     decide(a, principal, &project, &n, &l, jitter)
 }
 
-/// Read on a reader of its own, never under the hub lock (S6); a store in
+/// Read on a reader of its own, never under the hub lock; a store in
 /// memory (tests) has none, so it's read under the lock there.
 fn read<R>(shared: &Shared, mut f: impl FnMut(&Connection) -> Result<R>) -> Result<R> {
     let readers = shared.lock().store.readers();

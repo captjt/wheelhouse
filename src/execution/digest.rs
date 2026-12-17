@@ -1,4 +1,4 @@
-//! The run-spec digest (docs/fleet-v2.md §3.2):
+//! The run-spec digest:
 //!
 //! ```text
 //! spec_digest = "sha256:" + lowerhex(SHA-256("wh-run-spec/v1\n" || canonical(spec)))
@@ -125,7 +125,7 @@ mod tests {
         }
     }
 
-    // §3.2's vectors, typed here by hand; tests/fixtures checks the same
+    // The digest vectors, typed here by hand; tests/fixtures checks the same
     // from the fixture file.
     #[test]
     fn vector_a_digests_as_section_3_2_says() {

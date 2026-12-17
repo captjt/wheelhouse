@@ -1,5 +1,5 @@
 {
-  "about": "M3, on the Studio: one dispatcher pass (§18), round 2's rules. Three workers (mini isn't reporting; mbp reports no disk, which passes), two accounts, five queued runs and one held (D-65/r1, its pen away: not planned). D-60/r2 (background, 40 min) and D-61/r1 (normal, 11 min) both count as interactive by aging; D-60/r2's flow is older, so it takes the Studio's last slot and D-61/r1, eligible when the pass began, waits fair_share. D-62/r1 goes to mbp, where it was started, and fills the claude account. D-63/r1 (codex) waits no_capacity: the Studio, the only reporting worker with codex, got furthest down the rows and is now full (the codex account is also at its limit, a later row). D-66/r1 can't go back to mbp, which declined it 3 min ago (row 0), and lost the Studio's slot this pass. Computed from the rules, not typed.",
+  "about": "M3, on the Studio: one dispatcher pass. Three workers (mini isn't reporting; mbp reports no disk, which passes), two accounts, five queued runs and one held (D-65/r1, its pen away: not planned). D-60/r2 (background, 40 min) and D-61/r1 (normal, 11 min) both count as interactive by aging; D-60/r2's flow is older, so it takes the Studio's last slot and D-61/r1, eligible when the pass began, waits fair_share. D-62/r1 goes to mbp, where it was started, and fills the claude account. D-63/r1 (codex) waits no_capacity: the Studio, the only reporting worker with codex, got furthest down the rows and is now full (the codex account is also at its limit, a later row). D-66/r1 can't go back to mbp, which declined it 3 min ago (row 0), and lost the Studio's slot this pass. Computed from the rules, not typed.",
   "given": {
     "facts": {
       "now": "2026-12-13T10:00:00.000Z",
@@ -1027,10 +1027,10 @@
       "text": "Waiting · D-65's pen is on mbp: it starts when the pen comes back",
       "at": "2026-12-13T10:00:00.000Z"
     },
-    "note": "Its docket is in Facts.held (M3r1-B3): it is never planned, so it takes no slot; its stored queue reason stays."
+    "note": "Its docket is in Facts.held: it is never planned, so it takes no slot; its stored queue reason stays."
   },
   "tie_example": {
-    "about": "Two candidates equal in affinity, origin and load: the lower tie hash wins (§18.4).",
+    "about": "Two candidates equal in affinity, origin and load: the lower tie hash wins.",
     "run": "04cd58a6ca4a732222ef9ea879d665c9",
     "candidates": [
       {

@@ -1,7 +1,7 @@
-//! A worker's link to a remote control plane (docs/fleet-v2.md §10, M2):
+//! A worker's link to a remote control plane (M2):
 //! `ControlLink::Remote`, over HTTPS (or loopback HTTP for a stand-in).
 //!
-//! - **Enrollment (§10.3).** `wh worker enroll` asks this hub's worker to
+//! - **Enrollment.** `wh worker enroll` asks this hub's worker to
 //!   enroll: it sends `Enroll` with the worker's key, checks `Enrolled`'s
 //!   signature against the fingerprint in the code, and pins the control
 //!   ID, its key, the worker ID it was given, its enrollment and the
@@ -13,11 +13,11 @@
 //!   pin, with backoff; a Register refused 401 (revoked, or enrolled again
 //!   elsewhere) stops that link.
 //! - **Its attempts.** Admission is the worker's own for a remote control
-//!   plane (§5.4 #3b): `/exec` journals `exec: started` with `Started` in
-//!   one transaction. A remote attempt's end is its worker's events (B1):
+//!   plane: `/exec` journals `exec: started` with `Started` in
+//!   one transaction. A remote attempt's end is its worker's events:
 //!   its agent's process gone, under complete coverage, is `Ended` with a
 //!   receipt, or `Stopped {process_gone}` once it was canceled.
-//! - **Backpressure (§10.8).** A full outbox declines new offers
+//! - **Backpressure.** A full outbox declines new offers
 //!   (`disk_low`); control and terminal events keep flowing.
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -44,13 +44,13 @@ use crate::execution::receipt::{Receipt, ReceiptClass};
 use crate::execution::wire::{self, EventBody, ExchangeRequest, ExchangeResponse, Lane, Register, Stream, Welcome};
 use crate::record::keys::Key;
 
-/// The `wj_meta` prefix a control plane's pins are under (§5.3).
+/// The `wj_meta` prefix a control plane's pins are under.
 const META: &str = "control.";
 /// Events the outbox holds for one control plane before new offers are
-/// declined `disk_low` (§10.8): what an hour offline at a busy pace writes.
+/// declined `disk_low`: what an hour offline at a busy pace writes.
 pub const OUTBOX_LIMIT: u64 = 20_000;
 
-// ---- pins (§10.3 step 4) ---------------------------------------------------------------
+// ---- pins ------------------------------------------------------------------------------
 
 /// What the worker pinned for a control plane at enrollment.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -68,14 +68,14 @@ pub struct Pin {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
     /// The control plane's fleet node id (`studio`), as its `/api/fleet`
-    /// said at enrollment, when it said one (M2-B r1).
+    /// said at enrollment, when it said one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
 }
 
 impl Pin {
     /// The pin, written whole in one journal transaction: none of its
-    /// keys is ever left half written (M3-E review r1 S1).
+    /// keys is ever left half written.
     pub(super) fn put(&self, j: &mut super::journal::Journal) -> Result<()> {
         j.tx(|t| self.put_in(t))
     }
@@ -111,7 +111,7 @@ impl Pin {
     }
 
     /// The control plane's name, as the laptop's clients label its runs
-    /// (S9): its fleet node id when it said one at enrollment, else its
+    /// its fleet node id when it said one at enrollment, else its
     /// endpoint's first host label (`studio` of
     /// `https://studio.<tailnet>.ts.net:7500`), or the host and port for
     /// an address.
@@ -166,7 +166,7 @@ pub(super) fn pinned(j: &super::journal::Journal, control: ControlId) -> bool {
 const OWN: &str = "own_control";
 
 /// Whether `control` is remote as this journal knows: not its own control
-/// plane, once it knows that one; else pinned (M2-B r1, S3).
+/// plane, once it knows that one; else pinned.
 pub(super) fn remote_in(j: &super::journal::Journal, control: ControlId) -> bool {
     match j.meta(OWN).ok().flatten() {
         Some(own) => own != control.hex(),
@@ -179,17 +179,17 @@ pub(super) fn remote_in(j: &super::journal::Journal, control: ControlId) -> bool
 pub struct Remotes {
     links: Mutex<HashMap<ControlId, LinkState>>,
     /// Each control plane's grant to this worker, as its last Welcome or
-    /// reply carried it (§19.2): what an Offer is judged by.
+    /// reply carried it: what an Offer is judged by.
     grants: Mutex<HashMap<ControlId, (EnrollmentGen, crate::execution::worker::Grant)>>,
     /// One rotation finisher at a time: the run loop's and the owner's
-    /// route take turns (§19.4; review r1 S2).
+    /// route take turns.
     pub(super) rotating: tokio::sync::Mutex<()>,
-    /// Why the rotation's finisher stopped, for `wh worker status` (review r1 N1).
+    /// Why the rotation's finisher stopped, for `wh worker status`.
     pub(super) rotation_note: Mutex<Option<String>>,
-    /// Signed refusals other than 403 and 429 in a row (review r1 N1).
+    /// Signed refusals other than 403 and 429 in a row.
     pub(super) rejected: std::sync::atomic::AtomicU32,
     /// The hub's own control plane taking a new key before the signer swaps
-    /// to it (`run_installed` sets it; review r1 N3).
+    /// to it (`run_installed` sets it).
     pub(super) rekey_hook: Mutex<Option<super::rotate::Rekeyed>>,
     /// Whether each control plane is remote, as the journal says.
     known: Mutex<HashMap<ControlId, bool>>,
@@ -211,14 +211,14 @@ pub struct LinkState {
     pub draining: bool,
     /// Revoked by it: nothing more is taken from it.
     pub revoked: bool,
-    /// The last Welcome's verdicts, one per attempt it held then (§10.4).
+    /// The last Welcome's verdicts, one per attempt it held then.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resume: Vec<wire::ResumeVerdict>,
-    /// Streams with an event too large to ever send: refused here (Proto-S5).
+    /// Streams with an event too large to ever send: refused here.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_streams: Vec<String>,
     /// The enrollment this link registered at: a Revoke it carries stops
-    /// that pin only (V14f).
+    /// that pin only.
     #[serde(skip)]
     enrollment: Option<EnrollmentGen>,
     #[serde(skip)]
@@ -236,7 +236,7 @@ impl Worker {
     }
 
     /// Whether `control` is a remote control plane of this worker's: any but
-    /// the one it's embedded in (M2-B r1, S3), whether it's pinned now or
+    /// the one it's embedded in, whether it's pinned now or
     /// was left. A worker that hasn't met its own control plane yet (none
     /// installed it) knows a remote one by its pin.
     pub fn is_remote(&self, control: ControlId) -> bool {
@@ -250,21 +250,21 @@ impl Worker {
 
     /// The control plane this worker is embedded in (`control::embedded::
     /// install`): every other is remote. Kept in the journal, so a boot
-    /// knows it before the install (the partition's rebuild, N8).
+    /// knows it before the install (the partition's rebuild).
     pub fn set_own_control(&self, control: ControlId) -> Result<()> {
         self.journal(|j| if j.meta(OWN)?.as_deref() == Some(control.hex().as_str()) { Ok(()) } else { j.set_meta(OWN, &control.hex()) })?;
         lock(&self.remote.known).clear();
         Ok(())
     }
 
-    /// `control`'s grant to this worker, as it last said (§19.2).
+    /// `control`'s grant to this worker, as it last said.
     pub fn grant(&self, control: ControlId) -> Option<crate::execution::worker::Grant> {
         lock(&self.remote.grants).get(&control).map(|(_, g)| g.clone())
     }
 
     /// Keep `control`'s grant to this worker at `enrollment`: a Welcome's,
-    /// or a reply's before any of its commands is applied (§19.2,
-    /// M3r1-S12). Kept by enrollment (review r1 S3): a new enrollment
+    /// or a reply's before any of its commands is applied. Kept by
+    /// enrollment: a new enrollment
     /// starts afresh, whatever revision it starts at (an enrollment again
     /// restarts at 1); within one, an older revision is never taken back;
     /// an older enrollment's is never taken at all.
@@ -280,10 +280,10 @@ impl Worker {
         }
     }
 
-    /// Why `control`'s grant refuses an Offer, if it does (§10.6, §19.2):
+    /// Why `control`'s grant refuses an Offer, if it does:
     /// its role isn't granted (`grant_role`), or its repo matches none of
     /// the grant's patterns, or a folder for a worker without the owner's
-    /// trust (`grant_project`), as §18.3 rows 4 and 5 judge them. A grant
+    /// trust (`grant_project`), as placement's grant checks judge them. A grant
     /// decline is never permanent: the next pass settles the race. An
     /// Offer doesn't say its pool, so `not_in_pool` stays the scheduler's.
     pub fn grant_refuses(&self, control: ControlId, o: &wire::Offer) -> Option<ReasonCode> {
@@ -303,7 +303,7 @@ impl Worker {
         lock(&self.remote.links).get(&control).cloned().unwrap_or_default()
     }
 
-    /// `control`'s pin changed (a rotation, §19.4): its link starts again
+    /// `control`'s pin changed (a rotation): its link starts again
     /// on the new one.
     pub(super) fn links_changed(&self, control: ControlId) {
         lock(&self.remote.known).insert(control, true);
@@ -311,7 +311,7 @@ impl Worker {
         self.remote.changed.notify_waiters();
     }
 
-    /// Note a stream refused here as too large to send (Proto-S5).
+    /// Note a stream refused here as too large to send.
     pub(super) fn refused_stream(&self, control: ControlId, stream: &str) {
         self.link_state(control, |l| {
             if !l.refused_streams.iter().any(|s| s == stream) {
@@ -331,7 +331,7 @@ impl Worker {
     }
 
     /// Whether `control` drained this worker: kept in the journal, so it
-    /// holds across a restart (M2-A r1).
+    /// holds across a restart.
     fn remote_draining(&self, control: ControlId) -> bool {
         self.journal(|j| j.meta(&format!("{META}{control}.draining"))).ok().flatten().as_deref() == Some("1")
     }
@@ -341,14 +341,14 @@ impl Worker {
         if self.is_remote(control) { self.remote_draining(control) } else { self.mem(|m| m.draining) }
     }
 
-    /// §10.6 Drain and Undrain from a remote control plane: its offers only.
+    /// Drain and Undrain from a remote control plane: its offers only.
     pub fn remote_drain(&self, control: ControlId, drain: bool) {
         self.link_state(control, |l| l.draining = drain);
         let k = format!("{META}{control}.draining");
         let _ = self.journal(|j| if drain { j.set_meta(&k, "1") } else { j.forget_meta(&k).map(|_| ()) });
     }
 
-    /// §10.6 Revoke from a remote control plane: nothing more is taken from
+    /// Revoke from a remote control plane: nothing more is taken from
     /// it, and its link stops after this exchange (the next one is 401).
     /// The journal is kept for an owner to inspect.
     pub fn remote_revoke(&self, control: ControlId, reason: &str) {
@@ -360,11 +360,11 @@ impl Worker {
             l.error = Some(why.clone());
             at = l.enrollment;
         });
-        // The pin it came over, and only while it's still that one (V14f).
+        // The pin it came over, and only while it's still that one.
         self.stop_pin_if(control, |p| Some(p.enrollment) == at, &why);
     }
 
-    /// §10.8: the outbox for `control` is full, so new reservations are
+    /// The outbox for `control` is full, so new reservations are
     /// declined `disk_low`. A journal that can't be read counts as full.
     pub fn outbox_full(&self, control: ControlId) -> bool {
         let limit = self.remote_limit();
@@ -386,12 +386,12 @@ thread_local! {
     pub static OUTBOX_LIMIT_TEST: std::cell::RefCell<Option<u64>> = const { std::cell::RefCell::new(None) };
 }
 
-// ---- enrollment (§10.3) -----------------------------------------------------------------
+// ---- enrollment -------------------------------------------------------------------------
 
 /// Why a request to the control plane was refused: its status, its
 /// error, and for a final refusal, why (`revoked`, `not_enrolled`).
 /// `verified` says its `x-wh-control-sig` checked against the pin, bound
-/// to the request it answers (V14e): only then is anything in it acted
+/// to the request it answers: only then is anything in it acted
 /// on. An unsigned refusal could come from anything on the path, so it
 /// only ever means "try again later".
 #[derive(Debug)]
@@ -404,7 +404,7 @@ pub struct Refused {
     pub signed: bool,
 }
 
-/// The longest a refusal's `retry_after_ms` makes a worker wait (V14e).
+/// The longest a refusal's `retry_after_ms` makes a worker wait.
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
 impl Refused {
@@ -421,8 +421,7 @@ impl Refused {
     }
 
     /// The control plane says this worker is done there: revoked, or not
-    /// enrolled (any more). Only this, signed, stops a link for good (M2-A
-    /// r1, V14e).
+    /// enrolled (any more). Only this, signed, stops a link for good.
     pub fn is_final(&self) -> bool {
         self.verified && self.status == 401 && matches!(self.refusal.as_deref(), Some("revoked" | "not_enrolled"))
     }
@@ -457,13 +456,13 @@ fn client() -> Result<reqwest::Client> {
 }
 
 /// What a worker knows of its own hub's control plane, so it never enrolls
-/// with it: its ID, and its key's fingerprint (V14h).
+/// with it: its ID, and its key's fingerprint.
 #[derive(Clone, Debug, Default)]
 pub struct Own {
     pub control: Option<ControlId>,
     pub fingerprint: Option<String>,
     /// This hub's docket prefix (`D`): a control plane with the same one
-    /// would make the same `D-12` mean two dockets (M2-B r1, N6).
+    /// would make the same `D-12` mean two dockets.
     pub prefix: Option<String>,
 }
 
@@ -489,16 +488,16 @@ pub fn default_label() -> String {
 
 impl Worker {
     /// `wh worker enroll`: enroll with the control plane at `server`, check
-    /// its reply against the code's fingerprint, then pin it (§10.3 steps 2
-    /// to 4). A link starts for it at once.
+    /// its reply against the code's fingerprint, then pin it. A link starts
+    /// for it at once.
     pub async fn enroll(&self, server: &str, code: &str, name: Option<&str>, own: Option<&Own>) -> Result<Pin> {
         let (_, fp) = enroll::check_code(code)?;
         // A rotation finishing names this worker's next key: an enrollment
-        // now would pin the key that's about to go (review r1 S5).
+        // now would pin the key that's about to go.
         if let Some(p) = self.rotation_pending() {
             bail!("a key rotation with {} is finishing: enroll once it's done (wh worker status shows it). Nothing was sent, and the code is still good", p.endpoint);
         }
-        // V14h: a code for this hub's own control plane is refused here,
+        // A code for this hub's own control plane is refused here,
         // before it's sent, so it isn't spent.
         if own.and_then(|o| o.fingerprint.as_deref()) == Some(fp.as_str()) {
             bail!("that code is this hub's own control plane's: a worker doesn't enroll with its own hub. Nothing was sent, and the code is still good");
@@ -506,7 +505,7 @@ impl Worker {
         let code = code.trim();
         let endpoint = server.trim().trim_end_matches('/').to_string();
         anyhow::ensure!(endpoint.starts_with("https://") || endpoint.starts_with("http://"), "the server is a URL: https://studio.<tailnet>.ts.net:7500");
-        // N6 (M2-B r1): a control plane whose dockets have this hub's
+        // A control plane whose dockets have this hub's
         // prefix would make one name mean two dockets, and a start could go
         // to the wrong one. Refused before the code is sent, so it isn't spent.
         let theirs = fleet_of(&endpoint).await;
@@ -532,15 +531,15 @@ impl Worker {
         }
         let e: Enrolled = serde_json::from_slice(&body).context("the control plane's reply isn't Enrolled")?;
         // Pinned only once its key is the one the code names, and it signed
-        // this reply to this request: the code's hash is in its lines (V14h).
+        // this reply to this request: the code's hash is in its lines.
         anyhow::ensure!(enroll::fingerprint(&e.control_key).as_deref() == Some(fp.as_str()), "the control plane's key isn't the one the code names: nothing was pinned");
         anyhow::ensure!(
             enroll::verify_lines(&e.control_key, &e.signed_lines(&key, code), &e.signature),
             "the control plane's reply isn't signed by its key for this code: nothing was pinned"
         );
-        // Sec-6: never this hub's own control plane, and never a control ID
+        // Never this hub's own control plane, and never a control ID
         // pinned to another key (until `wh worker leave` for it). The same
-        // key enrolling again is a rotation (V14c): that control plane's
+        // key enrolling again is a rotation: that control plane's
         // commands and principal stream start again, the old enrollment's
         // kept apart in the journal.
         anyhow::ensure!(Some(e.control) != own.and_then(|o| o.control), "that's this hub's own control plane: nothing was pinned");
@@ -556,7 +555,7 @@ impl Worker {
                 label,
                 e.control
             );
-            // Never an older enrollment than the one pinned (V14h).
+            // Never an older enrollment than the one pinned.
             anyhow::ensure!(
                 e.enrollment > old.enrollment,
                 "the reply names enrollment {} with {}, and this worker is pinned at {}: an older enrollment's reply, refused. Nothing was pinned",
@@ -589,7 +588,7 @@ impl Worker {
 
     /// `wh worker leave [--new-key]`: leave a control plane, and with
     /// `new_key` make this worker a new key, so it enrolls as a machine of
-    /// its own (a clone's remedy, M2-A r2 N8). A new key is refused while
+    /// its own (a clone's remedy). A new key is refused while
     /// any other control plane is still pinned (its enrollment names the
     /// old key), and while this hub's own runs are live here (their
     /// receipts are signed with it). With nothing pinned, it only makes
@@ -625,8 +624,7 @@ impl Worker {
     }
 
     /// A new key for this worker, in `worker.seed`, signing from now on.
-    /// The hub's own control plane takes it before the signer swaps to it
-    /// (review r1 N3).
+    /// The hub's own control plane takes it before the signer swaps to it.
     fn new_key(&self) -> Result<String> {
         let key = self.journal(|j| j.new_key())?;
         let id = key.keyid();
@@ -642,7 +640,7 @@ impl Worker {
     fn leave_pin(&self, pin: &Pin) -> Result<()> {
         let live: Vec<AttemptRef> = self.read(|t| Ok(super::open_launches(t)?.into_iter().filter(|l| l.control == pin.control).map(|l| l.attempt).collect()))?;
         // Never while its attempts are live here, even when it revoked this
-        // worker (M2-B r1, S3): their panes stay the worker's until their
+        // worker: their panes stay the worker's until their
         // agents end, so this hub never takes a running agent as its own,
         // and their end is said (spooled, for an enrollment again) rather
         // than assumed.
@@ -658,7 +656,7 @@ impl Worker {
             }
         }
         self.journal(|j| j.forget_meta(&format!("{META}{}.", pin.control)))?;
-        // Still another control plane's, pinned or not (S3).
+        // Still another control plane's, pinned or not.
         lock(&self.remote.known).remove(&pin.control);
         lock(&self.remote.links).remove(&pin.control);
         self.remote.changed.notify_waiters();
@@ -684,7 +682,7 @@ impl Worker {
             out.push(v);
         }
         let live = self.read(|t| Ok(super::open_launches(t)?.len()))?;
-        // A rotation under way, and why its finisher stopped (review r1 N1).
+        // A rotation under way, and why its finisher stopped.
         let rotation = json!({
             "pending": self.rotation_pending().map(|p| p.endpoint),
             "stopped": lock(&self.remote.rotation_note).clone(),
@@ -695,7 +693,7 @@ impl Worker {
 
 // ---- the link ---------------------------------------------------------------------------
 
-/// `ControlLink::Remote` (§10.1): HTTPS request and response, a bounded
+/// `ControlLink::Remote`: HTTPS request and response, a bounded
 /// long poll, every request signed and every reply checked.
 pub struct RemoteLink {
     w: Worker,
@@ -711,7 +709,7 @@ impl RemoteLink {
     }
 
     /// POST a signed body; the status, headers and body of a 2xx, or
-    /// `Refused`, checked against the pin when it's signed (V14e).
+    /// `Refused`, checked against the pin when it's signed.
     async fn post(&self, path: &str, body: Vec<u8>) -> Result<(reqwest::header::HeaderMap, axum::body::Bytes)> {
         let now = crate::fleet::link::now_ms();
         let signed = sign_request(&self.key, self.pin.control, self.pin.worker, self.pin.enrollment, "POST", path, &body, now);
@@ -735,7 +733,7 @@ impl RemoteLink {
 
     /// Whether `sig` is the pinned key's over this refusal of this request:
     /// at this worker's enrollment, or at 0 when the control plane holds
-    /// none for it (V14e).
+    /// none for it.
     fn refusal_signed(&self, status: u16, body: &[u8], request_sig: &str, sig: &str) -> bool {
         [self.pin.enrollment, 0].iter().any(|&n| {
             let lines = wire::refusal_lines(self.pin.control, &self.pin.worker.hex(), n, status, body, request_sig.as_bytes());
@@ -762,13 +760,13 @@ impl ControlLink for RemoteLink {
     }
 
     /// The Welcome, once its signature checks against the pinned key, for
-    /// this control plane, at its authority or a newer one (§10.2).
+    /// this control plane, at its authority or a newer one.
     fn register(&self, r: Register) -> BoxFut<'_, Result<Welcome>> {
         Box::pin(async move {
             self.w.link_state(self.pin.control, |l| l.state = "connecting".into());
             let (headers, body) = self.post("/worker/v1/register", serde_json::to_vec(&r)?).await?;
             let w: Welcome = serde_json::from_slice(&body).context("the control plane's reply isn't a Welcome")?;
-            // V14a: the whole reply is signed, before any verdict, ack,
+            // The whole reply is signed, before any verdict, ack,
             // grant, tuning or feature in it is acted on.
             let reply_sig = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("a Welcome with no x-wh-control-sig: refused"))?;
             anyhow::ensure!(
@@ -798,7 +796,7 @@ impl ControlLink for RemoteLink {
     }
 
     /// The reply, once its `x-wh-control-sig` checks against the pinned key
-    /// over this session and its exact bytes (S4).
+    /// over this session and its exact bytes.
     fn exchange(&self, r: ExchangeRequest) -> BoxFut<'_, Result<ExchangeResponse>> {
         Box::pin(async move {
             let session = r.header.session;
@@ -811,8 +809,7 @@ impl ControlLink for RemoteLink {
             let reply: ExchangeResponse = serde_json::from_slice(&body).context("the control plane's reply isn't an exchange")?;
             anyhow::ensure!(reply.header.session == session && reply.header.control == self.pin.control, "an exchange reply for another session: refused");
             // The grant first: the pump applies the reply's commands only
-            // once this returns, so an Offer in it is judged by this grant
-            // (§19.2, M3r1-S12).
+            // once this returns, so an Offer in it is judged by this grant.
             if let Some(g) = &reply.grant {
                 self.w.set_grant(self.pin.control, self.pin.enrollment, g.clone());
             }
@@ -824,7 +821,7 @@ impl ControlLink for RemoteLink {
 
 /// `run` for the worker `wh serve` booted, if it booted one. A new key it
 /// takes (a rotation, or `leave --new-key`) is this hub's own control
-/// plane's too, taken before the signer swaps to it (r2-N1, review r1 N3).
+/// plane's too, taken before the signer swaps to it.
 pub async fn run_installed(shared: crate::hub::Shared) {
     if let Some(w) = super::installed() {
         let rekeyed: super::rotate::Rekeyed = Arc::new(move |w: &Worker, key: &str| {
@@ -841,8 +838,8 @@ pub async fn run_installed(shared: crate::hub::Shared) {
 /// when it's pinned and stopped when it's left. A link whose Register is
 /// refused 401 (revoked, or the worker enrolled again elsewhere) stops. A
 /// rotation sent and not answered (at boot, or after a failure) is sent
-/// again until it is, by its own task (§19.4, r2-call5); a next key never
-/// sent goes at boot (review r1 N2).
+/// again until it is, by its own task; a next key never sent goes at
+/// boot.
 pub async fn run(w: Worker) {
     hint_routing(&w);
     w.clean_rotation().await;
@@ -865,7 +862,7 @@ pub async fn run(w: Worker) {
         };
         let live: HashMap<ControlId, Pin> = pins.into_iter().filter(|p| p.stopped.is_none()).map(|p| (p.control, p)).collect();
         // A link whose pin changed (enrolled again) starts again on the new
-        // one: a stale link never acts for it (Sec-6).
+        // one: a stale link never acts for it.
         running.retain(|c, (pin, h)| {
             let keep = live.get(c).is_some_and(|p| same_pin(p, pin)) && !h.is_finished();
             if !keep {
@@ -884,9 +881,8 @@ pub async fn run(w: Worker) {
 }
 
 /// Once, as the links start: a worker enrolled with a control plane (under
-/// M2-A, before `wh worker enroll` set it) while `execution.control` names
-/// none keeps every start on this Mac. Said, with how to turn routing on
-/// (M2-B r1, N8).
+/// an earlier build, before `wh worker enroll` set it) while `execution.control` names
+/// none keeps every start on this Mac. Said, with how to turn routing on.
 fn hint_routing(w: &Worker) {
     let set = crate::settings::load().ok().and_then(|s| crate::settings::registry::control_from(&s));
     if set.is_some() {
@@ -934,13 +930,13 @@ fn same_pin(a: &Pin, b: &Pin) -> bool {
 
 impl Worker {
     /// Mark `pin` stopped, only while it's still the pin for its control
-    /// plane: a stale link never writes onto a newer enrollment (Sec-6).
+    /// plane: a stale link never writes onto a newer enrollment.
     pub(crate) fn stop_pin(&self, pin: &Pin, why: &str) -> bool {
         self.stop_pin_if(pin.control, |p| same_pin(p, pin), why)
     }
 
     /// Mark `control`'s pin stopped if `is` holds for it: read and written
-    /// in one journal call, so nothing lands between (M2-A r2, N7).
+    /// in one journal call, so nothing lands between.
     fn stop_pin_if(&self, control: ControlId, is: impl FnOnce(&Pin) -> bool, why: &str) -> bool {
         self.journal(|j| {
             let now = Pin::all(j)?.into_iter().find(|p| p.control == control);
@@ -974,7 +970,7 @@ pub async fn link_loop(w: Worker, pin: Pin) {
     loop {
         let registered = Instant::now();
         // A switch of Rex's backend changes RuntimeCap: register again
-        // (§22.3), counted before the pump's register reads it (M3-C r1 N3).
+        // counted before the pump's register reads it.
         let seen = w.rex.switch_count();
         let r = w.rex.until_switched_from(seen, w.pump(link.clone())).await;
         let Err(e) = r else { continue };
@@ -986,7 +982,7 @@ pub async fn link_loop(w: Worker, pin: Pin) {
         let refused = e.downcast_ref::<Refused>();
         let wait = match refused {
             // Only an explicit final refusal stops the link: revoked here, or
-            // not enrolled (any more). Any other 401 registers again (M2-A r1).
+            // not enrolled (any more). Any other 401 registers again.
             Some(r) if r.is_final() => {
                 let why = r.error.as_ref().map(|e| e.message.clone()).unwrap_or_else(|| "refused".into());
                 say!("worker: {} refused this worker ({why}): its link stops", pin.endpoint);
@@ -998,7 +994,7 @@ pub async fn link_loop(w: Worker, pin: Pin) {
                 w.stop_pin(&pin, &stopped);
                 return;
             }
-            // Only a signed refusal's wait is taken, at most a minute (V14e).
+            // Only a signed refusal's wait is taken, at most a minute.
             Some(r) if r.retry_after().is_some() => r.retry_after().unwrap_or(RETRY_AFTER_MAX),
             _ => {
                 if registered.elapsed() > Duration::from_secs(60) {
@@ -1021,10 +1017,10 @@ pub async fn link_loop(w: Worker, pin: Pin) {
     }
 }
 
-// ---- remote attempts (§5.4 #3b, B1) -----------------------------------------------------
+// ---- remote attempts --------------------------------------------------------------------
 
 impl Worker {
-    /// §5.4 #3b on a remote link: the worker admits its own exec. `exec:
+    /// Admission on a remote link: the worker admits its own exec. `exec:
     /// started` and `Started` commit in one journal transaction, and the
     /// wrapper hears only after.
     pub(super) fn exec_remote(&self, l: &Launch, a: &super::journal::Activation) -> Result<()> {
@@ -1039,7 +1035,7 @@ impl Worker {
             Ok(())
         })?;
         // Held for its control plane before the wrapper hears and execs the
-        // agent: the legacy hub never sees it as an agent of its own (B6).
+        // agent: the legacy hub never sees it as an agent of its own.
         if let Some(block) = l.block() {
             self.hold_block(l.control, l.attempt, block);
         }
@@ -1052,7 +1048,7 @@ impl Worker {
         Ok(())
     }
 
-    /// A remote attempt whose agent ran: its end is the worker's (B1). Its
+    /// A remote attempt whose agent ran: its end is the worker's. Its
     /// process gone, under complete coverage (its pane shown gone, or its
     /// pane's foreground no longer the agent's pid), for the grace or on a
     /// full pass: `Ended` with a receipt (A19), or `Stopped {process_gone}`
@@ -1064,7 +1060,7 @@ impl Worker {
             return Ok(None);
         }
         // A cancel that asked to close its pane, not proven yet: again, each
-        // pass, until it's gone. A standing order (V13a): its fence keeps
+        // pass, until it's gone. A standing order: its fence keeps
         // `close_pane` in the journal, so a restart closes it again too.
         if l.fenced
             && !matches!(f.pane, Seen::Gone)
@@ -1112,25 +1108,25 @@ impl Worker {
     }
 
     /// `end_remote`, for `reason`: also a new session in the pane, which
-    /// ends the attempt as `/clear` ends a local one (B3, `new_session`).
+    /// ends the attempt as `/clear` ends a local one (`new_session`).
     pub(super) fn end_remote_as(&self, l: &Launch, reason: ReasonCode) -> Result<()> {
         self.end_remote_with(l, Outcome::Exited, reason)
     }
 
     /// End a remote attempt with a worker-signed receipt naming `outcome`
     /// and `reason` (A19): `Exited` on exit/close/new session, `Failed` on
-    /// post-admission `ExecFailed` (r5-S-B, §8.3 step 5).
+    /// post-admission `ExecFailed`.
     pub(super) fn end_remote_with(&self, l: &Launch, outcome: Outcome, reason: ReasonCode) -> Result<()> {
         self.end_remote_with_outputs(l, outcome, reason, Vec::new())
     }
 
-    /// `end_remote_with`, naming `outputs` (e.g. a checkpoint manifest digest, §26.5)
+    /// `end_remote_with`, naming `outputs` (e.g. a checkpoint manifest digest)
     /// in the signed receipt.
     pub(super) fn end_remote_with_outputs(&self, l: &Launch, outcome: Outcome, reason: ReasonCode, outputs: Vec<crate::execution::ids::Digest>) -> Result<()> {
         let stream = Stream::Attempt { attempt: l.attempt };
         let workspace = self.end_disposition(l.control, l.attempt);
         // The pin read and the receipt signed under one journal lock: a
-        // rotation (§19.4) swaps the key and raises the pin under it too, so
+        // rotation swaps the key and raises the pin under it too, so
         // a receipt never names one enrollment with the other's key.
         let said = self.journal(|j| {
             let Some(pin) = Pin::all(j)?.into_iter().find(|p| p.control == l.control) else { bail!("{}'s control plane isn't pinned here", l.attempt) };
@@ -1171,7 +1167,7 @@ impl Worker {
                 Ok(true)
             })
         })?;
-        // Kept until its end is acknowledged (S9 note): the sweep lets it go.
+        // Kept until its end is acknowledged: the sweep lets it go.
         if let Some(b) = l.block() {
             self.release_block(l.control, b);
         }
@@ -1205,7 +1201,7 @@ impl Worker {
         }
         let Some(block) = l.block() else { return Ok(true) };
         if close_pane {
-            // Until its close is proven, each sweep tries again (as C2).
+            // Until its close is proven, each sweep tries again.
             self.mem(|m| m.remote_close.insert((l.binding, l.spawn)));
             if self.close_with_proof(l.session(), block).await {
                 let outputs = self.before_attempt_end(l.control, l.attempt).await;
@@ -1261,7 +1257,7 @@ impl Worker {
     }
 
     /// Upload a blob to `control` for `attempt` with `purpose`. Blobs over 25 MiB
-    /// upload in 16 MiB chunks via `/worker/v1/blobs/{digest}/chunks/{i}` (§26.5).
+    /// upload in 16 MiB chunks via `/worker/v1/blobs/{digest}/chunks/{i}`.
     pub async fn put_blob(&self, control: ControlId, attempt: AttemptRef, purpose: &str, bytes: &[u8]) -> Result<crate::execution::ids::Digest> {
         let digest = crate::execution::ids::Digest::of(bytes);
         if !self.is_remote(control)
@@ -1282,8 +1278,8 @@ impl Worker {
         Ok(digest)
     }
 
-    /// Upload a `check_output` blob to `control` for `(lineage, generation, head)` (§26.5).
-    #[allow(dead_code)] // M4-F calls this for `RunChecks` outputs.
+    /// Upload a `check_output` blob to `control` for `(lineage, generation, head)`.
+    #[allow(dead_code)] // For `RunChecks` outputs.
     pub async fn put_lineage_blob(&self, control: ControlId, lineage: &str, generation: u32, head: &str, bytes: &[u8]) -> Result<crate::execution::ids::Digest> {
         let digest = crate::execution::ids::Digest::of(bytes);
         if !self.is_remote(control)
@@ -1338,7 +1334,7 @@ impl Worker {
     }
 }
 
-// ---- the owner's routes on this hub (§9.5's `wh worker`) -------------------------------
+// ---- the owner's routes on this hub (`wh worker`) --------------------------------------
 
 pub fn routes() -> Router<crate::hub::Shared> {
     Router::new()
@@ -1355,9 +1351,9 @@ struct RotateBody {
     control: Option<ControlId>,
 }
 
-/// `wh worker rotate` (§19.4): this worker's new key, proven by the old
+/// `wh worker rotate`: this worker's new key, proven by the old
 /// one. Applied: this hub's own control plane takes the new key too (its
-/// rekey, r2-N1). Sent with no answer yet: 202, and the worker sends it
+/// rekey). Sent with no answer yet: 202, and the worker sends it
 /// again until one comes.
 async fn rotate_route(State(shared): State<crate::hub::Shared>, axum::Json(b): axum::Json<RotateBody>) -> Response {
     let Some(w) = this_worker(&shared) else { return fail(StatusCode::NOT_FOUND, "This hub runs no worker") };
@@ -1436,7 +1432,7 @@ async fn enroll_route(State(shared): State<crate::hub::Shared>, axum::Json(b): a
     };
     match w.enroll(&b.server, &b.code, b.name.as_deref(), Some(&own)).await {
         Ok(p) => {
-            // S9 (§11): `execution.control` names it, beside this hub's own
+            // `execution.control` names it, beside this hub's own
             // control plane: the starts that are its go there from now on.
             let set = crate::control::forward::set_control(&shared, Some(&p.endpoint));
             if let Err(e) = &set {
@@ -1459,7 +1455,7 @@ async fn enroll_route(State(shared): State<crate::hub::Shared>, axum::Json(b): a
 struct LeaveBody {
     #[serde(default)]
     control: Option<ControlId>,
-    /// Make this worker a new key too (N8).
+    /// Make this worker a new key too.
     #[serde(default)]
     new_key: bool,
 }

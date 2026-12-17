@@ -65,12 +65,11 @@ pub struct Store {
     /// PR (hundreds, most finished long ago) was most of what that cost.
     /// `put_review_pr` writes through.
     review: std::sync::Mutex<Option<ReviewRows>>,
-    /// Notified after a commit that wrote a change row (docs/fleet-v2.md
-    /// §21.7): the change feed's long poll arms itself on it before it
-    /// reads (§21.4).
+    /// Notified after a commit that wrote a change row: the change feed's
+    /// long poll arms itself on it before it reads.
     changed: std::sync::Arc<tokio::sync::Notify>,
     /// The newest change `seq` `changed` was notified for: a commit that
-    /// wrote none wakes nobody (review r1's nit).
+    /// wrote none wakes nobody.
     notified_seq: std::sync::atomic::AtomicI64,
 }
 
@@ -182,7 +181,7 @@ impl Readers {
 
 /// What `Store::restore_from` did: the store's new feed epoch, its new
 /// authority and its new instance.
-#[allow(dead_code)] // `wh store restore` (M3-F) shows it.
+#[allow(dead_code)] // `wh store restore` shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Restored {
     pub epoch: String,
@@ -467,7 +466,7 @@ fn last_of(conn: &Connection, docket: &str) -> Result<Option<(i64, [u8; 32], Str
     Ok(Some((seq, prev, writer)))
 }
 
-/// A docket's head as the change feed names it (§21.1): the journal number
+/// A docket's head as the change feed names it: the journal number
 /// of the entry `last_of` reads as its last (its seq when it has none), the
 /// number its change row carries.
 pub(crate) fn head_of(conn: &Connection, docket: &str) -> Result<Option<i64>> {
@@ -659,16 +658,16 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('journal_id', ?1)", [crate::record::hex::encode(&crate::record::keys::random32()[..16])])?;
     conn.execute_batch(crate::fleet::store::SCHEMA)?;
     crate::fleet::store::upgrade(conn)?;
-    // Fleet v2's control plane (docs/fleet-v2.md §5.2): its own tables, in
+    // Fleet v2's control plane: its own tables, in
     // one transaction, each made only if it isn't there. Older builds
     // ignore them.
     conn.execute_batch(crate::control::store::SCHEMA).context("making the control plane's tables")?;
-    // M3's columns, tables and triggers (docs/fleet-v2.md §18.12, §21.7),
+    // M3's columns, tables and triggers,
     // right after them, in one transaction of their own.
     crate::control::store::migrate_m3(conn, &crate::time::now_ms())?;
-    // Compaction's index (§21.6, M3-D r1), after it: a rebuild there drops it.
+    // Compaction's index, after it: a rebuild there drops it.
     crate::control::compact::migrate(conn)?;
-    // M4's columns, tables, engine backfill and triggers (docs/fleet-v2.md §25.7, §26.10, §21.7).
+    // M4's columns, tables, engine backfill and triggers.
     crate::control::store::migrate_m4(conn, &crate::time::now_ms())?;
     // M5's provider columns and provider-pool feed triggers (docs/fleet-v2.md §10.9, §21.7).
     crate::control::store::migrate_m5(conn, &crate::time::now_ms())?;
@@ -880,7 +879,7 @@ impl Store {
         let own = own_strand(&conn)?;
         // A store copied from a backup isn't the one the file beside it
         // names: its feed's cursors are made stale before anything is
-        // served (docs/fleet-v2.md §21.5).
+        // served.
         let beside = path.parent().unwrap_or(Path::new(".")).join(crate::control::store::STORE_INSTANCE_FILE);
         if let crate::control::store::Instance::Rotated { epoch, authority } = crate::control::store::check_instance(&conn, &beside)? {
             say!(
@@ -933,15 +932,15 @@ impl Store {
     }
 
     /// Notified after each commit of a write, an ordered insert or a
-    /// docket's drop that wrote a change row (docs/fleet-v2.md §21.7). A waiter arms itself
+    /// docket's drop that wrote a change row. A waiter arms itself
     /// (`notified()`, then `enable()`) before it reads, since a notice sent
-    /// before it armed never reaches it (§21.4).
-    #[allow(dead_code)] // The feed's long poll (M3-D) waits on it.
+    /// before it armed never reaches it.
+    #[allow(dead_code)] // The feed's long poll waits on it.
     pub fn changed(&self) -> std::sync::Arc<tokio::sync::Notify> {
         self.changed.clone()
     }
 
-    /// `wh store restore` (§21.5), with the hub stopped. Nothing live is
+    /// `wh store restore`, with the hub stopped. Nothing live is
     /// touched until the copy has passed: `backup` is copied beside the
     /// store (a consistent copy, its write-ahead log included), checked (a
     /// Wheelhouse store: `meta` and `entries`, and SQLite's `quick_check`),
@@ -951,7 +950,7 @@ impl Store {
     /// when one is there already), the copy takes its place, and the file
     /// beside it names the copy's instance. What it did, for the CLI to say,
     /// including whether the copy is another control plane's.
-    #[allow(dead_code)] // `wh store restore` (M3-F) calls it.
+    #[allow(dead_code)] // `wh store restore` calls it.
     pub fn restore_from(backup: &Path, db: &Path) -> Result<Restored> {
         use crate::control::store as cs;
         ensure!(backup.is_file(), "{} isn't a file", backup.display());
@@ -1358,7 +1357,7 @@ impl Store {
     }
 
     /// One write transaction (`BEGIN IMMEDIATE`), for several entries and
-    /// other rows that must commit together (docs/fleet-v2.md §5.5). On
+    /// other rows that must commit together. On
     /// `Ok`, it commits, then the parsed states take each state written. On
     /// an error or a panic in `f`, nothing is kept: the transaction rolls
     /// back as it's dropped.
@@ -1465,8 +1464,8 @@ impl Store {
         let node = node.unwrap_or(&self.own).to_string();
         let node = node.as_str();
         let tx = self.conn.transaction()?;
-        // A bulk import: no change row per entry, one per docket at the end
-        // (docs/fleet-v2.md §21.7). The flag never outlives the transaction.
+        // A bulk import: no change row per entry, one per docket at the end.
+        // The flag never outlives the transaction.
         tx.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, '1')", [crate::control::store::META_CHANGES_BULK])?;
         // Each docket's place (the next seq, the chain so far) and state,
         // read once, kept as the batch goes.
@@ -2099,7 +2098,7 @@ mod tests {
         )
     }
 
-    /// The feed's docket hints (docs/fleet-v2.md §21.7): one change row per
+    /// The feed's docket hints: one change row per
     /// entry taken one at a time, and one per docket for a batch, at its
     /// newest entry, with the bulk flag gone once it commits.
     #[test]
@@ -2128,9 +2127,9 @@ mod tests {
     }
 
     /// `Store::changed` is notified after a commit that wrote a change row,
-    /// so the feed's long poll, armed before it reads, wakes (§21.4); never
-    /// for a write that rolled back, nor for a commit that wrote none
-    /// (review r1's nit: the long poll doesn't wake for nothing).
+    /// so the feed's long poll, armed before it reads, wakes; never for a
+    /// write that rolled back, nor for a commit that wrote none (the long
+    /// poll doesn't wake for nothing).
     #[tokio::test]
     async fn a_commit_notifies_changed_when_it_wrote_a_change() {
         let mut s = Store::in_memory().unwrap();
@@ -2284,7 +2283,7 @@ mod tests {
         assert!(s.insert_ordered_batch(None, &all[3..], opened, fold_in).unwrap().stopped.is_none());
         assert_eq!(contents(&s), contents(&one_at_a_time(&all).0));
 
-        // `Store::write` (docs/fleet-v2.md §5.5): several appends and rows
+        // `Store::write`: several appends and rows
         // of a caller's own commit all or nothing.
         let mut w = Store::in_memory().unwrap();
         let _ = w.states().unwrap();
@@ -2380,7 +2379,7 @@ mod tests {
 
     /// Two entries in one commit replicate as two appends do: each gets
     /// its own journal number, in order, on this node's strand, and a
-    /// peer's cursor reads both, then nothing more (docs/fleet-v2.md §5.5).
+    /// peer's cursor reads both, then nothing more.
     #[test]
     fn two_entries_in_one_commit_reach_a_peer_in_order() {
         let mut rnd = Rnd(31);

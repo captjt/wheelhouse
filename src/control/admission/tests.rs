@@ -1,4 +1,4 @@
-//! Run admission (§20, T08's admission part): `m3/admission.json`'s cases,
+//! Run admission (T08's admission part): `m3/admission.json`'s cases,
 //! the 429 on both creation routes with `retry-after`, a burst under load,
 //! and a replay that's never limited.
 
@@ -32,7 +32,7 @@ fn as_fixture(e: &ApiError, correlation: &Value) -> Value {
     v
 }
 
-/// §20.1: a bucket starts full, gives one token per `1000 / per_s` ms up to
+/// A bucket starts full, gives one token per `1000 / per_s` ms up to
 /// its burst, and says how long until the next one.
 #[test]
 fn a_bucket_refills_at_its_rate_up_to_its_burst() {
@@ -109,7 +109,7 @@ fn the_fixtures_429s_are_these() {
     assert!(decide(&a, "owner", "folder:/x", &none, &l, |_| 0).is_ok(), "the token was still there");
 }
 
-/// §20.2, the fixture's replay: a request accepted before passes whatever
+/// The fixture's replay: a request accepted before passes whatever
 /// the queue, and before the bucket.
 #[test]
 fn a_replay_is_never_limited() {
@@ -155,7 +155,7 @@ async fn post_run(shared: &Shared, body: &Value) -> (u16, Option<String>, Value)
     (status, after, v)
 }
 
-/// T08 (§20.1, §20.3) on `POST /api/v1/runs`: over the fleet's queue cap,
+/// T08 on `POST /api/v1/runs`: over the fleet's queue cap,
 /// and over a project's, a 429 with `retry-after` and nothing accepted; a
 /// replay of a request accepted before still answers 202.
 #[tokio::test]
@@ -221,7 +221,7 @@ async fn a_burst_over_the_bucket_gets_429s_with_their_waits() {
     assert_eq!(passed + limited, 40);
 }
 
-/// T08 on the legacy route (§20.3, r2-N7): `POST /api/agents/start` reaches
+/// T08 on the legacy route: `POST /api/agents/start` reaches
 /// the same check and answers 429 in its own shape, `error` the message,
 /// with `retry-after`; nothing opens. A replay of a start it took before
 /// answers as it did, even while the bucket is empty.
@@ -275,7 +275,7 @@ fn v_run(h: &crate::control::dispatch::tests::Scratch, request: &str) -> Value {
     Value::String(run)
 }
 
-/// §20.1 (M3r1-S18): `project_key` runs through `normalize::project`, so a
+/// `project_key` runs through `normalize::project`, so a
 /// Git run keys as `repo:<owner/name>` and hits that repo's per-project cap.
 #[tokio::test]
 async fn a_git_run_hits_its_repos_per_project_cap() {

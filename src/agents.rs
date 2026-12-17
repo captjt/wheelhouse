@@ -10,12 +10,12 @@
 //!   ended, for agents without hooks.
 //! - When the pane closes or the agent exits, the docket is released and done.
 //!
-//! Fleet v2 (docs/fleet-v2.md §7.3): the tracker is the one owner of "the
-//! agent left" for a run's pane (B1). A pane bound to a run (dispatched,
+//! Fleet v2: the tracker is the one owner of "the
+//! agent left" for a run's pane. A pane bound to a run (dispatched,
 //! basic, or attached by `wh join`, Review and Build) is on its run's
-//! docket, never one of its own (B2), and each release of it ends its
+//! docket, never one of its own, and each release of it ends its
 //! attempt in the same commit (A19t), through `control::agent_tx`. Herdr
-//! terminals and shared dockets stay on M0's path, with no run (N7, N9).
+//! terminals and shared dockets stay on M0's path, with no run.
 
 use anyhow::Result;
 use serde::Serialize;
@@ -36,7 +36,7 @@ use crate::record::fold::AgentRef;
 /// (`Grace`).
 pub(crate) const GRACE: Duration = Duration::from_secs(6);
 /// Extra wait past `GRACE` before A19t releases an embedded attempt that has
-/// required results still being read by `worker::results` (§26.6, §27.3).
+/// required results still being read by `worker::results`.
 pub(crate) const RESULT_WAIT: Duration = Duration::from_secs(30);
 /// How long a turn's end waits for the other half (the hook's message, or
 /// the status change) before it's written alone.
@@ -66,11 +66,10 @@ pub struct Tracked {
     /// reports itself working while a background task runs (a dev server,
     /// a watcher), between turns too, and messages would wait for that.
     pub turn_ended: Option<String>,
-    /// When its run's attempt was last noted seen `current` (review m1-d1
-    /// r3a): at most every `OBSERVED_EVERY`.
+    /// When its run's attempt was last noted seen `current`: at most every `OBSERVED_EVERY`.
     observed: Option<std::time::Instant>,
     /// For a Rex pane adopted before the mirror showed it as an agent: the
-    /// server's full-read counter at adoption (review m1-f r5 SF1). Absence
+    /// server's full-read counter at adoption. Absence
     /// counts only from a full read that started after this value (`>`), or
     /// positive close evidence (`mirror.gone`). Cleared once shown as an agent.
     adopted_at_read: Option<u64>,
@@ -101,7 +100,7 @@ pub(crate) fn pass(d: Duration) {
     SKEW.with(|s| s.set(s.get() + d));
 }
 
-/// How long a tracked agent has been shown gone (WH-FLEET §6): it runs
+/// How long a tracked agent has been shown gone: it runs
 /// while the mirror shows its absence (`Seen::Gone`), and holds, keeping
 /// what it counted, while the mirror can't say (`Seen::Unknown`), such as
 /// while its runtime isn't followed or a read of it failed.
@@ -142,7 +141,7 @@ thread_local! {
 
 /// Whether `block` is an embedded attempt with required results or a writable
 /// lineage checkpoint whose final pass has not been admitted yet and is still
-/// within `GRACE + RESULT_WAIT` (§26.5, §26.6, §27.3, r1-SF2, r1-SF7).
+/// within `GRACE + RESULT_WAIT`.
 fn waiting_for_results(core: &Core, block: &str, g: &Grace) -> bool {
     if g.elapsed() >= GRACE + RESULT_WAIT {
         return false;
@@ -223,14 +222,14 @@ pub struct Tracker {
     /// Panes answering a prompt you sent from the app: the reply is pushed
     /// to you, since you're away from the terminal.
     pub remote: std::collections::HashSet<String>,
-    /// The panes of attempts `mark_lost` kept charged (V8) that no docket
+    /// The panes of attempts `mark_lost` kept charged that no docket
     /// follows: a canceled run's pane, found by its name and closed. Each
     /// lets go of its attempt's slot once shown gone for the grace, as a
     /// followed pane's release does ([`held_absent`]).
     held: BTreeMap<String, Grace>,
     /// When an untracked `mirror.gone` entry was first noticed on a tick:
     /// kept for one `GRACE` so a `block_closed` arriving right before
-    /// `adopt` isn't dropped on the next tick (review m1-f r4 B1).
+    /// `adopt` isn't dropped on the next tick.
     gone_seen: BTreeMap<String, Instant>,
 }
 
@@ -242,9 +241,9 @@ pub struct Tracker {
 /// session wins over one without: a docket opened for the pane before it
 /// was found.
 ///
-/// A run's pane comes back first, on its run's docket, over any claim (B2,
-/// §7.3): each live binding's, Review's and Build's attached ones included
-/// (V5). Nothing is judged here, since the mirror is empty: a gone one's
+/// A run's pane comes back first, on its run's docket, over any claim:
+/// each live binding's, Review's and Build's attached ones included.
+/// Nothing is judged here, since the mirror is empty: a gone one's
 /// grace runs only once its follower has read its server in full, and
 /// then its release ends the attempt (A19t).
 pub fn load(core: &mut Core) -> Result<()> {
@@ -259,8 +258,8 @@ pub fn load(core: &mut Core) -> Result<()> {
     // teammate's are on their Mac.
     let me = core.team.as_ref().map(|t| t.config.handle.clone());
     // Claims on panes this Mac's worker holds for another control plane: a
-    // hub that ran before the partition was checked (M2-A) may have adopted
-    // them. Released below, once, with a note naming the run (M2-B r1).
+    // hub that ran before the partition was checked may have adopted
+    // them. Released below, once, with a note naming the run.
     let mut theirs: Vec<(String, String, crate::worker::partition::Held)> = Vec::new();
     for st in core.store.states()? {
         if !st.is_open() || matches!(st.protocol.as_str(), "review" | "build") || core.store.build_task(&st.id)?.is_some() {
@@ -271,9 +270,9 @@ pub fn load(core: &mut Core) -> Result<()> {
                 continue;
             }
             // A remote worker's pane is never this tracker's: its worker
-            // reports its end (B1, B6; M2-A r1). Nor is one this Mac's
-            // worker holds for another control plane (B6, §11): the
-            // partition is rebuilt before this runs (N8).
+            // reports its end. Nor is one this Mac's
+            // worker holds for another control plane: the
+            // partition is rebuilt before this runs.
             if remote_bound(core, &st.id, &a.agent.block) {
                 continue;
             }
@@ -316,7 +315,7 @@ pub fn load(core: &mut Core) -> Result<()> {
 
 /// Whether `block` on `docket` is a remote attempt's pane: a binding not
 /// released, on that docket's run, of an attempt a remote worker drives.
-/// Its end is its worker's events, never this tracker's (B1, B6). A failed
+/// Its end is its worker's events, never this tracker's. A failed
 /// read counts as remote: the tracker leaves a pane it can't place.
 pub fn remote_bound(core: &Core, docket: &str, block: &str) -> bool {
     core.store
@@ -330,17 +329,17 @@ pub fn remote_bound(core: &Core, docket: &str, block: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// The panes of the runs the tracker owns the end of (B1), as `load`
+/// The panes of the runs the tracker owns the end of, as `load`
 /// tracks them: each binding that's live (or stale: kept, M0) with its
 /// block, on its run's docket, with its app, its agent's session, and the
 /// Rex host its pane is on. Not:
 /// - a pending one: it isn't an agent yet (its wrapper waits to be
-///   activated), and its admission tracks it (B2);
+///   activated), and its admission tracks it;
 /// - a quarantined attempt's: no release ends it (A19t has no row from
 ///   Quarantined), so its pane is the owner's to resolve, through its
-///   attention item, never released again at each start (V8);
+///   attention item, never released again at each start;
 /// - one on a shared docket, or a local docket shared since: those have no
-///   runs (§6.4, N9).
+///   runs.
 ///
 /// A row that doesn't read is said and skipped: one bad row never keeps
 /// the hub from starting, nor the others from being tracked.
@@ -410,7 +409,7 @@ pub fn settle(core: &mut Core, docket: &str) {
         .collect();
     for b in gone {
         let reason = if core.mirror.panes.contains_key(&b) { "agent exited" } else { "pane closed" };
-        // A run's pane ends its attempt here too (§7.3's table, B1).
+        // A run's pane ends its attempt here too.
         if let Err(e) = let_go(core, docket, &b, reason, TrackerEnd::of_words(reason), None, false) {
             say!("agents: {docket}: {b} left while its pen was away, and still can't be said: {e:#}");
         }
@@ -432,7 +431,7 @@ pub fn reconcile(core: &mut Core, blocks: impl IntoIterator<Item = String>) {
     }
 }
 
-/// A pane nobody started through Wheelhouse is checked in order (§7.3):
+/// A pane nobody started through Wheelhouse is checked in order:
 /// its binding first (adopted into its run's docket; a pending one is
 /// skipped until its activation), then the worker's partition (M2), then
 /// Review's, Build's, an unknown start's, and a docket of its own.
@@ -448,7 +447,7 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
             //    A remote attempt's pane is its worker's, never this
             //    tracker's, even when this hub can see it (it follows that
             //    Rex as a basic host, before the skip or after a revoke):
-            //    `control::live` keeps it (B6; M2-B r1, S2).
+            //    `control::live` keeps it.
             if let Some((b, run, at)) = binding_of(core, block) {
                 if b.state != crate::execution::binding::BindingState::Pending && at.kind.tracker_owned() {
                     adopt(core, &run.docket, &a, None);
@@ -457,7 +456,7 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
                 return Ok(());
             }
             // 2. The worker's partition: a pane this Mac's worker runs for
-            //    another control plane (the laptop in M2, B6) isn't this
+            //    another control plane (the laptop in M2) isn't this
             //    tracker's at all.
             if served_elsewhere(core, block).is_some() {
                 return Ok(());
@@ -474,7 +473,7 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
             status(core, &p)
         }
         // Tracked from before the worker placed it: the partition wins, and
-        // the tracker neither judges nor writes for it (B6).
+        // the tracker neither judges nor writes for it.
         (_, true) if served_elsewhere(core, block).is_some() => Ok(()),
         (Some(p), true) => {
             if let Some(t) = core.agents.by_block.get_mut(block) {
@@ -496,15 +495,14 @@ fn reconcile_one(core: &mut Core, block: &str) -> Result<()> {
     }
 }
 
-/// §7.3's step 2 (B6, §11): a pane this Mac's worker runs for a remote
+/// Step 2 of `reconcile_one`: a pane this Mac's worker runs for a remote
 /// control plane, which the local tracker never adopts: whom
 /// `worker::Partition` holds `block` for, when that's another control
 /// plane's link. Read from the partition's memory, never the journal, so
 /// it's safe under the hub lock (its lock is a leaf).
 ///
 /// The partition is the booted worker's (`core.runs.partition`, set by
-/// `worker::boot_into` before `agents::load`), or the installed worker's
-/// (M2-B r1, S1).
+/// `worker::boot_into` before `agents::load`), or the installed worker's.
 pub fn served_elsewhere(core: &Core, block: &str) -> Option<crate::worker::partition::Held> {
     partition_of(core)?.remote(block)
 }
@@ -518,7 +516,7 @@ pub fn elsewhere_name(core: &Core, h: &crate::worker::partition::Held) -> String
     partition_of(core).and_then(|p| p.name(h.control)).unwrap_or_else(|| h.control.short())
 }
 
-/// Why a pane-keyed legacy route leaves `block` alone (B6, §11): the
+/// Why a pane-keyed legacy route leaves `block` alone: the
 /// worker holds it for another control plane, whose it is to drive. Its
 /// input comes only through that control plane's `Deliver`.
 pub fn elsewhere_refusal(core: &Core, block: &str) -> Option<String> {
@@ -528,14 +526,13 @@ pub fn elsewhere_refusal(core: &Core, block: &str) -> Option<String> {
 }
 
 /// Start, run or hold the grace of the tracked agent in `block` by what the
-/// mirror shows (WH-FLEET I07): only a shown absence counts toward its
+/// mirror shows: only a shown absence counts toward its
 /// release. A failed read, or a runtime that isn't followed, holds it.
 fn judge(core: &mut Core, block: &str) {
     let mut seen = core.mirror.seen(block);
     // A Rex pane never yet shown as an agent in the mirror is judged by
-    // absence only from a full read that started after its adoption (review
-    // m1-f r5 SF1, probe Q5). Positive close evidence (`mirror.gone`) counts
-    // at once.
+    // absence only from a full read that started after its adoption.
+    // Positive close evidence (`mirror.gone`) counts at once.
     if seen == Seen::Gone
         && !core.mirror.gone.contains(block)
         && let Some(at) = core.agents.by_block.get(block).and_then(|t| t.adopted_at_read)
@@ -581,7 +578,7 @@ pub fn tick(core: &mut Core) {
     // What the mirror shows can change with no pane changing (a runtime
     // lost or followed again, a read that failed or landed): each grace is
     // run or held by what it shows now. Never judge panes the mirror hasn't
-    // reported on yet (I07: an older full read never proves a newer pane gone).
+    // reported on yet (an older full read never proves a newer pane gone).
     let missing: Vec<String> = core.agents.by_block.iter().filter(|(_, t)| t.missing.is_some()).map(|(b, _)| b.clone()).collect();
     for b in &missing {
         judge(core, b);
@@ -598,7 +595,7 @@ pub fn tick(core: &mut Core) {
     held_absent(core);
     // Keep `mirror.gone` while an agent's docket tracks the pane, or for one
     // `GRACE` if untracked so a `block_closed` arriving before `adopt` isn't
-    // dropped before `/exec` adopts it (review m1-f r4 B1).
+    // dropped before `/exec` adopts it.
     let tnow = now();
     let Core { mirror, agents, .. } = core;
     for b in &mirror.gone {
@@ -610,7 +607,7 @@ pub fn tick(core: &mut Core) {
     agents.gone_seen.retain(|b, _| mirror.gone.contains(b));
 }
 
-/// V8's absence proof for the panes of attempts `mark_lost` kept charged
+/// The absence proof for the panes of attempts `mark_lost` kept charged
 /// that no docket follows ([`Tracker::held`]): each one's grace runs while
 /// the mirror shows it gone, holds while it can't say, and starts over
 /// while it shows the agent, as a followed pane's does. Once over, its
@@ -658,7 +655,7 @@ fn held_absent(core: &mut Core) {
     }
 }
 
-/// Review m1-d1 r3a (§3.4): a run's attempt that runs, whose pane this
+/// A run's attempt that runs, whose pane this
 /// tracker follows and a complete read shows, is seen `current`. Noted at
 /// most every `OBSERVED_EVERY`; a read ages it past the stale window. Not
 /// a change to the attempt: no revision, no record.
@@ -789,7 +786,7 @@ fn unsettled(core: &Core, docket: &str) -> Vec<Value> {
 /// session of the start's runtime and host, named as the start named it
 /// (`names`, [`start_names`]), the only pane there by that name, for one
 /// docket alone. That start is M0's note of it, or a basic run's attempt
-/// in Unknown (A31u), whose run comes back with it (V1).
+/// in Unknown (A31u), whose run comes back with it.
 fn unknown_start_of(core: &Core, p: &Pane, names: &[String]) -> Option<Unknown> {
     let host = crate::runtime::host_id(&p.block_id);
     let its = |n: &Value| n["host"] == host.as_str() && n["runtime"] == p.runtime.name() && names.iter().any(|x| n["name"] == x.as_str());
@@ -857,12 +854,12 @@ fn basic_label(core: &Core, run: &cs::RunRow) -> Option<String> {
     Some(bound.or_else(|| run.policy().label).unwrap_or_else(|| run.docket.clone()))
 }
 
-/// V1: the run on `docket` whose basic attempt is Unknown (A31u, its
+/// The run on `docket` whose basic attempt is Unknown (A31u, its
 /// create's outcome unknown) and whose pane is one named `names` on
 /// `host`'s Rex: the tracker adopts that pane by its label (A31a). Only on
 /// a docket this hub writes now: an agent starting there can't wait for
-/// its pen (N1). A canceled run's is adopted whatever the pen, to close it
-/// (V11e): its claim and its end wait for the pen (V2).
+/// its pen. A canceled run's is adopted whatever the pen, to close it:
+/// its claim and its end wait for the pen.
 fn basic_unknown(core: &Core, docket: &str, names: &[String], host: &str, runtime: crate::runtime::Kind) -> Option<(cs::RunRow, cs::AttemptRow)> {
     if runtime != crate::runtime::Kind::Rex {
         return None;
@@ -887,13 +884,13 @@ pub(crate) struct LostCanceled {
     binding: String,
 }
 
-/// V13a after A28: the name `p` carries, when it's the pane of a canceled
-/// basic run's attempt that was marked lost (by its owner, or by a share,
-/// V13d) before its pane was seen. The cancel stands, so the pane closes;
-/// nothing goes on the record, its attempt having ended. Per attempt
-/// (R5-1): one marked lost while its run was canceled (`exec_canceled_lost`), even
+/// After A28: the name `p` carries, when it's the pane of a canceled
+/// basic run's attempt that was marked lost (by its owner, or by a share)
+/// before its pane was seen. The cancel stands, so the pane closes;
+/// nothing goes on the record, its attempt having ended. Per attempt:
+/// one marked lost while its run was canceled (`exec_canceled_lost`), even
 /// once the run was retried and its current attempt is another. Only by a
-/// name that's its own (V13c): one such attempt, still held (A28 kept it
+/// name that's its own: one such attempt, still held (A28 kept it
 /// charged), whose binding carries the name on `p`'s host, with no pane
 /// yet or this one, and no other pane by that name there. Looked for as a
 /// pane turns up or changes, and over the panes shown already once a run
@@ -966,7 +963,7 @@ fn closing_lost(core: &mut Core, lost: &LostCanceled, p: &Pane) {
     }
 }
 
-/// V13a after A28, each sweep: the panes [`lost_canceled_of`] finds now,
+/// After A28, each sweep: the panes [`lost_canceled_of`] finds now,
 /// as (session, block), to close again until they're gone. Nothing to look
 /// for while no attempt marked lost after a cancel is kept charged.
 pub(crate) fn lost_canceled_panes(core: &Core) -> Vec<(String, String)> {
@@ -1017,7 +1014,7 @@ pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
         return Ok(false);
     }
     let Some(Unknown { docket, agent, prompt, run }) = unknown_start_of(core, p, &names) else {
-        // V13a after A28: a canceled run's pane turning up after it was
+        // After A28: a canceled run's pane turning up after it was
         // marked lost still closes.
         if let Some(lost) = lost_canceled_of(core, p, &names) {
             say!("runs: {} turned up as {}, the pane of {}, canceled and then marked lost: it closes, as its cancel stands", p.block_id, lost.name, lost.attempt);
@@ -1036,12 +1033,12 @@ pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
     let heard = from.as_deref().is_some_and(|o| core.store.state_arc(o).ok().flatten().is_some_and(|st| st.prompts > 0));
     let place = format!("{}/{}{}", crate::start::SESSION, agent.pane, if agent.host == "local" { String::new() } else { format!(" on {}", agent.host) });
     let claim = json!({ "source": "wheelhouse", "agent": agent });
-    // V10: its run was canceled while the create's outcome was unknown
+    // Its run was canceled while the create's outcome was unknown
     // (A31us): adopted all the same, then closed, and the tracker ends it
     // `canceled`.
     let canceled = run.as_ref().is_some_and(|(r, _)| r.desired == crate::execution::state::Desired::Cancel);
     match run {
-        // A31a (V1): the claim, with the run's fields, and its binding live,
+        // A31a: the claim, with the run's fields, and its binding live,
         // in one commit.
         Some((r, _)) => adopt_basic(core, p, &r, &agent, claim)?,
         None => drop(core.append(&docket, "claim", &Who::Hub, None, claim)?),
@@ -1085,7 +1082,7 @@ pub(crate) fn take_unknown(core: &mut Core, p: &Pane) -> Result<bool> {
     Ok(true)
 }
 
-/// A31a (V1): a basic attempt in Unknown goes Running as the tracker adopts
+/// A31a: a basic attempt in Unknown goes Running as the tracker adopts
 /// its pane by its label: its binding filled in with the pane (or made,
 /// when its start never knew one) and live, and the claim with the run's
 /// fields, in one commit. Read again inside it: one that moved since is
@@ -1209,8 +1206,8 @@ pub fn adopt(core: &mut Core, docket: &str, a: &AgentRef, prompt: Option<&str>) 
     if let Some(host) = resync_host {
         crate::runtime::rex::request_resync(host.as_deref());
     }
-    // A real `block_closed` may have landed before `/exec` adopted the pane
-    // (review m1-f r4 B1): start its grace now instead of missing the close.
+    // A real `block_closed` may have landed before `/exec` adopted the pane:
+    // start its grace now instead of missing the close.
     if core.mirror.gone.contains(&a.block) && served_elsewhere(core, &a.block).is_none() {
         judge(core, &a.block);
     }
@@ -1307,8 +1304,8 @@ fn release_as(core: &mut Core, block: &str, reason: &str, status: &str) -> Resul
     release_why(core, block, reason, TrackerEnd::of_words(reason), Some(status)).map(|_| ())
 }
 
-/// The pane leaves the docket the tracker has it on, for `why` (§7.3's
-/// table), and the tracker lets it go. `status`: as `release_as`; with
+/// The pane leaves the docket the tracker has it on, for `why`,
+/// and the tracker lets it go. `status`: as `release_as`; with
 /// none, the docket keeps its status. Returns the docket.
 fn release_why(core: &mut Core, block: &str, reason: &str, why: ReasonCode, status: Option<&str>) -> Result<Option<String>> {
     flush_turn(core, block)?;
@@ -1320,7 +1317,7 @@ fn release_why(core: &mut Core, block: &str, reason: &str, why: ReasonCode, stat
 }
 
 /// The hub stopped following this pane's Rex host on purpose: release it with
-/// the deliberate let-go reason (`ReasonCode::Left`) and no receipt (N1, N-c).
+/// the deliberate let-go reason (`ReasonCode::Left`) and no receipt.
 pub fn release_forgotten_host(core: &mut Core, block: &str, reason: &str) -> Result<()> {
     if let Err(e) = flush_turn(core, block) {
         say!("agents: turn {block}: {e:#}");
@@ -1334,10 +1331,10 @@ pub fn release_forgotten_host(core: &mut Core, block: &str, reason: &str) -> Res
 /// The record of a pane leaving `docket`: its `release` and, with
 /// `status`, `release_as`'s status rule (the last agent on a docket whose
 /// status is its own to set). When the pane is a run's (embedded, basic or
-/// attached), its attempt ends in the same commit (A19t, B1), `why` its
-/// reason, with the receipt §4.2 gives it (unless `no_receipt` is set for a
+/// attached), its attempt ends in the same commit (A19t), `why` its
+/// reason, with the receipt its edge gives it (unless `no_receipt` is set for a
 /// deliberate let-go). A shared docket's is M0's, written through its
-/// workspace, with no run (§6.4, N9).
+/// workspace, with no run.
 fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonCode, status: Option<&str>, no_receipt: bool) -> Result<()> {
     if shared(core, docket) {
         core.append(docket, "release", &Who::Hub, None, json!({ "reason": reason, "block": block }))?;
@@ -1369,14 +1366,14 @@ fn let_go(core: &mut Core, docket: &str, block: &str, reason: &str, why: ReasonC
     Ok(())
 }
 
-/// An attempt the tracker ended may have queued its worker's Settle (B1,
-/// in the same commit): the embedded link's waiting exchange hands it on
+/// An attempt the tracker ended may have queued its worker's Settle (in
+/// the same commit): the embedded link's waiting exchange hands it on
 /// now, rather than at its next heartbeat.
 fn settle_wake(core: &Core) {
     core.runs.outbox.notify_waiters();
 }
 
-/// The embedded worker's receipt signer (M1-C's `worker::signer()`), once
+/// The embedded worker's receipt signer (`worker::signer()`), once
 /// `worker::boot` installed it: none before, and none for a hub with no
 /// worker, whose attempts end with no receipt.
 fn receipts() -> Option<crate::worker::ReceiptSigner> {
@@ -1395,7 +1392,7 @@ thread_local! {
 }
 
 /// The embedded worker's key signs the `observed_exit` receipt of an
-/// attempt the tracker ends (A19t, B1, V9): M1-C's lock-free handle, with
+/// attempt the tracker ends (A19t): the signer's lock-free handle, with
 /// no journal read under the hub's lock. The receipt's boot is the one the
 /// control plane gives it, this process's, as the fixtures have it.
 impl SignReceipt for crate::worker::ReceiptSigner {
@@ -1404,7 +1401,7 @@ impl SignReceipt for crate::worker::ReceiptSigner {
     }
 }
 
-/// Whether `docket` is written through a Teams workspace (§6.4, N9),
+/// Whether `docket` is written through a Teams workspace,
 /// directly or as a local docket that was shared: its entries go through
 /// the workspace's outbox (`core.append`), never one `Core::commit`, and
 /// its panes never have a run.
@@ -1413,7 +1410,7 @@ fn shared(core: &Core, docket: &str) -> bool {
 }
 
 /// The binding a pane has, if one isn't released, with its run: what
-/// `hook`, `reconcile_one` and `load` ask first (§7.3, B2). A store that
+/// `hook`, `reconcile_one` and `load` ask first. A store that
 /// can't be read is said and taken as none: the pane is tracked as M0 did.
 fn binding_of(core: &Core, block: &str) -> Option<(cs::BindingRow, cs::RunRow, cs::AttemptRow)> {
     let c = core.store.conn();
@@ -1429,7 +1426,7 @@ fn binding_of(core: &Core, block: &str) -> Option<(cs::BindingRow, cs::RunRow, c
 }
 
 /// The pane's run, when the tracker owns its end there: a binding that
-/// isn't released, of an embedded, basic or attached attempt (B1), whose
+/// isn't released, of an embedded, basic or attached attempt, whose
 /// run is on `docket`.
 fn run_here(core: &Core, block: &str, docket: &str) -> Option<(cs::BindingRow, cs::RunRow, cs::AttemptRow)> {
     binding_of(core, block).filter(|(_, run, a)| a.kind.tracker_owned() && run.docket == docket)
@@ -1439,8 +1436,8 @@ fn run_here(core: &Core, block: &str, docket: &str) -> Option<(cs::BindingRow, c
 /// docket `to`, each run on a pane this hub tracks there ends (`exited`,
 /// `left`), in a commit of its own on `local`'s record, whose `release`
 /// says `via: "share"`. Once `local` is an alias its entries can't share a
-/// commit (§6.4), so this comes first. The panes stay tracked, and the
-/// share then moves them as today, on M0's path, with no run (N9). A run
+/// commit, so this comes first. The panes stay tracked, and the
+/// share then moves them as today, on M0's path, with no run. A run
 /// with no pane tracked yet is canceled. A run that can't end is said, and
 /// the share goes on. The attempts ended here.
 pub fn end_runs_for_share(core: &mut Core, local: &str, to: &str) -> Vec<crate::execution::ids::AttemptRef> {
@@ -1466,13 +1463,13 @@ pub fn end_runs_for_share(core: &mut Core, local: &str, to: &str) -> Vec<crate::
     }
     // A run with no pane tracked here was canceled and waited for before
     // (`dispatch::clear_for_share`), and settled in this hold
-    // (`dispatch::settle_for_share`, V13d): nothing is canceled here.
+    // (`dispatch::settle_for_share`): nothing is canceled here.
     let _ = to;
     out
 }
 
 /// For a caller whose own commit ends a pane's attempt through
-/// `control::agent_tx` (M1-D1's cancel with `keep_pane`, N3): the pane's
+/// `control::agent_tx` (a cancel with `keep_pane`): the pane's
 /// pending turn goes on the record first, as it does before any release
 /// here. After its commit, the caller drops the pane from
 /// `core.agents.by_block`.
@@ -1480,7 +1477,7 @@ pub fn before_release(core: &mut Core, block: &str) -> Result<()> {
     flush_turn(core, block)
 }
 
-/// N10: the agent's exec failed after its admission (`/exec {ok:
+/// The agent's exec failed after its admission (`/exec {ok:
 /// false}`). The tracker lets its pane go and ends its attempt through
 /// A19t (`failed`, `exec_failed`) in one commit, with its receipt. The
 /// embedded link's `worker::Admit::exec_failed` calls it under the lock.
@@ -1507,7 +1504,7 @@ fn never_work(core: &Core, st: &crate::record::fold::DocketState) -> Result<bool
         let hub = e.actor.typ == "hub";
         let quiet = match e.kind.as_str() {
             "open" | "claim" | "release" => true,
-            // A run's milestones aren't work either (docs/fleet-v2.md §6.5, S7).
+            // A run's milestones aren't work either.
             "observed" => matches!(e.data["what"].as_str(), Some("blocked" | "error" | "run")),
             "set" => e.data.get("status").is_some() && e.data.get("title").is_none() && e.data.get("hold").is_none(),
             _ => false,
@@ -1548,7 +1545,7 @@ pub fn valid_role(role: &str) -> std::result::Result<String, String> {
 }
 
 pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> Result<Value> {
-    // A pane held for another control plane is its run's (B6).
+    // A pane held for another control plane is its run's.
     if let Some(why) = elsewhere_refusal(core, block) {
         return Err(crate::control::agent_tx::Managed(why).into());
     }
@@ -1574,11 +1571,11 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
             anyhow::bail!("this pane is {p}'s, on {}", t.docket);
         }
     }
-    // A pane another run holds isn't joined elsewhere (§7.2, 409
+    // A pane another run holds isn't joined elsewhere (409
     // `binding_managed`): a dispatched or basic run's, or Review's or
-    // Build's. A join run's is exempt: the move ends it below (B3). Not a
+    // Build's. A join run's is exempt: the move ends it below. Not a
     // quarantined one's, which no release ends (A19t has no row from
-    // Quarantined): its owner resolves it or marks it lost first (R5-2).
+    // Quarantined): its owner resolves it or marks it lost first.
     let bound = binding_of(core, block);
     use crate::execution::state::AttemptPhase;
     if let Some((_, run, a)) = bound.as_ref().filter(|(_, run, a)| a.phase != AttemptPhase::Ended && (run.origin != "join" || a.phase == AttemptPhase::Quarantined)) {
@@ -1599,7 +1596,7 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
         None => None,
     };
     let leaving = format!("joined {docket}");
-    // A shared docket either side keeps M0's path (§6.4, N9): its entries go
+    // A shared docket either side keeps M0's path: its entries go
     // through its workspace, and can't share a commit. The pane's old
     // docket's release goes first, by itself, as M0 wrote it.
     let legacy = shared(core, docket);
@@ -1621,8 +1618,8 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
     }
     // Attaches, never allocates (A32): an `origin: join` run born Running,
     // with a binding of this pane, in the commit of its claim. And the old
-    // docket's release, with its join run's end (`joined_elsewhere`, B3),
-    // in that same commit. A Herdr terminal's join makes no run (N7).
+    // docket's release, with its join run's end (`joined_elsewhere`),
+    // in that same commit. A Herdr terminal's join makes no run.
     let x = attach_of(&p, docket, "join", "owner", role_spec(crate::execution::spec::RoleKind::Agent, None, role.map(str::to_string)), session.as_deref());
     let x = x.as_ref().map(Attaching::as_attach);
     // Not when the shared side's release went first, above.
@@ -1660,8 +1657,8 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
     Ok(json!({ "docket": docket, "others": others }))
 }
 
-/// A pane Review or Build opened (S2): its launch is theirs, unchanged, and
-/// its one claim records an attached run in the same commit (A32, §7.2).
+/// A pane Review or Build opened: its launch is theirs, unchanged, and
+/// its one claim records an attached run in the same commit (A32).
 pub struct Opened<'a> {
     pub docket: &'a str,
     /// The pane as the claim names it.
@@ -1683,9 +1680,9 @@ pub struct Opened<'a> {
 
 /// Review's and Build's one claim of a pane they opened, with its attached
 /// run (origin `review` or `build`, born Running, `activation:
-/// not_required`) and the run's fields on the claim, in one commit (S2,
-/// A32). A run that held the role instance gives it up there (`holds_role
-/// = 0`), and ends when the tracker lets its pane go (B1). A Herdr pane,
+/// not_required`) and the run's fields on the claim, in one commit
+/// (A32). A run that held the role instance gives it up there (`holds_role
+/// = 0`), and ends when the tracker lets its pane go. A Herdr pane,
 /// an app runs don't know, or a shared docket: the claim alone, as M0
 /// writes it. Track the pane first (`adopt`).
 pub fn claim_opened(core: &mut Core, o: Opened<'_>) -> Result<Option<agent_tx::Attached>> {
@@ -1729,7 +1726,7 @@ pub fn claim_opened(core: &mut Core, o: Opened<'_>) -> Result<Option<agent_tx::A
     Ok(attached)
 }
 
-/// A role for an attached run (§7.2): its kind, its exclusion key, and
+/// A role for an attached run: its kind, its exclusion key, and
 /// what the claim says.
 fn role_spec(kind: crate::execution::spec::RoleKind, instance: Option<String>, label: Option<String>) -> crate::execution::spec::RoleSpec {
     crate::execution::spec::RoleSpec { kind, instance, label, round: None }
@@ -1737,7 +1734,7 @@ fn role_spec(kind: crate::execution::spec::RoleKind, instance: Option<String>, l
 
 /// What an attached run (A32) records of a pane that's already there: a
 /// Rex pane on this Mac's Rex or a Rex host, running an agent app runs know.
-/// None for a Herdr terminal (N7) or another app: the pane is tracked as
+/// None for a Herdr terminal or another app: the pane is tracked as
 /// M0 tracks it, with no run.
 pub(crate) fn attach_of<'a>(
     p: &'a Pane,
@@ -1813,7 +1810,7 @@ pub fn leave(core: &mut Core, block: &str, reason: Option<&str>) -> Result<Value
     }
     let reason = reason.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("left");
     // From a run's pane, the attempt ends (`exited`, `left`) in the same
-    // commit (A19t, B3), and the pane goes unmanaged with a docket of its own.
+    // commit (A19t), and the pane goes unmanaged with a docket of its own.
     release_why(core, block, reason, ReasonCode::Left, None)?;
     // Its last agent left a docket the hub opened for its pane, with
     // nothing on it since: no prompt, turn, note, intent, link, check or
@@ -1874,7 +1871,7 @@ fn claim_in(core: &mut Core, block: &str, session: &str, source: &str, here: Opt
     claim_with(core, block, session, source, here, RunClaim::Plain)
 }
 
-/// What a session's claim does to the pane's run (B3).
+/// What a session's claim does to the pane's run.
 #[derive(Clone, Copy)]
 enum RunClaim<'a> {
     /// Nothing: the claim alone, as M0 writes it.
@@ -1917,7 +1914,7 @@ fn claim_with(core: &mut Core, block: &str, session: &str, source: &str, here: O
         let both = core.commit(&[Who::Hub], |tx, s| {
             ends(tx, s)?;
             // What waits for the docket (the end just queued behind earlier
-            // entries, V2) goes on the record first: the claim never
+            // entries) goes on the record first: the claim never
             // overtakes it.
             crate::control::record_outbox::drain_in(tx, s, &docket)?;
             agent_tx::claim_in(tx, s, &docket, block, session, source, &agent, matches!(run, RunClaim::Resume))
@@ -1926,7 +1923,7 @@ fn claim_with(core: &mut Core, block: &str, session: &str, source: &str, here: O
             Ok(_) if matches!(run, RunClaim::Ends(_)) => settle_wake(core),
             Ok(_) => {}
             // The docket's pen is away: the attempt's end still commits, its
-            // entries waiting for the pen (V2). The claim is refused, as M0's
+            // entries waiting for the pen. The claim is refused, as M0's
             // is, and the next session's claims it once the pen is back.
             Err(e) if matches!(run, RunClaim::Ends(_)) && matches!(e.downcast_ref::<crate::hub::Unwritable>(), Some(crate::hub::Unwritable::PenAway { .. })) => {
                 core.commit(&[Who::Hub], |tx, s| ends(tx, s))?;
@@ -1944,7 +1941,7 @@ fn claim_with(core: &mut Core, block: &str, session: &str, source: &str, here: O
 
 /// One call from an agent's hook: `event` is the agent's name for it.
 pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> Result<Value> {
-    // First (B6, §11): a pane this Mac's worker holds for another control
+    // First: a pane this Mac's worker holds for another control
     // plane is never a docket's here. The hook route hands it to the
     // worker (`worker::Worker::remote_hook`) before it takes this lock;
     // here, nothing is written for it.
@@ -1973,10 +1970,10 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
     if !core.agents.by_block.contains_key(block) {
         let a = pane_ref(core, block, app, cwd);
         // A pane bound to a run is on its run's docket, never one of its
-        // own (B2, §7.3). One whose wrapper isn't activated yet is the
+        // own. One whose wrapper isn't activated yet is the
         // run's admission's to track: nothing is written for it before.
         if let Some((b, run, at)) = binding_of(core, block) {
-            // A remote attempt's hooks reach its worker (B6): never this tracker.
+            // A remote attempt's hooks reach its worker: never this tracker.
             if b.state == crate::execution::binding::BindingState::Pending || !at.kind.tracker_owned() {
                 return Ok(json!({ "docket": run.docket }));
             }
@@ -1999,7 +1996,7 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             }
             let Some(s) = session else { return Ok(json!({})) };
             let t = core.agents.by_block[block].clone();
-            // The pane's run, when the tracker owns its end (B3): a resume
+            // The pane's run, when the tracker owns its end: a resume
             // of its binding's own session keeps it (A29); `/clear`, a fork
             // or another session ends it (A19t, `new_session`).
             let run = run_here(core, block, &t.docket);
@@ -2037,7 +2034,7 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
                     let fresh = core.store.state(&t.docket)?.is_some_and(|st| st.prompts == 0 && st.turns == 0);
                     if fresh && run.is_some() {
                         // A `/clear` on a fresh docket re-claims it, and its
-                        // run's attempt ends (§7.3).
+                        // run's attempt ends.
                         let why = format!("new session ({source})");
                         claim_with(core, block, s, source, None, RunClaim::Ends(&why))?;
                     } else if fresh {
@@ -2430,7 +2427,7 @@ pub fn pane_on(core: &Core, st: &crate::record::fold::DocketState, want: Option<
         return Err(peer_refusal(core, &home, &st.id));
     }
     // A pane the worker holds for another control plane is never one to
-    // answer, pick in or type into from here (B6, §11).
+    // answer, pick in or type into from here.
     let ours = |b: &str| match docket_of(core, b) {
         Some(d) => d == st.id,
         None => core.mirror.panes.contains_key(b) && st.agents.iter().any(|a| a.agent.block == b) && served_elsewhere(core, b).is_none(),
@@ -2465,7 +2462,7 @@ pub fn peer_refusal(core: &Core, home: &str, docket: &str) -> String {
 }
 
 /// The docket a pane is on, if any: never one of this hub's for a pane
-/// the worker holds for another control plane (B6).
+/// the worker holds for another control plane.
 pub fn docket_of(core: &Core, block: &str) -> Option<String> {
     if served_elsewhere(core, block).is_some() {
         return None;
@@ -2983,7 +2980,7 @@ mod tests {
         assert_eq!((st.status.as_str(), st.released.as_deref()), ("in_progress", Some("left")));
     }
 
-    /// A run's milestones aren't work (docs/fleet-v2.md §6.5, S7): an
+    /// A run's milestones aren't work: an
     /// empty pane docket with only `observed run` entries on it still goes
     /// when its last agent leaves.
     #[test]

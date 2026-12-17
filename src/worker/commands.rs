@@ -1,6 +1,6 @@
-//! What the worker does with each command (docs/fleet-v2.md §10.6). A
+//! What the worker does with each command. A
 //! command is journaled in `wj_commands` as it's applied, and a command
-//! seen before isn't applied again: its first disposition stands (§10.5).
+//! seen before isn't applied again: its first disposition stands.
 //! Effects come back as events, journaled before they're sent.
 
 use anyhow::Result;
@@ -31,9 +31,9 @@ impl Worker {
         if self.read(|t| t.command(control, cmd))?.is_some() {
             return Ok(());
         }
-        // A command a rotation moved to the new enrollment (§19.4) that was
+        // A command a rotation moved to the new enrollment that was
         // journaled under the old one: journaled again at its new cmd_seq,
-        // never applied twice (M3-E, review r1 B1).
+        // never applied twice.
         if self.moved_command(control, cmd)? {
             return Ok(());
         }
@@ -51,7 +51,7 @@ impl Worker {
                     Some(a) => {
                         self.reconcile_one(control, a).await;
                     }
-                    // Its own control plane's launches only (S9; M2-B r1, N2).
+                    // Its own control plane's launches only.
                     None => {
                         self.sweep_for(Some(control), super::recover::Pass::One).await;
                     }
@@ -63,7 +63,7 @@ impl Worker {
                 let d = d.clone();
                 tokio::spawn(async move { w.deliver(control, &d).await });
             }
-            // §9.2's answer by binding (M2-D): re-read and pressed in `deliver.rs`.
+            // An answer by binding: re-read and pressed in `deliver.rs`.
             Command::Answer(a) => {
                 self.tx(|t| t.put_command(control, cmd, "accepted"))?;
                 let w = self.clone();
@@ -72,15 +72,15 @@ impl Worker {
             }
             Command::Drain(_) | Command::Undrain => {
                 let drain = matches!(cmd.body, Command::Drain(_));
-                // A remote control plane drains its own offers only (M2-A).
+                // A remote control plane drains its own offers only.
                 if self.is_remote(control) {
                     self.remote_drain(control, drain);
                 } else {
                     self.mem(|m| m.draining = drain);
-                    // Kept in the journal, so a restart is still drained (M2-A r1).
+                    // Kept in the journal, so a restart is still drained.
                     self.journal(|j| if drain { j.set_meta("draining", "1") } else { j.forget_meta("draining").map(|_| ()) })?;
                 }
-                // Its own control plane's attempts only (S9; M2-B r1, N1).
+                // Its own control plane's attempts only.
                 let active: Vec<AttemptRef> = self.read(|t| Ok(open_launches(t)?.into_iter().filter(|l| l.control == control).map(|l| l.attempt).collect()))?;
                 self.tx(|t| {
                     t.put_command(control, cmd, "accepted")?;
@@ -109,7 +109,7 @@ impl Worker {
                 })?;
                 self.events.notify_waiters();
             }
-            // M4 minor-1 commands (§28.1).
+            // M4 minor-1 commands.
             Command::Refresh(r) => self.refresh(control, cmd, r)?,
             Command::RunChecks(rc) => super::checks::run(self, control, cmd, rc)?,
             Command::ReleaseLineage(rl) => self.release_lineage_cmd(control, cmd, rl)?,
@@ -118,30 +118,29 @@ impl Worker {
         Ok(())
     }
 
-    /// §5.4 #3a: decide locally and atomically. A fence from an earlier
-    /// Cancel declines it (S4); so does a draining worker; the workspace
+    /// Decide locally and atomically. A fence from an earlier
+    /// Cancel declines it; so does a draining worker; the workspace
     /// lock is `wj_lock`. Slots are counted in the same transaction across
-    /// every control plane this worker takes offers from (S9), so two links
+    /// every control plane this worker takes offers from, so two links
     /// offering the last slot at once get one reservation between them;
-    /// unmanaged agents count too. No limit in M1 and M2 (§8.2).
+    /// unmanaged agents count too. No limit in M1 and M2.
     fn offer(&self, control: ControlId, cmd: &WireCommand, o: &Offer) -> Result<()> {
-        // Drained or revoked per link (S9; M2-B r1, N3): this hub's own
+        // Drained or revoked per link: this hub's own
         // control plane's drain never refuses another's offers.
         let stopped = if self.is_remote(control) { self.remote_stopped(control) } else { self.mem(|m| m.draining || m.revoked) };
-        // §10.8: a full outbox takes no new work; control and terminal events go on.
+        // A full outbox takes no new work; control and terminal events go on.
         let full = self.outbox_full(control);
-        // Read before the journal's lock: the mirror is the hub's (§5.4).
+        // Read before the journal's lock: the mirror is the hub's.
         let unmanaged = if self.settings.slots == u32::MAX { 0 } else { self.unmanaged_agents(&self.observe.panes())? };
         let stream = Stream::Attempt { attempt: o.attempt };
         // The key the reservation keeps is checked against the workspace
-        // offered, so what the key says is the spec's (M3-I r1, S7).
+        // offered, so what the key says is the spec's.
         let misfit = super::workspace::key_fits(&o.workspace, &o.workspace_key.0, o.attempt).err();
         if let Some(why) = &misfit {
             say!("worker: {}'s Offer is declined: {why}", o.attempt);
         }
-        // §19.2: judged by the grant this control plane last sent, applied
-        // before this reply's commands; a grant reason is never permanent
-        // (M3r1-S12; M3-E, review r1 B1).
+        // Judged by the grant this control plane last sent, applied
+        // before this reply's commands; a grant reason is never permanent.
         let by_grant = self.grant_refuses(control, o);
         let reserved = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
@@ -194,7 +193,7 @@ impl Worker {
     /// A Folder's Prepare is a path check: `Prepared` with no `Preparing`
     /// (A5). An isolated Git workspace is checked from the command first
     /// (A6r's refusals), then made from this Mac's own clone by a task of its
-    /// own (§18.11, `workspace`): `Preparing`, then `Prepared` or
+    /// own (`workspace`): `Preparing`, then `Prepared` or
     /// `PrepareFailed`. M4 adds the other Git modes.
     fn prepare(&self, control: ControlId, cmd: &WireCommand, p: &Prepare) -> Result<()> {
         let now = self.mono_ms();
@@ -207,7 +206,7 @@ impl Worker {
         let stream = Stream::Attempt { attempt: p.attempt };
         let prepared = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
-            // Another control plane's offer is never touched (S9): this one
+            // Another control plane's offer is never touched: this one
             // holds no such reservation here.
             if t.reservation(p.offer)?.is_some_and(|r| r.control != control) {
                 let detail = "this worker holds no such offer for this control plane".to_string();
@@ -215,7 +214,7 @@ impl Worker {
             }
             // A second Prepare for what's being prepared, prepared already,
             // or bound, is ignored: what the first made stands, and its
-            // reservation with it (M3-I r1, S5).
+            // reservation with it.
             let state = t.reservation(p.offer)?.map(|r| r.state);
             if matches!(state, Some(ReservationState::Preparing | ReservationState::Launched)) || (state == Some(ReservationState::Held) && (ready || making)) {
                 return Ok(Some(Prepared::Again));
@@ -322,7 +321,7 @@ impl Worker {
         Ok(())
     }
 
-    /// The pane's name (§8.3 step 1, N): `Bind.label`, or the first free
+    /// The pane's name: `Bind.label`, or the first free
     /// `D-12-2`, `D-12-3`, … in that session of its own Rex, counting the
     /// panes this worker is launching that the mirror hasn't shown yet.
     fn pane_name(&self, session_label: &str, base: &str) -> String {
@@ -330,7 +329,7 @@ impl Worker {
         if let Ok(names) = self.pending_names() {
             taken.extend(names);
         }
-        // V13c: an open launch's name is taken, a fenced one with no pane
+        // An open launch's name is taken, a fenced one with no pane
         // known included: it may still find its pane by that name.
         if let Ok(open) = self.read(super::open_launches) {
             taken.extend(open.into_iter().filter_map(|l| l.label).filter_map(|n| n.split_once('/').filter(|(s, _)| *s == session_label).map(|(_, l)| l.to_string())));
@@ -342,7 +341,7 @@ impl Worker {
     }
 
     /// After a restart, the folder of a reservation a spawn was launched
-    /// from (M1-F's F2): its workspace key, `folder:<this worker>:<path>`,
+    /// from: its workspace key, `folder:<this worker>:<path>`,
     /// checked again as Prepare checks it (still a folder on this Mac).
     /// Never a held one's (the new boot declines it, A3), nor another
     /// worker's key.
@@ -360,28 +359,28 @@ impl Worker {
         Ok(self.mem(|m| m.names.values().cloned().collect()))
     }
 
-    /// §8.3 step 1: journal the launch, then create the wrapper's pane,
+    /// Journal the launch, then create the wrapper's pane,
     /// then journal what Rex said (M0's three outcomes) and say it.
     async fn bind(&self, control: ControlId, cmd: &WireCommand, b: &Bind) -> Result<()> {
         let stream = Stream::Attempt { attempt: b.attempt };
         // A binding another control plane's launch has here isn't this
-        // one's to replace or void (S9): the command is rejected.
+        // one's to replace or void: the command is rejected.
         if let Some(other) = self.read(|t| t.latest_launch(b.binding))?.filter(|l| l.control != control) {
             anyhow::bail!("binding {} is another control plane's here ({})", b.binding.short(), other.control.short());
         }
         // The folder or worktree Prepare made ready, kept in memory. After a
-        // restart, a launched folder reservation's own key names it (F2). With
+        // restart, a launched folder reservation's own key names it. With
         // neither, nothing is created, which is definite (A8a, then A8).
         let cwd =
             self.read(|t| t.reservation_of(control, b.attempt))?.and_then(|r| self.mem(|m| m.spaces.get(&r.offer).and_then(|s| s.1.clone())).or_else(|| self.launched_folder(&r)));
         let fenced = self.read(|t| t.fenced(control, b.attempt))?;
         let label = self.pane_name(&b.session_label, &b.label);
-        // §8.4 rule 1, §22.5 step 1: the create's key, journaled with its intent.
+        // The create's key, journaled with its intent.
         let key = self.rex.create_key(b.binding, b.spawn);
         let wrong = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             if let Some(old) = t.latest_launch(b.binding)?.filter(|l| l.spawn < b.spawn) {
-                // A8a: the spawn this one replaces is void [decided in §4.2].
+                // A8a: the spawn this one replaces is void.
                 t.void_launch(b.binding, old.spawn, ReasonCode::NotCreated)?;
             }
             if fenced {
@@ -414,13 +413,13 @@ impl Worker {
         let cwd = cwd.unwrap_or_default();
         let argv = self.wrapper_argv(b.correlation);
         let anchor = match &b.place {
-            // Beside one of its own control plane's panes only (S9).
+            // Beside one of its own control plane's panes only.
             crate::execution::wire::Place::Beside { anchor, .. } => {
                 self.read(|t| Ok(t.latest_launch(*anchor)?.filter(|l| l.control == control).and_then(|l| l.block().map(str::to_string))))?
             }
             crate::execution::wire::Place::Tab => None,
         };
-        // The create is a task of its own (review m1-d1 r1, D1-2): its
+        // The create is a task of its own: its
         // intent is journaled and the command accepted already, its outcome
         // is journaled and said as events when Rex answers, and the commands
         // after it (another start's Bind) don't wait on this one's Rex.
@@ -451,7 +450,7 @@ impl Worker {
             // this task (`stop`): the pane it made is closed with proof now,
             // or, refused, it ends. An outcome that isn't known proves
             // nothing: the sweep's rule settles it (a record, or its pane by
-            // its name, or its absence under complete coverage; R2-4, C2).
+            // its name, or its absence under complete coverage).
             if let Ok(Some(l)) = w.read(|t| t.launch(b.binding, b.spawn))
                 && l.fenced
                 && !l.ran()
@@ -467,7 +466,7 @@ impl Worker {
 
     /// Journal and say a create's outcome. A wrapper that registered first
     /// proved the creation: its identity stands, and an Unknown or a
-    /// NotCreated after it changes nothing (§8.3 step 2).
+    /// NotCreated after it changes nothing.
     pub(super) fn created(&self, control: ControlId, b: &Bind, label: &str, outcome: CreateOutcome) -> Result<()> {
         let stream = Stream::Attempt { attempt: b.attempt };
         let ins = self.capability_instance();
@@ -475,7 +474,7 @@ impl Worker {
         let block = self.tx(|t| {
             let Some(l) = t.launch(b.binding, b.spawn)? else { return Ok(None) };
             let registered = l.registered.is_some();
-            // C7: once the journal says Created (a registration, or the
+            // Once the journal says Created (a registration, or the
             // sweep's find of the wrapper's record), a create reply never
             // downgrades it. The same pane's reply only fills in the session
             // a registration couldn't know, and says Bound then.
@@ -537,16 +536,16 @@ impl Worker {
         Ok(())
     }
 
-    /// The Rex installation's id for a binding (`RuntimeCap::instance`, B5).
+    /// The Rex installation's id for a binding (`RuntimeCap::instance`).
     pub fn capability_instance(&self) -> String {
         self.rex.ids().instance
     }
 
-    /// §8.3 step 4's first half: journal the Activate, then wake the
+    /// Journal the Activate, then wake the
     /// wrapper's poll, which consumes it. Delayed past its TTL, for an older
     /// generation, after a Cancel, or for a void launch: refused. An
-    /// isolated Git attempt's agent runs in this worker's own worktree
-    /// (§18.11): the Launch's `cwd` is set to it, and one naming any other
+    /// isolated Git attempt's agent runs in this worker's own worktree:
+    /// the Launch's `cwd` is set to it, and one naming any other
     /// path is refused.
     fn activate(&self, control: ControlId, cmd: &WireCommand, a: &Activate) -> Result<()> {
         let stream = Stream::Attempt { attempt: a.attempt };
@@ -580,7 +579,7 @@ impl Worker {
             self.events.notify_waiters();
         } else {
             // Save minor-1 result watches and lineage metadata only after the
-            // activation passed all refusal checks (r1-Open1).
+            // activation passed all refusal checks.
             if !a.results.is_empty()
                 && let Some(ws_cwd) = &cwd
             {
@@ -613,9 +612,9 @@ impl Worker {
         Ok(())
     }
 
-    /// The fence first (S4): an unconsumed activation of this attempt is
+    /// The fence first: an unconsumed activation of this attempt is
     /// refused from now on, and an Offer not seen yet is declined. Then
-    /// stop it. An embedded attempt whose agent ran is the tracker's (B1):
+    /// stop it. An embedded attempt whose agent ran is the tracker's:
     /// with `close_pane` its pane closes, and the tracker ends it; without,
     /// the worker interrupts it. One that never started is closed with
     /// proof, and `Stopped {never_started}` ends it (A21).
@@ -645,13 +644,13 @@ impl Worker {
 
     /// Stop a launch its control plane canceled (a Cancel, or Welcome's
     /// `Stop`), its fence already journaled. "Ran" means its exec was
-    /// admitted (C1): only then is the agent there, and the tracker owns its
-    /// end (B1): the worker closes its pane, or interrupts it. Anything
+    /// admitted: only then is the agent there, and the tracker owns its
+    /// end: the worker closes its pane, or interrupts it. Anything
     /// short of that, a consumed activation whose admission hasn't come
     /// included, is closed with proof and ends `Stopped {never_started}`
-    /// (A21); without proof yet, the sweep tries again (C2).
+    /// (A21); without proof yet, the sweep tries again.
     pub(super) async fn stop(&self, l: &super::journal::Launch, close_pane: bool) -> Result<()> {
-        // A remote attempt that ran proves its own stop (A21, M2-A).
+        // A remote attempt that ran proves its own stop (A21).
         if self.stop_remote(l, close_pane).await? {
             return Ok(());
         }
@@ -676,7 +675,7 @@ impl Worker {
         let l = self.read(|t| t.launch(l.binding, l.spawn))?.unwrap_or_else(|| l.clone());
         // No pane known, and Rex may have made one (no reply, or an earlier
         // boot's create): nothing proves it isn't there. The sweep's rule
-        // settles it (R2-4, C2).
+        // settles it.
         if l.block().is_none() && matches!(l.create, CreateOutcome::Pending | CreateOutcome::Unknown { .. }) {
             return Ok(());
         }
@@ -685,7 +684,7 @@ impl Worker {
 
     /// The worker ends a launch itself: the event, and its reservation
     /// released, in one journal transaction. (A cancel's fence is
-    /// `wj_fences`; a launch is void only for §5.3's reasons.)
+    /// `wj_fences`; a launch is void only for the journal's own reasons.)
     pub(super) fn end_launch(&self, l: &super::journal::Launch, event: EventBody) -> Result<()> {
         let ended = self.tx(|t| {
             // Once only: a launch whose reservation is already released has
@@ -710,9 +709,9 @@ impl Worker {
         Ok(())
     }
 
-    /// B1: the control plane ended the attempt itself. Free its reservation
+    /// The control plane ended the attempt itself. Free its reservation
     /// and lock, and send nothing more for it. Its workspace goes as
-    /// `Settle.workspace` says (none: `released`, M3r1-S15): an isolated
+    /// `Settle.workspace` says (none: `released`): an isolated
     /// worktree is removed, unless the end retains or keeps it; a folder is
     /// never touched.
     fn settle(&self, control: ControlId, cmd: &WireCommand, s: &Settle) -> Result<()> {
@@ -753,7 +752,7 @@ impl Worker {
         Ok(())
     }
 
-    /// §26.8, §28.1: `Command::Refresh` fetches new commits into `r.git_ref`
+    /// `Command::Refresh` fetches new commits into `r.git_ref`
     /// without touching the working tree, then journals `EventBody::Refreshed`.
     fn refresh(&self, control: ControlId, cmd: &WireCommand, r: &crate::execution::wire::Refresh) -> Result<()> {
         self.tx(|t| t.put_command(control, cmd, "accepted"))?;
@@ -767,7 +766,7 @@ impl Worker {
         Ok(())
     }
 
-    /// §26.5, §28.1: `Command::ReleaseLineage` releases exactly one generation's
+    /// `Command::ReleaseLineage` releases exactly one generation's
     /// worktree of a lineage; newer generations are never touched.
     fn release_lineage_cmd(&self, control: ControlId, cmd: &WireCommand, rl: &crate::execution::wire::ReleaseLineage) -> Result<()> {
         self.tx(|t| t.put_command(control, cmd, "accepted"))?;
@@ -782,7 +781,7 @@ impl Worker {
         Ok(())
     }
 
-    /// §26.2, §28.1 (M4r1-S15, r1-SF3): `Command::Finish` closes the attempt's
+    /// `Command::Finish` closes the attempt's
     /// pane and ends a remote attempt with `Outcome::Exited, ReasonCode::Finished`
     /// (after final result check and optional checkpoint cut). Runs off `apply`'s
     /// command loop; refuses (`CommandRejected`) if no launch exists for
@@ -832,7 +831,7 @@ impl Worker {
     }
 
     /// Cut a checkpoint for a writable lineage attempt once (idempotent per
-    /// `(control, attempt)`), returning its manifest digest if cut (§26.5, r1-SF2).
+    /// `(control, attempt)`), returning its manifest digest if cut.
     pub(super) async fn cut_attempt_checkpoint(&self, control: ControlId, attempt: AttemptRef) -> Option<crate::execution::ids::Digest> {
         let done_key = format!("cp.cut.{control}.{attempt}");
         if let Ok(Some(raw)) = self.journal(|j| j.meta(&done_key))
@@ -861,7 +860,7 @@ impl Worker {
     }
 
     /// Final result check and (for a writable lineage) checkpoint cut before an
-    /// attempt ends (§26.5, §26.6). Returns any checkpoint manifest digests to
+    /// attempt ends. Returns any checkpoint manifest digests to
     /// include in the receipt's `outputs`.
     pub(super) async fn before_attempt_end(&self, control: ControlId, attempt: AttemptRef) -> Vec<crate::execution::ids::Digest> {
         let _ = super::results::final_check(self, control, attempt, std::time::Duration::ZERO).await;
@@ -882,7 +881,7 @@ mod tests {
     use crate::execution::wire::Place;
     use crate::worker::journal::random_id;
 
-    /// C7: once the journal says Created, a create reply never downgrades
+    /// Once the journal says Created, a create reply never downgrades
     /// it; the same pane's reply fills in the session a registration
     /// couldn't know, and says Bound once.
     #[test]

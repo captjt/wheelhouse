@@ -1,20 +1,20 @@
-//! The embedded link (docs/fleet-v2.md §8.1): the hub's control plane and
+//! The embedded link: the hub's control plane and
 //! its own worker, in one `wh serve`, speaking the worker protocol by
 //! direct calls instead of HTTPS. Same messages, sequence numbers and
-//! outbox rows as a remote link (§10).
+//! outbox rows as a remote link.
 //!
 //! - [`install`]: at boot, the control plane enrolls its embedded worker
-//!   (§8.2) before the link registers, and admits through the hub.
+//!   before the link registers, and admits through the hub.
 //! - [`HubAdmit`]: `worker::Admit`, the `/exec` handler's way in. `started`
 //!   commits A11 (or A23a) with `agents::adopt` after it, under the same
-//!   lock (B2, N1); `exec_failed` ends the attempt through the tracker's
-//!   A19t, `failed`, `exec_failed` (N10).
+//!   lock; `exec_failed` ends the attempt through the tracker's
+//!   A19t, `failed`, `exec_failed`.
 //! - [`Embedded`]: `worker::link::ControlLink`: `register` answers Welcome,
-//!   `exchange` admits the worker's events in one commit (§5.4 #4) and
+//!   `exchange` admits the worker's events in one commit and
 //!   hands back what waits in the outbox, waiting for one when there's none.
 //! - [`run`]: the worker's `pump` over that link, supervised.
 //!
-//! Locks (§8.1): the worker never holds its journal while it calls in here,
+//! Locks: the worker never holds its journal while it calls in here,
 //! and nothing here calls the worker while it holds the hub's.
 
 use anyhow::{Context, Result, bail};
@@ -33,7 +33,7 @@ use crate::hub::Shared;
 use crate::worker::link::{BoxFut, ControlLink};
 use crate::worker::{Admission, Admit, ExecStart, Worker};
 
-/// At boot, before the link registers (§8.1, §8.2): the control plane
+/// At boot, before the link registers: the control plane
 /// enrolls its embedded worker (`exec_workers`, `kind: embedded`, labeled
 /// with the fleet node id or `this-mac`, the owner's trust, every role),
 /// the dispatcher takes it, and `/exec` admits through this hub. Without
@@ -47,7 +47,7 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
         let control = core.store.write(|tx| {
             let c = tx.conn();
             let control = cs::control_id(c)?;
-            // A key made while the hub was down is a rekey too (r2-N1):
+            // A key made while the hub was down is a rekey too:
             // never a key changed in place under its enrollment.
             if cs::embedded_worker(c)? == Some(w.worker) {
                 rekey(c, w.worker, &key, &at)?;
@@ -60,8 +60,8 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
         core.runs.worker = Some(w.clone());
         control
     };
-    // Every other control plane is remote to it (M2-B r1, S3). Its
-    // journal, never under the hub lock (§8.1).
+    // Every other control plane is remote to it. Its
+    // journal, never under the hub lock.
     w.set_own_control(control)?;
     w.set_admit(Arc::new(HubAdmit(shared.clone())));
     w.set_blobs(Arc::new(HubBlobs(shared.clone())));
@@ -70,7 +70,7 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
 
 /// The embedded worker made a new key (`wh worker leave --new-key`, or a
 /// rotation with a remote control plane): this control plane takes it as
-/// a rotation (§19.4, r2-N1), so its receipts are checked by the key of
+/// a rotation, so its receipts are checked by the key of
 /// their own enrollment from now on.
 pub fn rekeyed(shared: &Shared, w: &Worker) -> Result<()> {
     rekeyed_to(shared, w, &w.signer.keyid())
@@ -78,7 +78,7 @@ pub fn rekeyed(shared: &Shared, w: &Worker) -> Result<()> {
 
 /// `rekeyed` with the key the worker is about to sign with: called before
 /// its signer swaps, so no tracker receipt names the old enrollment with
-/// the new key (review r1 N3). The same key again changes nothing.
+/// the new key. The same key again changes nothing.
 pub fn rekeyed_to(shared: &Shared, w: &Worker, key: &str) -> Result<()> {
     let mut core = shared.lock();
     if core.runs.worker.as_ref().is_none_or(|x| x.worker != w.worker) {
@@ -93,7 +93,7 @@ pub fn rekeyed_to(shared: &Shared, w: &Worker, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// r2-N1: the embedded worker's new `key` applied as §19.4 step 3 does,
+/// The embedded worker's new `key` applied as a rotation's commit does,
 /// with no invite or `prior` (the process that holds the old key is the one
 /// asking), in the caller's transaction: `enrollment` + 1, the key in
 /// `exec_worker_keys` and the old one retired, every attempt not Ended
@@ -120,7 +120,7 @@ pub fn install_booted(shared: &Shared) {
     if let Err(e) = install(shared, &w) {
         say!("runs: the embedded worker isn't enrolled, so starts take the legacy path: {e:#}");
     }
-    // V11c's boot step, here before anything is served: a run submitted in
+    // The dispatcher's boot step, here before anything is served: a run submitted in
     // the boot window is never taken for one the last boot left.
     crate::control::dispatch::settle_left(shared);
 }
@@ -139,7 +139,7 @@ pub async fn run(shared: Shared) {
     };
     loop {
         // A switch of Rex's backend changes RuntimeCap: register again
-        // (§22.3), counted before the pump's register reads it (M3-C r1 N3).
+        // (counted before the pump's register reads it).
         let seen = w.rex.switch_count();
         if let Err(e) = w.rex.until_switched_from(seen, w.pump(link.clone())).await {
             say!("runs: the embedded link stopped: {e:#}; it starts again in a second");
@@ -148,10 +148,10 @@ pub async fn run(shared: Shared) {
     }
 }
 
-// ---- admission (B2, N1, N10) ----------------------------------------------------------
+// ---- admission ------------------------------------------------------------------------
 
 /// `worker::Blobs` for the embedded worker: direct access to the hub's blob
-/// store, checking the same digest rules without HTTP (§26.5).
+/// store, checking the same digest rules without HTTP.
 pub struct HubBlobs(pub Shared);
 
 impl crate::worker::Blobs for HubBlobs {
@@ -182,7 +182,7 @@ impl crate::worker::Blobs for HubBlobs {
 pub struct HubAdmit(pub Shared);
 
 impl Admit for HubAdmit {
-    /// §5.4 #3b: M1-B's `started_embedded` (A11 from Starting, or A23a from
+    /// `started_embedded` (A11 from Starting, or A23a from
     /// Unknown with prior Starting, idempotent), which runs `agents::adopt`
     /// after its commit under the same lock.
     fn started(&self, s: &ExecStart) -> Admission {
@@ -209,8 +209,8 @@ impl Admit for HubAdmit {
         }
     }
 
-    /// N10: the agent's exec failed after its admission. The tracker's end
-    /// (M1-D2's `agents::exec_failed`): the pane's release and A19t
+    /// The agent's exec failed after its admission. The tracker's end
+    /// (`agents::exec_failed`): the pane's release and A19t
     /// (`failed`, `exec_failed`) in one commit, with the worker's
     /// `observed_exit` receipt, then `Settle`.
     fn exec_failed(&self, s: &ExecStart, why: &str) {
@@ -227,7 +227,7 @@ impl Admit for HubAdmit {
     }
 }
 
-/// Finding 2's case, a wrapper that registered with no `Bound` after it:
+/// A wrapper that registered with no `Bound` after it:
 /// its binding has the block from the registration but no session. The
 /// pane as the mirror shows it (the exec's session, else the mirror's), for
 /// admission to fill in once the `/exec` is admitted (R2-8).
@@ -248,7 +248,7 @@ fn fill_of(core: &crate::hub::Core, s: &ExecStart) -> anyhow::Result<Option<admi
     Ok(Some(admit::Fill { session, window, label }))
 }
 
-// ---- the link (§10.4, §10.5) ---------------------------------------------------------
+// ---- the link ------------------------------------------------------------------------
 
 /// The embedded `ControlLink`: direct calls into the hub's admission and
 /// its outbox, under the hub lock, never across an await.
@@ -258,7 +258,7 @@ pub struct Embedded {
     worker: WorkerId,
     outbox: Arc<tokio::sync::Notify>,
     /// The worker itself: its grant is set before the commands of the reply
-    /// that carries it (§19.2), as a remote link's is. None in tests that
+    /// that carries it, as a remote link's is. None in tests that
     /// drive the link alone.
     w: Option<Worker>,
 }
@@ -288,7 +288,7 @@ impl ControlLink for Embedded {
         self.control
     }
 
-    /// §10.4: a new session and connection for this boot; its Rex
+    /// A new session and connection for this boot; its Rex
     /// installations kept (`exec_runtimes`, one driver per Rex); the
     /// commands it journaled acknowledged; its streams' committed cursors;
     /// and a verdict for each attempt it holds: `stop` for one canceled
@@ -353,7 +353,7 @@ impl ControlLink for Embedded {
                 held.extend(r.inventory.launches.iter().map(|x| x.attempt));
                 let mut resume = Vec::new();
                 for attempt in held {
-                    // §10.4: `void` for what this control plane no longer
+                    // `void` for what this control plane no longer
                     // holds (an attempt that ended, or one it doesn't know);
                     // `stop` for a live one canceled meanwhile; else `continue`.
                     let verdict = match (cs::run(c, attempt.run)?, cs::attempt(c, attempt)?) {
@@ -366,7 +366,7 @@ impl ControlLink for Embedded {
                 }
                 Ok((connection as u64, cs::authority(c)?, acks, resume, grant_of(c, worker)?, features))
             })?;
-            // Its capacity and runtimes, for the views (§23.2): it has no
+            // Its capacity and runtimes, for the views: it has no
             // link of its own to show.
             core.workers.embedded_registered(worker, &r);
             if let Some(g) = &grant {
@@ -375,7 +375,7 @@ impl ControlLink for Embedded {
             core.runs.set_linked();
             core.runs.wake();
             drop(core);
-            // Its grant, before anything the link brings next (§19.2).
+            // Its grant, before anything the link brings next.
             if let (Some(g), Some(w)) = (&grant, &self.w) {
                 w.set_grant(self.control, r.principal.enrollment(), g.clone());
             }
@@ -391,7 +391,7 @@ impl ControlLink for Embedded {
         })
     }
 
-    /// §5.4 #4 and #5, then the commands: the worker's journaled commands
+    /// The worker's events, then the commands: the worker's journaled commands
     /// acknowledged, its events admitted in one commit, the runs they moved
     /// told, and what's placed driven (Prepare); then every command still
     /// pending, waiting up to `wait_ms` for one when there's none and it
@@ -439,7 +439,7 @@ impl ControlLink for Embedded {
                     let core = self.shared.lock();
                     (cs::outbox_pending(core.store.conn(), &principal)?, grant_of(core.store.conn(), worker)?, core.workers.clone())
                 };
-                // §19.2: a changed grant answers a waiting exchange, and goes
+                // A changed grant answers a waiting exchange, and goes
                 // on every reply until the next Register.
                 let granted = grant.as_ref().is_some_and(|g| links.grant_unsent(worker, g.revision));
                 let done = !commands.is_empty() || !req.events.is_empty() || granted || tokio::time::Instant::now() >= deadline;
@@ -447,7 +447,7 @@ impl ControlLink for Embedded {
                     let grant = grant.filter(|g| links.grant_due(worker, g.revision));
                     if let Some(g) = &grant {
                         links.grant_went(worker, g.revision, false);
-                        // Applied before the reply's commands (§19.2, M3r1-S12).
+                        // Applied before the reply's commands.
                         if let Some(w) = &self.w {
                             w.set_grant(self.control, req.header.principal.enrollment(), g.clone());
                         }

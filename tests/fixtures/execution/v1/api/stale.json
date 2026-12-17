@@ -1,5 +1,5 @@
 {
-  "about": "M1. A command against an old revision is refused with the current one (the compare in §4; WH-FLEET §4 run commands).",
+  "about": "M1. A command against an old revision is refused with the current one (the revision compare run commands make).",
   "request": {
     "method": "POST",
     "path": "/api/v1/runs/7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c/commands",

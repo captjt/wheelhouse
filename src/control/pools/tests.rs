@@ -1,4 +1,4 @@
-//! Host pools (docs/fleet-v2.md §19.1, §19.6): made, changed and removed by
+//! Host pools: made, changed and removed by
 //! revision, replayed by command ID, at a new generation when made again;
 //! never removed while a worker or a live run holds them.
 
@@ -85,7 +85,7 @@ fn placed_by(shared: &Shared, pool: &str) -> RunId {
     run
 }
 
-/// §19.6's PUT: made at revision 1 and the next generation, never
+/// PUT: made at revision 1 and the next generation, never
 /// overwritten blindly (409 `stale_revision`), changed only at the revision
 /// named (the trigger raises it), a bad name or pattern 422, an unknown
 /// pool 404 to a change. A command ID replays its answer, and is refused
@@ -135,7 +135,7 @@ async fn a_pool_is_made_and_changed_only_at_its_revision() {
     assert_eq!((s, v["pools"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)));
 }
 
-/// §19.1 and §19.6's DELETE: 404 for a pool there isn't; 409 at another
+/// DELETE: 404 for a pool there isn't; 409 at another
 /// revision; 409 `invalid_state` naming its members, then its live runs,
 /// while it has any; then removed (a `remove` change row), and made again
 /// under its name as a new pool, at the next generation.
@@ -196,7 +196,7 @@ fn names_and_project_patterns_follow_the_rules() {
     assert!(!repo_allowed(&p(&[]), "acme/api"), "no pattern allows no repo");
 }
 
-/// Review r1 N6: a pool an unused invite names isn't removed (its worker
+/// A pool an unused invite names isn't removed (its worker
 /// would enroll into nothing), until the invite expires; and a pool made
 /// again under a name a live grant still names (left by an older build) is
 /// refused, so it never takes that worker in unasked.

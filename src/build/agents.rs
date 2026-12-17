@@ -10,7 +10,7 @@ use super::config::Config;
 use crate::execution::wire::Launch as WireLaunch;
 use crate::review::agentcli::{self, Launch};
 
-/// Environment variables removed from every dispatched Build `Launch` (§25.2).
+/// Environment variables removed from every dispatched Build `Launch`.
 pub const DISPATCH_UNSET: [&str; 12] = [
     "HC_TERMINAL_ID",
     "HC_SCOPE",
@@ -26,7 +26,7 @@ pub const DISPATCH_UNSET: [&str; 12] = [
     "WH_LINEAR_KEY",
 ];
 
-/// Build a walled `wire::Launch` for a dispatched v2 Build role (§25.2, §26.2).
+/// Build a walled `wire::Launch` for a dispatched v2 Build role.
 /// Unlike legacy `argv`, puts the wall's env and unsets in `Launch.env` /
 /// `Launch.unset` so `argv[0]` is the agent program itself and `cwd` is filled
 /// in by the worker at activation time.
@@ -194,9 +194,9 @@ pub fn argv(cfg: &Config, s: &Spec) -> Launch {
         if !cfg.mcp {
             argv.extend(agentcli::codex_mcp_off(&program));
         }
-        for d in std::iter::once(gitdir.display().to_string()).chain(caches) {
-            argv.extend(["--add-dir".to_string(), d]);
-        }
+        // A resumed Codex takes its folders as config, not --add-dir.
+        let dirs: Vec<std::path::PathBuf> = std::iter::once(gitdir).chain(caches.into_iter().map(Into::into)).collect();
+        argv.extend(agentcli::codex_dirs(s.resume.is_some(), dirs.iter().map(|d| d.as_path())));
         argv.extend(["-C".to_string(), s.worktree.display().to_string()]);
         Launch { argv, session: s.resume.map(str::to_string) }
     }
@@ -248,6 +248,20 @@ mod tests {
         let i = agy.argv.iter().position(|x| x == "--settings").unwrap();
         let s: serde_json::Value = serde_json::from_str(&agy.argv[i + 1]).unwrap();
         assert_eq!(s["trustedWorkspaces"], serde_json::json!(["/w/D-1"]), "{s}");
+    }
+
+    #[test]
+    fn a_resumed_codex_builder_takes_its_folders_as_config() {
+        let rc = crate::review::config::from_value("/x".into(), json!({ "repos": { "o/api": { "checkout": "/src/api" } } })).unwrap();
+        let cfg = super::super::config::from_value(None, json!({ "builder": "codex" }), Some(&rc)).unwrap();
+        let spec = |resume| Spec { agent: "codex", extra_args: &[], resume, worktree: Path::new("/w/D-1"), checkout: Path::new("/src/api"), effort: None, title: "t" };
+        let a = argv(&cfg, &spec(None)).argv.join(" ");
+        assert!(a.contains(" --add-dir /src/api/.git --add-dir "), "{a}");
+        let a = argv(&cfg, &spec(Some("thread-1"))).argv.join(" ");
+        assert!(a.contains("codex resume thread-1 "), "{a}");
+        assert!(!a.contains("--add-dir"), "Codex quits on --add-dir when it resumes: {a}");
+        assert!(a.contains(r#" -c sandbox_workspace_write.writable_roots=["/src/api/.git","#), "{a}");
+        assert!(a.ends_with(" -C /w/D-1"), "{a}");
     }
 
     #[test]

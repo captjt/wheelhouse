@@ -1,6 +1,5 @@
-//! M3-E on enrollment and the owner's worker commands (docs/fleet-v2.md
-//! §19.2–§19.4): grants changed by a command and carried to the worker,
-//! invites naming pools and labels.
+//! M3 on enrollment and the owner's worker commands: grants changed by a
+//! command and carried to the worker, invites naming pools and labels.
 
 use super::*;
 use crate::control::worker_api::tests::{Caller, exchange_body, hub, laptop_key, register_http, send};
@@ -27,10 +26,10 @@ fn rows(shared: &Shared, subject: &str) -> i64 {
     shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_changes WHERE subject = ?1", [subject], |r| r.get(0)).unwrap()
 }
 
-/// §19.2's command: each field given replaces the worker's, the rest is
+/// The grant command: each field given replaces the worker's, the rest is
 /// kept, at the stored revision + 1; the pools named must exist (422);
 /// labels follow the pool rule; it's audited `grant`, raises the worker's
-/// revision (§21.7) and writes its pools' rows; a replay answers the same.
+/// revision and writes its pools' rows; a replay answers the same.
 /// The hub's own worker takes one (its pools); a revoked worker doesn't.
 #[tokio::test]
 async fn a_grant_changes_by_command_at_the_next_revision() {
@@ -59,7 +58,7 @@ async fn a_grant_changes_by_command_at_the_next_revision() {
     assert_eq!(now.roles, [RoleKind::Agent, RoleKind::Reviewer].into());
     assert_eq!((now.max_slots, now.trust), (4, TrustClass::Owner), "what isn't named is kept");
     let rev2: i64 = shared.lock().store.conn().query_row("SELECT revision FROM exec_workers WHERE worker_id = ?1", [c.worker.hex()], |r| r.get(0)).unwrap();
-    assert_eq!(rev2, rev + 1, "§21.7's trigger raised it");
+    assert_eq!(rev2, rev + 1, "the change-feed trigger raised it");
     assert_eq!(rows(&shared, "pool:mac"), pool_rows + 1, "its new pool's members changed");
     let pool = crate::control::views::pool_view(shared.lock().store.conn(), "mac").unwrap().unwrap();
     assert_eq!(pool.members.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(), ["mbp"]);
@@ -83,7 +82,7 @@ async fn a_grant_changes_by_command_at_the_next_revision() {
     assert_eq!(e.code, ErrorCode::InvalidState);
 }
 
-/// §19.2 on the wire: the Welcome carries the grant; a change answers the
+/// Grants on the wire: the Welcome carries the grant; a change answers the
 /// worker's waiting exchange at once with the new grant, and every reply
 /// carries it until the next Register, whose Welcome does instead.
 #[tokio::test]
@@ -117,7 +116,7 @@ async fn a_changed_grant_goes_on_every_reply_until_the_next_register() {
     assert!(reply(&b).grant.is_none(), "the Welcome carried it");
 }
 
-/// §19.4: an invite's grant names pools that exist (422 otherwise) and
+/// An invite's grant names pools that exist (422 otherwise) and
 /// labels; the worker it enrolls starts with them, and is its pool's
 /// member at once (the new worker's trigger writes the pool's row).
 #[tokio::test]
@@ -139,7 +138,7 @@ async fn an_invite_names_pools_and_labels() {
     assert_eq!(pool.members.len(), 1);
 }
 
-/// An attempt on `w` ended by mark-lost and held (V8): its slot and an
+/// An attempt on `w` ended by mark-lost and held: its slot and an
 /// account permit still `claimed`, its workspace lock kept.
 fn held_on(shared: &Shared, w: WorkerId, key: &str) -> crate::execution::ids::AttemptRef {
     let run = crate::execution::ids::RunId(cs::new_id());
@@ -193,7 +192,7 @@ fn held_on(shared: &Shared, w: WorkerId, key: &str) -> crate::execution::ids::At
     a
 }
 
-/// M3r1-S7: revoking a worker fences its runtime instance, which is
+/// Revoking a worker fences its runtime instance, which is
 /// isolation proof: in the revoke's transaction every held attempt on it
 /// lets go of its slot, its permits and its workspace lock (a new attempt
 /// can take the same key), and `held` clears. Another worker's held
@@ -206,7 +205,7 @@ async fn a_revoke_releases_the_held_attempts_on_its_worker() {
     let mine = held_on(&shared, c.worker, "repo:acme/api@lineage-1");
     let theirs = held_on(&shared, other.worker, "repo:acme/web@lineage-1");
     let charged = |class: &str| cs::charged(shared.lock().store.conn(), class).unwrap();
-    assert_eq!((charged(&cs::slot_class(c.worker)), charged(&cs::permit_class("claude"))), (1, 2), "held: still charged (I07)");
+    assert_eq!((charged(&cs::slot_class(c.worker)), charged(&cs::permit_class("claude"))), (1, 2), "held: still charged");
     let cmd: WorkerCommand = serde_json::from_value(json!({ "command_id": cs::new_id(), "action": "revoke", "expected_enrollment": 1, "reason": "stolen" })).unwrap();
     command(&shared, "mbp", &cmd).unwrap();
     let held = |a| cs::attempt(shared.lock().store.conn(), a).unwrap().unwrap().held;
@@ -224,7 +223,7 @@ async fn a_revoke_releases_the_held_attempts_on_its_worker() {
     assert!(free);
 }
 
-/// Review r1 N6: a grant change looks up only the pools it adds: one the
+/// A grant change looks up only the pools it adds: one the
 /// worker keeps passes (a removal waits for its members), one it adds
 /// that isn't there is 422.
 #[tokio::test]

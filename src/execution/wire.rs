@@ -1,6 +1,6 @@
-//! Wire messages and their envelope (docs/fleet-v2.md §3.13; semantics in
-//! §10). Every message is JSON over HTTPS. One endpoint carries steady state
-//! (`exchange`), so a worker needs nothing but an HTTP client [Yard 3, 4].
+//! Wire messages and their envelope. Every message is JSON over HTTPS. One
+//! endpoint carries steady state (`exchange`), so a worker needs nothing but
+//! an HTTP client.
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -22,11 +22,11 @@ use super::workspace::{CodeSource, ReturnBundle, WorkspaceKey};
 pub const PROTOCOL_MAJOR: u16 = 1;
 pub const PROTOCOL_MINOR: u16 = 1;
 
-/// Features added by protocol minor 1 (§28.1, M4).
+/// Features added by protocol minor 1 (M4).
 pub const MINOR_1_FEATURES: [&str; 7] = ["inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1"];
 
-/// The protocol minor that introduces a feature (§28.1, §8.3, §30.1): minor 0's
-/// are `activation.exec_gate` and `activation.delivery_gate`; minor 1's are M4's
+/// The protocol minor that introduces a feature: minor 0's are
+/// `activation.exec_gate` and `activation.delivery_gate`; minor 1's are M4's
 /// seven features.
 pub fn feature_minor(feature: &str) -> u16 {
     if matches!(feature, "activation.exec_gate" | "activation.delivery_gate") { 0 } else { 1 }
@@ -41,7 +41,7 @@ pub enum Principal {
 }
 
 impl Principal {
-    /// `worker:<id>` or `provider:<id>`, as the signed lines name it (§10.2).
+    /// `worker:<id>` or `provider:<id>`, as the signed lines name it.
     pub fn tag(&self) -> String {
         match self {
             Principal::Worker { worker, .. } => format!("worker:{worker}"),
@@ -56,7 +56,7 @@ impl Principal {
     }
 }
 
-/// On every message after Welcome, both ways (WH-FLEET §5 "Message contract").
+/// On every message after Welcome, both ways.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Header {
     pub v: u16,     // PROTOCOL_MAJOR
@@ -117,11 +117,11 @@ pub struct Welcome {
     pub acks: Vec<StreamCursor>,    // committed cursors, per stream it reported
     pub resume: Vec<ResumeVerdict>, // one per attempt in its inventory
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>, // the control key over the `wh-welcome/v1` lines (§10.2)
+    pub signature: Option<String>, // the control key over the `wh-welcome/v1` lines
 }
 
 impl Welcome {
-    /// The bytes `signature` covers (§10.2): `wh-welcome/v1`, then the
+    /// The bytes `signature` covers: `wh-welcome/v1`, then the
     /// control ID, authority, principal, enrollment, session, connection and
     /// boot, one a line, with no newline after the last.
     pub fn signed_lines(&self) -> String {
@@ -131,20 +131,20 @@ impl Welcome {
 }
 
 /// The bytes an `exchange` or `tokens/claim` reply's `x-wh-control-sig`
-/// covers (§10.2, S4): `wh-exchange-resp/v1`, the control ID, the session,
+/// covers: `wh-exchange-resp/v1`, the control ID, the session,
 /// and the lowercase hex SHA-256 of the reply's exact body bytes.
 pub fn exchange_reply_lines(control: ControlId, session: SessionId, body: &[u8]) -> String {
     format!("wh-exchange-resp/v1\n{control}\n{session}\n{}", super::ids::hex(&sha2::Sha256::digest(body)))
 }
 
-/// The bytes a `register` reply's `x-wh-control-sig` covers (V14a):
+/// The bytes a `register` reply's `x-wh-control-sig` covers:
 /// `wh-register-resp/v1`, the control ID, the new session, and the
 /// lowercase hex SHA-256 of the reply's exact body bytes.
 pub fn register_reply_lines(control: ControlId, session: SessionId, body: &[u8]) -> String {
     format!("wh-register-resp/v1\n{control}\n{session}\n{}", super::ids::hex(&sha2::Sha256::digest(body)))
 }
 
-/// The bytes a refusal's `x-wh-control-sig` covers (V14e): a non-2xx reply
+/// The bytes a refusal's `x-wh-control-sig` covers: a non-2xx reply
 /// to `register`, `exchange` or `blobs`. `wh-refusal/v1`, the control ID,
 /// the worker the request named, the enrollment the control plane holds
 /// for it (0 for none), the status, the hex SHA-256 of the reply's body,
@@ -154,8 +154,8 @@ pub fn refusal_lines(control: ControlId, worker: &str, enrollment: u32, status: 
     format!("wh-refusal/v1\n{control}\n{worker}\n{enrollment}\n{status}\n{}\n{}", super::ids::hex(&sha2::Sha256::digest(body)), super::ids::hex(&sha2::Sha256::digest(request_sig)))
 }
 
-/// The header that names a signed request's body by its hex SHA-256
-/// (V14g): the hash its signed lines cover, so the signature is checked
+/// The header that names a signed request's body by its hex SHA-256:
+/// the hash its signed lines cover, so the signature is checked
 /// before the body is read.
 pub const CONTENT_SHA256: &str = "x-wh-content-sha256";
 
@@ -172,7 +172,7 @@ pub struct Tuning {
 }
 
 impl Default for Tuning {
-    /// The values §3.13 gives.
+    /// The protocol's default values.
     fn default() -> Self {
         Tuning {
             max_wait_ms: 10_000,
@@ -226,7 +226,7 @@ pub struct ExchangeResponse {
     pub need: Vec<Need>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_wanted: bool, // inventory gap: send a full snapshot next
-    /// (M3) The worker's grant, from the first reply after it changed until its next Register (§19.2).
+    /// (M3) The worker's grant, from the first reply after it changed until its next Register.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Grant>,
 }
@@ -287,30 +287,29 @@ pub enum Command {
     Prepare(Prepare),
     Bind(Bind),
     Activate(Activate),
-    Deliver(Delivery), // §3.9
-    Answer(Answer),    // §3.9 (M2-D)
+    Deliver(Delivery),
+    Answer(Answer),
     Inspect(Inspect),
     Cancel(Cancel),
     ReleaseOffer(ReleaseOffer),
     Drain(Drain),
     Undrain,
     Revoke(Revoke),
-    // provider only (§10.9)
+    // provider only
     ReserveCapacity(ReserveCapacity),
     Wake(Wake),
     ReleaseSandbox(ReleaseSandbox),
-    // round 2 (B1)
     Settle(Settle),
-    // M4, protocol minor 1 (§28.1)
+    // M4, protocol minor 1
     Refresh(Refresh),               // run lane
     RunChecks(RunChecks),           // run lane
-    ReleaseLineage(ReleaseLineage), // control lane (M4r1-S4)
-    Finish(Finish),                 // control lane (M4r1-S15)
+    ReleaseLineage(ReleaseLineage), // control lane
+    Finish(Finish),                 // control lane
 }
 
 impl Command {
     /// The protocol minor 1 feature a peer must have negotiated to receive
-    /// this command (§28.1, V19, r1-S3); none for minor-0 commands.
+    /// this command; none for minor-0 commands.
     pub fn feature(&self) -> Option<&'static str> {
         match self {
             Command::Refresh(_) => Some("refresh.v1"),
@@ -327,7 +326,7 @@ impl Command {
     }
 
     /// The minimum negotiated protocol minor a worker session must speak to
-    /// receive this command (§28.1).
+    /// receive this command.
     pub fn min_minor(&self) -> u16 {
         self.feature().map_or(0, feature_minor)
     }
@@ -358,9 +357,9 @@ pub struct Refresh {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunChecks {
     pub lineage: String,
-    pub generation: u32,       // M4r1-S4: a report names it; another generation's is late
+    pub generation: u32,       // a report names it; another generation's is late
     pub head: GitOid,          // refused (`ChecksReported` with no reports, reason head_moved) if the lineage has no such commit
-    pub checks: Vec<CheckDef>, // run in a scratch worktree at `head` (§26.7, M4r1-S14)
+    pub checks: Vec<CheckDef>, // run in a scratch worktree at `head`
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,10 +394,10 @@ pub struct Prepare {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<InputRef>, // images and files to materialize
     pub lease_ms: u32,
-    /// (M4, §26.5) Checkpoint manifest digest to restore onto a moving lineage.
+    /// (M4) Checkpoint manifest digest to restore onto a moving lineage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<Digest>,
-    /// (M4 r1, §28.1) Target generation of a writable lineage; sent only when `lineages.v1` (or `checkpoints.v1` with `checkpoint`) was negotiated.
+    /// (M4) Target generation of a writable lineage; sent only when `lineages.v1` (or `checkpoints.v1` with `checkpoint`) was negotiated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage_generation: Option<u32>,
 }
@@ -439,13 +438,13 @@ pub struct Activate {
     pub intent_revision: Revision, // the run's revision it was checked at
     pub ttl_ms: u32,
     pub launch: Launch,
-    /// (M4 r1, §28.1) Role result specs to watch; sent only when `results.v1` was negotiated.
+    /// (M4) Role result specs to watch; sent only when `results.v1` was negotiated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub results: Vec<ResultSpec>,
-    /// (M4 r1, §28.1) Docket name for results and checkpoints; sent only when `results.v1` or `checkpoints.v1` was negotiated.
+    /// (M4) Docket name for results and checkpoints; sent only when `results.v1` or `checkpoints.v1` was negotiated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docket: Option<String>,
-    /// (M4 r1, §28.1) Writable lineage generation; sent only when `lineages.v1` was negotiated.
+    /// (M4) Writable lineage generation; sent only when `lineages.v1` was negotiated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage_generation: Option<u32>,
 }
@@ -457,14 +456,14 @@ pub struct Launch {
     /// or `agentcli::reviewer` for Build and Review. Never from a caller.
     pub argv: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>, // non-secret: the run's, the binding's and the socket's variables (§9.6); never PATH: the worker adds its own (S6)
+    pub env: BTreeMap<String, String>, // non-secret: the run's, the binding's and the socket's variables; never PATH: the worker adds its own
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unset: Vec<String>, // the other runtime's pane variables (start.rs:116)
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub then_deliver: Option<Delivery>, // a prompt pasted once Ready (M2 onward; Review and Build from M4)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub token: bool, // claim a run token (§10.7) before exec
+    pub token: bool, // claim a run token before exec
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -522,7 +521,7 @@ pub enum EventBody {
         cwd: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head: Option<GitOid>,
-        /// (M4, §26.5) Recomputed tree digest after restoring a checkpoint.
+        /// (M4) Recomputed tree digest after restoring a checkpoint.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tree: Option<Digest>,
     },
@@ -561,14 +560,14 @@ pub enum EventBody {
         binding: BindingId,
         why: String,
     },
-    /// B4, N5, V6: the launch fenced first (unconsumed), then closed with
-    /// proof; `wrapper_timeout` past the register deadline (V4).
+    /// The launch fenced first (unconsumed), then closed with proof;
+    /// `wrapper_timeout` past the register deadline.
     WrapperGone {
         binding: BindingId,
         reason: ReasonCode,
     },
-    /// N1: consumed, but `/exec` refused it or it was never admitted; closed
-    /// with proof; from Unknown too (V3).
+    /// Consumed, but `/exec` refused it or it was never admitted; closed
+    /// with proof; from Unknown too.
     NotAdmitted {
         activation: ActivationId,
         binding: BindingId,
@@ -619,13 +618,13 @@ pub enum EventBody {
         reason: ReasonCode,
         detail: String,
     },
-    // provider principal stream (§10.9)
+    // provider principal stream
     CapacityQueued {
         offer: OfferId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         position: Option<u32>,
     },
-    /// `receipt_key`: `ed25519:<hex>`, the sandbox's own (S5).
+    /// `receipt_key`: `ed25519:<hex>`, the sandbox's own.
     CapacityReserved {
         offer: OfferId,
         sandbox: String,
@@ -646,7 +645,7 @@ pub enum EventBody {
         sandbox: String,
         volume_kept: bool,
     },
-    // M4, protocol minor 1 (§28.1)
+    // M4, protocol minor 1
     // attempt stream
     ResultReady {
         name: String,
@@ -676,7 +675,7 @@ pub enum EventBody {
 
 impl EventBody {
     /// The protocol minor 1 feature a control plane must have negotiated before
-    /// the worker sends this event (§28.1, r1-S3); none for minor-0 events.
+    /// the worker sends this event; none for minor-0 events.
     pub fn feature(&self) -> Option<&'static str> {
         match self {
             EventBody::ResultReady { .. } => Some("results.v1"),
@@ -736,7 +735,7 @@ pub struct Inventory {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuntimeInventory {
     pub instance: String,
-    pub boot: String, // Rex's instance_id when read (B5)
+    pub boot: String, // Rex's instance_id when read
     pub coverage: Coverage,
     /// Managed panes and wrapper candidates only. Unmanaged panes stay the
     /// owner's local business: counted, never listed.
@@ -783,12 +782,12 @@ pub struct PaneSeen {
 pub struct CapacityNow {
     pub slots_free: u32,
     pub slots_total: u32,
-    pub unmanaged_agents: u32, // observed load that isn't ours (WH-FLEET §7 step 5)
+    pub unmanaged_agents: u32, // observed load that isn't ours
     pub disk_free_mb: u64,
     pub draining: bool,
 }
 
-// ---- Provider messages (§10.9) ----------------------------------------------
+// ---- Provider messages ----------------------------------------------------------
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PoolOffer {
@@ -825,14 +824,14 @@ pub struct ReleaseSandbox {
     pub reason: Option<String>,
 }
 
-/// B1: the control plane ended this attempt itself (the tracker's release of
+/// The control plane ended this attempt itself (the tracker's release of
 /// an embedded attempt). Free its reservation and lock; send nothing more for it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settle {
     pub attempt: AttemptRef,
     pub outcome: Outcome,
     pub reason: ReasonCode,
-    /// (M3) What becomes of its workspace (§18.11, M3r1-S15); none: `released`.
+    /// (M3) What becomes of its workspace; none: `released`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceDisposition>,
 }

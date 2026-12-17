@@ -1,6 +1,6 @@
-//! `wh run`, `wh workers` and `wh worker` (docs/fleet-v2.md §9.5): the
+//! `wh run`, `wh workers` and `wh worker`: the
 //! owner API from a shell, and `wh start`'s request ID and uncertain
-//! outcome (§7.2).
+//! outcome.
 //!
 //! Exit codes for `wh run` and `wh workers`: 0 done (accepted; for
 //! `follow` and `--wait`, bound, or ended `exited` or `completed`); 1 an
@@ -204,7 +204,7 @@ pub enum WorkersCmd {
         #[arg(long = "label")]
         labels: Vec<String>,
         /// A new key for a worker enrolled here already, proven by its old
-        /// one: on it, wh worker rotate takes the code (§19.4).
+        /// one: on it, wh worker rotate takes the code.
         #[arg(long, conflicts_with = "provider")]
         rotate: bool,
         /// Invite a provider instead of a host.
@@ -216,7 +216,7 @@ pub enum WorkersCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Change what a worker takes (§19.2): each option given replaces the
+    /// Change what a worker takes: each option given replaces the
     /// worker's own, and the rest is kept. A list option with nothing after
     /// it clears that list.
     Grant {
@@ -272,7 +272,7 @@ pub enum WorkersCmd {
     },
 }
 
-/// `wh pools` (§19.6): host pools, the groups of workers a run can name.
+/// `wh pools`: host pools, the groups of workers a run can name.
 #[derive(Subcommand)]
 pub enum PoolsCmd {
     /// The pools, with their members.
@@ -313,7 +313,7 @@ pub enum PoolsCmd {
     },
 }
 
-/// `wh providers` (§19.6, §28.4): enrolled sandbox providers.
+/// `wh providers`: enrolled sandbox providers.
 #[derive(Subcommand)]
 pub enum ProvidersCmd {
     /// Enrolled providers, with their state and pools.
@@ -327,7 +327,7 @@ pub enum ProvidersCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Change what a provider takes (§19.2): each option given replaces the
+    /// Change what a provider takes: each option given replaces the
     /// provider's own, and the rest is kept.
     Grant {
         provider: String,
@@ -375,7 +375,7 @@ pub enum ProvidersCmd {
     },
 }
 
-/// `wh worker` (§9.5): this Mac's worker, as another control plane's.
+/// `wh worker`: this Mac's worker, as another control plane's.
 #[derive(Subcommand)]
 pub enum WorkerCmd {
     /// Enroll this Mac's worker with a control plane, with a code from
@@ -401,7 +401,7 @@ pub enum WorkerCmd {
         json: bool,
     },
     /// Give this worker a new key, proven by its old one, with a code from
-    /// `wh workers invite NAME --rotate` there (§19.4). It asks for the
+    /// `wh workers invite NAME --rotate` there. It asks for the
     /// code; `--code -` reads it from stdin.
     Rotate {
         /// Which control plane, by its ID (when there's more than one).
@@ -429,7 +429,7 @@ pub enum WorkerCmd {
     },
 }
 
-/// `wh effect` (docs/fleet-v2.md §25, §28.4): outward GitHub effects.
+/// `wh effect`: outward GitHub effects.
 #[derive(Subcommand)]
 pub enum EffectCmd {
     /// Outward effects, newest first.
@@ -505,7 +505,7 @@ pub enum EffectCmd {
     },
 }
 
-/// `wh lineage` (docs/fleet-v2.md §26.5, §28.4): writable workspace lineages.
+/// `wh lineage`: writable workspace lineages.
 #[derive(Subcommand)]
 pub enum LineageCmd {
     /// One lineage, its home worker, state, last writer and verified checkpoint.
@@ -611,7 +611,7 @@ impl Answer {
     }
 }
 
-/// §9.5's exit code for an answer that isn't a success.
+/// The exit code for an answer that isn't a success.
 pub fn exit_code(status: u16, code: &str) -> i32 {
     match (status, code) {
         (_, "outcome_unknown") | (502, _) => 3,
@@ -717,7 +717,7 @@ pub fn run(cmd: RunCmd) -> Result<()> {
             }
             let id = request_id.map(|r| r.trim().to_ascii_lowercase()).unwrap_or_else(new_id);
             let body = json!({ "v": 1, "request_id": id, "spec": spec });
-            // Its first 8 characters, whatever was typed (review r1, E7).
+            // Its first 8 characters, whatever was typed.
             let short: String = id.chars().take(8).collect();
             let a = busy_retry(
                 || ask("POST", "/api/v1/runs", &[], Some(&body), json_out, &format!("request {short}; wh run ls shows the runs")),
@@ -781,7 +781,7 @@ pub fn run(cmd: RunCmd) -> Result<()> {
 }
 
 /// How long `wh run start` and `wh start` keep sending a request that
-/// was answered 429 (§20.3).
+/// was answered 429.
 pub const BUSY_FOR: Duration = Duration::from_secs(30);
 
 /// How long a 429 asks to wait: `retry_after_ms` in the owner API's
@@ -790,7 +790,7 @@ fn retry_ms(body: &Value) -> Option<u64> {
     body["error"]["retry_after_ms"].as_u64().or_else(|| body["retry_after_ms"].as_u64())
 }
 
-/// §20.3: on a 429, wait what it asks and send the same request again (the
+/// On a 429, wait what it asks and send the same request again (the
 /// same request ID), for up to [`BUSY_FOR`] in all, saying `Wheelhouse is
 /// busy: trying again in 6 s`. Still busy: exit 2 with the request ID.
 /// `has_request_id` is true for `wh run start` (which accepts `--request-id`)
@@ -923,7 +923,7 @@ fn ls(l: &Listing, json_out: bool) -> Result<()> {
 }
 
 /// A run another control plane placed on this Mac, as its worker's journal
-/// has it (S9): run and attempt, state, whose, pane, since.
+/// has it: run and attempt, state, whose, pane, since.
 pub fn elsewhere_line(e: &Value) -> String {
     let run = e["run"].as_str().unwrap_or("?");
     let id = format!("{}.{}", run.get(..8).unwrap_or(run), e["attempt"].as_u64().unwrap_or(1));
@@ -944,7 +944,7 @@ pub fn ls_line(r: &Value) -> String {
     let at = r["updated_at"].as_str().unwrap_or_default();
     let when = at.get(..16).map(|t| t.replace('T', " ")).unwrap_or_default();
     let line = format!("{:<10} {:<18} {:<8} {:<8} {}", r["alias"].as_str().unwrap_or("?"), status, r["role"]["kind"].as_str().unwrap_or("?"), worker, when);
-    // A queued run's WHY: its queue code's words (§23.1).
+    // A queued run's WHY: its queue code's words.
     match r["queue"]["text"].as_str().filter(|_| r["status"] == "queued") {
         Some(why) => format!("{line:<64} {why}"),
         None => line,
@@ -983,7 +983,7 @@ pub fn show_text(r: &Value) -> String {
     {
         out.push_str(&format!("    finish requested {}\n", at.replace('T', " ")));
     }
-    // §23.1: the placement's one line and its stage (M3-B's `placement`);
+    // The placement's one line and its stage (the run's `placement`);
     // a run that has none says what its queue says.
     match (r["placement"]["text"].as_str(), r["queue"]["text"].as_str()) {
         (Some(t), _) => out.push_str(&format!("    {t} ({})\n", r["placement"]["stage"].as_str().unwrap_or("?").replace('_', " "))),
@@ -1040,7 +1040,7 @@ pub fn show_text(r: &Value) -> String {
     out
 }
 
-/// A command on a run (§9.5): its revision read first, then the command
+/// A command on a run: its revision read first, then the command
 /// with a new ID. On `stale_revision`, the run as it is now, and (at a
 /// terminal) the question again.
 fn command(run: &str, mut body: Value, again: &str, json_out: bool) -> Result<()> {
@@ -1091,9 +1091,9 @@ fn command(run: &str, mut body: Value, again: &str, json_out: bool) -> Result<()
     }
 }
 
-/// `wh run start`'s placement (§3.2's `RawPlacement`): a pin (`--on`), a
+/// `wh run start`'s placement (a `RawPlacement`): a pin (`--on`), a
 /// pool, `auto`; else `auto` for a Git workspace and this device for a
-/// folder (§24.1's default). `--requires` goes with any of them.
+/// folder (the default). `--requires` goes with any of them.
 pub fn placement_of(pin: Option<&str>, auto: bool, pool: Option<&str>, git: bool, requires: &[String]) -> Value {
     let mut p = match (pin, pool) {
         (Some(w), _) => json!({ "mode": "pin", "worker": w }),
@@ -1108,7 +1108,7 @@ pub fn placement_of(pin: Option<&str>, auto: bool, pool: Option<&str>, git: bool
     p
 }
 
-/// `wh run start --preview` (§23.1): where the run would start, or why it
+/// `wh run start --preview`: where the run would start, or why it
 /// would wait, from `POST /api/v1/placement/preview`; nothing is accepted.
 fn preview_run(spec: &Value, json_out: bool) -> Result<()> {
     let a = ask("POST", "/api/v1/placement/preview", &[], Some(&json!({ "spec": spec })), json_out, "")?;
@@ -1123,7 +1123,7 @@ fn preview_run(spec: &Value, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-/// An `Explanation` (§18.10) as `wh run why` and `--preview` print it: its
+/// An `Explanation` as `wh run why` and `--preview` print it: its
 /// one line and stage, each candidate (eligible or its reasons, slots,
 /// score, chosen), the accounts' permits, and its place in the queue.
 pub fn why_text(e: &Value) -> String {
@@ -1184,15 +1184,15 @@ fn follow_end(r: &Value, until_bound: bool, json_out: bool, run: &str) -> Option
 }
 
 /// A cursor into the change feed for one docket's runs: a fresh
-/// snapshot's (§21.3), from its first page.
+/// snapshot's, from its first page.
 fn feed_cursor(docket: &str, json_out: bool) -> Result<Option<String>> {
     let a = ask("GET", &format!("/api/v1/snapshot?kinds=run&docket={}&limit=1", seg(docket)), &[], None, json_out, "")?;
     Ok(a.ok().then(|| a.body["cursor"].as_str().map(str::to_string)).flatten())
 }
 
-/// Follow a run (§9.5): a line for each change, until it ends; with
+/// Follow a run: a line for each change, until it ends; with
 /// `until_bound`, until its agent runs (`--wait`). It reads the change
-/// feed (§21.8): a cursor from a fresh snapshot of its docket's runs, the
+/// feed: a cursor from a fresh snapshot of its docket's runs, the
 /// run read once, then long polls of `kinds=run&docket=…`; a cursor that
 /// expired (410) takes a fresh snapshot. A hub without the feed is read
 /// every half second, as before.
@@ -1302,7 +1302,7 @@ pub fn workers(cmd: WorkersCmd) -> Result<()> {
     }
 }
 
-/// `wh workers invite|drain|undrain|revoke` (§9.5, M2).
+/// `wh workers invite|drain|undrain|revoke` (M2).
 fn workers_m2(cmd: WorkersCmd) -> Result<()> {
     match cmd {
         WorkersCmd::Invite { name, projects, roles, slots, pools, labels, rotate, provider, ttl, json: json_out } => {
@@ -1326,7 +1326,7 @@ fn workers_m2(cmd: WorkersCmd) -> Result<()> {
             let mut body = json!({ "label": name, "kind": if provider { "provider" } else { "host" }, "grant": grant, "ttl_s": ttl_s });
             if rotate {
                 body["rotate"] = json!(true);
-                // A rotation keeps the worker's grant unless one is given (§19.4).
+                // A rotation keeps the worker's grant unless one is given.
                 if body["grant"].as_object().is_some_and(|g| g.is_empty()) {
                     body.as_object_mut().map(|b| b.remove("grant"));
                 }
@@ -1397,7 +1397,7 @@ fn worker_command(worker: &str, action: &str, reason: Option<String>, json_out: 
     worker_command_with(worker, action, reason, None, json_out)
 }
 
-/// A worker command, with a grant's change when it's one (§19.2).
+/// A worker command, with a grant's change when it's one.
 fn worker_command_with(worker: &str, action: &str, reason: Option<String>, grant: Option<Value>, json_out: bool) -> Result<()> {
     let a = ask("GET", &format!("/api/v1/workers/{}", seg(worker)), &[], None, json_out, "")?;
     if !a.ok() {
@@ -1436,11 +1436,11 @@ pub(crate) fn worker_command_done_text(action: &str, body: &Value) -> String {
     }
 }
 
-/// `wh worker enroll|status|leave` (§9.5): this hub's worker.
+/// `wh worker enroll|status|leave`: this hub's worker.
 pub fn worker(cmd: WorkerCmd) -> Result<()> {
     match cmd {
         WorkerCmd::Enroll { server, code, name, json: json_out } => {
-            // V14b: the code never goes in argv, where `ps` shows it.
+            // The code never goes in argv, where `ps` shows it.
             let code = match code.as_deref() {
                 Some("-") => crate::text_or_stdin(Some("-".into()))?.trim().to_string(),
                 Some(_) => return Err(exit(2, Some("The code never goes on the command line: leave --code out to be asked for it, or give --code - and pipe it in.".into()))),
@@ -1466,7 +1466,7 @@ pub fn worker(cmd: WorkerCmd) -> Result<()> {
             Ok(())
         }
         WorkerCmd::Rotate { control, code, json: json_out } => {
-            // V14b: the code never goes in argv, where `ps` shows it.
+            // The code never goes in argv, where `ps` shows it.
             let code = match code.as_deref() {
                 Some("-") => crate::text_or_stdin(Some("-".into()))?.trim().to_string(),
                 Some(_) => return Err(exit(2, Some("The code never goes on the command line: leave --code out to be asked for it, or give --code - and pipe it in.".into()))),
@@ -1488,7 +1488,7 @@ pub fn worker(cmd: WorkerCmd) -> Result<()> {
                 let k = a.body["key"].as_str().unwrap_or("?");
                 println!("This worker has a new key ({}), proven by its old one: its runs go on under it.", &k[..k.len().min(24)]);
             }
-            // Sent and not answered yet: uncertain (§9.5).
+            // Sent and not answered yet: uncertain.
             if a.status == 202 {
                 return Err(exit(3, None));
             }
@@ -1527,7 +1527,7 @@ pub fn worker(cmd: WorkerCmd) -> Result<()> {
     }
 }
 
-/// What `wh worker status` prints (§23.4): the worker, its Rex backend and
+/// What `wh worker status` prints: the worker, its Rex backend and
 /// why, each link, a rotation under way, what it holds, its worktrees.
 pub fn worker_status_text(v: &Value) -> String {
     let short = |v: &Value| v.as_str().map(|w| w[..8.min(w.len())].to_string()).unwrap_or_else(|| "?".into());
@@ -1587,7 +1587,7 @@ pub fn worker_header() -> String {
     format!("{:<10} {:<9} {:<11} {:<14} {:<12} {:<7} {:<8} LIVE", "WORKER", "KIND", "STATE", "SEEN", "POOLS", "SLOTS", "BACKEND")
 }
 
-/// How a worker was last seen (§3.4's observation): `current`, `stale 40s`,
+/// How a worker was last seen (its observation): `current`, `stale 40s`,
 /// `unreachable 5m`.
 pub fn seen_words(w: &Value) -> String {
     let o = &w["observation"];
@@ -1609,7 +1609,7 @@ pub fn seen_words(w: &Value) -> String {
     }
 }
 
-/// One worker in `wh workers ls` (§23.1): label, kind, state, seen, pools,
+/// One worker in `wh workers ls`: label, kind, state, seen, pools,
 /// slots used of total, Rex backend, live attempts.
 pub fn worker_line(w: &Value) -> String {
     let pools: Vec<&str> = w["pools"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -1657,7 +1657,7 @@ pub fn grant_words(g: &Value) -> String {
     out.join(" · ")
 }
 
-/// `wh workers show`'s text (§23.2): the worker in full, then its live
+/// `wh workers show`'s text: the worker in full, then its live
 /// attempts.
 pub fn worker_text(w: &Value) -> String {
     let mut out = format!("{}\n{}\n", worker_header(), worker_line(w));
@@ -1707,7 +1707,7 @@ pub fn worker_text(w: &Value) -> String {
     out
 }
 
-/// `wh pools` (§19.6).
+/// `wh pools`.
 pub fn pools(cmd: PoolsCmd) -> Result<()> {
     let list = |json_out: bool| -> Result<Vec<Value>> {
         let a = ask("GET", "/api/v1/pools", &[], None, json_out, "")?;
@@ -1943,7 +1943,7 @@ pub fn pool_text(p: &Value) -> String {
     out
 }
 
-/// `wh start` (§7.2): the legacy route, with a request ID made for this
+/// `wh start`: the legacy route, with a request ID made for this
 /// invocation in `x-wh-request-id`. Its 200 prints as before. On 502
 /// `outcome_unknown` (or a hub that went quiet after the request went
 /// out), it says the request ID and the command that shows the run, and
@@ -1953,7 +1953,7 @@ pub fn start(body: &Value, label: &str) -> Result<()> {
     let short = id[..8].to_string();
     // Longer than Rex may take to open the pane (30 s), so its outcome is
     // said here, not a timeout. A 429 is sent again with the same request
-    // ID (§20.3).
+    // ID.
     let send = || -> Result<Answer> {
         match client::call_with("POST", "/api/agents/start", &[(REQUEST_ID_HEADER, &id)], Some(body), Duration::from_secs(50)) {
             Ok((status, bytes)) => Ok(Answer { status, body: serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())) }),
@@ -1981,12 +1981,12 @@ pub fn started_line(v: &Value, label: &str) -> String {
         1 => ", beside 1 other agent".into(),
         n => format!(", beside {n} other agents"),
     };
-    // A start this Mac sent the Studio (S9): its docket is the Studio's.
+    // A start this Mac sent the Studio: its docket is the Studio's.
     let whose = v["control"].as_str().map(|c| format!(" (on {c})")).unwrap_or_default();
     format!("{label} started in {}{whose}: {}{beside}", v["docket"].as_str().unwrap_or("?"), v["pane"].as_str().unwrap_or("?"))
 }
 
-/// What `wh start` says of a start whose outcome isn't known (§7.2's 502):
+/// What `wh start` says of a start whose outcome isn't known (a 502):
 /// the hub's words, the request ID, and the command that shows the run.
 pub fn uncertain_start(v: &Value, short: &str, alias: impl Fn(&str) -> Option<String>) -> String {
     let said = v["error"].as_str().unwrap_or("The agent may have started, and Wheelhouse can't tell yet");
@@ -2005,9 +2005,9 @@ fn alias_of(run: &str) -> Option<String> {
     v["alias"].as_str().map(str::to_string)
 }
 
-// ---- `wh effect` (docs/fleet-v2.md §25, §28.4) -----------------------------------------
+// ---- `wh effect` -----------------------------------------
 
-/// Run a `wh effect` subcommand with complete JSON and §9.5 exit codes.
+/// Run a `wh effect` subcommand with complete JSON and the CLI's exit codes.
 pub fn effect(cmd: EffectCmd) -> Result<()> {
     match cmd {
         EffectCmd::Ls { docket, state, limit, after, json: json_out } => effect_ls(docket.as_deref(), state.as_deref(), limit, after.as_deref(), json_out),
@@ -2042,7 +2042,7 @@ pub fn effect(cmd: EffectCmd) -> Result<()> {
 }
 
 /// Collect up to `max_pages` pages of `/api/v1/effects`, preserving the server's
-/// `next` cursor truthfully whenever more pages remain (r1-N5).
+/// `next` cursor truthfully whenever more pages remain.
 fn collect_effect_pages<E>(
     mut after: Option<String>,
     max_pages: usize,
@@ -2159,7 +2159,7 @@ fn resolve_effect_id(raw: &str, json_out: bool) -> Result<String> {
 
 /// Caller tags (`block` from the pane environment and any run token) forwarded
 /// so the server refuses agent panes and run tokens with 403 `forbidden` while
-/// allowing the owner's plain shell pane (§28.4, §29.4, r1-S2).
+/// allowing the owner's plain shell pane.
 fn effect_caller_tags() -> (Option<String>, Option<String>) {
     let block = crate::runtime::pane_from_env();
     let token = client::run_token()
@@ -2329,7 +2329,7 @@ pub fn effect_text(e: &Value) -> String {
     out
 }
 
-// ---- `wh lineage` (docs/fleet-v2.md §26.5, §28.4) --------------------------------------
+// ---- `wh lineage` --------------------------------------
 
 /// Parse `<run_id>.<n>` into `{"run": ..., "n": ...}`.
 pub fn parse_attempt_ref(raw: &str) -> Option<Value> {
@@ -2339,7 +2339,7 @@ pub fn parse_attempt_ref(raw: &str) -> Option<Value> {
     (n >= 1).then(|| json!({ "run": rid.hex(), "n": n }))
 }
 
-/// Run a `wh lineage` subcommand with complete JSON and §9.5 exit codes.
+/// Run a `wh lineage` subcommand with complete JSON and the CLI's exit codes.
 pub fn lineage(cmd: LineageCmd) -> Result<()> {
     match cmd {
         LineageCmd::Show { lineage, json: json_out } => {
@@ -2393,7 +2393,7 @@ pub fn lineage(cmd: LineageCmd) -> Result<()> {
             let path = format!("/api/v1/lineages/{}", seg(&lineage));
             let cmd_path = format!("/api/v1/lineages/{}/commands", seg(&lineage));
 
-            // Always preview first (§26.5 step 3, §28.4).
+            // Always preview first.
             let (block_tag, token_tag) = effect_caller_tags();
             let mut hdrs: Vec<(&str, &str)> = Vec::new();
             if let Some(ref b) = block_tag {
@@ -2612,7 +2612,7 @@ fn fetch_run_object(run_id: &str) -> Option<Value> {
 }
 
 /// Describe a lost attempt and whose it was (alias, role, worker/docket) for
-/// `wh lineage move --accept-loss` and `wh lineage restore` prompts (r1-N4).
+/// `wh lineage move --accept-loss` and `wh lineage restore` prompts.
 pub fn lost_attempt_desc(lost: &Value, lineage_view: &Value, run_obj: Option<&Value>) -> String {
     let short = short_attempt(lost);
     let n = lost["n"].as_u64();
@@ -2641,7 +2641,7 @@ pub fn lost_attempt_desc(lost: &Value, lineage_view: &Value, run_obj: Option<&Va
     if owner_parts.is_empty() { format!("attempt {short}") } else { format!("attempt {short} ({})", owner_parts.join(", ")) }
 }
 
-/// Interactive confirmation prompt for `wh lineage move` (r1-N4).
+/// Interactive confirmation prompt for `wh lineage move`.
 pub fn lineage_move_prompt(lineage: &str, accept_loss: Option<&Value>, lineage_view: &Value, run_obj: Option<&Value>) -> String {
     match accept_loss.filter(|al| al["lost_attempt"].is_object()) {
         Some(al) => format!("Move {lineage} and lose {}'s uncheckpointed work? [y/N] ", lost_attempt_desc(&al["lost_attempt"], lineage_view, run_obj)),
@@ -2649,7 +2649,7 @@ pub fn lineage_move_prompt(lineage: &str, accept_loss: Option<&Value>, lineage_v
     }
 }
 
-/// Interactive confirmation prompt for `wh lineage restore` (r1-N4).
+/// Interactive confirmation prompt for `wh lineage restore`.
 pub fn lineage_restore_prompt(lineage: &str, branch: &str, lost: Option<&Value>, lineage_view: &Value, run_obj: Option<&Value>) -> String {
     match lost {
         Some(l) => format!("Restore {lineage} from branch {branch} and lose {}'s unpushed work? [y/N] ", lost_attempt_desc(l, lineage_view, run_obj)),
@@ -2736,7 +2736,7 @@ mod t16;
 mod tests {
     use super::*;
 
-    /// §9.5's exit codes for the answers that aren't successes.
+    /// The exit codes for the answers that aren't successes.
     #[test]
     fn exit_codes_follow_the_status() {
         for (status, code, want) in [
@@ -2756,7 +2756,7 @@ mod tests {
         }
     }
 
-    /// §20.3's callers: a 429 is sent again after its wait with the same
+    /// A 429 is sent again after its wait with the same
     /// request, until it's taken or 30 s have gone; then exit 2 naming the
     /// request. Both routes' shapes give the wait.
     #[test]
@@ -2791,7 +2791,7 @@ mod tests {
         assert_eq!((*code, waits.iter().sum::<u64>(), sent), (2, 30_000, 6));
         assert!(msg.as_deref().unwrap().ends_with("request 6029fe57 wasn't taken. Try again later with --request-id 6029fe570537de3c5d8c36888c560915"), "{msg:?}");
 
-        // Review r1 SF5: `wh start` has no `--request-id` flag.
+        // `wh start` has no `--request-id` flag.
         let e = busy_retry(|| Ok(legacy(31_000)), "6029fe570537de3c5d8c36888c560915", false, false, |_| {}).unwrap_err();
         let Exit(code, msg) = e.downcast_ref::<Exit>().unwrap();
         let msg = msg.as_deref().unwrap();
@@ -2804,7 +2804,7 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(format!("{}/tests/fixtures/execution/v1/m3/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap()
     }
 
-    /// §23.1: `wh run why` (and `--preview`) prints the explanation's line
+    /// `wh run why` (and `--preview`) prints the explanation's line
     /// and stage, each candidate with its reasons and slots, the permits and
     /// the queue: `m3/placement.json`'s explanation.
     #[test]
@@ -2819,7 +2819,7 @@ mod tests {
         assert!(why_text(&chosen).contains("  → studio       worker eligible · 2 of 8 slots used · score 61\n"), "{}", why_text(&chosen));
     }
 
-    /// `wh run start`'s placement (§24.1's default): a pin, a pool, auto;
+    /// `wh run start`'s placement (the default): a pin, a pool, auto;
     /// else auto for a Git workspace and this device for a folder; and a
     /// project as `--project` takes it.
     #[test]
@@ -2835,7 +2835,7 @@ mod tests {
         assert_eq!(project_arg("/no/such/folder"), "folder:/no/such/folder");
     }
 
-    /// §23.1's `wh workers ls` columns (POOLS, SLOTS used/total, SEEN,
+    /// `wh workers ls`'s columns (POOLS, SLOTS used/total, SEEN,
     /// BACKEND) and `show`, for `m3/feed.json`'s mbp.
     #[test]
     fn workers_read_in_full() {
@@ -2867,7 +2867,7 @@ mod tests {
         assert!(t.starts_with("A new key for mbp, good until 2026-12-12 18:19:11.120Z:\n  whinv1_abc.ff\nOn mbp: wh worker rotate\n"), "{t}");
     }
 
-    /// §7.2: a 502 `outcome_unknown` says the hub's words, the request ID
+    /// A 502 `outcome_unknown` says the hub's words, the request ID
     /// and `wh run show <alias>`; with no run named, `wh run ls`.
     #[test]
     fn an_uncertain_start_names_its_request_and_run() {
@@ -2882,7 +2882,7 @@ mod tests {
     }
 
     /// `wh workers invite`'s TTL, and what it prints: the code once, the
-    /// command to run on the worker, the key's fingerprint (M2-A).
+    /// command to run on the worker, the key's fingerprint.
     #[test]
     fn an_invite_prints_its_code_once_with_what_to_run() {
         assert_eq!(
@@ -2920,14 +2920,14 @@ mod tests {
     fn a_started_agent_reads_as_before() {
         assert_eq!(started_line(&json!({ "docket": "D-3", "pane": "D-3", "others": 0 }), "Claude Code"), "Claude Code started in D-3: D-3");
         assert_eq!(started_line(&json!({ "docket": "D-3", "pane": "x", "others": 2, "run": "r" }), "Codex"), "Codex started in D-3: x, beside 2 other agents");
-        // One this Mac sent the Studio (S9): its docket is the Studio's.
+        // One this Mac sent the Studio: its docket is the Studio's.
         assert_eq!(
             started_line(&json!({ "docket": "S-4", "pane": "wheelhouse/S-4", "others": 0, "control": "studio" }), "Claude Code"),
             "Claude Code started in S-4 (on studio): wheelhouse/S-4"
         );
     }
 
-    /// S9: a run another control plane placed here, as `wh run ls` lists it.
+    /// A run another control plane placed here, as `wh run ls` lists it.
     #[test]
     fn a_run_placed_here_by_the_studio_reads_as_its() {
         let e = json!({ "control": "ab", "name": "studio", "run": "0123456789abcdef0123456789abcdef", "attempt": 1, "pane": "wheelhouse/S-4", "state": "running", "since": "2026-12-13T10:20:30.000Z" });
@@ -3026,7 +3026,7 @@ mod tests {
         assert_eq!(parse_attempt_ref("not-an-id.1"), None);
     }
 
-    /// Review r1-N4: `wh lineage move --accept-loss` and `wh lineage restore`
+    /// `wh lineage move --accept-loss` and `wh lineage restore`
     /// prompts name both the lost attempt and whose it was (alias, role, worker).
     #[test]
     fn r1_n4_lineage_loss_prompts_name_attempt_and_owner() {
@@ -3056,7 +3056,7 @@ mod tests {
         assert!(rp_fallback.contains("6f8a0c2e.2") && rp_fallback.contains("D-40") && rp_fallback.contains("mbp"), "{rp_fallback}");
     }
 
-    /// Review r1-N5: `collect_effect_pages` keeps the real `next` cursor when
+    /// `collect_effect_pages` keeps the real `next` cursor when
     /// the page cap stops early instead of falsely reporting `null`.
     #[test]
     fn r1_n5_effect_ls_pages_truthfully_keeps_next() {

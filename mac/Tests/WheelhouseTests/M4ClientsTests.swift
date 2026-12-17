@@ -710,7 +710,7 @@ private func sampleLineageDict(
     var state = LineageMoveState()
     state.recordPreview(preview, forRevision: 4, keepNotice: false)
 
-    // r1-5: blank reason cannot submit even after accepting loss
+    // A blank reason cannot submit even after accepting loss
     state.acceptLossChecked = true
     state.reason = "   "
     #expect(!state.canSubmit(currentRevision: 4, loadingPreview: false, submitting: false))
@@ -718,10 +718,10 @@ private func sampleLineageDict(
     state.reason = "mbp offline"
     #expect(state.canSubmit(currentRevision: 4, loadingPreview: false, submitting: false))
 
-    // r1-1: mismatch between current revision and previewedRevision blocks submit
+    // A mismatch between current revision and previewedRevision blocks submit
     #expect(!state.canSubmit(currentRevision: 5, loadingPreview: false, submitting: false))
 
-    // r1-1 & r1-4: revision change clears preview, resets acceptance, and sets refreshed notice
+    // A revision change clears preview, resets acceptance, and sets refreshed notice
     let shouldRefresh = state.handleRevisionChange(to: 5)
     #expect(shouldRefresh)
     #expect(state.preview == nil)
@@ -740,14 +740,14 @@ private func sampleLineageDict(
     noWriterDict.removeValue(forKey: "last_writer")
     let noWriter = try decodeValue(LineageView.self, from: noWriterDict)
 
-    // r1-3: nil last_writer returns nil and refuses submit
+    // A nil last_writer returns nil and refuses submit
     #expect(LineageRestoreState.lostAttempt(for: noWriter) == nil)
     var restoreNoWriter = LineageRestoreState(lineage: noWriter)
     restoreNoWriter.reason = "rebuild"
     restoreNoWriter.acceptLossChecked = true
     #expect(!restoreNoWriter.canSubmit(for: noWriter, submitting: false))
 
-    // r1-4: revision or last_writer change resets acceptance
+    // A revision or last_writer change resets acceptance
     let linRev4 = try decodeValue(LineageView.self, from: sampleLineageDict(state: "parked", revision: 4))
     var restore = LineageRestoreState(lineage: linRev4)
     restore.reason = "rebuild from pushed tip"

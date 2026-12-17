@@ -1,6 +1,6 @@
 import SwiftUI
 
-// Settings › Pools (docs/fleet-v2.md §19.1, §19.6, §24.2):
+// Settings › Pools:
 // Host pools (add, edit, remove, clickable members -> Settings › Workers) and
 // read-only provider pools with their offers.
 

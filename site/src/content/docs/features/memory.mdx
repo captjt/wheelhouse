@@ -55,9 +55,15 @@ waits for you. See [Security](/reference/security/#memory-is-trusted-by-who-wrot
 A memory is never deleted. A newer version replaces it, and **Retire** stops it
 being handed out. Either way, the old version stays on the record.
 
+### In a fleet
+
+An agent [run](/fleet/runs/) on a worker <Experimental of="fleet" tag />
+recalls and remembers through the Studio, for its run's repo only. What it
+remembers is kept on the Studio, as an agent's memory there would be.
+
 ### On two Macs
 
-With your [Macs paired](/fleet/overview/) <Experimental of="fleet" tag />, each Mac's agents write to that
+With your [hubs paired](/fleet/pair/) <Experimental of="fleet" tag />, each Mac's agents write to that
 Mac's memory, and every Mac recalls all of it. Each Mac serves the other
 every repo's memory unless you
 [say otherwise](/fleet/pair/#choose-what-each-mac-serves). A memory from another Mac says so:

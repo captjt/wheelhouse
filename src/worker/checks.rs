@@ -1,4 +1,4 @@
-//! Worker-side `RunChecks` (docs/fleet-v2.md §26.7, §28.1, M4-F).
+//! Worker-side `RunChecks`.
 //!
 //! Runs a lineage's checks on the worker holding its checkout, always in an
 //! isolated shared scratch clone at `head` (`git clone --shared --no-checkout`
@@ -6,11 +6,11 @@
 //! worktree, behind `checks::walled`'s rules. Using a fresh shared clone keeps
 //! git's config and filters isolated from anything an agent wrote in the
 //! lineage's `.git/config`, and never adds `.git/worktrees/*` state to the
-//! lineage repo (r1-S1, r1-N2). Each output is cut to its last 4 MiB and
-//! uploaded as a `check_output` blob (§26.5), the scratch clone is removed on
-//! every exit path (and swept on boot, r1-S5), and `ChecksReported` is
+//! lineage repo. Each output is cut to its last 4 MiB and
+//! uploaded as a `check_output` blob, the scratch clone is removed on
+//! every exit path (and swept on boot), and `ChecksReported` is
 //! journaled on `Stream::Principal` only when the control plane negotiated
-//! `checks.v1` (V19).
+//! `checks.v1`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeMap;
@@ -23,25 +23,25 @@ use crate::execution::ids::{CommandId, ControlId, Digest};
 use crate::execution::wire::{CheckReport, EventBody, Lane, RunChecks, Stream, WireCommand};
 
 /// Folder in the worker's state (`<WH_STATE>/worker/lineages`) holding
-/// writable lineage worktrees by `<lineage>/<generation>` (§26.4, M4r1-S4).
+/// writable lineage worktrees by `<lineage>/<generation>`.
 pub const LINEAGES: &str = "lineages";
 
 /// Folder in the worker's state (`<WH_STATE>/worker/checks`) holding temporary
 /// scratch clones while `RunChecks` executes.
 pub const CHECKS: &str = "checks";
 
-/// Feature name gating `RunChecks` and `ChecksReported` (§28.1, V19).
+/// Feature name gating `RunChecks` and `ChecksReported`.
 pub const FEATURE: &str = "checks.v1";
 
 /// `wj_meta` key storing in-flight `RunChecks` so a worker restart answers
-/// every unfinished command with `ChecksReported { refused: NewBoot }` (r1-S5).
+/// every unfinished command with `ChecksReported { refused: NewBoot }`.
 const PENDING_META: &str = "checks.pending";
 
 /// Git command timeout for scratch clone and checkout operations.
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Extra git config beyond `SAFE_GIT` to keep worker git isolated from
-/// repository-controlled hooks, filters, attributes, and background tasks (r1-S1).
+/// repository-controlled hooks, filters, attributes, and background tasks.
 const EXTRA_GIT: [&str; 12] = [
     "-c",
     "core.autocrlf=false",
@@ -113,7 +113,7 @@ fn checked_sub(root: &Path, name: &str, create: bool) -> Result<Option<PathBuf>>
 }
 
 /// Path to a lineage's worktree on this worker: delegates to [`Worker::lineage_dir`]
-/// so there is one path function with `%2F` encoding (§26.4, r3 merge).
+/// so there is one path function with `%2F` encoding.
 pub fn lineage_dir(w: &Worker, lineage: &str, generation: u32) -> Result<PathBuf> {
     if !super::workspace::valid_lineage(lineage) || generation == 0 {
         bail!("invalid lineage {lineage:?} generation {generation}");
@@ -149,7 +149,7 @@ fn verified_lineage_dir(w: &Worker, lineage: &str, generation: u32) -> Result<Op
 
 /// Run `git -C dir` with `SAFE_GIT`, attribute/filter/hook suppression, and a
 /// minimal cleared environment so repo-controlled git config cannot run code
-/// or read worker secrets (r1-S1).
+/// or read worker secrets.
 async fn run_git(w: &Worker, dir: &Path, args: &[&str]) -> Result<String> {
     let path_env = w.path_env().await;
     let mut c = tokio::process::Command::new(&w.settings.workspace.git);
@@ -225,7 +225,7 @@ fn remove_scratch_dir(path: &Path) {
 }
 
 /// Unconditionally deletes the scratch clone on every exit path, error, or
-/// task cancellation (r1-N2).
+/// task cancellation.
 struct ScratchGuard(PathBuf);
 
 impl Drop for ScratchGuard {
@@ -234,7 +234,7 @@ impl Drop for ScratchGuard {
     }
 }
 
-/// Boot-time recovery (r1-S5, r1-N2): remove any leftover scratch folders
+/// Boot-time recovery: remove any leftover scratch folders
 /// under `<worker>/checks/` and answer every unfinished `RunChecks` from
 /// the previous boot with `ChecksReported { refused: Some(NewBoot) }`.
 pub(super) fn recover_at_boot(worker_dir: &Path, t: &super::journal::Tx<'_>) -> Result<()> {
@@ -282,7 +282,7 @@ fn encode_lineage_query(s: &str) -> String {
     out
 }
 
-/// Exact path used to PUT a `check_output` blob to the control plane (§26.5, `m4/checks.json`).
+/// Exact path used to PUT a `check_output` blob to the control plane (`m4/checks.json`).
 pub fn check_output_path(digest: &Digest, lineage: &str, generation: u32) -> String {
     format!("/worker/v1/blobs/{digest}?lineage={}&generation={generation}&purpose=check_output", encode_lineage_query(lineage))
 }
@@ -326,8 +326,8 @@ async fn put_check_output(w: &Worker, control: ControlId, lineage: &str, generat
     Err(last_err.unwrap_or_else(|| anyhow!("PUT {path} failed")))
 }
 
-/// Journal `ChecksReported` on `Stream::Principal` only when `control` negotiated `checks.v1` (V19),
-/// clearing `pending_key` from `checks.pending` in the same journal transaction (r1-S5).
+/// Journal `ChecksReported` on `Stream::Principal` only when `control` negotiated `checks.v1`,
+/// clearing `pending_key` from `checks.pending` in the same journal transaction.
 fn journal_report(w: &Worker, control: ControlId, body: &EventBody, pending_key: Option<&str>) -> Result<bool> {
     let supported = w.control_supports(control, FEATURE);
     if !supported {
@@ -352,7 +352,7 @@ fn journal_report(w: &Worker, control: ControlId, body: &EventBody, pending_key:
 }
 
 /// Entry point called from `src/worker/commands.rs` when `Command::RunChecks` arrives.
-/// Accepts the command and records it in `checks.pending` in one transaction (r1-S5),
+/// Accepts the command and records it in `checks.pending` in one transaction,
 /// then spawns execution off the command loop so long-running checks never block
 /// subsequent commands.
 pub fn run(w: &Worker, control: ControlId, cmd: &WireCommand, rc: &RunChecks) -> Result<()> {
@@ -544,7 +544,7 @@ mod tests {
         assert!(w.capabilities().features.contains(FEATURE));
     }
 
-    /// §26.7 (M4r1-S14): RunChecks runs in a scratch worktree at `head`, never
+    /// RunChecks runs in a scratch worktree at `head`, never
     /// in the lineage's own worktree; a check that writes/edits files leaves
     /// the lineage worktree untouched, and the scratch worktree is removed after.
     #[tokio::test]
@@ -620,7 +620,7 @@ mod tests {
         assert!(!git_cmd(&clone, &["worktree", "list", "--porcelain"]).contains("/checks/"));
     }
 
-    /// §28.1: a tampered CheckDef digest is refused (`InvalidInput`) without running;
+    /// A tampered CheckDef digest is refused (`InvalidInput`) without running;
     /// a missing commit or generation is refused (`HeadMoved`).
     #[tokio::test]
     async fn run_checks_refuses_bad_digest_and_missing_head() {
@@ -648,7 +648,7 @@ mod tests {
         assert!(matches!(ev3, EventBody::ChecksReported { refused: Some(ReasonCode::HeadMoved), ref reports, .. } if reports.is_empty()));
     }
 
-    /// V19 (r1-S3, r2-SF2): ChecksReported is NOT journaled when the control plane's
+    /// ChecksReported is NOT journaled when the control plane's
     /// negotiated features omit `checks.v1`, and IS journaled once negotiated.
     #[tokio::test]
     async fn v19_checks_reported_is_journaled_only_when_control_supports_checks_v1() {
@@ -725,7 +725,7 @@ mod tests {
         }
     }
 
-    /// r1-S1 (Probe A): agent-planted `core.fsmonitor`, `filter.*.smudge` with
+    /// Agent-planted `core.fsmonitor`, `filter.*.smudge` with
     /// `.gitattributes`, and `post-checkout` hooks in the lineage repo must never
     /// run or see the worker's environment during `RunChecks`.
     #[tokio::test]
@@ -757,7 +757,7 @@ mod tests {
         std::fs::write(&hook, format!("#!/bin/sh\necho hook ran >> {}\n", hook_log.display())).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // SAFETY: test-local marker env var checked only by Probe A scripts.
+        // SAFETY: test-local marker env var read only by the scripts this test plants.
         unsafe { std::env::set_var("PROBE_SECRET", "worker-env-token") };
         let rc = RunChecks {
             lineage: "build:D-95".into(),
@@ -777,7 +777,7 @@ mod tests {
         assert!(!hook_log.exists(), "post-checkout hook ran: {:?}", std::fs::read_to_string(&hook_log));
     }
 
-    /// r1-S5 (part 1): an injected scratch-creation failure still journals
+    /// An injected scratch-creation failure still journals
     /// `ChecksReported { refused: Some(PrepareFailed) }` so the control plane
     /// never hangs waiting for an answer.
     #[tokio::test]
@@ -802,7 +802,7 @@ mod tests {
         assert!(matches!(body, EventBody::ChecksReported { refused: Some(ReasonCode::PrepareFailed), .. }));
     }
 
-    /// r1-S5 (part 2): a worker restart mid-`RunChecks` sweeps leftover scratch
+    /// A worker restart mid-`RunChecks` sweeps leftover scratch
     /// folders under `<worker>/checks/` and answers every unfinished `RunChecks`
     /// with `ChecksReported { refused: Some(NewBoot) }`.
     #[test]

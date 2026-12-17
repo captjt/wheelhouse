@@ -1,8 +1,8 @@
-//! `worker::ReceiptSigner` (docs/fleet-v2.md §8.1, B1): a handle on the
+//! `worker::ReceiptSigner`: a handle on the
 //! worker's key. The tracker's release of an embedded attempt (A19t) asks
 //! it for the `observed_exit` receipt, under the hub's lock, so it reads no
 //! journal; its one lock is a leaf, held only to copy the key out. `wh
-//! worker leave --new-key` replaces the key (M2-A r2, N8).
+//! worker leave --new-key` replaces the key.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -27,7 +27,7 @@ impl ReceiptSigner {
     }
 
     /// The worker's key itself: a remote link signs its requests with it,
-    /// the key it enrolled (docs/fleet-v2.md §10.2).
+    /// the key it enrolled.
     pub fn key(&self) -> Key {
         (*self.now()).clone()
     }
@@ -59,7 +59,7 @@ impl ReceiptSigner {
 mod tests {
     use super::*;
 
-    /// The fixture's embedded attempt, ended by the tracker (A19t, B1):
+    /// The fixture's embedded attempt, ended by the tracker (A19t):
     /// signed again with M1's embedded worker key (seed bytes 0 to 31), the
     /// envelope is the fixture's, byte for byte.
     #[test]

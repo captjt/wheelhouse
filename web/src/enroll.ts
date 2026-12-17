@@ -1,28 +1,27 @@
-// Workers joining, pausing, rotating, granting and leaving
-// (docs/fleet-v2.md §9.2, §10.3, §19.2–§19.4, §23.2): what `wh workers
+// Workers joining, pausing, rotating, granting and leaving: what `wh workers
 // invite [--rotate]`, `grant`, `drain`, `undrain` and `revoke` do, as the
 // web asks for them; and the runs other control planes placed on this Mac
-// (`elsewhere`, M2-B), as `wh run ls` lists them. Pure: no React, no fetch.
+// (`elsewhere`), as `wh run ls` lists them. Pure: no React, no fetch.
 import { duration } from "./evidence.ts";
 import { errorOf, type AttemptBrief, type AttemptState, type Fetcher, type Got, type LinkView, type RuntimeView, type WorkerView } from "./runs.ts";
 
-// ---- shared validation rules (§18.3, §19.1, §19.3) ----
+// ---- shared validation rules ----
 
-/** The roles a worker may run (§3.2's `RoleKind`). None chosen: the hub's default, agent. */
+/** The roles a worker may run (`RoleKind`). None chosen: the hub's default, agent. */
 export const ROLES = ["agent", "reviewer", "checker", "builder", "helper"] as const;
 export type Role = (typeof ROLES)[number];
 
-/** How long an invite's code works: the CLI's 15 minutes by default, up to a day (§10.3). */
+/** How long an invite's code works: the CLI's 15 minutes by default, up to a day. */
 export const TTLS: { s: number; words: string }[] = [
   { s: 15 * 60, words: "15 minutes" },
   { s: 60 * 60, words: "1 hour" },
   { s: 24 * 60 * 60, words: "24 hours" },
 ];
 
-/** A host pool's name, and an owner label's (§19.1, §19.3): `^[a-z0-9][a-z0-9-]{0,31}$`. */
+/** A host pool's name, and an owner label's: `^[a-z0-9][a-z0-9-]{0,31}$`. */
 export const poolNameOk = (name: string) => /^[a-z0-9][a-z0-9-]{0,31}$/.test(name.trim());
 
-/** A repo pattern a grant or pool allows (§18.3 row 5): `*`, `owner/*`, or `owner/name`. */
+/** A repo pattern a grant or pool allows: `*`, `owner/*`, or `owner/name`. */
 export function patternOk(p: string): boolean {
   const s = p.trim();
   if (s === "*") return true;
@@ -50,7 +49,7 @@ export function tokensOf(s: string): string[] {
 /** The projects asked for, one per word or comma: `captjt/*, acme/api`. */
 export const projectsOf = (s: string) => tokensOf(s);
 
-// ---- the invite (§10.3 step 1, §19.4 pools/labels/rotate) ----
+// ---- the invite (pools/labels/rotate) ----
 
 export type InviteAsk = {
   label: string;
@@ -80,7 +79,7 @@ export function inviteProblem(a: InviteAsk): string | null {
   return null;
 }
 
-/** §9.2 & §19.4's body, as `wh workers invite NAME --projects … --roles … --pool … --label … --ttl …` sends it. */
+/** The invite's body, as `wh workers invite NAME --projects … --roles … --pool … --label … --ttl …` sends it. */
 export function inviteBody(a: InviteAsk): {
   label: string;
   kind: "host";
@@ -107,14 +106,14 @@ export type Invited = {
   code: string;
   expires_at: string;
   control: { id: string; fingerprint: string; endpoint: string };
-  /** Present on a rotation invite (§19.4). */
+  /** Present on a rotation invite. */
   rotates?: string | null;
 };
 
-/** What to run on the other Mac. The code never goes in it: `wh worker enroll` asks for it (V14b). */
+/** What to run on the other Mac. The code never goes in it: `wh worker enroll` asks for it. */
 export const enrollCommand = (endpoint: string) => `wh worker enroll --server ${endpoint || "https://<this Mac>.<tailnet>.ts.net:7500"}`;
 
-/** What to run on the other Mac for a rotation (§19.4). The code never goes in argv (V14b). */
+/** What to run on the other Mac for a rotation. The code never goes in argv. */
 export const rotateCommand = () => "wh worker rotate";
 
 /**
@@ -186,17 +185,17 @@ export async function sendInvite(f: Fetcher, a: InviteAsk): Promise<{ ok: true; 
   return { ok: false, message: errorOf(g).message };
 }
 
-/** Whether a worker can rotate its key by invite (§19.4, `enroll.rs`: any non-embedded, non-revoked worker, including quarantined). */
+/** Whether a worker can rotate its key by invite (`enroll.rs`: any non-embedded, non-revoked worker, including quarantined). */
 export function canRotateWorker(w: Pick<WorkerView, "kind" | "state">): boolean {
   return w.kind !== "embedded" && w.state !== "revoked";
 }
 
-/** `POST /api/v1/workers/invites` body for rotating a live worker's key (§19.4). Omits `grant` so the worker keeps its grant. */
+/** `POST /api/v1/workers/invites` body for rotating a live worker's key. Omits `grant` so the worker keeps its grant. */
 export function rotateInviteBody(label: string, ttl_s: number): { label: string; kind: "host"; rotate: true; ttl_s: number } {
   return { label: label.trim(), kind: "host", rotate: true, ttl_s };
 }
 
-/** Make a rotation invite for a live worker (§19.4). */
+/** Make a rotation invite for a live worker. */
 export async function sendRotateInvite(
   f: Fetcher,
   label: string,
@@ -213,7 +212,7 @@ export async function sendRotateInvite(
   return { ok: false, message: errorOf(g).message };
 }
 
-// ---- grant editing (§19.2) ----
+// ---- grant editing ----
 
 export type GrantAsk = {
   pools: string[];
@@ -224,7 +223,7 @@ export type GrantAsk = {
   reason: string;
 };
 
-/** Whether a worker can take a grant change (§19.2: any non-revoked worker, embedded included). */
+/** Whether a worker can take a grant change (any non-revoked worker, embedded included). */
 export function canEditGrant(w: Pick<WorkerView, "state">): boolean {
   return w.state !== "revoked";
 }
@@ -257,7 +256,7 @@ export function grantProblem(a: GrantAsk): string | null {
   return null;
 }
 
-/** `POST /api/v1/workers/{worker}/commands` body for `action: "grant"` (§19.2). */
+/** `POST /api/v1/workers/{worker}/commands` body for `action: "grant"`. */
 export function grantCommandBody(w: Pick<WorkerView, "enrollment">, a: GrantAsk, commandId: string) {
   return {
     command_id: commandId,
@@ -274,7 +273,7 @@ export function grantCommandBody(w: Pick<WorkerView, "enrollment">, a: GrantAsk,
   };
 }
 
-/** Send a grant change on a worker (§19.2); re-reads on stale_revision. */
+/** Send a grant change on a worker; re-reads on stale_revision. */
 export async function sendGrantCommand(f: Fetcher, w: WorkerView, a: GrantAsk, commandId: string): Promise<WorkerSent> {
   let g: Got;
   try {
@@ -295,11 +294,11 @@ export async function sendGrantCommand(f: Fetcher, w: WorkerView, a: GrantAsk, c
   }
 }
 
-// ---- drain, undrain and revoke (§9.2) ----
+// ---- drain, undrain and revoke ----
 
 export type WorkerAction = "drain" | "undrain" | "revoke";
 
-/** What an owner may do to a worker now: none to this hub's own, or a revoked one. A quarantined one (a clone) is revoked (§10.3). */
+/** What an owner may do to a worker now: none to this hub's own, or a revoked one. A quarantined one (a clone) is revoked. */
 export function workerActions(w: Pick<WorkerView, "kind" | "state">): WorkerAction[] {
   if (w.kind === "embedded" || w.state === "revoked") return [];
   if (w.state === "quarantined") return ["revoke"];
@@ -326,7 +325,7 @@ export function workerActionView(w: Pick<WorkerView, "label" | "attempts">, acti
 /** Whether a command may be sent: a revoke needs its reason (as `wh workers revoke --reason`). */
 export const workerCommandReady = (action: WorkerAction, reason: string) => action !== "revoke" || reason.trim().length > 0;
 
-/** §9.2's body, against the enrollment the owner saw. */
+/** The command's body, against the enrollment the owner saw. */
 export function workerCommandBody(w: Pick<WorkerView, "enrollment">, action: WorkerAction, reason: string, commandId: string) {
   return { command_id: commandId, action, expected_enrollment: w.enrollment ?? 1, reason: reason.trim() || null };
 }
@@ -368,7 +367,7 @@ export async function sendWorkerCommand(f: Fetcher, w: WorkerView, action: Worke
   }
 }
 
-// ---- full WorkerView formatting helpers (§23.2) ----
+// ---- full WorkerView formatting helpers ----
 
 /** Format one RuntimeView row: `api · complete coverage`, with `missing` or `why` and `quarantined` when flagged. */
 export function runtimeSummary(r: RuntimeView): string {
@@ -388,7 +387,7 @@ export function runtimeSummary(r: RuntimeView): string {
   return [r.backend, cov, id, r.quarantined ? "quarantined" : null].filter(Boolean).join(" · ");
 }
 
-/** Format a remote worker's LinkView diagnostics (§23.2). */
+/** Format a remote worker's LinkView diagnostics. */
 export function linkSummary(l: LinkView): string {
   const parts = [`conn ${l.connection}`];
   const age = duration(l.session_age_ms);
@@ -446,7 +445,7 @@ export function workerAttemptItems(w: Pick<WorkerView, "live" | "attempts">): Wo
   return briefs.map((b) => ({ alias: b.alias, phase: b.phase, observation: b.observation, held: !!b.held }));
 }
 
-// ---- the runs other control planes placed here (M2-B's `elsewhere`) ----
+// ---- the runs other control planes placed here (`elsewhere`) ----
 
 /** One of `GET /api/v1/runs`'s `elsewhere`: a run another control plane placed on this Mac, from its worker's journal. */
 export type Elsewhere = {

@@ -1,8 +1,8 @@
-//! M4-D unit and integration tests: T14 end-to-end on stand-ins (dispatcher +
+//! Review's v2 unit and integration tests: T14 end-to-end on stand-ins (dispatcher +
 //! publisher + `scripts/fake-gh`), engine selection & legacy PR path, placement
 //! and fixture parity (`m4/review-runs.json`), checker-only refresh, partial
 //! drafts, `auto`/`rule` policies, fault recovery + `ReviewRetryHandler`, and
-//! linked-hub intake refusal (§25, §26.1–§26.3, §26.6, §26.8, §29.4).
+//! linked-hub intake refusal.
 
 use super::*;
 use crate::control::admit::Disposition;
@@ -490,7 +490,7 @@ fn sample_verified_json(verdict: &str, with_reply: bool) -> String {
     serde_json::to_string(&v).unwrap()
 }
 
-/// §26.1: `effective_engine` resolves explicit legacy/v2 and defaults missing to
+/// `effective_engine` resolves explicit legacy/v2 and defaults missing to
 /// v2 on Rex / legacy on Herdr; a legacy PR finishes on M1's worktree + `legacy_run`
 /// path on a Rex hub while new PRs default to v2.
 #[tokio::test]
@@ -533,7 +533,7 @@ async fn engine_selection_and_legacy_pr_finishes_on_m1_path() {
     assert_eq!(writes[0]["kind"], "review");
 }
 
-/// §26.2 + `m4/review-runs.json`: per-repo `placement` (`auto`, `pool:`, `pin:`)
+/// `m4/review-runs.json`: per-repo `placement` (`auto`, `pool:`, `pin:`)
 /// and `requires` are validated and wired into dispatched runs; fixture specs
 /// match canonical digests and v2 Review's `RoleSpec`, `WorkspaceSpec`, `InputRef`,
 /// `ResultSpec`, features, and `Launch.unset`.
@@ -840,7 +840,7 @@ async fn t14_full_v2_review_round_end_to_end_through_dispatcher_and_publisher() 
     assert_ne!(eff2, eff1);
     assert_ne!(digest2, digest1);
 
-    // 8. Refusals: agent/checker pane cannot authorize (§25.4 E2); stale `seen` refused.
+    // 8. Refusals: agent/checker pane cannot authorize (E2); stale `seen` refused.
     let err = format!("{:#}", rounds::post(&h.shared, key, false, Asker::Checker, Some(&digest2)).await.unwrap_err());
     assert!(err.contains("only you can authorize"), "{err}");
     let err = format!("{:#}", rounds::post(&h.shared, key, false, Asker::Agent("blk-1".into()), Some(&digest2)).await.unwrap_err());
@@ -891,7 +891,7 @@ async fn t14_full_v2_review_round_end_to_end_through_dispatcher_and_publisher() 
     }
 }
 
-/// §26.8: Checker-only refresh on base merge (`repointed`) and small push
+/// Checker-only refresh on base merge (`repointed`) and small push
 /// (`to-checker`) cancels the live checker, preserves `prior_check_blob`,
 /// invalidates open effects (`HeadMoved`), and starts a fresh checker via
 /// `supersede` without re-running reviewers.
@@ -981,7 +981,7 @@ async fn checker_only_refresh_repoint_and_small_push() {
     }
 }
 
-/// §26.6: Partial drafts — one reviewer ends `result_missing`, Review raises
+/// Partial drafts — one reviewer ends `result_missing`, Review raises
 /// attention naming retry / check-now; `retry_reviewer` replaces only that
 /// reviewer; `check_now` starts the checker immediately with the admitted draft.
 #[tokio::test]
@@ -1028,7 +1028,7 @@ async fn partial_drafts_attention_retry_and_check_now() {
     assert!(!inputs.iter().any(|i| i.purpose == "draft" && i.name == "codex-review.json"));
 }
 
-/// §26.8: `auto` authorizes with `BasisKind::Policy`; `rule` waits when the rule
+/// `auto` authorizes with `BasisKind::Policy`; `rule` waits when the rule
 /// declines and authorizes with `BasisKind::Rule` when the rule matches.
 #[tokio::test]
 async fn auto_and_rule_policies_authorize_with_policy_and_rule_basis() {
@@ -1109,7 +1109,7 @@ async fn auto_and_rule_policies_authorize_with_policy_and_rule_basis() {
     }
 }
 
-/// §25.4 E14 + §29.4: `drop-after-write` on `review_post` recovers via marker
+/// E14: `drop-after-write` on `review_post` recovers via marker
 /// lookup with zero duplicate post; a failed `comment_reply` child leaves the
 /// confirmed review standing and `ReviewRetryHandler` retries ONLY the reply.
 #[tokio::test]
@@ -1222,7 +1222,7 @@ async fn publisher_drop_after_write_recovers_without_duplicate_and_reply_retry_h
     assert_eq!(writes.iter().filter(|w| w["kind"] == "reply").count(), 1, "exact 1 reply write succeeded");
 }
 
-/// §25.1: On a linked hub (`execution.control` set), Review refuses `pickup` and
+/// On a linked hub (`execution.control` set), Review refuses `pickup` and
 /// does not take new PRs from `watch::apply`, while still advancing in-flight PRs.
 #[tokio::test]
 async fn linked_hub_refuses_new_pr_intake_but_advances_in_flight() {
@@ -1288,7 +1288,7 @@ async fn drive_to_checking(h: &ReviewHarness, key: &str) -> RunId {
     chk
 }
 
-/// r1-B1 (Probe P1): Post and Dismiss after Confirmed under `review::lock(key)`
+/// Post and Dismiss after Confirmed under `review::lock(key)`
 /// never deadlock, answer "already posted", and leave hook execution to the publisher.
 #[tokio::test]
 async fn r1_b1_post_and_dismiss_after_confirm_under_review_lock_complete() {
@@ -1335,7 +1335,7 @@ async fn r1_b1_post_and_dismiss_after_confirm_under_review_lock_complete() {
     assert_eq!(crate::control::hooks::unhandled(h.shared.lock().store.conn()).unwrap(), vec![eff]);
 }
 
-/// r1-B1: `on_effect` takes the per-PR lock with `try_lock`, returns busy without
+/// `on_effect` takes the per-PR lock with `try_lock`, returns busy without
 /// marking `handled_at`, and handles the effect on the next publisher pass.
 #[tokio::test]
 async fn r1_b1_hook_returns_busy_when_lock_held_and_handles_on_next_pass() {
@@ -1379,7 +1379,7 @@ async fn r1_b1_hook_returns_busy_when_lock_held_and_handles_on_next_pass() {
     assert_eq!(pr.state, "posted");
 }
 
-/// r1-B1: `on_effect` makes no inline network call on `Invalidated(HeadMoved)`.
+/// `on_effect` makes no inline network call on `Invalidated(HeadMoved)`.
 #[tokio::test]
 async fn r1_b1_head_moved_invalidation_hook_makes_no_network_call() {
     let _env_lock = crate::settings::ENV_LOCK.lock().await;
@@ -1414,7 +1414,7 @@ async fn r1_b1_head_moved_invalidation_hook_makes_no_network_call() {
     assert!(!marker.exists(), "on_effect must never invoke gh / github::live_head inline");
 }
 
-/// r1-10: `watch::advance` / `step` never holds `review::lock(key)` across
+/// `watch::advance` / `step` never holds `review::lock(key)` across
 /// `prep` or `fetch_context`, so an effect hook taking `try_lock` succeeds
 /// immediately while context fetching is in flight.
 #[tokio::test]
@@ -1473,7 +1473,7 @@ async fn r1_10_prep_and_fetch_context_never_hold_review_lock() {
     assert!(free, "review::lock(key) must not be held during prep / fetch_context");
 }
 
-/// r1-B2 (Probe P3): a re-preview after the checked draft changes (with the
+/// A re-preview after the checked draft changes (with the
 /// reply text unchanged) bumps both the review and its reply to v2, decides
 /// reply reuse only after invalidation, and publishes both the review and reply.
 #[tokio::test]
@@ -1517,7 +1517,7 @@ async fn r1_b2_repreview_after_draft_change_posts_both_review_and_reply() {
     assert!(!h.shared.lock().review.attention.contains_key(key), "superseded v1 reply must not leave an error attention after v2 posts");
 }
 
-/// r1-B2: a current reply ending `Invalidated` notifies the owner (not only `Failed`).
+/// A current reply ending `Invalidated` notifies the owner (not only `Failed`).
 #[tokio::test]
 async fn r1_b2_invalidated_reply_notifies_owner() {
     let _env_lock = crate::settings::ENV_LOCK.lock().await;
@@ -1544,7 +1544,7 @@ async fn r1_b2_invalidated_reply_notifies_owner() {
     assert_eq!(att.unwrap().kind, "error");
 }
 
-/// r1-3 (Probe P2): after a head move stands the checker down, `checker_run`
+/// After a head move stands the checker down, `checker_run`
 /// is cleared while `prior_check_blob` stays; `verified_draft` refuses any
 /// checker run whose workspace head differs from `round_head`; and both
 /// preview and owner post (even in `auto` mode) refuse in phase `reviewer`.
@@ -1585,8 +1585,8 @@ async fn r1_3_stale_verified_draft_refused_after_head_move() {
     assert!(h.writes().is_empty(), "no stale draft may reach GitHub");
 }
 
-/// r1-5 / r2-S2: without `--features faults`, `WH_GH` never moves the publisher
-/// off V21's fixed `gh` paths or its own `GH_CONFIG_DIR`; under `faults`, only
+/// Without `--features faults`, `WH_GH` never moves the publisher
+/// off its fixed `gh` paths or its own `GH_CONFIG_DIR`; under `faults`, only
 /// an absolute `WH_GH` overrides `gh_override`, still keeping `GH_CONFIG_DIR`.
 #[tokio::test]
 async fn r1_5_wh_gh_does_not_move_publisher_off_v21() {
@@ -1626,7 +1626,7 @@ async fn r1_5_wh_gh_does_not_move_publisher_off_v21() {
     assert_eq!(cred_abs.gh_override.as_deref(), Some(std::path::Path::new("/tmp/evil-gh")), "faults build honors absolute WH_GH");
 }
 
-/// r1-8 (§26.6): `POST /api/review/retry` and `POST /api/review/check` (with a
+/// `POST /api/review/retry` and `POST /api/review/check` (with a
 /// PR key) reach `retry_reviewer` and `check_now` through `review_act`, while
 /// `POST /api/review/check` with `{}` keeps nudging the scan loop.
 #[tokio::test]
@@ -1639,7 +1639,7 @@ async fn r1_8_retry_and_check_routes_are_reachable() {
     prep(&h.shared, key).await.unwrap();
     start(&h.shared, key).await.unwrap();
 
-    // Admit claude's draft, end codex without a draft (§26.6 partial draft).
+    // Admit claude's draft, end codex without a draft (a partial draft).
     let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
     let claude_run = RunId::parse(pr.reviewers["claude"].run.as_deref().unwrap()).unwrap();
     let codex_run = RunId::parse(pr.reviewers["codex"].run.as_deref().unwrap()).unwrap();
@@ -1691,7 +1691,7 @@ async fn r1_8_retry_and_check_routes_are_reachable() {
     assert!(pr.checker_run.is_some(), "check route must submit a checker run");
 }
 
-/// r1-9 (§25.9): `ReviewRetryHandler` renders a fresh `v<n+1>` from the
+/// `ReviewRetryHandler` renders a fresh `v<n+1>` from the
 /// current admitted verified draft and head, never sending a refused payload
 /// unchanged.
 #[tokio::test]
@@ -1744,7 +1744,7 @@ async fn r1_9_retry_handler_renders_fresh_payload_from_current_draft_and_head() 
     }
 }
 
-/// r1-9 / Nit 3: `ReviewRetryHandler` looks up `review_prs` case-insensitively
+/// `ReviewRetryHandler` looks up `review_prs` case-insensitively
 /// so mixed-case repo slugs like `Acme/API#61` have their effect pointers updated.
 #[tokio::test]
 async fn r1_9_retry_handler_updates_mixed_case_repo_slug() {
@@ -1839,7 +1839,7 @@ async fn r1_9_retry_handler_updates_mixed_case_repo_slug() {
     assert_eq!(pr_status["review_effect"].as_str(), Some(e2.hex().as_str()), "watch::status reports retried effect for mixed-case slug");
 }
 
-/// r1-nits (Nit 1): `invalidate_open_effects` never discards errors and refuses
+/// `invalidate_open_effects` never discards errors and refuses
 /// an effect that moved to `Sending` instead of letting dismissal record DISMISSED.
 #[tokio::test]
 async fn r1_n1_invalidate_open_effects_refuses_sending_effect() {
@@ -1869,7 +1869,7 @@ async fn r1_n1_invalidate_open_effects_refuses_sending_effect() {
     assert_eq!(pr.state, "reviewing", "PR must not be marked DISMISSED while effect is Sending");
 }
 
-/// r1-nits (Nit 2): `on_review_post` records the payload's head, not a newer `pr.round_head`.
+/// `on_review_post` records the payload's head, not a newer `pr.round_head`.
 #[tokio::test]
 async fn r1_n2_on_review_post_records_payload_head() {
     let _env_lock = crate::settings::ENV_LOCK.lock().await;
@@ -1904,7 +1904,7 @@ async fn r1_n2_on_review_post_records_payload_head() {
     assert_eq!(pr.history.last().unwrap()["head"].as_str(), Some(h.head1.as_str()));
 }
 
-/// r1-nits (Nit 4): a finished or posted legacy PR that is reopened or
+/// A finished or posted legacy PR that is reopened or
 /// re-requested is stamped `v2` on its new round, and a linked hub refuses to
 /// start a new round for it.
 #[tokio::test]
@@ -1980,7 +1980,7 @@ async fn drive_to_awaiting_with_reply(h: &ReviewHarness, key: &str, verdict: &st
     chk
 }
 
-/// r2-S3 (Probe Q2): retrying a `draft_changed`, `newer_version`, `stood_down`,
+/// Retrying a `draft_changed`, `newer_version`, `stood_down`,
 /// or stale-round review effect is refused with a plain explanation.
 #[tokio::test]
 async fn r2_s3_retry_refuses_dead_chains_and_stale_rounds() {
@@ -2038,7 +2038,7 @@ async fn r2_s3_retry_refuses_dead_chains_and_stale_rounds() {
     assert!(res.is_err(), "retry of an older round's effect must be refused");
 }
 
-/// r2-S3 (Probe Q3): retrying a `docket_closed` reply chain is refused.
+/// Retrying a `docket_closed` reply chain is refused.
 #[tokio::test]
 async fn r2_s3_retry_refuses_docket_closed_reply() {
     let _env_lock = crate::settings::ENV_LOCK.lock().await;
@@ -2062,7 +2062,7 @@ async fn r2_s3_retry_refuses_docket_closed_reply() {
     assert!(res.is_err(), "retry of a docket_closed chain must be refused");
 }
 
-/// r2-S3 / M4-G integration: `effects::apply_owner_command("retry")` returns
+/// `effects::apply_owner_command("retry")` returns
 /// `409 invalid_state` with the plain-English refusal message (not `503 unavailable`)
 /// when `ReviewRetryHandler` refuses a dead chain.
 #[tokio::test]
@@ -2088,7 +2088,7 @@ async fn r2_s3_apply_owner_command_retry_returns_invalid_state_with_message() {
     assert!(err.message.contains("draft_changed"), "expected plain-English refusal, got: {}", err.message);
 }
 
-/// r2-S4 (Probe Q4): a reply retry must render fresh from the current verified
+/// A reply retry must render fresh from the current verified
 /// draft and refuse when that reply is no longer in the draft or when its
 /// parent review is not Confirmed.
 #[tokio::test]
@@ -2122,7 +2122,7 @@ async fn r2_s4_reply_retry_renders_fresh_or_refuses() {
     };
     assert!(res_unconfirmed.is_err(), "reply retry must be refused when parent review is not Confirmed");
 
-    // 2. Parent review Confirmed, but current verified draft no longer has that reply: refused (Probe Q4).
+    // 2. Parent review Confirmed, but current verified draft no longer has that reply: refused.
     {
         let core = h.shared.lock();
         core.store
@@ -2143,7 +2143,7 @@ async fn r2_s4_reply_retry_renders_fresh_or_refuses() {
     assert!(res_missing.is_err(), "reply retry must refuse when current draft no longer has that reply");
 }
 
-/// r2-S5 (Probe Q5): after a retry, `review::get`, `review::all`, and
+/// After a retry, `review::get`, `review::all`, and
 /// `watch::status` agree on the current effect, and a concurrent `save` of a
 /// stale `Pr` does not clobber the retried effect resolved from the ledger.
 #[tokio::test]
@@ -2180,7 +2180,7 @@ async fn r2_s5_retry_resolves_current_effect_from_ledger_without_stale_cache() {
             .expect("ReviewRetryHandler must propose v2")
     };
 
-    // 1. `get` and `all` (cached) must never disagree after retry (Probe Q5).
+    // 1. `get` and `all` (cached) must never disagree after retry.
     let via_get = crate::review::get(&h.shared.lock(), key).unwrap().unwrap().review_effect;
     let via_all = crate::review::all(&h.shared.lock()).unwrap().into_iter().find(|p| p.key() == key).unwrap().review_effect;
     assert_eq!(via_all, via_get, "cached PR view must not disagree with review_prs after retry");
@@ -2202,7 +2202,7 @@ async fn r2_s5_retry_resolves_current_effect_from_ledger_without_stale_cache() {
     assert_eq!(pr_after["review_effect"].as_str(), Some(e2.hex().as_str()), "stale save must not clobber retried effect");
 }
 
-/// r2-S6 (Probe Q6): GitHub refusal attention on a review_post or comment_reply
+/// GitHub refusal attention on a review_post or comment_reply
 /// is derived from the ledger and survives `watch::advance`.
 #[tokio::test]
 async fn r2_s6_effect_failure_attention_survives_watch_advance() {
@@ -2264,7 +2264,7 @@ async fn r2_s6_effect_failure_attention_survives_watch_advance() {
     assert!(after_rep.as_ref().is_some_and(|a| a.text.contains("GitHub refused a review reply")), "reply refusal vanished after watch::advance: {after_rep:?}");
 }
 
-/// r2-S6 (Probe Q1): a `parent_failed` reply never overwrites the parent
+/// A `parent_failed` reply never overwrites the parent
 /// review's refusal attention even when the reply hook runs after the review hook.
 #[tokio::test]
 async fn r2_s6_parent_failed_reply_never_overwrites_review_refusal() {
@@ -2299,7 +2299,7 @@ async fn r2_s6_parent_failed_reply_never_overwrites_review_refusal() {
     assert!(att.text.contains("GitHub refused the review"), "parent_failed reply overwrote review refusal: {}", att.text);
 }
 
-/// r2-nits (Nit 3): `on_review_post` takes blocking and non-blocking finding
+/// `on_review_post` takes blocking and non-blocking finding
 /// counts from the `ReviewPost` payload even after `stand_down` cleared `checker_run`.
 #[tokio::test]
 async fn r2_n3_on_review_post_counts_findings_from_payload_when_checker_run_cleared() {
@@ -2354,7 +2354,7 @@ async fn r2_n3_on_review_post_counts_findings_from_payload_when_checker_run_clea
     assert_eq!(last["merge_risk"], json!("low"), "merge_risk must come from payload: {last}");
 }
 
-/// r2-nits (Nit 4): `stand_down` checks effect state (`Sending`/`Unknown`) and
+/// `stand_down` checks effect state (`Sending`/`Unknown`) and
 /// bails before canceling the checker run.
 #[tokio::test]
 async fn r2_n4_stand_down_checks_sending_effect_before_canceling_checker() {
@@ -2378,7 +2378,7 @@ async fn r2_n4_stand_down_checks_sending_effect_before_canceling_checker() {
     assert_eq!(chk_run.status, RunStatus::Running, "checker run must not be canceled when stand_down bails on Sending effect");
 }
 
-/// r2-nits (Nit 6): preview refuses while the PR is in its settle window
+/// Preview refuses while the PR is in its settle window
 /// (`e.head` moved via `saw_head`, `e.round_head` still holds the old head).
 #[tokio::test]
 async fn r2_n6_preview_refuses_while_settling() {
@@ -2395,7 +2395,7 @@ async fn r2_n6_preview_refuses_while_settling() {
     assert!(res.is_err(), "preview must refuse during settle window when e.head != e.round_head: {res:?}");
 }
 
-/// r3-1 (Probe P7): retrying a Failed v1 after v2 exists (or when any review_post
+/// Retrying a Failed v1 after v2 exists (or when any review_post
 /// for the round is Confirmed, Sending, or Unknown) must be refused with 409
 /// InvalidState, and `current_review_effect` must prefer Confirmed over a newer
 /// Proposed effect.
@@ -2480,7 +2480,7 @@ async fn r3_1_retry_refuses_superseded_and_confirmed_sibling_and_current_prefers
     assert_eq!(cur.state, EffectState::Confirmed);
 }
 
-/// r3-1(c): retrying a Failed review_post whose payload head differs from the
+/// Retrying a Failed review_post whose payload head differs from the
 /// PR's current `round_head` must be refused with 409 InvalidState.
 #[tokio::test]
 async fn r3_1_retry_refuses_moved_head_payload() {
@@ -2521,7 +2521,7 @@ async fn r3_1_retry_refuses_moved_head_payload() {
     assert!(err.message.contains("head"), "refusal should mention moved head: {}", err.message);
 }
 
-/// r3-2 (Probe P8): an unguarded `review::register_hooks()` call must not
+/// An unguarded `review::register_hooks()` call must not
 /// clobber an active `scoped_retry_handler` override in tests.
 #[tokio::test]
 async fn r3_2_unguarded_registration_does_not_clobber_scoped_handler() {
@@ -2532,7 +2532,7 @@ async fn r3_2_unguarded_registration_does_not_clobber_scoped_handler() {
     assert!(Arc::ptr_eq(&now, &mine), "an unguarded register_hooks() replaced the scoped handler mid-test");
 }
 
-/// r3-3 (V22): every path that inserts or starts a new v2 round (`watch::scan` ->
+/// Every path that inserts or starts a new v2 round (`watch::scan` ->
 /// `apply`, `rounds::pickup`, and `v2::start`) must check `role::intake` under
 /// the hub lock in the same critical section as saving the round, so a concurrent
 /// `execution.control` change during GitHub I/O cannot sneak a v2 round onto a
@@ -2562,7 +2562,7 @@ async fn r3_3_v22_intake_checked_under_hub_lock_when_inserting_new_round() {
     let res = start(&h.shared, key).await;
     assert!(res.is_err(), "v2::start must refuse to start a new v2 round once execution.control is set");
     let pr = crate::review::get(&h.shared.lock(), key).unwrap().unwrap();
-    assert_eq!(pr.state, "queued", "pr must stay queued when v2::start refuses under V22");
+    assert_eq!(pr.state, "queued", "pr must stay queued when v2::start refuses on a linked hub");
     assert!(pr.reviewers.is_empty(), "no reviewer runs should be recorded when v2::start refuses");
 
     // 2. `rounds::pickup` TOCTOU: clear `execution.control` so the pre-check passes,
@@ -2609,7 +2609,7 @@ async fn r3_3_v22_intake_checked_under_hub_lock_when_inserting_new_round() {
     assert!(crate::review::get(&h.shared.lock(), "acme/api#88").unwrap().is_none(), "watch::apply must check role::intake under hub lock, not reuse pre-scan intake");
 }
 
-/// r3-nits (Nit 2): a late `Failed` hook for a stale/superseded reply must not
+/// A late `Failed` hook for a stale/superseded reply must not
 /// raise owner attention.
 #[tokio::test]
 async fn r3_n2_stale_failed_reply_hook_does_not_raise_attention() {
@@ -2659,7 +2659,7 @@ async fn r3_n2_stale_failed_reply_hook_does_not_raise_attention() {
     assert!(!h.shared.lock().review.attention.contains_key(key), "stale Failed reply hook must not raise attention: {:?}", h.shared.lock().review.attention.get(key));
 }
 
-/// r3-nits (Nit 3): while the head is settling (`Head::Settling`), `step_reviewing`
+/// While the head is settling (`Head::Settling`), `step_reviewing`
 /// must keep any ledger-derived effect-failure attention instead of returning `None`
 /// and letting `attend` clear it.
 #[tokio::test]
@@ -2695,7 +2695,7 @@ async fn r3_n3_effect_failure_attention_preserved_while_head_settling() {
     assert!(after.as_ref().is_some_and(|a| a.text.contains("GitHub refused")), "effect failure attention must stay during settle window: {after:?}");
 }
 
-/// r4-1 (Probe R2): previewing a changed draft while round 1 already has a
+/// Previewing a changed draft while round 1 already has a
 /// Confirmed (hook-deferred) or Sending review_post must be refused, and if an
 /// orphan Proposed review_post exists when `on_review_post(Confirmed)` runs,
 /// the hook invalidates it as `NewerVersion` while preserving the confirmed
@@ -2722,7 +2722,7 @@ async fn r4_1_r2_preview_refused_after_confirmed_and_hook_invalidates_orphans() 
     }
     h.admit_verified(chk, h.w_hub, 1, 2, &sample_verified_json("v2", true));
 
-    // 1. Preview while v1 is Confirmed (hook deferred) must be refused (R2).
+    // 1. Preview while v1 is Confirmed (hook deferred) must be refused.
     let p2 = rounds::post(&h.shared, key, true, Asker::Owner, None).await;
     assert!(p2.is_err(), "preview must refuse when round already has a Confirmed review_post: {p2:?}");
 
@@ -2766,7 +2766,7 @@ async fn r4_1_r2_preview_refused_after_confirmed_and_hook_invalidates_orphans() 
     assert_ne!(r1_row.state, EffectState::Invalidated, "Confirmed review's own reply must remain intact");
 }
 
-/// r4-1 (Probe R5): `invalidate_open_effects` walks every open review_post in
+/// `invalidate_open_effects` walks every open review_post in
 /// the round, not only `current_review_effect`, so a Confirmed v1 never hides
 /// an open Proposed v2 sibling from `stand_down` / `dismiss`.
 #[tokio::test]
@@ -2822,7 +2822,7 @@ async fn r4_1_r5_invalidate_open_effects_clears_open_sibling_alongside_confirmed
     assert_eq!(v2_row.reason, Some(ReasonCode::HeadMoved));
 }
 
-/// r4-nits (Nit 1): SQL LIKE wildcard `_` in a repo name (`acme/my_api` vs
+/// SQL LIKE wildcard `_` in a repo name (`acme/my_api` vs
 /// `acme/my-api`) must never cause one repo's round effects to match another's.
 #[tokio::test]
 async fn r4_n1_like_wildcard_does_not_collide_underscore_and_hyphen_repos() {
@@ -2920,7 +2920,7 @@ async fn r4_n1_like_wildcard_does_not_collide_underscore_and_hyphen_repos() {
     assert!(round_reply_effects(core.store.conn(), "acme/my_api", 61, 1).unwrap().is_empty(), "round_reply_effects for acme/my_api#61 must not match acme/my-api#61");
 }
 
-/// r4-nits (Nit 2): V22 final locked re-check in `v2::start` refuses and cancels
+/// The final locked intake re-check in `v2::start` refuses and cancels
 /// all submitted reviewer runs when `execution.control` flips between submit and
 /// the final locked save block.
 #[tokio::test]
@@ -2950,7 +2950,7 @@ async fn r4_n2_v22_start_final_locked_recheck_cancels_submitted_runs() {
     assert!(res.is_err(), "v2::start must refuse in final locked re-check when execution.control flipped mid-start");
     let core = h.shared.lock();
     let pr = crate::review::get(&core, key).unwrap().unwrap();
-    assert_eq!(pr.state, "queued", "pr must remain queued when final locked V22 check refuses");
+    assert_eq!(pr.state, "queued", "pr must remain queued when the final locked intake check refuses");
     let docket = crate::review::docket_of(&core, key).unwrap();
     let mut stmt = core.store.conn().prepare("SELECT run_id, status FROM exec_runs WHERE docket = ?1").unwrap();
     let runs: Vec<(String, String)> = stmt.query_map([&docket], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
@@ -2960,7 +2960,7 @@ async fn r4_n2_v22_start_final_locked_recheck_cancels_submitted_runs() {
     }
 }
 
-/// r4-nits (Nit 3): if `super::save` fails inside `v2::start`'s final locked
+/// If `super::save` fails inside `v2::start`'s final locked
 /// block, all already-submitted reviewer runs must be canceled rather than leaked.
 #[tokio::test]
 async fn r4_n3_start_save_failure_cancels_submitted_runs() {
@@ -2991,7 +2991,7 @@ async fn r4_n3_start_save_failure_cancels_submitted_runs() {
     }
 }
 
-/// r5-1 (Probe S1): neither `stand_down` (`HeadMoved`) nor `cleanup`
+/// Neither `stand_down` (`HeadMoved`) nor `cleanup`
 /// (`DocketClosed`) may invalidate the pending `Authorized` replies of a round's
 /// `Confirmed` review post.
 #[tokio::test]
@@ -3030,7 +3030,7 @@ async fn r5_1_s1_stand_down_and_cleanup_keep_confirmed_reviews_pending_replies()
     }
 }
 
-/// r5-nits (Nit 1): when `super::save` succeeds in `v2::start` and only the
+/// When `super::save` succeeds in `v2::start` and only the
 /// subsequent `event("started")` fails, the already-saved runs must NOT be
 /// canceled because the PR is now saved as `reviewing` with those runs.
 #[tokio::test]
@@ -3065,7 +3065,7 @@ async fn r5_n1_start_event_failure_does_not_cancel_saved_runs() {
     }
 }
 
-/// r5-nits (Nit 3): `dismiss` calls `invalidate_open_effects` unconditionally
+/// `dismiss` calls `invalidate_open_effects` unconditionally
 /// (except when confirmed), so an open Proposed sibling at an earlier head is
 /// invalidated even when `current_review_effect` at the current head is Failed.
 #[tokio::test]

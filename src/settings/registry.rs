@@ -100,13 +100,13 @@ pub enum Kind {
     Secret,
     LuaFile,
     SavedViews,
-    /// `execution.accounts` (docs/fleet-v2.md §18.9): a list of `{name,
+    /// `execution.accounts`: a list of `{name,
     /// apps, workers, max}`.
     Accounts,
-    /// `execution.aging` (§18.6): `{normal, background}`, each a duration
+    /// `execution.aging`: `{normal, background}`, each a duration
     /// (`10m`, `2h`, or seconds).
     Aging,
-    /// `execution.admission` (§20.1, r2-A3): `{submit_per_s, submit_burst,
+    /// `execution.admission`: `{submit_per_s, submit_burst,
     /// queued_max, queued_per_project}`, each a whole number, 0 for off.
     Admission,
 }
@@ -140,27 +140,27 @@ pub const REGISTRY: &[Setting] = &[
         restart: false,
         env: Some("WH_RUNTIME"),
     },
-    // ---- Fleet v2's worker (docs/fleet-v2.md §8) ----
+    // ---- Fleet v2's worker ----
     Setting {
         key: "execution.register_deadline",
         store: Store::Settings,
         kind: Kind::Duration { min_s: 10, max_s: 600 },
         default: Some("60"),
         label: "Wrapper register deadline",
-        help: "How long a run's new pane has for its wrapper to start and register with this Mac's worker, in seconds. Past it, the worker closes the pane and that try of the run ends not started (docs/fleet-v2.md §8.3).",
+        help: "How long a run's new pane has for its wrapper to start and register with this Mac's worker, in seconds. Past it, the worker closes the pane and that try of the run ends not started.",
         section: "Agents",
         access: Access::Edit,
         restart: true,
         env: None,
     },
-    // ---- Fleet v2's control plane: the stall sweep (docs/fleet-v2.md §4.6, V8) ----
+    // ---- Fleet v2's control plane: the stall sweep ----
     Setting {
         key: "execution.starting_stall",
         store: Store::Settings,
         kind: Kind::Duration { min_s: 60, max_s: 3600 },
         default: Some("600"),
         label: "Stalled start after",
-        help: "How long a run's try may stay starting with no progress, in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost (docs/fleet-v2.md §4.6). It's read as at least the wrapper register deadline plus 60 s, so a wrapper still inside its deadline is never quarantined.",
+        help: "How long a run's try may stay starting with no progress, in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost. It's read as at least the wrapper register deadline plus 60 s, so a wrapper still inside its deadline is never quarantined.",
         section: "Agents",
         access: Access::Edit,
         restart: true,
@@ -172,7 +172,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Duration { min_s: 60, max_s: 86400 },
         default: Some("1800"),
         label: "Uncertain run quarantined after",
-        help: "How long a run's try may stay uncertain (it may be running, and nothing says so), in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost (docs/fleet-v2.md §4.6).",
+        help: "How long a run's try may stay uncertain (it may be running, and nothing says so), in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost.",
         section: "Agents",
         access: Access::Edit,
         restart: true,
@@ -182,35 +182,35 @@ pub const REGISTRY: &[Setting] = &[
         key: "execution.rex",
         store: Store::Settings,
         kind: Kind::Choice(REX_BACKENDS),
-        default: Some("\"cli\""),
+        default: Some("\"auto\""),
         label: "Worker drives Rex by",
-        help: "How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. cli (the default) runs the rex command for each. api uses Rex's own API, with no fallback. auto uses the API when Rex answers on it and the command otherwise, or when WH_REX is set (docs/fleet-v2.md §22.3).",
+        help: "How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. auto (the default) uses Rex's own API when Rex answers on it, and the rex command otherwise or when WH_REX is set. api uses the API, with no fallback. cli runs the rex command for each.",
         section: "Agents",
         access: Access::Edit,
         restart: true,
         env: None,
     },
-    // ---- Fleet v2's placement (docs/fleet-v2.md §18.13): this Mac's worker ----
+    // ---- Fleet v2's placement: this Mac's worker ----
     Setting {
         key: "execution.slots",
         store: Store::Settings,
         kind: Kind::Int { min: 0, max: 10_000 },
         default: Some("0"),
         label: "Runs at once on this Mac",
-        help: "How many runs this Mac's worker takes at once. 0, the default, is no limit. Set it to have Wheelhouse queue work fairly across projects (docs/fleet-v2.md §18.7).",
+        help: "How many runs this Mac's worker takes at once. 0, the default, is no limit. Set it to have Wheelhouse queue work fairly across projects.",
         section: "Agents",
         access: Access::Edit,
         restart: true,
         env: None,
     },
-    // ---- Fleet v2's placement (§18.13): the control plane ----
+    // ---- Fleet v2's placement: the control plane ----
     Setting {
         key: "execution.accounts",
         store: Store::Settings,
         kind: Kind::Accounts,
         default: Some("[]"),
         label: "Agent accounts",
-        help: "Accounts whose agents are limited, such as a Claude subscription: each a name, the apps it covers, the workers (labels, or *) and how many agents at once. A run that would go over waits (docs/fleet-v2.md §18.9).",
+        help: "Accounts whose agents are limited, such as a Claude subscription: each a name, the apps it covers, the workers (labels, or *) and how many agents at once. A run that would go over waits.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -222,7 +222,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Int { min: 0, max: 64 },
         default: Some("1"),
         label: "Slots kept for interactive work",
-        help: "How many of each worker's slots other work leaves free for interactive runs (docs/fleet-v2.md §18.6). A worker with no slot limit keeps none.",
+        help: "How many of each worker's slots other work leaves free for interactive runs. A worker with no slot limit keeps none.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -234,7 +234,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Int { min: 1, max: 256 },
         default: Some("4"),
         label: "Runs preparing at once per worker",
-        help: "How many runs a worker with a slot limit prepares at once, so a burst never takes every worker's preparation (docs/fleet-v2.md §18.3).",
+        help: "How many runs a worker with a slot limit prepares at once, so a burst never takes every worker's preparation.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -246,7 +246,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Int { min: 1, max: 10_000 },
         default: Some("64"),
         label: "Runs placed per pass",
-        help: "The most runs one pass of the dispatcher offers to workers (docs/fleet-v2.md §18.6).",
+        help: "The most runs one pass of the dispatcher offers to workers.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -258,7 +258,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Aging,
         default: Some("{\"normal\": \"10m\", \"background\": \"30m\"}"),
         label: "Waiting runs move up after",
-        help: "How long a normal run waits before it counts as interactive, and a background run before it counts as normal (and interactive after both). Durations such as 10m or 2h (docs/fleet-v2.md §18.6).",
+        help: "How long a normal run waits before it counts as interactive, and a background run before it counts as normal (and interactive after both). Durations such as 10m or 2h.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -270,7 +270,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Int { min: 1, max: 100_000 },
         default: None,
         label: "Live runs per project",
-        help: "The most runs one project has live at once. Unset, the default, is no limit (docs/fleet-v2.md §18.6).",
+        help: "The most runs one project has live at once. Unset, the default, is no limit.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -282,7 +282,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Int { min: 0, max: 1_048_576 },
         default: Some("2048"),
         label: "Free disk a worker needs, in MB",
-        help: "A worker that reports less free disk than this, in MB, takes no new run. One that reports none passes (docs/fleet-v2.md §18.3).",
+        help: "A worker that reports less free disk than this, in MB, takes no new run. One that reports none passes.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -294,7 +294,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Duration { min_s: 30, max_s: 3600 },
         default: Some("120"),
         label: "Take back an offer after",
-        help: "How long past the 30 s a worker may go quiet before Wheelhouse takes back a run it offered and never started there, in seconds (docs/fleet-v2.md §18.8).",
+        help: "How long past the 30 s a worker may go quiet before Wheelhouse takes back a run it offered and never started there, in seconds.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -306,7 +306,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Duration { min_s: 1, max_s: 300 },
         default: Some("10"),
         label: "Take back an unanswered offer after",
-        help: "How long a pending Offer waits on a worker that has not exchanged since it was queued before Wheelhouse takes it back, in seconds (docs/fleet-v2.md §18.8, V18).",
+        help: "How long a pending Offer waits on a worker that has not exchanged since it was queued before Wheelhouse takes it back, in seconds.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -318,7 +318,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Duration { min_s: 60, max_s: 3600 },
         default: Some("600"),
         label: "Sandbox start allowance",
-        help: "How long after CapacityReserved a sandbox attempt may rely on its provider's link before being judged by the sandbox's own link, in seconds (docs/fleet-v2.md §10.9).",
+        help: "How long a run in a new sandbox is judged by its provider's link, from when the provider reserves the sandbox until the sandbox registers itself, in seconds.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -330,7 +330,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Duration { min_s: 60, max_s: 86_400 },
         default: Some("600"),
         label: "Skip a worker that turned a run down for",
-        help: "How long a run isn't offered again to a worker that turned it down or couldn't prepare it, in seconds (docs/fleet-v2.md §18.3).",
+        help: "How long a run isn't offered again to a worker that turned it down or couldn't prepare it, in seconds.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -342,7 +342,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Admission,
         default: Some("{\"submit_per_s\": 20, \"submit_burst\": 100, \"queued_max\": 1000, \"queued_per_project\": 200}"),
         label: "New run limits",
-        help: "How many new runs each submitter may send per second and in a burst, and how many may wait, in all and per project. 0 turns a limit off. Past one, a new run is told to try again shortly (docs/fleet-v2.md §20).",
+        help: "How many new runs each submitter may send per second and in a burst, and how many may wait, in all and per project. 0 turns a limit off. Past one, a new run is told to try again shortly.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -354,7 +354,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Duration { min_s: 3600, max_s: 31_536_000 },
         default: Some("604800"),
         label: "Keep worker events whole for",
-        help: "How long a worker's events keep their bytes once their run's attempt ended, in seconds. After it, only what proves them is kept (docs/fleet-v2.md §21.6).",
+        help: "How long a worker's events keep their bytes once their run's attempt ended, in seconds. After it, only what proves them is kept.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -366,7 +366,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Duration { min_s: 3600, max_s: 31_536_000 },
         default: Some("2592000"),
         label: "Drop worker events after",
-        help: "How long a worker's events are kept at all once their run's attempt ended, in seconds. Never less than the time they keep their bytes (docs/fleet-v2.md §21.6).",
+        help: "How long a worker's events are kept at all once their run's attempt ended, in seconds. Never less than the time they keep their bytes.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -378,33 +378,33 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Duration { min_s: 3600, max_s: 31_536_000 },
         default: Some("604800"),
         label: "Keep the change feed for",
-        help: "How long the apps' change feed keeps each change, in seconds; the newest 100,000 always stay. An app away longer reads everything again (docs/fleet-v2.md §21.5).",
+        help: "How long the apps' change feed keeps each change, in seconds; the newest 100,000 always stay. An app away longer reads everything again.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
         env: None,
     },
-    // ---- Fleet v2: a second control plane for this Mac's worker (docs/fleet-v2.md §11, S9) ----
+    // ---- Fleet v2: a second control plane for this Mac's worker ----
     Setting {
         key: "execution.control",
         store: Store::Settings,
         kind: Kind::Text { multiline: false },
         default: None,
         label: "Studio control plane",
-        help: "The Studio's control plane this Mac's worker also takes runs from, as its URL (https://studio.<tailnet>.ts.net:7500), beside this Mac's own control plane, never instead of it. While this Mac's worker is enrolled there, a new docket, or a run for a docket this Mac doesn't write, starts on the Studio and runs here, and wh run show and wh run cancel reach the Studio for its runs. Dockets this Mac writes keep running here. wh worker enroll sets it, and wh worker leave clears it (docs/fleet-v2.md §11).",
+        help: "The Studio's control plane this Mac's worker also takes runs from, as its URL (https://studio.<tailnet>.ts.net:7500), beside this Mac's own control plane, never instead of it. While this Mac's worker is enrolled there, a new docket, or a run for a docket this Mac doesn't write, starts on the Studio and runs here, and wh run show and wh run cancel reach the Studio for its runs. Dockets this Mac writes keep running here. wh worker enroll sets it, and wh worker leave clears it.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
         env: None,
     },
-    // ---- Fleet v2's publisher and lineages (docs/fleet-v2.md §28.5, M4) ----
+    // ---- Fleet v2's publisher and lineages (M4) ----
     Setting {
         key: "execution.publisher",
         store: Store::Settings,
         kind: Kind::Choice(PUBLISHER_MODES),
         default: Some("\"on\""),
         label: "Outward publisher",
-        help: "Whether the control plane's publisher sends authorized GitHub effects (on) or holds them while lookups keep running (hold) (docs/fleet-v2.md §25.6).",
+        help: "Whether the control plane's publisher sends authorized GitHub effects (on) or holds them while lookups keep running (hold).",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -416,7 +416,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Duration { min_s: 60, max_s: 86_400 },
         default: Some("600"),
         label: "Upload grace after attempt end",
-        help: "How long a worker may still upload an ended attempt's outputs and checkpoint blobs, in seconds (docs/fleet-v2.md §26.5).",
+        help: "How long a worker may still upload an ended attempt's outputs and checkpoint blobs, in seconds.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -428,7 +428,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Duration { min_s: 300, max_s: 86_400 },
         default: Some("1800"),
         label: "Move a Build lineage automatically after",
-        help: "How long a lineage's home worker must be unreachable while a run waits before the dispatcher moves it automatically (when every exclusion is ignored), in seconds (docs/fleet-v2.md §26.5).",
+        help: "How long a lineage's home worker must be unreachable while a run waits before the dispatcher moves it automatically (when every exclusion is ignored), in seconds.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -873,7 +873,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Text { multiline: false },
         default: Some("\"auto\""),
         label: "Build placement",
-        help: "Where Build places this repo's roles: auto, pool:<name>, or pin:<label> (docs/fleet-v2.md §26.2).",
+        help: "Where Build places this repo's roles: auto, pool:<name>, or pin:<label>.",
         section: "Build",
         access: Access::Edit,
         restart: false,
@@ -885,7 +885,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::List(&KIND_TEXT_LINE),
         default: Some("[]"),
         label: "Build worker requirements",
-        help: "Tools, labels or platform tags workers need for this repo's Build roles, such as xcode or os:macos (docs/fleet-v2.md §26.2).",
+        help: "Tools, labels or platform tags workers need for this repo's Build roles, such as xcode or os:macos.",
         section: "Build",
         access: Access::Edit,
         restart: false,
@@ -1258,7 +1258,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Text { multiline: false },
         default: Some("\"auto\""),
         label: "Review placement",
-        help: "Where Review places this repo's roles: auto, pool:<name>, or pin:<label> (docs/fleet-v2.md §26.2).",
+        help: "Where Review places this repo's roles: auto, pool:<name>, or pin:<label>.",
         section: "Review",
         access: Access::Edit,
         restart: false,
@@ -1270,7 +1270,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::List(&KIND_TEXT_LINE),
         default: Some("[]"),
         label: "Review worker requirements",
-        help: "Tools, labels or platform tags workers need for this repo's Review roles, such as xcode or os:macos (docs/fleet-v2.md §26.2).",
+        help: "Tools, labels or platform tags workers need for this repo's Review roles, such as xcode or os:macos.",
         section: "Review",
         access: Access::Edit,
         restart: false,
@@ -2045,7 +2045,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Text { multiline: false },
         default: None,
         label: "Fault point (tests)",
-        help: "For tests only: a build made with the faults feature aborts the hub at this named point, as a crash would (docs/fleet-v2.md §14.2, T05; scripts/t05-e2e.sh). NAME@N aborts the N-th time it gets there. Any other build has no fault points and ignores it.",
+        help: "For tests only: a build made with the faults feature aborts the hub at this named point, as a crash would. NAME@N aborts the N-th time it gets there. Any other build has no fault points and ignores it.",
         section: "Hub",
         access: Access::ReadOnly,
         restart: true,
@@ -2442,7 +2442,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Text { multiline: false },
         default: None,
         label: "Run",
-        help: "A remote run's ID, in its agent's pane (docs/fleet-v2.md §9.6).",
+        help: "A remote run's ID, in its agent's pane.",
         section: "Hub",
         access: Access::Hidden,
         restart: false,
@@ -2454,7 +2454,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Text { multiline: false },
         default: None,
         label: "Run binding",
-        help: "A remote run's binding, in its agent's pane (docs/fleet-v2.md §9.6).",
+        help: "A remote run's binding, in its agent's pane.",
         section: "Hub",
         access: Access::Hidden,
         restart: false,
@@ -2466,7 +2466,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Path { dir: false },
         default: None,
         label: "Run token file",
-        help: "The file holding a remote run's token (0600), in its agent's pane: its `wh` reaches the run's control plane through its worker with it (docs/fleet-v2.md §9.6).",
+        help: "The file holding a remote run's token (0600), in its agent's pane: its `wh` reaches the run's control plane through its worker with it.",
         section: "Hub",
         access: Access::Hidden,
         restart: false,
@@ -2872,13 +2872,13 @@ impl Kind {
     }
 }
 
-/// `execution.aging`'s keys (§18.6).
+/// `execution.aging`'s keys.
 pub const AGING_KEYS: &[&str] = &["normal", "background"];
 
-/// `execution.admission`'s keys (§20.1, r2-A3).
+/// `execution.admission`'s keys.
 pub const ADMISSION_KEYS: &[&str] = &["submit_per_s", "submit_burst", "queued_max", "queued_per_project"];
 
-/// An account name, as a pool name: `^[a-z0-9][a-z0-9-]{0,31}$` (§19.1).
+/// An account name, as a pool name: `^[a-z0-9][a-z0-9-]{0,31}$`.
 fn name_ok(n: &str) -> bool {
     let b = n.as_bytes();
     (1..=32).contains(&b.len()) && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
@@ -2903,7 +2903,7 @@ pub fn duration_secs(v: &Value) -> Option<u64> {
     n.checked_mul(per)
 }
 
-/// An account whose concurrent agents are limited (docs/fleet-v2.md §18.9),
+/// An account whose concurrent agents are limited,
 /// as `execution.accounts` lists it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2915,8 +2915,8 @@ pub struct AccountSetting {
     pub max: u32,
 }
 
-/// `execution.admission` (§20.1): the run limits; 0 turns one off.
-#[allow(dead_code)] // M3-F's admission reads it.
+/// `execution.admission`: the run limits; 0 turns one off.
+#[allow(dead_code)] // Admission reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdmissionSetting {
     pub submit_per_s: u64,
@@ -2925,13 +2925,13 @@ pub struct AdmissionSetting {
     pub queued_per_project: u64,
 }
 
-/// §18.13's settings, as the control plane and this Mac's worker read
-/// them: each its default when unset, or when what's set isn't one this
+/// The fleet's placement settings, as the control plane and this Mac's
+/// worker read them: each its default when unset, or when what's set isn't one this
 /// build takes (a key missing from an object takes its default too).
 #[allow(dead_code)] // As `execution_settings_from`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecutionSettings {
-    /// This worker's slots (`Limits.slots`, §3.6): 0 is unlimited.
+    /// This worker's slots (`Limits.slots`): 0 is unlimited.
     pub slots: u32,
     pub accounts: Vec<AccountSetting>,
     pub interactive_reserve: u32,
@@ -2943,7 +2943,7 @@ pub struct ExecutionSettings {
     pub min_disk_mb: u64,
     pub withdraw_after_ms: u64,
     pub offer_unacked_after_ms: u64,
-    /// M5 (§10.9): `execution.sandbox_start_after`, in milliseconds.
+    /// `execution.sandbox_start_after`, in milliseconds.
     pub sandbox_start_after_ms: u64,
     pub declined_for_ms: u64,
     pub admission: AdmissionSetting,
@@ -2951,16 +2951,16 @@ pub struct ExecutionSettings {
     /// Never less than `events_keep_ms`.
     pub events_drop_ms: u64,
     pub changes_keep_ms: u64,
-    /// M4 (§28.5): true when `execution.publisher` is `"on"`, false when `"hold"`.
+    /// M4: true when `execution.publisher` is `"on"`, false when `"hold"`.
     pub publisher_on: bool,
-    /// M4 (§28.5): `execution.blob_grace`, in milliseconds.
+    /// M4: `execution.blob_grace`, in milliseconds.
     pub blob_grace_ms: u64,
-    /// M4 (§28.5): `execution.lineage_auto_move`, in milliseconds.
+    /// M4: `execution.lineage_auto_move`, in milliseconds.
     pub lineage_auto_move_ms: u64,
 }
 
 /// `ExecutionSettings` from what Settings set.
-#[allow(dead_code)] // The scheduler, the feed and admission read it (M3-B, M3-D, M3-F).
+#[allow(dead_code)] // The scheduler, the feed and admission read it.
 pub fn execution_settings_from(set: &Value) -> ExecutionSettings {
     let value = |key: &str| -> Value {
         let s = REGISTRY.iter().find(|s| s.key == key).expect("a registered key");
@@ -3317,7 +3317,7 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
     }
 }
 
-/// A per-repo `placement` setting (§26.2, §28.5): `auto`, `pool:<name>`, or `pin:<label>`.
+/// A per-repo `placement` setting: `auto`, `pool:<name>`, or `pin:<label>`.
 pub fn placement_setting_ok(p: &str) -> bool {
     if p == "auto" {
         return true;
@@ -3341,7 +3341,7 @@ pub fn control_url(u: &str) -> Option<String> {
 }
 
 /// `execution.control` from what Settings set: the Studio's URL, when one is
-/// set and reads as one (S9).
+/// set and reads as one.
 pub fn control_from(set: &Value) -> Option<String> {
     set.get("execution").and_then(|e| e.get("control")).and_then(Value::as_str).and_then(control_url)
 }
@@ -3463,7 +3463,7 @@ fn insert_path(root: &mut serde_json::Map<String, Value>, path: &[String], val: 
     }
 }
 
-/// The worker's two settings (docs/fleet-v2.md §8.3, §8.8), from what
+/// The worker's two settings, from what
 /// Settings set: `execution.register_deadline` and `execution.rex`, each
 /// its default when unset or not one this build takes.
 pub fn worker_settings_from(set: &Value) -> (std::time::Duration, crate::worker::rex::RexSetting) {
@@ -3484,7 +3484,7 @@ pub fn worker_settings_from(set: &Value) -> (std::time::Duration, crate::worker:
     (deadline, rex)
 }
 
-/// The stall sweep's settings (docs/fleet-v2.md §4.6): `execution.starting_stall`
+/// The stall sweep's settings: `execution.starting_stall`
 /// and `execution.unknown_stall` from what Settings set, each its default
 /// when unset or out of bounds. Read once, at the hub's start.
 pub fn liveness_settings_from(set: &Value) -> crate::control::liveness::Settings {
@@ -3501,7 +3501,7 @@ pub fn liveness_settings_from(set: &Value) -> crate::control::liveness::Settings
         out.starting_stall = std::time::Duration::from_secs(n);
     }
     // At least the register deadline and a minute: a wrapper still inside
-    // its deadline is never quarantined (review m1-d1 r2, R2-8).
+    // its deadline is never quarantined.
     let floor = worker_settings_from(set).0 + std::time::Duration::from_secs(60);
     out.starting_stall = out.starting_stall.max(floor);
     if let Some(n) = secs("execution.unknown_stall") {
@@ -3527,7 +3527,7 @@ pub fn worker_settings_with(wrapper: std::path::PathBuf, socket: std::path::Path
     let (register_deadline, rex) = worker_settings_from(set);
     let mut settings = crate::worker::Settings::new(wrapper, socket);
     settings.register_deadline = register_deadline;
-    // M3 (§18.13, §18.11): its slots (0, the default, is no limit: the
+    // M3: its slots (0, the default, is no limit: the
     // worker's `u32::MAX`), and the repos Build and Review configure here.
     settings.slots = match execution_settings_from(set).slots {
         0 => u32::MAX,
@@ -3539,7 +3539,7 @@ pub fn worker_settings_with(wrapper: std::path::PathBuf, socket: std::path::Path
 
 #[cfg(test)]
 mod tests {
-    /// E6 (review r1): `worker::boot` builds its settings through
+    /// `worker::boot` builds its settings through
     /// `worker_settings`, so the two keys reach the worker. Boot itself
     /// installs a process-wide worker, so this reads what it calls.
     #[test]
@@ -3551,17 +3551,16 @@ mod tests {
         assert!(boot.contains("rex::RexAdapter::open(rex_setting)"), "and drives Rex as they say:\n{boot}");
     }
 
-    /// The worker's two keys (M1-C's report): their defaults are the
-    /// contract's (60 s, the CLI); a value Settings saved is taken; one
-    /// this build doesn't take is its default.
+    /// The worker's two keys: their defaults are 60 s and auto; a value
+    /// Settings saved is taken; one this build doesn't take is its default.
     #[test]
     fn the_workers_settings_have_the_contracts_defaults() {
-        // E6 (review r1): a changed deadline reaches `worker::Settings`, the
-        // rest as `Settings::new` makes them; unset, the contract's 60 s.
+        // A changed deadline reaches `worker::Settings`, the rest as
+        // `Settings::new` makes them; unset, 60 s.
         let (wrapper, socket) = (std::path::PathBuf::from("/x/wh"), std::path::PathBuf::from("/x/wh.sock"));
         let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 150, "unknown_stall": 120 } }));
         assert_eq!((l.starting_stall, l.unknown_stall), (std::time::Duration::from_secs(150), std::time::Duration::from_secs(120)));
-        // R2-8: never under the register deadline and a minute.
+        // Never under the register deadline and a minute.
         let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 60 } }));
         assert_eq!(l.starting_stall, std::time::Duration::from_secs(120), "60 s deadline + 60 s");
         let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 120, "register_deadline": 300 } }));
@@ -3575,16 +3574,16 @@ mod tests {
         assert_eq!(worker_settings_with(wrapper, socket, &json!({})).0.register_deadline, std::time::Duration::from_secs(60));
         use crate::worker::rex::RexSetting;
         use std::time::Duration;
-        // §18.13: `cli` stays the default until the Api backend is qualified
-        // on real hardware (the lead's decision, M3-C r1, amending X18).
-        assert_eq!(worker_settings_from(&json!({})), (Duration::from_secs(60), RexSetting::Cli));
+        // `auto` is the default since the Api backend's qualification on
+        // real hardware (the two-Mac session, 2026-12-17).
+        assert_eq!(worker_settings_from(&json!({})), (Duration::from_secs(60), RexSetting::Auto));
         assert_eq!(worker_settings_from(&json!({ "execution": { "register_deadline": 90, "rex": "auto" } })), (Duration::from_secs(90), RexSetting::Auto));
         assert_eq!(
             worker_settings_from(&json!({ "execution": { "register_deadline": 1, "rex": "telnet" } })),
-            (Duration::from_secs(60), RexSetting::Cli),
+            (Duration::from_secs(60), RexSetting::Auto),
             "out of bounds: the defaults"
         );
-        assert_eq!(crate::execution::transition::REGISTER_DEADLINE_MS, 60_000, "§10.8's default");
+        assert_eq!(crate::execution::transition::REGISTER_DEADLINE_MS, 60_000, "the register deadline's default");
         for (key, v) in [("execution.register_deadline", json!(600)), ("execution.rex", json!("api"))] {
             assert!(validate_patch(json!({ key.split('.').next().unwrap(): { key.split('.').nth(1).unwrap(): v } }).as_object().unwrap()).is_ok(), "{key}");
         }
@@ -3715,9 +3714,9 @@ mod tests {
         assert_eq!(cap.as_deref(), Some("acme/my.service"));
     }
 
-    /// §18.13's object settings: accounts, aging and admission refuse what
+    /// The placement settings that are objects: accounts, aging and admission refuse what
     /// isn't theirs, keyed; and the reader gives each default, takes a set
-    /// value, and fills a key an object leaves out (r2-A3).
+    /// value, and fills a key an object leaves out.
     #[test]
     fn fleet_placement_settings_validate_and_read_with_their_defaults() {
         let bad = |kind: Kind, key: &str, val: Value, needle: &str| match kind.validate(key, &val) {
@@ -3728,7 +3727,7 @@ mod tests {
             other => panic!("{key} {val}: {other:?}"),
         };
         let accounts = json!([{"name": "claude", "apps": ["claude-code"], "workers": ["*"], "max": 6}, {"name": "codex", "apps": ["codex"], "workers": ["studio"], "max": 2}]);
-        assert!(Kind::Accounts.validate("execution.accounts", &accounts).is_ok(), "§18.9's example");
+        assert!(Kind::Accounts.validate("execution.accounts", &accounts).is_ok(), "two accounts");
         bad(Kind::Accounts, "execution.accounts", json!({"claude": 6}), "list of {name, apps, workers, max}");
         bad(Kind::Accounts, "execution.accounts", json!([{"name": "claude", "apps": ["claude-code"], "workers": ["*"], "max": 6, "extra": 1}]), "unknown field");
         bad(Kind::Accounts, "execution.accounts", json!([{"name": "claude", "apps": ["vim"], "workers": ["*"], "max": 6}]), "list of");
@@ -3782,7 +3781,7 @@ mod tests {
                 blob_grace_ms: 600_000,
                 lineage_auto_move_ms: 1_800_000,
             },
-            "§18.13's defaults; §18.2's Tuning and §20.1 read the same numbers"
+            "the defaults; the scheduler's tuning and admission read the same numbers"
         );
         let set = json!({"execution": {
             "slots": 6, "accounts": accounts, "aging": {"background": "1h"}, "project_max_active": 3,
@@ -3794,7 +3793,7 @@ mod tests {
         assert_eq!(x.admission, AdmissionSetting { submit_per_s: 20, submit_burst: 100, queued_max: 0, queued_per_project: 200 });
         assert_eq!((x.events_keep_ms, x.events_drop_ms), (86_400_000, 86_400_000), "events are dropped no sooner than they're kept");
         assert_eq!(x.max_preparing, 4, "out of bounds: its default");
-        // Every §18.13 key is registered, and the worker's own two are each Mac's.
+        // Every placement key is registered, and the worker's own two are each Mac's.
         for key in [
             "execution.slots",
             "execution.accounts",
@@ -3816,7 +3815,7 @@ mod tests {
         ] {
             assert!(REGISTRY.iter().any(|s| s.key == key), "{key}");
         }
-        assert_eq!(REGISTRY.iter().find(|s| s.key == "execution.rex").and_then(|s| s.default), Some("\"cli\""), "§22.3: cli until the hardware qualification (M3-C r1)");
+        assert_eq!(REGISTRY.iter().find(|s| s.key == "execution.rex").and_then(|s| s.default), Some("\"auto\""), "auto since the hardware qualification (2026-12-17)");
     }
 
     #[test]
@@ -3857,7 +3856,7 @@ mod tests {
             assert!(check_value("build.repos.acme/api.placement", &json!(bad)).is_err(), "{bad}");
             assert!(check_value("review.repos.acme/api.placement", &json!(bad)).is_err(), "{bad}");
         }
-        // r1: lineage_auto_move minimum is 300 s (longer than withdraw_after's default).
+        // lineage_auto_move's minimum is 300 s (longer than withdraw_after's default).
         let (auto_move, _) = find("execution.lineage_auto_move").unwrap();
         assert!(auto_move.kind.validate("execution.lineage_auto_move", &json!(299)).is_err());
         assert!(auto_move.kind.validate("execution.lineage_auto_move", &json!(300)).is_ok());
@@ -4058,7 +4057,7 @@ mod tests {
 
     #[test]
     fn refuses_null_on_whole_sections_and_repos_reviewer_guide_fn_and_unsafe_branch_prefix() {
-        // S2: whole-section and repos-table null clears are refused.
+        // Whole-section and repos-table null clears are refused.
         for (patch, want_key) in [
             (json!({ "build": null }), "build"),
             (json!({ "review": null }), "review"),
@@ -4074,7 +4073,7 @@ mod tests {
         assert!(validate_patch(json!({ "review": { "repos": { "acme/api": null } } }).as_object().unwrap()).is_ok());
         assert!(validate_patch(json!({ "review": { "repos": { "acme/api": false } } }).as_object().unwrap()).is_ok());
 
-        // S3: review.reviewers[].guides validates slots and rejects $fn without echoing.
+        // review.reviewers[].guides validates slots and rejects $fn without echoing.
         assert!(validate_patch(json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "review": "~/g.md", "style": false } }] } }).as_object().unwrap()).is_ok());
         let fn_patch = json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "review": { "$fn": "os.execute('touch /tmp/pwn')" } } }] } });
         let err = validate_patch(fn_patch.as_object().unwrap()).unwrap_err();
@@ -4088,7 +4087,7 @@ mod tests {
         let bad_slot = json!({ "review": { "reviewers": [{ "agent": "claude", "guides": { "bogus": "~/g.md" } }] } });
         assert!(matches!(validate_patch(bad_slot.as_object().unwrap()), Err(SettingsError::Bad { .. })));
 
-        // S4: build.branch_prefix enforces safe git ref prefix rules.
+        // build.branch_prefix enforces safe git ref prefix rules.
         for good in ["wh/", "feat/bot-", "build/", "team/wh-1"] {
             assert!(validate_patch(json!({ "build": { "branch_prefix": good } }).as_object().unwrap()).is_ok(), "should accept {good:?}");
         }

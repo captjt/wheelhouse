@@ -1,12 +1,12 @@
-//! The dispatcher against scratch hubs (docs/fleet-v2.md §14.2, M1-D): the
-//! start route end to end through the real worker and its wrapper (the
-//! real `wh` binary, in panes `scripts/fake-rex` really runs), basic hosts,
-//! the S8 hold, S10, the creation surfaces, cancels (N3), a forced pen
-//! move's cancel (A20), and §7.2's grep.
+//! The dispatcher against scratch hubs: the start route end to end
+//! through the real worker and its wrapper (the real `wh` binary, in panes
+//! `scripts/fake-rex` really runs), basic hosts, the pen-away hold, one
+//! driver per Rex, the creation surfaces, cancels, a forced pen move's
+//! cancel (A20), and the grep for runtime opens.
 
 use super::*;
 
-/// M3-B's tests of the pass, its rechecks, the withdraw and the run edges.
+/// M3's tests of the pass, its rechecks, the withdraw and the run edges.
 pub(crate) mod m3;
 use crate::control::admit::tests::{commands, entries, kinds, running};
 use serde_json::json;
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many runs went through `submit_in`: a test double counting the
-/// creation surfaces that reach the one entry point (§14.2).
+/// creation surfaces that reach the one entry point.
 pub(crate) static SUBMITS: AtomicUsize = AtomicUsize::new(0);
 
 /// The `wh` binary cargo built beside this test (an integration test needs
@@ -81,7 +81,7 @@ impl World {
 /// Whether a `ps -ww -o ucomm=,args=` line names a stand-in pane program
 /// owned by `owner` (`wh __activate`, `sleep`, `claude`, or a test `/bin/sh`
 /// running one, with `owner` in its args) and never an unrelated process or
-/// real `claude` that reused the pid (R3-2, S3, N2).
+/// real `claude` that reused the pid.
 fn is_pane_program(ps_line: &str, owner: &Path) -> bool {
     let line = ps_line.trim();
     let Some((comm, args)) = line.split_once(char::is_whitespace) else {
@@ -104,7 +104,7 @@ fn is_pane_program(ps_line: &str, owner: &Path) -> bool {
     }
 }
 
-/// End a program a fake-rex pane runs (R3-2, S3, N2). Never a pid above
+/// End a program a fake-rex pane runs. Never a pid above
 /// 99,999 (fake-rex's synthetic shell pids), and only when a single `ps`
 /// call (`ucomm=,args=`, avoiding macOS 16-column path truncation of `comm=`)
 /// shows it still runs a stand-in pane program owned by `owner`.
@@ -284,7 +284,7 @@ fn rid(s: &str) -> RequestId {
 
 // ---- the start route, end to end -------------------------------------------------------
 
-/// T04, T05's happy path, B2, §7.2's start row: `POST /api/agents/start`
+/// T05's happy path, the start route: `POST /api/agents/start`
 /// in a scratch hub runs the real wrapper in a fake-rex pane, which
 /// registers, is activated, is admitted (A11) and execs the agent, with its
 /// prompt, in its folder. The answer is today's plus the run's, and the
@@ -392,7 +392,7 @@ async fn a_world_that_runs_nothing_gets_a_played_wrapper() {
     assert_eq!(kinds(&h.shared.lock(), d).iter().filter(|k| *k == "claim").count(), 1);
 }
 
-/// D1-2 (review m1-d1 r1): concurrent starts don't queue behind each
+/// Concurrent starts don't queue behind each
 /// other's Rex create. Five starts against a Rex that takes 5 s to open
 /// each pane all bind well inside the start's budget; with the creates in
 /// turn they'd take 25 s or more.
@@ -422,7 +422,7 @@ async fn five_starts_on_a_slow_rex_bind_together() {
     assert_eq!(h.world.blocks(None).len(), 5);
 }
 
-/// D1-3 (review m1-d1 r1): until the embedded worker's link registers (its
+/// Until the embedded worker's link registers (its
 /// boot pass can take 30 s), a start takes M0's path, exactly as before M1:
 /// M0's pane, and no run.
 #[tokio::test]
@@ -437,13 +437,13 @@ async fn a_start_before_the_worker_registers_answers_as_m0() {
     assert_eq!(panes.len(), 1);
     assert_eq!(panes[0]["argv"][0], "env", "M0's argv, no wrapper: {}", panes[0]["argv"]);
     assert_eq!(h.runs(), 0);
-    // D1-8 on this path too: a blank docket is refused as M0 refused it.
+    // On this path too: a blank docket is refused as M0 refused it.
     let (status, v) = h.post_start(json!({ "app": "claude", "cwd": h.work, "docket": " ", "prompt": "x" }), None).await;
     assert_eq!(status, 400, "{v}");
     assert_eq!(v["error"], "no docket  ", "M0's words");
 }
 
-/// D1-4: the start's deadline counts from the request, not from accept:
+/// The start's deadline counts from the request, not from accept:
 /// with the checks before accept taking 2 s (a slow `rex hosts list`), a
 /// start that never binds still answers 502 inside its wait.
 #[tokio::test]
@@ -465,7 +465,7 @@ async fn the_answers_deadline_counts_from_the_request() {
     assert!(took < Duration::from_millis(5_000), "answered after {took:?}: its wait began after the 2 s of checks");
 }
 
-/// D1-8: M0's words and inputs. An empty or blank docket is refused as M0
+/// M0's words and inputs. An empty or blank docket is refused as M0
 /// refused it ("no docket"), with no run; a folder the host can't resolve
 /// gets a code.
 #[tokio::test]
@@ -485,8 +485,8 @@ async fn the_route_keeps_m0s_words_for_a_blank_docket_and_a_bad_folder() {
     assert_eq!(h.runs(), 0);
 }
 
-/// D1-8: a replay by request ID gets its first answer before any check that
-/// could refuse it now: here S10, the host's Rex enrolled since.
+/// A replay by request ID gets its first answer before any check that
+/// could refuse it now: here the host's Rex, enrolled since.
 #[test]
 fn a_replay_is_found_before_the_checks_run() {
     let mut core = crate::control::admit::tests::core();
@@ -511,8 +511,8 @@ fn a_replay_is_found_before_the_checks_run() {
     assert_eq!(other.code, ErrorCode::RuntimeEnrolled, "a new request is checked");
 }
 
-/// §7.2's refusals: 400 with today's words and a code, before any runtime
-/// call and with no run kept (T01, I04). A request ID that isn't one is
+/// The start route's refusals: 400 with today's words and a code, before
+/// any runtime call and with no run kept. A request ID that isn't one is
 /// `malformed`.
 #[tokio::test]
 async fn the_route_refuses_with_todays_words_and_a_code() {
@@ -545,7 +545,7 @@ async fn the_route_refuses_with_todays_words_and_a_code() {
     assert_eq!(h.runs(), 0, "no run kept");
 }
 
-/// §7.2: a start whose pane isn't bound in time answers 502
+/// A start whose pane isn't bound in time answers 502
 /// `outcome_unknown` with its docket, run and request ID, never an
 /// invented pane. (Here fake-rex doesn't run the wrapper, so it never
 /// registers.)
@@ -561,7 +561,7 @@ async fn a_start_not_bound_in_time_is_502_outcome_unknown() {
     assert!(e.body["error"].as_str().unwrap().contains("wh run show"), "{}", e.body);
 }
 
-/// §7.2's Herdr row (N9, Rex only): a Herdr start keeps M0's body, with
+/// The Herdr row (Rex only): a Herdr start keeps M0's body, with
 /// no run and nothing through `submit`.
 #[tokio::test]
 async fn a_herdr_start_takes_the_legacy_path_with_no_run() {
@@ -575,13 +575,13 @@ async fn a_herdr_start_takes_the_legacy_path_with_no_run() {
     assert_eq!(SUBMITS.load(Ordering::Relaxed), before, "not through submit");
 }
 
-// ---- basic placement (A30, A31, A31n, A31u, S10) ---------------------------------------
+// ---- basic placement (A30, A31, A31n, A31u) --------------------------------------------
 
 fn mini() -> Value {
     json!({ "hosts": { "mac": { "this_machine": true, "sessions": [] }, "mini": { "home": "/srv", "sessions": [], "host_id": "host-mini" } } })
 }
 
-/// §7.2's `rex:<h>` row: a basic placement, born Starting (A30), naming the
+/// A `rex:<h>` start: a basic placement, born Starting (A30), naming the
 /// embedded worker, with no journal and no wrapper; M0's Created takes A31
 /// (the binding live, naming the host's Rex by its `host_id`; the claim);
 /// the agent gets its brief in its prompt (`prompt_elsewhere`).
@@ -612,12 +612,12 @@ async fn a_basic_start_is_the_hubs_with_no_wrapper() {
     assert_eq!((claim.data["agent"]["host"].as_str(), claim.data["run"].as_str()), (Some("rex:mini"), Some(run.hex().as_str())));
     let launches = h.w.read(|t| t.launches()).unwrap();
     assert!(launches.is_empty(), "no journal: {launches:?}");
-    // Its end will be signed with the hub's exec-control key (N7): the
-    // accept made it ready, outside any transaction (M1-B's B-3).
+    // Its end will be signed with the hub's exec-control key: the
+    // accept made it ready, outside any transaction.
     assert!(core.keys.iter().any(|k| k.name == "exec-control"));
 }
 
-/// N6: M0's other outcomes. NotCreated takes A31n (the docket made for it
+/// M0's other outcomes. NotCreated takes A31n (the docket made for it
 /// dropped, with the reason first; a 400 with Rex's words); Unknown takes
 /// A31u (the docket stays open, noted with where to look; a 502).
 #[tokio::test]
@@ -663,10 +663,10 @@ async fn a_basic_starts_other_outcomes_are_a31n_and_a31u() {
         (crate::execution::binding::BindingState::Pending, d.as_str(), "host-mini", None, None)
     );
     assert_eq!(notes[0].data["name"], d.as_str(), "M0's note names the same pane");
-    assert!(cs::blocking_pen(core.store.conn(), &d).unwrap().is_empty(), "a basic attempt in Unknown never blocks the pen (N6)");
+    assert!(cs::blocking_pen(core.store.conn(), &d).unwrap().is_empty(), "a basic attempt in Unknown never blocks the pen");
 }
 
-/// S10: a basic start on a Rex that's an enrolled worker's runtime is
+/// A basic start on a Rex that's an enrolled worker's runtime is
 /// refused, 409 `runtime_enrolled`, before anything is kept or created.
 #[tokio::test]
 async fn a_basic_start_on_an_enrolled_rex_is_refused() {
@@ -697,7 +697,7 @@ async fn a_basic_start_on_an_enrolled_rex_is_refused() {
 // ---- submit: the owner API's refusals ------------------------------------------------
 
 /// What `submit` refuses before accept: a version it doesn't know, a
-/// feature it doesn't know, a pool (no pools yet, §7.5), a shared docket.
+/// feature it doesn't know, a pool nobody defined, a shared docket.
 #[test]
 fn submit_refuses_what_m1_cant_run() {
     let raw = |placement: Value| -> RunRequest {
@@ -715,7 +715,7 @@ fn submit_refuses_what_m1_cant_run() {
     let mut r = raw(json!({ "mode": "auto" }));
     r.requires.insert("gpu".into());
     assert_eq!(submit(&shared, &Submitter::Owner, r, Origin::Api, PolicyInput::start()).unwrap_err().code, ErrorCode::UnsupportedFeature);
-    // A folder is on one Mac (§18.5); a pool nobody defined is refused before accept.
+    // A folder is on one Mac; a pool nobody defined is refused before accept.
     let e = submit(&shared, &Submitter::Owner, raw(json!({ "mode": "pool", "pool": "yard:rex-claude" })), Origin::Api, PolicyInput::start()).unwrap_err();
     assert!(e.code == ErrorCode::InvalidSpec && e.message.contains("A folder is on one Mac"), "{e:?}");
     let mut git = raw(json!({ "mode": "pool", "pool": "gpu" }));
@@ -731,9 +731,9 @@ fn submit_refuses_what_m1_cant_run() {
     assert_eq!(cs::runs_on(shared.lock().store.conn(), "D-1").unwrap().len(), 0);
 }
 
-/// A dispatched run's effective policy (§7.1): the Launch the wrapper
+/// A dispatched run's effective policy: the Launch the wrapper
 /// execs once activated (A10 needs it), as `wh start` derives it, with the
-/// other runtime's pane variables unset and no PATH (the worker's, S6).
+/// other runtime's pane variables unset and no PATH (the worker's).
 #[test]
 fn a_dispatched_runs_policy_carries_its_launch() {
     let spec = crate::control::admit::tests::spec_a();
@@ -756,7 +756,7 @@ fn a_dispatched_runs_policy_carries_its_launch() {
     assert_eq!(p.rest["instance"], "host-mini");
 }
 
-// ---- placing, and the pen (S8) --------------------------------------------------------
+// ---- placing, and the pen -------------------------------------------------------------
 
 /// The studio passes `docket`'s pen back to mbp: what mbp takes from it.
 fn pen_back(core: &Core, docket: &str, studio: &crate::record::Key) -> crate::fleet::store::Wire {
@@ -768,7 +768,7 @@ fn pen_back(core: &Core, docket: &str, studio: &crate::record::Key) -> crate::fl
     crate::fleet::store::Wire { journal: 1, docket: docket.into(), node: "studio".into(), seq: head.entries + 1, chain, envelope: env }
 }
 
-/// S8 and its note: a queued run whose docket's pen left while it waited
+/// A queued run whose docket's pen left while it waited
 /// is held `pen_away`, with no attempt and no offer. The pen's return (a
 /// change on that docket) wakes the dispatcher, which places it at once.
 #[tokio::test]
@@ -889,7 +889,7 @@ async fn until_bound_answers_running_ended_or_waiting() {
     assert!(t.elapsed() < Duration::from_secs(1), "woken by the watch: {:?}", t.elapsed());
 }
 
-// ---- cancels (N3, §7.3, §4.4, T12) ---------------------------------------------------
+// ---- cancels (T12) ------------------------------------------------------------------
 
 fn cancel_req(rev: Option<u64>, pane: Pane) -> Cancel {
     Cancel { expected_revision: rev, expected_attempt: None, pane, reason: None, command: None }
@@ -967,14 +967,14 @@ fn a_cancel_of_an_embedded_run_goes_stopping_and_tells_its_worker() {
     assert_eq!(e.code, ErrorCode::RequestConflict);
     let noop = cancel_locked(&mut shared.lock(), &Submitter::Owner, acc.run, cancel_req(None, Pane::Close)).unwrap();
     assert_eq!(noop.revision, 6, "a second cancel on Stopping changes nothing");
-    // V13a: but it asks the worker to close the pane again.
+    // But it asks the worker to close the pane again.
     let cancels: Vec<_> = commands(&shared.lock()).into_iter().filter_map(|c| if let Command::Cancel(x) = c.body { Some(x) } else { None }).collect();
     assert_eq!(cancels.len(), 2);
     assert!(cancels[1].close_pane && cancels[1].attempt == me);
 }
 
 /// A Quarantined attempt is resolved (A27) or marked lost (A28), never
-/// canceled: 409 `invalid_state` (M1-E r2), and nothing changes.
+/// canceled: 409 `invalid_state`, and nothing changes.
 #[test]
 fn a_quarantined_attempt_isnt_canceled() {
     let mut core = crate::control::admit::tests::core();
@@ -995,7 +995,7 @@ fn a_quarantined_attempt_isnt_canceled() {
     assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().revision, rev, "nothing changed");
 }
 
-/// N3: a cancel with `keep_pane` of a tracker-owned attempt that runs ends
+/// A cancel with `keep_pane` of a tracker-owned attempt that runs ends
 /// it in the cancel's own commit (A19t, `canceled`): `cancel-requested`,
 /// the release, `run ended`, in that order, once; Settle for its worker;
 /// the tracker forgets the pane. It never enters Stopping.
@@ -1019,7 +1019,7 @@ async fn a_cancel_keeping_the_pane_ends_a_tracker_owned_attempt_in_its_commit() 
     assert!(!core.agents.by_block.contains_key("block:91"), "the tracker let it go");
 }
 
-/// N3: a cancel with `close_pane` of an attached run goes to Stopping, and
+/// A cancel with `close_pane` of an attached run goes to Stopping, and
 /// the control plane closes its pane after the commit; the tracker ends it.
 #[tokio::test]
 async fn a_cancel_closing_an_attached_runs_pane_closes_it_after_the_commit() {
@@ -1050,7 +1050,7 @@ async fn a_cancel_closing_an_attached_runs_pane_closes_it_after_the_commit() {
     h.until("the pane is closed", || h.world.blocks(None).is_empty()).await;
 }
 
-/// §7.4's last sentence: a forced pen move cancels the attempts that block
+/// A forced pen move cancels the attempts that block
 /// it (A20), and names them for its reply.
 #[test]
 fn a_forced_pen_move_cancels_what_blocks_it() {
@@ -1066,9 +1066,9 @@ fn a_forced_pen_move_cancels_what_blocks_it() {
     assert!(cs::blocking_pen(core.store.conn(), &acc.docket).unwrap().is_empty(), "Stopping doesn't block the pen");
 }
 
-// ---- §7.2's grep ----------------------------------------------------------------------
+// ---- the grep for runtime opens -------------------------------------------------------
 
-/// WH-FLEET §9's search, as §7.2 gives it: on this head, `rt.open(`,
+/// A search of the source: on this head, `rt.open(`,
 /// `panes::open`, `open_in(` and `open_role(` are found only in the
 /// dispatcher's basic path and the Herdr legacy branch (both through
 /// `start::open`), Review's unchanged launch sites (`review::panes`,
@@ -1118,7 +1118,7 @@ fn the_launch_sites_are_only_the_ones_section_7_2_names() {
     assert!(worker.contains("w.rex.create(&req)"), "the worker creates through its adapter");
 }
 
-/// M1-D2's open item, the lead's option (b) (review m1-d1 r1 §4): a run
+/// A run
 /// on a docket whose pane isn't tracked yet (here placed, its offer out)
 /// is canceled before the docket is shared, on its own record, so it never
 /// reaches an admission the alias would refuse.
@@ -1130,7 +1130,7 @@ async fn a_share_cancels_the_runs_not_yet_on_a_pane() {
     spec.target = Target::Docket { docket: d.clone() };
     let acc = submit_in(&mut core, &Submitter::Owner, rid(REQ), spec, None, Origin::Start, PolicyInput::start(), &BTreeMap::new()).unwrap();
     assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().status, RunStatus::Placing);
-    // The share's cancel is `clear_for_share`'s (V13d); here no worker
+    // The share's cancel is `clear_for_share`'s; here no worker
     // ends the run, so the wait refuses, and the cancel stands.
     let shared = Shared::new(core);
     assert!(clear_for_share(&shared, &d, Duration::from_millis(300)).await.is_err());
@@ -1141,9 +1141,9 @@ async fn a_share_cancels_the_runs_not_yet_on_a_pane() {
     assert!(e.iter().any(|x| x.data["event"] == "cancel-requested" && x.data["run"] == acc.run.hex()), "on {d}'s own record");
 }
 
-/// R2-1, path 2 (V11a): a cancel of a run already at `desired = cancel` is a
+/// A cancel of a run already at `desired = cancel` is a
 /// no-op 200 in every phase. Here A31us's state (Unknown, from Stopping):
-/// before V11 a second cancel took A20 again, a second `cancel-requested`,
+/// it used to take A20 again on a second cancel, a second `cancel-requested`,
 /// back to Stopping.
 #[test]
 fn r3_v11a_a_second_cancel_of_a_canceled_run_writes_nothing() {
@@ -1157,7 +1157,7 @@ fn r3_v11a_a_second_cancel_of_a_canceled_run_writes_nothing() {
     assert_eq!(cs::attempt(core.store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Unknown);
 }
 
-// ==== Review m1-d1 r2: V11d, the share ====
+// ==== the share ====
 
 /// A local start, accepted and placed through the dispatcher (no route).
 fn start_here(h: &Scratch, prompt: &str) -> (RunId, String) {
@@ -1174,7 +1174,7 @@ fn current(h: &Scratch, run: RunId) -> cs::AttemptRow {
     cs::attempt(c.store.conn(), AttemptRef { run, n: r.current_n.unwrap() }).unwrap().unwrap()
 }
 
-/// R2-2 (V11d): a share with an embedded run starting on the docket (Rex
+/// A share with an embedded run starting on the docket (Rex
 /// slow to open its pane). The share cancels it and waits, without the
 /// lock, for it to end: it ends `canceled`, once, before the alias, and no
 /// pane is left in Rex.
@@ -1192,7 +1192,7 @@ async fn r3_v11d_a_share_cancels_a_starting_run_and_waits_for_it_to_end() {
     h.until("no pane left in Rex", || h.world.blocks(None).is_empty()).await;
 }
 
-/// V11d: a run canceled for the share that doesn't end within the wait
+/// A run canceled for the share that doesn't end within the wait
 /// refuses the share, naming it and what to do.
 #[tokio::test]
 async fn r3_v11d_a_run_that_wont_end_refuses_the_share() {
@@ -1206,7 +1206,7 @@ async fn r3_v11d_a_run_that_wont_end_refuses_the_share() {
     h.until("it ends after all", || current(&h, run).phase == AttemptPhase::Ended).await;
 }
 
-/// R2-1 by the share (V11d): a basic run whose create's outcome is unknown
+/// By the share: a basic run whose create's outcome is unknown
 /// is canceled (A20u: it stays Unknown); its pane doesn't turn up within
 /// the wait, so it's marked lost (A28), `via: share`, held until absence
 /// proof, and audited `shared`. One `run ended`.
@@ -1216,7 +1216,7 @@ async fn r3_v11d_a_basic_unknown_run_is_marked_lost_by_the_share() {
     let (acc, me) = crate::agents::run_tests::basic_unknown_run(&mut core, "abababababababababababababababac", "rex:mini");
     let shared = Shared::new(core);
     clear_for_share(&shared, &acc.docket, Duration::from_millis(300)).await.unwrap();
-    // V13d: marked lost in the hold that makes the alias.
+    // Marked lost in the hold that makes the alias.
     settle_for_share(&mut shared.lock(), &acc.docket).unwrap();
     let core = shared.lock();
     let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
@@ -1228,9 +1228,9 @@ async fn r3_v11d_a_basic_unknown_run_is_marked_lost_by_the_share() {
     assert_eq!(why, "shared");
 }
 
-// ==== Review m1-d1 r2: R2-8 ====
+// ==== a replay before the route's checks ====
 
-/// R2-8: a replay by request ID is found before every check in the route,
+/// A replay by request ID is found before every check in the route,
 /// the legacy routing included. After a restart, inside the window before
 /// the worker's link registers, the same request gets its first run's
 /// answer, and no second agent starts.
@@ -1268,9 +1268,9 @@ fn r3_r2_8_what_a_route_is_told_goes_once_its_run_ended() {
     assert!(core.runs.take_why(acc.run).is_none() && !core.runs.take_uncertain(acc.run), "pruned once it ended");
 }
 
-// ==== M1-F: T12, a cancel at every phase ====
+// ==== T12, a cancel at every phase ====
 
-/// The phases T12 cancels at (M1-F's brief, item 4).
+/// The phases T12 cancels at.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum T12 {
     Queued,
@@ -1288,16 +1288,16 @@ enum T12 {
     Quarantined,
 }
 
-/// T12 (§14.2): a cancel at every phase, with `keep_pane` and `close_pane`,
-/// against the control plane, the embedded worker's answers played as §8
+/// T12: a cancel at every phase, with `keep_pane` and `close_pane`,
+/// against the control plane, the embedded worker's answers played as it
 /// gives them. Each run ends exactly once, `canceled`, and the pane is
-/// asked for as §7.3 says:
+/// asked for as follows:
 /// - queued: R2, at once, with no runtime call;
 /// - offered to activated, and unknown: A20, then the worker's
 ///   `Stopped {never_started}` (A21). An agent that never ran has nothing
 ///   to keep, so its Cancel says `close_pane` either way, but for an
 ///   unknown one, whose agent may run;
-/// - running, `keep_pane`: ended in the cancel's own commit (A19t, N3),
+/// - running, `keep_pane`: ended in the cancel's own commit (A19t),
 ///   the worker told to settle, never to close; `close_pane`: the worker
 ///   closes it, and the tracker ends it as it goes (A19t);
 /// - quarantined: refused (A27 and A28 resolve it), and the owner's
@@ -1384,7 +1384,7 @@ fn t12_a_cancel_at_every_phase_ends_once() {
                     assert!(sent.is_empty(), "{what}: no runtime call");
                 }
                 T12::Running if pane == Pane::Keep => {
-                    assert_eq!(res.unwrap().status, RunStatus::Ended, "{what}: ended in its commit (N3)");
+                    assert_eq!(res.unwrap().status, RunStatus::Ended, "{what}: ended in its commit");
                     assert!(cancels.is_empty(), "{what}: the worker isn't asked to stop it");
                     assert!(sent.iter().any(|c| matches!(c, Command::Settle(s) if s.outcome == Outcome::Canceled)), "{what}: Settle");
                     assert!(!core.agents.by_block.contains_key(&block), "{what}: the tracker let it go, the pane kept");
@@ -1441,7 +1441,7 @@ fn t12_a_cancel_at_every_phase_ends_once() {
     }
 }
 
-/// R3-2, S3, N2 (M1-F): `kill_pane_pid` checks both the pid's command and
+/// `kill_pane_pid` checks both the pid's command and
 /// test ownership in one `ps` call before signaling it, so a reused pid never
 /// kills an unrelated process, a real `claude`, or another test's stand-in.
 #[test]
@@ -1472,7 +1472,7 @@ fn r3_2_kill_pane_pid_checks_the_command_before_killing() {
     let _ = unrelated.kill();
     let _ = unrelated.wait();
 
-    // Even a bare `/bin/sleep` outside this test's dir isn't killed (S3).
+    // Even a bare `/bin/sleep` outside this test's dir isn't killed.
     let mut outsider = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
     kill_pane_pid(u64::from(outsider.id()), &dir.0);
     std::thread::sleep(Duration::from_millis(50));

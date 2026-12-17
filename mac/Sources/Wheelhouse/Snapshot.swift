@@ -246,7 +246,7 @@ enum Snapshot {
             }
         },
         Shot(name: "settings-broken", place: .inbox, target: .settings, tab: "orders", optIn: true),
-        // M3-H opt-in shots for runs, run detail (with explanation) and Settings › Workers.
+        // M3 opt-in shots for runs, run detail (with explanation) and Settings › Workers.
         Shot(name: "runs", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_RUNS_DOCKET"] ?? "D-1", optIn: true) { _ in docketTab("docket") },
         Shot(name: "run-detail", place: .all, select: ProcessInfo.processInfo.environment["WH_SNAP_RUNS_DOCKET"] ?? "D-1", target: .sheet, optIn: true) { nav in
             docketTab("docket")
@@ -280,7 +280,7 @@ enum Snapshot {
                 }
             }
         },
-        // M4-H opt-in shots for effects, lineages, results/rounds, and M3 parity (pools, workers, placement).
+        // M4 opt-in shots for effects, lineages, results/rounds, and M3 parity (pools, workers, placement).
         Shot(name: "effects", place: .effects, optIn: true) { nav in
             Task {
                 try? await Task.sleep(for: .milliseconds(500))

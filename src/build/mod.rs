@@ -168,7 +168,7 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prereview: Option<Value>,
     /// Execution engine: `"legacy"` (M1 attached runs and local worktree) or
-    /// `"v2"` (dispatched runs, writable lineage and publisher effects, §25.1).
+    /// `"v2"` (dispatched runs, writable lineage and publisher effects).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
     #[serde(flatten)]
@@ -184,21 +184,21 @@ impl Task {
         self.phase.as_deref().unwrap_or("")
     }
 
-    /// The effective execution engine for this Build (`"legacy"` or `"v2"`,
-    /// §25.1, M4r1-S11): missing `engine` reads as `v2`, except `legacy` when
-    /// the hub's spawn runtime is Herdr (D8).
+    /// The effective execution engine for this Build (`"legacy"` or `"v2"`):
+    /// missing `engine` reads as `v2`, except `legacy` when the hub's spawn
+    /// runtime is Herdr.
     pub fn effective_engine(&self) -> &'static str {
         let herdr_spawn = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
         crate::control::store::effective_engine(self.engine.as_deref(), herdr_spawn)
     }
 
     /// True when this Build runs on the M4 v2 engine (dispatched roles,
-    /// writable lineage, M4-F checks, and publisher effects).
+    /// writable lineage, remote checks, and publisher effects).
     pub fn is_v2(&self) -> bool {
         self.effective_engine() == crate::control::store::ENGINE_V2
     }
 
-    /// This Build's writable workspace lineage name (`build:<docket>`, §26.5).
+    /// This Build's writable workspace lineage name (`build:<docket>`).
     pub fn lineage(&self) -> String {
         format!("build:{}", self.docket)
     }

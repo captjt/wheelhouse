@@ -44,7 +44,7 @@ pub fn prompt_sha256(msg: &str) -> String {
     crate::record::hex::encode(&sha2::Sha256::digest(msg.as_bytes()))
 }
 
-/// The digest that names a prompt as it's shown (docs/fleet-v2.md §9.2's
+/// The digest that names a prompt as it's shown (a binding's
 /// `prompt`): its record, its report time and its words (the hex sha256 of
 /// its text, or none). The worker that holds the pane computes it from the
 /// prompt it reads now, and an answer by binding names the one the person
@@ -114,6 +114,40 @@ pub fn answers(app: &str) -> bool {
 pub fn prompt_keys(app: &str) -> Option<Keys> {
     match app {
         "claude-code" => Some((&["1"], &["escape"])),
+        _ => None,
+    }
+}
+
+/// The keys for Claude Code's prompt on `screen`. Its permission prompts
+/// take [`prompt_keys`]'s ("1", Esc). Its trust dialog ("Accessing
+/// workspace:", 2.1.x), when it's at the bottom of the screen, has no
+/// numbers and opens on "No, exit", where "1" does nothing: approving moves to "Yes, I trust this folder" first, read
+/// off where the cursor is now; Esc is its "No, exit". None when the screen
+/// shows the trust dialog but not two options this code knows, with the
+/// cursor on one: no key is guessed there.
+pub fn claude_keys(screen: &str) -> Option<Keys> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    // The prompt is what's at the bottom: a trust dialog further up is
+    // scrollback, above whatever asks now.
+    let foot = lines.len().saturating_sub(1);
+    if lines.get(foot).is_none_or(|l| l.trim() != "enter to confirm · esc to cancel") {
+        return prompt_keys("claude-code");
+    }
+    let above = &lines[foot.saturating_sub(20)..foot];
+    if !above.iter().any(|l| l.trim() == "Accessing workspace:") {
+        return prompt_keys("claude-code");
+    }
+    let option = |l: &str| {
+        let t = l.trim_start();
+        match t.strip_prefix("❯ ") {
+            Some(rest) => (true, rest.trim().to_string()),
+            None => (false, t.trim().to_string()),
+        }
+    };
+    let [.., first, second] = above else { return None };
+    match (option(first), option(second)) {
+        ((true, no), (false, yes)) if no == "No, exit" && yes == "Yes, I trust this folder" => Some((&["down", "enter"], &["escape"])),
+        ((false, no), (true, yes)) if no == "No, exit" && yes == "Yes, I trust this folder" => Some((&["enter"], &["escape"])),
         _ => None,
     }
 }
@@ -271,11 +305,11 @@ impl Drop for Answering {
 pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, via: Option<&crate::fleet::answer::Via>) -> Result<Value> {
     let verb = if approve { "approve" } else { "deny" };
     // A pane another Mac's worker drives: answered by that worker, by its
-    // binding, checked against the prompt it reads there now (M2-D).
+    // binding, checked against the prompt it reads there now.
     let remote = crate::control::bindings::remote_on(&shared.lock(), docket, seen.block.as_deref()).map_err(|e| anyhow!(e))?;
     if let Some(b) = remote {
         // Another Mac's forwarded answer never takes this path: who asked
-        // would be its word alone (M2-D r1).
+        // would be its word alone.
         if via.is_some() {
             bail!("That agent runs on another Mac's worker: answer it from this hub's own Wheelhouse, not one forwarded from another Mac. Nothing was sent.");
         }
@@ -325,6 +359,12 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
 
     // Keys that depend on the prompt come from the screen, read now too.
     let (yes, no) = match prompt_keys(&app) {
+        Some(_) if app == "claude-code" => {
+            // An empty screen, when the read fails, gives "1" as before.
+            let screen = runtime::for_id(&block).capture(&session, &block, 60).await.unwrap_or_default();
+            claude_keys(&screen)
+                .ok_or_else(|| anyhow!("Wheelhouse can't read Claude Code's trust question on the pane's screen, so it won't press keys there. Answer it in {where_}."))?
+        }
         Some(k) => k,
         None => {
             let screen = runtime::for_id(&block).capture(&session, &block, 60).await?;
@@ -377,7 +417,7 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
     Ok(json!({ "answer": verb, "cleared": false, "recorded": recorded, "now": "still waiting after 5s" }))
 }
 
-/// Approve or deny through the worker that holds the pane (M2-D): the
+/// Approve or deny through the worker that holds the pane: the
 /// prompt the person saw, by its digest, at the binding's generation now.
 /// The worker reads the prompt again and presses a key only if it's that
 /// one, the only one waiting, from an agent whose keys Wheelhouse knows;
@@ -500,6 +540,35 @@ mod tests {
         assert!(prompt_keys("codex").is_none());
         assert!(answers("claude-code") && answers("agy"));
         assert!(!answers("codex") && !answers("pi"));
+    }
+
+    fn claude(name: &str) -> String {
+        std::fs::read_to_string(format!("{}/tests/fixtures/claude/{name}.txt", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// Claude Code's trust dialog (2.1.x, seen on the two-Mac session): no
+    /// numbers, the cursor on "No, exit". "1" does nothing there, so
+    /// approving moves to "Yes, I trust this folder" first.
+    #[test]
+    fn claude_trust_dialog_keys_come_from_its_screen() {
+        let trust = claude("trust");
+        assert_eq!(claude_keys(&trust), Some((&["down", "enter"][..], &["escape"][..])), "cursor on No, exit");
+        let on_yes = trust.replace(" ❯ No, exit", "   No, exit").replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder");
+        assert_eq!(claude_keys(&on_yes), Some((&["enter"][..], &["escape"][..])), "cursor already on Yes");
+        // The dialog, but no cursor to read: no keys, not a guess.
+        assert_eq!(claude_keys(&trust.replace(" ❯ No, exit", "   No, exit")), None);
+        // Options this code doesn't know under the trust title: no keys.
+        assert_eq!(claude_keys(&trust.replace("Yes, I trust this folder", "Yes, and trust every folder")), None);
+        // An old trust dialog in the scrollback above a live permission
+        // prompt: the prompt at the bottom is the one answered, with "1".
+        let stacked = format!(
+            "{trust}\n Bash command\n\n   touch x\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for touch commands\n   3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel · Tab to amend\n"
+        );
+        assert_eq!(claude_keys(&stacked), Some((&["1"][..], &["escape"][..])), "only the bottom of the screen is the prompt");
+        // Its permission prompts, and anything else: "1" and Esc, as before.
+        let ask = " Bash command\n\n   touch x\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No, and tell Claude what to do differently (esc)\n";
+        assert_eq!(claude_keys(ask), Some((&["1"][..], &["escape"][..])));
+        assert_eq!(claude_keys(""), Some((&["1"][..], &["escape"][..])));
     }
 
     fn agy(name: &str) -> String {

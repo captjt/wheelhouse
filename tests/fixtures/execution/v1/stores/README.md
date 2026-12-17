@@ -1,4 +1,4 @@
-# Store fixtures (docs/fleet-v2.md §5.7)
+# Store fixtures
 
 Three hub stores, as SQL, that `Store::open` must migrate without losing an
 entry byte or a control row, converging on the schema a new store has
@@ -7,8 +7,8 @@ entry byte or a control row, converging on the schema a new store has
 | File | What it is |
 | --- | --- |
 | `3cea05b.sql` | A store the `3cea05b` build (`origin/main`) made on a scratch hub with stand-ins: two dockets, an open, a note, an intent and a status. No `exec_*` table. |
-| `m1.sql` | An M1 store with a run in every attempt phase, an attempt `mark_lost` ended that still holds its slot (V8), and a row in each of the control plane's other tables that M1 writes. Fixed IDs, times and a test-only key. |
-| `partial.sql` | `3cea05b.sql` plus a few of §5.2's statements run by hand (`exec_workers`, its label index, `exec_runs`). |
+| `m1.sql` | An M1 store with a run in every attempt phase, an attempt `mark_lost` ended that still holds its slot, and a row in each of the control plane's other tables that M1 writes. Fixed IDs, times and a test-only key. |
+| `partial.sql` | `3cea05b.sql` plus a few of `control::store::SCHEMA`'s statements run by hand (`exec_workers`, its label index, `exec_runs`). |
 
 They're written by `control::store::tests::write_the_store_fixtures`
 (`cargo test -- --ignored write_the_store_fixtures`). For the first, point

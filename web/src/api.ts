@@ -470,11 +470,11 @@ export type Attention = {
   node?: string | null;
   /** That Mac isn't heard from. */
   away?: boolean;
-  /** A quarantined run's (kind `quarantined`, docs/fleet-v2.md §4.6): its ID. One item per attempt. */
+  /** A quarantined run's (kind `quarantined`): its ID. One item per attempt. */
   run?: string | null;
   /**
-   * A remote agent's permission prompt (kind `prompt`, proposed for M2-C's
-   * `control::live`: see M2-E's report). Its run's alias, binding and
+   * A remote agent's permission prompt (kind `prompt`, from
+   * `control::live`). Its run's alias, binding and
    * generation, its worker's label, and the prompt as seen with its digest.
    */
   alias?: string | null;
@@ -482,11 +482,11 @@ export type Attention = {
   generation?: number | null;
   worker?: string | null;
   prompt?: { record?: string; updated_at?: string; kind?: string | null; words?: string | null; digest?: string } | null;
-  /** Fleet attention item check name (`workers_reporting`, `duplicate_rex`, `rotation`, `stopped_streams`; M3-F). */
+  /** Fleet attention item check name (`workers_reporting`, `duplicate_rex`, `rotation`, `stopped_streams`). */
   check?: string | null;
-  /** Fleet attention item subject (`worker:<id>` or `run:<id>`; M3-F). */
+  /** Fleet attention item subject (`worker:<id>` or `run:<id>`). */
   subject?: string | null;
-  /** M4 effect attention item fields (M4-G `evidence::attention`). */
+  /** M4 effect attention item fields (`evidence::attention`). */
   effect?: string | null;
   alert?: "auth_expired" | "rate_limit" | "local_failure" | string | null;
   state?: string | null;
@@ -494,7 +494,7 @@ export type Attention = {
   effect_kind?: string | null;
   target?: string | null;
   permitted?: string[] | null;
-  /** M4 lineage attention item fields (M4-G `evidence::attention`). */
+  /** M4 lineage attention item fields (`evidence::attention`). */
   lineage?: string | null;
   reason?: string | null;
   /** The commands that settle it, as `wh attention` prints them. */
@@ -956,7 +956,7 @@ export type DocketPage = {
 /** A refusal from the hub: its sentence, and its status (409: not now, or not on what was said). */
 export type ApiError = Error & { status?: number; body?: unknown };
 
-/** A refusal's sentence: the hub's `{"error": "…"}`, or the owner API's `{"error": {code, message}}` (docs/fleet-v2.md §3.5). */
+/** A refusal's sentence: the hub's `{"error": "…"}`, or the owner API's `{"error": {code, message}}`. */
 const errorText = (e: unknown): string =>
   e && typeof e === "object" && "message" in e ? String((e as { message: unknown }).message) : String(e);
 

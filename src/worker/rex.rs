@@ -1,18 +1,18 @@
-//! The worker's runtime adapter (docs/fleet-v2.md §8.7, §22): Rex only,
-//! reached through one type, so the boundary WH-FLEET §9 asks for stays.
-//! It has two backends (§22.2): `Api`, rex-rs on the local server's
-//! socket, and `Cli`, `crate::runtime::rex::Rex`, which spawns the `rex`
-//! CLI and keeps M0's three create outcomes.
+//! The worker's runtime adapter: Rex only, reached through one type, so
+//! the runtime boundary stays in one place. It has two backends: `Api`,
+//! rex-rs on the local server's socket, and `Cli`,
+//! `crate::runtime::rex::Rex`, which spawns the `rex` CLI and keeps M0's
+//! three create outcomes.
 //!
-//! `execution.rex` picks one (§22.3). `auto` is Cli when `WH_REX` is set
+//! `execution.rex` picks one. `auto` is Cli when `WH_REX` is set
 //! (a stand-in that speaks only the CLI), else Api when Rex answers on its
 //! API revision, else Cli. The choice is made on first use and again after
-//! each Rex restart, never in `worker::boot`, which calls no runtime (N8).
+//! each Rex restart, never in `worker::boot`, which calls no runtime.
 //! A switch changes the worker's `RuntimeCap`, so its links register again
 //! ([`RexAdapter::until_switched`]).
 //!
 //! The Api backend's connection is shared with the hub's follower of the
-//! local Rex (§22.4): [`RexAdapter::api_client`] hands out the current one,
+//! local Rex: [`RexAdapter::api_client`] hands out the current one,
 //! and a new one after each reconnect. Calls take the pane's session as
 //! well as its block. Nothing here runs under the hub's lock.
 
@@ -31,9 +31,9 @@ use crate::execution::worker::{CreateIdempotency, InputCaps, RuntimeCap, Runtime
 use crate::mirror::Record;
 use crate::runtime::rex::{Rex, api_block, api_call, records_of};
 
-/// Which backend `execution.rex` asks for (§22.3). The type's default is
+/// Which backend `execution.rex` asks for. The type's default is
 /// Cli, so an adapter built without a setting never reaches a real Rex
-/// over its API; `execution.rex` itself defaults to `auto` (§18.13).
+/// over its API; `execution.rex` itself defaults to `auto`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RexSetting {
     Auto,
@@ -42,7 +42,7 @@ pub enum RexSetting {
     Cli,
 }
 
-/// The backend in use (§22.2): rex-rs, or the CLI.
+/// The backend in use: rex-rs, or the CLI.
 pub enum RexBackend {
     /// rex-rs on the local server's socket.
     Api(ApiRex),
@@ -50,7 +50,7 @@ pub enum RexBackend {
     Cli(Rex),
 }
 
-/// The local Rex server's ids (B5).
+/// The local Rex server's ids.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RexIds {
     /// `server.status.host_id`, stable across restarts: `RuntimeCap::instance`.
@@ -59,8 +59,8 @@ pub struct RexIds {
     pub boot: String,
 }
 
-/// Which backend is in use and why, as `wh worker status --json` says it
-/// (§22.3): `api`, `cli: WH_REX set`, `cli: no common revision`, `cli: fell
+/// Which backend is in use and why, as `wh worker status --json` says it:
+/// `api`, `cli: WH_REX set`, `cli: no common revision`, `cli: fell
 /// back after 3 failed reconnects`, and the like.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct InUse {
@@ -70,7 +70,7 @@ pub struct InUse {
 }
 
 /// How long the Api backend waits. A create's reply is waited for past
-/// `create` (never resent meanwhile, §22.5 step 2) until `create_hard`.
+/// `create` (never resent meanwhile) until `create_hard`.
 #[derive(Clone, Copy, Debug)]
 pub struct Waits {
     pub create: Duration,
@@ -86,7 +86,7 @@ pub struct Waits {
     /// A connect: rex-rs's handshake, `server.status` and `attach_all`.
     pub connect: Duration,
     /// How long a call waits for a connect another call started, before it
-    /// fails (M3-C r1 N4).
+    /// fails.
     pub join: Duration,
 }
 
@@ -105,7 +105,7 @@ impl Default for Waits {
     }
 }
 
-/// Reconnects in a row that fail before `auto` falls back to the CLI (§22.3).
+/// Reconnects in a row that fail before `auto` falls back to the CLI.
 pub const FALLBACK_AFTER: u32 = 3;
 
 struct Choice {
@@ -124,7 +124,7 @@ pub struct RexAdapter {
     ids: Arc<Mutex<RexIds>>,
     choice: Mutex<Choice>,
     choosing: tokio::sync::Mutex<()>,
-    /// Bumped by each switch between backends (§22.3).
+    /// Bumped by each switch between backends.
     switches: tokio::sync::watch::Sender<u64>,
 }
 
@@ -156,7 +156,7 @@ pub struct Foreground {
     pub pid: Option<u32>,
 }
 
-/// The local server's address for the Api backend (§22.1): as the `rex`
+/// The local server's address for the Api backend: as the `rex`
 /// CLI finds it, `REX_SERVER`, else Rex's default socket. A LaunchAgent's
 /// hub has no `REX_SERVER`, so it's the default socket, as the CLI
 /// backend's calls (which strip `REX_SERVER`) reach; a scratch server is
@@ -175,7 +175,7 @@ fn wh_rex_set() -> bool {
 
 impl RexAdapter {
     /// The local Rex, as `execution.rex` asks. Nothing is read or connected
-    /// until first use (N8).
+    /// until first use.
     pub fn open(setting: RexSetting) -> RexAdapter {
         Self::build(setting, local_endpoint(), Waits::default())
     }
@@ -216,12 +216,12 @@ impl RexAdapter {
         self.choice(|c| c.decided && c.api)
     }
 
-    /// The backend in use now (§22.2). Before the first choice, Cli.
+    /// The backend in use now. Before the first choice, Cli.
     pub fn backend(&self) -> RexBackend {
         if self.on_api() { RexBackend::Api(self.api.clone()) } else { RexBackend::Cli(self.cli.clone()) }
     }
 
-    /// Which backend is in use and why (§22.3), for `wh worker status`.
+    /// Which backend is in use and why, for `wh worker status`.
     pub fn in_use(&self) -> InUse {
         let (api, why) = self.choice(|c| (c.decided && c.api, c.why.clone()));
         if !api {
@@ -246,10 +246,10 @@ impl RexAdapter {
         *self.switches.borrow()
     }
 
-    /// `f`, until it ends or the backend switches (§22.3). A switch is an
+    /// `f`, until it ends or the backend switches. A switch is an
     /// error, so a link's supervisor registers again with the new
-    /// `RuntimeCap`: one line where each link is pumped (M3-E's
-    /// `control::embedded::run` and `worker::remote::link_loop`). It counts
+    /// `RuntimeCap`: one line where each link is pumped
+    /// (`control::embedded::run` and `worker::remote::link_loop`). It counts
     /// from now, before `f` first runs: a pump's register reads the
     /// capability after it.
     pub async fn until_switched<T>(&self, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -257,7 +257,7 @@ impl RexAdapter {
     }
 
     /// As `until_switched`, counting from `seen` (a `switch_count` taken
-    /// earlier): a switch since then ends it at once (M3-C r1 N3).
+    /// earlier): a switch since then ends it at once.
     pub async fn until_switched_from<T>(&self, seen: u64, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         let mut rx = self.switches();
         if *rx.borrow_and_update() != seen {
@@ -288,7 +288,7 @@ impl RexAdapter {
         }
     }
 
-    /// Make the choice now if it isn't made yet (§22.3).
+    /// Make the choice now if it isn't made yet.
     pub async fn choose(&self) {
         if self.choice(|c| c.decided) {
             return;
@@ -310,7 +310,7 @@ impl RexAdapter {
                 Err(e) => (false, format!("cli: Rex's API didn't answer ({e:#})")),
             },
             // No fallback: a Rex that doesn't answer is the worker's fault,
-            // shown by `in_use` (§22.3).
+            // shown by `in_use`.
             RexSetting::Api => {
                 if let Err(e) = self.api.connect(true).await {
                     say!("worker: Rex's API didn't answer, and execution.rex is api: {e:#}");
@@ -324,7 +324,7 @@ impl RexAdapter {
     /// Under `auto` on the CLI with no stand-in, try Rex's API again now.
     /// The local follower calls it each minute while the `rex` CLI isn't
     /// installed: no `server.status` read can then show it a Rex that came
-    /// up since the worker booted (§22.3).
+    /// up since the worker booted.
     pub async fn try_api_again(&self) {
         if self.setting != RexSetting::Auto || wh_rex_set() || self.on_api() {
             return;
@@ -333,11 +333,11 @@ impl RexAdapter {
         self.decide().await;
     }
 
-    /// The Api backend's connection, for a call or the local follower
-    /// (§22.4): `None` while the backend is Cli. A connection that's gone
+    /// The Api backend's connection, for a call or the local follower:
+    /// `None` while the backend is Cli. A connection that's gone
     /// is made again, at most once per backoff (1 s, doubling to 30 s);
     /// under `auto`, the third reconnect in a row that fails falls back to
-    /// the CLI until Rex restarts or the worker boots (§22.3).
+    /// the CLI until Rex restarts or the worker boots.
     pub async fn api_client(&self) -> Result<Option<::rex::Client>> {
         self.choose().await;
         if !self.on_api() {
@@ -359,10 +359,10 @@ impl RexAdapter {
     }
 
     /// Read `server.status` again: on each connection for the Api backend,
-    /// whenever the hub's follower reconnects for the Cli backend (N5).
+    /// whenever the hub's follower reconnects for the Cli backend.
     /// The ids before, when they changed: a new `instance_id` is a Rex
-    /// restart or restore, and re-runs §8.6. Under `auto` on the CLI, a
-    /// new `instance_id` makes the backend's choice again (§22.3).
+    /// restart or restore, and re-runs recovery. Under `auto` on the CLI, a
+    /// new `instance_id` makes the backend's choice again.
     pub async fn refresh(&self) -> Result<Option<RexIds>> {
         self.choose().await;
         let now = match self.api_client().await? {
@@ -388,23 +388,23 @@ impl RexAdapter {
             version: String::new(),
             instance: ids.instance,
             boot: ids.boot,
-            // Rex's key, only once the creates carry it (§8.4 rule 1, M3-C r1 S1).
+            // Rex's key, only once the creates carry it.
             create_idempotency: create_idempotency(self.on_api(), KEYS_WIRED),
             coverage: true,
             input: InputCaps { readiness: true, paste: true, keys: true, answers: vec![AgentApp::ClaudeCode, AgentApp::Agy] },
         }
     }
 
-    /// Which panes another launch holds, for §22.5's look (the worker's
-    /// partition). Unset, it's the installed worker's.
+    /// Which panes another launch holds, for the look after a lost create
+    /// reply (the worker's partition). Unset, it's the installed worker's.
     pub fn set_held(&self, held: Held) {
         *self.api.0.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
     }
 
-    /// The key a create of `binding`'s spawn `spawn` sends (§8.4 rule 1):
+    /// The idempotency key a create of `binding`'s spawn `spawn` sends:
     /// `wh-<binding id>-<spawn>`, on the Api backend; the CLI has none. The
-    /// worker journals it with the launch's intent, before the call (§22.5
-    /// step 1), and a new spawn has a new one (step 5).
+    /// worker journals it with the launch's intent, before the call, and a
+    /// new spawn has a new one.
     pub fn create_key(&self, binding: crate::execution::ids::BindingId, spawn: u32) -> Option<String> {
         self.on_api().then(|| format!("wh-{binding}-{spawn}"))
     }
@@ -415,12 +415,12 @@ impl RexAdapter {
         Ok(session_labeled(&list, label).into_iter().next())
     }
 
-    /// Open the wrapper in a new pane (§8.3 step 1): M0's three outcomes.
+    /// Open the wrapper in a new pane: M0's three outcomes.
     /// A failure to find the session is a definite "not created": the
     /// create call was never made. Renaming is cosmetic, off the create's way.
     ///
     /// The session the mirror knows is used as it is, with no session list
-    /// first: a list costs a Rex call on every start (P01, M1-F). A session
+    /// first: a list costs a Rex call on every start (P01). A session
     /// closed since it was read makes Rex refuse the create, which is a
     /// definite no, so then the list is read and the create made once more.
     pub async fn create(&self, req: &CreateReq<'_>) -> CreateOutcome {
@@ -488,7 +488,7 @@ impl RexAdapter {
             // Through rex-rs's `Terminal::format`: in replies of at most
             // `max_bytes`, the rest by `blob_read`, since Rex refuses a
             // reply past its 1 MiB message cap (`too_large`) and a
-            // long-lived pane's scrollback is larger (M3-C r1 B1).
+            // long-lived pane's scrollback is larger.
             Some(c) => {
                 let term = ::rex::Terminal::new(c, ::rex::BlockRef::new(session, block));
                 let params = ::rex::api::terminal::Format { format: Some("text".into()), trim: Some(true), ..Default::default() };
@@ -500,7 +500,7 @@ impl RexAdapter {
         }
     }
 
-    /// §8.5 step 1: the program status and the screen, classified.
+    /// The program status and the screen, classified.
     pub async fn readiness(&self, session: &str, block: &str, app: AgentApp) -> (InputReadiness, Vec<String>) {
         let records = self.records(session, block).await.unwrap_or_default();
         let state = records.iter().find(|r| r.is_root()).map(|r| r.state.clone());
@@ -537,7 +537,7 @@ impl RexAdapter {
         match self.via().await? {
             // Rex's key events, a press then a release, as `rex send-key`
             // sends them: a program in the kitty keyboard protocol reads
-            // what the CLI would give it (M3-C r1 S4).
+            // what the CLI would give it.
             Some(c) => {
                 // Every name is known before anything is pressed.
                 let events: Vec<KeyEvent> = keys.iter().map(|k| key_event(k).with_context(|| format!("no key named {k}"))).collect::<Result<_>>()?;
@@ -566,8 +566,8 @@ impl RexAdapter {
     }
 }
 
-/// Whether a read of `server.status` makes the backend's choice again
-/// (§22.3): under `auto`, with no stand-in, on the CLI, when Rex's
+/// Whether a read of `server.status` makes the backend's choice again:
+/// under `auto`, with no stand-in, on the CLI, when Rex's
 /// `instance_id` is new since the choice (a restart, or a Rex that wasn't
 /// up when the worker booted).
 fn choose_again(setting: RexSetting, wh_rex: bool, on_api: bool, chosen_at: &str, now: &str) -> bool {
@@ -624,10 +624,10 @@ async fn press(c: &::rex::Client, session: &str, block: &str, k: KeyEvent) -> Re
     Ok(())
 }
 
-/// Whether the worker's creates carry Rex's key (§8.4 rule 1). It turns
-/// true in the change that makes `worker::commands` pass `create_key`'s
-/// key (M3-I's line): `RuntimeCap` claims `server_lifetime` only then (M3-C
-/// r1 S1), and a test holds the two together.
+/// Whether the worker's creates carry Rex's key. It turns true in the
+/// change that makes `worker::commands` pass `create_key`'s key:
+/// `RuntimeCap` claims `server_lifetime` only then, and a test holds the
+/// two together.
 pub const KEYS_WIRED: bool = true;
 
 /// What `RuntimeCap.create_idempotency` says: Rex's key lasts as long as
@@ -641,7 +641,7 @@ fn session_labeled(list: &Value, label: &str) -> Vec<String> {
     list["sessions"].as_array().into_iter().flatten().filter(|s| s["label"].as_str() == Some(label)).filter_map(|s| s["session_id"].as_str().map(str::to_string)).collect()
 }
 
-/// The correlation in the wrapper's argv (`--correlation <hex>`, §8.3).
+/// The correlation in the wrapper's argv (`--correlation <hex>`).
 fn correlation_of(argv: &[String]) -> Option<&str> {
     argv.windows(2).find(|w| w[0] == "--correlation").map(|w| w[1].as_str())
 }
@@ -691,26 +691,26 @@ fn refused(e: &::rex::Error) -> bool {
 
 // ---- The Api backend --------------------------------------------------------------
 
-/// rex-rs on the local server (§22.2). Cheap to clone: every clone shares
-/// one connection, a new one after each reconnect (§22.4).
+/// rex-rs on the local server. Cheap to clone: every clone shares
+/// one connection, a new one after each reconnect.
 #[derive(Clone)]
 pub struct ApiRex(Arc<ApiInner>);
 
-/// Whether another launch holds a pane: the worker's partition (§22.5's
-/// look takes no pane it holds, as the sweep doesn't).
+/// Whether another launch holds a pane: the worker's partition (the look
+/// after a lost create reply takes no pane it holds, as the sweep doesn't).
 pub type Held = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// A connect's outcome, once it's done: its error said, and whether Rex
-/// and rex-rs share no API revision (what `auto` falls back on, §22.3).
+/// and rex-rs share no API revision (what `auto` falls back on).
 type Connected = Option<std::result::Result<(), (String, bool)>>;
 
 struct ApiInner {
     endpoint: std::result::Result<::rex::Endpoint, String>,
     client: Mutex<Option<::rex::Client>>,
-    /// Each create in flight: key → the server `instance_id` it was sent to (§22.5 step 3).
+    /// Each create in flight: key → the server `instance_id` it was sent to.
     keys: Mutex<BTreeMap<String, String>>,
     /// The names of the panes creates in flight are making, `session/label`,
-    /// with how many: a name two have is no proof of either (M3-C r1 S3).
+    /// with how many: a name two have is no proof of either.
     names: Mutex<BTreeMap<String, usize>>,
     /// The connect under way, if one is, and when the next may be tried.
     conn: Mutex<Conn>,
@@ -726,15 +726,15 @@ struct ApiInner {
 struct Conn {
     wait: Option<Duration>,
     next: Option<Instant>,
-    /// The connect under way: no lock is held across it (M3-C r1 N4).
+    /// The connect under way: no lock is held across it.
     pending: Option<tokio::sync::watch::Receiver<Connected>>,
 }
 
-/// What one create call gives, before §22.5 reads it.
+/// What one create call gives, before `create` reads it.
 enum Sent {
     Made(CreateOutcome),
     Refused(String),
-    /// The connection closed before the reply: maybe made (step 3).
+    /// The connection closed before the reply: maybe made.
     /// `outlived`: it was past its wait first, so it may still run there.
     Lost {
         why: String,
@@ -744,7 +744,7 @@ enum Sent {
     Doubt(String),
 }
 
-/// What §22.5's look found, matched as the sweep matches (M3-C r1 S3).
+/// What the look after a lost reply found, matched as the sweep matches.
 enum Look {
     Found(CreateOutcome),
     /// A complete read shows nothing this launch made.
@@ -803,10 +803,10 @@ impl ApiRex {
     }
 
     /// As `connected`, with `now` trying at once, whatever the backoff
-    /// says: the backend's choice (§22.3) is made on a fresh try.
+    /// says: the backend's choice is made on a fresh try.
     ///
     /// One connect at a time, run as a task of its own with no lock held
-    /// across it (M3-C r1 N4). The call that starts it waits for it, up to
+    /// across it. The call that starts it waits for it, up to
     /// `waits.connect`; a call that finds one under way waits `waits.join`
     /// at most, then fails, and the connect goes on for the next.
     async fn connect(&self, now: bool) -> Result<::rex::Client> {
@@ -917,7 +917,7 @@ impl ApiRex {
         }
     }
 
-    /// A create (§22.2), with §22.5's rules for a reply that's lost: the key
+    /// A create, with these rules for a reply that's lost: the key
     /// is sent on every create, and a resend is made at most once, to the
     /// same server, only after its connection closed and a complete read
     /// shows nothing made. Never while the first call may still run.
@@ -952,8 +952,8 @@ impl ApiRex {
     }
 
     /// One create call. Past `waits.create` it's still the reply or the
-    /// connection's close that's waited for, never a resend (§22.5 step
-    /// 2), until `waits.create_hard`: then Unknown. A call that went past
+    /// connection's close that's waited for, never a resend, until
+    /// `waits.create_hard`: then Unknown. A call that went past
     /// its wait is `outlived` when its connection then closes.
     async fn send(&self, c: &::rex::Client, call: &Call) -> Sent {
         let reply = call.send(c);
@@ -976,15 +976,15 @@ impl ApiRex {
         }
     }
 
-    /// §22.5 steps 3 and 4: the reply was lost with its connection. On the
+    /// The reply was lost with its connection. On the
     /// same server, look first: the pane by the wrapper's record with the
     /// launch's correlation, or by its name as the sweep takes one, is the
     /// outcome. A complete read that shows neither sends the same call with
     /// the same key, once, and only when `may_resend`: never a call that
-    /// outlived its wait (it may still run on Rex, M3-C r1 S2), and never a
+    /// outlived its wait (it may still run on Rex), and never a
     /// call with no key, which Rex couldn't dedupe at all. Another server
     /// (Rex restarted), a read that fails, a look that can't tell, or a
-    /// second failure: Unknown, for §8.6's recovery to settle.
+    /// second failure: Unknown, for the worker's recovery to settle.
     async fn after_loss(&self, req: &CreateReq<'_>, call: &Call, session: Option<&str>, boot: &str, why: String, may_resend: bool) -> CreateOutcome {
         let unknown = |more: String| CreateOutcome::Unknown { why: format!("{why}; {more}") };
         let c = match self.connected().await {
@@ -1017,9 +1017,9 @@ impl ApiRex {
         }
     }
 
-    /// What a complete read shows of a create (§22.5 step 3), matched as
-    /// the sweep matches a launch to a pane (`recover.rs`, `facts`; M3-C r1
-    /// S3). Read: every terminal pane of the target session (or, for a new
+    /// What a complete read shows of a create, matched as the sweep
+    /// matches a launch to a pane (`recover.rs`, `facts`). Read: every
+    /// terminal pane of the target session (or, for a new
     /// session, of each session with its label), with its status.
     /// - The pane whose `wh` record has the launch's correlation is found.
     /// - Else by its name (`session/label`), when only one pane has it and
@@ -1067,12 +1067,12 @@ impl ApiRex {
         })
     }
 
-    /// Paste and press Enter (§22.2), as the CLI backend does: one text per
+    /// Paste and press Enter, as the CLI backend does: one text per
     /// pane at a time, read first (`check: true`), the paste as Rex's
     /// `block.event` (the terminal brackets it when the program asked), then
-    /// Enter alone as Rex's key event (M3-C r1 S4), retried, never the
+    /// Enter alone as Rex's key event, retried, never the
     /// paste twice. A retry after a dropped connection goes on a new one, as
-    /// the CLI's is a new process (N2).
+    /// the CLI's is a new process.
     async fn type_text(&self, c: &::rex::Client, session: &str, block: &str, text: &str) -> Typed {
         let _typing = match crate::runtime::Typing::wait(block).await {
             Ok(t) => t,
@@ -1111,7 +1111,7 @@ impl ApiRex {
     }
 }
 
-/// A create call as rex-rs sends it (§22.2).
+/// A create call as rex-rs sends it.
 enum Call {
     Create(::rex::api::session::Create),
     Window(::rex::api::session::NewWindow),
@@ -1121,7 +1121,7 @@ enum Call {
 impl Call {
     /// The call for `req`: a new session when `session` is none, else a
     /// tab in it, or a split beside the anchor. No `env`: nothing secret or
-    /// per-run goes into Rex's saved environment (§3.12).
+    /// per-run goes into Rex's saved environment.
     fn of(req: &CreateReq<'_>, session: Option<&str>) -> std::result::Result<Call, String> {
         use ::rex::api::session::{Create, NewSplit, NewWindow, create::InitialWindow};
         use ::rex::api::terminal::ShellOptions;

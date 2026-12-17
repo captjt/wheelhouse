@@ -1,4 +1,4 @@
-//! The control plane's tables in the hub store (docs/fleet-v2.md §5.2):
+//! The control plane's tables in the hub store:
 //! their DDL, run by `store::migrate`, and the rows runs, attempts and
 //! bindings are read and written as. Everything here takes a connection,
 //! so it runs inside a `Store::write` (`Tx::conn`) or on a reader; nothing
@@ -18,13 +18,12 @@ use crate::execution::transition::{Attempt, AttemptKind};
 use crate::execution::wire::FileRef;
 use crate::execution::worker::RuntimeKind;
 
-/// §5.2, statement for statement (a test reads the doc's block and
-/// compares). Every statement is `IF NOT EXISTS`, inside one transaction:
+/// The control plane's tables. Every statement is `IF NOT EXISTS`, inside one transaction:
 /// a crash never leaves half of it, and older builds ignore these tables.
 pub const SCHEMA: &str = r"BEGIN;
 CREATE TABLE IF NOT EXISTS exec_workers (  -- every worker: embedded, enrolled hosts, sandboxes, basic hosts
   worker_id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL,                      -- embedded | host | sandbox (a basic placement names the embedded worker, N7)
+  kind TEXT NOT NULL,                      -- embedded | host | sandbox (a basic placement names the embedded worker)
   label TEXT NOT NULL,
   key TEXT,                                -- ed25519:<hex>: embedded, host
   provider_id TEXT,                        -- sandbox
@@ -45,12 +44,12 @@ CREATE TABLE IF NOT EXISTS exec_workers (  -- every worker: embedded, enrolled h
 CREATE UNIQUE INDEX IF NOT EXISTS exec_workers_label ON exec_workers(label) WHERE state <> 'revoked';
 -- A cloned or reinstalled key is never two workers (T07).
 CREATE UNIQUE INDEX IF NOT EXISTS exec_workers_key ON exec_workers(key) WHERE key IS NOT NULL AND state <> 'revoked';
--- A replaced pod is the same sandbox worker, never new capacity (D4).
+-- A replaced pod is the same sandbox worker, never new capacity.
 CREATE UNIQUE INDEX IF NOT EXISTS exec_workers_sandbox ON exec_workers(provider_id, sandbox) WHERE sandbox IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS exec_runtimes (  -- one driver per runtime installation (I06)
-  runtime TEXT NOT NULL CHECK (runtime = 'rex'),  -- Rex only (§1)
-  instance TEXT NOT NULL,                  -- RuntimeCap::instance: Rex's server.status.host_id (B5)
+CREATE TABLE IF NOT EXISTS exec_runtimes (  -- one driver per runtime installation
+  runtime TEXT NOT NULL CHECK (runtime = 'rex'),  -- Rex only
+  instance TEXT NOT NULL,                  -- RuntimeCap::instance: Rex's server.status.host_id
   worker_id TEXT NOT NULL REFERENCES exec_workers(worker_id),
   seen_at TEXT NOT NULL,
   PRIMARY KEY (runtime, instance)
@@ -92,7 +91,7 @@ CREATE TABLE IF NOT EXISTS exec_runs (
   role_instance TEXT,                      -- NULL for agent
   spec TEXT NOT NULL,                      -- normalized RunSpec, canonical bytes
   spec_digest TEXT NOT NULL,
-  policy TEXT NOT NULL,                    -- effective policy, JSON (§7.2)
+  policy TEXT NOT NULL,                    -- effective policy, JSON
   principal TEXT NOT NULL,                 -- the Submitter: owner | controller:review | controller:build
   origin TEXT NOT NULL,                    -- api | start | join | review | build
   made_docket INTEGER NOT NULL DEFAULT 0,  -- 1: the accept opened the docket
@@ -117,7 +116,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS exec_runs_ordinal ON exec_runs(docket, ordinal
 CREATE UNIQUE INDEX IF NOT EXISTS exec_runs_role ON exec_runs(role_instance) WHERE role_instance IS NOT NULL AND holds_role = 1;
 CREATE INDEX IF NOT EXISTS exec_runs_docket ON exec_runs(docket, status);
 CREATE INDEX IF NOT EXISTS exec_runs_status ON exec_runs(status);
--- The run event reads what changed since its high-water mark by this (M1-E r2).
+-- The run event reads what changed since its high-water mark by this.
 CREATE INDEX IF NOT EXISTS exec_runs_updated ON exec_runs(updated_at);
 
 CREATE TABLE IF NOT EXISTS exec_requests (  -- request-ID idempotency
@@ -148,12 +147,12 @@ CREATE TABLE IF NOT EXISTS exec_attempts (
   enrollment INTEGER,
   boot_id TEXT,                            -- the boot that reserved it
   phase TEXT NOT NULL,                     -- AttemptPhase
-  prior_phase TEXT,                        -- set exactly while unknown: the phase it left, A23's target (V7)
+  prior_phase TEXT,                        -- set exactly while unknown: the phase it left, A23's target
   reason TEXT,
   revision INTEGER NOT NULL,
-  activation TEXT NOT NULL CHECK (activation IN ('required', 'not_required')),  -- N7
-  kind TEXT NOT NULL CHECK (kind IN ('remote', 'embedded', 'basic', 'attached')),  -- AttemptKind: set by begin(), never changed (M1-A r1)
-  held INTEGER NOT NULL DEFAULT 0,         -- V8: 1 while an attempt ended by mark_lost, or superseded from Unknown (M3, r2-call1), keeps its slot and workspace lock, until stop or absence proof
+  activation TEXT NOT NULL CHECK (activation IN ('required', 'not_required')),
+  kind TEXT NOT NULL CHECK (kind IN ('remote', 'embedded', 'basic', 'attached')),  -- AttemptKind: set by begin(), never changed
+  held INTEGER NOT NULL DEFAULT 0,         -- 1 while an attempt ended by mark_lost, or superseded from Unknown (M3), keeps its slot and workspace lock, until stop or absence proof
   offer_id TEXT UNIQUE,                    -- dispatched attempts only
   workspace_key TEXT,                      -- dispatched attempts only
   placement TEXT,                          -- PlacementNote, JSON
@@ -169,19 +168,19 @@ CREATE TABLE IF NOT EXISTS exec_attempts (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (run_id, n),
   CHECK (worker_id IS NOT NULL OR (provider_id IS NOT NULL AND phase IN ('offered', 'ended'))),
-  CHECK ((activation = 'required') = (offer_id IS NOT NULL AND workspace_key IS NOT NULL)),  -- N7
-  CHECK ((activation = 'required') = (kind IN ('remote', 'embedded'))),  -- M1-A r1
-  CHECK (held = 0 OR (phase = 'ended' AND (outcome IS 'lost' OR outcome IS 'superseded')))  -- V8; M3 widened it (r2-call1)
+  CHECK ((activation = 'required') = (offer_id IS NOT NULL AND workspace_key IS NOT NULL)),
+  CHECK ((activation = 'required') = (kind IN ('remote', 'embedded'))),
+  CHECK (held = 0 OR (phase = 'ended' AND (outcome IS 'lost' OR outcome IS 'superseded')))  -- M3 widened it
 );
 -- One active attempt per run; with exec_runs_role, one per role instance.
 CREATE UNIQUE INDEX IF NOT EXISTS exec_attempts_active ON exec_attempts(run_id) WHERE phase <> 'ended';
 -- One writer per mutable workspace. Folders are shared on purpose. A held
--- (marked lost, V8) attempt keeps its lock until stop or absence proof.
+-- (marked lost) attempt keeps its lock until stop or absence proof.
 CREATE UNIQUE INDEX IF NOT EXISTS exec_attempts_writer ON exec_attempts(workspace_key) WHERE (phase <> 'ended' OR held = 1) AND workspace_key NOT LIKE 'folder:%';
 CREATE INDEX IF NOT EXISTS exec_attempts_worker ON exec_attempts(worker_id, phase);
 
--- R5-1 (M1-F): each attempt mark_lost ended (A28) while its run was at
--- desired = cancel. The cancel stands for its pane (V13a), whatever the run
+-- Each attempt mark_lost ended (A28) while its run was at desired =
+-- cancel. The cancel stands for its pane, whatever the run
 -- does next (a retry): it's closed when it turns up by its name.
 CREATE TABLE IF NOT EXISTS exec_canceled_lost (
   run_id TEXT NOT NULL,
@@ -204,13 +203,13 @@ CREATE TABLE IF NOT EXISTS exec_bindings (
   block TEXT,
   label TEXT NOT NULL,
   agent_session TEXT,
-  activation TEXT NOT NULL CHECK (activation IN ('required', 'not_required')),  -- the attempt's (N7)
+  activation TEXT NOT NULL CHECK (activation IN ('required', 'not_required')),  -- the attempt's
   correlation TEXT UNIQUE,                 -- dispatched attempts only
   state TEXT NOT NULL,                     -- pending | live | stale | released
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY (run_id, n) REFERENCES exec_attempts(run_id, n),
-  CHECK ((activation = 'required') = (correlation IS NOT NULL))  -- N7
+  CHECK ((activation = 'required') = (correlation IS NOT NULL))
 );
 -- At most one active binding per attempt, and one per pane.
 CREATE UNIQUE INDEX IF NOT EXISTS exec_bindings_attempt ON exec_bindings(run_id, n) WHERE state <> 'released';
@@ -259,7 +258,7 @@ CREATE TABLE IF NOT EXISTS exec_events (   -- every event taken or refused: dedu
   digest TEXT NOT NULL,
   bytes TEXT NOT NULL,                     -- exact; M3 compaction may keep only digest
   disposition TEXT NOT NULL,               -- admitted | late | refused | conflict
-  reason TEXT,                             -- V7: a ReasonCode. Refused: no_edge or ambiguous_edge (step()'s), or the failed check's; conflict: stream_conflict
+  reason TEXT,                             -- a ReasonCode. Refused: no_edge or ambiguous_edge (step()'s), or the failed check's; conflict: stream_conflict
   entry TEXT,                              -- the record entry it produced
   received_at TEXT NOT NULL,
   PRIMARY KEY (principal, stream, seq)
@@ -320,9 +319,9 @@ CREATE TABLE IF NOT EXISTS exec_audit (    -- owner actions on workers, provider
   reason TEXT
 );
 
--- V2: record entries a committed edge names that this hub can't sign now,
+-- Record entries a committed edge names that this hub can't sign now,
 -- because the docket's pen is away. Drained in `seq` order once the docket
--- is writable here again (§5.4 #6). Never dropped.
+-- is writable here again. Never dropped.
 CREATE TABLE IF NOT EXISTS exec_record_outbox (
   seq INTEGER PRIMARY KEY,                 -- the order they're drained in
   docket TEXT NOT NULL,
@@ -338,7 +337,7 @@ CREATE INDEX IF NOT EXISTS exec_record_outbox_docket ON exec_record_outbox(docke
 COMMIT;
 ";
 
-/// The columns M3 adds to §5.2's tables (§18.12, §19.5, §21.6), in the order
+/// The columns M3 adds to the control plane's tables, in the order
 /// a store gets them. `migrate_m3` adds each one a table doesn't have yet,
 /// with `ALTER TABLE … ADD COLUMN`, so a new store and an upgraded one end
 /// with the same statement for every table.
@@ -350,29 +349,29 @@ pub const M3_COLUMNS: &[(&str, &str)] = &[
     ("exec_runs", "queued_at TEXT"),
     ("exec_runs", "origin_worker TEXT"),
     ("exec_runs", "queue_stage TEXT"),
-    // exec_workers: a revision raised only by §21.7's column trigger; the
-    // observation a client shows; the negotiated minor (§28.1).
+    // exec_workers: a revision raised only by the change feed's column trigger;
+    // the observation a client shows; the negotiated protocol minor.
     ("exec_workers", "revision INTEGER NOT NULL DEFAULT 1"),
     ("exec_workers", "obs_quality TEXT NOT NULL DEFAULT 'unknown'"),
     ("exec_workers", "minor INTEGER NOT NULL DEFAULT 0"),
-    // The enrollment that reserved an attempt; `enrollment` follows a rotation (M3r1-S10b).
+    // The enrollment that reserved an attempt; `enrollment` follows a rotation.
     ("exec_attempts", "first_enrollment INTEGER"),
-    // The worker a rotation invite names (§19.4).
+    // The worker a rotation invite names.
     ("exec_invites", "rotates TEXT"),
     ("exec_providers", "revision INTEGER NOT NULL DEFAULT 1"),
-    // Events at or below it were dropped (§21.6).
+    // Events at or below it were dropped.
     ("exec_cursors", "floor INTEGER NOT NULL DEFAULT 0"),
-    // r1-N1/S3: delivery text (or serialized answer metadata) and Line 3 note state, kept transactionally.
+    // Delivery text (or serialized answer metadata) and Line 3 note state, kept transactionally.
     ("exec_deliveries", "text TEXT"),
     ("exec_deliveries", "noted TEXT"),
 ];
 
-/// M3's tables and indexes (§18.12, §19.5, §21.7), each made only if it
+/// M3's tables and indexes, each made only if it
 /// isn't there.
 pub const M3_TABLES: &str = r"
 CREATE INDEX IF NOT EXISTS exec_runs_queue ON exec_runs(status, desired, queue_seq);
 
-CREATE TABLE IF NOT EXISTS exec_worker_keys (  -- every key a worker has held, by enrollment (M3r1-B2)
+CREATE TABLE IF NOT EXISTS exec_worker_keys (  -- every key a worker has held, by enrollment
   worker_id TEXT NOT NULL REFERENCES exec_workers(worker_id),
   enrollment INTEGER NOT NULL,
   key TEXT NOT NULL,                       -- ed25519:<hex>
@@ -380,23 +379,23 @@ CREATE TABLE IF NOT EXISTS exec_worker_keys (  -- every key a worker has held, b
   PRIMARY KEY (worker_id, enrollment)
 );
 
--- Charged sums by class, for the recheck (§18.1) and the snapshot.
+-- Charged sums by class, for the recheck and the snapshot.
 CREATE INDEX IF NOT EXISTS exec_allocations_class ON exec_allocations(class, state);
 
-CREATE TABLE IF NOT EXISTS exec_pools (    -- host pools (§19.1); provider pools are in exec_providers.pools
+CREATE TABLE IF NOT EXISTS exec_pools (    -- host pools; provider pools are in exec_providers.pools
   name TEXT PRIMARY KEY,                   -- ^[a-z0-9][a-z0-9-]{0,31}$
   description TEXT,
   projects TEXT NOT NULL DEFAULT '[]',     -- JSON repo patterns; [] = any
   roles TEXT NOT NULL DEFAULT '[]',        -- JSON RoleKinds; [] = any
-  generation INTEGER NOT NULL,             -- meta `exec.pool_gen` + 1 at each create (M3r1 notes)
-  revision INTEGER NOT NULL DEFAULT 1,     -- +1 on every change, by §21.7's trigger
+  generation INTEGER NOT NULL,             -- meta `exec.pool_gen` + 1 at each create
+  revision INTEGER NOT NULL DEFAULT 1,     -- +1 on every change, by the change feed's trigger
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS exec_invites_rotate ON exec_invites(rotates) WHERE rotates IS NOT NULL AND used_at IS NULL;
 
-CREATE TABLE IF NOT EXISTS exec_changes (  -- the change feed's rows (§21.7)
+CREATE TABLE IF NOT EXISTS exec_changes (  -- the change feed's rows
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   subject TEXT NOT NULL,                   -- run:<id> | worker:<id> | provider:<id> | pool:<name> | docket:<D-n> | effect:<id> | lineage:<name>
   revision INTEGER NOT NULL,               -- the subject's revision when the row was written (display only)
@@ -407,7 +406,7 @@ CREATE TABLE IF NOT EXISTS exec_changes (  -- the change feed's rows (§21.7)
 CREATE INDEX IF NOT EXISTS exec_changes_subject ON exec_changes(subject, seq);
 ";
 
-/// What M3's rows need from rows older than M3 (§18.12), each only where
+/// What M3's rows need from rows older than M3, each only where
 /// it isn't set: a second open changes nothing.
 const M3_BACKFILL: &str = r"
 UPDATE exec_runs SET project = CASE json_extract(spec, '$.workspace.kind')
@@ -421,13 +420,13 @@ UPDATE exec_attempts SET first_enrollment = enrollment WHERE first_enrollment IS
 ";
 
 /// Every run that hasn't ended takes its place in the queue by rowid, at
-/// the upgrade only (review r1, item 3): a run placing then that R4 later
+/// the upgrade only: a run placing then that R4 later
 /// requeues keeps its place before every run made since. Never on a later
 /// open, so a place is never given twice; a run an older build makes after
 /// the upgrade takes the next place when it's queued (`put_run_moved`).
 const M3_QUEUE_BACKFILL: &str = "UPDATE exec_runs SET queue_seq = rowid, queued_at = COALESCE(queue_since, updated_at) WHERE queue_seq IS NULL AND status <> 'ended'";
 
-/// The change feed's triggers (§21.7, M3r1-B1, r2-N3): no writer has to
+/// The change feed's triggers: no writer has to
 /// remember a change row. Run rows come from the run row and every row
 /// below it that its object shows, and never touch `exec_runs.revision`,
 /// so `put_run_moved`'s compare holds. Workers, providers and pools get
@@ -438,7 +437,7 @@ const M3_QUEUE_BACKFILL: &str = "UPDATE exec_runs SET queue_seq = rowid, queued_
 /// or an allocation writes is a removal once the worker is revoked, as the
 /// worker's own is. A worker's rename reaches what shows its label: its
 /// pools' `members` and the runs whose live or held attempts it holds
-/// (`worker_label`, review r1 item 5). A grant that isn't JSON names no pool: it never stops
+/// (`worker_label`). A grant that isn't JSON names no pool: it never stops
 /// a write to its worker. `exec_results`' trigger is M4's, with its table.
 pub const M3_TRIGGERS: &str = r"
 CREATE TRIGGER IF NOT EXISTS exec_changes_run_new AFTER INSERT ON exec_runs BEGIN
@@ -562,20 +561,20 @@ pub fn m3_triggers() -> Vec<(&'static str, &'static str)> {
     out
 }
 
-/// Meta keys M3 adds: the next run's place in the queue (§18.12), when this
-/// store took M3 (§18.5's replays), the feed's epoch (§21.5), the flag a
-/// bulk import holds (§21.7), and this store's instance (§21.5, M3r1-S14).
+/// Meta keys M3 adds: the next run's place in the queue, when this store
+/// took M3 (for replays), the feed's epoch, the flag a bulk import holds,
+/// and this store's instance.
 pub const META_QUEUE_SEQ: &str = "exec.queue_seq";
 pub const META_M3_AT: &str = "exec.m3_at";
 pub const META_CHANGES_EPOCH: &str = "exec.changes_epoch";
 pub const META_CHANGES_BULK: &str = "exec.changes_bulk";
 pub const META_STORE_INSTANCE: &str = "exec.store_instance";
 
-/// The CHECK on `exec_attempts` a store has once V8 widened it (r2-call1).
+/// The CHECK on `exec_attempts` a store has once M3 widened it to hold superseded attempts.
 const V8_WIDENED: &str = "outcome IS 'superseded'";
 
-/// M3's storage (§18.12, §19.5, §21.5–§21.7), called by `store::migrate`
-/// right after §5.2's schema: in one transaction, V8's widened CHECK (a
+/// M3's storage, called by `store::migrate` right after the control
+/// plane's schema: in one transaction, the widened `held` CHECK (a
 /// rebuild of `exec_attempts` by SQLite's twelve steps, with foreign keys
 /// off), every M3 column, table and index, the backfills, the meta keys,
 /// then the triggers. Run again, it changes nothing. Older builds ignore
@@ -642,40 +641,40 @@ pub fn migrate_m3(c: &Connection, now: &str) -> Result<()> {
     if rebuild && fk {
         c.execute_batch("PRAGMA foreign_keys = ON")?;
     }
-    out.context("M3's tables (docs/fleet-v2.md §18.12)")
+    out.context("migrating the fleet's placement tables")
 }
 
-// ---- M4's tables, columns, triggers and engine backfill (§25.7, §26.10, §21.7) ----
+// ---- M4's tables, columns, triggers and engine backfill -----------------------------
 
-/// Columns M4 adds to §5.2's tables (§26.10, M4r1-S15, r2-N4, V19).
+/// Columns M4 adds to the control plane's tables.
 pub const M4_COLUMNS: &[(&str, &str)] = &[
-    // A controller's `finish` (§26.2, M4r1-S15).
+    // A controller's `finish`.
     ("exec_runs", "finish_requested_at TEXT"),
-    // The lineage's sequence when this writer attempt took A5; NULL for every other attempt (r2-N4).
+    // The lineage's sequence when this writer attempt took A5; NULL for every other attempt.
     ("exec_attempts", "lineage_seq INTEGER"),
-    // V19: the worker's last negotiated feature set, JSON array of strings.
+    // The worker's last negotiated feature set, JSON array of strings.
     ("exec_workers", "features TEXT"),
-    // V19: set when Register rewrites a pending row in place as a no-op ReleaseOffer.
+    // Set when Register rewrites a pending row in place as a no-op ReleaseOffer.
     ("exec_outbox", "superseded TEXT"),
-    // V19: original WireCommand JSON before Register rewrote `body`, for producers to re-queue.
+    // The original WireCommand JSON before Register rewrote `body`, for producers to re-queue.
     ("exec_outbox", "superseded_body TEXT"),
-    // r1-S4: when absence proof completed; present in M4_TABLES for fresh stores,
+    // When absence proof completed; present in M4_TABLES for fresh stores,
     // listed here so a store migrated by an earlier build of this branch gains it too.
     ("exec_effects", "absence_proved_at TEXT"),
 ];
 
-/// M4's tables and indexes (§25.7, §26.10), each made only if it isn't there.
+/// M4's tables and indexes, each made only if it isn't there.
 /// Note: `exec_effects`'s confirmed CHECK uses `reason IS 'resolved'` so a NULL
 /// `receipt` with a NULL `reason` is refused in SQLite rather than passing as NULL.
 pub const M4_TABLES: &str = r"
 CREATE TABLE IF NOT EXISTS exec_effects (
   effect_id TEXT PRIMARY KEY,
-  op_key TEXT NOT NULL UNIQUE,             -- ends in :v<n> (M4r1-B6)
+  op_key TEXT NOT NULL UNIQUE,             -- ends in :v<n>
   controller TEXT NOT NULL,                -- review | build | owner
   kind TEXT NOT NULL,                      -- EffectKind
   docket TEXT NOT NULL,
   run_id TEXT,                             -- the run whose result it publishes, if any
-  repo TEXT NOT NULL,                      -- `owner/name`, lower-cased (M4r1-S19)
+  repo TEXT NOT NULL,                      -- `owner/name`, lower-cased
   target TEXT NOT NULL,                    -- display, as EffectView.target
   payload TEXT NOT NULL,                   -- the payload blob's digest (in `blobs`)
   basis TEXT,                              -- Basis, JSON; set by E2
@@ -685,12 +684,12 @@ CREATE TABLE IF NOT EXISTS exec_effects (
   receipt TEXT,                            -- ProviderReceipt, JSON
   reason TEXT,                             -- a ReasonCode
   detail TEXT,                             -- the provider's words, display-safe; or the owner's text on E12
-  resolved_by TEXT,                        -- E12 (M4r1-S17)
-  absent_at TEXT,                          -- the first Absent read counted toward two (M4r1-B2)
-  absence_proved_at TEXT,                  -- when absence proof completed; cleared at E10 (r1-S4)
+  resolved_by TEXT,                        -- who resolved it at E12
+  absent_at TEXT,                          -- the first Absent read counted toward two
+  absence_proved_at TEXT,                  -- when absence proof completed; cleared at E10
   parent TEXT REFERENCES exec_effects(effect_id),
   next_at TEXT,                            -- the next lookup or deferred send
-  handled_at TEXT,                         -- its controller's hook ran (M4r1-S1)
+  handled_at TEXT,                         -- its controller's hook ran
   revision INTEGER NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -703,17 +702,17 @@ CREATE INDEX IF NOT EXISTS exec_effects_docket ON exec_effects(docket, created_a
 CREATE INDEX IF NOT EXISTS exec_effects_unhandled ON exec_effects(state) WHERE handled_at IS NULL AND state IN ('confirmed','failed','invalidated','denied');
 CREATE UNIQUE INDEX IF NOT EXISTS exec_effects_sending ON exec_effects(repo) WHERE state = 'sending';
 
-CREATE TABLE IF NOT EXISTS exec_lineages (   -- one writable workspace lineage per Build (§26.5)
+CREATE TABLE IF NOT EXISTS exec_lineages (   -- one writable workspace lineage per Build
   lineage TEXT PRIMARY KEY,                -- build:<docket>
   repo TEXT NOT NULL,
   docket TEXT NOT NULL,
   worker_id TEXT REFERENCES exec_workers(worker_id),  -- its home; NULL while it moves or before its first attempt
-  prev_worker TEXT,                        -- the home it's moving away from, never the restore's (M4r1-S4)
+  prev_worker TEXT,                        -- the home it's moving away from, never the restore's
   generation INTEGER NOT NULL DEFAULT 1,   -- +1 each time it moves
-  checkpoint TEXT,                         -- the verified checkpoint a move restores: the last writer's (M4r1-B5)
-  last_writer_run TEXT,                    -- the attempt that last became its writer (A11, A23a) (M4r1-B5)
+  checkpoint TEXT,                         -- the verified checkpoint a move restores: the last writer's
+  last_writer_run TEXT,                    -- the attempt that last became its writer (A11, A23a)
   last_writer_n INTEGER,
-  writer_seq INTEGER NOT NULL DEFAULT 0,   -- raised at A5 of each writer attempt (r2-N4)
+  writer_seq INTEGER NOT NULL DEFAULT 0,   -- raised at A5 of each writer attempt
   state TEXT NOT NULL CHECK (state IN ('live', 'moving', 'parked', 'ended')),
   reason TEXT,
   revision INTEGER NOT NULL DEFAULT 1,
@@ -730,14 +729,14 @@ CREATE TABLE IF NOT EXISTS exec_checkpoints (
   worker_id TEXT NOT NULL,
   tip TEXT NOT NULL,
   tree TEXT NOT NULL,
-  files TEXT,                              -- the tar's digest (M4r1-S2)
+  files TEXT,                              -- the tar's digest
   state TEXT NOT NULL CHECK (state IN ('pending', 'verified', 'refused')),
   reason TEXT,
   at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS exec_checkpoints_lineage ON exec_checkpoints(lineage, generation, at);
 
-CREATE TABLE IF NOT EXISTS exec_results (    -- what a role handed back (§26.6)
+CREATE TABLE IF NOT EXISTS exec_results (    -- what a role handed back
   run_id TEXT NOT NULL,
   n INTEGER NOT NULL,
   name TEXT NOT NULL,
@@ -751,8 +750,8 @@ CREATE TABLE IF NOT EXISTS exec_results (    -- what a role handed back (§26.6)
 );
 ";
 
-/// M4's change-feed triggers (§21.7, §25.7, §26.10, r2-N3): `effect:` and
-/// `lineage:` subjects (writers raise `revision`, §21.1 r2 notes), `exec_results`
+/// M4's change-feed triggers: `effect:` and `lineage:` subjects (writers
+/// raise `revision`), `exec_results`
 /// writing a `run:` row without touching `exec_runs.revision`, and a worker
 /// rename reaching its active lineages' `label`.
 pub const M4_TRIGGERS: &str = r"
@@ -806,13 +805,13 @@ fn triggers_in(sql: &'static str) -> Vec<(&'static str, &'static str)> {
 /// Meta key recorded the first time a store runs `migrate_m4`.
 pub const META_M4_AT: &str = "exec.m4_at";
 
-/// Engine values stored in `review_prs.body` and `build_tasks.body` (§25.1, M4r1-S11).
+/// Engine values stored in `review_prs.body` and `build_tasks.body`.
 pub const ENGINE_LEGACY: &str = "legacy";
 pub const ENGINE_V2: &str = "v2";
 
-/// §25.1 (r1): resolve a stored `engine` field. An explicit value wins; a
+/// Resolve a stored `engine` field. An explicit value wins; a
 /// missing `engine` is `"v2"`, except `"legacy"` on a hub whose spawn runtime
-/// is Herdr (D8).
+/// is Herdr.
 pub fn effective_engine(stored: Option<&str>, herdr_spawn: bool) -> &'static str {
     match stored {
         Some(ENGINE_LEGACY) => ENGINE_LEGACY,
@@ -822,7 +821,7 @@ pub fn effective_engine(stored: Option<&str>, herdr_spawn: bool) -> &'static str
     }
 }
 
-/// §25.1 (M4r1-S11): mark every tracked PR and Build in flight without an
+/// Mark every tracked PR and Build in flight without an
 /// `engine` field as `"legacy"`. Finished PRs (`merged`, `closed`, `cleaned`)
 /// and Builds (`merged`, `closed`, `discarded`), rows that already carry
 /// `engine`, and malformed JSON rows are left untouched. Returns `(prs_marked,
@@ -847,7 +846,7 @@ pub fn mark_in_flight_legacy(c: &Connection) -> Result<(usize, usize)> {
     Ok((prs, builds))
 }
 
-/// M4's storage (§25.7, §26.10, §21.7, M4r1-S11), called by `store::migrate`
+/// M4's storage, called by `store::migrate`
 /// right after M3's migration and compaction's index: in one transaction,
 /// adds M4's columns, tables and indexes, marks in-flight PRs and Builds as
 /// `legacy` at the upgrade, records `exec.m4_at`, and creates M4's feed
@@ -967,9 +966,9 @@ pub fn migrate_m5(c: &Connection, now: &str) -> Result<()> {
 }
 
 /// SQLite can't change a CHECK in place: `exec_attempts` is made again
-/// with §5.2's statement (the widened CHECK) and the columns migrations add
+/// with `SCHEMA`'s statement (the widened CHECK) and the columns migrations add
 /// to it (`M3_COLUMNS`), its rows copied across with their rowids, and
-/// §5.2's indexes on it made again. No `ALTER TABLE … RENAME`, which would
+/// `SCHEMA`'s indexes on it made again. No `ALTER TABLE … RENAME`, which would
 /// quote the table's name in its statement: an upgraded store keeps the
 /// very statement a new one has. A column the old table has that neither
 /// names (a development build's) fails the rebuild, and so the upgrade,
@@ -977,7 +976,7 @@ pub fn migrate_m5(c: &Connection, now: &str) -> Result<()> {
 /// lists its table's statement and migration columns the same way.
 fn rebuild_attempts(c: &Connection) -> Result<()> {
     let statement = |head: &str| -> Result<String> {
-        SCHEMA.split(";\n").find(|st| st.lines().any(|l| l.trim_start().starts_with(head))).map(str::to_string).ok_or_else(|| anyhow!("§5.2 has no {head}"))
+        SCHEMA.split(";\n").find(|st| st.lines().any(|l| l.trim_start().starts_with(head))).map(str::to_string).ok_or_else(|| anyhow!("the schema has no {head}"))
     };
     let columns = |table: &str| -> Result<Vec<String>> {
         let mut st = c.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?;
@@ -1002,13 +1001,13 @@ fn rebuild_attempts(c: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// A new feed epoch: 16 random hex digits (§21.5).
+/// A new feed epoch: 16 random hex digits.
 pub fn new_epoch() -> String {
     crate::record::hex::encode(&crate::record::keys::random32()[..8])
 }
 
-/// The file beside a store that keeps a copy of its instance (§21.5,
-/// M3r1-S14): `<WH_STATE>/store-instance` beside `wheelhouse.db`.
+/// The file beside a store that keeps a copy of its instance:
+/// `<WH_STATE>/store-instance` beside `wheelhouse.db`.
 pub const STORE_INSTANCE_FILE: &str = "store-instance";
 
 /// What the store-instance check found at open.
@@ -1023,15 +1022,15 @@ pub enum Instance {
     Rotated { epoch: String, authority: u64 },
 }
 
-/// §21.5's store-instance check, at every open: a database copied from a
+/// The store-instance check, at every open: a database copied from a
 /// backup brings an `exec.store_instance` that doesn't match the file
 /// beside it (or there's no file), and a store older than M3 copied where
 /// an M3 store was has none while the file is there; either way every
 /// client's cursor is made stale (a new `exec.changes_epoch`, 410 for each)
-/// and `exec.authority` rises (WH-FLEET §13), before anything is served.
+/// and `exec.authority` rises, before anything is served.
 /// A whole folder restored with its file (Time Machine, `cp -R` of
 /// `WH_STATE`) can't be told from a restart: `wh store restore` is the
-/// supported path, and `wh store rotate` (M3-F) follows a folder restore.
+/// supported path, and `wh store rotate` follows a folder restore.
 pub fn check_instance(c: &Connection, file: &std::path::Path) -> Result<Instance> {
     let had: Option<String> = c.query_row("SELECT v FROM meta WHERE k = ?1", [META_STORE_INSTANCE], |r| r.get(0)).optional()?;
     let beside = match std::fs::read_to_string(file) {
@@ -1041,7 +1040,7 @@ pub fn check_instance(c: &Connection, file: &std::path::Path) -> Result<Instance
     };
     match (had, beside) {
         // A store older than M3 where an M3 store's file is: a restore of
-        // an older backup over it (review r1, item 6).
+        // an older backup over it.
         (None, Some(_)) => rotate_instance(c, file),
         (None, None) => {
             let made = new_instance();
@@ -1054,7 +1053,7 @@ pub fn check_instance(c: &Connection, file: &std::path::Path) -> Result<Instance
     }
 }
 
-/// A restored store's rotation (§21.5): a new feed epoch and a new store
+/// A restored store's rotation: a new feed epoch and a new store
 /// instance, in the store and the file beside it, and `exec.authority`
 /// raised by one, in one transaction. `Store::restore_from` and the check
 /// at open both use it.
@@ -1106,7 +1105,7 @@ pub fn write_instance(file: &std::path::Path, v: &str) -> Result<()> {
     Ok(())
 }
 
-/// Meta keys (§5.1): this control plane's ID, made once; its authority
+/// Meta keys: this control plane's ID, made once; its authority
 /// generation; and its embedded worker.
 pub const META_CONTROL: &str = "exec.control_id";
 pub const META_AUTHORITY: &str = "exec.authority";
@@ -1114,7 +1113,7 @@ pub const META_AUTHORITY_AT: &str = "exec.authority_at";
 pub const META_AUTHORITY_EFFECTS_HWM: &str = "exec.authority_effects_hwm";
 pub const META_EMBEDDED: &str = "exec.embedded_worker";
 
-/// A new 128-bit ID: 32 lowercase hex on the wire (§2.1).
+/// A new 128-bit ID: 32 lowercase hex on the wire.
 pub fn new_id() -> Id128 {
     #[cfg(test)]
     if let Some(id) = NEXT_IDS.with(|q| q.borrow_mut().pop_front()) {
@@ -1144,7 +1143,7 @@ fn parse_opt<T: DeserializeOwned>(s: Option<String>) -> Result<Option<T>> {
 }
 
 /// An M3 column's word this build may not know (a newer build's, read
-/// after a rollback): none, said once per word, never an error (review r1).
+/// after a rollback): none, said once per word, never an error.
 fn lenient<T: DeserializeOwned>(column: &str, s: Option<String>) -> Option<T> {
     static SAID: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(None);
     let word = s?;
@@ -1261,17 +1260,17 @@ pub fn sandbox_worker_by(c: &Connection, p: crate::execution::ids::ProviderId, s
     row.map(|(w, kind, label, key, enrollment, state)| Ok(WorkerRow { worker_id: id(&w, WorkerId)?, kind, label, key, enrollment, state })).transpose()
 }
 
-/// The embedded worker (§8.2), once the control plane has enrolled it.
+/// The embedded worker, once the control plane has enrolled it.
 pub fn embedded_worker(c: &Connection) -> Result<Option<WorkerId>> {
     let v: Option<String> = c.query_row("SELECT v FROM meta WHERE k = ?1", [META_EMBEDDED], |r| r.get(0)).optional()?;
     v.map(|v| id(&v, WorkerId)).transpose()
 }
 
-/// One-shot migration marker recording that pre-M4-E embedded worker grants
+/// One-shot migration marker recording that pre-M4 embedded worker grants
 /// lacking `projects` have been upgraded once without re-widening later owner edits.
 const META_EMBEDDED_PROJECTS_MIGRATED: &str = "exec.embedded_projects_migrated";
 
-/// The control plane enrolls its own embedded worker (§8.2): an
+/// The control plane enrolls its own embedded worker: an
 /// `exec_workers` row, `kind: embedded`, the owner's trust and every role,
 /// and `exec.embedded_worker` naming it. Again with the same worker: its
 /// label and key are kept up to date. A worker ID other than the one named
@@ -1345,23 +1344,23 @@ pub struct RunRow {
     pub holds_role: bool,
     pub created_at: String,
     pub updated_at: String,
-    /// M3 (§18.12): who it competes with for its turn (`ProjectKey`), set at
+    /// M3: who it competes with for its turn (`ProjectKey`), set at
     /// accept and kept; none on a run older than M3 whose spec named none.
     pub project: Option<String>,
     /// M3: the spec's priority, for queries.
     pub priority: Option<Priority>,
-    /// M3: its place in the queue, set each time R1 or R5 queues it (R4 keeps it, §27.2).
+    /// M3: its place in the queue, set each time R1 or R5 queues it (R4 keeps it).
     pub queue_seq: Option<u64>,
-    /// M3: set with `queue_seq`; aging counts from it (§18.6).
+    /// M3: set with `queue_seq`; aging counts from it.
     pub queued_at: Option<String>,
-    /// M3: the submitting endpoint's worker, for `auto` (§18.4).
+    /// M3: the submitting endpoint's worker, for `auto`.
     pub origin_worker: Option<WorkerId>,
-    /// M4 (§26.2, M4r1-S15): when a controller asked to finish the run.
+    /// M4: when a controller asked to finish the run.
     pub finish_requested_at: Option<String>,
 }
 
 impl RunRow {
-    /// `D-12/r2` (§2.1): for people only.
+    /// `D-12/r2`: for people only.
     pub fn alias(&self) -> String {
         format!("{}/r{}", self.docket, self.ordinal)
     }
@@ -1381,12 +1380,12 @@ impl RunRow {
         self.spec().map(|s| s.role).unwrap_or(RoleSpec { kind: self.role_kind, instance: self.role_instance.clone(), label: None, round: None })
     }
 
-    /// What `GET /api/v1/runs/{run}` and the accept answer show (§3.3).
+    /// What `GET /api/v1/runs/{run}` and the accept answer show.
     pub fn state(&self, attempts: Vec<AttemptState>) -> RunState {
         self.state_with(attempts, Vec::new())
     }
 
-    /// [`Self::state`] with the run's admitted results (§26.6, §28.2).
+    /// [`Self::state`] with the run's admitted results.
     pub fn state_with(&self, attempts: Vec<AttemptState>, results: Vec<ResultView>) -> RunState {
         RunState {
             run: self.run_id,
@@ -1417,11 +1416,11 @@ pub struct Queue {
     pub code: ReasonCode,
     pub text: String,
     pub since: String,
-    /// The stored reason's stage (§18.10), `exec_runs.queue_stage` (M3, r2-A2).
+    /// The stored reason's stage, `exec_runs.queue_stage` (M3).
     pub stage: Option<crate::execution::placement::Stage>,
 }
 
-/// The effective policy `exec_runs.policy` keeps (§7.1): what the
+/// The effective policy `exec_runs.policy` keeps: what the
 /// dispatcher derived for the run and the control plane needs again at
 /// admission. Fields it doesn't know are kept, for the dispatcher's own.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1563,7 +1562,7 @@ pub fn run(c: &Connection, run: RunId) -> Result<Option<RunRow>> {
 }
 
 /// A docket's runs, by ordinal.
-/// V12: whether a run on `docket` other than `except` hasn't ended
+/// Whether a run on `docket` other than `except` hasn't ended
 /// (Unknown, Quarantined and Stopping count as live): the docket isn't
 /// closed by an automatic close then.
 pub fn live_runs_on(c: &Connection, docket: &str, except: Option<RunId>) -> Result<bool> {
@@ -1596,16 +1595,16 @@ pub struct NewRun<'a> {
     pub made_docket: bool,
     pub parent_run: Option<RunId>,
     pub at: &'a str,
-    /// M3: its `ProjectKey` (§18.2), as normalization decided it; none takes
+    /// M3: its `ProjectKey`, as normalization decided it; none takes
     /// [`project_of`] the spec.
     pub project: Option<&'a str>,
-    /// M3: the submitting endpoint's worker (§18.4), if one submitted it.
+    /// M3: the submitting endpoint's worker, if one submitted it.
     pub origin_worker: Option<WorkerId>,
 }
 
-/// A spec's project by its workspace alone (§18.12's backfill): `repo:<owner/name>`
+/// A spec's project by its workspace alone (M3's backfill): `repo:<owner/name>`
 /// for Git, `folder:<path>` for a folder. Normalization maps a folder inside
-/// a configured repo to its repo (§18.2, M3-B); this is the rule without it.
+/// a configured repo to its repo; this is the rule without it.
 pub fn project_of(spec: &RunSpec) -> String {
     match &spec.workspace {
         crate::execution::spec::WorkspaceSpec::Git { repo, .. } => format!("repo:{repo}"),
@@ -1613,7 +1612,7 @@ pub fn project_of(spec: &RunSpec) -> String {
     }
 }
 
-/// The next place in the queue (`exec.queue_seq` + 1, §18.12): R1 and R5 take one.
+/// The next place in the queue (`exec.queue_seq` + 1): R1 and R5 take one.
 pub fn next_queue_seq(c: &Connection) -> Result<u64> {
     let had: Option<String> = c.query_row("SELECT v FROM meta WHERE k = ?1", [META_QUEUE_SEQ], |r| r.get(0)).optional()?;
     let n = had.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 1;
@@ -1622,7 +1621,7 @@ pub fn next_queue_seq(c: &Connection) -> Result<u64> {
 }
 
 /// Insert a run (R1) and give it the docket's next ordinal: its alias's `rn`.
-/// It enters the queue last: the next `queue_seq`, queued now (§18.12).
+/// It enters the queue last: the next `queue_seq`, queued now.
 pub fn insert_run(c: &Connection, n: &NewRun<'_>) -> Result<u32> {
     let ordinal: u32 = c.query_row("SELECT COALESCE(MAX(ordinal), 0) + 1 FROM exec_runs WHERE docket = ?1", [n.docket], |r| r.get(0))?;
     let project = n.project.map_or_else(|| project_of(n.spec), str::to_string);
@@ -1654,7 +1653,7 @@ pub fn insert_run(c: &Connection, n: &NewRun<'_>) -> Result<u32> {
     Ok(ordinal)
 }
 
-/// Write a run's changed columns back, a revision on (§3.1: +1 per
+/// Write a run's changed columns back, a revision on (+1 per
 /// committed change), unless nothing changed.
 pub fn put_run(c: &Connection, was: &RunRow, now: &RunRow, at: &str) -> Result<RunRow> {
     put_run_moved(c, was, now, at, false)
@@ -1671,7 +1670,7 @@ pub fn put_run_moved(c: &Connection, was: &RunRow, now: &RunRow, at: &str, moved
     next.revision = was.revision + 1;
     next.updated_at = at.to_string();
     // A run queued with no place (one an older build made after the
-    // upgrade) takes the next one (review r1, item 3).
+    // upgrade) takes the next one.
     if next.status == RunStatus::Queued && next.queue_seq.is_none() {
         next.queue_seq = Some(next_queue_seq(c)?);
         next.queued_at = Some(at.to_string());
@@ -1735,12 +1734,12 @@ pub struct AttemptRow {
     pub created_at: String,
     pub updated_at: String,
     /// Its worker's enrollment: the one that reserved it, moved forward by a
-    /// rotation (§19.4). Not written by `put_attempt`.
+    /// rotation. Not written by `put_attempt`.
     pub enrollment: Option<u32>,
-    /// M3: the enrollment that reserved it (§18.12, M3r1-B2): a receipt's
+    /// M3: the enrollment that reserved it: a receipt's
     /// enrollment is at least this.
     pub first_enrollment: Option<u32>,
-    /// M4 (§26.5, r2-N4): the lineage's `writer_seq` when this writer attempt
+    /// M4: the lineage's `writer_seq` when this writer attempt
     /// took A5; none for every other attempt.
     pub lineage_seq: Option<u64>,
 }
@@ -1886,7 +1885,7 @@ pub struct NewAttempt<'a> {
     pub at: &'a str,
 }
 
-/// Its enrollment is its worker's now, and so is its first (M3r1-B2).
+/// Its enrollment is its worker's now, and so is its first.
 pub fn insert_attempt(c: &Connection, a: &NewAttempt<'_>) -> Result<()> {
     c.execute(
         "INSERT INTO exec_attempts (run_id, n, worker_id, enrollment, first_enrollment, phase, revision, activation, kind, offer_id, workspace_key, placement, created_at, updated_at)
@@ -1965,7 +1964,7 @@ impl BindingRow {
         AttemptRef { run: self.run_id, n: self.n }
     }
 
-    /// The §3.7 binding, once its pane is known.
+    /// The attempt's binding, once its pane is known.
     pub fn binding(&self) -> Option<Binding> {
         Some(Binding {
             binding: self.binding_id,
@@ -2044,7 +2043,7 @@ pub fn binding_of(c: &Connection, a: AttemptRef) -> Result<Option<BindingRow>> {
 }
 
 /// The binding a pane has, if one isn't released (`agents::hook` asks
-/// this first, §7.3). Rex block IDs are the record's `block`.
+/// this first). Rex block IDs are the record's `block`.
 pub fn binding_by_block(c: &Connection, block: &str) -> Result<Option<BindingRow>> {
     c.query_row(&format!("SELECT {BINDING_COLS} FROM exec_bindings WHERE block = ?1 AND state <> 'released' ORDER BY created_at DESC LIMIT 1"), [block], binding_row)
         .optional()?
@@ -2053,7 +2052,7 @@ pub fn binding_by_block(c: &Connection, block: &str) -> Result<Option<BindingRow
 }
 
 /// Every binding that isn't released, oldest first: what `agents::load`
-/// tracks at boot (§7.3).
+/// tracks at boot.
 pub fn live_bindings(c: &Connection) -> Result<Vec<BindingRow>> {
     let mut st = c.prepare(&format!("SELECT {BINDING_COLS} FROM exec_bindings WHERE state <> 'released' ORDER BY created_at, binding_id"))?;
     let rows = st.query_map([], binding_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2136,24 +2135,24 @@ pub fn allocate(c: &Connection, a: AttemptRef, class: &str, amount: u32, state: 
     Ok(())
 }
 
-/// A permit on an account (§18.9): `permit:<account>`.
+/// A permit on an account: `permit:<account>`.
 pub fn permit_class(account: &str) -> String {
     format!("permit:{account}")
 }
 
-/// A provider pool's capacity (§18.5): `pool:<provider>:<pool>`.
+/// A provider pool's capacity: `pool:<provider>:<pool>`.
 pub fn pool_class(provider: crate::execution::ids::ProviderId, pool: &str) -> String {
     format!("pool:{provider}:{pool}")
 }
 
-/// What a class has charged: its allocations not released (§18.7), on
+/// What a class has charged: its allocations not released, on
 /// `exec_allocations_class`. Provisional and held allocations count.
 pub fn charged(c: &Connection, class: &str) -> Result<u64> {
     let n: i64 = c.query_row("SELECT COALESCE(SUM(amount), 0) FROM exec_allocations WHERE class = ?1 AND state <> 'released'", [class], |r| r.get(0))?;
     Ok(n.max(0) as u64)
 }
 
-/// Every class's charge, for a snapshot (§18.1): classes with nothing
+/// Every class's charge, for a snapshot: classes with nothing
 /// charged aren't listed.
 pub fn charges(c: &Connection) -> Result<std::collections::BTreeMap<String, u64>> {
     let mut st = c.prepare("SELECT class, SUM(amount) FROM exec_allocations WHERE state <> 'released' GROUP BY class")?;
@@ -2161,7 +2160,7 @@ pub fn charges(c: &Connection) -> Result<std::collections::BTreeMap<String, u64>
     Ok(rows.into_iter().map(|(k, n)| (k, n.max(0) as u64)).collect())
 }
 
-/// One allocation, as `wh run show --json` lists a run's (§23.2).
+/// One allocation, as `wh run show --json` lists a run's.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Allocation {
     pub attempt: AttemptRef,
@@ -2178,7 +2177,7 @@ pub fn allocations_of(c: &Connection, run: RunId) -> Result<Vec<Allocation>> {
 }
 
 /// Release one class an attempt holds, and nothing else: A16 releases a
-/// suspended attempt's slot and keeps its permits (§18.7, §18.9). The count
+/// suspended attempt's slot and keeps its permits. The count
 /// of rows released.
 pub fn release_class(c: &Connection, a: AttemptRef, class: &str, at: &str) -> Result<usize> {
     Ok(c.execute(
@@ -2192,9 +2191,9 @@ pub fn release_allocations(c: &Connection, a: AttemptRef, at: &str) -> Result<us
     Ok(c.execute("UPDATE exec_allocations SET state = 'released', updated_at = ?3 WHERE run_id = ?1 AND n = ?2 AND state <> 'released'", params![a.run.hex(), a.n, at])?)
 }
 
-/// V8 (§4.6 point 5): stop or absence proof arrived for an attempt that
-/// `mark_lost`, or a supersede of an Unknown attempt (M3, r2-call1), ended
-/// but kept charged (`held`). A revoke is isolation proof too (§18.7). Its allocations and its
+/// Stop or absence proof arrived for an attempt that
+/// `mark_lost`, or a supersede of an Unknown attempt (M3), ended
+/// but kept charged (`held`). A revoke is isolation proof too. Its allocations and its
 /// workspace lock are released, and `held` cleared, in the caller's one
 /// transaction. Not an edge: the attempt is already Ended, its revision
 /// doesn't move, and nothing goes on the record. False when it wasn't held.
@@ -2208,7 +2207,7 @@ pub fn release_held(c: &Connection, a: AttemptRef, at: &str) -> Result<bool> {
 }
 
 /// The held attempts (ended by `mark_lost`, or superseded from Unknown) whose
-/// pane is `block`: held until the tracker or the worker shows it gone (V8).
+/// pane is `block`: held until the tracker or the worker shows it gone.
 pub fn held_on_block(c: &Connection, block: &str) -> Result<Vec<AttemptRef>> {
     let mut st = c.prepare(
         "SELECT a.run_id, a.n FROM exec_attempts a JOIN exec_bindings b ON b.run_id = a.run_id AND b.n = a.n
@@ -2220,7 +2219,7 @@ pub fn held_on_block(c: &Connection, block: &str) -> Result<Vec<AttemptRef>> {
 
 /// The panes of the attempts marked lost after their run's cancel (R5-1)
 /// that are still held, once a pane was found for them by its name: what
-/// the tracker waits to see gone (V8).
+/// the tracker waits to see gone.
 pub fn held_lost_blocks(c: &Connection) -> Result<Vec<String>> {
     let mut st = c.prepare(
         "SELECT DISTINCT b.block FROM exec_attempts a JOIN exec_canceled_lost l ON l.run_id = a.run_id AND l.n = a.n
@@ -2230,7 +2229,7 @@ pub fn held_lost_blocks(c: &Connection) -> Result<Vec<String>> {
     Ok(st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Remove a host pool (§19.6), its change row's `at` the clock's `at`: a
+/// Remove a host pool, its change row's `at` the clock's `at`: a
 /// trigger can't read the clock, so its `updated_at` is set first (no
 /// change row: the pool trigger watches what a client shows) and
 /// `exec_changes_pool_gone` writes it. False when there's no such pool.
@@ -2240,7 +2239,7 @@ pub fn delete_pool(c: &Connection, name: &str, at: &str) -> Result<bool> {
 }
 
 /// The held attempts on a worker: what a revoke releases, since revoking
-/// fences its runtime instance (§18.7, M3r1-S7).
+/// fences its runtime instance.
 pub fn held_on_worker(c: &Connection, w: WorkerId) -> Result<Vec<AttemptRef>> {
     let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE held = 1 AND worker_id = ?1 ORDER BY run_id, n")?;
     let rows = st.query_map([w.hex()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2282,15 +2281,15 @@ pub fn provider_principal(p: crate::execution::ids::ProviderId) -> String {
 }
 
 /// Reason written into `exec_outbox.superseded` when Register rewrites a pending
-/// command whose required feature is no longer negotiated (V19).
+/// command whose required feature is no longer negotiated.
 pub const SUPERSEDED_FEATURE: &str = "feature";
 
-/// Typed refusal from [`outbox_push`] (V19). Implements `std::error::Error` so
+/// Typed refusal from [`outbox_push`]. Implements `std::error::Error` so
 /// `?` into `anyhow::Result` keeps working for callers that do not branch on it.
 #[derive(Debug)]
 pub enum OutboxError {
     /// The principal's negotiated features do not include the feature this
-    /// command requires (§28.1, V19, r1-S3).
+    /// command requires.
     UnsupportedFeature { principal: String, feature: &'static str },
     /// Underlying database or serialization error.
     Db(anyhow::Error),
@@ -2332,7 +2331,7 @@ impl From<anyhow::Error> for OutboxError {
     }
 }
 
-/// The negotiated features stored for `principal` (V19, r1-S3, r2-nits).
+/// The negotiated features stored for `principal`.
 /// For `worker:<id>`, reads `exec_workers.features` when set by Register, else
 /// intersects `exec_workers.capabilities.features` with the control plane's
 /// `FEATURES` and `feature_minor <= minor`.
@@ -2361,7 +2360,7 @@ pub fn principal_features(c: &Connection, principal: &str) -> Result<std::collec
 /// Queue a command for a worker or provider, kept until acknowledged: the
 /// principal's next `cmd_seq`, a new command ID. Refuses with
 /// [`OutboxError::UnsupportedFeature`] when the command requires a minor-1
-/// feature the principal's negotiated features do not include (V19, r1-S3).
+/// feature the principal's negotiated features do not include.
 pub fn outbox_push(
     c: &Connection,
     principal: &str,
@@ -2387,7 +2386,7 @@ pub fn outbox_push(
 }
 
 /// A pending outbox command that Register rewrote in place as a minor-0 no-op
-/// `ReleaseOffer` because the worker's features no longer covered it (V19).
+/// `ReleaseOffer` because the worker's features no longer covered it.
 #[derive(Clone, Debug)]
 pub struct SupersededCommand {
     pub principal: String,
@@ -2398,9 +2397,9 @@ pub struct SupersededCommand {
     pub created_at: String,
 }
 
-/// V19 (r2-SF1): rewrite every pending command for `principal` whose required
+/// Rewrite every pending command for `principal` whose required
 /// feature is not in `features` in place as `ReleaseOffer {offer, attempt}`
-/// (V16), naming the real offer (`p.offer`) when the command is a `Prepare`
+/// naming the real offer (`p.offer`) when the command is a `Prepare`
 /// and nil only when the command names no offer, preserving `cmd_seq`,
 /// `command_id`, and `state = 'pending'` so `ack_commands` advances without a
 /// hole. Records `superseded = 'feature'` and the original `WireCommand` JSON
@@ -2452,7 +2451,7 @@ pub fn supersede_unsupported_outbox(c: &Connection, principal: &str, features: &
     Ok(out)
 }
 
-/// Query commands for `principal` that Register superseded with `reason` (V19),
+/// Query commands for `principal` that Register superseded with `reason`,
 /// ordered by `cmd_seq`, so a producer can re-queue them once the feature returns.
 pub fn outbox_superseded(c: &Connection, principal: &str, reason: &str) -> Result<Vec<SupersededCommand>> {
     let mut st = c.prepare(
@@ -2473,7 +2472,7 @@ pub fn outbox_superseded(c: &Connection, principal: &str, reason: &str) -> Resul
 }
 
 /// Clear the `superseded` marker on an outbox row once its producer has handled
-/// or re-queued the command (V19).
+/// or re-queued the command.
 pub fn clear_superseded_outbox(c: &Connection, principal: &str, cmd_seq: u64) -> Result<bool> {
     Ok(c.execute(
         "UPDATE exec_outbox SET superseded = NULL, superseded_body = NULL WHERE principal = ?1 AND cmd_seq = ?2 AND superseded IS NOT NULL",
@@ -2481,8 +2480,8 @@ pub fn clear_superseded_outbox(c: &Connection, principal: &str, cmd_seq: u64) ->
     )? == 1)
 }
 
-/// The worker journaled every command through `through` (§5.4 #5,
-/// `ack_commands`): they're acknowledged, and never sent again. The count.
+/// The worker journaled every command through `through`
+/// (`ack_commands`): they're acknowledged, and never sent again. The count.
 pub fn ack_commands(c: &Connection, principal: &str, through: u64) -> Result<usize> {
     Ok(c.execute("UPDATE exec_outbox SET state = 'acked' WHERE principal = ?1 AND cmd_seq <= ?2 AND state = 'pending'", params![principal, through as i64])?)
 }
@@ -2501,7 +2500,7 @@ thread_local! {
 }
 
 /// Every command issued for an attempt, whatever came of it, oldest first
-/// (what a blob request checks its Prepare against, §10.1).
+/// (what a blob request checks its Prepare against).
 pub fn outbox_of(c: &Connection, a: AttemptRef) -> Result<Vec<crate::execution::wire::WireCommand>> {
     let mut st = c.prepare("SELECT body FROM exec_outbox WHERE run_id = ?1 AND n = ?2 ORDER BY rowid")?;
     let rows = st.query_map(params![a.run.hex(), a.n], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2523,16 +2522,16 @@ pub fn binds_of(c: &Connection, a: AttemptRef) -> Result<Vec<crate::execution::w
     Ok(out)
 }
 
-// ---- the pen (§7.4) ------------------------------------------------------------------
+// ---- the pen -------------------------------------------------------------------------
 
 /// The attempts on `docket` a pen move must wait for, by alias
 /// (`D-12/r2.1`): `transition::blocks_pen(phase, kind)` (Quarantined never
-/// blocks, nor a basic attempt in Unknown, N6, V8).
+/// blocks, nor a basic attempt in Unknown).
 pub fn blocking_pen(c: &Connection, docket: &str) -> Result<Vec<String>> {
     on_docket(c, docket, |a| crate::execution::transition::blocks_pen(a.phase, a.kind))
 }
 
-/// The quarantined attempts on `docket`, by alias: what a pen move notes (V8).
+/// The quarantined attempts on `docket`, by alias: what a pen move notes.
 pub fn quarantined_on(c: &Connection, docket: &str) -> Result<Vec<String>> {
     on_docket(c, docket, |a| a.phase == AttemptPhase::Quarantined)
 }
@@ -2551,7 +2550,7 @@ fn on_docket(c: &Connection, docket: &str, keep: impl Fn(&AttemptRow) -> bool) -
 
 // ---- views ----------------------------------------------------------------------------
 
-/// An attempt as the API shows it (§3.4).
+/// An attempt as the API shows it.
 pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<AttemptState> {
     let label = match (a.worker_id, a.provider_id) {
         (Some(w), _) => worker(c, w)?.map(|x| x.label).unwrap_or_default(),
@@ -2562,8 +2561,8 @@ pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<Att
         c.query_row("SELECT obs_quality, obs_reason, obs_at FROM exec_attempts WHERE run_id = ?1 AND n = ?2", params![a.run_id.hex(), a.n], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
-    // `current` as of `obs_at` (the tracker's complete read showed its pane,
-    // review m1-d1 r3a), within the stale window; past it, nothing says so.
+    // `current` as of `obs_at` (the tracker's complete read showed its pane),
+    // within the stale window; past it, nothing says so.
     let age = obs.2.as_deref().and_then(crate::time::parse).map(|t| (time::OffsetDateTime::now_utc() - t).whole_milliseconds().max(0) as u64);
     let stale = u64::from(crate::execution::wire::Tuning::default().stale_after_ms);
     let observation = match (obs.0.as_str(), age) {
@@ -2575,7 +2574,7 @@ pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<Att
         }
         ("current", Some(age_ms)) if age_ms <= stale => Observation::Current { age_ms },
         ("current", _) => Observation::Unknown { reason: ReasonCode::Unreconciled },
-        // Its remote worker missed `stale_after` (§10.8, M2-A).
+        // Its remote worker missed `stale_after`.
         ("unreachable", _) => Observation::Unreachable { since: obs.2.clone().unwrap_or_default() },
         _ => Observation::Unknown { reason: parse_opt(obs.1)?.unwrap_or(ReasonCode::Unreconciled) },
     };
@@ -2602,8 +2601,8 @@ pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<Att
     })
 }
 
-/// M4-B (r1-S5): when `parent` confirms, resolve and store each child's
-/// `target` from the parent's `ProviderReceipt` (r2-N2b) and raise the child's
+/// When `parent` confirms, resolve and store each child's
+/// `target` from the parent's `ProviderReceipt` and raise the child's
 /// `revision` so the change feed emits an `effect:` row. `effect_view` reads
 /// only the stored target. Returns how many children changed.
 pub fn resolve_children(c: &Connection, parent: crate::execution::ids::EffectId, at: &str) -> Result<usize> {
@@ -2661,7 +2660,7 @@ pub fn resolve_children(c: &Connection, parent: crate::execution::ids::EffectId,
 }
 
 /// Every admitted result version for `run`, ordered by attempt, name and
-/// version (§26.6, §28.2). Late results are never included.
+/// version. Late results are never included.
 pub fn admitted_results(c: &Connection, run: RunId) -> Result<Vec<ResultView>> {
     let mut st = c.prepare("SELECT n, name, version, marker, files, at FROM exec_results WHERE run_id = ?1 AND disposition = 'admitted' ORDER BY n, name, version")?;
     let rows = st

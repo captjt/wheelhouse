@@ -147,6 +147,24 @@ pub(crate) fn off_args(names: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The folders a Codex agent may write beyond its worktree. A new session
+/// takes them as `--add-dir`; a resumed one can't: Codex (0.178) wants to
+/// confirm each `--add-dir` in the workspace before it resumes, can't, and
+/// quits ("Cannot confirm --add-dir in the current workspace before
+/// resuming"), so the pane closes and the round never starts. The same
+/// folders go in as the sandbox's writable roots instead, which a resume
+/// takes. Each path is a JSON string, which TOML reads as its own.
+pub fn codex_dirs<'a>(resume: bool, dirs: impl IntoIterator<Item = &'a Path>) -> Vec<String> {
+    let dirs: Vec<String> = dirs.into_iter().map(|d| d.display().to_string()).collect();
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    if !resume {
+        return dirs.into_iter().flat_map(|d| ["--add-dir".to_string(), d]).collect();
+    }
+    vec!["-c".to_string(), format!("sandbox_workspace_write.writable_roots={}", json!(dirs))]
+}
+
 /// `codex [flags] mcp list --json`, by name. None when Codex fails (it
 /// refuses a feature it doesn't know), times out or prints no list.
 fn codex_mcp_listed(program: &str, flags: [&str; 2]) -> Option<Vec<String>> {
@@ -291,11 +309,11 @@ pub fn env_wrapper(wt: &Path, path: &[String]) -> Vec<String> {
     v
 }
 
-/// Environment wrapper for dispatched Fleet v2 runs (§25.2, §26.2): strips
+/// Environment wrapper for dispatched Fleet v2 runs: strips
 /// credentials and blocks `git push` without baking control-plane-local PATH or
 /// worktree paths into `argv` (the worker sets its own PATH and workspace cwd).
 /// Wall environment variables applied via `Launch.env` for v2 dispatched
-/// reviewers and checkers (§25.2, §26.2): blocks git pushes and disables
+/// reviewers and checkers: blocks git pushes and disables
 /// interactive credential prompts without wrapping `argv[0]` in `env` or
 /// leaking hub-local paths.
 pub fn dispatched_env() -> std::collections::BTreeMap<String, String> {
@@ -328,7 +346,7 @@ pub fn pi_wall_source() -> &'static str {
 }
 
 /// Wall environment for a dispatched agent (`Launch.env`), adding `WH_PI_DENY`
-/// for Pi runs (§25.2, §26.2).
+/// for Pi runs.
 pub fn dispatched_env_for(agent: &str, deny: &[&str]) -> std::collections::BTreeMap<String, String> {
     let mut env = dispatched_env();
     if agent == "pi" {
@@ -347,7 +365,7 @@ pub fn dispatched_checker_env(agent: &str) -> std::collections::BTreeMap<String,
     dispatched_env_for(agent, &["wh review dismiss", "wh review post"])
 }
 
-/// Build the argv for a dispatched v2 blind reviewer (§25.2, §26.2): runs in the
+/// Build the argv for a dispatched v2 blind reviewer: runs in the
 /// worker's prepared blind workspace with `argv[0]` as the agent name and
 /// the wall applied through `Launch.env` / `Launch.unset` and CLI flags.
 pub fn dispatched_reviewer(cfg: &Config, agent: &str, extra_args: &[String], effort: Option<&str>, title: &str) -> Vec<String> {
@@ -388,7 +406,7 @@ pub fn dispatched_reviewer(cfg: &Config, agent: &str, extra_args: &[String], eff
     argv
 }
 
-/// Build the argv for a dispatched v2 fresh checker (§25.2, §26.2, §26.3): runs in its
+/// Build the argv for a dispatched v2 fresh checker: runs in its
 /// own isolated workspace reading admitted drafts from `.tmp/inputs/draft/`,
 /// with no cross-worktree access and no `wh review post` permission (the
 /// publisher posts through effects).
@@ -523,9 +541,7 @@ pub fn reviewer(cfg: &Config, l: &ReviewerLaunch) -> Launch {
         }
         argv.extend(args);
         argv.extend(codex_mcp_off(&program(cfg, l.agent)));
-        for d in l.dirs.iter().chain(l.caches) {
-            argv.extend(["--add-dir".to_string(), d.display().to_string()]);
-        }
+        argv.extend(codex_dirs(l.resume.is_some(), l.dirs.iter().chain(l.caches).map(PathBuf::as_path)));
         argv.extend(["-C".to_string(), l.worktree.display().to_string()]);
         Launch { argv, session: l.resume.map(str::to_string) }
     }
@@ -1652,6 +1668,42 @@ mod tests {
     fn codex_gets_each_mcp_server_switched_off_by_name() {
         let a = off_args(&["linear".into(), "k8s-prod".into(), "odd\"name".into(), "a.b".into()]);
         assert_eq!(a, ["-c", "mcp_servers.linear.enabled=false", "-c", "mcp_servers.k8s-prod.enabled=false"], "unquoted; nothing Codex couldn't name");
+    }
+
+    #[test]
+    fn a_resumed_codex_reviewer_takes_its_folders_as_config_not_add_dir() {
+        let raw = json!({ "repos": { "o/api": { "checkout": "/r" } }, "reviewers": ["codex"], "checker": "claude" });
+        let cfg = super::super::config::from_value("/x".into(), raw).unwrap();
+        let wt = PathBuf::from("/w/pr-7");
+        let launch = |resume| {
+            reviewer(
+                &cfg,
+                &ReviewerLaunch {
+                    agent: "codex",
+                    extra_args: &[],
+                    resume,
+                    worktree: &wt,
+                    dirs: &[PathBuf::from("/r/.git/worktrees")],
+                    caches: &[PathBuf::from("/c/my \"npm\"")],
+                    effort: None,
+                    title: "t",
+                },
+            )
+        };
+        // A new session: --add-dir, as ever.
+        let a = launch(None).argv.join(" ");
+        assert!(a.contains(" --add-dir /r/.git/worktrees --add-dir /c/my \"npm\" -C /w/pr-7"), "{a}");
+        // Resumed: Codex quits on --add-dir ("Cannot confirm --add-dir in
+        // the current workspace before resuming"), so no --add-dir at all.
+        let l = launch(Some("01a1a315-667f"));
+        let a = l.argv.join(" ");
+        assert!(a.contains("codex resume 01a1a315-667f "), "{a}");
+        assert!(!a.contains("--add-dir"), "{a}");
+        let i = l.argv.iter().position(|x| x.starts_with("sandbox_workspace_write.writable_roots=")).expect(&a);
+        assert_eq!(l.argv[i - 1], "-c");
+        assert_eq!(l.argv[i], r#"sandbox_workspace_write.writable_roots=["/r/.git/worktrees","/c/my \"npm\""]"#);
+        assert_eq!(l.argv[i + 1..], ["-C", "/w/pr-7"]);
+        assert!(codex_dirs(true, std::iter::empty()).is_empty(), "no folders, no -c");
     }
 
     #[test]

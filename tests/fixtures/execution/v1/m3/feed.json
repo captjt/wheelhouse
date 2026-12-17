@@ -1,5 +1,5 @@
 {
-  "about": "M3, on the Studio: the change feed (§21), as M3-A built its triggers (review r1). A snapshot in two pages from cursor 1342 (each item carries the cursor's seq): the run, every worker not removed (studio, mbp, mini), the pool, the docket. Then mbp stops reporting: the freshness sweep writes exec_attempts.obs_quality, whose trigger writes the run's row (1343, no run revision, M3r1-B1) and mbp's (1344, r2-N3), and exec_workers.obs_quality (1345). The owner drains mbp (1346), which writes pool mac's row too (1347, a member's state), and mini is revoked (1348, a removal). The changes page sends each subject once at its last row; clients keep the object from the higher seq, so the run's object at revision 3 with an unreachable attempt replaces the snapshot's at revision 3. Then an empty long poll, and 410 for a cursor below the floor, above the newest row, and of another epoch.",
+  "about": "M3, on the Studio: the change feed, as its triggers write it. A snapshot in two pages from cursor 1342 (each item carries the cursor's seq): the run, every worker not removed (studio, mbp, mini), the pool, the docket. Then mbp stops reporting: the freshness sweep writes exec_attempts.obs_quality, whose trigger writes the run's row (1343, no run revision) and mbp's (1344), and exec_workers.obs_quality (1345). The owner drains mbp (1346), which writes pool mac's row too (1347, a member's state), and mini is revoked (1348, a removal). The changes page sends each subject once at its last row; clients keep the object from the higher seq, so the run's object at revision 3 with an unreachable attempt replaces the snapshot's at revision 3. Then an empty long poll, and 410 for a cursor below the floor, above the newest row, and of another epoch.",
   "given": {
     "epoch": "3f9a2c4e5b6d7081",
     "floor": 1200,
@@ -31,7 +31,7 @@
       },
       "priority": "interactive"
     },
-    "run_spec_note": "D-12/r2's normalized spec: an isolated Git run placed auto, so it may run on mbp; spec_digest is its digest (§3.2), project its repo."
+    "run_spec_note": "D-12/r2's normalized spec: an isolated Git run placed auto, so it may run on mbp; spec_digest is its digest, project its repo."
   },
   "snapshot": [
     {
@@ -933,7 +933,7 @@
           }
         }
       },
-      "note": "1500 is above MAX(seq) (1348): a store copied from a backup that kept its epoch (M3r1-S14)."
+      "note": "1500 is above MAX(seq) (1348): a store copied from a backup that kept its epoch."
     },
     {
       "request": {

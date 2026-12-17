@@ -1,6 +1,6 @@
-//! M3-E on the control plane's side of the link (docs/fleet-v2.md §18.14,
-//! §20.1, §23.2): `Links` on the hub's clock, `LinkSource`, the worker's
-//! observation written on its transitions, and the register limit's wait.
+//! M3 on the control plane's side of the link: `Links` on the hub's clock,
+//! `LinkSource`, the worker's observation written on its transitions, and
+//! the register limit's wait.
 
 use super::tests::{Caller, exchange_body, fixture, hub, laptop_key, register_http, send};
 use super::*;
@@ -26,10 +26,10 @@ fn changes(shared: &Shared, subject: &str) -> i64 {
     shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_changes WHERE subject = ?1", [subject], |r| r.get(0)).unwrap()
 }
 
-/// §18.14: a link's last exchange is on the hub's clock, so a fake one
+/// A link's last exchange is on the hub's clock, so a fake one
 /// moved 31 s makes the worker unreachable with no wait; the sweep writes
 /// the worker's `obs_quality` on that transition only (one change row),
-/// and its next exchange makes it current again (§18.12).
+/// and its next exchange makes it current again.
 #[tokio::test]
 async fn links_read_the_hubs_clock_and_write_the_workers_observation_on_its_transitions() {
     let clock = Arc::new(FakeClock::at("2026-12-13T10:00:00.000Z"));
@@ -61,7 +61,7 @@ async fn links_read_the_hubs_clock_and_write_the_workers_observation_on_its_tran
     assert_eq!(links.since(c.worker), Duration::ZERO);
 }
 
-/// `LinkSource` on `Links` (§23.2, r2-N6): nothing before a worker's first
+/// `LinkSource` on `Links`: nothing before a worker's first
 /// Register this boot; then its connection, minor, features, inventory
 /// revision and Register time, its capacity, and each runtime of its
 /// capabilities with its inventory's coverage. `worker_view` shows them.
@@ -85,7 +85,7 @@ async fn the_link_source_answers_from_the_register_and_its_exchanges() {
     assert_eq!(rts.len(), 1);
     assert_eq!(rts[0].cap.instance, "host-mbp");
     assert!(matches!(rts[0].coverage, Coverage::Complete));
-    // The minor is written on the worker's row too (§18.12).
+    // The minor is written on the worker's row too.
     let minor: i64 = shared.lock().store.conn().query_row("SELECT minor FROM exec_workers WHERE worker_id = ?1", [c.worker.hex()], |r| r.get(0)).unwrap();
     assert_eq!(minor, i64::from(w.header.minor));
     // A command queued counts at the next exchange.
@@ -114,7 +114,7 @@ async fn the_link_source_answers_from_the_register_and_its_exchanges() {
     assert!(links.link(c.worker).is_none());
 }
 
-/// §20.1 against `m3/admission.json`'s register case: 5 refused in the
+/// The register limit's wait against `m3/admission.json`'s register case: 5 refused in the
 /// last second and 300 ms of jitter wait 2,050 ms (`retry-after: 3`). The
 /// window is a second on the hub's clock: past it, the wait starts again.
 #[tokio::test]
@@ -148,7 +148,7 @@ async fn a_refused_registers_wait_counts_the_refusals_in_the_last_second() {
     assert_eq!(e["error"]["message"], case["response"]["body"]["error"]["message"]);
 }
 
-// ---- rotation (§19.4) -------------------------------------------------------------------
+// ---- rotation ---------------------------------------------------------------------------
 
 use super::fixtures::{CONTROL, WORKER, studio};
 use crate::control::enroll::{Enroll, Prior};
@@ -233,7 +233,7 @@ fn q<T: rusqlite::types::FromSql>(shared: &Shared, sql: &str) -> T {
     shared.lock().store.conn().query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
-/// `m3/rotate.json` through `enroll` (§19.4, r2-N1): the Enroll whose
+/// `m3/rotate.json` through `enroll`: the Enroll whose
 /// `prior` the old key signed is answered with the fixture's `Enrolled`,
 /// byte for byte (enrollment 2, its signature); the worker's key and
 /// enrollment move on (connection 0, no session); `exec_worker_keys`
@@ -344,7 +344,7 @@ async fn rotate_json_replays_through_enroll() {
     assert_eq!(serde_json::to_value(&e2).unwrap(), f["replay"]["response"]["body"]);
     assert_eq!(q::<i64>(&shared, "SELECT revision FROM exec_workers"), revision, "nothing changed");
     assert_eq!(q::<i64>(&shared, "SELECT COUNT(*) FROM exec_audit WHERE action = 'rotate'"), 1);
-    // Receipts by enrollment (§18.12): each verifies by its own enrollment's key.
+    // Receipts by enrollment: each verifies by its own enrollment's key.
     let c = shared.lock();
     let c = c.store.conn();
     for (name, x, n) in [("old_key_receipt", a, 1), ("new_key_receipt", b, 2)] {
@@ -359,7 +359,7 @@ async fn rotate_json_replays_through_enroll() {
     assert_eq!(prior.enrollment, 1);
 }
 
-/// §19.4's refusals: a prior signed by another key, naming another
+/// A rotation's refusals: a prior signed by another key, naming another
 /// enrollment, or missing, is 403 with nothing said (the fixture's body
 /// code); a rotation invite's code without a prior, or a first invite's
 /// with one, too. A rotation invite expired unused is 403, and is marked
@@ -384,13 +384,13 @@ async fn a_rotation_with_a_bad_prior_is_refused_as_a_bad_code_is() {
         assert!(matches!(enroll::enroll(&shared, &req(prior)), Err(enroll::NotEnrolled::Code)), "{why}");
     }
     assert_eq!(q::<i64>(&shared, "SELECT enrollment FROM exec_workers"), 1, "nothing changed");
-    // Over HTTP, with the old key's signing headers: 403, signed (V14e).
+    // Over HTTP, with the old key's signing headers: 403, signed.
     let good = Prior { worker, enrollment: 1, sig: enroll::sign_lines(&other, &lines(1)) };
     let body = serde_json::to_vec(&req(Some(good))).unwrap();
     let c = Caller { key: laptop_key(), worker, enrollment: 1, control, skew_ms: 0 };
     let (status, headers, bytes) = send(&shared, c.request("POST", "/worker/v1/enroll", &body)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(headers.get("x-wh-control-sig").is_some_and(|v| !v.is_empty()), "signed (V14e): what tells the worker it never committed");
+    assert!(headers.get("x-wh-control-sig").is_some_and(|v| !v.is_empty()), "signed: what tells the worker it never committed");
     let e: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(e["error"]["code"], "forbidden");
     // A first invite's code with a prior: 403 too.
@@ -399,9 +399,9 @@ async fn a_rotation_with_a_bad_prior_is_refused_as_a_bad_code_is() {
     assert!(matches!(enroll::enroll(&shared, &Enroll { code: first.code, ..r }), Err(enroll::NotEnrolled::Code)));
 }
 
-/// §19.4 step 1: a rotation invite names a live worker (404 for a revoked
+/// A rotation invite names a live worker (404 for a revoked
 /// one); its grant is kept unless one is given; it's audited `invite` with
-/// `rotate`; an expired unused one is marked dead first (M3r1-S11); a
+/// `rotate`; an expired unused one is marked dead first; a
 /// second live one is 409 `label_taken`, naming the first's expiry.
 #[tokio::test]
 async fn a_rotation_invite_names_a_live_worker_once() {
@@ -494,7 +494,7 @@ async fn send_as(shared: &Shared, who: &Authed, w: &Welcome, events: Vec<WireEve
     serde_json::from_slice(&bytes).unwrap()
 }
 
-/// T07 (§19.4, r2-N1): the wire fixtures' S-61/r1 runs on mbp; mbp rotates
+/// T07: the wire fixtures' S-61/r1 runs on mbp; mbp rotates
 /// its key; its attempt stream goes on under the new enrollment (the same
 /// cursor), and the attempt's `Ended`, signed by the new key and naming
 /// enrollment 2, is admitted (A19). The old enrollment's session is over.
@@ -539,10 +539,10 @@ async fn after_a_rotation_the_attempt_stream_goes_on_and_a_new_key_receipt_is_ad
     assert_eq!(status, StatusCode::UNAUTHORIZED, "the old key's input is refused");
 }
 
-/// T07 and §18.12 (M3r1-B2): an `Ended` the old key signed before the
+/// T07 and receipts by enrollment: an `Ended` the old key signed before the
 /// rotation (naming enrollment 1), sent after it on the new enrollment's
 /// session, is admitted: the receipt verifies by its own enrollment's key.
-/// `admit::verified_receipt`'s check by enrollment (M3-B's, `admit::receipt_key`).
+/// `admit::verified_receipt`'s check by enrollment (`admit::receipt_key`).
 #[tokio::test]
 async fn after_a_rotation_an_old_key_receipt_is_admitted() {
     let shared = studio();
@@ -557,7 +557,7 @@ async fn after_a_rotation_an_old_key_receipt_is_admitted() {
     assert_eq!((a.phase, a.outcome), (AttemptPhase::Ended, Some(crate::execution::codes::Outcome::Exited)));
 }
 
-/// M3r1-S10: a quarantined worker (a cloned key) may rotate, and stays
+/// A quarantined worker (a cloned key) may rotate, and stays
 /// quarantined through the rotation and its new enrollment's Register:
 /// rotation is never a clone's remedy. Its attempts are inspected.
 #[tokio::test]
@@ -573,7 +573,7 @@ async fn a_quarantined_worker_stays_quarantined_through_a_rotation() {
     assert!(inspect >= 1, "its live attempt is inspected");
 }
 
-/// Review r1 N7: revoking a worker marks its unused rotation invite dead
+/// Revoking a worker marks its unused rotation invite dead
 /// (`used_by: revoked`), so its code can't rotate anything.
 #[tokio::test]
 async fn a_revoke_marks_its_rotation_invite_dead() {
@@ -587,7 +587,7 @@ async fn a_revoke_marks_its_rotation_invite_dead() {
     assert_eq!(used_by.as_deref(), Some("revoked"));
 }
 
-/// Review r1 N4: an exchange counts its pending commands from the list it
+/// An exchange counts its pending commands from the list it
 /// read, and reads the stopped streams (a scan of the worker's events) at
 /// most every `STOPPED_EVERY` on the hub's clock, not on every reply.
 #[tokio::test]

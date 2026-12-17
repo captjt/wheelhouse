@@ -1,5 +1,5 @@
 {
-  "about": "M2. One attempt on the laptop, for run S-61/r1 on the Studio, from offer to running, as exchanges. Attempt revisions: 1 at A1, 2 Reserved, 3 Prepared, 4 Bound, 5 Registered, 6 Started. Proves §10.5's sequencing and §8.3's activation. Each reply is its exact bytes with x-wh-control-sig (S4): Ed25519 by the Studio's control key over wh-exchange-resp/v1, the control ID, the session and the hex SHA-256 of the bytes.",
+  "about": "M2. One attempt on the laptop, for run S-61/r1 on the Studio, from offer to running, as exchanges. Attempt revisions: 1 at A1, 2 Reserved, 3 Prepared, 4 Bound, 5 Registered, 6 Started. Proves the event sequencing and the activation. Each reply is its exact bytes with x-wh-control-sig: Ed25519 by the Studio's control key over wh-exchange-resp/v1, the control ID, the session and the hex SHA-256 of the bytes.",
   "given": {
     "run": "3d5f7a9c1e2b4d6f8a0c2e4b6d8f0a1c",
     "alias": "S-61/r1",
@@ -221,7 +221,7 @@
     },
     {
       "path": "/worker/local/v1/activate",
-      "about": "The worker's own values: WH_SOCKET (its local endpoint, which only it knows), WH_RUN, WH_BINDING, and WH_RUN_TOKEN_FILE once it claimed the token (§10.7 step 1). It sets them at /activate, and they win over the Activate's env: the WH_SOCKET there is the Studio's guess (M2-C, the lead's word on M2-A's Open 4).",
+      "about": "The worker's own values: WH_SOCKET (its local endpoint, which only it knows), WH_RUN, WH_BINDING, and WH_RUN_TOKEN_FILE once it claimed the token. It sets them at /activate, and they win over the Activate's env: the WH_SOCKET there is the Studio's guess.",
       "body": {
         "correlation": "6e8a0c2e4b6d8f0a1c3e5a7b9d1f3a5c"
       },

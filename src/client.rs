@@ -91,7 +91,7 @@ pub fn json_within(method: &str, path: &str, body: Option<&Value>, timeout: Dura
     Ok(v)
 }
 
-// ---- a managed pane's `wh`, by its run token (docs/fleet-v2.md §9.6) ----
+// ---- a managed pane's `wh`, by its run token ----
 
 /// The run token of a remote run's pane: the secret in the file
 /// `WH_RUN_TOKEN_FILE` names. In such a pane, `wh` reaches the run's control

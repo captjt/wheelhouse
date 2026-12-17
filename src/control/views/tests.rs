@@ -14,7 +14,7 @@ fn rid(n: u8) -> RunId {
     RunId(Id128::from_bytes([n; 16]))
 }
 
-/// The feed fixture's capabilities for mbp: a full `Capabilities` (r2-N7).
+/// The feed fixture's capabilities for mbp: a full `Capabilities`.
 fn caps() -> serde_json::Value {
     let f: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution/v1/m3/feed.json")).unwrap()).unwrap();
@@ -106,7 +106,7 @@ impl LinkSource for OneLink {
     }
 }
 
-/// §23.2: every field present, `null` when unknown; the control plane's
+/// Every field present, `null` when unknown; the control plane's
 /// own slot numbers over the worker's; an observation's age to `now`.
 #[test]
 fn a_worker_view_is_complete_with_the_control_planes_slots() {
@@ -141,7 +141,7 @@ fn a_worker_view_is_complete_with_the_control_planes_slots() {
             "worker", "label", "kind", "state", "enrollment", "revision", "observation", "capacity", "charged", "slots", "capabilities", "grant", "pools", "runtimes", "link",
             "attempts", "quarantine_reason", "last_seen_at"
         ],
-        "every field, in §23.2's order"
+        "every field, in the view's order"
     );
     assert!(json["capacity"].is_null() && json["link"].is_null() && json["quarantine_reason"].is_null());
     let back: WorkerView = serde_json::from_value(json).unwrap();
@@ -161,7 +161,7 @@ fn a_worker_view_is_complete_with_the_control_planes_slots() {
     };
     let said = CapacityNow { slots_free: 4, slots_total: 4, unmanaged_agents: 1, disk_free_mb: 30_000, draining: false };
     let v = worker_view(c, w, &OneLink(w, said, link), NOW).unwrap().unwrap();
-    // Its runtimes as the link's last inventory saw them (review r1, item 4).
+    // Its runtimes as the link's last inventory saw them.
     assert_eq!(v.runtimes.len(), 1);
     assert_eq!((v.runtimes[0].instance.as_str(), v.runtimes[0].backend.as_str()), ("rex-seen", "api"));
     assert!(matches!(&v.runtimes[0].coverage, Coverage::Partial { missing } if missing == &["s1".to_string()]));
@@ -193,7 +193,7 @@ fn the_embedded_worker_is_current_and_unlimited() {
     assert!(v.capabilities.is_none() && v.runtimes.is_empty() && v.link.is_none());
 }
 
-/// §18.7: 0 and `u32::MAX` are unlimited in either the grant or the
+/// 0 and `u32::MAX` are unlimited in either the grant or the
 /// capabilities; otherwise the smaller wins.
 #[test]
 fn effective_slots_take_the_smaller_finite_limit() {
@@ -220,7 +220,7 @@ fn effective_slots_take_the_smaller_finite_limit() {
     assert_eq!(effective_slots(&grant(6), None), Some(6));
 }
 
-/// §19.6: a host pool with its members by grant (none revoked), and a
+/// A host pool with its members by grant (none revoked), and a
 /// provider's pool from its offer, with the provider's grant.
 #[test]
 fn pools_list_host_pools_with_members_and_providers_offers() {
@@ -281,9 +281,9 @@ fn a_run_object_is_its_state_and_whats_permitted() {
     assert!(run_object(c, rid(2)).unwrap().is_none());
 }
 
-/// The docket hint (§21.1, as `m3/feed.json` gives it): its head is the
+/// The docket hint (as `m3/feed.json` gives it): its head is the
 /// journal number of the docket's last entry, the number its change row
-/// carries as its revision (review r1's nit), and its status.
+/// carries as its revision, and its status.
 #[test]
 fn a_docket_hint_names_its_head_and_status() {
     let s = crate::store::Store::in_memory().unwrap();
@@ -300,7 +300,7 @@ fn a_docket_hint_names_its_head_and_status() {
 }
 
 /// A pool's members are in worker-ID order, which a rename never moves
-/// (the lead's call in M3-D's review r1; `m3/feed.json` lists them so).
+/// (`m3/feed.json` lists them so).
 #[test]
 fn a_pools_members_are_in_worker_id_order() {
     let s = crate::store::Store::in_memory().unwrap();
@@ -313,7 +313,7 @@ fn a_pools_members_are_in_worker_id_order() {
     assert_eq!(m, [(wid(1), "zulu".to_string()), (wid(9), "alpha".to_string())]);
 }
 
-/// §26.6, §28.2: `run_object` includes admitted `results` (never late ones)
+/// `run_object` includes admitted `results` (never late ones)
 /// and `finish_requested_at`.
 #[test]
 fn run_object_includes_admitted_results_and_finish_requested_at() {
@@ -339,7 +339,7 @@ fn run_object_includes_admitted_results_and_finish_requested_at() {
     assert_eq!(o.run.results[0].files.len(), 1);
 }
 
-/// §25.3, §25.4, §25.9, r2-N2b: `effect_view` builds every field, computes
+/// `effect_view` builds every field, computes
 /// `permitted` per state/sends/absence, and resolves `acme/api#N` once a
 /// `reviewers_request`'s `pr_create` parent confirms.
 #[test]
@@ -383,7 +383,7 @@ fn effect_view_builds_fields_permitted_and_parent_target() {
     )
     .unwrap();
 
-    // Parent confirms with PR #88: effect_view reads only the stored target (r1-S5);
+    // Parent confirms with PR #88: effect_view reads only the stored target;
     // calling `control::store::resolve_children` in the confirming transaction updates
     // the child's stored target, raises its revision, and writes a change row.
     let receipt = r#"{"kind":"pr","number":88,"url":"https://github.com/acme/api/pull/88","reused":false}"#;
@@ -391,7 +391,7 @@ fn effect_view_builds_fields_permitted_and_parent_target() {
     let v_pr = effect_view(c, pr_id).unwrap().unwrap();
     assert!(v_pr.permitted.is_empty());
     let v_rev_before = effect_view(c, rev_id).unwrap().unwrap();
-    assert_eq!(v_rev_before.target, "acme/api (the PR its parent opens)", "r1-S5: effect_view must not resolve parent target at read time");
+    assert_eq!(v_rev_before.target, "acme/api (the PR its parent opens)", "effect_view must not resolve parent target at read time");
     let seq_before: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM exec_changes", [], |r| r.get(0)).unwrap();
     assert_eq!(cs::resolve_children(c, pr_id, AT).unwrap(), 2);
     let v_rev = effect_view(c, rev_id).unwrap().unwrap();
@@ -412,7 +412,7 @@ fn effect_view_builds_fields_permitted_and_parent_target() {
     // E3: deny is permitted on Authorized only when sends == 0 ("not yet sent").
     assert_eq!(effect_permitted(EffectState::Authorized, 0, None), ["deny"]);
     assert!(effect_permitted(EffectState::Authorized, 1, None).is_empty(), "Authorized with sends > 0 must not permit deny");
-    // E14 (r2-N2, r1-S4): Unknown below MAX_SENDS permits resolve + lookup;
+    // E14: Unknown below MAX_SENDS permits resolve + lookup;
     // at MAX_SENDS it adds retry only when `absence_proved_at` is set (absent_at alone is not enough).
     assert_eq!(effect_permitted(EffectState::Unknown, 1, None), ["resolve", "lookup"]);
     assert_eq!(effect_permitted(EffectState::Unknown, MAX_SENDS, None), ["resolve", "lookup"]);
@@ -433,7 +433,7 @@ fn effect_view_builds_fields_permitted_and_parent_target() {
     assert!(effect_view(c, EffectId(Id128::from_bytes([0x99; 16]))).unwrap().is_none());
 }
 
-/// §26.5, §28.4: `lineage_view` joins worker label, `last_writer`, and the
+/// `lineage_view` joins worker label, `last_writer`, and the
 /// verified checkpoint summary with `excluded` read from the manifest blob.
 #[test]
 fn lineage_view_joins_worker_and_checkpoint_exclusions() {
@@ -451,7 +451,7 @@ fn lineage_view_joins_worker_and_checkpoint_exclusions() {
     let tree = f["checkpoint"]["tree"].as_str().unwrap();
     let run_id = f["checkpoint"]["creator"]["run"].as_str().unwrap();
 
-    // r1-S2 (probe P2): real blob store keys blobs by bare hex (`d.hex()`), as `worker_api::blob_put` writes them.
+    // The real blob store keys blobs by bare hex (`d.hex()`), as `worker_api::blob_put` writes them.
     c.execute("INSERT INTO blobs (digest, size, bytes, added_at) VALUES (?1, ?2, ?3, ?4)", params![cp_hex, cp_bytes.len() as i64, cp_bytes.as_bytes(), AT]).unwrap();
     c.execute(
         "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, checkpoint, last_writer_run, last_writer_n, writer_seq, state, revision, created_at, updated_at)
@@ -480,21 +480,21 @@ fn lineage_view_joins_worker_and_checkpoint_exclusions() {
     assert_eq!(cp.excluded.len(), 2, "exclusions read from checkpoint blob");
     assert_eq!(cp.excluded[0].path, ".env");
     assert_eq!(cp.excluded[1].path, "vendor/model.bin");
-    // r1: `LineageCheckpoint.excluded` is always serialized, even when empty (§28.4).
+    // `LineageCheckpoint.excluded` is always serialized, even when empty.
     let mut empty_cp = cp.clone();
     empty_cp.excluded.clear();
     let serialized = serde_json::to_value(&empty_cp).unwrap();
     assert_eq!(serialized.get("excluded"), Some(&serde_json::json!([])), "excluded must always serialize");
     assert!(lineage_view(c, "build:D-999").unwrap().is_none());
 
-    // r1-S2: corrupt or missing manifest blob surfaces an error instead of hiding exclusions as [].
+    // A corrupt or missing manifest blob surfaces an error instead of hiding exclusions as [].
     c.execute("UPDATE blobs SET bytes = ?2 WHERE digest = ?1", params![cp_hex, b"not json".as_slice()]).unwrap();
     assert!(lineage_view(c, "build:D-40").is_err(), "corrupt manifest blob must surface an error");
     c.execute("DELETE FROM blobs WHERE digest = ?1", [&cp_hex]).unwrap();
     assert!(lineage_view(c, "build:D-40").is_err(), "missing manifest blob must surface an error");
 }
 
-/// r2-nits: a malformed child payload in `resolve_children` does not fail the
+/// A malformed child payload in `resolve_children` does not fail the
 /// parent's confirm; that child is marked with `reason` + `detail`, and valid
 /// sibling children still resolve.
 #[test]

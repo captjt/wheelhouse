@@ -4,7 +4,7 @@
 
 use std::process::Command;
 
-/// E7 (review r1): `--request-id` is shown by its first 8 characters, not
+/// `--request-id` is shown by its first 8 characters, not
 /// bytes. A non-ASCII one used to panic (exit 101) before it was sent.
 #[test]
 fn a_request_id_of_any_characters_never_panics() {
@@ -29,7 +29,7 @@ fn a_request_id_of_any_characters_never_panics() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// V14b (M2-A r1): an invite code never goes in argv, where `ps` shows it.
+/// An invite code never goes in argv, where `ps` shows it.
 /// `--code CODE` is refused (exit 2) before anything is sent, and never
 /// echoed; `--code -` reads it from stdin.
 #[test]

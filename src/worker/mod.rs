@@ -1,23 +1,23 @@
-//! Fleet v2's worker (docs/fleet-v2.md §8): execution capacity that takes
+//! Fleet v2's worker: execution capacity that takes
 //! attempts and drives its own local Rex. In M1 it's embedded in `wh serve`
 //! (a fleet of one); in M2 a laptop's worker serves the Studio too.
 //!
-//! - [`journal`]: its own database, its key and ID (§5.3).
-//! - [`commands`]: what it does with each command (§10.6): offers,
-//!   preparation, the launch (§8.3 step 1), activation, cancel, settle.
-//! - [`local`]: the wrapper's endpoint, `/worker/local/v1/*` (§8.3).
-//! - [`wrapper`]: the wrapper itself, `wh __activate` (§8.3).
-//! - [`recover`]: §8.6 at boot and on a Rex restart, the register deadline
-//!   (V4), the wrapper's liveness (B4), the launch fence (V6), and
-//!   `reconcile_one` for the stall pass (V8).
-//! - [`deliver`] and [`readiness`]: safe input (§8.5).
+//! - [`journal`]: its own database, its key and ID.
+//! - [`commands`]: what it does with each command: offers,
+//!   preparation, the launch, activation, cancel, settle.
+//! - [`local`]: the wrapper's endpoint, `/worker/local/v1/*`.
+//! - [`wrapper`]: the wrapper itself, `wh __activate`.
+//! - [`recover`]: recovery at boot and on a Rex restart, the register
+//!   deadline, the wrapper's liveness, the launch fence, and
+//!   `reconcile_one` for the stall pass.
+//! - [`deliver`] and [`readiness`]: safe input.
 //! - [`link`]: `ControlLink`, the one way it talks to a control plane.
-//! - [`remote`]: `ControlLink::Remote`, enrollment and the pins (§10, M2).
-//! - [`rex`] and [`observe`]: its Rex (§8.7) and the mirror it reads.
+//! - [`remote`]: `ControlLink::Remote`, enrollment and the pins (M2).
+//! - [`rex`] and [`observe`]: its Rex and the mirror it reads.
 //! - [`workspace`]: isolated Git workspaces from its own clones, released
-//!   on every end, and their sweeper (§18.11, M3).
+//!   on every end, and their sweeper (M3).
 //!
-//! Locks (§8.1, N8): the journal's lock is never held while the hub's is
+//! Locks: the journal's lock is never held while the hub's is
 //! taken; the partition's lock is a leaf; the receipt signer has none.
 
 pub mod checkpoint;
@@ -61,43 +61,43 @@ use observe::Observe;
 pub use partition::Partition;
 pub use signer::ReceiptSigner;
 
-/// The worker's settings. Defaults are §10.8's.
+/// The worker's settings, with their defaults.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// V4: from `Bound`, how long a wrapper has to register
+    /// From `Bound`, how long a wrapper has to register
     /// (`execution.register_deadline`).
     pub register_deadline: Duration,
-    /// How long `/activate` holds a wrapper's poll (§8.3 step 3).
+    /// How long `/activate` holds a wrapper's poll.
     pub activate_hold: Duration,
     /// How long a registered wrapper's pane may look gone or foreign before
     /// it's taken as gone between reconciliations: the mirror can lag a
     /// new pane by a read.
     pub gone_grace: Duration,
-    /// The wrapper's binary: the worker's own `current_exe` (N). Its file
-    /// name is what a live wrapper's foreground process is called (N5).
+    /// The wrapper's binary: the worker's own `current_exe`. Its file
+    /// name is what a live wrapper's foreground process is called.
     pub wrapper: PathBuf,
     /// The socket the wrapper calls (`paths::socket`).
     pub socket: PathBuf,
     /// The PATH a Launch gets; `None`: the login shell's, read once per
-    /// boot (`review::agentcli::agent_path`, S6).
+    /// boot (`review::agentcli::agent_path`).
     pub path: Option<String>,
     /// How often the sweep runs.
     pub tick: Duration,
     /// How long the boot's reconciliation waits for complete coverage
-    /// before it runs anyway (§8.6 step 2).
+    /// before it runs anyway.
     pub boot_wait: Duration,
     /// How often Rex's `instance_id` is read again while it's followed,
-    /// besides each time the follower reconnects (C13).
+    /// besides each time the follower reconnects.
     pub rex_check: Duration,
     /// The slots this Mac has, counted across every control plane it takes
-    /// offers from (S9), unmanaged agents included (§10.6's Offer).
-    /// `u32::MAX` is no limit (M1 and M2, §8.2); M3 makes it a setting,
-    /// `execution.slots`, whose 0 is read as `u32::MAX` (§18.13).
+    /// offers from, unmanaged agents included.
+    /// `u32::MAX` is no limit (M1 and M2); M3 makes it a setting,
+    /// `execution.slots`, whose 0 is read as `u32::MAX`.
     pub slots: u32,
-    /// M3: what lists the repos it can prepare from a clone of its own
-    /// (§18.11), read at each Register; none lists nothing (tests).
+    /// M3: what lists the repos it can prepare from a clone of its own,
+    /// read at each Register; none lists nothing (tests).
     pub repos: Option<fn() -> std::collections::BTreeSet<String>>,
-    /// M3: how it prepares isolated Git workspaces (§18.11): the clones
+    /// M3: how it prepares isolated Git workspaces: the clones
     /// Build and Review configure, unless a test gives its own, and the git
     /// it runs.
     pub workspace: workspace::Settings,
@@ -121,7 +121,7 @@ impl Settings {
         }
     }
 
-    /// The wrapper's process name: its binary's file name (N5).
+    /// The wrapper's process name: its binary's file name.
     pub fn wrapper_name(&self) -> String {
         self.wrapper.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "wh".into())
     }
@@ -139,7 +139,7 @@ pub struct ExecStart {
     pub block: String,
 }
 
-/// What the control plane said to an exec (§8.3 step 5, N1).
+/// What the control plane said to an exec.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Admission {
     /// A11 (or A23a from Unknown with prior Starting) committed, with the
@@ -156,7 +156,7 @@ pub enum Admission {
 }
 
 /// Blob access for the embedded worker (and tests), bypassing HTTP while
-/// keeping the same digest and authorization rules (§26.5).
+/// keeping the same digest and authorization rules.
 pub trait Blobs: Send + Sync {
     /// Fetch `digest` for `attempt`.
     fn get_blob(&self, attempt: AttemptRef, digest: &crate::execution::ids::Digest) -> Result<Vec<u8>>;
@@ -167,14 +167,14 @@ pub trait Blobs: Send + Sync {
 }
 
 /// What an embedded worker needs of the control plane it runs beside,
-/// beyond its link (B2, N1, N10). M1-B's `control::admit::started_embedded`
+/// beyond its link. `control::admit::started_embedded`
 /// and the tracker's exec-failure release implement it. Called with no
 /// journal lock held; each takes the hub's lock itself.
 pub trait Admit: Send + Sync {
-    /// §5.4 #3b: commit A11 from Starting, or A23a from Unknown with prior
+    /// Commit A11 from Starting, or A23a from Unknown with prior
     /// Starting, idempotently, then `agents::adopt` under the same lock.
     fn started(&self, s: &ExecStart) -> Admission;
-    /// N10: the agent's exec failed after its admission: the tracker ends
+    /// The agent's exec failed after its admission: the tracker ends
     /// the attempt (A19t, `failed`, `exec_failed`).
     fn exec_failed(&self, s: &ExecStart, why: &str);
 }
@@ -187,11 +187,11 @@ type RemotePaneSeen = (BindingId, Option<String>, Option<crate::execution::wire:
 #[derive(Default)]
 struct Memory {
     /// Offers reserved this boot: their workspace, then the prepared folder.
-    /// A restart voids a reservation that never launched (§8.6 step 1).
+    /// A restart voids a reservation that never launched.
     spaces: HashMap<OfferId, (WorkspaceSpec, Option<String>)>,
     /// Each offered reservation's docket name, for bundle refs and result watches.
     dockets: HashMap<OfferId, String>,
-    /// V4's clock: when each launch was created, on this boot's clock.
+    /// The register deadline's clock: when each launch was created, on this boot's clock.
     created_at: HashMap<(BindingId, u32), Instant>,
     /// When each launch's wrapper first looked gone or foreign.
     absent_since: HashMap<(BindingId, u32), Instant>,
@@ -202,11 +202,11 @@ struct Memory {
     /// Panes this boot learned of, and when: the mirror may not show one
     /// yet, so its absence there proves nothing for a while.
     made: HashMap<String, Instant>,
-    /// A remote attempt's agent seen gone, and since when (B1, `remote`).
+    /// A remote attempt's agent seen gone, and since when (`remote`).
     remote_gone: HashMap<(BindingId, u32), Instant>,
     /// Remote launches whose cancel closes their pane, not proven closed yet.
     remote_close: std::collections::HashSet<(BindingId, u32)>,
-    /// Negotiated protocol features per control plane from the last Welcome (§28.1, r1-S3).
+    /// Negotiated protocol features per control plane from the last Welcome.
     features: HashMap<ControlId, std::collections::BTreeSet<String>>,
     /// Last seen `(binding, state, prompt)` per remote control plane, so a
     /// prompt or status change wakes the link's waiting exchange promptly.
@@ -222,7 +222,7 @@ pub struct Inner {
     started: Instant,
     pub signer: ReceiptSigner,
     pub partition: Partition,
-    /// Lock-free leaf tracking attempts whose final embedded result check finished (§26.6).
+    /// Lock-free leaf tracking attempts whose final embedded result check finished.
     pub results: results::Results,
     pub rex: rex::RexAdapter,
     pub observe: Arc<dyn Observe>,
@@ -235,12 +235,12 @@ pub struct Inner {
     /// An event was journaled: wakes the link.
     pub events: tokio::sync::Notify,
     /// The boot's reconciliation has run: the link registers, and so takes
-    /// offers, only after it (§8.1, C5).
+    /// offers, only after it.
     booted: tokio::sync::watch::Sender<bool>,
     path_env: OnceLock<String>,
     /// Creates under way: each Bind's runs as a task of its own.
     creates: tokio::sync::watch::Sender<usize>,
-    /// Its remote control planes' links (M2-A).
+    /// Its remote control planes' links.
     pub remote: remote::Remotes,
 }
 
@@ -256,12 +256,12 @@ impl std::ops::Deref for Worker {
 }
 
 impl Worker {
-    /// Open the journal in `dir` and begin a boot (§8.2, §8.6 step 1):
+    /// Open the journal in `dir` and begin a boot:
     /// reservations from another boot that never launched are void, and
-    /// the partition is rebuilt from the launches that haven't ended (N8).
+    /// the partition is rebuilt from the launches that haven't ended.
     pub fn open(dir: &Path, settings: Settings, observe: Arc<dyn Observe>, rex: rex::RexAdapter) -> Result<Worker> {
         let (mut journal, Identity { worker, key }) = Journal::open(dir)?;
-        // Drained before it stopped: still drained (M2-A r1).
+        // Drained before it stopped: still drained.
         let draining = journal.meta("draining")?.as_deref() == Some("1");
         let boot = journal.begin_boot()?;
         let partition = Partition::default();
@@ -277,8 +277,8 @@ impl Worker {
             checks::recover_at_boot(dir, t)?;
             Ok(held)
         })?;
-        // Each with whom it's held for (B6): a remote control plane's is
-        // the legacy hub's never, from before `agents::load` (N8).
+        // Each with whom it's held for: a remote control plane's is
+        // the legacy hub's never, from before `agents::load`.
         for (block, control, attempt) in held {
             let remote = remote::remote_in(&journal, control);
             partition.hold(&block, partition::Held { control, attempt, remote });
@@ -309,7 +309,7 @@ impl Worker {
         })))
     }
 
-    /// Lock-free handle to `worker::results` state for `agents::tick` (§26.6, §27.3).
+    /// Lock-free handle to `worker::results` state for `agents::tick`.
     pub fn results_handle(&self) -> results::Results {
         self.0.results.clone()
     }
@@ -319,7 +319,7 @@ impl Worker {
         self.mem(|m| m.features.insert(control, features));
     }
 
-    /// Install what the control plane beside it admits through (M1-B's).
+    /// Install what the control plane beside it admits through.
     pub fn set_admit(&self, a: Arc<dyn Admit>) {
         let _ = self.admit.set(a);
     }
@@ -403,7 +403,7 @@ impl Worker {
         Ok(())
     }
 
-    /// The PATH a Launch gets (S6): the setting's, or the login shell's,
+    /// The PATH a Launch gets: the setting's, or the login shell's,
     /// read once per boot, off the hub's lock.
     pub async fn path_env(&self) -> String {
         if let Some(p) = &self.settings.path {
@@ -416,7 +416,7 @@ impl Worker {
         self.path_env.get_or_init(|| p).clone()
     }
 
-    /// The wrapper's argv for a launch (§8.3): `<wh> __activate --correlation <hex> --socket <path>`.
+    /// The wrapper's argv for a launch: `<wh> __activate --correlation <hex> --socket <path>`.
     /// It holds no task and no secret.
     pub fn wrapper_argv(&self, correlation: crate::execution::ids::CorrelationId) -> Vec<String> {
         vec![
@@ -429,7 +429,7 @@ impl Worker {
         ]
     }
 
-    /// Close a pane and prove it (§8.3): the close succeeded, or the pane
+    /// Close a pane and prove it: the close succeeded, or the pane
     /// is shown gone. False when neither: try again later.
     pub async fn close_with_proof(&self, session: Option<&str>, block: &str) -> bool {
         let session = match session.filter(|s| !s.is_empty()) {
@@ -478,7 +478,7 @@ pub fn open_launches(t: &journal::Tx<'_>) -> Result<Vec<Launch>> {
     Ok(out)
 }
 
-// ---- The embedded worker in `wh serve` (§8.1, N8) ----------------------------
+// ---- The embedded worker in `wh serve` ---------------------------------------
 
 static INSTALLED: OnceLock<Worker> = OnceLock::new();
 static LATER: OnceLock<Arc<observe::Later>> = OnceLock::new();
@@ -488,20 +488,20 @@ pub fn installed() -> Option<Worker> {
     INSTALLED.get().cloned()
 }
 
-/// The receipt signer the tracker asks for `observed_exit` receipts (B1).
+/// The receipt signer the tracker asks for `observed_exit` receipts.
 pub fn signer() -> Option<ReceiptSigner> {
     INSTALLED.get().map(|w| w.signer.clone())
 }
 
-/// The embedded worker's lock-free results tracker (§26.6), read by `agents.rs`
+/// The embedded worker's lock-free results tracker, read by `agents.rs`
 /// under the hub lock so A19t waits for final result checks without taking the
 /// journal lock.
 pub fn results_handle() -> Option<results::Results> {
     INSTALLED.get().map(|w| w.results.clone())
 }
 
-/// `worker::boot` (N8): synchronously, before `agents::load`. Opens the
-/// journal (§5.3), makes the boot ID, rebuilds the partition and installs
+/// `worker::boot`: synchronously, before `agents::load`. Opens the
+/// journal, makes the boot ID, rebuilds the partition and installs
 /// the receipt signer. Takes no hub lock and calls no runtime.
 pub fn boot(state_dir: &Path) -> Result<Worker> {
     if let Some(w) = INSTALLED.get() {
@@ -516,7 +516,7 @@ pub fn boot(state_dir: &Path) -> Result<Worker> {
 }
 
 /// `worker::boot`, then its partition made the hub's to read (`Core::runs`),
-/// all before `agents::load` (N8; M2-B r1, S1): the tracker never takes a
+/// all before `agents::load`: the tracker never takes a
 /// pane this worker holds for another control plane, even before the
 /// control plane installs the worker.
 pub fn boot_into(core: &mut crate::hub::Core, state_dir: &Path) -> Result<Worker> {
@@ -530,11 +530,11 @@ pub fn expose(core: &mut crate::hub::Core, w: &Worker) {
     core.runs.partition = Some(w.partition.clone());
 }
 
-/// `worker::run_embedded` (§8.1): supervised in `serve` once the hub is
-/// shared. It reads the hub's mirror from now on, runs §8.6's recovery,
+/// `worker::run_embedded`: supervised in `serve` once the hub is
+/// shared. It reads the hub's mirror from now on, runs its recovery,
 /// then sweeps: deadlines, the wrappers' liveness, and recovery again
-/// whenever Rex's `instance_id` changes. Recovery never blocks new starts (S7).
-/// Beside it, isolated worktrees go as their attempts end (§18.11).
+/// whenever Rex's `instance_id` changes. Recovery never blocks new starts.
+/// Beside it, isolated worktrees go as their attempts end.
 pub async fn run_embedded(shared: crate::hub::Shared) {
     let Some(w) = installed() else { return };
     if let Some(l) = LATER.get() {

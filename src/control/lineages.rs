@@ -1,5 +1,5 @@
-//! Writable workspace lineages and their handoff (docs/fleet-v2.md §26.5,
-//! §28.4, M4r1-B5, M4r1-S4, M4r1-S5, r2-N4).
+//! Writable workspace lineages and their handoff from one home worker to
+//! another.
 //!
 //! States: `live` -> `moving` -> `live` (A5) or `parked` (failed restore);
 //! `live` -> `parked` (step 2 finds no current-generation checkpoint);
@@ -120,7 +120,7 @@ pub fn lineage_from_key(key: &str) -> Option<&str> {
     key.split_once(":writable:").map(|(_, l)| l)
 }
 
-/// Ensure an `exec_lineages` row exists when a writable run is accepted (§26.5, M4r1 notes).
+/// Ensure an `exec_lineages` row exists when a writable run is accepted.
 pub fn ensure_in_tx(c: &Connection, ws: &WorkspaceSpec, docket: &str, run: RunId, at: &str) -> Result<()> {
     let WorkspaceSpec::Git { repo, mode: IsolationMode::Writable, .. } = ws else { return Ok(()) };
     let Some(name) = lineage_name(ws, run) else { return Ok(()) };
@@ -138,12 +138,12 @@ pub fn is_busy(c: &Connection, repo: &str, lineage: &str) -> Result<bool> {
     Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM exec_attempts WHERE workspace_key = ?1 AND (phase <> 'ended' OR held = 1))", [key], |r| r.get(0))?)
 }
 
-/// Stamp `exec_lineages.writer_seq` and `exec_attempts.lineage_seq` at A5 (r2-N4).
+/// Stamp `exec_lineages.writer_seq` and `exec_attempts.lineage_seq` at A5.
 /// Also finishes a restore (`moving -> live`, setting `worker_id`, clearing `prev_worker` and `reason`),
 /// or sets the initial home `worker_id` on the first A5.
 pub fn on_a5(c: &Connection, lineage: &str, worker: WorkerId, attempt: AttemptRef, restoring: bool, at: &str) -> Result<u64> {
     let Some(row) = get(c, lineage)? else { return Ok(0) };
-    // Never revive or stamp an ended lineage (r1-SF10).
+    // Never revive or stamp an ended lineage.
     if row.state == LineageState::Ended {
         return Ok(0);
     }
@@ -165,7 +165,7 @@ pub fn on_a5(c: &Connection, lineage: &str, worker: WorkerId, attempt: AttemptRe
     Ok(seq)
 }
 
-/// Update `exec_lineages.last_writer` at A11 or A23a (§26.5, M4r1-B5, r2-N4).
+/// Update `exec_lineages.last_writer` at A11 or A23a.
 pub fn on_a11(c: &Connection, lineage: &str, attempt: AttemptRef, at: &str) -> Result<()> {
     let Some(row) = get(c, lineage)? else { return Ok(()) };
     if row.state == LineageState::Ended {
@@ -186,8 +186,8 @@ pub fn on_a11(c: &Connection, lineage: &str, attempt: AttemptRef, at: &str) -> R
     Ok(())
 }
 
-/// Park a `moving` lineage when its restore fails (`checkpoint_mismatch` or `checkpoint_incomplete`, §26.5).
-/// Leaves `worker_id = NULL` and keeps the bumped `generation` so the old home's return revives nothing (r2-N4).
+/// Park a `moving` lineage when its restore fails (`checkpoint_mismatch` or `checkpoint_incomplete`).
+/// Leaves `worker_id = NULL` and keeps the bumped `generation` so the old home's return revives nothing.
 pub fn on_restore_failed(c: &Connection, lineage: &str, reason: ReasonCode, at: &str) -> Result<bool> {
     let n = c.execute(
         "UPDATE exec_lineages SET state = 'parked', reason = ?2, worker_id = NULL, revision = revision + 1, updated_at = ?3 WHERE lineage = ?1 AND state = 'moving'",
@@ -198,7 +198,7 @@ pub fn on_restore_failed(c: &Connection, lineage: &str, reason: ReasonCode, at: 
 
 /// When `worker` registers again, revive any lineage parked by step 2 whose home
 /// is still `worker` (`worker_id = worker`, generation never moved). A lineage
-/// parked after a failed restore has `worker_id IS NULL` and is NEVER revived (r2-N4).
+/// parked after a failed restore has `worker_id IS NULL` and is NEVER revived.
 pub fn on_worker_registered(c: &Connection, worker: WorkerId, at: &str) -> Result<usize> {
     Ok(c.execute(
         "UPDATE exec_lineages SET state = 'live', reason = NULL, revision = revision + 1, updated_at = ?2 WHERE state = 'parked' AND worker_id = ?1",
@@ -206,7 +206,7 @@ pub fn on_worker_registered(c: &Connection, worker: WorkerId, at: &str) -> Resul
     )?)
 }
 
-/// End a lineage when its Build finishes or is discarded (`live`, `moving`, or `parked` -> `ended`, r2-N4).
+/// End a lineage when its Build finishes or is discarded (`live`, `moving`, or `parked` -> `ended`).
 /// Queues `ReleaseLineage { lineage, generation }` to its home worker if any.
 pub fn end(core: &mut Core, lineage: &str) -> Result<bool> {
     let at = core.clock.wall();
@@ -230,7 +230,7 @@ pub fn end(core: &mut Core, lineage: &str) -> Result<bool> {
 }
 
 /// Queue `ReleaseLineage { lineage, generation }` on the control lane, handling
-/// V19 `OutboxError::UnsupportedFeature` without failing the transaction.
+/// `OutboxError::UnsupportedFeature` without failing the transaction.
 pub(crate) fn queue_release_lineage(c: &Connection, worker: WorkerId, lineage: &str, generation: u32, at: &str) -> Result<bool> {
     let principal = cs::worker_principal(worker);
     let body = Command::ReleaseLineage(wire::ReleaseLineage { lineage: lineage.to_string(), generation });
@@ -245,7 +245,7 @@ pub(crate) fn queue_release_lineage(c: &Connection, worker: WorkerId, lineage: &
 }
 
 /// Rewrite any pending `RunChecks` for `(lineage, old_gen)` on `worker` in place
-/// as a minor-0 no-op `ReleaseOffer` so `cmd_seq` stays contiguous (V16, §26.5 step 4).
+/// as a minor-0 no-op `ReleaseOffer` so `cmd_seq` stays contiguous (step 4 of a move).
 fn void_pending_checks(c: &Connection, worker: WorkerId, lineage: &str, generation: u32) -> Result<usize> {
     let principal = cs::worker_principal(worker);
     let mut st = c.prepare("SELECT cmd_seq, body FROM exec_outbox WHERE principal = ?1 AND state = 'pending' AND body LIKE '%\"type\":\"run_checks\"%' ORDER BY cmd_seq")?;
@@ -266,7 +266,7 @@ fn void_pending_checks(c: &Connection, worker: WorkerId, lineage: &str, generati
 
 // ---- Move preview, move, restore_from_branch, auto_move ---------------------------------
 
-/// Reply body of `preview_move` (§26.5 step 3, §28.4).
+/// Reply body of `preview_move`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewMove {
     pub checkpoint: Digest,
@@ -277,7 +277,7 @@ pub struct PreviewMove {
     pub expected_checkpoint: Digest,
 }
 
-/// Explicit loss acknowledgement for `move` or `restore_from_branch` (§26.5, §28.4).
+/// Explicit loss acknowledgement for `move` or `restore_from_branch`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptLoss {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,10 +351,10 @@ fn load_checkpoint_manifest(c: &Connection, d: &Digest) -> Result<Option<Checkpo
     Ok(raw.and_then(|b| serde_json::from_slice::<Checkpoint>(&b).ok()))
 }
 
-/// Preview moving `lineage` (§26.5 step 3). Writes nothing.
+/// Preview moving `lineage`. Writes nothing.
 pub fn preview_move(core: &Core, lineage: &str, to: Option<WorkerId>) -> std::result::Result<PreviewMove, ApiError> {
     if to.is_some() {
-        return Err(api_error(ErrorCode::InvalidSpec, "Moving a lineage places its next builder run via §18 with no target pin; omit `to`."));
+        return Err(api_error(ErrorCode::InvalidSpec, "Moving a lineage takes no target: Wheelhouse places its next builder run itself. Omit `to`."));
     }
     let c = core.store.conn();
     let row = get(c, lineage)
@@ -395,7 +395,7 @@ enum CommitOutcome {
     Replayed(String),
 }
 
-/// Move `lineage` to a new home (§26.5 steps 1–4).
+/// Move `lineage` to a new home, in a move's four steps.
 pub fn move_lineage(core: &mut Core, lineage: &str, req: &MoveReq) -> std::result::Result<LineageView, ApiError> {
     match move_lineage_inner(core, lineage, req, None)? {
         CommitOutcome::Applied(v) => Ok(*v),
@@ -405,7 +405,7 @@ pub fn move_lineage(core: &mut Core, lineage: &str, req: &MoveReq) -> std::resul
 
 fn move_lineage_inner(core: &mut Core, lineage: &str, req: &MoveReq, owner_cmd: Option<OwnerCmd<'_>>) -> std::result::Result<CommitOutcome, ApiError> {
     if req.to.is_some() {
-        return Err(api_error(ErrorCode::InvalidSpec, "Moving a lineage places its next builder run via §18 with no target pin; omit `to`."));
+        return Err(api_error(ErrorCode::InvalidSpec, "Moving a lineage takes no target: Wheelhouse places its next builder run itself. Omit `to`."));
     }
     let at = core.clock.wall();
     let (row, cp_d, manifest, lost_attempt) = {
@@ -475,7 +475,7 @@ fn move_lineage_inner(core: &mut Core, lineage: &str, req: &MoveReq, owner_cmd: 
                 }
             },
         };
-        // Step 3: `expected_checkpoint` from `preview_move` is required (§26.5 step 3, r1-SF8).
+        // Step 3: `expected_checkpoint` from `preview_move` is required.
         let want_cp =
             req.expected_checkpoint.as_ref().ok_or_else(|| api_error(ErrorCode::InvalidSpec, format!("Moving {lineage} requires expected_checkpoint from preview_move.")))?;
         let latest_known =
@@ -511,7 +511,7 @@ fn commit_move(
     let mut api_err: Option<ApiError> = None;
     let res = core.commit(&[Who::Hub], |tx, s| {
         let c = tx.conn();
-        // 1. Deduplicate owner commands atomically inside the commit transaction (r1-B3).
+        // 1. Deduplicate owner commands atomically inside the commit transaction.
         if let Some(oc) = &owner_cmd {
             let existing: Option<(String, String, String)> = c
                 .query_row("SELECT subject, digest, response FROM exec_owner_commands WHERE principal = 'owner' AND command_id = ?1", [oc.command_id.hex()], |r| {
@@ -526,7 +526,7 @@ fn commit_move(
                 return Err(anyhow!("owner command conflict"));
             }
         }
-        // 2. Re-check revision, allowed state, and busy status inside the transaction (r1-B3).
+        // 2. Re-check revision, allowed state, and busy status inside the transaction.
         let Some(current) = get(c, &row.lineage)? else {
             api_err = Some(api_error(ErrorCode::NotFound, format!("There's no lineage {}.", row.lineage)));
             return Err(anyhow!("lineage missing"));
@@ -613,7 +613,7 @@ fn commit_move(
         }
     };
     if matches!(outcome, CommitOutcome::Applied(_)) {
-        // §29.4 kill point: the move committed, `Prepare` not sent yet.
+        // Kill point: the move committed, `Prepare` not sent yet.
         crate::fault::point("lineage.move");
         core.runs.outbox.notify_waiters();
         core.runs.wake();
@@ -621,7 +621,7 @@ fn commit_move(
     Ok(outcome)
 }
 
-/// Restore a parked lineage from a remote branch tip on GitHub (§26.5, M4r1-S5).
+/// Restore a parked lineage from a remote branch tip on GitHub.
 /// Fetches `refs/heads/<branch>` off the hub lock, creates a clean verified
 /// checkpoint at its tip, and transitions the lineage to `moving` at `generation + 1`.
 pub async fn restore_from_branch(shared: &Shared, lineage: &str, req: &RestoreBranchReq) -> std::result::Result<LineageView, ApiError> {
@@ -657,7 +657,7 @@ async fn restore_from_branch_inner(
             e.revision = Some(row.revision);
             return Err(e);
         }
-        // §26.5 (r1-B3): `restore_from_branch` is only for a parked lineage.
+        // `restore_from_branch` is only for a parked lineage.
         if row.state != LineageState::Parked {
             return Err(api_error(ErrorCode::InvalidState, format!("Lineage {lineage} must be parked to restore from a branch (currently {}).", cs::word(&row.state))));
         }
@@ -684,7 +684,7 @@ async fn restore_from_branch_inner(
     let creator = row.last_writer.unwrap_or(lost_attempt);
 
     // Off the lock: ls-remote without `clone_lock`, then fetch holding `clone_lock`,
-    // both with network timeouts, then cut bundle & compute tree digest (r2-SF2).
+    // both with network timeouts, then cut bundle & compute tree digest.
     let (cp, cp_bytes, bundle_bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
         let clone = settings.resolve_clone(&repo).ok_or_else(|| anyhow!("control plane has no clone configured for {repo}"))?;
         let full_ref = if branch_c.starts_with("refs/heads/") { branch_c.clone() } else { format!("refs/heads/{branch_c}") };
@@ -725,7 +725,7 @@ async fn restore_from_branch_inner(
     )
 }
 
-/// Automatic move check run from `dispatch::drive` (§26.5, M4r1-S5):
+/// Automatic move check run from `dispatch::drive`:
 /// moves a `live` lineage automatically ONLY when:
 /// 1. Step 1 passes (no active/held attempt on writer key);
 /// 2. Step 2 passes (verified checkpoint of current generation matching `last_writer`);
@@ -807,9 +807,9 @@ fn waiting_run_age_ms(c: &Connection, lineage: &str, now: &str) -> Result<Option
     Ok(oldest)
 }
 
-// ---- Owner API routes (§28.4) -----------------------------------------------------------
+// ---- Owner API routes -------------------------------------------------------------------
 
-/// Owner API routes for lineages (§28.4), merged by M4-G in `server.rs`.
+/// Owner API routes for lineages, merged in `server.rs`.
 pub fn routes() -> Router<Shared> {
     Router::new().route("/api/v1/lineages/{lineage}", route_get(get_route)).route("/api/v1/lineages/{lineage}/commands", post(command_route))
 }
@@ -960,7 +960,7 @@ mod tests {
     use crate::execution::workspace::{CHECKPOINT_VERSION, Checkpoint, ReturnBundle};
     use std::collections::BTreeMap;
 
-    /// Review r2: lineage command replay hashes a canonical body (matching
+    /// Lineage command replay hashes a canonical body (matching
     /// `effects.rs:1395`) so reordered JSON keys and whitespace replay with
     /// 200 and `x-wh-replayed: true`, while a semantically different body
     /// still returns 409 `request_conflict`.

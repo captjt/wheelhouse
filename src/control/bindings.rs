@@ -1,5 +1,4 @@
-//! Live input by binding (docs/fleet-v2.md §9.2's binding rows, §10.6's
-//! `Deliver`, §8.5; M2-D): text typed into a run's pane, and a permission
+//! Live input by binding (the worker's `Deliver`): text typed into a run's pane, and a permission
 //! prompt answered, by the worker that holds the pane, never by a label or
 //! a block another Mac may also have.
 //!
@@ -20,7 +19,7 @@
 //!   blocks more typing into that binding until its word comes, the
 //!   binding moves on, or its owner resolves it (T11).
 
-// The API's own error body (§3.5), answered as it is.
+// The API's own error body, answered as it is.
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
@@ -73,9 +72,9 @@ pub const ANSWER_TTL_MS: u32 = 30_000;
 /// Past its wait for Ready, how long a delivery's worker has to take it
 /// before it's expired.
 pub const DELIVERY_GRACE: Duration = Duration::from_secs(20);
-/// The longest wait for Ready a caller may ask (§10.8's initial prompt's).
+/// The longest wait for Ready a caller may ask (an initial prompt's).
 pub const MAX_WAIT_MS: u64 = 90_000;
-/// A worker quiet this long is away (§10.8's `stale_after`).
+/// A worker quiet this long is away (its link's `stale_after`).
 const STALE_AFTER: Duration = Duration::from_secs(30);
 /// The longest text pasted into a pane (`server::send_to`'s limit).
 const MAX_TEXT: usize = 16_000;
@@ -123,7 +122,7 @@ fn first_of(d: &DeliveryDisposition) -> &DeliveryDisposition {
 
 // ---- requests ---------------------------------------------------------------------------
 
-/// `POST /api/v1/bindings/{binding}/deliveries` (§9.2).
+/// `POST /api/v1/bindings/{binding}/deliveries`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveryRequest {
@@ -136,7 +135,7 @@ pub struct DeliveryRequest {
     pub wait_ms: u64,
 }
 
-/// `POST /api/v1/bindings/{binding}/answer` (§9.2): `prompt` is the digest
+/// `POST /api/v1/bindings/{binding}/answer`: `prompt` is the digest
 /// of the prompt the person saw (`approve::prompt_digest`).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -167,12 +166,12 @@ fn shown_take(id: DeliveryId) -> Option<Shown> {
 }
 
 /// Time window in which a remote `UserPromptSubmit` hook can match a
-/// Wheelhouse delivery (r1-N2): covers `MAX_WAIT_MS` (90 s) + `DELIVERY_GRACE`
+/// Wheelhouse delivery: covers `MAX_WAIT_MS` (90 s) + `DELIVERY_GRACE`
 /// (20 s) plus hook delivery slack.
 pub(super) const DELIVERY_MATCH_WINDOW_SECS: i64 = 180;
 
 /// One normalized digest for comparing a delivered message against a
-/// `UserPromptSubmit` hook in either order (r1-N2): trims both ends.
+/// `UserPromptSubmit` hook in either order: trims both ends.
 pub(super) fn normalized_prompt_digest(text: &str) -> Digest {
     Digest::of(format!("wh-prompt-text/v1\n{}", text.trim()).as_bytes())
 }
@@ -293,7 +292,7 @@ pub fn remote_agents(c: &Connection, docket: &str) -> Result<Vec<(BindingRow, cr
 /// Which remote binding a docket's pane-keyed route means (`send_to`,
 /// approve, the composer). A remote agent is named by its binding's ID,
 /// never by a pane's block, which two Macs may number alike: a block
-/// always means this hub's own pane, as before (M2-D r1). With none named,
+/// always means this hub's own pane, as before. With none named,
 /// the docket's one remote agent when no agent of its is tracked here.
 /// `None`: the docket's own path, as today. Several remote agents and none
 /// named is refused: never a guess.
@@ -385,7 +384,7 @@ pub fn blocking(c: &Connection, b: BindingId, generation: BindingGen) -> Result<
     r.map(|(d, s)| Ok((DeliveryId::parse(&d)?, s))).transpose()
 }
 
-/// §9.2's delivery, under the hub lock: replayed by its ID; refused for
+/// A delivery, under the hub lock: replayed by its ID; refused for
 /// another generation (409 `stale_revision`), a binding no worker drives,
 /// one whose worker is away (503, nothing kept) or one that unclear input
 /// blocks (409 `invalid_state`); stale at once for a binding that's gone;
@@ -421,7 +420,7 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
         Err(NotLive::NotDriven(why)) => return Err(refuse(ErrorCode::InvalidState, why)),
         Err(NotLive::Away(why)) => return Err(refuse(ErrorCode::Unavailable, why)),
         Err(NotLive::Gone(_)) => {
-            // Stale at once (§10.6): kept as such, so a replay says the same.
+            // Stale at once: kept as such, so a replay says the same.
             let d = DeliveryDisposition::Stale;
             core.store.write(|tx| insert(tx.conn(), req.delivery_id, b, req.generation, &cs::word(&req.kind), digest.as_str(), "stale", Some(&d), None)).map_err(store_err)?;
             return Ok(Queued { delivery: req.delivery_id, state: "stale".into(), disposition: Some(d), replayed: false, expire_after: None });
@@ -453,7 +452,7 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
     if let Some(p) = t.wake_provider {
         poke(core, &cs::provider_principal(p));
     }
-    // An initial prompt with no wait waits for Ready as long as §10.8 gives it.
+    // An initial prompt with no wait waits for Ready as long as the worker's `INITIAL_WAIT`.
     let waits = if wait_ms == 0 && req.kind == DeliveryKind::InitialPrompt { crate::worker::deliver::INITIAL_WAIT } else { Duration::from_millis(wait_ms) };
     Ok(Queued { delivery: req.delivery_id, state: "queued".into(), disposition: None, replayed: false, expire_after: Some(waits + DELIVERY_GRACE) })
 }
@@ -735,7 +734,7 @@ pub async fn send(shared: &Shared, b: &BindingRow, text: &str, nonce: Option<&st
 
 // ---- answers -------------------------------------------------------------------------------
 
-/// What an answer came to (§9.2): `confirmed`, `stale`, `unavailable` or
+/// What an answer came to: `confirmed`, `stale`, `unavailable` or
 /// `uncertain`, with why in words.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Answered {
@@ -751,7 +750,7 @@ impl Answered {
     }
 
     /// Its status and body: 200 confirmed or unavailable, 409 stale, 502
-    /// uncertain (§9.2).
+    /// uncertain.
     pub fn response(&self, nonce: DeliveryId) -> (StatusCode, Value) {
         let mut v = json!({ "result": self.result, "nonce": nonce });
         if let Some(w) = &self.why {
@@ -775,7 +774,7 @@ impl Answered {
     }
 }
 
-/// A worker's disposition of an answer, as §9.2's result.
+/// A worker's disposition of an answer, as the answer's result.
 fn answered(state: &str, d: Option<&DeliveryDisposition>) -> Answered {
     match (state, d.map(first_of)) {
         ("delivered", Some(DeliveryDisposition::Delivered { started })) => Answered { result: "confirmed", why: None, cleared: *started },
@@ -788,7 +787,7 @@ fn answered(state: &str, d: Option<&DeliveryDisposition>) -> Answered {
     }
 }
 
-/// §9.2's answer: replayed by its nonce; refused before anything is sent
+/// An answer: replayed by its nonce; refused before anything is sent
 /// for another generation (stale), a binding that's gone (stale), a worker
 /// that's away or an agent whose prompts Wheelhouse doesn't answer
 /// (unavailable). Else its row and its `Answer` in one commit, then the
@@ -823,7 +822,7 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                 if !crate::approve::answers(&t.app) {
                     return Ok(Answered::new("unavailable", format!("Wheelhouse doesn't answer {}'s prompts yet. Answer it in Rex.", crate::mirror::app_name(&t.app))));
                 }
-                // r1-S3: fill Shown {record, words} from control::live when req.prompt matches its digest.
+                // Fill Shown {record, words} from control::live when req.prompt matches its digest.
                 let mut shown = shown;
                 if shown.record.is_none()
                     && shown.words.is_none()
@@ -856,7 +855,7 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                     poke(&core, &cs::provider_principal(p));
                 }
                 // Expired on time even when this caller goes away first (a
-                // phone's request timed out): never pressed late (M2-D r1).
+                // phone's request timed out): never pressed late.
                 let (sh, id, wait) = (shared.clone(), req.nonce, answer_wait());
                 tokio::spawn(async move {
                     tokio::time::sleep(wait).await;
@@ -870,7 +869,7 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
     };
     let (state, d) = settled(shared, req.nonce, answer_wait()).await.map_err(store_err)?;
     if state == "queued" && queued {
-        // Not heard of in time: it can't be pressed late (§9.2: no
+        // Not heard of in time: it can't be pressed late (no
         // approval waits in an outbox).
         expire(shared, req.nonce).map_err(store_err)?;
     }
@@ -879,7 +878,7 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
 
 // ---- the worker's word ------------------------------------------------------------------
 
-/// A worker's `Delivered` (§4.2's events beside the table), in its batch's
+/// A worker's `Delivered` (an event handled beside the transition table), in its batch's
 /// transaction: the row of a delivery or answer to one of that worker's
 /// bindings takes its disposition, unless it's settled already. A
 /// confirmed answer writes its `approval` entry, and a confirmed message
@@ -951,7 +950,7 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindi
 
 // ---- routes ---------------------------------------------------------------------------------
 
-/// `/api/v1/bindings/*` (§9.2), on the hub's own listeners and checks.
+/// `/api/v1/bindings/*`, on the hub's own listeners and checks.
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/v1/bindings/{binding}/deliveries", post(deliveries_post))

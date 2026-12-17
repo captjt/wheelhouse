@@ -428,7 +428,7 @@ enum SettingsLive {
     // ---- registry-driven renderer helpers ----
 
     /// All 22 schema `Kind`s rendered by `RegistryEntryRow`. Fleet v2's
-    /// `accounts`, `aging` and `admission` (docs/fleet-v2.md §18.13) show
+    /// `accounts`, `aging` and `admission` show
     /// read-only until their editors land; `wh settings` edits them.
     static let supportedSchemaKinds: Set<String> = [
         "bool", "int", "float", "choice", "text", "list",

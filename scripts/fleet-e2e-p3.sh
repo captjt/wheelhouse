@@ -141,7 +141,7 @@ for path in "D-1/set" "D-1/intent" "D-1/hold"; do
   code=$(try -X POST "$(base studio)/api/dockets/$path" -d '{"title": "x", "text": "x", "reason": "x"}')
   [ "$code" -ge 400 ] || fail "the studio wrote $path: $code"
 done
-# Nor does it start an agent on its copy (T01): refused before its Rex is
+# Nor does it start an agent on its copy: refused before its Rex is
 # asked for anything, so no pane opens there and the task goes nowhere.
 blocks() { jq '[.. | objects | select(has("block_id"))] | length' "$t/$1/rex.json"; }
 b0=$(blocks studio)

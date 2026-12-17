@@ -1,4 +1,4 @@
-// Run milestones in the timeline (docs/fleet-v2.md §6.5, S7): each
+// Run milestones in the timeline: each
 // `observed` entry with `what: "run"` reads as one short line, as the hub's
 // `diffs::run_label` writes it for `wh show`. Pure, so `npm test` runs it.
 
@@ -68,7 +68,7 @@ export function runAliases(entries: { data?: unknown }[]): Map<string, string> {
   return out;
 }
 
-// ---- runs and workers, as the owner API answers them (docs/fleet-v2.md §3, §9) ----
+// ---- runs and workers, as the owner API answers them ----
 //
 // The words are the CLI's (`wh run show`, `wh run ls`, `wh workers`), so a
 // run reads the same in a terminal, the web and the phone. Everything here
@@ -90,7 +90,7 @@ export type AttemptPhase =
   | "quarantined"
   | "ended";
 
-/** How fresh the live view of an attempt (or a worker) is (§3.4). */
+/** How fresh the live view of an attempt (or a worker) is. */
 export type Observation =
   | { quality: "current"; age_ms?: number }
   | { quality: "stale"; age_ms?: number; reason?: string }
@@ -127,19 +127,19 @@ export type AttemptState = {
   created_at: string;
 };
 
-/** One of §9.2's commands, as `permitted` names them. */
+/** One of a run's commands, as `permitted` names them. */
 export type Action = "cancel" | "retry" | "resolve" | "mark_lost";
 
 export type RunAllocation = { attempt: number; class: string; amount: number; state: string };
 
-/** One file handed back in a role's result (§26.6, §28.1). */
+/** One file handed back in a role's result. */
 export type FileRef = {
   path: string;
   digest: string;
   bytes: number;
 };
 
-/** One admitted role result on `RunState.results` (§26.6, §28.2). */
+/** One admitted role result on `RunState.results`. */
 export type ResultView = {
   attempt: AttemptRef;
   name: string;
@@ -167,13 +167,13 @@ export type RunState = {
   updated_at: string;
   attempts?: AttemptState[];
   allocations?: RunAllocation[];
-  /** Admitted role results (§26.6, §28.2). */
+  /** Admitted role results. */
   results?: ResultView[];
-  /** Timestamp when a controller requested `finish` (§26.2, §28.2). */
+  /** Timestamp when a controller requested `finish`. */
   finish_requested_at?: string | null;
   /** What a command may do now: only `GET /api/v1/runs/{run}` and the feed say. */
   permitted?: Action[];
-  /** A live remote binding's status, waiting permission prompt, and observation (`control::live`, B6, r1-S1). */
+  /** A live remote binding's status, waiting permission prompt, and observation (`control::live`). */
   live?: {
     state?: string | null;
     prompt?: { record: string; updated_at: string; kind?: string | null; words?: string | null; digest: string } | null;
@@ -181,7 +181,7 @@ export type RunState = {
   } | null;
 };
 
-/** `{"error": ApiError}`'s inside (§3.5). */
+/** `{"error": ApiError}`'s inside. */
 export type ApiErrorBody = {
   code: string;
   message: string;
@@ -195,7 +195,7 @@ export type ApiErrorBody = {
   binding?: string;
 };
 
-/** One agent capability reported by a worker (§3.6, §23.2). */
+/** One agent capability reported by a worker. */
 export type AgentCap = {
   app: "claude-code" | "codex" | "agy" | "pi" | string;
   version?: string | null;
@@ -203,7 +203,7 @@ export type AgentCap = {
   models?: string[];
 };
 
-/** One runtime capability reported by a worker (§3.6, §23.2). */
+/** One runtime capability reported by a worker. */
 export type RuntimeCap = {
   kind: string;
   version?: string;
@@ -214,7 +214,7 @@ export type RuntimeCap = {
   input?: { readiness: boolean; paste: boolean; keys: boolean; answers?: string[] };
 };
 
-/** Workspace capabilities reported by a worker (§3.6). */
+/** Workspace capabilities reported by a worker. */
 export type WorkspaceCaps = {
   folder: boolean;
   modes: string[];
@@ -223,7 +223,7 @@ export type WorkspaceCaps = {
   repos?: string[];
 };
 
-/** A worker's reported capabilities in full (§3.6, §23.2). */
+/** A worker's reported capabilities in full. */
 export type Capabilities = {
   protocol?: { major: number; minor_min: number; minor_max: number };
   features?: string[];
@@ -237,7 +237,7 @@ export type Capabilities = {
   ephemeral?: boolean;
 };
 
-/** A worker's current grant (§3.6, §19.2). */
+/** A worker's current grant. */
 export type Grant = {
   revision?: number;
   projects?: string[];
@@ -248,7 +248,7 @@ export type Grant = {
   labels?: string[];
 };
 
-/** Live capacity report from a worker (§3.13, §23.2). */
+/** Live capacity report from a worker. */
 export type CapacityNow = {
   slots_free: number;
   slots_total: number;
@@ -263,7 +263,7 @@ export type Coverage =
   | { coverage: "partial"; missing: string[] }
   | { coverage: "failed"; why: string };
 
-/** One runtime as served on WorkerView (§23.2). */
+/** One runtime as served on WorkerView. */
 export type RuntimeView = {
   instance: string;
   boot: string;
@@ -272,7 +272,7 @@ export type RuntimeView = {
   quarantined: boolean;
 };
 
-/** A remote worker's link diagnostics (§23.2). */
+/** A remote worker's link diagnostics. */
 export type LinkView = {
   connection: number;
   session_age_ms: number;
@@ -285,7 +285,7 @@ export type LinkView = {
   last_register_at?: string | null;
 };
 
-/** One live or held attempt brief on WorkerView (§23.2). */
+/** One live or held attempt brief on WorkerView. */
 export type AttemptBrief = {
   attempt: AttemptRef;
   alias: string;
@@ -294,7 +294,7 @@ export type AttemptBrief = {
   held: boolean;
 };
 
-/** A worker as served by the owner API and change feed (§23.2). */
+/** A worker as served by the owner API and change feed. */
 export type WorkerView = {
   worker: string;
   label: string;
@@ -320,14 +320,14 @@ export type WorkerView = {
   live?: AttemptState[];
 };
 
-/** One pool member on PoolView (§19.6). */
+/** One pool member on PoolView. */
 export type PoolMember = {
   worker: string;
   label: string;
   state: string;
 };
 
-/** A provider pool's offer as served (`src/execution/wire.rs`, §3.13, §19.1). */
+/** A provider pool's offer as served (`src/execution/wire.rs`). */
 export type PoolOffer = {
   pool: string;
   template: string;
@@ -336,7 +336,7 @@ export type PoolOffer = {
   max?: number | null;
 };
 
-/** A host pool or provider pool (§19.6, §23.2). */
+/** A host pool or provider pool. */
 export type PoolView = {
   name: string;
   kind: "host" | "provider";
@@ -350,13 +350,13 @@ export type PoolView = {
   revision: number;
 };
 
-/** M4 effect ledger kinds (§25.3). */
+/** M4 effect ledger kinds. */
 export type EffectKind = "push" | "pr_create" | "review_post" | "comment_reply" | "issue_comment" | "reviewers_request" | string;
 
-/** M4 effect ledger states (§25.3). */
+/** M4 effect ledger states. */
 export type EffectState = "proposed" | "authorized" | "sending" | "confirmed" | "unknown" | "denied" | "invalidated" | "failed" | string;
 
-/** Owner actions permitted on an effect (§25.3, §28.4). */
+/** Owner actions permitted on an effect. */
 export type EffectAction = "authorize" | "deny" | "resolve" | "lookup" | "retry";
 
 export type BasisKind = "approval" | "policy" | "rule" | string;
@@ -367,7 +367,7 @@ export type Basis = {
   detail: string;
 };
 
-/** Provider receipt returned when an effect is confirmed (§25.3). */
+/** Provider receipt returned when an effect is confirmed. */
 export type ProviderReceipt =
   | { kind: "pushed"; branch: string; sha: string }
   | { kind: "pr"; number: number; url: string; reused: boolean }
@@ -376,14 +376,14 @@ export type ProviderReceipt =
   | { kind: "requested"; reviewers: string[] }
   | { kind: string; [key: string]: unknown };
 
-/** One lookup attempt record on `GET /api/v1/effects/{effect}` (§28.4). */
+/** One lookup attempt record on `GET /api/v1/effects/{effect}`. */
 export type LookupRecord = {
   at: string;
   found: "found" | "absent" | "failed" | string;
   detail?: string | null;
 };
 
-/** Effect view served by `/api/v1/effects*` and the `effect:` feed subject (§25.3, §28.4). */
+/** Effect view served by `/api/v1/effects*` and the `effect:` feed subject. */
 export type EffectView = {
   effect: string;
   op_key: string;
@@ -409,7 +409,7 @@ export type EffectView = {
   updated_at: string;
 };
 
-/** `GET /api/v1/effects/{effect}` response: `EffectView` plus the last 10 lookups (§28.4). */
+/** `GET /api/v1/effects/{effect}` response: `EffectView` plus the last 10 lookups. */
 export type EffectDetailResponse = EffectView & {
   lookups?: LookupRecord[];
 };
@@ -419,7 +419,7 @@ export type EffectsListResponse = {
   next?: string | null;
 };
 
-/** Writable workspace lineage state (§26.5, §28.4). */
+/** Writable workspace lineage state. */
 export type LineageState = "live" | "moving" | "parked" | "ended" | string;
 
 export type ExcludeWhy = "ignored" | "oversized" | "symlink_outside" | "lfs" | "submodule" | "hard_link" | "special_file" | "unsafe_path" | string;
@@ -438,7 +438,7 @@ export type LineageCheckpoint = {
   at: string;
 };
 
-/** Lineage view served by `/api/v1/lineages/{lineage}` and the `lineage:` feed subject (§28.4). */
+/** Lineage view served by `/api/v1/lineages/{lineage}` and the `lineage:` feed subject. */
 export type LineageView = {
   lineage: string;
   repo: string;
@@ -453,7 +453,7 @@ export type LineageView = {
   revision: number;
 };
 
-/** Reply body of `preview_move` (§26.5 step 3, §28.4). */
+/** Reply body of `preview_move`. */
 export type PreviewMove = {
   checkpoint: string;
   tip: string;
@@ -462,13 +462,13 @@ export type PreviewMove = {
   expected_checkpoint: string;
 };
 
-/** Explicit loss acknowledgement for `move` or `restore_from_branch` (§26.5, §28.4). */
+/** Explicit loss acknowledgement for `move` or `restore_from_branch`. */
 export type AcceptLoss = {
   checkpoint?: string | null;
   lost_attempt: AttemptRef;
 };
 
-/** One subject in the change feed (§21.2). Unknown kinds are skipped safely. */
+/** One subject in the change feed. Unknown kinds are skipped safely. */
 export type FeedSubject =
   | { kind: "run"; run: string }
   | { kind: "worker"; worker: string }
@@ -479,7 +479,7 @@ export type FeedSubject =
   | { kind: "lineage"; lineage: string }
   | { kind: string; [key: string]: unknown };
 
-/** One item in a snapshot page or changes page (§21.2). */
+/** One item in a snapshot page or changes page. */
 export type FeedChange = {
   seq: number;
   subject: FeedSubject;
@@ -509,7 +509,7 @@ export function parseCursorSeq(cursor: string | null | undefined): number {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
-/** The `run` event on `/api/events` (§9.2). */
+/** The `run` event on `/api/events`. */
 export type RunEvent = { run: string; docket: string; revision: number };
 
 const said = (s?: string | null) => (s ? s.replace(/_/g, " ") : "");
@@ -694,8 +694,8 @@ export function commandBody(r: Pick<RunState, "revision">, c: Command, commandId
 /**
  * A form's command ID: the same one while what it would send is the same
  * (the action, its choices, the revision and attempt shown), so pressing
- * again after "it may have gone through" gets the hub's first answer back
- * (§9.1), and a new one once any of that changes.
+ * again after "it may have gone through" gets the hub's first answer back,
+ * and a new one once any of that changes.
  */
 export class CommandIds {
   private key: string | null = null;
@@ -760,7 +760,7 @@ export const runPath = (id: string) => `/api/v1/runs/${encodeURIComponent(id)}`;
 export const COMMAND_TIMEOUT_MS = 30_000;
 
 /**
- * Send a command on a run as it was read (§9.5, as `wh run` does): its
+ * Send a command on a run as it was read (as `wh run` does): its
  * command ID, the revision read and the attempt shown. On `stale_revision`,
  * the run is read again so the person sees what changed and is asked again.
  */
@@ -811,8 +811,7 @@ class FeedError extends Error {
 }
 
 /**
- * The runs, workers and pools the app holds, shared by every view of them
- * (docs/fleet-v2.md §21.8).
+ * The runs, workers and pools the app holds, shared by every view of them.
  *
  * In M3 it follows the change feed: a snapshot page by page, then `changes`
  * from its cursor. Every subject is ordered by its change row's `seq`
@@ -826,7 +825,7 @@ class FeedError extends Error {
  * events). Also retains M2 readList/readRun compatibility when the feed
  * hasn't been started or isn't served by an older hub.
  */
-/** Default kinds subscribed on `/api/v1/snapshot` and `/api/v1/changes` (§21.3, M4). */
+/** Default kinds subscribed on `/api/v1/snapshot` and `/api/v1/changes` (M4). */
 export const FEED_KINDS = "run,worker,pool,effect,lineage";
 
 export class RunBook {
@@ -836,7 +835,7 @@ export class RunBook {
   private poolsMap = new Map<string, PoolView>();
   private effectsMap = new Map<string, EffectView>();
   private lineagesMap = new Map<string, LineageView>();
-  /** Highest change-feed seq seen per subject (including removals), for §21.8 ordering. */
+  /** Highest change-feed seq seen per subject (including removals), for ordering. */
   private runSeqs = new Map<string, number>();
   private workerSeqs = new Map<string, number>();
   private poolSeqs = new Map<string, number>();
@@ -852,7 +851,7 @@ export class RunBook {
   private subs = new Set<() => void>();
   private started = new Map<string, number>();
   private seen = new WeakSet<object>();
-  /** Change-feed state (§21.8). */
+  /** Change-feed state. */
   cursor: string | null = null;
   cursorSeq = 0;
   feedActive = false;
@@ -1145,7 +1144,7 @@ export class RunBook {
   }
 
   /**
-   * Apply one change from a snapshot or changes page (§21.8).
+   * Apply one change from a snapshot or changes page.
    * Higher `seq` wins; a repeated or older `seq` is a no-op; `remove` drops
    * the subject. Unknown subject kinds are ignored safely.
    */
@@ -1239,13 +1238,13 @@ export class RunBook {
         return false;
       }
       default:
-        // docket hints, provider, or future kinds: ignored safely (§21.2).
+        // docket hints, provider, or future kinds: ignored safely.
         return false;
     }
   }
 
   /**
-   * Drop every cached subject on a 410 `cursor_expired` (§21.8) and mark
+   * Drop every cached subject on a 410 `cursor_expired` and mark
    * `resyncing = true` so views show nothing stale as actionable meanwhile.
    */
   private clearForResync() {
@@ -1272,7 +1271,7 @@ export class RunBook {
   }
 
   /**
-   * Take a full snapshot page by page (§21.3, §21.8). Restarts from page 1
+   * Take a full snapshot page by page. Restarts from page 1
    * if a page token expires with 410 mid-snapshot.
    */
   async snapshot(kinds = FEED_KINDS, limit = 200): Promise<void> {
@@ -1336,7 +1335,7 @@ export class RunBook {
   }
 
   /**
-   * Poll `/api/v1/changes` from the held cursor (§21.4, §21.8).
+   * Poll `/api/v1/changes` from the held cursor.
    * Follows `more: true` immediately; on 410 drops all cached state and takes
    * a fresh snapshot; on transport or 5xx/429 failure leaves the cursor
    * unchanged and schedules a retry with exponential backoff (honoring `retry_after_ms`).
@@ -1605,7 +1604,7 @@ export class RunBook {
     if (this.feedActive || this.resyncing) {
       if (c.all || c.refresh) return [this.pullChanges().catch(() => {})];
       // Before the server wires `changes` hints, M1's `run` event wakes a changes pull.
-      // Once `changes` hints are arriving, M1's `run` event is ignored (§21.8).
+      // Once `changes` hints are arriving, M1's `run` event is ignored.
       if (c.runs.size > 0 && !this.hasChangesHint) return [this.pullChanges().catch(() => {})];
       return [];
     }
@@ -1616,7 +1615,7 @@ export class RunBook {
 
 // ---- workers (`wh workers`) ----
 
-/** A worker's slots: `2 of 4 slots free`, or `no slot limit` (the embedded worker, §8.2, §18.7). */
+/** A worker's slots: `2 of 4 slots free`, or `no slot limit` (the embedded worker). */
 export function slotsWords(w: Pick<WorkerView, "capacity" | "slots" | "charged">): string {
   const UNLIMITED = 4294967295;
   if (w.capacity != null) {
@@ -1682,7 +1681,7 @@ export function runHref(alias: string): string {
   return `#/d/${docket}/run/${n}`;
 }
 
-// ---- the Inbox's quarantined item (§4.6) ----
+// ---- the Inbox's quarantined item ----
 
 /**
  * Where a quarantined attention item's run is acted on. This hub's own (no

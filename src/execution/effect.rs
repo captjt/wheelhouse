@@ -1,4 +1,4 @@
-//! The effect ledger's types (docs/fleet-v2.md §25.3): every outward GitHub
+//! The effect ledger's types: every outward GitHub
 //! write Review and Build make, its exact payload bytes and digest, its
 //! states, approval basis, provider receipts, typed lookups, and the view
 //! the owner API and change feed serve.
@@ -47,12 +47,12 @@ pub enum Payload {
         repo: String,
         branch: String,
         new: GitOid,    // the tip to push
-        bundle: Digest, // the ReturnBundle it comes from (§26.5): verified before sending
+        bundle: Digest, // the ReturnBundle it comes from: verified before sending
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lease: Option<GitOid>, // the remote tip it must replace; none: the branch must not exist yet
         rewrite: bool,  // a rebase: `--force-with-lease=<ref>:<lease>`; else fast-forward only
     },
-    /// One `POST repos/{repo}/pulls` (M4r1-B6): reviewers are their own `ReviewersRequest`.
+    /// One `POST repos/{repo}/pulls`: reviewers are their own `ReviewersRequest`.
     PrCreate {
         repo: String,
         base: String,
@@ -66,7 +66,7 @@ pub enum Payload {
         repo: String,
         pr: u64,
         head: GitOid,
-        marker: String,            // `round=R head=SHA v=N` (M4r1-B3)
+        marker: String,            // `round=R head=SHA v=N`
         review: serde_json::Value, // `post::render`'s payload, as rendered at proposal
     },
     CommentReply {
@@ -80,7 +80,7 @@ pub enum Payload {
         number: u64,
         body: String, // the same
     },
-    /// `pr` is `{"from_parent": "pr_number"}` when its parent is the `pr_create` that opens the PR (r2-N2b).
+    /// `pr` is `{"from_parent": "pr_number"}` when its parent is the `pr_create` that opens the PR.
     ReviewersRequest { repo: String, pr: PrRef, reviewers: Vec<String> },
 }
 
@@ -97,7 +97,7 @@ impl Payload {
         }
     }
 
-    /// The exact bytes stored as a blob and digested (§25.3): declaration order.
+    /// The exact bytes stored as a blob and digested: declaration order.
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("Payload serializes to JSON")
     }
@@ -113,7 +113,7 @@ impl Payload {
     }
 }
 
-/// A PR number, given or taken from the parent's receipt (r2-N2b).
+/// A PR number, given or taken from the parent's receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PrRef {
@@ -121,14 +121,14 @@ pub enum PrRef {
     Parent(ParentRef),
 }
 
-/// A field of the parent effect's Confirmed receipt, resolved by the publisher at send time (r2-N2b).
+/// A field of the parent effect's Confirmed receipt, resolved by the publisher at send time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParentRef {
     pub from_parent: ParentField,
 }
 
 impl ParentRef {
-    /// Whether `kind` with parent `parent_kind` may use `ParentRef` (r2-N2b):
+    /// Whether `kind` with parent `parent_kind` may use `ParentRef`:
     /// only `reviewers_request` under a `pr_create` parent.
     pub fn allowed(kind: EffectKind, parent_kind: Option<EffectKind>) -> bool {
         kind == EffectKind::ReviewersRequest && parent_kind == Some(EffectKind::PrCreate)
@@ -174,7 +174,7 @@ pub enum ProviderReceipt {
         branch: String,
         sha: GitOid,
     },
-    /// `reused`: the PR existed before this effect's first send (M4r1-S20).
+    /// `reused`: the PR existed before this effect's first send.
     Pr {
         number: u64,
         url: String,
@@ -194,7 +194,7 @@ pub enum ProviderReceipt {
     },
 }
 
-/// What one lookup found (M4r1-B2). Never an `Option`: a lookup that failed is not absence.
+/// What one lookup found. Never an `Option`: a lookup that failed is not absence.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "found", rename_all = "snake_case")]
 pub enum Lookup {
@@ -218,7 +218,7 @@ pub struct EffectView {
     pub state: EffectState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<Basis>,
-    pub sends: u32, // sends that may have reached GitHub; deferrals don't count (M4r1-S8)
+    pub sends: u32, // sends that may have reached GitHub; deferrals don't count
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<ProviderReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,11 +226,11 @@ pub struct EffectView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>, // GitHub's words, or the owner's text on E12
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_by: Option<String>, // E12's `by` (M4r1-S17)
+    pub resolved_by: Option<String>, // E12's `by`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<EffectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handled_at: Option<String>, // its controller's hook ran (M4r1-S1)
+    pub handled_at: Option<String>, // its controller's hook ran
     pub revision: u64,
     pub permitted: Vec<String>, // `authorize`, `deny`, `resolve`, `lookup`, `retry`
     pub created_at: String,
@@ -238,16 +238,16 @@ pub struct EffectView {
 }
 
 pub const MAX_SENDS: u32 = 3; // E10: sends after a proved absence, then the owner decides
-pub const ABSENCE_AFTER_MS: u64 = 120_000; // M4r1-B2: an Absent counts only from a lookup started this long after `sent_at`
-pub const ABSENCE_GAP_MS: u64 = 60_000; // M4r1-B2: review and comment kinds need two Absent reads this far apart
+pub const ABSENCE_AFTER_MS: u64 = 120_000; // an Absent counts only from a lookup started this long after `sent_at`
+pub const ABSENCE_GAP_MS: u64 = 60_000; // review and comment kinds need two Absent reads this far apart
 
-/// The HTML comment marker for `comment_reply` and `issue_comment` (§25.3, M4r1-B3):
+/// The HTML comment marker for `comment_reply` and `issue_comment`:
 /// `<!-- wh-effect <first 16 hex of sha256(op_key)> -->`.
 pub fn effect_marker(op_key: &str) -> String {
     format!("<!-- wh-effect {} -->", &Digest::of(op_key.as_bytes()).hex()[..16])
 }
 
-/// The HTML comment marker for `review_post` (§25.3, M4r1-B3):
+/// The HTML comment marker for `review_post`:
 /// `<!-- pr-review round=R head=SHA v=N -->`.
 pub fn review_marker(round: u32, head: &GitOid, version: u32) -> String {
     format!("<!-- pr-review round={round} head={head} v={version} -->")

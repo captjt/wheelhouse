@@ -1,5 +1,5 @@
 //! A start or a run command made on a Mac whose worker also serves the
-//! Studio (docs/fleet-v2.md §11, S9; M2-B): which control plane it's for,
+//! Studio: which control plane it's for,
 //! and the relay to the Studio's owner API for what's the Studio's.
 //!
 //! - **The Studio** is `execution.control`, while this hub's worker holds a
@@ -61,7 +61,7 @@ pub fn set_control(shared: &Shared, url: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether a start for `target` is the Studio's (S9): anything but a
+/// Whether a start for `target` is the Studio's: anything but a
 /// docket this hub writes, or one of its own names it doesn't have. A
 /// basic host's start, a shared docket's and a Herdr one's stay here.
 pub fn goes_there(core: &Core, target: &RawTarget, placement: Option<&RawPlacement>) -> bool {
@@ -120,14 +120,14 @@ pub fn for_studio(mut req: RunRequest, s: &Studio) -> RunRequest {
 
 // ---- where a request goes -------------------------------------------------------------------
 
-/// Where a start or a run request goes (S9).
+/// Where a start or a run request goes.
 pub enum Route {
     /// This hub's own control plane.
     Here,
     /// The Studio's.
     There(Studio),
     /// Neither: its request ID went to a control plane this hub doesn't
-    /// reach now. Never started here a second time (M2-B r1, N6).
+    /// reach now. Never started here a second time.
     Refuse(ApiError),
 }
 
@@ -172,7 +172,7 @@ fn unix_now() -> u64 {
 }
 
 /// Note that `request` went to `control`, before it's sent: the same ID
-/// again is never a run here (M2-B r1, N6). Older notes are let go.
+/// again is never a run here. Older notes are let go.
 fn note_forwarded(shared: &Shared, request: RequestId, control: ControlId) {
     let Some(w) = shared.lock().runs.worker.clone() else { return };
     let now = unix_now();
@@ -237,7 +237,7 @@ fn unknown(s: &Studio, request: RequestId, e: &reqwest::Error) -> ApiError {
 }
 
 /// A 502 with no Wheelhouse answer in it: what `tailscale serve` says when
-/// the Studio's hub isn't there. Nothing reached Wheelhouse (M2-B r1, N7).
+/// the Studio's hub isn't there. Nothing reached Wheelhouse.
 fn gateway_only(status: u16, body: &[u8]) -> bool {
     status == 502 && serde_json::from_slice::<Value>(body).ok().is_none_or(|v| v["error"]["code"].as_str().is_none() && v["code"].as_str().is_none())
 }
@@ -304,7 +304,7 @@ pub async fn run_call(s: &Studio, method: reqwest::Method, path: &str, body: Opt
 
 /// Whether the Studio has a run by this name too (an alias both hubs gave:
 /// a docket whose pen moved between them): its ID. None when it hasn't,
-/// or can't be asked now (M2-B r1, N6).
+/// or can't be asked now.
 pub async fn also_there(s: &Studio, name: &str) -> Option<String> {
     let res = call(s, reqwest::Method::GET, &format!("/api/v1/runs/{}", crate::enc(name)), None, Some(Duration::from_secs(5))).await.ok()?;
     if !res.status().is_success() {
@@ -324,9 +324,9 @@ pub fn two_runs(s: &Studio, name: &str, here: &str, there: &str) -> ApiError {
 
 /// A new docket (`wh new`, the apps' New docket, from a title or a Linear
 /// issue) for the Studio, when `execution.control` is set: made there, so
-/// it's an `S-` docket, as a start's is (the lead, M2-B r1). Its answer
+/// it's an `S-` docket, as a start's is. Its answer
 /// comes back with `control`, the Studio's name. Not reached: refused, saying
-/// so: there's no detached mode (D2).
+/// so: there's no detached mode.
 pub async fn new_docket(s: &Studio, path: &str, body: &Value) -> (StatusCode, Value) {
     let bytes = serde_json::to_vec(body).unwrap_or_default();
     say!("dockets: a new docket is {}'s: made there", s.name);
@@ -428,7 +428,7 @@ pub async fn start(shared: &Shared, s: &Studio, b: &super::normalize::Legacy, re
         let code = e["code"].as_str().unwrap_or("unavailable");
         let msg = e["message"].as_str().unwrap_or("the Studio refused the start").trim_end_matches('.').to_string();
         let mut body = ids(json!({ "error": format!("{}: {msg}", s.name), "code": code }), e["docket"].as_str(), e["run"].as_str());
-        // The Studio's admission (§20.3, M3-F): its 429 and wait pass on,
+        // The Studio's admission: its 429 and wait pass on,
         // so `wh start` sends the same request again after it.
         if let Some(ms) = e["retry_after_ms"].as_u64().filter(|_| status == 429) {
             body["retry_after_ms"] = json!(ms);
@@ -505,7 +505,7 @@ mod tests {
         .unwrap()
     }
 
-    /// S9: a start this Mac sends the Studio runs on this Mac's worker
+    /// A start this Mac sends the Studio runs on this Mac's worker
     /// there, unless it named a placement; its folder is this Mac's, made
     /// absolute here; its request ID is the caller's.
     #[test]
@@ -528,7 +528,7 @@ mod tests {
         assert!(matches!(r.spec.placement, Some(RawPlacement::Pin { worker, .. }) if worker == other), "a pin stays");
     }
 
-    /// S9's routing: a docket this hub writes stays here, and so does one of
+    /// Routing: a docket this hub writes stays here, and so does one of
     /// its own names it doesn't have, and a basic host's start; a new docket
     /// and another hub's docket go to the Studio.
     #[test]

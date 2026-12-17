@@ -1,7 +1,6 @@
-//! Worker-side result marker watcher and stable uploader
-//! (docs/fleet-v2.md §26.6, §29.4, M4r1-S16).
+//! Worker-side result marker watcher and stable uploader.
 //!
-//! - [`Results`] is a lock-free leaf (like `Partition`, §8.1): the embedded
+//! - [`Results`] is a lock-free leaf (like `Partition`): the embedded
 //!   worker marks an attempt finished after its final marker check when a pane
 //!   disappears, and `agents.rs` reads `finished(attempt)` under the hub lock
 //!   so A19t waits up to 30 s past `GRACE` before falling back to `result_missing`.
@@ -25,19 +24,19 @@ use crate::execution::spec::ResultSpec;
 use crate::execution::wire::{EventBody, FileRef, Lane, Stream, StreamCursor};
 use crate::execution::workspace::ReturnBundle;
 
-/// How often the result watcher polls active attempts (§26.6).
+/// How often the result watcher polls active attempts.
 pub const POLL_EVERY: Duration = Duration::from_secs(2);
 
-/// Delay between the two reads of a stable check (§26.6, M4r1-S16).
+/// Delay between the two reads of a stable check.
 pub const STABLE_WAIT: Duration = Duration::from_secs(2);
 
 /// `wj_meta` key prefix for active result watch specs so they survive restarts.
 pub const WATCH_PREFIX: &str = "results.";
 
-/// Maximum size of a single uploaded result file (contract default: 25 MiB, r5-Nit).
+/// Maximum size of a single uploaded result file (25 MiB, as an artifact).
 pub const MAX_RESULT_FILE_BYTES: u64 = crate::artifacts::MAX as u64;
 
-/// Maximum size of a result marker file (1 MiB, r5-Nit).
+/// Maximum size of a result marker file (1 MiB).
 pub const MAX_MARKER_BYTES: u64 = 1024 * 1024;
 
 #[derive(Default)]
@@ -45,13 +44,12 @@ struct ResultsState {
     finished: HashSet<AttemptRef>,
     awaiting_ack: HashMap<(ControlId, AttemptRef), u64>,
     /// One pinned workspace root fd per live attempt, opened at Prepare time so
-    /// result polls never reopen the workspace root by path (r5-SF3).
+    /// result polls never reopen the workspace root by path.
     roots: HashMap<AttemptRef, Arc<safe_fs::Root>>,
 }
 
 /// Lock-free leaf tracking attempts whose final embedded result check and
-/// checkpoint cut finished AND were admitted (acked) by the control plane
-/// (§26.6, §8.1, r1-SF7).
+/// checkpoint cut finished AND were admitted (acked) by the control plane.
 #[derive(Clone, Default)]
 pub struct Results(Arc<Mutex<ResultsState>>);
 
@@ -64,7 +62,7 @@ impl Results {
 
     /// Record that `(control, attempt)` has finished its final pass and is
     /// waiting for the control plane to acknowledge (admit) through `seq`
-    /// before releasing A19t (r1-SF7).
+    /// before releasing A19t.
     pub fn mark_awaiting_ack(&self, control: ControlId, attempt: AttemptRef, seq: u64) {
         let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
         st.finished.remove(&attempt);
@@ -75,7 +73,7 @@ impl Results {
     }
 
     /// Advance any awaiting attempts whose events the control plane just
-    /// acknowledged (admitted) in `Welcome.acks` or `ExchangeResponse.acks` (r1-SF7).
+    /// acknowledged (admitted) in `Welcome.acks` or `ExchangeResponse.acks`.
     pub fn on_acks(&self, control: ControlId, acks: &[StreamCursor]) {
         if acks.is_empty() {
             return;
@@ -97,7 +95,7 @@ impl Results {
     }
 
     /// Open and pin the workspace root fd for `attempt` without following a
-    /// symlink at the root component (r5-SF3).
+    /// symlink at the root component.
     pub fn pin_root(&self, attempt: AttemptRef, cwd: &Path) -> Option<Arc<safe_fs::Root>> {
         let root = Arc::new(safe_fs::Root::open(cwd).ok()?);
         self.0.lock().unwrap_or_else(|e| e.into_inner()).roots.insert(attempt, root.clone());
@@ -124,7 +122,7 @@ impl Results {
 
 /// Mark `(control, attempt)` finished once all its journaled events on
 /// `Stream::Attempt { attempt }` have been acknowledged (admitted) by `control`
-/// (r1-SF7). If none are unacked, marks finished immediately.
+/// If none are unacked, marks finished immediately.
 pub fn finish_when_acked(worker: &Worker, control: ControlId, attempt: AttemptRef) {
     let stream = Stream::Attempt { attempt };
     let max_unacked = worker.journal(|j| j.unacked(control)).ok().and_then(|evs| evs.into_iter().filter(|e| e.stream == stream).map(|e| e.seq).max());
@@ -179,7 +177,7 @@ fn read_once_root(root: &safe_fs::Root, spec: &ResultSpec) -> Result<Option<Snap
     Ok(Some(Snapshot { marker: first, files }))
 }
 
-/// §26.6 stable read against a pinned [`safe_fs::Root`] (r5-SF3): read the marker
+/// A stable read against a pinned [`safe_fs::Root`]: read the marker
 /// and every file, wait `delay`, then read them again through the same root fd.
 pub async fn stable_read_root(root: &safe_fs::Root, spec: &ResultSpec, delay: Duration) -> Result<Option<Snapshot>> {
     let Some(first) = read_once_root(root, spec)? else {
@@ -202,7 +200,7 @@ pub async fn stable_read_root(root: &safe_fs::Root, spec: &ResultSpec, delay: Du
     Ok(Some(second))
 }
 
-/// §26.6 stable read (M4r1-S16): opens `cwd` via `safe_fs::Root::open` (refusing
+/// A stable read: opens `cwd` via `safe_fs::Root::open` (refusing
 /// a symlinked root) and performs [`stable_read_root`].
 pub async fn stable_read(cwd: &Path, spec: &ResultSpec, delay: Duration) -> Result<Option<Snapshot>> {
     let Ok(root) = safe_fs::Root::open(cwd) else {
@@ -236,7 +234,7 @@ pub fn snapshot_digest(marker: &str, files: &[FileRef], bundle: Option<&ReturnBu
 
 /// Check every `ResultSpec` in `watch`, stably read any ready marker, upload its
 /// files (and optional `ReturnBundle`), record the version in `wj_results`, and
-/// journal `EventBody::ResultReady` (gated by `results.v1`, V19).
+/// journal `EventBody::ResultReady` (gated by `results.v1`).
 /// Returns how many new result versions were journaled.
 pub async fn check_attempt(worker: &Worker, watch: &WatchSpec, stable_wait: Duration) -> Result<usize> {
     let cwd = PathBuf::from(&watch.cwd);
@@ -286,7 +284,7 @@ pub async fn check_attempt(worker: &Worker, watch: &WatchSpec, stable_wait: Dura
             worker.put_blob(watch.control, watch.attempt, "return_bundle", b_bytes).await?;
         }
 
-        // V19: journal `ResultReady` only when the control plane negotiated `results.v1`.
+        // Journal `ResultReady` only when the control plane negotiated `results.v1`.
         let supports = worker.control_supports(watch.control, "results.v1");
         if !supports {
             continue;
@@ -310,7 +308,7 @@ pub fn load_watch(worker: &Worker, control: ControlId, attempt: AttemptRef) -> R
     Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
 }
 
-/// Save a watch spec in `wj_meta` and pin its workspace root fd if not yet pinned (r5-SF3).
+/// Save a watch spec in `wj_meta` and pin its workspace root fd if not yet pinned.
 pub fn save_watch(worker: &Worker, watch: &WatchSpec) -> Result<()> {
     if worker.results.root(watch.attempt).is_none() {
         let _ = worker.results.pin_root(watch.attempt, Path::new(&watch.cwd));
@@ -328,7 +326,7 @@ pub fn forget_watch(worker: &Worker, control: ControlId, attempt: AttemptRef) ->
 }
 
 /// Run the final result check for `(control, attempt)` and arm `Results` to
-/// mark finished once all journaled events are admitted/acked (§26.6, r1-SF7).
+/// mark finished once all journaled events are admitted/acked.
 pub async fn final_check(worker: &Worker, control: ControlId, attempt: AttemptRef, stable_wait: Duration) -> Result<usize> {
     let n = if let Some(w) = load_watch(worker, control, attempt)? { check_attempt(worker, &w, stable_wait).await? } else { 0 };
     finish_when_acked(worker, control, attempt);
@@ -347,8 +345,8 @@ fn embedded_pane_gone(worker: &Worker, control: ControlId, attempt: AttemptRef) 
 }
 
 /// Background poller: checks every watched attempt concurrently every 2 s while
-/// it runs (r1-SF7), and for embedded attempts (results or writable builders,
-/// r1-SF2) whose pane disappeared runs one final check + checkpoint cut and
+/// it runs, and for embedded attempts (results or writable builders)
+/// whose pane disappeared runs one final check + checkpoint cut and
 /// arms `Results` to release A19t once the control plane acknowledges admission.
 pub async fn run(worker: Worker) {
     loop {
@@ -391,7 +389,7 @@ pub async fn run(worker: Worker) {
             });
         }
         // Embedded writable-lineage builders without `policy.results` still cut
-        // a checkpoint at their end so A19t's embedded receipt names it (r1-SF2).
+        // a checkpoint at their end so A19t's embedded receipt names it.
         if let Ok(metas) = worker.all_workspace_metas() {
             for (control, attempt, meta) in metas {
                 if worker.is_remote(control) || meta.mode != crate::execution::spec::IsolationMode::Writable || seen_attempts.contains(&(control, attempt)) {

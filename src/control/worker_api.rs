@@ -1,19 +1,18 @@
-//! The worker transport on the control plane (docs/fleet-v2.md §10.1,
-//! §10.2, §10.4–§10.8): `/worker/v1/register`, `exchange` and `blobs`,
+//! The worker transport on the control plane: `/worker/v1/register`, `exchange` and `blobs`,
 //! with `enroll` from [`super::enroll`].
 //!
-//! - **Authentication (§10.2).** A host worker signs each request with its
+//! - **Authentication.** A host worker signs each request with its
 //!   enrolled key over `wh-worker-req/v1` and the request's lines. The
 //!   signature is checked off the hub lock and the worker's row again
 //!   under it; the time is within `fleet::wire::WINDOW_MS` (replay only);
 //!   a request is taken once (`Seen`, and `fleet_seen` for POST and PUT
 //!   across a restart).
-//! - **Register (§10.4).** At most 8 at once, then 429 with
+//! - **Register.** At most 8 at once, then 429 with
 //!   `retry_after_ms` and jitter. Negotiation, a new session and
 //!   connection, the Rex installations it drives (a duplicate quarantines
-//!   both workers, I06), a verdict per attempt in its inventory, and the
+//!   both workers), a verdict per attempt in its inventory, and the
 //!   acks. `Welcome` is signed with the `exec-control` key.
-//! - **Exchange (§10.5, §10.8).** One session's newest exchange answers the
+//! - **Exchange.** One session's newest exchange answers the
 //!   one waiting. Events are admitted per stream (`admit::batch`), with at
 //!   most 64 held per stream past a hole; a cursor never moves across one.
 //!   Commands go in lane order, control first, never left out for room.
@@ -23,7 +22,7 @@
 //! [`Links`] is what this keeps in memory per hub, beside `Core` (its own
 //! locks are leaves: none is held while the hub's is taken).
 
-// The API's own error body (§3.5) is answered as it is: it isn't boxed.
+// The API's own error body is answered as it is: it isn't boxed.
 #![allow(clippy::result_large_err)]
 
 use anyhow::{Result, anyhow};
@@ -62,17 +61,17 @@ use crate::fleet::wire::{Refusal, Seen, WINDOW_MS, skew_words};
 use crate::hub::{Shared, Who};
 use crate::record::keys::Key;
 
-/// The domain line a worker's request signature starts with (§10.2).
+/// The domain line a worker's request signature starts with.
 pub const REQ_DOMAIN: &str = "wh-worker-req/v1";
-/// Registers processed at once (§10.4, WH-FLEET §5's cold handshakes).
+/// Registers processed at once (cold handshakes).
 pub const MAX_REGISTERS: usize = 8;
-/// Events held past a hole, per stream (§10.5).
+/// Events held past a hole, per stream.
 pub const HOLD_MAX: usize = 64;
-/// What this control plane says it can do (§10.4's negotiation, §8.3, §28.1).
+/// What this control plane says it can do, for the Register's negotiation.
 pub const FEATURES: [&str; 9] =
     ["activation.exec_gate", "activation.delivery_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1"];
 
-// ---- signed requests (§10.2) -----------------------------------------------------------
+// ---- signed requests -------------------------------------------------------------------
 
 /// The bytes a worker's request signature covers: the domain, the control
 /// ID, the worker, its enrollment, the method, the path and query, the
@@ -82,7 +81,7 @@ pub fn request_lines(control: ControlId, worker: WorkerId, enrollment: Enrollmen
 }
 
 /// `request_lines` with the body named by its hex SHA-256, as the request's
-/// `x-wh-content-sha256` says (V14g).
+/// `x-wh-content-sha256` says.
 #[allow(clippy::too_many_arguments)]
 pub fn request_lines_for(control: ControlId, worker: WorkerId, enrollment: EnrollmentGen, method: &str, path: &str, time_ms: i64, body_sha256: &str) -> Vec<u8> {
     format!("{REQ_DOMAIN}\n{control}\n{worker}\n{enrollment}\n{}\n{path}\n{time_ms}\n{body_sha256}", method.to_ascii_uppercase()).into_bytes()
@@ -94,7 +93,7 @@ pub fn body_hash(body: &[u8]) -> String {
 }
 
 /// The headers that sign a worker's request: the worker, the time, the
-/// body's hash (V14g), and the signature.
+/// body's hash, and the signature.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_request(key: &Key, control: ControlId, worker: WorkerId, enrollment: EnrollmentGen, method: &str, path: &str, body: &[u8], now_ms: i64) -> [(&'static str, String); 4] {
     use base64::Engine;
@@ -226,7 +225,7 @@ type Boots = Vec<(BootId, u64)>;
 type Taken = Option<(Vec<StreamCursor>, Vec<wire::Need>, bool)>;
 
 /// Why a worker's request was refused: the API's error, and for a refusal
-/// that's final, why (M2-A r1, Sec-2): `revoked`, or `not_enrolled`. Only
+/// that's final, why: `revoked`, or `not_enrolled`. Only
 /// those stop a worker's link for good; any other 401 re-registers.
 #[derive(Debug)]
 pub struct Deny {
@@ -267,12 +266,12 @@ pub fn deny(d: Deny) -> Response {
 
 /// The signing headers, read and checked before anything else is: the
 /// principal (host worker or provider), its time within the window.
-/// (M2-A r1, Sec-7: no body is read before these and the row check out.)
+/// (No body is read before these and the row check out.)
 struct Headers<'a> {
     peer: PeerKey,
     time: i64,
     sig: &'a str,
-    /// The body's hex SHA-256, as `x-wh-content-sha256` names it (V14g).
+    /// The body's hex SHA-256, as `x-wh-content-sha256` names it.
     body: &'a str,
 }
 
@@ -297,7 +296,7 @@ fn signed_headers<'a>(h: &'a HeaderMap, now: i64, is_provider: bool) -> std::res
     let off = t.checked_sub(now).ok_or_else(|| Deny::from(unauthenticated("x-wh-time isn't a time.")))?;
     if off.unsigned_abs() > WINDOW_MS as u64 {
         if let PeerKey::Worker(w) = peer {
-            // For `wh doctor`'s clock check (§23.3, M3-F's line).
+            // For `wh doctor`'s clock check.
             crate::control::health::skew_refused(w, off);
         }
         let mut e = unauthenticated(Refusal::Skew(off).to_string());
@@ -321,7 +320,7 @@ fn known(c: &rusqlite::Connection, worker: WorkerId) -> std::result::Result<Row,
 }
 
 /// Whether a revoked provider still has pending `ReleaseSandbox` or `Revoke`
-/// commands waiting to be delivered once on its next exchange (S3/P5, V14f).
+/// commands waiting to be delivered once on its next exchange.
 fn provider_has_pending_revoke(c: &rusqlite::Connection, provider: ProviderId) -> Result<bool> {
     let principal = cs::provider_principal(provider);
     let pending = cs::outbox_pending(c, &principal)?;
@@ -330,7 +329,7 @@ fn provider_has_pending_revoke(c: &rusqlite::Connection, provider: ProviderId) -
 
 /// The provider a request names, as it is now: known and taking requests
 /// (`active`, `draining`, or `quarantined`, which still reports), plus one
-/// post-revoke exchange while `ReleaseSandbox`/`Revoke` are still pending (S3/P5).
+/// post-revoke exchange while `ReleaseSandbox`/`Revoke` are still pending.
 fn known_provider_for(c: &rusqlite::Connection, provider: ProviderId, allow_revoke_drain: bool) -> std::result::Result<Row, Deny> {
     let r = provider_row(c, provider).map_err(|e| Deny::from(unavailable("reading a provider", &e)))?;
     match r {
@@ -364,7 +363,7 @@ fn clock_unix_ms(clock: &dyn Clock) -> i64 {
     crate::time::parse(&clock.wall()).map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64).unwrap_or_else(crate::fleet::link::now_ms)
 }
 
-/// §10.2's sandbox row: `Authorization: Bearer whsbx1.…`.
+/// A sandbox worker's request: `Authorization: Bearer whsbx1.…`.
 fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Authed, Deny> {
     let peek = peek_sandbox(bearer)?;
     let (prov, control, authority, now_ms, gone, enrollment, label, links) = {
@@ -399,7 +398,7 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
     let check = enroll::SandboxCheck { control, provider: peek.provider, provider_key: &prov.key, gone, now_ms };
     // Signature verified off the hub lock.
     let claim = enroll::verify_sandbox(bearer, &check).map_err(|e| Deny::from(unauthenticated(format!("Sandbox credential refused: {e}."))))?;
-    // Recheck under the hub lock and enforce both provider and sandbox rate limits (S1, S6, Drain).
+    // Recheck under the hub lock and enforce both provider and sandbox rate limits.
     let wrow_exists = {
         let core = shared.lock();
         let c = core.store.conn();
@@ -417,7 +416,7 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
                 if wr.state == "revoked" {
                     return Err(unauthenticated("The sandbox is gone.").into());
                 }
-                // V26 (§10.2, §10.3): bind `whsbx1` to the sandbox row's current receipt key.
+                // Bind `whsbx1` to the sandbox row's current receipt key.
                 // A retired key in `exec_worker_keys` gets a final `401 not_enrolled`; an unseen
                 // key (e.g. a new incarnation racing ahead of `CapacityReserved`) gets a transient
                 // 401 so the pod backs off and retries.
@@ -433,7 +432,7 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
             None => false,
         };
         links.rate_limit_peer(PeerKey::Provider(claim.provider))?;
-        // S1: until the derived worker row exists, charge only the provider's
+        // Until the derived worker row exists, charge only the provider's
         // rate bucket and keep no per-name entry in `Links.seen`.
         if wrow_exists {
             links.rate_limit_peer(PeerKey::Worker(claim.worker))?;
@@ -451,7 +450,7 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
     })
 }
 
-/// V26 (§10.2): true when `rk` matches any retired receipt key previously held
+/// True when `rk` matches any retired receipt key previously held
 /// by `worker` in `exec_worker_keys`.
 fn rk_matches_retired_key(c: &rusqlite::Connection, worker: WorkerId, rk: &str) -> Result<bool> {
     let mut st = c.prepare("SELECT key FROM exec_worker_keys WHERE worker_id = ?1 AND retired_at IS NOT NULL")?;
@@ -465,7 +464,7 @@ fn rk_matches_retired_key(c: &rusqlite::Connection, worker: WorkerId, rk: &str) 
     Ok(false)
 }
 
-/// §10.2's host, provider, and sandbox authentication, from headers alone (V14g):
+/// Host, provider and sandbox authentication, from headers alone:
 /// - Host worker: `x-wh-worker` signed against `exec_workers.key` (`kind = 'host'`).
 /// - Provider: `x-wh-provider` signed against `exec_providers.key`.
 /// - Sandbox worker: `Authorization: Bearer whsbx1.…` verified against its active
@@ -521,7 +520,7 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap) 
     {
         let core = shared.lock();
         // Revoked or enrolled again while it was checked: a final refusal
-        // when it's so now, else one that passes (M2-A r1, Proto-S6).
+        // when it's so now, else one that passes.
         let recheck = match peer {
             PeerKey::Worker(w) => known(core.store.conn(), w),
             PeerKey::Provider(p) => known_provider_for(core.store.conn(), p, allow_revoke_drain),
@@ -532,7 +531,7 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap) 
             Err(d) => return Err(d),
         }
         // Its rate and its own memory first: a request over its rate costs
-        // no database write (M2-A r2, N6).
+        // no database write.
         links.remember_peer(peer, &what, now)?;
         if method != Method::GET && method != Method::HEAD {
             let fresh = crate::fleet::store::seen_put(core.store.conn(), &what, now, 2 * WINDOW_MS).map_err(|e| Deny::from(unavailable("remembering a request", &e)))?;
@@ -549,7 +548,7 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap) 
 }
 
 /// The body hash a signed request named (`x-wh-content-sha256`), for its
-/// handler to check the body against once it's read (V14g). None for
+/// handler to check the body against once it's read. None for
 /// bearer-authenticated sandbox workers.
 #[derive(Clone, Debug)]
 pub struct BodyHash(pub Option<String>);
@@ -565,7 +564,7 @@ fn body_ok(named: &BodyHash, body: &[u8]) -> std::result::Result<(), Response> {
 }
 
 /// A signed (or sandbox bearer) request, checked from its headers before its
-/// body is read (Sec-7, V14g): its signature/credential, its row, its window,
+/// body is read: its signature/credential, its row, its window,
 /// its rate and its replay. Only then does a blob upload take one of its
 /// worker's two upload slots, and one of the control plane's eight, until it's
 /// answered. An unsigned request takes none.
@@ -596,7 +595,7 @@ async fn pre_check(State(shared): State<Shared>, mut req: axum::extract::Request
     next.run(req).await
 }
 
-/// V14e: a refusal from `register`, `exchange` or `blobs` is signed by the
+/// A refusal from `register`, `exchange` or `blobs` is signed by the
 /// control key, bound to the request it answers (`wire::refusal_lines`), so
 /// the worker or provider acts on its final codes, `retry_after_ms` or a 413
 /// only when it checks against its pin. One whose request named no peer, or
@@ -649,7 +648,7 @@ fn unavailable(what: &str, e: &anyhow::Error) -> ApiError {
 
 /// The worker transport's memory: requests seen, registers under way,
 /// each principal's waiting exchange, events held past a hole, and when
-/// each worker last exchanged, on the hub's clock (§18.14).
+/// each worker last exchanged, on the hub's clock.
 #[derive(Clone)]
 pub struct Links(Arc<Inner>);
 
@@ -657,50 +656,50 @@ pub struct Links(Arc<Inner>);
 type LineagePutKey = (String, u32, String);
 
 pub struct Inner {
-    /// What every time here is read from: `Core.clock` (§18.14).
+    /// What every time here is read from: `Core.clock`.
     clock: Arc<dyn Clock>,
-    /// Each peer's own memory of its requests, and its rate (Sec-2): one
+    /// Each peer's own memory of its requests, and its rate: one
     /// peer's flood fills only its own.
     seen: Mutex<HashMap<PeerKey, Remembered>>,
     registers: Arc<tokio::sync::Semaphore>,
     /// The registers refused lately, by when (`mono_ms`): what a refusal's
-    /// wait grows with (§20.1, M3r1-S18).
+    /// wait grows with.
     refused: Mutex<VecDeque<u64>>,
-    /// Blob uploads under way: 8 in all, 2 per worker (Sec-7).
+    /// Blob uploads under way: 8 in all, 2 per worker.
     uploads: Arc<tokio::sync::Semaphore>,
     worker_uploads: Mutex<HashMap<WorkerId, Arc<tokio::sync::Semaphore>>>,
-    /// What each attempt has put: blobs and bytes by class (Sec-4, §26.5), this boot.
+    /// What each attempt has put: blobs and bytes by class, this boot.
     put: Mutex<HashMap<AttemptRef, AttemptPut>>,
-    /// What each `(lineage, generation, head)` has put for `check_output` (§26.5).
+    /// What each `(lineage, generation, head)` has put for `check_output`.
     lineage_put: Mutex<HashMap<LineagePutKey, (usize, u64)>>,
-    /// In-flight chunked blob uploads per `(worker, digest_hex)` (§26.5).
+    /// In-flight chunked blob uploads per `(worker, digest_hex)`.
     chunks: Mutex<HashMap<(WorkerId, String), ChunkUpload>>,
-    /// The boots each peer and enrollment registered with lately (Proto-S8).
+    /// The boots each peer and enrollment registered with lately.
     boots: Mutex<HashMap<(PeerKey, EnrollmentGen), Boots>>,
     /// Peers found cloned: refused until an owner revokes them.
     cloned: Mutex<BTreeSet<PeerKey>>,
     waiters: Mutex<HashMap<String, Waiter>>,
     /// The session each peer registered with this boot: one from before
-    /// a restart is over (M2-A r4).
+    /// a restart is over.
     sessions: Mutex<HashMap<PeerKey, SessionId>>,
     held: Mutex<HashMap<(String, String), BTreeMap<u64, WireEvent>>>,
     /// When each peer last exchanged (`mono_ms`).
     last: Mutex<HashMap<PeerKey, u64>>,
-    /// Monotonic count of exchanges (and registers) per peer this boot (V18).
+    /// Monotonic count of exchanges (and registers) per peer this boot.
     exchange_seq: Mutex<HashMap<PeerKey, u64>>,
     /// Peers whose attempts/status are marked unreachable now.
     unreachable: Mutex<BTreeSet<PeerKey>>,
     /// When each worker's last complete inventory came (P03), `mono_ms`.
     healthy: Mutex<HashMap<WorkerId, u64>>,
     /// Each worker's latest inventory, and when it came: what A27's stop
-    /// proof reads for a remote pane (M2-A r1, Proto-B2).
+    /// proof reads for a remote pane.
     inventories: Mutex<HashMap<WorkerId, (u64, Inventory)>>,
-    /// What the views show of each peer's link (§23.2, `LinkSource`).
+    /// What the views show of each peer's link (`LinkSource`).
     facts: Mutex<HashMap<PeerKey, Facts>>,
-    /// Hub mono_ms when a sandbox attempt reached Reserved via A2 (P1).
+    /// Hub mono_ms when a sandbox attempt reached Reserved via A2.
     sandbox_reserved_at: Mutex<HashMap<AttemptRef, u64>>,
     /// Per-offer deadline (`mono_ms`) for provider-held `ReserveCapacity` offers,
-    /// renewed on every `CapacityQueued` (P2).
+    /// renewed on every `CapacityQueued`.
     offer_deadlines: Mutex<HashMap<AttemptRef, u64>>,
     /// This control plane's boot, `mono_ms`.
     boot: u64,
@@ -724,7 +723,7 @@ struct Facts {
     /// The coverage each runtime instance last reported.
     coverage: BTreeMap<String, Coverage>,
     /// The grant revision its last Register's Welcome carried, and the
-    /// newest any reply since did (§19.2).
+    /// newest any reply since did.
     grant_welcomed: Option<u64>,
     grant_sent: Option<u64>,
 }
@@ -755,10 +754,10 @@ struct Remembered {
 /// A worker's requests at most this fast, beyond a burst.
 pub const RATE_PER_S: f64 = 100.0;
 pub const RATE_BURST: f64 = 400.0;
-/// Events held past holes per worker, and their bytes (Sec-3).
+/// Events held past holes per worker, and their bytes.
 pub const HOLD_WORKER_MAX: usize = 512;
 pub const HOLD_WORKER_BYTES: usize = 8 << 20;
-/// Per-attempt blob upload quota counters (§26.5): 16 blobs total,
+/// Per-attempt blob upload quota counters: 16 blobs total,
 /// 2 GiB for `return_bundle` and `checkpoint_files`, 200 MiB for the rest.
 #[derive(Clone, Copy, Default)]
 struct AttemptPut {
@@ -767,7 +766,7 @@ struct AttemptPut {
     large_bytes: u64,
 }
 
-/// In-flight chunked upload state for blobs over 25 MiB (§26.5, r2-Nit).
+/// In-flight chunked upload state for blobs over 25 MiB.
 /// Parts are staged on disk under `dir` so partial uploads hold zero heap
 /// buffers and assembly hashes by streaming before allocating once.
 struct ChunkUpload {
@@ -787,29 +786,29 @@ impl Drop for ChunkUpload {
     }
 }
 
-/// Blobs one attempt may put, and their bytes (Sec-4, §26.5).
+/// Blobs one attempt may put, and their bytes.
 pub const PUT_MAX: usize = 16;
 pub const PUT_BYTES: u64 = 200 << 20;
-/// Large-purpose (`return_bundle`, `checkpoint_files`) per-attempt byte quota (§26.5).
+/// Large-purpose (`return_bundle`, `checkpoint_files`) per-attempt byte quota.
 pub const PUT_LARGE_BYTES: u64 = 2 << 30;
-/// `check_output` per-`(lineage, generation, head)` quota (§26.5).
+/// `check_output` per-`(lineage, generation, head)` quota.
 pub const CHECK_OUTPUT_MAX: usize = 16;
 pub const CHECK_OUTPUT_BYTES: u64 = 200 << 20;
-/// Maximum assembled chunked blob size (§26.5): 1 GiB.
+/// Maximum assembled chunked blob size: 1 GiB.
 pub const MAX_BLOB_BYTES: u64 = 1 << 30;
-/// Chunk size for large uploads (§26.5): 16 MiB.
+/// Chunk size for large uploads: 16 MiB.
 pub const CHUNK_SIZE: usize = 16 << 20;
 /// Maximum chunks per upload (1 GiB / 16 MiB = 64; allow up to 128 for smaller chunks).
 pub const MAX_CHUNKS: u32 = 128;
-/// Maximum concurrent in-flight chunked upload sessions per worker (r1-SF5).
+/// Maximum concurrent in-flight chunked upload sessions per worker.
 pub const MAX_CHUNK_SESSIONS_PER_WORKER: usize = 4;
-/// Maximum total staged bytes across all in-flight chunk sessions per worker (r1-SF5, r2-Nit).
+/// Maximum total staged bytes across all in-flight chunk sessions per worker.
 pub const MAX_CHUNK_BYTES_PER_WORKER: u64 = 256 << 20;
 /// How long an unfinished chunked upload is held in memory before pruning.
 const CHUNK_STALE_MS: u64 = 10 * 60 * 1000;
-/// Every allowed blob upload purpose (§26.5).
+/// Every allowed blob upload purpose.
 pub const BLOB_PURPOSES: [&str; 7] = ["receipt", "artifact", "result", "return_bundle", "checkpoint", "checkpoint_files", "check_output"];
-/// Two boots taking turns registering one worker within this long are a clone (Proto-S8).
+/// Two boots taking turns registering one worker within this long are a clone.
 pub const CLONE_WINDOW: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
@@ -844,7 +843,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Links {
-    /// Links on `clock`, `Core.clock` (§18.14): every last exchange,
+    /// Links on `clock`, `Core.clock`: every last exchange,
     /// inventory, boot and rate here is read from it.
     pub fn with_clock(clock: Arc<dyn Clock>) -> Links {
         let boot = clock.mono_ms();
@@ -885,7 +884,7 @@ impl Links {
     /// Remember a signed request of `peer`'s that checked: a second time, it's
     /// refused (401). Past its rate, or with its memory full, it waits
     /// (429 with `retry_after_ms`): its own requests only, never another
-    /// peer's (Sec-2).
+    /// peer's.
     fn remember_peer(&self, peer: PeerKey, what: &str, now: i64) -> std::result::Result<(), Deny> {
         let mono = self.now();
         let mut all = lock(&self.0.seen);
@@ -925,7 +924,7 @@ impl Links {
         Ok(())
     }
 
-    /// A register refused for the limit (§20.1): how many were refused in
+    /// A register refused for the limit: how many were refused in
     /// the second before this one, which is then counted too.
     fn refuse_register(&self) -> u64 {
         let now = self.now();
@@ -939,7 +938,7 @@ impl Links {
     }
 
     /// One of the control plane's upload slots and one of `worker`'s, if
-    /// both are free (Sec-7).
+    /// both are free.
     fn upload_slot(&self, worker: WorkerId) -> Option<(tokio::sync::OwnedSemaphorePermit, tokio::sync::OwnedSemaphorePermit)> {
         let mine = lock(&self.0.worker_uploads).entry(worker).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(2))).clone();
         let a = mine.try_acquire_owned().ok()?;
@@ -947,7 +946,7 @@ impl Links {
         Some((a, b))
     }
 
-    /// Count a blob `attempt` puts for `purpose`, if its quota has room (Sec-4, §26.5).
+    /// Count a blob `attempt` puts for `purpose`, if its quota has room.
     fn put(&self, attempt: AttemptRef, purpose: &str, bytes: u64) -> bool {
         self.put_delta(attempt, purpose, true, bytes)
     }
@@ -976,7 +975,7 @@ impl Links {
         true
     }
 
-    /// Count a `check_output` blob for `(lineage, generation, head)` (§26.5).
+    /// Count a `check_output` blob for `(lineage, generation, head)`.
     fn put_check_output(&self, lineage: &str, generation: u32, head: &str, bytes: u64) -> bool {
         self.put_check_output_delta(lineage, generation, head, true, bytes)
     }
@@ -996,7 +995,7 @@ impl Links {
 
     /// Note a register's boot; whether `peer` now looks cloned: two boots
     /// taking turns within `CLONE_WINDOW` (A, then B, then A again). A
-    /// single restart (A, then B) never is (Proto-S8).
+    /// single restart (A, then B) never is.
     fn note_boot_peer(&self, peer: PeerKey, enrollment: EnrollmentGen, boot: BootId) -> bool {
         let now = self.now();
         let window = CLONE_WINDOW.as_millis() as u64;
@@ -1020,7 +1019,7 @@ impl Links {
     /// the control plane. A restart ends every session: what this control
     /// plane keeps in memory for one (held events, the last inventory, its
     /// health) went with the boot, so the peer registers again, its
-    /// inventory in full (M2-A r4).
+    /// inventory in full.
     fn knows_peer(&self, peer: PeerKey, session: SessionId) -> bool {
         lock(&self.0.sessions).get(&peer) == Some(&session)
     }
@@ -1030,8 +1029,8 @@ impl Links {
         lock(&self.0.sessions).get(&PeerKey::Worker(worker)).copied()
     }
 
-    /// Whether `worker` registered with this control plane this boot (M2-D:
-    /// live input goes only to a worker that's linked now).
+    /// Whether `worker` registered with this control plane this boot (live
+    /// input goes only to a worker that's linked now).
     pub fn registered(&self, worker: WorkerId) -> bool {
         lock(&self.0.sessions).contains_key(&PeerKey::Worker(worker))
     }
@@ -1060,10 +1059,9 @@ impl Links {
         lock(&self.0.unreachable).remove(&peer);
     }
 
-    /// `worker` rotated its key (§19.4): its session is over, and so is
+    /// `worker` rotated its key: its session is over, and so is
     /// what the views showed of its link, until its new enrollment
-    /// registers. A clone found stays found: rotation isn't its remedy
-    /// (M3r1-S10).
+    /// registers. A clone found stays found: rotation isn't its remedy.
     pub fn rotated(&self, worker: WorkerId) {
         let peer = PeerKey::Worker(worker);
         lock(&self.0.sessions).remove(&peer);
@@ -1086,7 +1084,7 @@ impl Links {
     }
 
     /// A new exchange of `principal` in `session`: the one waiting is
-    /// answered at once (S4). Returns this one's generation and its waker.
+    /// answered at once. Returns this one's generation and its waker.
     fn begin(&self, principal: &str, session: SessionId) -> (u64, Arc<tokio::sync::Notify>) {
         let ticket = self.0.ticket.fetch_add(1, Ordering::Relaxed) + 1;
         let notify = Arc::new(tokio::sync::Notify::new());
@@ -1113,7 +1111,8 @@ impl Links {
     }
 
     /// Record a request arrival (Register or Exchange) from `w`: updates
-    /// row 2's staleness clock and bumps `exchange_seq` for V18.
+    /// the staleness clock and bumps `exchange_seq`, which the check for an
+    /// Offer left unacked by a dark worker reads.
     pub(crate) fn seen_now(&self, w: WorkerId) {
         self.seen_now_peer(PeerKey::Worker(w));
     }
@@ -1128,34 +1127,34 @@ impl Links {
         *lock(&self.0.exchange_seq).entry(peer).or_insert(0) += 1;
     }
 
-    /// Record an exchange reply leaving the hub for `peer`: refreshes row 2's
-    /// staleness clock without bumping V18's request-arrival `exchange_seq`,
+    /// Record an exchange reply leaving the hub for `peer`: refreshes the
+    /// staleness clock without bumping the request-arrival `exchange_seq`,
     /// so waking a held poll on a dark connection never hides an unacked Offer.
     fn reply_sent_peer(&self, peer: PeerKey) {
         let now = self.now();
         lock(&self.0.last).insert(peer, now);
     }
 
-    /// This control plane's boot timestamp (`mono_ms` on the hub's clock, M3r1-S9 / V18).
+    /// This control plane's boot timestamp (`mono_ms` on the hub's clock).
     pub fn boot_ms(&self) -> u64 {
         self.0.boot
     }
 
     /// Record when a sandbox attempt reached Reserved (A2) so A3w judges it by
-    /// its provider's link until the sandbox registers after A2 (P1).
+    /// its provider's link until the sandbox registers after A2.
     pub fn record_sandbox_reserved(&self, me: AttemptRef) {
         let now = self.now();
         lock(&self.0.sandbox_reserved_at).insert(me, now);
         lock(&self.0.offer_deadlines).remove(&me);
     }
 
-    /// Hub `mono_ms` when `me` reached Reserved via A2 (P1).
+    /// Hub `mono_ms` when `me` reached Reserved via A2.
     pub fn sandbox_reserved_at(&self, me: AttemptRef) -> Option<u64> {
         lock(&self.0.sandbox_reserved_at).get(&me).copied()
     }
 
     /// Whether sandbox worker `w` has completed an authenticated `Register` or
-    /// `Exchange` at or after `since_mono` (P1).
+    /// `Exchange` at or after `since_mono`.
     pub fn sandbox_registered_since(&self, w: WorkerId, since_mono: u64) -> bool {
         let peer = PeerKey::Worker(w);
         let reg_at = lock(&self.0.facts).get(&peer).and_then(|f| f.link.as_ref()).map(|l| l.session_at);
@@ -1164,36 +1163,36 @@ impl Links {
     }
 
     /// Quiet time for a sandbox that registered after A2: measured from the later of
-    /// its last exchange and `reserved_at` (P1).
+    /// its last exchange and `reserved_at`.
     pub fn sandbox_quiet_ms(&self, w: WorkerId, reserved_at: u64) -> u64 {
         let last = lock(&self.0.last).get(&PeerKey::Worker(w)).copied().unwrap_or(0);
         self.now().saturating_sub(last.max(reserved_at))
     }
 
-    /// Set or renew a provider offer's TTL deadline on the hub clock (P2).
+    /// Set or renew a provider offer's TTL deadline on the hub clock.
     pub fn set_offer_deadline(&self, me: AttemptRef, ttl_ms: u32) {
         let deadline = self.now().saturating_add(u64::from(ttl_ms));
         lock(&self.0.offer_deadlines).insert(me, deadline);
     }
 
-    /// Current per-offer TTL deadline (`mono_ms`) for provider offer `me` (P2).
+    /// Current per-offer TTL deadline (`mono_ms`) for provider offer `me`.
     pub fn offer_deadline(&self, me: AttemptRef) -> Option<u64> {
         lock(&self.0.offer_deadlines).get(&me).copied()
     }
 
-    /// Drop in-memory P1/P2 tracking for an attempt that ended or moved on.
+    /// Drop in-memory reservation and offer-deadline tracking for an attempt that ended or moved on.
     pub fn clear_offer_tracking(&self, me: AttemptRef) {
         lock(&self.0.sandbox_reserved_at).remove(&me);
         lock(&self.0.offer_deadlines).remove(&me);
     }
 
-    /// Test helper (S1): whether `Links.seen` holds a bucket for `w`.
+    /// Test helper: whether `Links.seen` holds a bucket for `w`.
     #[cfg(test)]
     pub fn has_seen_worker(&self, w: WorkerId) -> bool {
         lock(&self.0.seen).contains_key(&PeerKey::Worker(w))
     }
 
-    /// Test helpers (R4-5): whether per-worker maps hold an entry for `w`.
+    /// Test helpers: whether per-worker maps hold an entry for `w`.
     #[cfg(test)]
     pub fn has_last_worker(&self, w: WorkerId) -> bool {
         lock(&self.0.last).contains_key(&PeerKey::Worker(w))
@@ -1209,7 +1208,7 @@ impl Links {
         lock(&self.0.waiters).contains_key(&cs::worker_principal(w))
     }
 
-    /// Monotonic count of exchange and register request arrivals from `w` this boot (V18).
+    /// Monotonic count of exchange and register request arrivals from `w` this boot.
     pub fn exchange_seq(&self, w: WorkerId) -> u64 {
         lock(&self.0.exchange_seq).get(&PeerKey::Worker(w)).copied().unwrap_or(0)
     }
@@ -1259,7 +1258,7 @@ impl Links {
     }
 
     /// `w` exchanged with no inventory: nothing changed since its last one
-    /// (the worker sends one only on a change, §10.4 step 4). If that one
+    /// (the worker sends one only on a change). If that one
     /// was complete, it still holds as of now.
     fn unchanged(&self, w: WorkerId) {
         let now = self.now();
@@ -1268,8 +1267,8 @@ impl Links {
         }
     }
 
-    /// The embedded worker registered: its capacity is its inventory's
-    /// (§23.2). Its link isn't one (`link` stays none).
+    /// The embedded worker registered: its capacity is its inventory's.
+    /// Its link isn't one (`link` stays none).
     pub fn embedded_registered(&self, w: WorkerId, r: &Register) {
         let mut facts = lock(&self.0.facts);
         let f = facts.entry(PeerKey::Worker(w)).or_default();
@@ -1292,7 +1291,7 @@ impl Links {
         lock(&self.0.inventories).get(&w).filter(|(t, _)| now.saturating_sub(*t) < stale).map(|(_, i)| i.clone())
     }
 
-    /// The grant revision to send `w` now (§19.2): its grant changed since
+    /// The grant revision to send `w` now: its grant changed since
     /// the Welcome said `grant_welcomed`. None when it hasn't, or before
     /// its first Register this boot.
     pub(crate) fn grant_due(&self, w: WorkerId, revision: u64) -> bool {
@@ -1340,7 +1339,7 @@ impl Links {
     }
 
     /// Whether `peer`'s stopped streams are due a read: at most every
-    /// `STOPPED_EVERY` on an exchange, not on every one (review r1 N4).
+    /// `STOPPED_EVERY` on an exchange, not on every one.
     fn stopped_due_peer(&self, peer: PeerKey) -> bool {
         let now = self.now();
         lock(&self.0.facts).get(&peer).and_then(|f| f.link.as_ref()).is_some_and(|l| now.saturating_sub(l.stopped_at) >= STOPPED_EVERY.as_millis() as u64)
@@ -1359,7 +1358,7 @@ impl Links {
     }
 
     /// Hold what came past a hole, at most `HOLD_MAX` per stream, and
-    /// `HOLD_WORKER_MAX` events and `HOLD_WORKER_BYTES` per worker (Sec-3),
+    /// `HOLD_WORKER_MAX` events and `HOLD_WORKER_BYTES` per worker,
     /// the lowest sequences first.
     fn hold(&self, principal: &str, stream: &str, events: Vec<WireEvent>) {
         if events.is_empty() {
@@ -1393,7 +1392,7 @@ impl Links {
     }
 }
 
-/// The link's facts the views show (§23.2, r2-N6): from this control
+/// The link's facts the views show: from this control
 /// plane's memory of each worker's Register and exchanges, this boot.
 impl LinkSource for Links {
     fn capacity(&self, w: WorkerId) -> Option<CapacityNow> {
@@ -1450,12 +1449,12 @@ impl LinkSource for Links {
     }
 }
 
-/// How often an exchange reads a worker's stopped streams again (review r1 N4).
+/// How often an exchange reads a worker's stopped streams again.
 pub const STOPPED_EVERY: Duration = Duration::from_secs(10);
 
 /// What a principal's link view counts, read under the lock at its Register:
 /// its commands not acknowledged (only those the principal's negotiated
-/// features cover, V19), and its streams a conflict stopped.
+/// features cover), and its streams a conflict stopped.
 fn link_counts_principal(c: &rusqlite::Connection, principal: &str) -> Result<(u32, u32)> {
     let features = cs::principal_features(c, principal)?;
     let pending = cs::outbox_pending(c, principal)?.into_iter().filter(|cmd| cmd.body.feature().is_none_or(|f| features.contains(f))).count();
@@ -1468,7 +1467,7 @@ fn stopped_streams_principal(c: &rusqlite::Connection, principal: &str) -> Resul
     Ok(n.clamp(0, u32::MAX as i64) as u32)
 }
 
-/// §20.1: a refused register waits `500 + 250 × min(6, refused)` ms, where
+/// A refused register waits `500 + 250 × min(6, refused)` ms, where
 /// `refused` is how many were refused in the second before it, plus
 /// `jitter` (0 to 500 ms).
 pub fn register_wait(refused: u64, jitter: u64) -> u64 {
@@ -1479,7 +1478,7 @@ pub fn register_wait(refused: u64, jitter: u64) -> u64 {
 
 pub fn routes(shared: Shared) -> Router<Shared> {
     let tuning = Tuning::default();
-    // The signed routes: their headers checked before any body is read (Sec-7).
+    // The signed routes: their headers checked before any body is read.
     let signed = Router::new()
         .route("/worker/v1/register", post(register_route).layer(DefaultBodyLimit::max(tuning.max_body_bytes as usize)))
         .route("/worker/v1/exchange", post(exchange_route).layer(DefaultBodyLimit::max(tuning.max_body_bytes as usize)))
@@ -1487,11 +1486,11 @@ pub fn routes(shared: Shared) -> Router<Shared> {
         .route("/worker/v1/blobs/{digest}/chunks/{index}", axum::routing::put(blob_put_chunk).layer(DefaultBodyLimit::max(crate::artifacts::MAX)))
         .route("/worker/v1/tokens/claim", post(tokens_claim_route).layer(DefaultBodyLimit::max(4096)))
         .route_layer(axum::middleware::from_fn_with_state(shared.clone(), pre_check))
-        // Outside the check: its refusals are signed too (V14e).
+        // Outside the check: its refusals are signed too.
         .route_layer(axum::middleware::from_fn_with_state(shared.clone(), sign_refusals));
     // A rotation's Enroll carries its old key's signing headers, so its
     // refusal is signed and bound to it: what tells the worker it never
-    // committed (§19.4, r2-call5). A first enrollment's carries none, and
+    // committed. A first enrollment's carries none, and
     // nothing changes for it.
     let enroll = post(enroll_route).route_layer(axum::middleware::from_fn_with_state(shared, sign_refusals));
     Router::new().route("/worker/v1/enroll", enroll).merge(signed).route_layer(axum::middleware::from_fn(slow_client))
@@ -1499,7 +1498,7 @@ pub fn routes(shared: Shared) -> Router<Shared> {
 
 /// Whether `path` is one of the worker transport's routes, exactly
 /// (`/worker/v1/blobs/{digest}` with one segment): what the tailnet
-/// listener and the site check let through unchecked (M2-A r1).
+/// listener and the site check let through unchecked.
 pub fn is_route(path: &str) -> bool {
     match path {
         "/worker/v1/enroll" | "/worker/v1/register" | "/worker/v1/exchange" | "/worker/v1/tokens/claim" => true,
@@ -1508,7 +1507,7 @@ pub fn is_route(path: &str) -> bool {
             if Digest::parse(rest).is_ok() {
                 return true;
             }
-            // `/worker/v1/blobs/{digest}/chunks/{i}` (§26.5)
+            // `/worker/v1/blobs/{digest}/chunks/{i}`
             let parts: Vec<&str> = rest.split('/').collect();
             matches!(parts.as_slice(), [d, "chunks", idx] if Digest::parse(d).is_ok() && idx.parse::<u32>().is_ok())
         }
@@ -1552,7 +1551,7 @@ thread_local! {
     pub static DEADLINE: std::cell::RefCell<Option<Duration>> = const { std::cell::RefCell::new(None) };
 }
 
-/// A JSON body, signed for `session` with the control key: `x-wh-control-sig` (S4).
+/// A JSON body, signed for `session` with the control key: `x-wh-control-sig`.
 fn signed(status: StatusCode, key: &Key, control: ControlId, session: SessionId, body: Vec<u8>) -> Response {
     let sig = enroll::sign_lines(key, &wire::exchange_reply_lines(control, session, &body));
     let mut res = (status, [(header::CONTENT_TYPE, "application/json")], body).into_response();
@@ -1562,8 +1561,7 @@ fn signed(status: StatusCode, key: &Key, control: ControlId, session: SessionId,
     res
 }
 
-/// `POST /worker/v1/tokens/claim {activation, generation, hash}` (§10.1,
-/// §10.7 step 1, V15): the hash of the secret the worker minted, kept for
+/// `POST /worker/v1/tokens/claim {activation, generation, hash}`: the hash of the secret the worker minted, kept for
 /// that binding and generation (`control::agent_api::claim`); the same
 /// hash again is the same token, renewed, and another is 410 `gone`. Its
 /// reply is signed as an exchange's is, for the session the worker
@@ -1613,22 +1611,22 @@ async fn enroll_route(State(shared): State<Shared>, body: Bytes) -> Response {
     }
 }
 
-/// A used, expired or unknown code: 403, with nothing more said (§10.3).
+/// A used, expired or unknown code: 403, with nothing more said.
 fn forbidden() -> Response {
     error(api_error(ErrorCode::Forbidden, "This code can't enroll a worker."))
 }
 
-// ---- register (§10.4) -------------------------------------------------------------------
+// ---- register ---------------------------------------------------------------------------
 
 async fn register_route(State(shared): State<Shared>, Extension(who): Extension<Authed>, Extension(named): Extension<BodyHash>, body: Bytes) -> Response {
     if let Err(r) = body_ok(&named, &body) {
         return r;
     }
     let links = shared.lock().workers.clone();
-    // At most 8 at once, once authenticated; the ninth waits, with jitter (§10.4).
+    // At most 8 at once, once authenticated; the ninth waits, with jitter.
     let Ok(_permit) = links.0.registers.clone().try_acquire_owned() else {
-        // §20.1: the wait grows with the refusals in the last second, since
-        // a `try_acquire` has no queue to measure (M3r1-S18).
+        // The wait grows with the refusals in the last second, since
+        // a `try_acquire` has no queue to measure.
         let mut e = api_error(ErrorCode::AdmissionPressure, "Eight workers are registering: try again shortly.");
         let wait = register_wait(links.refuse_register(), jitter(501));
         e.retry_after_ms = Some(wait);
@@ -1653,7 +1651,7 @@ async fn register_route(State(shared): State<Shared>, Extension(who): Extension<
     let res = tokio::task::spawn_blocking(move || register(&sh, &who, r).map(|w| (w, who.control))).await;
     match res {
         Ok(Ok((w, control))) => {
-            // V14a: the reply is signed over its exact bytes, as an exchange's is.
+            // The reply is signed over its exact bytes, as an exchange's is.
             let body = serde_json::to_vec(&w).unwrap_or_default();
             let key = enroll::control_key(&mut shared.lock());
             let key = match key {
@@ -1678,7 +1676,7 @@ fn jitter(max: u64) -> u64 {
     u64::from_le_bytes(b[..8].try_into().unwrap_or_default()) % max.max(1)
 }
 
-/// Negotiate the minor version (§10.4): `min(theirs.max, ours.max)` if it's
+/// Negotiate the minor version: `min(theirs.max, ours.max)` if it's
 /// at least `max(theirs.min, ours.min)`.
 pub fn negotiate(v: u16, theirs: (u16, u16)) -> Option<u16> {
     if v != wire::PROTOCOL_MAJOR {
@@ -1689,7 +1687,7 @@ pub fn negotiate(v: u16, theirs: (u16, u16)) -> Option<u16> {
     (minor >= theirs.0.max(ours.0)).then_some(minor)
 }
 
-/// Negotiate features for `principal` at protocol `minor` (§10.4, V19):
+/// Negotiate features for `principal` at protocol `minor`:
 /// when `caps` is present, intersect its features with `FEATURES` at `minor`;
 /// when `caps` is `None`, preserve the stored features (filtered by `FEATURES`
 /// and `minor`) just as `exec_workers.capabilities` is preserved.
@@ -1701,7 +1699,7 @@ pub(crate) fn negotiated_features(c: &rusqlite::Connection, principal: &str, cap
     Ok(offered.into_iter().filter(|f| FEATURES.contains(&f.as_str()) && wire::feature_minor(f) <= minor).collect())
 }
 
-/// §10.4 under the hub lock, in one transaction: negotiation, the new
+/// A Register under the hub lock, in one transaction: negotiation, the new
 /// session, the Rex installations, the verdicts, the acks; then the
 /// signed Welcome.
 pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Result<Welcome, Deny> {
@@ -1760,7 +1758,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     let key = enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?;
     let links = core.workers.clone();
     let check_boot_before_commit = !matches!(who.kind, AuthedKind::Sandbox { row_exists: false, .. });
-    // Proto-S8: two boots taking turns as this worker are a clone: it's
+    // Two boots taking turns as this worker are a clone: it's
     // quarantined, its attempts inspected, and both are refused.
     if check_boot_before_commit && links.note_boot_peer(PeerKey::Worker(who.worker), who.enrollment, r.boot) {
         let w = who.worker;
@@ -1850,7 +1848,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
             return Ok(Err(final_401("This worker enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED)));
         }
         // Its observation is current from its Register on, and its minor and
-        // negotiated features (§18.12, V19) are written on each Register
+        // negotiated features are written on each Register
         // (keeping the prior features when `capabilities` is None).
         let worker_principal = cs::worker_principal(w);
         let prev_features = cs::principal_features(c, &worker_principal)?;
@@ -1862,7 +1860,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
             params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at, i64::from(minor), features_json],
         )?;
         let connection: i64 = c.query_row("SELECT connection FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?;
-        // One driver per Rex (I06): a Rex another live worker drives is a
+        // One driver per Rex: a Rex another live worker drives is a
         // duplicate, and both are quarantined until an owner revokes one;
         // each is audited once, and the other's attempts are inspected too.
         let mut instances: BTreeSet<String> = r.inventory.runtimes.iter().map(|rt| rt.instance.clone()).collect();
@@ -1910,7 +1908,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         }
         let quarantined = duplicate || state == "quarantined";
         cs::ack_commands(c, &cs::worker_principal(w), r.cursors.commands_acked)?;
-        // V19: rewrite any pending command whose feature is no longer
+        // Rewrite any pending command whose feature is no longer
         // negotiated in place as a minor-0 no-op ReleaseOffer so cmd_seq never
         // leaves an unackable hole; replay previously superseded commands whose
         // feature is negotiated again; revive step-2 parked lineages on this home.
@@ -1949,7 +1947,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     apply_inventory_live(&mut core, who.worker, &r.inventory);
     core.live_changed();
     // The host follower looks again: the Rex this worker drives is its
-    // worker's, never followed here as a basic host (§11; M2-B r1, S2).
+    // worker's, never followed here as a basic host.
     core.link.foreign_changed.notify_one();
     drop(core);
     let peer = PeerKey::Worker(who.worker);
@@ -1975,7 +1973,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         let f = facts.entry(peer).or_default();
         f.link = Some(link);
         f.runtimes = r.capabilities.as_ref().map(|c| c.runtimes.clone());
-        // The Welcome carries the grant: replies carry it again only once it changes (§19.2).
+        // The Welcome carries the grant: replies carry it again only once it changes.
         f.grant_welcomed = grant.as_ref().map(|g| g.revision);
         f.grant_sent = f.grant_welcomed;
     }
@@ -2159,14 +2157,14 @@ fn void_unused_provider(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signe
 }
 
 /// Queue `Inspect {attempt}` for `worker` unless one is pending for it
-/// already: one at a time per attempt (M2-A r1).
+/// already: one at a time per attempt.
 pub fn inspect(c: &rusqlite::Connection, worker: WorkerId, attempt: AttemptRef, revision: u64, at: &str) -> Result<bool> {
     inspect_seq(c, worker, attempt, revision, at).map(|(_, new)| new)
 }
 
 /// `inspect`, with the `cmd_seq` of the Inspect pending for `attempt` (the
-/// one already there, or the one queued now), and whether it's new: V8's
-/// sweep counts a remote pass once the worker acknowledges it (Open 3).
+/// one already there, or the one queued now), and whether it's new: the liveness
+/// sweep counts a remote pass once the worker acknowledges it.
 pub fn inspect_seq(c: &rusqlite::Connection, worker: WorkerId, attempt: AttemptRef, revision: u64, at: &str) -> Result<(u64, bool)> {
     let principal = cs::worker_principal(worker);
     let pending: Option<i64> = c
@@ -2185,7 +2183,7 @@ pub fn inspect_seq(c: &rusqlite::Connection, worker: WorkerId, attempt: AttemptR
 }
 
 /// A canceled run's live attempt on `worker`: its `Cancel` (closing its
-/// pane) queued again, unless one is pending for it already (V13a).
+/// pane) queued again, unless one is pending for it already.
 fn cancel_again(c: &rusqlite::Connection, worker: WorkerId, a: &cs::AttemptRow, at: &str) -> Result<bool> {
     let principal = cs::worker_principal(worker);
     let me = a.attempt_ref();
@@ -2244,10 +2242,10 @@ fn live_in(inv: &Inventory) -> Vec<AttemptRef> {
         .collect()
 }
 
-/// One verdict per attempt in the worker's inventory (§10.4 step 2, §8.6):
+/// One verdict per attempt in the worker's inventory:
 /// - `stop` for one this control plane ended, canceled or superseded while
 ///   the worker had launched it (a launch, or its reservation Launched), or
-///   doesn't know but the worker launched (M2-A r1, Proto-S1);
+///   doesn't know but the worker launched;
 /// - `void` only for an offer or reservation never launched that this
 ///   control plane doesn't hold;
 /// - `inspect` under partial coverage of any runtime, on a quarantined Rex,
@@ -2289,9 +2287,9 @@ fn verdicts(
                     params![attempt.run.hex(), attempt.n, at],
                 )?;
                 if run.desired == crate::execution::state::Desired::Cancel {
-                    // V13a: a cancel is a standing order. The Cancel the run
-                    // sent may have died with a revoke or an old enrollment
-                    // (V14c): it's issued again, beside the Stop.
+                    // A cancel is a standing order. The Cancel the run
+                    // sent may have died with a revoke or an old enrollment:
+                    // it's issued again, beside the Stop.
                     cancel_again(c, w, &a, at)?;
                     Verdict::Stop
                 } else if run.current_n != Some(attempt.n) {
@@ -2433,7 +2431,7 @@ fn void_unused(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, w:
     Ok(ended)
 }
 
-// ---- exchange (§10.5, §10.8) ------------------------------------------------------------
+// ---- exchange ---------------------------------------------------------------------------
 
 async fn exchange_route(State(shared): State<Shared>, Extension(who): Extension<Authed>, Extension(named): Extension<BodyHash>, body: Bytes) -> Response {
     if let Err(r) = body_ok(&named, &body) {
@@ -2539,10 +2537,10 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     let (ticket, notify) = links.begin(&principal, h.session);
     links.seen_now_peer(peer);
     let had_events = !req.events.is_empty();
-    // Proto-S7: the session's check, under the same lock as its admission.
+    // The session's check, under the same lock as its admission.
     let (acks, need, snapshot_wanted) = match take(shared, &links, who, &principal, &req) {
         Ok(Some(x)) => x,
-        // An older session's exchanges are refused from its successor's Register on (§10.4).
+        // An older session's exchanges are refused from its successor's Register on.
         Ok(None) => return Err(unauthenticated("This session is over: register again.").into()),
         Err(e) => return Err(unavailable("an exchange", &e).into()),
     };
@@ -2556,7 +2554,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         let (commands, gone, revoked) = {
             let core = shared.lock();
             let c = core.store.conn();
-            // V19: exchange never filters exec_outbox; feature gating happens at
+            // Exchange never filters exec_outbox; feature gating happens at
             // outbox_push and via Register's in-place ReleaseOffer rewrite.
             let pending = cs::outbox_pending(c, &principal).map_err(|e| Deny::from(unavailable("reading commands", &e)))?;
             let pending_count = pending.len().min(u32::MAX as usize) as u32;
@@ -2572,7 +2570,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             };
             grant = st.as_ref().and_then(|(_, _, g)| serde_json::from_str(g).ok());
             // The pending count is the list just read; the stopped streams
-            // are read again at most every STOPPED_EVERY (review r1 N4).
+            // are read again at most every STOPPED_EVERY.
             let stopped = if links.stopped_due_peer(peer) { stopped_streams_principal(c, &principal).ok() } else { None };
             links.counted_peer(peer, pending_count, stopped);
             let revoked = st.as_ref().is_some_and(|(_, state, _)| state == "revoked");
@@ -2580,8 +2578,8 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             (pending, gone, revoked)
         };
         // Revoked as it waits: answered 200, signed, with the Revoke that
-        // `enroll::command` / `providers::command` queued, as §10.6 says (V14f);
-        // what comes after is the signed final 401 (V14e).
+        // `enroll::command` / `providers::command` queued; what comes after
+        // is the signed final 401.
         if revoked {
             let revoke: Vec<WireCommand> = commands.into_iter().filter(|c| matches!(c.body, Command::Revoke(_) | Command::ReleaseSandbox(_))).collect();
             if revoke.is_empty() {
@@ -2598,16 +2596,16 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             }
             break revoke;
         }
-        // Woken for a session that's over: 401, with no command (Proto-S7).
+        // Woken for a session that's over: 401, with no command.
         if gone {
             return Err(unauthenticated("This session is over: register again.").into());
         }
         let superseded = !links.current(&principal, ticket);
         // A grant no reply carried yet answers now: the peer judges its
-        // next Offer by it (§19.2).
+        // next Offer by it.
         let granted = grant.as_ref().is_some_and(|g| links.grant_unsent_peer(peer, g.revision));
         if !commands.is_empty() || had_events || superseded || granted || tokio::time::Instant::now() >= deadline {
-            // A superseded exchange is answered empty but for acks (S4).
+            // A superseded exchange is answered empty but for acks.
             break if superseded { Vec::new() } else { commands };
         }
         tokio::select! {
@@ -2617,7 +2615,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         }
     };
     links.reply_sent_peer(peer);
-    // §19.2: from the first reply after the grant changed until the next
+    // From the first reply after the grant changed until the next
     // Register, every reply carries it; the peer applies it before the
     // reply's commands.
     let grant = grant.filter(|g| links.grant_due_peer(peer, g.revision));
@@ -2685,8 +2683,8 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
             let mut st = c.prepare("SELECT DISTINCT r.docket FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id WHERE a.worker_id = ?1 AND a.phase <> 'ended' AND a.obs_quality = 'unreachable'")?;
             st.query_map([w.hex()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
-        // Seen again: its attempts are current (§10.8's freshness), and so
-        // is the worker, written only on the transition (§18.12).
+        // Seen again: its attempts are current (fresh), and so
+        // is the worker, written only on the transition.
         c.execute(
             "UPDATE exec_attempts SET obs_quality = 'current', obs_reason = NULL, obs_at = ?2 WHERE worker_id = ?1 AND phase <> 'ended' AND obs_quality = 'unreachable'",
             params![w.hex(), at],
@@ -2701,7 +2699,7 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         }
     }
     lock(&links.0.unreachable).remove(&peer);
-    // The inventory: a snapshot, or a delta on the last revision taken (§10.4 step 4).
+    // The inventory: a snapshot, or a delta on the last revision taken.
     let mut snapshot_wanted = false;
     if req.inventory.is_none() {
         links.unchanged(w);
@@ -2723,7 +2721,7 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
     // inventory is fresh: the worker reconciles its own panes each tick and
     // says what changed, so a quiet exchange is "nothing changed". Past
     // `stale_after` with none, they age to unknown in the API's view, as an
-    // embedded one does once the tracker's read is old (M1-D1 r3a).
+    // embedded one does once the tracker's read is old.
     let stale = u64::from(Tuning::default().stale_after_ms);
     if links.healthy_at(w).is_some_and(|t| links.now().saturating_sub(t) < stale) {
         // An attempt that complete inventory shows live, never observed
@@ -2774,7 +2772,7 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
     }
     // A dropped event's place is acknowledged, and nothing else of it is
     // kept: no row, no cursor. The worker trims it and long-polls again,
-    // never sending it forever (M2-A r2, N1).
+    // never sending it forever.
     for (stream, seq) in &b.dropped {
         match b.acks.iter_mut().find(|a| &a.stream == stream) {
             Some(a) => a.seq = a.seq.max(*seq),
@@ -2783,7 +2781,7 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
     }
     // What came past a hole waits for it, at most 64 per stream (and the
     // worker's bounds); only its own live attempts' events, or its
-    // principal stream's, are held (Sec-3). The stream's cursor is
+    // principal stream's, are held. The stream's cursor is
     // answered as it is, never past the hole.
     for n in &b.need {
         let holds = match n.stream {
@@ -2874,7 +2872,7 @@ fn take_provider(shared: &Shared, links: &Links, who: &Authed, p: ProviderId, pr
         sorted.extend(mine);
     }
     let mut b = admit::batch(&mut core, &who.principal(), &sorted)?;
-    // P1, P2, P5, R4-6: update in-memory offer TTL deadlines, record A2 reserved
+    // Update in-memory offer TTL deadlines, record A2 reserved
     // timestamps, clear tracking on ended/refused offers, and notify `runs.changed`.
     let ttl_ms = Tuning::default().offer_ttl_ms;
     for t in &b.taken {
@@ -2982,7 +2980,7 @@ fn take_provider(shared: &Shared, links: &Links, who: &Authed, p: ProviderId, pr
     Ok(Some((b.acks, b.need, false)))
 }
 
-/// The commands a reply carries (§10.8): lane order, control first, each
+/// The commands a reply carries: lane order, control first, each
 /// lane in `cmd_seq` order; every control command, then the rest while
 /// they fit the body's bound and the count.
 pub fn fill(mut commands: Vec<WireCommand>, t: &Tuning) -> Vec<WireCommand> {
@@ -2995,7 +2993,7 @@ pub fn fill(mut commands: Vec<WireCommand>, t: &Tuning) -> Vec<WireCommand> {
         let size = serde_json::to_vec(&c).map(|v| v.len()).unwrap_or(0);
         let control = c.lane == Lane::Control;
         // A lane stops at the first command that doesn't fit, so one
-        // attempt's commands never go out of order (M2-A r1).
+        // attempt's commands never go out of order.
         if !control && (full.contains(&c.lane) || used + size > budget || out.len() >= t.max_events as usize) {
             full.push(c.lane);
             continue;
@@ -3006,7 +3004,7 @@ pub fn fill(mut commands: Vec<WireCommand>, t: &Tuning) -> Vec<WireCommand> {
     out
 }
 
-// ---- blobs (§10.1, §26.5) ---------------------------------------------------------------
+// ---- blobs ------------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct BlobGetQuery {
@@ -3047,7 +3045,7 @@ fn within_blob_grace(core: &crate::hub::Core, row: &cs::AttemptRow) -> bool {
     false
 }
 
-/// Whether `d` is authorized for `worker` to GET for `attempt` (§26.5):
+/// Whether `d` is authorized for `worker` to GET for `attempt`:
 /// named in the attempt's `Prepare` (`inputs`, `source` bundle, `checkpoint`),
 /// inside that checkpoint's manifest (`bundle`, `files`), or in a `Refresh.source`
 /// bundle for that attempt; refused for an ended attempt past the grace window.
@@ -3120,7 +3118,7 @@ fn parse_range(h: &HeaderMap, len: usize) -> std::result::Result<Option<(usize, 
 /// `GET /worker/v1/blobs/{digest}?attempt=<run>.<n>`: the bytes, only for a
 /// blob named in that attempt's `Prepare`, checkpoint manifest, or `Refresh`,
 /// to its own worker; supports HTTP `Range` read directly from storage off the
-/// hub lock (§26.5, r1-SF4).
+/// hub lock.
 async fn blob_get(
     State(shared): State<Shared>,
     Extension(who): Extension<Authed>,
@@ -3231,13 +3229,13 @@ fn pending_run_checks_head(c: &rusqlite::Connection, worker: WorkerId, lineage: 
     None
 }
 
-/// Target authorized for a blob PUT (§26.5).
+/// Target authorized for a blob PUT.
 enum PutTarget {
     Attempt(AttemptRef),
     Lineage { lineage: String, generation: u32, head: String },
 }
 
-/// Check PUT authorization (§26.5): live attempt, ended within `blob_grace`,
+/// Check PUT authorization: live attempt, ended within `blob_grace`,
 /// lineage's current home uploading its latest checkpoint's blobs with no time
 /// limit, or lineage's current home uploading `check_output` with a valid `head`.
 fn authorize_blob_put(
@@ -3286,11 +3284,11 @@ fn authorize_blob_put(
     if row.phase != AttemptPhase::Ended {
         return Ok(PutTarget::Attempt(a));
     }
-    // Grace window after end (§26.5, `execution.blob_grace`, default 10 min).
+    // Grace window after end (`execution.blob_grace`, default 10 min).
     if within_blob_grace(core, &row) {
         return Ok(PutTarget::Attempt(a));
     }
-    // Lineage's current home finishing upload of its latest checkpoint: no time limit (§26.5).
+    // Lineage's current home finishing upload of its latest checkpoint: no time limit.
     if matches!(purpose, "checkpoint" | "checkpoint_files" | "return_bundle")
         && let Some(key) = row.workspace_key.as_deref()
         && let Some((_, lineage)) = key.split_once(":writable:")
@@ -3376,7 +3374,7 @@ fn charge_blob_delta(core: &crate::hub::Core, target: &PutTarget, purpose: &str,
 
 /// `PUT /worker/v1/blobs/{digest}?attempt=<run>.<n>&purpose=<p>` (or
 /// `?lineage=<l>&generation=<g>&head=<oid>&purpose=check_output`): 201 once the
-/// bytes hash to the digest, within quota and grace window (§26.5); at most 25 MiB.
+/// bytes hash to the digest, within quota and grace window; at most 25 MiB.
 async fn blob_put(
     State(shared): State<Shared>,
     Extension(who): Extension<Authed>,
@@ -3423,7 +3421,7 @@ async fn blob_put(
 /// `PUT /worker/v1/blobs/{digest}/chunks/{index}?total=<n>&…`: upload blobs
 /// larger than 25 MiB in 16 MiB chunks, each verified by `x-wh-content-sha256`,
 /// staged on disk per worker under a 256 MiB cap, quota-charged per chunk, and
-/// stream-hashed + assembled off the hub lock on the last chunk (§26.5, r1-SF4, r1-SF5, r2-Nit).
+/// stream-hashed + assembled off the hub lock on the last chunk.
 async fn blob_put_chunk(
     State(shared): State<Shared>,
     Extension(who): Extension<Authed>,
@@ -3488,7 +3486,7 @@ async fn blob_put_chunk(
         if worker_next_bytes > MAX_CHUNK_BYTES_PER_WORKER {
             return error(api_error(ErrorCode::Forbidden, "Buffered chunked uploads for this worker exceed the limit."));
         }
-        // Charge attempt/lineage quota per chunk (r1-SF5).
+        // Charge attempt/lineage quota per chunk.
         if !already_stored {
             let delta = new_len.saturating_sub(prev_len);
             if (is_new_session || delta > 0)
@@ -3512,7 +3510,7 @@ async fn blob_put_chunk(
         (entry.dir.join(format!("{index}.part")), target)
     };
 
-    // Step 2: write this chunk to disk off the hub lock (r2-Nit).
+    // Step 2: write this chunk to disk off the hub lock.
     let write_path = part_path.clone();
     let write_res = tokio::task::spawn_blocking(move || std::fs::write(&write_path, &body)).await;
     if !matches!(write_res, Ok(Ok(()))) {
@@ -3546,7 +3544,7 @@ async fn blob_put_chunk(
     };
 
     // Step 4: stream-verify SHA-256 across part files first (zero large allocation on mismatch),
-    // then read into a single buffer off the hub lock (r1-SF4, r2-Nit).
+    // then read into a single buffer off the hub lock.
     let d_check = d.clone();
     let assembled = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Vec<u8>>> {
         use std::io::Read;
@@ -3596,11 +3594,11 @@ async fn blob_put_chunk(
     }
 }
 
-// ---- freshness (§10.8) ------------------------------------------------------------------
+// ---- freshness --------------------------------------------------------------------------
 
 /// The sweep, supervised in `serve`: a remote worker not heard from for
 /// `stale_after` has its live attempts' observation made `unreachable`
-/// (D2: a sleeping laptop stays in phase). Its next exchange makes them
+/// (a sleeping laptop stays in phase). Its next exchange makes them
 /// current again.
 pub async fn run(shared: Shared) {
     loop {
@@ -3697,7 +3695,7 @@ pub fn sweep_after(shared: &Shared, stale: Duration) -> Result<Vec<WorkerId>> {
     Ok(out)
 }
 
-/// A27's stop proof for a remote attempt's pane (M2-A r1, Proto-B2): only
+/// A27's stop proof for a remote attempt's pane: only
 /// its worker shows it gone. Its own `Stopped {process_gone}` or `Ended`
 /// for the attempt, kept even when refused; or its fresh, complete
 /// inventory with neither the binding's pane nor the attempt's launch.
@@ -3706,13 +3704,13 @@ pub fn sweep_after(shared: &Shared, stale: Duration) -> Result<Vec<WorkerId>> {
 /// The inventory's proof lives in this control plane's memory: it doesn't
 /// survive a restart, so after one only the worker's events (or its next
 /// full inventory) prove it. That's conservative: an absence is never
-/// taken for longer than it was seen (M2-A r2, N9).
+/// taken for longer than it was seen.
 pub fn shown_gone_by_worker(core: &crate::hub::Core, a: &cs::AttemptRow, b: &cs::BindingRow) -> bool {
     let Some(w) = a.worker_id else { return false };
     let c = core.store.conn();
     let me = a.attempt_ref();
     // Only events it kept, whose bytes are JSON: a conflict's or a
-    // refusal's row keeps none (N9).
+    // refusal's row keeps none.
     let said: bool = c
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM exec_events WHERE principal = ?1 AND stream = ?2 AND disposition NOT IN ('conflict', 'refused')

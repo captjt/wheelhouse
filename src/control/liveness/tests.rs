@@ -37,7 +37,7 @@ fn last_entry(shared: &Shared, docket: &str) -> (String, serde_json::Value) {
     (e.kind, e.data)
 }
 
-/// V8, §14.2: a Starting attempt with no progress for `starting_stall`
+/// A Starting attempt with no progress for `starting_stall`
 /// gets one reconciliation; the next sweep finds it where it was, and A33
 /// quarantines it (`stalled`): its slot stays charged, it doesn't block
 /// the pen, and the record says so. Elapsed time alone never ends it.
@@ -63,7 +63,7 @@ async fn a_stalled_starting_attempt_gets_one_pass_then_is_quarantined() {
     let run = cs::run(c.store.conn(), acc.run).unwrap().unwrap();
     assert_eq!(run.status, RunStatus::Uncertain);
     let slot: String = c.store.conn().query_row("SELECT state FROM exec_allocations WHERE run_id = ?1", [acc.run.hex()], |r| r.get(0)).unwrap();
-    assert_eq!(slot, "claimed", "its slot stays charged (I07)");
+    assert_eq!(slot, "claimed", "its slot stays charged");
     assert!(cs::blocking_pen(c.store.conn(), &acc.docket).unwrap().is_empty(), "it doesn't block the pen");
     assert_eq!(cs::quarantined_on(c.store.conn(), &acc.docket).unwrap(), [format!("{}.1", acc.alias)]);
     drop(c);
@@ -77,7 +77,7 @@ async fn a_stalled_starting_attempt_gets_one_pass_then_is_quarantined() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-/// V8, api/stalled.json: an attempt Unknown past `unknown_stall`; the
+/// `api/stalled.json`: an attempt Unknown past `unknown_stall`; the
 /// pass finds doubt again, which no row takes (`no_edge`), so nothing
 /// changes; the next sweep finds it at the same revision: A33. Then the
 /// owner marks it lost (A28): `lost`, its slot kept until its pane is
@@ -123,7 +123,7 @@ async fn an_unknown_attempt_found_in_doubt_again_is_quarantined_on_the_next_swee
     assert_eq!(cs::run(shared.lock().store.conn(), acc.run).unwrap().unwrap().outcome, Some(Outcome::Lost));
 }
 
-/// §4.6 step 2: what the pass proves moves the attempt by its own row: an
+/// What the pass proves moves the attempt by its own row: an
 /// Unknown attempt whose binding is found live goes back (A23), and isn't
 /// quarantined. A Starting one found in doubt goes Unknown (A22), whose
 /// own stall then starts.
@@ -155,7 +155,7 @@ async fn what_the_pass_proves_moves_the_attempt_by_its_own_row() {
     assert_eq!(sweep(&shared, &mut st, t0 + 11 * MIN).await.quarantined, [], "a new phase: its own stall starts now");
 }
 
-/// §4.6 step 1: a stall counts from the attempt's last committed change: any
+/// A stall counts from the attempt's last committed change: any
 /// change restarts its clock, so an attempt making progress never stalls.
 #[tokio::test]
 async fn a_committed_change_restarts_the_stall_clock() {
@@ -178,7 +178,7 @@ async fn a_committed_change_restarts_the_stall_clock() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-/// §4.6 step 1: the clock starts no earlier than this control plane's
+/// The clock starts no earlier than this control plane's
 /// boot: an attempt that stalled while the hub was down gets its full
 /// stall after the restart, never an instant quarantine.
 #[tokio::test]
@@ -200,7 +200,7 @@ async fn a_restart_starts_the_clocks_again() {
     assert_eq!(attempt(&shared, me).phase, AttemptPhase::Starting);
 }
 
-/// V1, V8: a basic attempt in Unknown has no journal; its pass looks for
+/// A basic attempt in Unknown has no journal; its pass looks for
 /// its pane by its label once more (A31a). Found, it runs; not found, the
 /// next sweep quarantines it, and never ends it.
 #[tokio::test]
@@ -217,9 +217,9 @@ async fn a_stalled_basic_attempt_is_looked_for_by_its_label() {
     assert_eq!(calls.load(Ordering::SeqCst), 0, "no worker pass for a basic attempt");
 }
 
-// ==== Round 2 regressions (spec/review-m1-d2-r1.md) ====
+// ==== Round 2 regressions ====
 
-/// T5, §4.6 step 3: with no worker installed to ask, no pass runs for a
+/// T5: with no worker installed to ask, no pass runs for a
 /// stalled embedded attempt, so nothing quarantines it: each sweep asks
 /// again, and it keeps its phase.
 #[tokio::test]
@@ -238,7 +238,7 @@ async fn r2_t5_with_no_worker_no_pass_runs_and_nothing_is_quarantined() {
 }
 
 /// T5: a remote attempt's pass is its worker's answer to Inspect (M2):
-/// none has run, so it's never quarantined meanwhile (D2).
+/// none has run, so it's never quarantined meanwhile.
 #[tokio::test]
 async fn r2_t5_a_remote_attempt_isnt_quarantined_without_its_workers_pass() {
     let mut core = at::core();
@@ -256,7 +256,7 @@ async fn r2_t5_a_remote_attempt_isnt_quarantined_without_its_workers_pass() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-/// V11b (review m1-d1 r2): a Stopping attempt with no admitted progress
+/// A Stopping attempt with no admitted progress
 /// for `starting_stall` gets the pass, then A33 once it didn't settle it.
 /// Its record says it was stopping, and its attention item says so, with
 /// resolve and mark lost (a retry would start a canceled run again).
@@ -312,7 +312,7 @@ fn inspects(shared: &Shared, principal: &str, me: AttemptRef) -> Vec<i64> {
     st.query_map(params![principal, me.run.hex(), me.n], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
 }
 
-/// Open 3 (lead, M2-A r1): a stalled remote attempt's pass is one
+/// A stalled remote attempt's pass is one
 /// `Inspect` to its worker. It counts as run only once the worker's
 /// `ack_commands` passes it; then, still where it was, A33 quarantines it.
 #[tokio::test]
@@ -341,7 +341,7 @@ async fn r4_open3_a_remote_attempts_pass_is_one_inspect_counted_once_acked() {
     assert_eq!(calls.load(Ordering::SeqCst), 0, "never the embedded worker's pass");
 }
 
-/// Open 3: while a remote attempt's worker is unreachable, its pass sends
+/// While a remote attempt's worker is unreachable, its pass sends
 /// nothing and counts for nothing, and it's never quarantined, even after
 /// an Inspect it acknowledged before it went quiet.
 #[tokio::test]
@@ -372,7 +372,7 @@ async fn r4_open3_nothing_while_its_worker_is_unreachable() {
     assert_eq!(attempt(&shared, me).phase, AttemptPhase::Starting);
 }
 
-/// Open 3: an Inspect that left with an old enrollment (V14c's archive)
+/// An Inspect that left with an old enrollment (archived)
 /// never counts: the next sweep sends another to the new one.
 #[tokio::test]
 async fn r4_open3_an_inspect_left_with_an_old_enrollment_is_sent_again() {

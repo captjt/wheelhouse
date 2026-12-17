@@ -1,13 +1,12 @@
-//! The scheduler (docs/fleet-v2.md §18): WH-FLEET §7's four stages over
-//! every queued run at once. **Eligibility** (§18.3's rows 0 to 16), then
-//! **rank** (§18.4), with fairness deciding whose turn it is (§18.6) and
-//! account permits (§18.9); `control::dispatch` **reserves** what the plan
+//! The scheduler: four stages over every queued run at once. **Eligibility**
+//! (rows 0 to 16), then **rank**, with fairness deciding whose turn it is and
+//! account permits; `control::dispatch` **reserves** what the plan
 //! proposes, rechecking each offer as it commits, and **explain** answers
-//! "why isn't my run placed?" as data (§18.10).
+//! "why isn't my run placed?" as data.
 //!
 //! Everything here is pure: no I/O, no clock, no lock. The same snapshot,
 //! demand and `Fair` give the same plan. It imports `crate::execution` and
-//! `sha2` only (§18.2); a test holds it to that.
+//! `sha2` only; a test holds it to that.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,13 +26,13 @@ pub(crate) mod fixtures;
 #[cfg(test)]
 mod tests;
 
-/// A candidate's place in the order (§18.4): defined in `src/execution/placement.rs`
-/// (§18.10), since the explanation carries it, and re-exported here.
+/// A candidate's place in the order: defined in `src/execution/placement.rs`,
+/// since the explanation carries it, and re-exported here.
 pub use crate::execution::placement::Rank;
 
-// ---- types (§18.2) -------------------------------------------------------------------
+// ---- types -------------------------------------------------------------------
 
-/// Who a queued run competes with for its turn (§18.6). Stored as `exec_runs.project`.
+/// Who a queued run competes with for its turn. Stored as `exec_runs.project`.
 /// `repo:<owner>/<name>` for a Git workspace, or for a folder inside a repo
 /// Build or Review has configured (`checks::target`'s rule, src/checks.rs:45);
 /// `folder:<canonical path>` for any other folder. Decided at accept.
@@ -59,38 +58,38 @@ pub struct FlowKey {
 pub struct Demand {
     pub run: RunId,
     pub revision: Revision,
-    #[allow(dead_code)] // §18.2's field: the explanation's, and M4's
+    #[allow(dead_code)] // a snapshot field: the explanation's, and M4's
     pub docket: String,
     pub spec: RunSpec,       // `exec_runs.spec`, normalized
     pub project: ProjectKey, // `exec_runs.project`
-    pub queue_seq: u64,      // `exec_runs.queue_seq`: the order it entered Queued (§18.12)
+    pub queue_seq: u64,      // `exec_runs.queue_seq`: the order it entered Queued
     pub waited_ms: u64,      // now − `exec_runs.queued_at`, the control plane's own clock (never `queue_since`, which moves when the reason does)
-    #[doc = "the submitting endpoint's worker, for `auto` (§18.4)"]
+    #[doc = "the submitting endpoint's worker, for `auto`"]
     pub origin: Option<WorkerId>, // `exec_runs.origin_worker`
-    /// M4: the worker that holds its writable lineage's workspace (§26.5).
+    /// M4: the worker that holds its writable lineage's workspace.
     pub lineage_home: Option<WorkerId>,
     /// M4: the old home to exclude while a writable lineage is `moving`.
     pub lineage_exclude: Option<WorkerId>,
     /// M4: when a writable lineage is `parked`, row 11 fails for every
-    /// candidate with its park reason (r2-N4).
+    /// candidate with its park reason.
     pub lineage_parked: Option<ReasonCode>,
     /// M4: true while a writable lineage is `moving` and must land on a
     /// worker that supports both `writable` and `bundles`.
     pub lineage_moving: bool,
-    /// M4: the protocol features its role needs (`exec_runs.policy.features`, §26.2); empty for M3's runs.
+    /// M4: the protocol features its role needs (`exec_runs.policy.features`); empty for M3's runs.
     pub needs: BTreeSet<String>,
-    /// M3r1-S3: workers that declined, or failed to prepare, this run's attempts, from
-    /// `exec_attempts` (`worker_id`, `end_reason`, `ended_at`): row 0 (§18.3).
+    /// Workers that declined, or failed to prepare, this run's attempts, from
+    /// `exec_attempts` (`worker_id`, `end_reason`, `ended_at`): row 0.
     pub declined: Vec<Declined>,
     /// The workspace key it needs while it waits, for `Snapshot::locked` (M4's writable lineages).
     pub writer_key: Option<String>,
 }
 
-/// One earlier attempt of the run that a worker declined or couldn't prepare (M3r1-S3).
+/// One earlier attempt of the run that a worker declined or couldn't prepare.
 #[derive(Clone, Debug)]
 pub struct Declined {
     pub worker: WorkerId,
-    #[allow(dead_code)] // §18.2's field: what a person reads in the explanation
+    #[allow(dead_code)] // a snapshot field: what a person reads in the explanation
     pub reason: ReasonCode,
     pub permanent: bool, // the Declined or PrepareFailed said so
     pub ago_ms: u64,     // since its `ended_at`, on Facts' clock
@@ -104,29 +103,29 @@ pub struct Candidate {
     pub label: String,
     pub kind: WorkerKind,
     pub state: WorkerState,
-    #[allow(dead_code)] // §18.2's field: M4's commands name it
+    #[allow(dead_code)] // a snapshot field: M4's commands name it
     pub enrollment: EnrollmentGen,
-    pub revision: u64, // `exec_workers.revision`, for the recheck (M3r1-S2a)
+    pub revision: u64, // `exec_workers.revision`, for the recheck
     /// `LinkFacts.since_last_exchange_ms < stale_after_ms`; the embedded worker:
-    /// `Facts.embedded_linked` (M3r1-S9).
+    /// `Facts.embedded_linked`.
     pub reachable: bool,
     pub grant: Grant,
     pub caps: Option<Capabilities>, // its last Register's; none: never registered
-    pub minor: u16,                 // the protocol minor its session negotiated (§28.1)
+    pub minor: u16,                 // the protocol minor its session negotiated
     pub features: BTreeSet<String>, // its session's negotiated features (`Welcome.features`)
     /// min(grant.max_slots, caps.limits.slots), each 0 or `u32::MAX` read as
-    /// unlimited; `u32::MAX` is unlimited (§18.7, M3r1-S6).
+    /// unlimited; `u32::MAX` is unlimited.
     pub slots: u32,
-    pub charged: u32,              // §18.7
-    pub unmanaged: u32,            // `LinkFacts.capacity`'s `unmanaged_agents`; 0 before its first report (M3r1-S6)
+    pub charged: u32,
+    pub unmanaged: u32,            // `LinkFacts.capacity`'s `unmanaged_agents`; 0 before its first report
     pub preparing: u32,            // its attempts in Offered, Reserved or Preparing
-    pub disk_free_mb: Option<u64>, // its last report; none (or a reported 0) is unknown, which passes row 12 (M3r1-S6)
-    /// Repos it can prepare from a local clone: `WorkspaceCaps.repos` (§18.11).
+    pub disk_free_mb: Option<u64>, // its last report; none (or a reported 0) is unknown, which passes row 12
+    /// Repos it can prepare from a local clone: `WorkspaceCaps.repos`.
     pub repos: BTreeSet<String>,
 }
 
-/// A provider's pool: elastic capacity (§3.6 `Capacity::Elastic`, §10.9).
-/// M3 has its type and `eligible_pool`'s unit tests; M5 places on it (M3r1-S19).
+/// A provider's pool: elastic capacity (`Capacity::Elastic`).
+/// M3 has its type and `eligible_pool`'s unit tests; M5 places on it.
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct PoolCandidate {
@@ -136,23 +135,23 @@ pub struct PoolCandidate {
     pub state: WorkerState, // the provider's
     pub reachable: bool,
     pub grant: Grant,     // the provider's: its `pools` say which of its pools may be used
-    pub offer: PoolOffer, // §3.13: capabilities, affinity, max
+    pub offer: PoolOffer, // Capabilities, affinity, max
     pub charged: u32,     // allocations on `pool:<provider>:<pool>`
     pub preparing: u32,
 }
 
-/// A host pool an owner defined (§19.1).
+/// A host pool an owner defined.
 #[derive(Clone, Debug)]
 pub struct HostPool {
-    #[allow(dead_code)] // §18.2's field: the map's key too
+    #[allow(dead_code)] // a snapshot field: the map's key too
     pub name: String,
-    pub generation: u64, // `exec_pools.generation` (M3r1 notes): a re-created pool is a new one
-    pub revision: u64,   // `exec_pools.revision`, for the recheck (M3r1-S2a)
+    pub generation: u64, // `exec_pools.generation`: a re-created pool is a new one
+    pub revision: u64,   // `exec_pools.revision`, for the recheck
     pub projects: BTreeSet<String>,
     pub roles: BTreeSet<RoleKind>,
 }
 
-/// An account whose concurrent agents are limited: a provider permit (§18.9).
+/// An account whose concurrent agents are limited: a provider permit.
 #[derive(Clone, Debug)]
 pub struct Account {
     pub name: String, // `claude`, `codex-team`
@@ -163,28 +162,28 @@ pub struct Account {
 }
 
 impl Account {
-    /// §18.9: it applies to a run of `app` on the worker labeled `label`.
+    /// It applies to a run of `app` on the worker labeled `label`.
     pub fn applies(&self, app: AgentApp, label: &str) -> bool {
         self.apps.contains(&app) && (self.workers.contains("*") || self.workers.contains(label))
     }
 }
 
-/// The scheduler's settings (§18.13), read once per pass. Not the wire's
-/// `Tuning` (§3.13), which the Welcome carries: this one stays in `src/scheduler/`.
+/// The scheduler's settings, read once per pass. Not the wire's
+/// `Tuning`, which the Welcome carries: this one stays in `src/scheduler/`.
 #[derive(Clone, Debug)]
 pub struct Tuning {
     pub interactive_reserve: u32,        // 1
     pub max_offers_per_pass: u32,        // 64
-    pub max_preparing: u32,              // 4 per worker with finite slots, or pool; none for unlimited (M3r1 notes)
+    pub max_preparing: u32,              // 4 per worker with finite slots, or pool; none for unlimited
     pub normal_ages_ms: u64,             // 600_000: normal waits like interactive after 10 min
     pub background_ages_ms: u64,         // 1_800_000: background like normal after 30 min, interactive after 40
     pub project_max_active: Option<u32>, // none: no cap
     pub min_disk_mb: u64,                // 2_048
-    pub declined_for_ms: u64,            // 600_000: row 0 (M3r1-S3)
+    pub declined_for_ms: u64,            // 600_000: row 0
 }
 
 impl Default for Tuning {
-    /// §18.13's defaults.
+    /// The scheduler's defaults.
     fn default() -> Self {
         Tuning {
             interactive_reserve: 1,
@@ -206,11 +205,11 @@ pub struct Snapshot {
     pub pools: Vec<PoolCandidate>,
     pub host_pools: BTreeMap<String, HostPool>,
     pub accounts: Vec<Account>,
-    pub runtimes: BTreeMap<String, WorkerId>, // as in M1 (S10)
-    pub hosts: BTreeMap<String, String>,      // as in M1 (S10)
+    pub runtimes: BTreeMap<String, WorkerId>, // as in M1
+    pub hosts: BTreeMap<String, String>,      // as in M1
     /// Live attempts per project (not Ended, or held), for `project_max_active`.
     pub active: BTreeMap<ProjectKey, u32>,
-    /// Non-folder workspace keys an attempt not Ended, or `held`, holds (M3r1-S2e).
+    /// Non-folder workspace keys an attempt not Ended, or `held`, holds.
     pub locked: BTreeSet<String>,
     pub tuning: Tuning,
 }
@@ -226,7 +225,7 @@ pub struct Fair {
 pub struct Plan {
     pub offers: Vec<Planned>, // commit order
     pub waits: Vec<Wait>,     // every other run in the demand
-    pub fair: Fair,           // kept only for what commits (§18.6)
+    pub fair: Fair,           // kept only for what commits
 }
 
 #[derive(Clone, Debug)]
@@ -235,27 +234,27 @@ pub struct Planned {
     pub revision: Revision,
     pub to: Destination,
     pub slots: u32,
-    #[allow(dead_code)] // commit charges the accounts as they're set then (M3r1-S2c)
+    #[allow(dead_code)] // commit charges the accounts as they're set then
     pub permits: Vec<String>, // accounts charged, one permit each
     pub flow: FlowKey,
     pub effective: Priority, // after aging: the recheck applies row 14 with it
-    #[allow(dead_code)] // §18.2's field: the explanation shows it
+    #[allow(dead_code)] // a snapshot field: the explanation shows it
     pub rank: Rank, // of the chosen candidate
-    pub note: PlacementNote, // §3.4, as `exec_attempts.placement`
+    pub note: PlacementNote, // as `exec_attempts.placement`
 }
 
-/// Named so it isn't `spec::Target` or §24.1's `PlacementTarget` (M3r1-S16).
+/// Named so it isn't `spec::Target` or the placement picker's `PlacementTarget`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
     Worker {
         worker: WorkerId,
         kind: AttemptKind,
     }, // A1 to a fixed worker
-    #[allow(dead_code)] // M5 (M3r1-S19)
+    #[allow(dead_code)] // M5
     Pool {
         provider: ProviderId,
         pool: String,
-    }, // A1 with ReserveCapacity (§10.9)
+    }, // A1 with ReserveCapacity
     Basic {
         worker: WorkerId,
     }, // A30, as in M1
@@ -266,7 +265,7 @@ pub struct Wait {
     pub run: RunId,
     pub revision: Revision,
     pub code: ReasonCode, // `exec_runs.queue_code`
-    pub text: String,     // `exec_runs.queue_text` (§18.10's words)
+    pub text: String,     // `exec_runs.queue_text`
 }
 
 /// Why a run is refused before it's accepted.
@@ -274,18 +273,18 @@ pub struct Wait {
 pub enum Refusal {
     /// 422 `invalid_spec`.
     Invalid(String),
-    /// 409 `runtime_enrolled` (S10).
+    /// 409 `runtime_enrolled`.
     RuntimeEnrolled(String),
 }
 
 // ---- small rules -------------------------------------------------------------------
 
-/// A worker's slots are unlimited: 0 or `u32::MAX` (§18.7, M3r1-S6).
+/// A worker's slots are unlimited: 0 or `u32::MAX`.
 pub fn unlimited(slots: u32) -> bool {
     slots == 0 || slots == u32::MAX
 }
 
-/// A worker's effective slots (§18.7): the smaller of its grant's and its
+/// A worker's effective slots: the smaller of its grant's and its
 /// own, each 0 or `u32::MAX` read as unlimited; `u32::MAX` when both are.
 pub fn effective_slots(grant_max: u32, caps_slots: Option<u32>) -> u32 {
     let g = if unlimited(grant_max) { u32::MAX } else { grant_max };
@@ -293,7 +292,7 @@ pub fn effective_slots(grant_max: u32, caps_slots: Option<u32>) -> u32 {
     g.min(c)
 }
 
-/// §18.6's aging: the class a run waits in after `waited_ms`.
+/// Aging: the class a run waits in after `waited_ms`.
 pub fn effective(priority: Priority, waited_ms: u64, t: &Tuning) -> Priority {
     match priority {
         Priority::Interactive => Priority::Interactive,
@@ -305,7 +304,7 @@ pub fn effective(priority: Priority, waited_ms: u64, t: &Tuning) -> Priority {
     }
 }
 
-/// §18.4's tie: the first 8 bytes of `SHA-256("wh-rank/v1\n" || run || "\n" || worker)`,
+/// The rank's tie: the first 8 bytes of `SHA-256("wh-rank/v1\n" || run || "\n" || worker)`,
 /// as 16 lowercase hex digits. For a pool, `worker` is the provider's id.
 pub fn tie(run: RunId, worker: Id128) -> String {
     let mut h = Sha256::new();
@@ -316,12 +315,12 @@ pub fn tie(run: RunId, worker: Id128) -> String {
     h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// §18.4's display score; ordering never reads it.
+/// The display score; ordering never reads it.
 pub fn score(r: &Rank) -> u32 {
     u32::from(r.affinity) * 100 + u32::from(r.free_permille) / 20 + if r.origin { 10 } else { 0 }
 }
 
-/// §18.10: the stage a wait's code belongs to.
+/// The stage a wait's code belongs to.
 pub fn stage_of(code: ReasonCode) -> Stage {
     match code {
         ReasonCode::NoCapacity | ReasonCode::InteractiveReserve | ReasonCode::PreparingFull | ReasonCode::ProjectCap => Stage::Capacity,
@@ -333,7 +332,7 @@ pub fn stage_of(code: ReasonCode) -> Stage {
     }
 }
 
-/// The class a wait's code is stored by (V17): the capacity class
+/// The class a wait's code is stored by: the capacity class
 /// (`fair_share`, `no_capacity`, `permit_exhausted`, `interactive_reserve`,
 /// `project_cap`) is one, every other code its own. A stored wait is
 /// written only when its class changes, so a run that waits on capacity
@@ -344,13 +343,13 @@ pub fn same_wait(stored: ReasonCode, now: ReasonCode) -> bool {
     stored == now || (capacity(stored) && capacity(now))
 }
 
-/// The protocol minor that carries a feature (§28.1): minor 0's is
+/// The protocol minor that carries a feature: minor 0's is
 /// `activation.exec_gate`, minor 1's are M4's seven features.
 fn minor_of(feature: &str) -> u16 {
     crate::execution::wire::feature_minor(feature)
 }
 
-/// A Git pattern of a grant or a host pool (§18.3 row 5): `*`, `owner/*`, `owner/name`.
+/// A Git pattern of a grant or a host pool: `*`, `owner/*`, `owner/name`.
 fn matches_repo(pattern: &str, repo: &str) -> bool {
     let (p, r) = (pattern.trim().to_ascii_lowercase(), repo.to_ascii_lowercase());
     match p.as_str() {
@@ -394,7 +393,7 @@ fn requires_of(spec: &RunSpec) -> BTreeSet<String> {
     }
 }
 
-/// The worker whose runtime a basic host's Rex is, if it's enrolled (S10).
+/// The worker whose runtime a basic host's Rex is, if it's enrolled.
 fn enrolled(snap: &Snapshot, host: &str) -> Option<WorkerId> {
     let id = snap.hosts.get(host).filter(|id| !id.is_empty())?;
     snap.runtimes.get(id).copied()
@@ -419,7 +418,7 @@ fn kind_of(c: &Candidate) -> AttemptKind {
 // ---- check (before accept) ---------------------------------------------------------
 
 /// What's refused outright, before the accept transaction: a pool nobody
-/// defined (§18.5), and a basic start on a Rex an enrolled worker drives (S10).
+/// defined, and a basic start on a Rex an enrolled worker drives.
 pub fn check(snap: &Snapshot, spec: &RunSpec) -> Result<(), Refusal> {
     match &spec.placement {
         Placement::Pool { pool, .. } => {
@@ -441,7 +440,7 @@ pub fn check(snap: &Snapshot, spec: &RunSpec) -> Result<(), Refusal> {
     }
 }
 
-// ---- eligibility (§18.3) -------------------------------------------------------------
+// ---- eligibility -------------------------------------------------------------
 
 /// A failing row: its number (0 to 16) and its code.
 type Fail = (u8, ReasonCode);
@@ -532,7 +531,7 @@ fn grant_and_caps(
     }
     match &spec.workspace {
         WorkspaceSpec::Folder { .. } => {
-            // A folder is on one Mac: pinned to it (§18.5). A run queued before
+            // A folder is on one Mac: pinned to it. A run queued before
             // M3 with `auto` keeps M1's meaning: the embedded worker.
             let here = match &spec.placement {
                 Placement::Pin { worker, .. } => *worker == c.worker,
@@ -596,7 +595,7 @@ fn declined_here(d: &Demand, c: &Candidate, t: &Tuning) -> bool {
 
 /// Rows 0 to 12, the static ones, for every candidate the placement allows:
 /// (candidate index, its failing rows). Row 0 isn't applied to a pin, nor
-/// to the run's only candidate passing rows 1 to 11 (r2-N6).
+/// to the run's only candidate passing rows 1 to 11.
 fn static_rows(snap: &Snapshot, d: &Demand) -> Vec<(usize, Vec<Fail>)> {
     let allowed: Vec<usize> = match &d.spec.placement {
         Placement::Pin { worker, .. } => snap.workers.iter().position(|c| c.worker == *worker).into_iter().collect(),
@@ -636,7 +635,7 @@ struct Load {
     permits: Vec<u32>,
     active: BTreeMap<ProjectKey, u32>,
     /// Writer keys this pass placed a run on: a second writer of one
-    /// lineage waits `workspace_locked` (§18.3 row 11, M3r1-S2e).
+    /// lineage waits `workspace_locked`.
     locked: BTreeSet<String>,
 }
 
@@ -689,7 +688,7 @@ fn dynamic_rows(snap: &Snapshot, d: &Demand, i: usize, eff: Priority, load: &Loa
     out
 }
 
-/// §18.4's rank of worker `i` for a run, given this pass's placements;
+/// The rank of worker `i` for a run, given this pass's placements;
 /// `tie` is its hash (computed once per run and worker).
 fn rank_at(snap: &Snapshot, d: &Demand, i: usize, load: &Load, tie: &str) -> Rank {
     let c = &snap.workers[i];
@@ -705,16 +704,16 @@ fn rank_at(snap: &Snapshot, d: &Demand, i: usize, load: &Load, tie: &str) -> Ran
     Rank { affinity, origin, free_permille, tie: tie.to_string() }
 }
 
-/// §18.4's rank, against the snapshot as it is.
-#[cfg_attr(not(test), allow(dead_code))] // §18.2's API: the tests and M5 call it
+/// A candidate's rank, against the snapshot as it is.
+#[cfg_attr(not(test), allow(dead_code))] // the scheduler's API: the tests and M5 call it
 pub fn rank(d: &Demand, c: &Candidate) -> Rank {
     let snap = Snapshot { workers: vec![c.clone()], ..Default::default() };
     rank_at(&snap, d, 0, &Load::of(&snap), &tie(d.run, c.worker.0))
 }
 
-/// §18.3: whether a candidate can take the run now, against the snapshot
+/// Whether a candidate can take the run now, against the snapshot
 /// as it is; every failing row's code, in order, when it can't.
-#[cfg_attr(not(test), allow(dead_code))] // §18.2's API: the tests and M5 call it
+#[cfg_attr(not(test), allow(dead_code))] // the scheduler's API: the tests and M5 call it
 pub fn eligible(snap: &Snapshot, d: &Demand, c: &Candidate) -> Result<(), Vec<ReasonCode>> {
     let mut s = snap.clone();
     let i = match s.workers.iter().position(|x| x.worker == c.worker) {
@@ -733,7 +732,7 @@ pub fn eligible(snap: &Snapshot, d: &Demand, c: &Candidate) -> Result<(), Vec<Re
     if fails.is_empty() { Ok(()) } else { Err(fails.into_iter().map(|(_, r)| r).collect()) }
 }
 
-/// §18.3 for a provider's pool: rows 1 to 5 against the provider and its
+/// Eligibility for a provider's pool: rows 1 to 5 against the provider and its
 /// grant, 6 to 11 against the offer's capabilities (bundles only), 13
 /// against `max`, and 15 and 16 as for a worker.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -758,7 +757,7 @@ fn pool_fails(snap: &Snapshot, d: &Demand, p: &PoolCandidate, charged: u32, prep
         out.push((3, ReasonCode::NotInPool));
     }
     // 4 to 11 as a sandbox worker with the offer's capabilities: no local
-    // clone and no folder (§12).
+    // clone and no folder.
     let mut caps = p.offer.capabilities.clone();
     caps.workspace.folder = false;
     caps.workspace.local_clone = false;
@@ -825,10 +824,9 @@ fn d_pool(d: &Demand) -> Option<String> {
     }
 }
 
-/// §18.3: rows 1 and 3 to 11 pass for a worker not in `excluded` (r2
-/// notes), a named host pool's roles and projects included: whether a
+/// Rows 1 and 3 to 11 pass for a worker not in `excluded`, a named host pool's roles and projects included: whether a
 /// per-worker permanent failure leaves the run another candidate, so its
-/// requeue is uncounted (M3r1-S3). A pin has none.
+/// requeue is uncounted. A pin has none.
 pub fn any_other(workers: &[Candidate], pools: &BTreeMap<String, HostPool>, spec: &RunSpec, excluded: &BTreeSet<WorkerId>) -> bool {
     if matches!(spec.placement, Placement::Pin { .. } | Placement::Basic { .. }) {
         return false;
@@ -844,7 +842,7 @@ pub fn any_other(workers: &[Candidate], pools: &BTreeMap<String, HostPool>, spec
         .any(|c| state_row(c).is_none() && grant_and_caps(spec, c, pool, embedded, &BTreeSet::new(), false, None, None, None, false).is_empty())
 }
 
-// ---- the plan (§18.6) ----------------------------------------------------------------
+// ---- the plan ----------------------------------------------------------------
 
 /// One candidate as a run's evaluation saw it.
 #[derive(Clone, Debug)]
@@ -859,7 +857,7 @@ impl Seen {
         self.fails.is_empty()
     }
 
-    /// How far down §18.3's rows it got: the first failing row, 17 when none fails.
+    /// How far down the eligibility rows it got: the first failing row, 17 when none fails.
     fn reach(&self) -> u8 {
         self.fails.first().map_or(17, |(n, _)| *n)
     }
@@ -1111,7 +1109,7 @@ impl<'a> Planner<'a> {
         self.offers.push(Planned { run: d.run, revision: d.revision, to, slots: d.spec.resources.slots, permits, flow, effective: self.effective[k], rank, note });
     }
 
-    /// Why run `k` waits after the pass: its code and its words (§18.10).
+    /// Why run `k` waits after the pass: its code and its words.
     fn wait_of(&self, k: usize) -> (ReasonCode, String) {
         let d = &self.demand[k];
         match self.fate[k] {
@@ -1153,7 +1151,7 @@ impl<'a> Planner<'a> {
 
 const FAIR_SHARE: &str = "Waiting · other runs took the free slots first this pass";
 
-/// §18.4's placement note for the chosen candidate.
+/// The placement note for the chosen candidate.
 fn note_for(d: &Demand, c: &Candidate, seen: &[Seen], best: &Seen) -> PlacementNote {
     let mut codes = Vec::new();
     let eligible: Vec<&Seen> = seen.iter().filter(|s| s.eligible()).collect();
@@ -1186,8 +1184,8 @@ fn note_for(d: &Demand, c: &Candidate, seen: &[Seen], best: &Seen) -> PlacementN
     PlacementNote { codes, text }
 }
 
-/// A waiting run's code and words, from its candidates as they are now
-/// (§18.10): the candidate that got furthest down the rows, ties by rank,
+/// A waiting run's code and words, from its candidates as they are now:
+/// the candidate that got furthest down the rows, ties by rank,
 /// is the label in its text; a pin's is its worker's.
 fn why(snap: &Snapshot, d: &Demand, seen: &[Seen], load: &Load) -> (ReasonCode, String) {
     if let Placement::Pin { worker, .. } = &d.spec.placement {
@@ -1291,7 +1289,7 @@ fn why(snap: &Snapshot, d: &Demand, seen: &[Seen], load: &Load) -> (ReasonCode, 
     (code, text)
 }
 
-/// A waiting run's code and words when placed on a provider pool (§18.10).
+/// A waiting run's code and words when placed on a provider pool.
 fn why_pool(snap: &Snapshot, d: &Demand, seen: &[Seen], load: &Load) -> (ReasonCode, String) {
     let Some(best) = seen.iter().filter(|s| !s.eligible()).max_by(|a, b| (a.reach(), a.rank.key()).cmp(&(b.reach(), b.rank.key()))) else {
         return (ReasonCode::NotInPool, format!("Waiting · no provider offers pool {}", d_pool(d).unwrap_or_default()));
@@ -1324,7 +1322,7 @@ fn why_pool(snap: &Snapshot, d: &Demand, seen: &[Seen], load: &Load) -> (ReasonC
     (code, text)
 }
 
-/// §18.6: every queued run's turn this pass, and where each placed run goes.
+/// Every queued run's turn this pass, and where each placed run goes.
 pub fn plan(snap: &Snapshot, demand: &[Demand], fair: &Fair) -> Plan {
     Planner::new(snap, demand, fair, false).run().plan()
 }
@@ -1339,7 +1337,7 @@ pub(crate) fn plan_traced(snap: &Snapshot, demand: &[Demand], fair: &Fair) -> (P
 
 /// The snapshot after a plan's offers are charged: what a preview reads
 /// once the pass has placed them.
-#[cfg_attr(not(test), allow(dead_code))] // §18.2's API: the tests and M5 call it
+#[cfg_attr(not(test), allow(dead_code))] // the scheduler's API: the tests and M5 call it
 pub fn after(snap: &Snapshot, plan: &Plan) -> Snapshot {
     let mut s = snap.clone();
     for o in &plan.offers {
@@ -1370,7 +1368,7 @@ pub fn after(snap: &Snapshot, plan: &Plan) -> Snapshot {
     s
 }
 
-// ---- explain (§18.10) ----------------------------------------------------------------
+// ---- explain ----------------------------------------------------------------
 
 fn pool_views(snap: &Snapshot, seen: &[Seen], chosen: Option<usize>, load: &Load) -> Vec<CandidateView> {
     seen.iter()
@@ -1416,7 +1414,7 @@ fn permits(snap: &Snapshot, load: &Load) -> Vec<PermitView> {
     snap.accounts.iter().enumerate().map(|(k, a)| PermitView { account: a.name.clone(), charged: load.permits[k], max: a.max }).collect()
 }
 
-/// §18.10: why `run` is or isn't placed, computed live: the pass's plan,
+/// Why `run` is or isn't placed, computed live: the pass's plan,
 /// then the run's candidates as they are after it. `at` is the caller's.
 pub fn explain(snap: &Snapshot, demand: &[Demand], fair: &Fair, run: RunId) -> Explanation {
     let p = Planner::new(snap, demand, fair, false).run();
@@ -1483,7 +1481,7 @@ pub fn explain(snap: &Snapshot, demand: &[Demand], fair: &Fair, run: RunId) -> E
     }
 }
 
-/// §18.10 for a run not made: where it would go, or why it would wait,
+/// The explanation for a run not made: where it would go, or why it would wait,
 /// against the snapshot as it is (nothing written). No run, revision,
 /// status or queue. `at` is the caller's.
 pub fn preview(snap: &Snapshot, d: &Demand, fair: &Fair) -> Explanation {
@@ -1532,7 +1530,7 @@ pub fn preview(snap: &Snapshot, d: &Demand, fair: &Fair) -> Explanation {
             }
         },
         (Some(b), _) => {
-            // §24.2: "Would start on studio · checkout here · 6 of 8 free".
+            // "Would start on studio · checkout here · 6 of 8 free".
             let c = &snap.workers[b.i];
             let note = note_for(d, c, &seen, b);
             let how: Vec<&str> = note.text.split(" · ").skip(1).collect();
@@ -1559,7 +1557,7 @@ pub fn preview(snap: &Snapshot, d: &Demand, fair: &Fair) -> Explanation {
     }
 }
 
-/// §18.10 for a run on a held docket (M3r1-B3): nothing is tried; its
+/// The explanation for a run on a held docket: nothing is tried; its
 /// stored reason stays.
 pub fn held(run: RunId, revision: Revision, code: ReasonCode, text: &str) -> Explanation {
     Explanation {

@@ -362,7 +362,7 @@
   margin-top: 16px;
 }
 
-/* A remote agent's permission prompt (M2-D): Approve and Deny, and what came of it. */
+/* A remote agent's permission prompt: Approve and Deny, and what came of it. */
 .prompt-card {
   display: block;
   margin: 0 0 12px;
@@ -431,7 +431,7 @@
   flex-shrink: 0;
 }
 
-/* Placement picker (Where.tsx) and preview (§24.2): rows, sheet, preview line. */
+/* Placement picker (Where.tsx) and preview: rows, sheet, preview line. */
 .where .nd-label {
   width: 74px;
   flex-shrink: 0;
@@ -592,7 +592,7 @@
   overflow-wrap: anywhere;
 }
 
-/* Placement explanation in RunDetail (RunViews.tsx, §24.2). */
+/* Placement explanation in RunDetail (RunViews.tsx). */
 .run-explain {
   margin: 0 0 12px;
   padding: 9px 11px;
@@ -680,7 +680,7 @@
   font-size: 12.5px;
 }
 
-/* Pools (Settings › Pools, §24.2). */
+/* Pools (Settings › Pools). */
 .pool-list {
   list-style: none;
   margin: 0;

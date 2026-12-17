@@ -1,5 +1,5 @@
 {
-  "about": "M3, on the Studio: A3w (§18.8, §27.1), round 2. An auto run offered to the laptop, which then stops reporting, is withdrawn at the start of the first pass 150 s (stale_after 30 s + withdraw_after 120 s) after the laptop's last exchange: no Bind was ever issued, so nothing was created. Its pending Offer is rewritten in place as its ReleaseOffer (V16: cmd_seq stays contiguous), the requeue is uncounted and keeps queue_seq and queued_at, and the same pass places it on the Studio. When the laptop comes back, its Register verdict for the old offer is void, and the Reserved it journaled before sleeping is stored late (the run has a newer current attempt). A run pinned to the laptop keeps its offer; a canceled run in Stopping with no Bind is withdrawn canceled.",
+  "about": "M3, on the Studio: A3w. An auto run offered to the laptop, which then stops reporting, is withdrawn at the start of the first pass 150 s (stale_after 30 s + withdraw_after 120 s) after the laptop's last exchange: no Bind was ever issued, so nothing was created. Its pending Offer is rewritten in place as its ReleaseOffer (cmd_seq stays contiguous), the requeue is uncounted and keeps queue_seq and queued_at, and the same pass places it on the Studio. When the laptop comes back, its Register verdict for the old offer is void, and the Reserved it journaled before sleeping is stored late (the run has a newer current attempt). A run pinned to the laptop keeps its offer; a canceled run in Stopping with no Bind is withdrawn canceled.",
   "given": {
     "stale_after_ms": 30000,
     "withdraw_after_ms": 120000,
@@ -146,7 +146,7 @@
     },
     {
       "at_ms": 155000,
-      "what": "the start of a pass, under its lock: 150 s since the last exchange, no Bind issued, not a pin: A3w (M3r1-S9)",
+      "what": "the start of a pass, under its lock: 150 s since the last exchange, no Bind issued, not a pin: A3w",
       "link_facts": {
         "since_last_exchange_ms": 150000
       },
@@ -188,7 +188,7 @@
         {
           "principal": "worker:a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
           "cmd_seq": 17,
-          "note": "the pending Offer, rewritten in place as its ReleaseOffer: same cmd_seq and command_id, still pending, so the sequence stays contiguous (V16; M3r1-S9d)",
+          "note": "the pending Offer, rewritten in place as its ReleaseOffer: same cmd_seq and command_id, still pending, so the sequence stays contiguous",
           "lane": "run",
           "run_id": "942234f00aa9918b2a35da71fa2c382b",
           "n": 1,
@@ -234,7 +234,7 @@
           "text": "Waiting · taken back from mbp, which stopped reporting"
         }
       },
-      "note": "requeues is already 3: an uncounted requeue passes anyway (M3r1-S4), and queue_seq and queued_at are kept (M3r1-S5).",
+      "note": "requeues is already 3: an uncounted requeue passes anyway, and queue_seq and queued_at are kept.",
       "record": []
     },
     {
@@ -296,7 +296,7 @@
     },
     {
       "at_ms": 600500,
-      "what": "mbp's unacked Reserved arrives; its attempt isn't the run's current one (n = 2), so it's stored late and the cursor moves past it (M3r1-S9c)",
+      "what": "mbp's unacked Reserved arrives; its attempt isn't the run's current one (n = 2), so it's stored late and the cursor moves past it",
       "event": {
         "stream": {
           "kind": "attempt",
@@ -354,7 +354,7 @@
     }
   },
   "stopping": {
-    "about": "S-72/r1 was canceled while its offer to mbp was pending, before any Bind (A20: Stopping). mbp is asleep, so no Stopped can come; A3w ends it canceled and frees its permit (M3r1-S8).",
+    "about": "S-72/r1 was canceled while its offer to mbp was pending, before any Bind (A20: Stopping). mbp is asleep, so no Stopped can come; A3w ends it canceled and frees its permit.",
     "run": {
       "status": "ended",
       "outcome": "canceled"

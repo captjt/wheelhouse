@@ -1,10 +1,9 @@
-//! Admission (docs/fleet-v2.md §5.4 #4, #5): an edge of §4.2 committed in
-//! the control store with everything it names, in one transaction. `apply`
-//! is that one place: the attempt's row, its run's, its binding and
-//! allocations, a receipt, and the record entries §6.2 gives the edge, in
-//! §6.2's order. `batch` admits a worker's events, in stream order, and
-//! `started_embedded` is the embedded worker's `/exec` admission (B2, N1,
-//! V3).
+//! Admission: an attempt edge committed in the control store with
+//! everything it names, in one transaction. `apply` is that one place: the
+//! attempt's row, its run's, its binding and allocations, a receipt, and
+//! the record entries the edge writes, in order. `batch` admits a worker's
+//! events, in stream order, and `started_embedded` is the embedded worker's
+//! `/exec` admission.
 
 use anyhow::{Result, anyhow};
 use rusqlite::{OptionalExtension, params};
@@ -30,16 +29,16 @@ pub struct End {
     pub reason: ReasonCode,
     pub exit: Option<i32>,
     /// The receipt's DSSE envelope, exact bytes, and whose it is: kept as a
-    /// blob, named by `run ended` (§6.2).
+    /// blob, named by `run ended`.
     pub receipt: Option<(String, WorkerId)>,
     /// R4 may queue the run again: it ended `not_started` for a reason a
     /// new attempt may not meet (a decline, an expired offer, a new boot,
     /// `activation_expired`).
     pub retryable: bool,
-    /// R4 counts the requeue against `MAX_REQUEUES` (§27.2). Uncounted:
+    /// R4 counts the requeue against `MAX_REQUEUES`. Uncounted:
     /// `contended`, `withdrawn` (A3w), a grant decline, a decline from a
     /// worker now draining, and a per-worker permanent failure while
-    /// another candidate exists (M3r1-S3, S4).
+    /// another candidate exists.
     pub counted: bool,
 }
 
@@ -66,14 +65,14 @@ pub struct Effects {
     pub release: Option<Value>,
     /// Who asked: A20, A27 and A28 (`you`).
     pub by: Option<String>,
-    /// A28 on `mark_lost` (V8): the attempt keeps its slot and lock.
+    /// A28 on `mark_lost`: the attempt keeps its slot and lock.
     pub hold: bool,
-    /// What ended it, said on its `run ended`: `share` (V11d).
+    /// What ended it, said on its `run ended`: `share`.
     pub via: Option<&'static str>,
     /// The queue reason R4 writes when it requeues the run (A3w's
     /// `withdrawn`, M3r1 notes: the edge that requeues writes the reason).
     pub queue: Option<(ReasonCode, String)>,
-    /// The edge's time, the hub's clock's (§18.14): its `ended_at`, which
+    /// The edge's time, the hub's clock's: its `ended_at`, which
     /// row 0 reads, and its rows' `updated_at`. None: the system clock.
     pub at: Option<String>,
 }
@@ -88,12 +87,12 @@ pub struct Applied {
 }
 
 /// An edge from `step()` (or `begin`'s first phase written by the caller),
-/// committed with everything §4.2's Persisted column and §6.2 give it.
+/// committed with everything the edge persists and the record entries it writes.
 /// The caller has checked what the guards don't (identities, generations,
 /// a receipt's signature, `desired`, the docket); a refusal of the record
 /// for an edge that starts an agent (A11, A23a, A31, A31a) is an error
-/// here, so the caller's transaction refuses (`/exec`'s 409, N1). Any other
-/// edge's entries wait in `exec_record_outbox` while the pen is away (V2).
+/// here, so the caller's transaction refuses (`/exec`'s 409). Any other
+/// edge's entries wait in `exec_record_outbox` while the pen is away.
 pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, step: Step, fx: Effects) -> Result<Applied> {
     let at = fx.at.clone().unwrap_or_else(crate::time::now_ms);
     let c = tx.conn();
@@ -139,7 +138,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         }
     }
     let c = tx.conn();
-    // Every edge taken is a committed change: a revision on (§3.1).
+    // Every edge taken is a committed change: its revision goes up.
     let next = cs::put_attempt_moved(c, a, &next, &at, true)?;
     // R5-1: marked lost while its run was canceled. The cancel stands for
     // this attempt's pane, whatever the run does next (a retry).
@@ -161,11 +160,11 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     if step.edge == Edge::A2 {
         c.execute("UPDATE exec_allocations SET state = 'claimed', updated_at = ?3 WHERE run_id = ?1 AND n = ?2 AND state = 'provisional'", params![me.run.hex(), me.n, at])?;
     }
-    // §18.7, §18.9, P11: A16 releases only `slot:<worker>` and keeps `pool:`
-    // (a paused sandbox still counts against the pool's `max`), permits, and
-    // workspace. Any edge out of Suspended to a phase that charges a slot
-    // (woken: A17, A17w; Unknown: A22; Quarantined: A26; Stopping: A20) charges
-    // `slot:<worker>` again.
+    // A16 releases only `slot:<worker>` and keeps `pool:` (a paused sandbox
+    // still counts against the pool's `max`), permits, and workspace. Any edge
+    // out of Suspended to a phase that charges a slot (woken: A17, A17w;
+    // Unknown: A22; Quarantined: A26; Stopping: A20) charges `slot:<worker>`
+    // again.
     if step.edge == Edge::A16 {
         c.execute("UPDATE exec_attempts SET obs_quality = 'suspended', obs_reason = 'paused', obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![me.run.hex(), me.n, at])?;
         if let Some(w) = a.worker_id {
@@ -188,9 +187,9 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     if run.current_n == Some(a.n) {
         if ended {
             let end = fx.end.as_ref().expect("checked above");
-            // §27.2: an uncounted requeue passes whatever the count, and
-            // keeps `requeues`; every R4 keeps `queue_seq` and `queued_at`
-            // (M3r1-S5): the row's are carried as they are.
+            // An uncounted requeue passes whatever the count, and keeps
+            // `requeues`; every R4 keeps `queue_seq` and `queued_at`: the
+            // row's are carried as they are.
             let ev = tr::RunEvent::AttemptEnded { outcome: end.outcome, retryable: end.retryable, requeues: run.requeues, counted: end.counted };
             let rs = tr::run_step(&tr::Run { status: run.status, desired: run.desired, outcome: run.outcome }, &ev, Actor::Control).map_err(|e| anyhow!("{}: {e}", run.alias()))?;
             if rs.edge == tr::RunEdge::R4 {
@@ -219,7 +218,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     }
     let r = cs::put_run_moved(c, run, &r, &at, a.phase != step.to && run.current_n == Some(a.n))?;
 
-    // The record (§6.2), in its order.
+    // The record, in its order.
     let mut written = Vec::new();
     let worker_label = match a.worker_id {
         Some(w) => cs::worker(c, w)?.map(|x| x.label).unwrap_or_default(),
@@ -231,7 +230,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         if queue {
             written.push(record_outbox::write(tx, s, e)?);
         } else {
-            // What waits for the docket goes first (B-4).
+            // What waits for the docket goes first.
             record_outbox::drain_in(tx, s, e.docket)?;
             let st = s.sign(tx, e.docket, e.kind, &Who::Hub, e.body, e.data, e.blobs)?;
             written.push(Written::Stored(tx.append_staged(&st)?));
@@ -252,7 +251,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         Edge::A26 | Edge::A33 => {
             let mut d = observed("quarantined");
             d["reason"] = reason(next.reason);
-            // V11: stalled while stopping, for the attention item to say.
+            // Stalled while stopping, for the attention item to say.
             if a.phase == AttemptPhase::Stopping {
                 d["was"] = Value::String("stopping".into());
             }
@@ -280,9 +279,9 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             d["generation"] = json!(b.generation);
         }
         d["worker"] = Value::String(worker_label.clone());
-        // An agent starting refuses on a pen that's away (N1): never queued.
-        // A start under way when the cancel committed (A20a, A31s, V10) queues
-        // instead, as does a canceled run's pane adopted to close it (V11e).
+        // An agent starting refuses on a pen that's away: never queued.
+        // A start under way when the cancel committed (A20a, A31s) queues
+        // instead, as does a canceled run's pane adopted to close it.
         let canceled = step.edge == Edge::A31a && run.desired == crate::execution::state::Desired::Cancel;
         put(tx, s, entry("claim", d, Vec::new()), matches!(step.edge, Edge::A20a | Edge::A31s) || canceled)?;
     }
@@ -322,9 +321,9 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             d["via"] = Value::String(via.into());
         }
         // An offer or a reservation voided (A3), a failed bundle cut (A3b), or
-        // an unconsumed activation voided at boot (A12, `activation_expired`,
-        // r5-S-C) stays off the record (§6.3, §27.1) unless the run ends with
-        // it (R6): placed again (R4), nothing is written (M1-F, lead). A3w's
+        // an unconsumed activation voided at boot (A12, `activation_expired`)
+        // stays off the record unless the run ends with it (R6): placed
+        // again (R4), nothing is written. A3w's
         // withdrawal (`quiet`) also stays off.
         let off_record = quiet || (matches!(step.edge, Edge::A3 | Edge::A3b | Edge::A12) && !(run.current_n == Some(a.n) && r.status == RunStatus::Ended));
         if !off_record {
@@ -333,8 +332,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         // A docket made for a run that never started goes, the reason
         // first (as start.rs does). Only when the run actually ended (never
         // when A12 requeues via R4), and only while its pen is here: a status
-        // isn't queued (§6.2).
-        // V12: not while another run on it hasn't ended.
+        // isn't queued. Not while another run on it hasn't ended.
         if matches!(step.edge, Edge::A8 | Edge::A12 | Edge::A31n | Edge::A31ns)
             && r.status == RunStatus::Ended
             && run.made_docket
@@ -357,9 +355,9 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             }
         }
         // The control plane or tracker ended a dispatched attempt (A19t, A27, A28
-        // when not held under V8): the worker frees what it holds (B1, §26.5).
+        // when not held): the worker frees what it holds.
         // When `fx.hold` is true (A28 `mark_lost` with no absence proof yet),
-        // the worker keeps watching the pane so its `Ended` receipt releases the hold (V8).
+        // the worker keeps watching the pane so its `Ended` receipt releases the hold.
         if matches!(step.edge, Edge::A19t | Edge::A27 | Edge::A28)
             && !fx.hold
             && a.kind.dispatched()
@@ -368,7 +366,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             // A pane that outlives its attempt (a new session in it, `wh leave`,
             // `wh join` elsewhere, a cancel that keeps it) still has the person's
             // terminal in the workspace: the worker keeps it `retained`, then
-            // sweeps it after 7 days (§18.11, M3-I's line). A writable lineage's
+            // sweeps it after 7 days. A writable lineage's
             // workspace stays `kept` on its home until ReleaseLineage.
             let writable = a.workspace_key.as_deref().is_some_and(|k| k.contains(":writable:"));
             let keeps_pane = matches!(end.reason, ReasonCode::NewSession | ReasonCode::Left | ReasonCode::JoinedElsewhere)
@@ -381,7 +379,7 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     Ok(Applied { run: r, attempt: next, written })
 }
 
-// ---- the embedded worker's /exec (B2, N1, V3) ------------------------------------------
+// ---- the embedded worker's /exec ------------------------------------------------------
 
 /// What the `/exec` handler admits: its wrapper's registered binding and
 /// the activation it consumed.
@@ -392,9 +390,9 @@ pub struct Exec {
     pub generation: BindingGen,
 }
 
-/// A binding's pane when no `Bound` gave its session (Finding 2): the
+/// A binding's pane when no `Bound` gave its session: the
 /// session, window and label the mirror shows it with, written only in the
-/// commit of an `/exec` whose checks passed (review m1-d1 r2, R2-8).
+/// commit of an `/exec` whose checks passed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fill {
     pub session: String,
@@ -413,7 +411,7 @@ pub struct Started {
     pub edge: Option<Edge>,
 }
 
-/// Why `/exec` refuses (N1). The wrapper exits without exec.
+/// Why `/exec` refuses. The wrapper exits without exec.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NotStarted {
     /// The docket's pen is away: 409, and the worker closes the pane with
@@ -426,9 +424,9 @@ pub enum NotStarted {
     Refused(ReasonCode, String),
 }
 
-/// The embedded worker's `/exec {ok: true}` (§8.3 step 5): under the hub
+/// The embedded worker's `/exec {ok: true}`: under the hub
 /// lock, in one commit, A11 from Starting or A23a from Unknown with prior
-/// Starting (V3), with the claim, `set in_progress` (from `todo`) and the
+/// Starting, with the claim, `set in_progress` (from `todo`) and the
 /// prompt's `note`. Idempotent: a retried `/exec` for a binding already
 /// Running answers at once, with nothing written. A docket closed or held
 /// meanwhile starts anyway, with a note, as M0's `settle` does. The pane's
@@ -563,7 +561,7 @@ fn run_and_attempt(c: &rusqlite::Connection, a: AttemptRef) -> Result<(RunRow, A
     Ok((run, at))
 }
 
-// ---- a worker's events (§5.4 #4, #5) ---------------------------------------------------
+// ---- a worker's events ---------------------------------------------------------------
 
 /// What became of one event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -577,7 +575,7 @@ pub enum Disposition {
     Conflict,
     /// The same event again (a lost acknowledgment): its first disposition stands.
     Duplicate,
-    /// At or below its stream's floor, its row compacted away (§21.6):
+    /// At or below its stream's floor, its row compacted away:
     /// acknowledged, admitted nowhere, nothing stored.
     Stale,
 }
@@ -598,8 +596,8 @@ pub struct Batch {
     pub acks: Vec<StreamCursor>,
     pub need: Vec<wire::Need>,
     /// Events on attempts the sender doesn't hold (or that don't exist):
-    /// dropped before anything of them is kept (M2-A r1, Sec-1). Each one's
-    /// place, for its ack (M2-A r2, N1).
+    /// dropped before anything of them is kept. Each one's
+    /// place, for its ack.
     pub dropped: Vec<(Stream, u64)>,
 }
 
@@ -612,21 +610,21 @@ pub fn stream_key(s: &Stream) -> String {
 }
 
 /// Where a stream that a conflict stopped keeps its marker: the
-/// conflicting event's bytes, beside the stream (§10.5's `conflict`).
+/// conflicting event's bytes, beside the stream.
 pub fn conflict_key(s: &Stream) -> String {
     format!("{}!conflict", stream_key(s))
 }
 
-/// §5.4 #4 and #5: a worker's events, in one commit, each in its stream's
+/// A worker's events, in one commit, each in its stream's
 /// order. Each is kept in `exec_events` with its disposition; a refused one
-/// with its reason (V7), and the cursor moves past it. A repeat of one
+/// with its reason, and the cursor moves past it. A repeat of one
 /// already taken (a lost acknowledgment) changes nothing and is answered
 /// with the same cursor; another digest at a taken place stops its stream
 /// (A26). A gap stops its stream until it's filled (`need`). Only a
 /// database error fails the batch, and then nothing of it is kept.
 pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Result<Batch> {
     let tag = principal.tag();
-    // A remote binding's hooks keep its view here (B6, `control::live`).
+    // A remote binding's hooks keep its view here (`control::live`).
     let live = core.live.clone();
     let at = core.clock.wall();
     let (out, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
@@ -637,9 +635,9 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
             if stopped.contains(&key) {
                 continue;
             }
-            // Sec-1 (M2-A r1): an attempt stream belongs only to its worker
-            // (or, for a provider's merged stream per §10.9, a sandbox owned by
-            // that provider). Anything else is dropped without moving cursors.
+            // An attempt stream belongs only to its worker (or, for a
+            // provider's merged stream, a sandbox owned by that provider).
+            // Anything else is dropped without moving cursors.
             let attempt_worker: Option<WorkerId> = match (*principal, &ev.stream) {
                 (Principal::Worker { worker, .. }, Stream::Attempt { attempt }) => {
                     if !cs::attempt(tx.conn(), *attempt)?.is_some_and(|a| a.worker_id == Some(worker)) {
@@ -649,9 +647,9 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                     Some(worker)
                 }
                 (Principal::Provider { provider, .. }, Stream::Attempt { attempt }) => {
-                    // P7 (§10.9): provider-sent attempt-stream events (Yard step 4's merged
-                    // stream) are not supported in M5: log, refuse, and drop without moving cursors.
-                    say!("providers: {} sent attempt-stream event for {} (merged stream is Yard step 4, not M5): refused", provider.short(), attempt);
+                    // A provider's merged attempt stream isn't supported yet:
+                    // log, refuse, and drop without moving cursors.
+                    say!("providers: {} sent an attempt-stream event for {} (a provider's merged stream isn't supported): refused", provider.short(), attempt);
                     out.dropped.push((ev.stream.clone(), ev.seq));
                     out.taken.push(Taken { stream: ev.stream.clone(), seq: ev.seq, disposition: Disposition::Refused, reason: Some(ReasonCode::IdentityConflict) });
                     continue;
@@ -677,12 +675,12 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 // Another event at a place already taken: the stream stops,
                 // its marker keeps the conflicting bytes, and its attempt is
                 // quarantined (A26). The place stays acknowledged, so the
-                // sender trims it and waits again (M2-A r1).
+                // sender trims it and waits again.
                 stopped.push(key.clone());
                 out.taken.push(conflict(tx, s, ev, attempt_worker, &tag)?);
                 continue;
             }
-            // §21.6 (M3-D's line): a resend at or below the stream's floor,
+            // A resend at or below the stream's floor,
             // its row compacted away, is acknowledged and admits nothing.
             if crate::control::compact::below_floor(tx.conn(), &tag, &key, ev.seq)? {
                 say!("runs: {tag} {key} #{}: at or below the stream's floor, acknowledged (below_floor)", ev.seq);
@@ -695,14 +693,14 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 continue;
             }
             // An event ID this principal used before, at a new place: the same
-            // contradiction (review round 1, B-1).
+            // contradiction.
             let reused: bool = tx.conn().query_row(
                 "SELECT EXISTS (SELECT 1 FROM exec_events WHERE principal = ?1 AND event_id = ?2)",
                 params![tag, ev.event.hex()],
                 |r| r.get(0),
             )?;
             // A stream a conflict stopped refuses what comes after: kept
-            // with no bytes, its place acknowledged (§10.5, M2-A r1).
+            // with no bytes, its place acknowledged.
             let was_stopped: bool =
                 tx.conn().query_row("SELECT EXISTS (SELECT 1 FROM exec_events WHERE principal = ?1 AND stream = ?2)", params![tag, conflict_key(&ev.stream)], |r| r.get(0))?;
             if reused || was_stopped {
@@ -723,7 +721,7 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 continue;
             }
             // Nothing in a peer's event fails the batch, only the database:
-            // what fails on it is refused, and its part of the transaction undone (B-2).
+            // what fails on it is refused, and its part of the transaction undone.
             let (disposition, reason, entry) = match tx.savepoint(|tx| match (*principal, attempt_worker) {
                 (Principal::Provider { provider, .. }, None) => admit_provider(tx, s, provider, ev, &at),
                 (_, Some(w)) => admit_one(tx, s, &live, w, ev, &at),
@@ -806,7 +804,7 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
 /// event, or an event ID used before. The stream's marker keeps the
 /// conflicting bytes (`conflict_key`), so the stream refuses what comes
 /// after; its attempt is quarantined, unless it's Ended or Quarantined
-/// already, and only when the sender holds it (Sec-1).
+/// already, and only when the sender holds it.
 fn conflict(tx: &mut Tx<'_>, s: &mut Signer<'_>, ev: &WireEvent, worker: Option<WorkerId>, tag: &str) -> Result<Taken> {
     tx.conn().execute(
         "INSERT OR IGNORE INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'conflict', 'stream_conflict', ?7)",
@@ -1064,10 +1062,10 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     let on = match tr::classify(&body) {
         tr::Classified::Transition(on) => on,
         tr::Classified::Beside(_) => {
-            // §4.2's events beside the table: a refused command is void;
-            // a delivery's or answer's disposition settles its row (M2-D);
+            // Events beside the table: a refused command is void;
+            // a delivery's or answer's disposition settles its row;
             // a remote agent's hook writes what `agents::hook` would, by
-            // its binding (§10.7 step 3, B6). A provider's come later.
+            // its binding. A provider's come later.
             if let EventBody::CommandRejected { command, .. } = &body {
                 tx.conn().execute("UPDATE exec_outbox SET state = 'void' WHERE command_id = ?1 AND principal = ?2", params![command.hex(), cs::worker_principal(worker)])?;
             }
@@ -1109,13 +1107,13 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     if a.worker_id != Some(worker) {
         return refused(ReasonCode::IdentityConflict);
     }
-    // V8 (§4.6 point 5): the worker's stop or absence proof for an attempt
+    // The worker's stop or absence proof for an attempt
     // `mark_lost` ended and kept charged lets its slot and lock go.
     if a.held && matches!(body, EventBody::Stopped { .. } | EventBody::WrapperGone { .. } | EventBody::NotAdmitted { .. }) {
         cs::release_held(c, me, &crate::time::now_ms())?;
         return Ok((Disposition::Admitted, None, None));
     }
-    // A remote worker's verified receipt is stop proof too (M2-A r1, Proto-S1).
+    // A remote worker's verified receipt is stop proof too.
     if a.held
         && let EventBody::Ended { receipt } = &body
     {
@@ -1130,7 +1128,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     }
     let binding = cs::binding_of(c, me)?;
     let binds = cs::binds_of(c, me)?;
-    // The facts a guard reads, and the checks the guards don't make (§4.2's Guard column).
+    // The facts a guard reads, and the checks the guards don't make.
     let mut fx = Effects { at: Some(at.to_string()), ..Default::default() };
     let mut restore_cp: Option<Digest> = None;
     let mut restore_failed: Option<ReasonCode> = None;
@@ -1223,8 +1221,8 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
             }
             // A remote `Started` needs the activation this control plane
             // issued for its binding and generation, as the embedded path's
-            // admission checks (§4.2 A11's Control check). One it never
-            // issued is a contradiction (A26), never a start (M2-A r1, Proto-S3).
+            // admission checks for A11. One it never
+            // issued is a contradiction (A26), never a start.
             if a.kind == AttemptKind::Remote {
                 let issued = cs::activation(c, *activation)?.is_some_and(|(bid, state)| bid == *b && matches!(state.as_str(), "issued" | "consumed"));
                 if !issued || binding.as_ref().is_some_and(|x| x.generation != *generation) {
@@ -1244,9 +1242,9 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
             if !binds.iter().any(|x| x.binding == *b) {
                 return refused(ReasonCode::IdentityConflict);
             }
-            // An unconsumed activation voided at boot (`activation_expired`,
-            // §8.6 step 1) never started an agent: requeue the run (R4) so
-            // attempt 2 starts it, bounded by MAX_REQUEUES (r5-S-C).
+            // An unconsumed activation voided at boot (`activation_expired`)
+            // never started an agent: requeue the run (R4) so attempt 2
+            // starts it, bounded by MAX_REQUEUES.
             let retryable = *reason == ReasonCode::ActivationExpired;
             fx.end = Some(End { retryable, ..End::new(Outcome::NotStarted, *reason) });
             Event::WrapperGone
@@ -1273,7 +1271,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         EventBody::Ended { receipt } => {
             let Some(r) = verified_receipt(c, worker, me, receipt)? else { return refused(ReasonCode::IdentityConflict) };
             if tr::receipt_fate(&a.attempt()) == tr::ReceiptFate::Late {
-                // A20b: the cancel committed first. Kept, never acted on (§4.4).
+                // A20b: the cancel committed first. Kept, never acted on.
                 let d = Digest::of(receipt.as_bytes());
                 tx.put_blob(d.hex(), receipt.as_bytes(), &crate::time::now_ms())?;
                 tx.conn().execute(
@@ -1282,14 +1280,14 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
                 )?;
                 fx.end = Some(End { exit: r.exit, receipt: Some((receipt.clone(), worker)), ..End::new(r.outcome, r.reason) });
             } else {
-                // §27.3: resolve `Exited` against required results (`Completed` or `Exited(ResultMissing)`).
+                // Resolve `Exited` against required results (`Completed` or `Exited(ResultMissing)`).
                 let (outcome, reason) = super::results::resolve_outcome(tx.conn(), &run, me, r.outcome, r.reason)?;
                 fx.end = Some(End { exit: r.exit, receipt: Some((receipt.clone(), worker)), ..End::new(outcome, reason) });
             }
             Event::Ended
         }
         EventBody::Stopped { never_started, process_gone, .. } => {
-            // A21u (V14d): from Unknown, a stop proves an end only for a run
+            // A21u: from Unknown, a stop proves an end only for a run
             // that was canceled.
             if a.phase == AttemptPhase::Unknown && run.desired != Desired::Cancel {
                 return refused(ReasonCode::Other);
@@ -1322,7 +1320,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         Ok(st) => st,
         Err(e) => return refused(e.reason.into()),
     };
-    // V13b: a create refused after the cancel committed ends it canceled.
+    // A create refused after the cancel committed ends it canceled.
     if step.edge == Edge::A8s {
         let why = if run.desired == Desired::Cancel { ReasonCode::CanceledByOwner } else { ReasonCode::NotCreated };
         fx.end = Some(End::new(Outcome::Canceled, why));
@@ -1332,7 +1330,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         return Ok((Disposition::Admitted, None, None));
     }
     // An end the edge can't record (a receipt saying `canceled` for A19):
-    // refused, with nothing changed (B-2).
+    // refused, with nothing changed.
     if step.to == AttemptPhase::Ended
         && let Some(end) = &fx.end
         && !step.edge.outcomes().is_empty()
@@ -1350,7 +1348,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
         fx.claim = binding.as_ref().map(|b| json!({ "source": "wheelhouse", "agent": { "app": "agent", "host": "local", "block": b.block, "rex_session": "", "pane": b.label } }));
     }
     // A remote attempt's start (A11, A23a): the claim the embedded path's
-    // `started_embedded` writes, its agent on the worker's Rex (M2-A).
+    // `started_embedded` writes, its agent on the worker's Rex.
     let remote_start = matches!(step.edge, Edge::A11 | Edge::A23a) && a.kind == AttemptKind::Remote && matches!(body, EventBody::Started { .. });
     if remote_start && let Some(b) = &binding {
         fx.claim = Some(remote_claim(tx.conn(), &run, b, worker)?);
@@ -1382,10 +1380,10 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
                 cs::set_binding_pane(tx.conn(), b, &crate::time::now_ms())?;
             }
         }
-        // §4.2 A7's Persisted column for `registered`: the binding's row
+        // What A7 persists for `registered`: the binding's row
         // `pending`, when its `Bound` hasn't come (a wrapper that registered
         // before its create's reply, or after the hub already saw its pane:
-        // then the worker says no `Bound` at all, M1-C's C7). Its Bind gives
+        // then the worker says no `Bound` at all). Its Bind gives
         // the correlation, generation and name; its session comes with a
         // later `Bound`, or at the exec (`control::embedded`).
         (EventBody::Registered { binding: b, block }, Edge::A7) => {
@@ -1437,7 +1435,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     }
     // A remote end of an agent that ran (A19, and A21 or A21u with its
     // process gone): the tracker's status rule for a release, the one the
-    // embedded path's A19t takes, V12's included (Proto-S4).
+    // embedded path's A19t takes, the check for another live run on it included.
     let ran = match &body {
         EventBody::Stopped { process_gone, .. } => *process_gone,
         _ => true,
@@ -1455,7 +1453,7 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
     }
     follow_up(tx, s, &run, &applied, step, &body)?;
     // The entry it produced; or, when its docket was shared after the fact,
-    // that its entries were dropped (V11d's backstop).
+    // that its entries were dropped.
     let stored = applied.written.iter().find_map(|w| match w {
         Written::Stored(st) => Some(st.id.clone()),
         _ => None,
@@ -1480,8 +1478,7 @@ pub(crate) fn remote_claim(c: &rusqlite::Connection, run: &RunRow, b: &cs::Bindi
     });
     let session = if policy.session_label.is_empty() { crate::start::SESSION.to_string() } else { policy.session_label.clone() };
     // The worker's name, as `worker:<label>`: never a Rex host's (`rex:`)
-    // nor this Mac's, so nothing here takes the pane for one of its own
-    // (M2-A r1, Proto-B2).
+    // nor this Mac's, so nothing here takes the pane for one of its own.
     let host = format!("worker:{}", cs::worker(c, worker)?.map(|w| w.label).unwrap_or_default());
     let agent = crate::record::fold::AgentRef {
         app: cs::word(&spec.agent.app),
@@ -1525,13 +1522,13 @@ fn remote_started(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, b: Option<&
 }
 
 /// A decline or a failed preparation: whether R4 may queue the run again,
-/// and whether that requeue counts (§27.2, M3r1-S3, S12). A grant's reason,
+/// and whether that requeue counts. A grant's reason,
 /// or `contended`, is never permanent and never counted; nor is a decline from a worker
 /// that's draining now. A per-worker permanent failure leaves the worker
 /// out for the run's life (row 0) and requeues it, uncounted, while another
 /// candidate could take it; pinned, or with none, the run ends (R6).
 fn declined_fate(c: &rusqlite::Connection, run: &RunRow, worker: WorkerId, reason: ReasonCode, permanent: bool) -> Result<(bool, bool)> {
-    // A contention between two control planes for one workspace (S9 note)
+    // A contention between two control planes for one workspace
     // waits for it, uncounted too.
     if matches!(reason, ReasonCode::GrantProject | ReasonCode::GrantRole | ReasonCode::NotInPool | ReasonCode::Contended) {
         return Ok((true, false));
@@ -1548,9 +1545,9 @@ fn declined_fate(c: &rusqlite::Connection, run: &RunRow, worker: WorkerId, reaso
     Ok(if crate::scheduler::any_other(&workers, &pools, &spec, &excluded) { (true, false) } else { (false, true) })
 }
 
-/// A remote worker's receipt, checked (§4.2 A19): it names this attempt and
+/// A remote worker's receipt, checked (A19): it names this attempt and
 /// this worker, and verifies under the key of its own enrollment, retired
-/// or not (`exec_worker_keys`, M3r1-B2), with `first_enrollment ≤
+/// or not (`exec_worker_keys`), with `first_enrollment ≤
 /// receipt.enrollment ≤ enrollment` for the attempt: an `Ended` signed by
 /// the old key and resent after a rotation is admitted, and a retired key
 /// can't sign for an attempt reserved after it was retired.
@@ -1570,10 +1567,10 @@ fn verified_receipt(c: &rusqlite::Connection, worker: WorkerId, me: AttemptRef, 
     Ok(Some(r))
 }
 
-/// §18.12's receipt check (M3r1-B2): the key a receipt naming `enrollment`
+/// The receipt check: the key a receipt naming `enrollment`
 /// verifies by, for `attempt` on `worker`, when `first_enrollment ≤
 /// enrollment ≤ enrollment` of that attempt holds; none otherwise. A
-/// rotation moves an attempt's enrollment forward (§19.4), so an `Ended`
+/// rotation moves an attempt's enrollment forward, so an `Ended`
 /// the old key signed, resent after it, still verifies, and a retired key
 /// can't sign for an attempt reserved after it was retired. The one copy
 /// of the rule: `control::enroll`'s tests call it too.
@@ -1605,7 +1602,7 @@ pub(crate) fn key_of(c: &rusqlite::Connection, worker: WorkerId, enrollment: cra
     Ok(cs::worker(c, worker)?.filter(|w| w.enrollment == enrollment).and_then(|w| w.key))
 }
 
-/// The commands an edge leads to (§4.2): Bind after Prepared (A5), a second
+/// The commands an edge leads to: Bind after Prepared (A5), a second
 /// Bind after a definite NotCreated (A8a), and the Activate once the
 /// wrapper registered (A10).
 fn follow_up(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, applied: &Applied, step: Step, body: &EventBody) -> Result<()> {
@@ -1676,17 +1673,16 @@ pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &At
         }
         return Ok(false);
     };
-    // A remote worker's agent reaches `wh` with a run token (§10.7 step 1),
+    // A remote worker's agent reaches `wh` with a run token,
     // and its run and binding are named in its environment; the worker
-    // adds its own socket and the token's file, and its values win (M2-C,
-    // the lead's word on M2-A's Open 4). The embedded worker's agent is a
+    // adds its own socket and the token's file, and its values win. The embedded worker's agent is a
     // local pane's, as M1 has it.
     if cs::embedded_worker(c)? != Some(w) {
         launch.token = true;
         launch.env.insert("WH_RUN".into(), a.run_id.hex());
         launch.env.insert("WH_BINDING".into(), b.binding_id.hex());
     }
-    // Minor-1 Activate fields (§28.1, r1): sent only when the peer negotiated
+    // Minor-1 Activate fields: sent only when the peer negotiated
     // the corresponding feature so minor-0 / M1–M3 Activate payloads stay
     // byte-for-byte identical.
     let is_embedded = cs::embedded_worker(c)? == Some(w);
@@ -1734,7 +1730,7 @@ pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &At
         docket,
         lineage_generation,
     });
-    // The control lane (§10.6).
+    // The control lane.
     cs::outbox_push(c, &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(a.revision), body, at)?;
     Ok(true)
 }

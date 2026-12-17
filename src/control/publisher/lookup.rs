@@ -1,9 +1,8 @@
-//! Publisher-owned GitHub lookups and absence rules (docs/fleet-v2.md §25.5,
-//! M4r1-B2, r1-S4, r1-S10).
+//! Publisher-owned GitHub lookups and absence rules.
 //!
 //! Every lookup returns a typed [`Lookup`] (`Found`, `Absent`, `Failed`). A
 //! failed lookup is never absence. Whenever `sent_at` is set (after E5 or after
-//! an E13 restore, r1-S10), absence requires at least `ABSENCE_AFTER_MS` (2 min)
+//! an E13 restore), absence requires at least `ABSENCE_AFTER_MS` (2 min)
 //! after `sent_at`, and two `Absent` reads at least `ABSENCE_GAP_MS` (60 s)
 //! apart for `review_post`, `comment_reply`, and `issue_comment`.
 //! `reviewers_request` is absent by rule at once.
@@ -17,7 +16,7 @@ use crate::execution::codes::ReasonCode;
 use crate::execution::effect::{ABSENCE_AFTER_MS, ABSENCE_GAP_MS, EffectKind, Lookup, Payload, ProviderReceipt, effect_marker};
 use crate::execution::ids::GitOid;
 
-/// Lookup retry backoff schedule on failed lookups (§25.4):
+/// Lookup retry backoff schedule on failed lookups:
 /// 1 min, 2 min, 5 min, 10 min, then every 30 min.
 pub const FAILED_LOOKUP_BACKOFF_MS: [u64; 5] = [60_000, 120_000, 300_000, 600_000, 1_800_000];
 
@@ -31,12 +30,12 @@ pub fn failed_lookup_backoff_ms(failures: u32) -> u64 {
 }
 
 /// Whether `kind` requires two `Absent` reads `ABSENCE_GAP_MS` apart after
-/// `ABSENCE_AFTER_MS` (§25.5, M4r1-B2).
+/// `ABSENCE_AFTER_MS`.
 pub fn needs_two_reads(kind: EffectKind) -> bool {
     matches!(kind, EffectKind::ReviewPost | EffectKind::CommentReply | EffectKind::IssueComment)
 }
 
-/// Result of evaluating §25.5's absence proof rules on one `Absent` read.
+/// Result of evaluating the absence proof rules on one `Absent` read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AbsenceVerdict {
     /// Absence is proved (ready for E5 / E10 / E10p / E11 / `absence_proved_at`).
@@ -78,10 +77,10 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
-/// Evaluate §25.5's absence rule for a lookup that returned `Lookup::Absent`
+/// Evaluate the absence rule for a lookup that returned `Lookup::Absent`
 /// starting at `started_at`.
 ///
-/// Whenever `sent_at` is set (after E5 or after an E13 restore, r1-S10),
+/// Whenever `sent_at` is set (after E5 or after an E13 restore),
 /// absence requires at least 2 min after `sent_at` and two reads 60 s apart for
 /// two-read kinds. Unparseable timestamps always fail closed.
 pub fn evaluate_absence(kind: EffectKind, sent_at: Option<&str>, absent_at: Option<&str>, started_at: &str) -> AbsenceVerdict {
@@ -104,7 +103,7 @@ pub fn evaluate_absence(kind: EffectKind, sent_at: Option<&str>, absent_at: Opti
         match absent_at {
             None => AbsenceVerdict::RecordFirstAbsent { absent_at: started_at.to_string(), next_at: add_ms(started_at, ABSENCE_GAP_MS) },
             Some(first) => {
-                // Defense in depth (r2-N-B1): refuse any `absent_at` earlier than `sent_at + ABSENCE_AFTER_MS`.
+                // Defense in depth: refuse any `absent_at` earlier than `sent_at + ABSENCE_AFTER_MS`.
                 let Some(first_after_sent) = diff_ms(sent, first) else {
                     return AbsenceVerdict::InvalidTimestamp(format!("cannot parse sent_at {sent:?} or absent_at {first:?}"));
                 };
@@ -123,7 +122,7 @@ pub fn evaluate_absence(kind: EffectKind, sent_at: Option<&str>, absent_at: Opti
     }
 }
 
-/// Result of one full lookup + precondition check (§25.5).
+/// Result of one full lookup + precondition check.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckOutcome {
     pub lookup: Lookup,
@@ -132,7 +131,7 @@ pub struct CheckOutcome {
     pub precondition: std::result::Result<(), ReasonCode>,
 }
 
-/// Perform the §25.5 lookup and precondition check for an effect.
+/// Perform the lookup and precondition check for an effect.
 /// `found_before_first_send` is true only for preflight lookups before the
 /// effect's first send (never for E9 or E13 restored rows).
 pub async fn check(cred: &dyn Credential, payload: &Payload, op_key: &str, found_before_first_send: bool, resolved_pr: Option<u64>, clone_dir: Option<&Path>) -> CheckOutcome {
@@ -155,7 +154,7 @@ pub async fn check(cred: &dyn Credential, payload: &Payload, op_key: &str, found
     }
 }
 
-/// `push`: `git ls-remote <url> refs/heads/<branch>` (§25.5).
+/// `push`: `git ls-remote <url> refs/heads/<branch>`.
 async fn check_push(cred: &dyn Credential, repo: &str, branch: &str, new: &GitOid, lease: Option<&GitOid>, clone_dir: Option<&Path>) -> CheckOutcome {
     let Some(dir) = clone_dir else {
         return CheckOutcome { lookup: Lookup::Failed { why: format!("no publisher bare clone path for {repo}") }, precondition: Ok(()) };
@@ -170,7 +169,7 @@ async fn check_push(cred: &dyn Credential, repo: &str, branch: &str, new: &GitOi
     }
 }
 
-/// `pr_create`: `GET repos/{r}/pulls?head={owner}:{branch}&state=all` paginated (§25.5, M4r1-S20).
+/// `pr_create`: `GET repos/{r}/pulls?head={owner}:{branch}&state=all` paginated.
 /// Found: any PR in any state whose `head.sha == head`. `reused` is `found_before_first_send`.
 pub async fn check_pr_create(cred: &dyn Credential, repo: &str, branch: &str, head: &GitOid, found_before_first_send: bool, clone_dir: Option<&Path>) -> CheckOutcome {
     let owner = repo.split('/').next().unwrap_or("");
@@ -190,7 +189,7 @@ pub async fn check_pr_create(cred: &dyn Credential, repo: &str, branch: &str, he
             return CheckOutcome { lookup: Lookup::Found { receipt: ProviderReceipt::Pr { number, url, reused: found_before_first_send } }, precondition: Ok(()) };
         }
     }
-    // Absent: precondition is that the branch's remote tip is `head` (§25.5).
+    // Absent: precondition is that the branch's remote tip is `head`.
     if let Some(dir) = clone_dir {
         match cred.ls_remote(dir, repo, branch).await {
             Ok(Some(tip)) if &tip == head => CheckOutcome { lookup: Lookup::Absent, precondition: Ok(()) },
@@ -202,7 +201,7 @@ pub async fn check_pr_create(cred: &dyn Credential, repo: &str, branch: &str, he
     }
 }
 
-/// `review_post`: `GET repos/{r}/pulls/{pr}/reviews`, paginated (§25.5).
+/// `review_post`: `GET repos/{r}/pulls/{pr}/reviews`, paginated.
 async fn check_review_post(cred: &dyn Credential, repo: &str, pr: u64, head: &GitOid, marker: &str) -> CheckOutcome {
     let login = match cred.login().await {
         Ok(l) => l,
@@ -241,7 +240,7 @@ async fn check_review_post(cred: &dyn Credential, repo: &str, pr: u64, head: &Gi
     }
 }
 
-/// `comment_reply`: `GET repos/{r}/pulls/{pr}/comments`, paginated (§25.5, M4r1-B2).
+/// `comment_reply`: `GET repos/{r}/pulls/{pr}/comments`, paginated.
 async fn check_comment_reply(cred: &dyn Credential, repo: &str, pr: u64, reply_to: u64, op_key: &str) -> CheckOutcome {
     let login = match cred.login().await {
         Ok(l) => l,
@@ -271,7 +270,7 @@ async fn check_comment_reply(cred: &dyn Credential, repo: &str, pr: u64, reply_t
             return CheckOutcome { lookup: Lookup::Found { receipt: ProviderReceipt::Comment { id: cid, url } }, precondition: Ok(()) };
         }
     }
-    // Absent: precondition is PR open and the comment being replied to exists (§25.5).
+    // Absent: precondition is PR open and the comment being replied to exists.
     match fetch_pr_state_and_head(cred, repo, pr).await {
         Err(why) => CheckOutcome { lookup: Lookup::Failed { why }, precondition: Ok(()) },
         Ok((state, _)) => {
@@ -286,7 +285,7 @@ async fn check_comment_reply(cred: &dyn Credential, repo: &str, pr: u64, reply_t
     }
 }
 
-/// `issue_comment`: `GET repos/{r}/issues/{n}/comments`, paginated (§25.5).
+/// `issue_comment`: `GET repos/{r}/issues/{n}/comments`, paginated.
 async fn check_issue_comment(cred: &dyn Credential, repo: &str, number: u64, op_key: &str) -> CheckOutcome {
     let login = match cred.login().await {
         Ok(l) => l,
@@ -316,7 +315,7 @@ async fn check_issue_comment(cred: &dyn Credential, repo: &str, number: u64, op_
     }
 }
 
-/// `reviewers_request`: absent by rule at once; precondition is that the PR is open (§25.5).
+/// `reviewers_request`: absent by rule at once; precondition is that the PR is open.
 async fn check_reviewers_request(cred: &dyn Credential, repo: &str, pr: u64) -> CheckOutcome {
     match fetch_pr_state_and_head(cred, repo, pr).await {
         Err(why) => CheckOutcome { lookup: Lookup::Failed { why }, precondition: Ok(()) },

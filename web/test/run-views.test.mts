@@ -1,7 +1,7 @@
-// Runs and workers as the web shows them (src/runs.ts, docs/fleet-v2.md §3,
-// §9): the CLI's words, the actions a run permits and nothing else, a
-// command's stale revision asked again as `wh run` asks it, and the `run`
-// event re-reading only the run it names.
+// Runs and workers as the web shows them (src/runs.ts): the CLI's words, the
+// actions a run permits and nothing else, a command's stale revision asked
+// again as `wh run` asks it, and the `run` event re-reading only the run it
+// names.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -216,7 +216,7 @@ test("a command's body: a fresh command ID, the revision read, and what was chos
     as: "canceled",
     reason: "pane closed by hand",
   });
-  // §9.2: 422 for a mark_lost or resolve without a reason, so it isn't sent without one.
+  // The hub answers 422 for a mark_lost or resolve without a reason, so it isn't sent without one.
   assert.equal(commandReady({ action: "mark_lost", reason: "  " }), false);
   assert.equal(commandReady({ action: "mark_lost", reason: "its Mac is gone" }), true);
   assert.equal(commandReady({ action: "resolve", as: "lost", reason: "" }), false);
@@ -397,7 +397,7 @@ test("a command's answer is kept, but never over a newer revision, and a list ne
   assert.equal(b.run(RUN)?.permitted, undefined, "a command's answer doesn't say: the detail reads it");
 });
 
-// ---- review r1 (round 2) ----
+// ---- Regression tests ----
 
 test("r2 item 1: a run shown on its own is forgotten when its view hides, so the next view reads it fresh", async () => {
   // The reviewer's probe: Inspect from the Inbox at revision 5, close it,

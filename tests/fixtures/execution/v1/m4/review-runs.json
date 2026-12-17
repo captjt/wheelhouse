@@ -1,5 +1,5 @@
 {
-  "about": "M4: Review's round 2 on acme/api#61 as dispatched runs (§26.2, §26.3), regenerated in round 3 (r2-N7): two blind reviewers and the fresh checker. Each spec is normalized, canonical and digested as §3.2 says; each policy carries its inputs (blobs, by digest, with where they land), the result it hands back and the features it needs; each workspace key names its run. The run ids are results.json's. The checker runs at the round head the delta moved to (5555555), with the admitted drafts results.json shows.",
+  "about": "M4: Review's round 2 on acme/api#61 as dispatched runs: two blind reviewers and the fresh checker. Each spec is normalized, canonical and digested as the run-spec digest says; each policy carries its inputs (blobs, by digest, with where they land), the result it hands back and the features it needs; each workspace key names its run. The run ids are results.json's. The checker runs at the round head the delta moved to (5555555), with the admitted drafts results.json shows.",
   "blobs": {
     "claude.md": "# Your brief\n\nReview the retry change.\n",
     "codex.md": "# Your brief\n\nReview the retry change, tests first.\n",
@@ -96,7 +96,7 @@
       "workspace": {
         "key": "git:acme/api:blind:b32cf326f93f2360f0eb63a6f7be0d67.1",
         "made_by": "git clone --shared <the worker's acme/api clone> <WH_STATE>/worker/ws/b32cf326f93f2360f0eb63a6f7be0d67.1, detached at 2222222",
-        "why": "blind: its own repository, so no shared worktree list (M4r1-S13)"
+        "why": "blind: its own repository, so no shared worktree list"
       }
     },
     {
@@ -185,7 +185,7 @@
       "workspace": {
         "key": "git:acme/api:blind:5c1adc0dc18fd6895320da48974f8b9d.1",
         "made_by": "git clone --shared <the worker's acme/api clone> <WH_STATE>/worker/ws/5c1adc0dc18fd6895320da48974f8b9d.1, detached at 2222222",
-        "why": "blind: its own repository, so no shared worktree list (M4r1-S13)"
+        "why": "blind: its own repository, so no shared worktree list"
       }
     },
     {

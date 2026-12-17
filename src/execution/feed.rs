@@ -1,7 +1,6 @@
-//! The change feed's types (docs/fleet-v2.md §21.2): a snapshot's pages, a
-//! changes page, and the cursor and subject they name. The feed orders a
-//! subject's changes by the change row's `seq`, never by the object's
-//! revision (M3r1-B1).
+//! The change feed's types: a snapshot's pages, a changes page, and the
+//! cursor and subject they name. The feed orders a subject's changes by the
+//! change row's `seq`, never by the object's revision.
 
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +60,7 @@ pub enum Subject {
 }
 
 impl Subject {
-    /// `exec_changes.subject` (§21.7): `run:<id>`, `worker:<id>`,
+    /// `exec_changes.subject`: `run:<id>`, `worker:<id>`,
     /// `provider:<id>`, `pool:<name>`, `docket:<D-n>`, `effect:<id>`,
     /// `lineage:<name>`. None for `Other`.
     pub fn key(&self) -> Option<String> {
@@ -106,7 +105,7 @@ pub enum ChangeOp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Change {
-    /// What orders it (M3r1-B1): its row in exec_changes; in a snapshot page,
+    /// What orders it: its row in exec_changes; in a snapshot page,
     /// the snapshot's cursor seq, so any later change replaces it.
     pub seq: u64,
     pub subject: Subject,

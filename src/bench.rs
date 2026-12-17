@@ -1028,7 +1028,7 @@ fn percentile(sorted: &[Duration], p: f64) -> f64 {
     ms(sorted[rank.min(sorted.len()) - 1])
 }
 
-/// P01 (docs/fleet-v2.md §1, M1's acceptance; §14.2, M1-F): the local p95
+/// P01 (M1's acceptance): the local p95
 /// from `wh start` to its HTTP 200, the same way for two builds, side by
 /// side on stand-ins: each a scratch hub with fake-rex running each pane's
 /// argv (the M1 head's wrapper registers, is activated and execs; the

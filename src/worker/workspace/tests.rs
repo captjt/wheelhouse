@@ -1,4 +1,4 @@
-//! Isolated Git workspaces (§18.11, T09's clean-Git part): each test makes
+//! Isolated Git workspaces: each test makes
 //! its own scratch world, a bare `acme/api.git` as the origin and a clone of
 //! it as the "configured clone", and drives the worker's own commands. No
 //! test reads the owner's real clones or git config.
@@ -202,7 +202,7 @@ impl H {
         (a, offer)
     }
 
-    /// Offer an attempt with `ws`, under `key` or the one §3.8 gives it.
+    /// Offer an attempt with `ws`, under `key` or its workspace's own.
     async fn offer(&self, ws: WorkspaceSpec, key: Option<&str>) -> (AttemptRef, OfferId) {
         let a = AttemptRef { run: RunId(random_id()), n: 1 };
         let offer = OfferId(random_id());
@@ -535,7 +535,7 @@ async fn a_worktree_that_comes_out_dirty_is_refused() {
 }
 
 /// Another git holding a lock in the owner's clone is `workspace_locked`,
-/// retried, never permanent (M3r1-S15).
+/// retried, never permanent.
 #[tokio::test]
 async fn a_git_lock_in_the_clone_is_retryable() {
     let body = "case \" $* \" in *\" worktree add \"*) { echo \"fatal: Unable to create '$2/.git/index.lock': File exists.\" >&2; echo \"Another git process seems to be running in this repository\" >&2; exit 128; };; esac";
@@ -549,7 +549,7 @@ async fn a_git_lock_in_the_clone_is_retryable() {
     assert!(!GitError::Failed("fatal: remote error: upload-pack: not our ref".into()).locked());
 }
 
-/// Fetches on one clone never overlap (M3r1-S15): two prepares of heads
+/// Fetches on one clone never overlap: two prepares of heads
 /// the clone lacks, at once, each fetch logged as it starts and ends.
 #[tokio::test]
 async fn fetches_on_one_clone_are_serialized() {
@@ -568,7 +568,7 @@ async fn fetches_on_one_clone_are_serialized() {
     assert_eq!(log.lines().collect::<Vec<_>>(), ["start", "end", "start", "end"], "{log}");
 }
 
-// ---- release on every end (M3r1-S15) ---------------------------------------------
+// ---- release on every end --------------------------------------------------------
 
 /// A prepared worktree, and its attempt.
 async fn prepared(h: &H) -> (AttemptRef, OfferId) {
@@ -620,7 +620,7 @@ async fn every_end_releases_its_worktree() {
     assert_eq!(entries(&h.w.ws_root()).into_iter().map(|e| e.0).collect::<Vec<_>>(), [launched.to_string()]);
     assert_eq!(h.s.worktrees().len(), 2);
 
-    // A new boot voids what never launched (§8.6 step 1); the launched one stays.
+    // A new boot voids what never launched; the launched one stays.
     let (held, _) = prepared(&h).await;
     let settings = h.w.settings.clone();
     let reopened = H::open(&h._dir.0, settings, h.panes.clone());
@@ -687,7 +687,7 @@ async fn a_retained_worktree_is_swept_after_seven_days() {
     assert_eq!(h.s.worktrees().len(), 1);
 }
 
-/// The sweep removes only what the worker made and nothing names (S3, S1):
+/// The sweep removes only what the worker made and nothing names:
 /// a link where a worktree was (the link alone, never followed), and the
 /// clone's entry for a worktree removed by hand. A name that isn't an
 /// attempt's, or an attempt this journal never reserved, is left; a keep
@@ -804,7 +804,7 @@ async fn configured_clones_are_the_checkouts_that_exist() {
     assert_eq!(crate::worker::link::configured_repos(), configured_clones().into_keys().collect(), "the repos registered are the clones resolved");
 }
 
-/// A change to the repos registers again (§18.11), read at most once a
+/// A change to the repos registers again, read at most once a
 /// minute.
 #[tokio::test]
 async fn the_repos_are_watched_for_a_change() {
@@ -819,7 +819,7 @@ async fn the_repos_are_watched_for_a_change() {
     assert!(changed.changed(&h.w).await);
 }
 
-/// The agent runs in the attempt's own worktree (§18.11): an Activate
+/// The agent runs in the attempt's own worktree: an Activate
 /// whose Launch names no folder (the control plane doesn't know the path)
 /// gets it, and one naming another path, a path from another machine, is
 /// refused.
@@ -887,7 +887,7 @@ async fn a_look_never_removes_what_a_prepare_began_meanwhile() {
     assert_eq!(release(&h.w).await.unwrap(), [h.w.ws_path(a)]);
 }
 
-// ---- round 2: delete only what the worker made, never while it's in use ----
+// ---- delete only what the worker made, never while it's in use ----------
 
 fn settle(a: AttemptRef, reason: ReasonCode, workspace: Option<WorkspaceDisposition>) -> Command {
     Command::Settle(Settle { attempt: a, outcome: crate::execution::codes::Outcome::Exited, reason, workspace })
@@ -908,7 +908,7 @@ fn in_a_pane(h: &H, a: AttemptRef, offer: OfferId, block: &str) {
     h.panes.open(block);
 }
 
-/// B1: however the attempt ended (`/clear` or another session's resume,
+/// However the attempt ended (`/clear` or another session's resume,
 /// a cancel that keeps the pane, `wh leave`, a join elsewhere, or an end
 /// that releases), its worktree stays while its pane is open, or while the
 /// mirror can't say, and goes once the pane is shown closed.
@@ -947,7 +947,7 @@ async fn a_worktree_stays_while_its_pane_is_open() {
     assert_eq!(h.s.worktrees().len(), 1);
 }
 
-/// B1: the pane's close is what lets the worktree go: the running look
+/// The pane's close is what lets the worktree go: the running look
 /// removes it within seconds of the close, not before.
 #[tokio::test]
 async fn a_worktree_goes_soon_after_its_pane_closes() {
@@ -969,7 +969,7 @@ async fn a_worktree_goes_soon_after_its_pane_closes() {
     assert!(!h.w.ws_path(a).exists(), "removed after its pane closed");
 }
 
-/// S2: a link where a worktree was is removed, never followed: the
+/// A link where a worktree was is removed, never followed: the
 /// owner's own worktree it points at stays, with its uncommitted work.
 #[tokio::test]
 async fn a_link_in_ws_is_never_followed() {
@@ -988,7 +988,7 @@ async fn a_link_in_ws_is_never_followed() {
     assert_eq!(h.s.worktrees().len(), 2, "the owner's worktree is still the clone's: {:?}", h.s.worktrees());
 }
 
-/// S2: a folder that git would remove as some other worktree, or as a
+/// A folder that git would remove as some other worktree, or as a
 /// worktree of a clone that isn't configured here, is left alone.
 #[tokio::test]
 async fn a_worktree_git_registered_elsewhere_is_left_alone() {
@@ -1015,7 +1015,7 @@ async fn a_worktree_git_registered_elsewhere_is_left_alone() {
     assert_eq!(git(&other, &["worktree", "list", "--porcelain"]).lines().filter(|l| l.starts_with("worktree ")).count(), 2);
 }
 
-/// S1: no blanket prune. The owner's worktree on a volume that's away
+/// No blanket prune. The owner's worktree on a volume that's away
 /// keeps its entry (its branch, its staged work); only this worker's own
 /// entries go.
 #[tokio::test]
@@ -1044,7 +1044,7 @@ async fn only_the_workers_own_worktree_entries_are_dropped() {
     assert!(listed.iter().any(|w| w.ends_with("owner-feature")));
 }
 
-/// S3: a `ws/` that's a link (moved to a bigger disk) is never swept,
+/// A `ws/` that's a link (moved to a bigger disk) is never swept,
 /// and nothing is prepared into it.
 #[tokio::test]
 async fn a_linked_ws_root_is_never_used() {
@@ -1066,7 +1066,7 @@ async fn a_linked_ws_root_is_never_used() {
     assert!(!big.join(a.to_string()).exists());
 }
 
-/// S4: a `worktree add` killed mid-checkout (a timeout, the hub stopping)
+/// A `worktree add` killed mid-checkout (a timeout, the hub stopping)
 /// leaves a locked entry. It's the worker's own, so it goes.
 #[tokio::test]
 async fn a_killed_worktree_add_leaves_no_entry_behind() {
@@ -1095,7 +1095,7 @@ async fn a_killed_worktree_add_leaves_no_entry_behind() {
     assert_eq!(h.s.worktrees().len(), 1, "no entry left, locked or not: {:?}", h.s.worktrees());
 }
 
-/// S5: a second Prepare for an offer being prepared, or prepared already
+/// A second Prepare for an offer being prepared, or prepared already
 /// (bound or not), is ignored: the worktree isn't touched again, and the
 /// reservation stands.
 #[tokio::test]
@@ -1151,7 +1151,7 @@ fn bare_with_commit(root: &Path, name: &str) -> PathBuf {
 
 const FILE_OK: [(&str, &str); 3] = [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "protocol.file.allow"), ("GIT_CONFIG_VALUE_0", "always")];
 
-/// S6: a submodule is checked out without a word to the owner's
+/// A submodule is checked out without a word to the owner's
 /// `.git/config` (no `submodule init`), its relative URL resolved against
 /// the clone's origin.
 #[tokio::test]
@@ -1173,7 +1173,7 @@ async fn a_submodule_never_writes_the_owners_config() {
     assert_eq!(std::fs::read_to_string(h.s.clone.join(".git/config")).unwrap(), before);
 }
 
-/// S7: isolation comes from the offered workspace: a Git workspace offered
+/// Isolation comes from the offered workspace: a Git workspace offered
 /// under any key but `git:<repo>:isolated:<attempt>`, or a folder under a
 /// `git:` key, is declined, and nothing is reserved.
 #[tokio::test]
@@ -1192,7 +1192,7 @@ async fn a_workspace_offered_under_another_key_is_declined() {
     assert_eq!(h.last(f)["type"], "declined");
 }
 
-/// N1: the fetch never recurses into the owner's submodules, nor runs
+/// The fetch never recurses into the owner's submodules, nor runs
 /// their maintenance.
 #[tokio::test]
 async fn the_fetch_never_touches_the_owners_submodules() {
@@ -1219,7 +1219,7 @@ async fn the_fetch_never_touches_the_owners_submodules() {
     assert_eq!(git(&sub, &["for-each-ref", "--format=%(refname) %(objectname)"]), before, "the owner's submodule refs didn't move");
 }
 
-/// N2: the owner's `worktree.useRelativePaths` never changes their repo's
+/// The owner's `worktree.useRelativePaths` never changes their repo's
 /// format: the worker's worktree is made with absolute paths.
 #[tokio::test]
 async fn the_owners_repo_format_never_changes() {
@@ -1234,7 +1234,7 @@ async fn the_owners_repo_format_never_changes() {
     assert_eq!(h.s.worktrees().len(), 1);
 }
 
-/// N3: a keep counts only when this control plane's own attempt is the
+/// A keep counts only when this control plane's own attempt is the
 /// one kept; and a kept worktree ages out after 7 days too, unless its
 /// pane is still open.
 #[tokio::test]
@@ -1259,7 +1259,7 @@ async fn a_keep_is_the_attempts_own_and_ages_out() {
     assert!(h.w.ws_path(open).is_dir(), "its pane is open");
 }
 
-/// N5: no ssh passphrase can prompt and hold the clone's lock: the fetch
+/// No ssh passphrase can prompt and hold the clone's lock: the fetch
 /// runs ssh in batch mode, keeping the owner's own ssh command.
 #[tokio::test]
 async fn a_fetch_never_waits_on_an_ssh_prompt() {
@@ -1279,7 +1279,7 @@ async fn a_fetch_never_waits_on_an_ssh_prompt() {
     assert_eq!(log.lines().collect::<Vec<_>>(), ["ssh -o BatchMode=yes", "ssh -i ~/.ssh/acme -o BatchMode=yes"], "{log}");
 }
 
-/// N5: below the free space `ws/`'s volume keeps, no worktree is made:
+/// Below the free space `ws/`'s volume keeps, no worktree is made:
 /// `disk_low`, retried, and nothing is left.
 #[tokio::test]
 async fn a_worktree_needs_its_free_space() {
@@ -1292,7 +1292,7 @@ async fn a_worktree_needs_its_free_space() {
     assert_eq!(h.s.worktrees().len(), 1);
 }
 
-/// N4: a configured clone that's itself a linked worktree (the owner's
+/// A configured clone that's itself a linked worktree (the owner's
 /// second checkout) works, and its lock is by the common git dir it
 /// shares with the main checkout: the same lock a removal takes.
 #[tokio::test]
@@ -1348,7 +1348,7 @@ fn an_offers_key_must_be_its_workspaces() {
     assert!(key_fits(&folder, &format!("git:acme/api:isolated:{a}"), a).is_err());
 }
 
-/// Regression (M4-Q): two `InputRef`s sharing a content-addressed digest (e.g.
+/// Regression: two `InputRef`s sharing a content-addressed digest (e.g.
 /// empty `checks.json` and `threads.json` both `[]`) must fetch the blob only
 /// once per attempt; otherwise two back-to-back `GET /worker/v1/blobs/{digest}`
 /// requests in the same millisecond collide in `Links::remember` (HTTP 401 replay)

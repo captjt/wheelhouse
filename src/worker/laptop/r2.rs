@@ -1,6 +1,5 @@
-//! Review round 1 (spec/review-m2-b-r1.md), finding by finding. The
-//! reviewer's probes (spec/m2b-review-probes.patch) are kept here as
-//! tests; each failed at 03335ce. B1's own test is in `messages`.
+//! The laptop's worker under a reviewer's probes, kept here as tests; each
+//! failed at 03335ce. The message one is in `messages`.
 
 use super::two_hubs::TwoHubs;
 use super::*;
@@ -37,9 +36,9 @@ fn entries(core: &crate::hub::Core, docket: &str) -> Vec<crate::record::Entry> {
     crate::control::admit::tests::entries(core, docket)
 }
 
-/// S1: in `serve`'s order (`worker::boot_into`, then `agents::load`, then
+/// In `serve`'s order (`worker::boot_into`, then `agents::load`, then
 /// the control plane's install), the tracker sees the partition: a laptop
-/// docket's stale claim on the Studio's pane isn't tracked. Open 3: that
+/// docket's stale claim on the Studio's pane isn't tracked. That
 /// claim is let go once, with a note naming the Studio's run.
 #[test]
 fn r2_s1_load_sees_the_partition_in_serves_order_and_lets_a_stale_claim_go_once() {
@@ -47,7 +46,7 @@ fn r2_s1_load_sees_the_partition_in_serves_order_and_lets_a_stale_claim_go_once(
     let block = "block:studio-load";
     let (_, a) = hold_remote(&w, block);
     let mut core = crate::hub::test_core();
-    // A claim an M2-A hub left on one of this hub's dockets.
+    // A claim an older hub left on one of this hub's dockets.
     let d = core.open(&crate::hub::Who::Hub, "Old", json!({ "protocol": "agent", "agent": { "app": "claude-code", "block": block, "host": "local" } })).unwrap();
     // What `boot_into` does after `boot`, before the tracker loads.
     crate::worker::expose(&mut core, &w);
@@ -68,7 +67,7 @@ fn r2_s1_load_sees_the_partition_in_serves_order_and_lets_a_stale_claim_go_once(
     assert!(boot < load, "the partition is the hub's before agents::load");
 }
 
-/// N1, N3 (S9): drain is per link. The Studio's Drain says only its own
+/// Drain is per link. The Studio's Drain says only its own
 /// attempts are active, and refuses only its own offers; this hub's own
 /// drain refuses only its own.
 #[tokio::test]
@@ -112,7 +111,7 @@ async fn r2_n1_n3_a_drain_is_its_own_links() {
     assert!(said(&w, studio).iter().any(|(st, t, _)| *st == format!("attempt:{a2}") && t == "reserved"), "the laptop's drain refused the Studio's offer: {:?}", said(&w, studio));
 }
 
-/// N2: an Inspect of the whole inventory reconciles its own control plane's
+/// An Inspect of the whole inventory reconciles its own control plane's
 /// launches only.
 #[tokio::test]
 async fn r2_n2_an_inspect_of_everything_is_its_own_control_planes() {
@@ -128,7 +127,7 @@ async fn r2_n2_an_inspect_of_everything_is_its_own_control_planes() {
     assert_eq!(w.sweep(recover::Pass::One).await.len(), 2, "a sweep of its own covers both");
 }
 
-/// S3: a control plane is remote by not being this hub's own, pinned or
+/// A control plane is remote by not being this hub's own, pinned or
 /// not. Leaving a revoked Studio while its runs are live here is refused,
 /// saying how to end them (the safer choice: nothing ends by assumption,
 /// and no running agent changes hands); its panes stay out of the legacy
@@ -178,7 +177,7 @@ fn r2_s3_a_revoked_studio_is_left_only_once_its_runs_end() {
     assert!(!core.agents.by_block.contains_key(block2), "after the leave, a pane held for it became the tracker's");
 }
 
-/// N4: a sweep's snapshot of the open launches never holds a block again
+/// A sweep's snapshot of the open launches never holds a block again
 /// that an end let go of after the snapshot was read.
 #[tokio::test]
 async fn r2_n4_a_stale_snapshot_never_holds_a_block_again() {
@@ -209,7 +208,7 @@ async fn r2_n4_a_stale_snapshot_never_holds_a_block_again() {
     assert!(!w.partition.contains(block), "the stale snapshot held it again");
 }
 
-/// S2 (B6 on the Studio): a remote binding's pane is never the Studio's
+/// On the Studio, a remote binding's pane is never the Studio's
 /// tracker's, even when the Studio sees it (it follows that Rex as a basic
 /// host before the skip, or after a revoke). The reviewer's probe.
 #[tokio::test]
@@ -227,11 +226,11 @@ async fn r2_s2_the_studio_never_tracks_a_remote_bindings_pane() {
         let recs = vec![crate::mirror::Record { state: "working".into(), app: Some("claude-code".into()), ..Default::default() }];
         core.mirror.apply_pane_status("session:b", &block, recs, Some(&fg), None);
         crate::agents::reconcile(&mut core, [block.clone()]);
-        assert!(!core.agents.by_block.contains_key(&block), "A's tracker adopted its own remote binding's pane on B's Rex (B6)");
+        assert!(!core.agents.by_block.contains_key(&block), "A's tracker adopted its own remote binding's pane on B's Rex");
         let v = crate::agents::hook(&mut core, "SessionStart", "claude-code", &block, &json!({ "session_id": "s-x" })).unwrap();
         assert!(v["docket"].is_string() && !core.agents.by_block.contains_key(&block), "nor through a hook: {v}");
     }
-    // S2's revoke window: a revoked worker's Rex stays its while an attempt
+    // The revoke window: a revoked worker's Rex stays its while an attempt
     // it ran hasn't ended, then it's a basic host again.
     let run = run_id_of(&v);
     let instances = || crate::runtime::rex::enrolled_instances(a.shared.lock().store.conn());
@@ -266,7 +265,7 @@ async fn a_call(h: &TwoHubs, method: &str, uri: &str, body: Option<Value>) -> (u
     (status, serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4 << 20).await.unwrap()).unwrap_or(Value::Null))
 }
 
-/// N6: a request sent to the Studio is never a run here, even once the
+/// A request sent to the Studio is never a run here, even once the
 /// Studio can't be reached through this Mac's pin (revoked): the same
 /// request ID again is `outcome_unknown`, by both routes.
 #[tokio::test]
@@ -289,13 +288,13 @@ async fn r2_n6_a_request_sent_to_the_studio_is_never_a_run_here() {
     let (status, v) = b.call("POST", "/api/v1/runs", Some(body)).await;
     assert_eq!((status, v["error"]["code"].as_str()), (502, Some("outcome_unknown")), "{v}");
     assert_eq!((b.dockets(), b.runs()), (dockets, 0), "never a run here");
-    // A new request ID, with the Studio not reached: this hub's own, as before M2-B.
+    // A new request ID, with the Studio not reached: this hub's own, as before.
     let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "New" }), None).await;
     assert_eq!(status, 200, "{v}");
     assert!(v["docket"].as_str().unwrap().starts_with("D-"), "{v}");
 }
 
-/// The lead's decision on Open 5: a new docket made on the laptop is the
+/// A new docket made on the laptop is the
 /// Studio's (`S-`), as a start's is, and a note on it goes there too; the
 /// Studio not reached, it's refused, saying so, and nothing is made.
 #[tokio::test]
@@ -401,7 +400,7 @@ async fn call(sc: &crate::control::dispatch::tests::Scratch, method: &str, uri: 
     (status, serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4 << 20).await.unwrap()).unwrap_or(Value::Null))
 }
 
-/// N6: an alias both hubs gave (a docket whose pen moved between them) is
+/// An alias both hubs gave (a docket whose pen moved between them) is
 /// asked about, never guessed: `wh run show` and a command by it are
 /// refused, naming both runs; by its ID, it's this hub's.
 #[tokio::test]
@@ -429,7 +428,7 @@ fn run_id_of_alias(sc: &crate::control::dispatch::tests::Scratch, docket: &str) 
     sc.shared.lock().store.conn().query_row("SELECT run_id FROM exec_runs WHERE docket = ?1", [docket], |r| r.get::<_, String>(0)).unwrap()
 }
 
-/// N7: a bare 502 from the Studio's gateway (its hub isn't there) means
+/// A bare 502 from the Studio's gateway (its hub isn't there) means
 /// nothing reached Wheelhouse: `unavailable`, and nothing made here, for a
 /// start, a run request and a new docket.
 #[tokio::test]
@@ -452,7 +451,7 @@ async fn r2_n7_a_gateways_bare_502_is_the_studio_not_reached() {
     assert_eq!(s.hits.lock().unwrap().len(), 3);
 }
 
-/// N6: enrolling with a control plane whose dockets have this hub's prefix
+/// Enrolling with a control plane whose dockets have this hub's prefix
 /// is refused before the code is sent (so it isn't spent).
 #[tokio::test]
 async fn r2_n6_the_same_docket_prefix_is_refused_before_the_code_is_sent() {
@@ -470,7 +469,7 @@ async fn r2_n6_the_same_docket_prefix_is_refused_before_the_code_is_sent() {
     assert_eq!(*s.hits.lock().unwrap(), ["POST enroll"]);
 }
 
-/// N8: a value that isn't a control plane's address is refused in
+/// A value that isn't a control plane's address is refused in
 /// Settings, saying what one looks like.
 #[test]
 fn r2_n8_execution_control_says_what_it_takes() {

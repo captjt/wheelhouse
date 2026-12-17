@@ -1327,7 +1327,7 @@ private struct ConcernMemory: View {
     }
 }
 
-/// Detail pane for a quarantined worker or M3-F fleet health attention item.
+/// Detail pane for a quarantined worker or fleet health attention item.
 private struct FleetConcernDetail: View {
     let concern: Concern
     @Environment(Store.self) private var store

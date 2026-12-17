@@ -49,7 +49,7 @@ func line(_ bits: [Bit]) -> AttributedString {
 }
 
 /// A run milestone (`observed`, `what: "run"`) in one short line, as the
-/// hub's `diffs::run_label` writes it for `wh show` (docs/fleet-v2.md §6.5):
+/// hub's `diffs::run_label` writes it for `wh show`:
 /// "Run D-12/r2 requested", "Run D-12/r2 ended: exited". Named by the
 /// entry's alias, else its run ID's first 8; an attempt's own events name
 /// the attempt (D-12/r2.1). Nil for an entry that isn't one.

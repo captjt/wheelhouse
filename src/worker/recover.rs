@@ -1,12 +1,12 @@
-//! Recovery (docs/fleet-v2.md §8.6) and the sweep that bounds every state
+//! Recovery and the sweep that bounds every state
 //! a launch can wait in: at boot, whenever Rex's `instance_id` changes (a
-//! restart or a restore, B4, B5), once a second for deadlines and the
-//! wrappers' liveness, and for one attempt in the stall pass (V8).
+//! restart or a restore), once a second for deadlines and the
+//! wrappers' liveness, and for one attempt in the stall pass.
 //!
-//! [`judge`] is §8.6's table as a pure function, row by row. The worker
-//! then acts: it fences a launch before it looks (V6), closes a pane only
+//! [`judge`] is the recovery table as a pure function, row by row. The worker
+//! then acts: it fences a launch before it looks, closes a pane only
 //! with proof, and never closes one whose activation was consumed by
-//! `WrapperGone` (N5).
+//! `WrapperGone`.
 
 use std::time::Instant;
 
@@ -20,27 +20,27 @@ use crate::execution::transition::{Evidence, MAX_SPAWN};
 use crate::execution::wire::{EventBody, Lane, Stream};
 use crate::mirror::Coverage;
 
-/// How often the loop looks at the follower's link (C13).
+/// How often the loop looks at the follower's link.
 const SAMPLE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How long the boot's reconciliation waits for complete coverage (§8.6 step 2).
+/// How long the boot's reconciliation waits for complete coverage.
 pub const BOOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Why a pass runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pass {
-    /// The worker booted: §8.6 in full.
+    /// The worker booted: the whole table.
     Boot,
-    /// Rex's `instance_id` changed: §8.6 in full.
+    /// Rex's `instance_id` changed: the whole table.
     RexRestart,
     /// The once-a-second sweep: deadlines, and liveness with a grace.
     Tick,
-    /// `reconcile_one` or an Inspect: §8.6 for what's asked, at once.
+    /// `reconcile_one` or an Inspect: the table for what's asked, at once.
     One,
 }
 
 impl Pass {
-    /// §8.6's full table: every row judged at once, with no grace.
+    /// The full table: every row judged at once, with no grace.
     fn full(self) -> bool {
         !matches!(self, Pass::Tick)
     }
@@ -51,26 +51,26 @@ impl Pass {
 pub struct Facts {
     /// The launch's own pane, by its block; `Unknown` when it has none yet.
     pub pane: Seen,
-    /// A pane anywhere carrying this launch's wrapper record (B5).
+    /// A pane anywhere carrying this launch's wrapper record.
     pub record: Option<PaneView>,
     /// The local Rex read in full (M0's coverage).
     pub complete: bool,
-    /// The wrapper's process name (N5).
+    /// The wrapper's process name.
     pub wrapper: String,
     pub boot: BootId,
     pub now_mono: u64,
-    /// V4: created, and past `register_deadline` without registering.
+    /// Created, and past `register_deadline` without registering.
     pub register_late: bool,
     /// The wrapper has looked gone or foreign for the grace (a tick's
     /// judgment); a full pass judges at once.
     pub settled: bool,
-    /// Its create call is in flight on this boot (C5).
+    /// Its create call is in flight on this boot.
     pub in_flight: bool,
     /// With no block of its own, a pane by its name (`session_label/label`)
     /// that no other launch made: Rex made it, and its wrapper says nothing
     /// (R2-4).
     pub labelled: Option<PaneView>,
-    /// V13c: its name isn't its own to go by: two panes carry it, or
+    /// Its name isn't its own to go by: two panes carry it, or
     /// another create in flight is using it. Doubt: acted on neither way.
     pub ambiguous: bool,
 }
@@ -85,33 +85,33 @@ pub enum Step {
     Created(PaneView),
     /// Intent and no create reply, and no record under complete coverage.
     NotCreated,
-    /// Intent and no create reply, under partial coverage: unknown (B5).
+    /// Intent and no create reply, under partial coverage: unknown.
     Uncertain,
-    /// Fence the launch (V6), close its pane with proof when it's there,
+    /// Fence the launch, close its pane with proof when it's there,
     /// then `WrapperGone` (A12).
     WrapperGone { reason: ReasonCode, close: bool },
     /// The activation was consumed and the wrapper is gone before its
-    /// admission: close with proof, `NotAdmitted` (A12, N1).
+    /// admission: close with proof, `NotAdmitted` (A12).
     NotAdmitted { close: bool },
     /// Consumed and `admitting`, the wrapper alive: run the idempotent
-    /// admission again (N1, V3).
+    /// admission again.
     Readmit,
     /// Its exec won't happen (refused, or failed before its admission):
-    /// close the pane with proof, then end it as its journal says (C3).
+    /// close the pane with proof, then end it as its journal says.
     CloseRefused,
     /// A fenced launch that never ran: close with proof, then `Stopped
-    /// {never_started}` (A21, C2).
+    /// {never_started}` (A21).
     StopFenced { close: bool },
-    /// V13a: a fenced launch that ran, its cancel asking to close its pane,
+    /// A fenced launch that ran, its cancel asking to close its pane,
     /// and its pane still there: close it again. The tracker ends its
     /// attempt (A19t) once it's gone.
     CloseRan,
 }
 
-/// §8.6's table, row by row, for one launch that isn't void. A launch
+/// The recovery table, row by row, for one launch that isn't void. A launch
 /// its wrapper registered before the create's reply was journaled knows
 /// its block and no session, and no `Bound` was said (the hub died in
-/// between, M1-F's F4): where its row finds it live, the pane the mirror
+/// between): where its row finds it live, the pane the mirror
 /// shows identifies it, as the create's reply would have (`Created`,
 /// which says `Bound` with the session).
 pub fn judge(l: &Launch, f: &Facts, pass: Pass) -> Step {
@@ -132,14 +132,14 @@ fn row(l: &Launch, f: &Facts, pass: Pass) -> Step {
     let gone = matches!(f.pane, Seen::Gone);
     let reg = l.registered.as_ref();
     // What the pane's foreground is, when the mirror knows it: never a
-    // guess from a status record (N5). Unknown proves nothing (C5).
+    // guess from a status record. Unknown proves nothing.
     let known = |p: &PaneView| p.process.is_some() && p.pid.is_some();
     let alive = |p: &PaneView| reg.is_some_and(|r| p.runs(&f.wrapper, r.pid));
-    // A create still in flight on this boot is the Bind's to settle (C5).
+    // A create still in flight on this boot is the Bind's to settle.
     if f.in_flight {
         return Step::Keep(None);
     }
-    // V13a: a cancel is a standing order. A fenced launch that ran, whose
+    // A cancel is a standing order. A fenced launch that ran, whose
     // cancel asked to close its pane, has it closed again while it's there.
     if l.fenced && l.ran() && l.close_fenced {
         return match &f.pane {
@@ -147,7 +147,7 @@ fn row(l: &Launch, f: &Facts, pass: Pass) -> Step {
             _ => Step::Keep(None),
         };
     }
-    // C2: a fenced launch that never ran ends one way only: its pane closed
+    // A fenced launch that never ran ends one way only: its pane closed
     // with proof, then `Stopped {never_started}` (A21), retried each pass.
     // Never `WrapperGone` or `NotAdmitted`: neither has an edge from Stopping.
     if l.fenced && !l.ran() {
@@ -155,7 +155,7 @@ fn row(l: &Launch, f: &Facts, pass: Pass) -> Step {
             (Some(_), _) => Step::StopFenced { close: !gone },
             // Created after all, by its wrapper's record: identify it first.
             (None, Some(p)) => Step::Created(p.clone()),
-            // V13c: a name that isn't its own to go by moves nothing.
+            // A name that isn't its own to go by moves nothing.
             (None, None) if f.ambiguous => Step::Keep(Some(Evidence::Doubt)),
             // Made by the name it was given, its wrapper saying nothing (a
             // reply lost, an earlier boot's create): identify it, then the
@@ -163,7 +163,7 @@ fn row(l: &Launch, f: &Facts, pass: Pass) -> Step {
             (None, None) if f.complete && f.labelled.is_some() => Step::Created(f.labelled.clone().expect("checked")),
             // Never made: nothing to close, once Rex is read in full and the
             // absence held (a full pass judges at once). A create no boot is
-            // waiting on any more (C5) is judged so too.
+            // waiting on any more is judged so too.
             (None, None) if f.complete && (pass.full() || f.settled) => Step::StopFenced { close: false },
             (None, None) => Step::Keep(Some(Evidence::Doubt)),
         };
@@ -176,7 +176,7 @@ fn row(l: &Launch, f: &Facts, pass: Pass) -> Step {
         return Step::WrapperGone { reason: ReasonCode::ActivationExpired, close: !gone };
     }
     // An exec that won't happen (refused, or failed before its admission):
-    // close with proof, then end it as its journal says (C3).
+    // close with proof, then end it as its journal says.
     if matches!(l.activation.as_ref().and_then(|a| a.exec.as_ref()), Some(ExecReport::Refused { .. })) {
         return Step::CloseRefused;
     }
@@ -201,8 +201,8 @@ fn row(l: &Launch, f: &Facts, pass: Pass) -> Step {
         // created, not registered
         (_, None, false) => match here {
             _ if f.register_late => Step::WrapperGone { reason: ReasonCode::WrapperTimeout, close: !gone },
-            // V4 at once only for a foreground known not to be the wrapper
-            // (a shell from a restore), and only on a full pass (C5). The
+            // A missed registration ends it at once only for a foreground known
+            // not to be the wrapper (a shell from a restore), and only on a full pass. The
             // wrapper itself, or a foreground not read yet, waits for its
             // deadline: its record may not be mirrored yet.
             Some(p) if known(p) && p.process.as_deref() != Some(f.wrapper.as_str()) && pass.full() => Step::WrapperGone { reason: ReasonCode::WrapperTimeout, close: true },
@@ -225,13 +225,13 @@ fn row(l: &Launch, f: &Facts, pass: Pass) -> Step {
             let pid_is_its = |p: &PaneView| reg.is_some_and(|r| p.pid == Some(r.pid));
             let alive = here.is_some_and(pid_is_its);
             match exec {
-                // The agent ran: the tracker owns its end (B1). Its own
+                // The agent ran: the tracker owns its end. Its own
                 // process there is live; a shell or another process is
-                // doubt at most, never Continue (C8, §8.6).
+                // doubt at most, never Continue.
                 Some(ExecReport::Started) => Step::Keep(Some(if alive { Evidence::Live } else { Evidence::Doubt })),
                 Some(ExecReport::Admitting) if alive && pass.full() => Step::Readmit,
                 _ if alive => Step::Keep(Some(Evidence::Live)),
-                // Failed after its admission: the tracker's (N10).
+                // Failed after its admission: the tracker's.
                 Some(ExecReport::Failed { .. }) => Step::Keep(None),
                 _ if here.is_some_and(known) && (pass.full() || f.settled) => Step::NotAdmitted { close: true },
                 _ if gone && (pass.full() || f.settled) => Step::NotAdmitted { close: false },
@@ -242,21 +242,21 @@ fn row(l: &Launch, f: &Facts, pass: Pass) -> Step {
 }
 
 impl Worker {
-    /// The loop `run_embedded` runs: §8.6 at boot, then a sweep each tick,
-    /// and §8.6 again whenever Rex's `instance_id` changes, read each time
-    /// the hub's follower reconnects (N5).
+    /// The loop `run_embedded` runs: recovery at boot, then a sweep each tick,
+    /// and recovery again whenever Rex's `instance_id` changes, read each time
+    /// the hub's follower reconnects.
     pub async fn run(&self) {
         let started = Instant::now();
         let mut was_connected = false;
         let mut booted = false;
         let mut last_check: Option<Instant> = None;
         let mut last_tick = Instant::now();
-        // The instance_id last read, whatever `connected` showed since (C13).
+        // The instance_id last read, whatever `connected` showed since.
         let mut seen: Option<String> = None;
         loop {
             // Sampled well inside the follower's shortest reconnect (its 1 s
             // backoff), and read again every `rex_check` while followed, so a
-            // quick Rex restart is never missed between ticks (C13).
+            // quick Rex restart is never missed between ticks.
             let connected = self.observe.connected();
             let due = last_check.is_none_or(|t| t.elapsed() >= self.settings.rex_check);
             if connected && (!was_connected || due) {
@@ -276,9 +276,9 @@ impl Worker {
                 }
             }
             was_connected = connected;
-            // §8.6 step 2: settled at once under complete coverage; under
+            // At boot: settled at once under complete coverage; under
             // partial coverage, after `boot_wait` at most, and what it can't
-            // show stays Unknown. Offers wait for it (C5).
+            // show stays Unknown. Offers wait for it.
             if !booted && (self.observe.coverage() == Coverage::Complete || started.elapsed() >= self.settings.boot_wait) {
                 self.sweep(Pass::Boot).await;
                 self.prune_run_tokens();
@@ -288,7 +288,7 @@ impl Worker {
                 last_tick = Instant::now();
                 self.sweep(Pass::Tick).await;
                 self.retry_unproven().await;
-                // A run that ended or stopped keeps no token file (M2-C r1, S7).
+                // A run that ended or stopped keeps no token file.
                 self.prune_run_tokens();
             }
             tokio::time::sleep(SAMPLE.min(self.settings.tick)).await;
@@ -352,7 +352,7 @@ impl Worker {
     }
 
     /// `sweep`, of one control plane's launches only (an Inspect of the
-    /// whole inventory, M2-B r1 N2), or of every one.
+    /// whole inventory), or of every one.
     pub async fn sweep_for(&self, only: Option<ControlId>, pass: Pass) -> Vec<(ControlId, AttemptRef, Option<Evidence>)> {
         let out = self.sweep_inner(only, pass).await;
         if pass == Pass::Boot {
@@ -369,7 +369,7 @@ impl Worker {
                 return vec![];
             }
         };
-        // B6: each open launch's block held for its control plane, and a
+        // Each open launch's block held for its control plane, and a
         // remote one let go once its end is acknowledged.
         self.refresh_partition(&launches);
         let launches: Vec<Launch> = launches.into_iter().filter(|l| only.is_none_or(|c| l.control == c)).collect();
@@ -437,7 +437,7 @@ impl Worker {
         }
     }
 
-    /// V8's stall pass for one attempt, on the embedded worker: §8.6 for
+    /// The stall pass for one attempt, on the embedded worker: recovery for
     /// it at once. What it proves moves the attempt by its own row (the
     /// events it sends); the evidence is for the caller, which quarantines
     /// the attempt (A33) if it's still where it was.
@@ -450,7 +450,7 @@ impl Worker {
 
     async fn settle_launch(&self, l: &Launch, panes: &[PaneView], complete: bool, pass: Pass) -> Option<Evidence> {
         let f = self.facts(l, panes, complete);
-        // A remote attempt whose agent ran ends by its worker's events (B1).
+        // A remote attempt whose agent ran ends by its worker's events.
         match self.settle_remote(l, &f, pass.full()).await {
             Ok(Some(ev)) => return ev,
             Ok(None) => {}
@@ -522,7 +522,7 @@ impl Worker {
                 Ok(Some(Evidence::Doubt))
             }
             Step::WrapperGone { reason, close } => {
-                // V6: the fence first; a consumed activation is never closed here.
+                // The fence first; a consumed activation is never closed here.
                 if !self.tx(|t| t.void_launch(l.binding, l.spawn, reason))? {
                     return Ok(None);
                 }
@@ -590,7 +590,7 @@ impl Worker {
     /// {never_started}` (A21) when it was canceled (its fence, or a refusal
     /// for a canceled run), else `NotAdmitted` with the reason its journal
     /// gives (A12). False when the close isn't proven yet: the next sweep
-    /// tries again (C2).
+    /// tries again.
     pub async fn end_unstarted(&self, l: &Launch, close: bool) -> anyhow::Result<bool> {
         if close
             && let Some(block) = l.block()

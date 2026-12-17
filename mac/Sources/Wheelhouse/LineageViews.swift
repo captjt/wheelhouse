@@ -2,7 +2,7 @@ import SwiftUI
 
 // Lineages & Checkpoints views for Mac: per-docket lineage card, previewed move
 // modal with excluded paths and explicit lost-attempt acceptance, and restore
-// from branch modal (docs/fleet-v2.md §26.5, §28.4).
+// from branch modal.
 
 /// Writable lineage cards for one docket. Quiet when the docket has no lineage.
 struct LineagesSection: View {

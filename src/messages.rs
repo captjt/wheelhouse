@@ -367,7 +367,7 @@ pub fn send_on(core: &mut Core, from: &Caller, docket: Option<&str>, to: &str, s
         }
         // A pane this Mac's worker runs for another control plane (the
         // Studio's run, on the laptop) takes input only through that control
-        // plane: this hub never types into it (docs/fleet-v2.md §11, B6).
+        // plane: this hub never types into it.
         if let Some(h) = agents::served_elsewhere(core, &p.block_id) {
             let name = agents::elsewhere_name(core, &h);
             bail!("{} is {name}'s: its run's input goes through {name}. Send it there (wh send on {name}, or {name}'s app)", addr_of(core, p));
@@ -764,7 +764,7 @@ fn plan(core: &Core, last: &std::collections::HashMap<String, (Option<String>, I
             continue;
         }
         // A pane this Mac's worker holds for another control plane is never
-        // typed into from here (B6): anything queued for it before stays queued.
+        // typed into from here: anything queued for it before stays queued.
         if agents::served_elsewhere(core, &block).is_some() {
             continue;
         }
@@ -1304,7 +1304,7 @@ mod tests {
         assert_eq!(together(std::iter::empty()), "");
     }
 
-    /// B6, §11 (M2-B r1, B1): this hub never types into a pane its worker
+    /// This hub never types into a pane its worker
     /// holds for another control plane. A message to it is refused, saying
     /// whose it is; one queued for it before (by an older build) is never
     /// delivered, while one for this hub's own agent still is.

@@ -1,14 +1,14 @@
-//! The agent's `wh` by token (docs/fleet-v2.md §3.12, §9.6, §10.7): run
+//! The agent's `wh` by token: run
 //! tokens, their claim, and `/agent/v1/*` on the control plane.
 //!
-//! - **Run tokens (§3.12).** A remote worker's Activate says `token: true`
+//! - **Run tokens.** A remote worker's Activate says `token: true`
 //!   (`admit::activate`). Once it consumed the activation, the worker claims
 //!   the token, once: `POST /worker/v1/tokens/claim {activation}` gives the
 //!   secret, and a second claim gets 410 `gone`. Only the secret's SHA-256
 //!   is kept (`exec_tokens.hash`). A token lasts 12 hours, renewed while its
 //!   binding lives; it's revoked when its binding's generation moves on or
 //!   its attempt ends.
-//! - **`/agent/v1/*` (§9.6).** Each route needs its `AgentGrant`. The
+//! - **`/agent/v1/*`.** Each route needs its `AgentGrant`. The
 //!   token's docket and binding scope every request: a docket named in a
 //!   body is never read. A request through a worker's local endpoint is
 //!   signed as that worker too, and its token must be for a run on that
@@ -18,7 +18,7 @@
 //!   words go on the record as the agent, its messages are threaded on its
 //!   docket, and its checks are `reported`, never witnessed.
 
-// The API's own error body (§3.5) is answered as it is: it isn't boxed.
+// The API's own error body is answered as it is: it isn't boxed.
 #![allow(clippy::result_large_err)]
 
 use anyhow::Result;
@@ -44,16 +44,16 @@ use crate::execution::spec::{AgentGrant, RUN_TOKEN_PREFIX, RunScope};
 use crate::execution::state::AttemptPhase;
 use crate::hub::{Shared, Who};
 
-/// How long a token lasts, unless it's renewed (§10.8).
+/// How long a token lasts, unless it's renewed.
 pub const TOKEN_TTL_SECS: i64 = 12 * 3600;
 /// A token used, or swept, with less than this left is renewed.
 const RENEW_UNDER_SECS: i64 = 6 * 3600;
 /// The largest request an agent sends: `wh attach`'s file, as base64.
 pub const BODY_MAX: usize = crate::artifacts::MAX * 4 / 3 + (1 << 20);
 
-// ---- tokens (§3.12) ----------------------------------------------------------------------
+// ---- tokens ------------------------------------------------------------------------------
 
-/// A run token's secret, as a worker mints it (§10.7, V15): `whrun1_` and
+/// A run token's secret, as a worker mints it: `whrun1_` and
 /// 43 characters of unpadded base64url, 32 bytes only that worker's key can
 /// make: the SHA-256 of its Ed25519 signature (deterministic, RFC 8032)
 /// over the binding and generation. The worker can make it again at any
@@ -79,7 +79,7 @@ fn is_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// A claim (§10.1, V15): for the binding an activation was issued for, at
+/// A claim: for the binding an activation was issued for, at
 /// one generation, the hash of the secret its worker minted.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClaimReq {
@@ -102,7 +102,7 @@ pub fn grants() -> BTreeSet<AgentGrant> {
     [Brief, Recall, Remember, Note, Send, Reply, Wait, Attach, Images, Hook, Share, Checks].into_iter().collect()
 }
 
-/// `POST /worker/v1/tokens/claim` (§10.7 step 1, V15). The activation must
+/// `POST /worker/v1/tokens/claim`. The activation must
 /// be issued or consumed, for an attempt `worker` holds that hasn't ended,
 /// and `generation` its binding's now. A claim is keyed by `(binding,
 /// generation)`: the same hash again is the same token, renewed (a reply
@@ -150,7 +150,7 @@ pub fn claim(c: &Connection, worker: WorkerId, req: &ClaimReq) -> Result<std::re
         return Ok(Ok(Claimed { token, expires_at, scope }));
     }
     let Some(run) = cs::run(c, b.run_id)? else { return Ok(Err(api_error(ErrorCode::NotFound, "That activation's run is gone."))) };
-    // Its older generations' tokens die with the generation (§9.6).
+    // Its older generations' tokens die with the generation.
     c.execute("UPDATE exec_tokens SET revoked_at = ?2 WHERE binding_id = ?1 AND generation < ?3 AND revoked_at IS NULL", params![binding.hex(), now, b.generation])?;
     let token = TokenId(cs::new_id());
     let scope = RunScope {
@@ -191,16 +191,16 @@ fn refused(msg: &str) -> ApiError {
 }
 
 /// When `worker` was last enrolled or rotated: a token claimed before it is
-/// the old enrollment's (B2, V15).
+/// the old enrollment's.
 fn enrolled_at(c: &Connection, worker: WorkerId) -> Result<Option<String>> {
     Ok(c.query_row("SELECT MAX(at) FROM exec_audit WHERE action IN ('enroll', 'rotate') AND subject = ?1", [cs::worker_principal(worker)], |r| r.get(0)).optional()?.flatten())
 }
 
-/// §10.2's managed-agent row: `exec_tokens` by hash, not revoked, not
+/// A managed agent's check: `exec_tokens` by hash, not revoked, not
 /// expired, its binding's generation current and its attempt not ended
 /// (either revokes it now), and its worker neither revoked nor enrolled
-/// again since the claim (B2). A host worker's run is reached only
-/// through that worker (`via`, B1): bearer-only use is a sandbox's
+/// again since the claim. A host worker's run is reached only
+/// through that worker (`via`): bearer-only use is a sandbox's
 /// (M5). A token with less than `RENEW_UNDER_SECS` left is renewed, only
 /// on a request its worker signed while `active` or `draining`.
 pub fn check(c: &Connection, secret: &str, via: Option<WorkerId>) -> Result<std::result::Result<Ctx, ApiError>> {
@@ -256,7 +256,7 @@ pub fn check(c: &Connection, secret: &str, via: Option<WorkerId>) -> Result<std:
     match via {
         Some(v) if v != agent.worker => return Ok(Err(api_error(ErrorCode::Forbidden, "This run token is for a run on another worker."))),
         Some(_) => {}
-        // B1: a Mac's run is reached only through its worker, which knows
+        // A Mac's run is reached only through its worker, which knows
         // whose pane is asking; never by the bearer alone.
         None if w.kind != "sandbox" => return Ok(Err(refused("A run on a Mac's worker reaches the control plane through that worker, never by its token alone."))),
         None => {}
@@ -274,8 +274,8 @@ fn revoke(c: &Connection, token: TokenId, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// A worker revoked (or enrolled again): every token of its runs dies now
-/// (B2). Returns how many.
+/// A worker revoked (or enrolled again): every token of its runs dies now.
+/// Returns how many.
 pub fn revoke_worker(c: &Connection, worker: WorkerId, at: &str) -> Result<usize> {
     Ok(c.execute(
         "UPDATE exec_tokens SET revoked_at = ?2 WHERE revoked_at IS NULL AND binding_id IN (SELECT binding_id FROM exec_bindings WHERE worker_id = ?1)",
@@ -286,7 +286,7 @@ pub fn revoke_worker(c: &Connection, worker: WorkerId, at: &str) -> Result<usize
 /// The sweep: tokens whose attempt ended, whose binding's generation moved
 /// on or was released, or whose worker was revoked or enrolled again, are
 /// revoked. Nothing is renewed here: only a request its worker signed
-/// renews one (B2). Returns how many it revoked.
+/// renews one. Returns how many it revoked.
 pub fn sweep(c: &Connection) -> Result<usize> {
     let mut st = c.prepare(
         "SELECT t.token_id, t.generation, t.claimed_at, b.generation, b.state, b.worker_id, a.phase, w.state, w.kind, p.state FROM exec_tokens t
@@ -339,7 +339,7 @@ pub async fn run(shared: Shared) {
     }
 }
 
-/// A per-binding rate (nits): at most `burst` at once, refilled at `per_s`.
+/// A per-binding rate: at most `burst` at once, refilled at `per_s`.
 #[derive(Default)]
 pub struct Rates(std::sync::Mutex<std::collections::HashMap<(BindingId, &'static str), Bucket>>);
 
@@ -370,7 +370,7 @@ fn slow(ms: u64) -> Response {
     error(e)
 }
 
-// ---- the routes (§9.6) ---------------------------------------------------------------------
+// ---- the routes ----------------------------------------------------------------------------
 
 /// The paths under `/agent/v1/`: what the tailnet listener and the site
 /// check let through to this module's own authentication.
@@ -403,7 +403,7 @@ pub fn routes(shared: Shared) -> Router<Shared> {
         .layer(DefaultBodyLimit::disable())
 }
 
-/// The most of a body each route reads (S5): `wh attach`'s file for
+/// The most of a body each route reads: `wh attach`'s file for
 /// `artifacts`, a check's output for `checks`, and little for the rest.
 pub fn body_limit(path: &str) -> usize {
     match path {
@@ -420,7 +420,7 @@ async fn not_here() -> Response {
     error(api_error(ErrorCode::NotFound, "An agent's token reaches brief, recall, memory, note, messages, artifacts, images, hook, share and checks, and nothing else."))
 }
 
-/// `{"error": ApiError}`, with its status (§3.5).
+/// `{"error": ApiError}`, with its status.
 pub fn error(e: ApiError) -> Response {
     let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, axum::Json(json!({ "error": e }))).into_response()
@@ -438,8 +438,8 @@ fn failed(e: anyhow::Error) -> Response {
 
 /// The bearer token, and a worker's signature when the request came
 /// through one: both checked from the headers, before any of the body is
-/// read (S5). The body is then read, up to its route's limit, and a signed
-/// request's must be the one its `x-wh-content-sha256` names (V14g).
+/// read. The body is then read, up to its route's limit, and a signed
+/// request's must be the one its `x-wh-content-sha256` names.
 async fn auth(State(shared): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let (parts, body) = req.into_parts();
     let bearer = parts.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).map(str::to_string);
@@ -480,7 +480,7 @@ fn grant(ctx: &Ctx, g: AgentGrant) -> std::result::Result<(), Response> {
     ctx.may(g).map_err(error)
 }
 
-/// §26.3 (M4r1-S13): blind reviewers in a round don't see each other's work.
+/// Blind reviewers in a round don't see each other's work.
 const BLIND_REFUSAL: &str = "reviewers in a round don't see each other's work";
 
 fn blind_info(c: &Connection, run: crate::execution::ids::RunId) -> Option<(bool, Option<u32>)> {
@@ -611,7 +611,7 @@ struct RecallReq {
     mode: Option<String>,
 }
 
-/// The run's repo (S4): its Git workspace's, from the spec; else what its
+/// The run's repo: its Git workspace's, from the spec; else what its
 /// worker read from the run's own folder and put in the body it signed
 /// (the control plane can't see a folder on another Mac). A caller's own
 /// `repo` never reaches here through a worker, which writes it itself.
@@ -624,7 +624,7 @@ fn run_repo(shared: &Shared, ctx: &Ctx, body_repo: Option<&str>) -> Option<Strin
 }
 
 /// `POST /agent/v1/recall`: memory, as `wh recall` reads it, from the run's
-/// repo only (S4): an `id` of another repo's is not found, and `all` (the
+/// repo only: an `id` of another repo's is not found, and `all` (the
 /// memories not yet accepted) is a person's.
 async fn recall(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(r): axum::Json<RecallReq>) -> Response {
     if let Err(r) = grant(&ctx, AgentGrant::Recall) {
@@ -665,7 +665,7 @@ async fn memory(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, ax
     if let Err(r) = grant(&ctx, AgentGrant::Remember) {
         return r;
     }
-    // A proposal for the run's own repo, whatever the body named (S4).
+    // A proposal for the run's own repo, whatever the body named.
     let Some(repo) = run_repo(&shared, &ctx, Some(&w.repo)) else {
         return error(api_error(ErrorCode::Malformed, "This run's folder isn't a repo Wheelhouse knows: it has nowhere to keep a memory."));
     };
@@ -744,7 +744,7 @@ async fn send(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
     }
 }
 
-/// B3: a run's `wh` reaches you, its own docket (`@D-12`), and the agents
+/// A run's `wh` reaches you, its own docket (`@D-12`), and the agents
 /// on its own docket by their address; nothing else.
 fn may_message(core: &crate::hub::Core, ctx: &Ctx, to: &str) -> std::result::Result<(), ApiError> {
     let to = to.trim();
@@ -774,7 +774,7 @@ async fn reply(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Pat
         return r;
     }
     let mut core = shared.lock();
-    // Its own messages, by its binding's key, never by the address it shows (B3).
+    // Its own messages, by its binding's key, never by the address it shows.
     let key = live::message_key(ctx.agent.binding);
     let msg = core.store.message(n).ok().flatten();
     let Some(msg) = msg.filter(|m| m.to_block.as_deref() == Some(key.as_str()) || m.from_block.as_deref() == Some(key.as_str())) else {
@@ -906,13 +906,13 @@ struct HookReq {
 
 /// `POST /agent/v1/hook`: a hook from an agent that reaches the control
 /// plane directly (a sandbox). Through a worker, hooks come as `Hook`
-/// events on the attempt's stream instead (§10.7 step 3); both apply
+/// events on the attempt's stream instead; both apply
 /// through `control::live::hook`.
 async fn hook(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(r): axum::Json<HookReq>) -> Response {
     if let Err(r) = grant(&ctx, AgentGrant::Hook) {
         return r;
     }
-    // A Mac's worker sends hooks as events on the run's stream (§10.7 step 3).
+    // A Mac's worker sends hooks as events on the run's stream.
     if ctx.via.is_some() {
         return error(api_error(ErrorCode::Forbidden, "A worker sends its run's hooks as Hook events, on its exchange."));
     }
@@ -932,8 +932,8 @@ async fn hook(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
 #[derive(Deserialize)]
 struct ShareReq {
     port: u16,
-    /// The preview's address, on the worker that serves it (WH-FLEET §9
-    /// step 4): its worker opened it on its own loopback service.
+    /// The preview's address, on the worker that serves it: its worker
+    /// opened it on its own loopback service.
     url: String,
     #[serde(default)]
     local: Option<String>,

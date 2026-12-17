@@ -1,11 +1,11 @@
-//! Round 2's regression test on the fixtures' control plane (protocol
-//! probe 6): fails at `4aa3b86`.
+//! Round 2's regression test on the fixtures' control plane: fails at
+//! `4aa3b86`.
 
 use super::*;
 use crate::execution::ids::EventId;
 use crate::execution::wire::EventBody;
 
-/// Proto-S3 (protocol probe 6): a remote `Started` naming an activation
+/// A remote `Started` naming an activation
 /// the control plane never issued is a contradiction (A26), never a start:
 /// the attempt is quarantined, with no claim.
 #[tokio::test]

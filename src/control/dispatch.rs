@@ -1,14 +1,14 @@
-//! The dispatcher (docs/fleet-v2.md §7.1, §5.4 #2): every creation surface
-//! ends in `submit`, which accepts a run (§5.4 #1) and places it. Placing
+//! The dispatcher: every creation surface ends in `submit`, which
+//! accepts a run and places it. Placing
 //! is A1 (an offer to a worker) or A30 (a basic host the hub drives). The
 //! loop (`run`) places what waits and drives what's placed: Prepare once an
-//! offer is reserved; M1-B's admission issues Bind, Activate and Settle as
+//! offer is reserved; admission issues Bind, Activate and Settle as
 //! their edges commit. A run whose docket's pen left waits, held `pen_away`,
-//! and is placed again when its pen comes back (S8). Callers that need a
+//! and is placed again when its pen comes back. Callers that need a
 //! pane back wait with `until_bound` on the run's watch channel, which every
-//! commit here notifies (S6); nobody polls under the hub lock.
+//! commit here notifies; nobody polls under the hub lock.
 //!
-//! `cancel` (N3, §7.3) and `cancel_blocking` (a forced pen move, A20) end
+//! `cancel` and `cancel_blocking` (a forced pen move, A20) end
 //! what an owner, a controller or a pen move asks to.
 
 use anyhow::{Result, anyhow};
@@ -104,7 +104,7 @@ pub enum LaunchInput {
     Argv(Vec<String>),
 }
 
-/// From in-process callers only: the owner API can't set these (§7.1).
+/// From in-process callers only: the owner API can't set these.
 #[derive(Clone, Debug)]
 pub struct PolicyInput {
     pub launch: LaunchInput,
@@ -116,15 +116,15 @@ pub struct PolicyInput {
     pub place: Place,
     /// A fixed pane label (Build's `t.label(role)`); else the docket's.
     pub label: Option<String>,
-    /// Inputs copied into `Prepare.inputs` (§26.3, M4).
+    /// Inputs copied into `Prepare.inputs` (M4).
     pub inputs: Vec<wire::InputRef>,
-    /// Results watched by the worker and admitted as `ResultReady` (§26.6, M4).
+    /// Results watched by the worker and admitted as `ResultReady` (M4).
     pub results: Vec<crate::execution::spec::ResultSpec>,
-    /// Protocol minor-1 features required on the worker (§26.2, M4).
+    /// Protocol minor-1 features required on the worker (M4).
     pub features: BTreeSet<String>,
-    /// Extra environment variables unset on `Launch` (§25.2, M4).
+    /// Extra environment variables unset on `Launch` (M4).
     pub unset: Vec<String>,
-    /// Extra environment variables set on `Launch` (§25.2, M4).
+    /// Extra environment variables set on `Launch` (M4).
     pub env: BTreeMap<String, String>,
 }
 
@@ -149,7 +149,7 @@ impl PolicyInput {
 
 /// What `until_bound` saw.
 #[derive(Clone, Debug)]
-#[allow(clippy::large_enum_variant)] // Made once per wait, and §7.1 gives its shape.
+#[allow(clippy::large_enum_variant)] // Made once per wait.
 pub enum Bound {
     /// The attempt runs, in this pane.
     Running { binding: Binding, created: crate::runtime::Created },
@@ -169,15 +169,15 @@ pub struct Runs {
     /// Without one, starts take the legacy path (as the hub ran before M1).
     pub worker: Option<crate::worker::Worker>,
     /// The booted worker's partition, from `worker::boot` on, before the
-    /// tracker loads (N8): what it holds for another control plane is never
-    /// the tracker's, even before `install` sets `worker` (M2-B r1, S1).
+    /// tracker loads: what it holds for another control plane is never
+    /// the tracker's, even before `install` sets `worker`.
     pub partition: Option<crate::worker::Partition>,
     /// Wakes the dispatcher's loop.
     pub wake: Arc<Notify>,
     /// New commands in the outbox: wakes every link's waiting exchange (the
     /// embedded one and the remote workers', `notify_waiters`).
     pub outbox: Arc<Notify>,
-    /// A run's watch: its count of changes, for `until_bound` (S6).
+    /// A run's watch: its count of changes, for `until_bound`.
     watches: HashMap<RunId, watch::Sender<u64>>,
     /// Basic attempts placed (A30) whose create hasn't run yet.
     basic: Vec<AttemptRef>,
@@ -186,9 +186,9 @@ pub struct Runs {
     /// Dockets a run is held for (pen away, or otherwise unwritable), with
     /// the hold's code and when it was added (`Clock::mono_ms`): it lasts
     /// across passes until a `docket` event for it or 60 s, and the plan
-    /// leaves their runs out (M3r1-B3, §18.1). A change on one wakes the loop.
+    /// leaves their runs out. A change on one wakes the loop.
     held: BTreeMap<String, (ReasonCode, u64)>,
-    /// What fairness remembers between passes (§18.6): memory only.
+    /// What fairness remembers between passes: memory only.
     pub fair: scheduler::Fair,
     /// When each flow in `fair.served` last placed a run (`Clock::mono_ms`):
     /// a flow with nothing queued is forgotten an hour after it.
@@ -196,32 +196,32 @@ pub struct Runs {
     /// Passes run this boot.
     pub pass: u64,
     /// When each pending Offer was committed this boot: `(mono_ms, worker_exchange_seq)`
-    /// on the hub's clock, for V18 early withdrawal of unanswered offers (§18.8).
+    /// on the hub's clock, for early withdrawal of unanswered offers.
     offer_queued: HashMap<AttemptRef, (u64, u64)>,
-    /// Workers that lost an unacked Offer to V18, keyed by their `exchange_seq`
+    /// Workers that lost an unacked Offer to early withdrawal, keyed by their `exchange_seq`
     /// at withdrawal: treated as unreachable by the scheduler until they exchange
-    /// again so withdrawn offers never bounce to another silent worker (V18).
+    /// again so withdrawn offers never bounce to another silent worker.
     silent_until_exchange: HashMap<WorkerId, u64>,
     /// Providers that lost an unacked ReserveCapacity to V18, keyed by their
     /// `provider_exchange_seq` at withdrawal.
     provider_silent_until_exchange: HashMap<ProviderId, u64>,
     /// For a test: how long since each worker's last exchange, in place of
-    /// `worker_api::Links`' own clock (until it reads the `Clock`, M3-E).
+    /// `worker_api::Links`' own clock (until it reads the `Clock`).
     #[cfg(test)]
     pub(crate) since: BTreeMap<WorkerId, u64>,
-    /// For a test: runs placed synchronously via `requeued`'s fast path (§18.1).
+    /// For a test: runs placed synchronously via `requeued`'s fast path.
     #[cfg(test)]
     pub(crate) fast_path_runs: BTreeSet<RunId>,
     /// The embedded worker's link registered on this boot: until it has,
-    /// starts take the legacy path (D1-3).
+    /// starts take the legacy path.
     linked: bool,
     /// Basic creates whose outcome was unknown (A31u): their route answers
     /// as M0 did (502), even once the pane turned up and joined (A31a).
     uncertain: std::collections::HashSet<RunId>,
-    /// The basic attempts the last boot left were settled (V11c): once per
+    /// The basic attempts the last boot left were settled: once per
     /// process, even when the loop is started again.
     recovered: bool,
-    /// Dockets a share is under way for (V13d): a second share of one waits
+    /// Dockets a share is under way for: a second share of one waits
     /// its turn by refusing.
     pub sharing: BTreeSet<String>,
 }
@@ -380,12 +380,12 @@ fn unavailable(what: &str, e: &anyhow::Error) -> ApiError {
     api
 }
 
-// ---- submit (§7.1) -----------------------------------------------------------------
+// ---- submit ------------------------------------------------------------------------
 
 /// Every creation surface ends here: the request checked and normalized
-/// (§3.2, outside the hub lock), accepted (§5.4 #1), then placed (§5.4 #2).
+/// (outside the hub lock), accepted, then placed.
 /// Returns once the run is durable; never waits on a runtime.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+#[allow(clippy::result_large_err)] // The API's own error body.
 pub fn submit(shared: &Shared, by: &Submitter, req: RunRequest, origin: Origin, policy: PolicyInput) -> Result<Accepted, ApiError> {
     if req.v != crate::execution::spec::SPEC_VERSION {
         return Err(api_error(ErrorCode::UnsupportedVersion, format!("This hub knows run requests of version 1, not {}.", req.v)));
@@ -395,7 +395,7 @@ pub fn submit(shared: &Shared, by: &Submitter, req: RunRequest, origin: Origin, 
         return Err(api_error(ErrorCode::UnsupportedFeature, format!("This hub doesn't know {}: it has no feature beyond v1.", names.join(", "))));
     }
     // A replay of a request accepted before M3 digests under the rules it
-    // was accepted with (§18.5).
+    // was accepted with.
     let (worker, rules) = {
         let core = shared.lock();
         (core.runs.embedded(), normalize::rules_for(core.store.conn(), &by.principal(), req.request_id))
@@ -406,7 +406,7 @@ pub fn submit(shared: &Shared, by: &Submitter, req: RunRequest, origin: Origin, 
 
 /// `submit` for a spec already normalized (the legacy start route
 /// normalizes its own body). `hosts`: the basic hosts' Rex `host_id`s, as
-/// `rex hosts list` gave them (S10).
+/// `rex hosts list` gave them.
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
 pub fn submit_spec(
     shared: &Shared,
@@ -420,7 +420,7 @@ pub fn submit_spec(
 ) -> Result<Accepted, ApiError> {
     let now = shared.lock().clock.mono_ms();
     normalize::refresh_checkouts(now);
-    // §20.1 (M3-F's line): run admission's limits, after normalization,
+    // Run admission's limits, after normalization,
     // off the hub lock. A replay passes.
     crate::control::admission::admit(shared, &by.principal(), request, &spec)?;
     submit_in(&mut shared.lock(), by, request, spec, supersede, origin, policy, hosts)
@@ -441,7 +441,7 @@ pub fn submit_in(
     #[cfg(test)]
     tests::SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // A replay of a request already accepted gets its first answer (or its
-    // conflict) from accept, whatever has changed since (D1-8).
+    // conflict) from accept, whatever has changed since.
     let principal = by.principal();
     let seen: bool = core
         .store
@@ -454,11 +454,11 @@ pub fn submit_in(
         core.runs.changed(acc.run);
         return Ok(acc);
     }
-    // A shared docket stays outside the run model (§6.4, N9).
+    // A shared docket stays outside the run model.
     if let Target::Docket { docket } = &spec.target
         && core.team.as_ref().is_some_and(|t| t.shares(docket) || t.aliases.contains_key(docket))
     {
-        let mut api = api_error(ErrorCode::InvalidSpec, "Shared dockets aren't in Fleet v2 yet.");
+        let mut api = api_error(ErrorCode::InvalidSpec, "Shared dockets can't take runs yet.");
         api.docket = Some(docket.clone());
         return Err(api);
     }
@@ -470,8 +470,8 @@ pub fn submit_in(
         Err(scheduler::Refusal::RuntimeEnrolled(m)) => return Err(api_error(ErrorCode::RuntimeEnrolled, m)),
     }
     let effective = effective(&spec, &policy, hosts)?;
-    // R1's M3 columns: the project key (§18.2) and the submitting endpoint's
-    // worker, `Ctx::here`'s (§18.4).
+    // R1's M3 columns: the project key and the submitting endpoint's
+    // worker, `Ctx::here`'s.
     let here = core.runs.embedded().or_else(|| cs::embedded_worker(core.store.conn()).ok().flatten());
     let placing = accept::Placing { project: Some(normalize::project(&spec, &normalize::checkouts())), origin_worker: here };
     let sub = Submission { principal: by.principal(), request_id: request, spec, supersede, origin: origin.word().into(), policy: effective };
@@ -486,11 +486,11 @@ pub fn submit_in(
 }
 
 /// A run was queued (R1, R5): placed now, in its own commit, when no other
-/// run waits (§18.1's fast path, X2); otherwise the next pass places it in
+/// run waits (the fast path); otherwise the next pass places it in
 /// its turn, and no start skips the queue.
 pub fn requeued(core: &mut Core, run: RunId) {
     core.runs.changed(run);
-    // Before the embedded link registers, the first pass places it (§18.7).
+    // Before the embedded link registers, the first pass places it.
     let ready = core.runs.worker.is_none() || core.runs.linked;
     match alone(core, run).map(|a| a && ready) {
         Ok(true) => {
@@ -518,11 +518,11 @@ fn alone(core: &Core, run: RunId) -> Result<bool> {
     Ok(others.iter().all(|d| core.runs.held.contains_key(d)))
 }
 
-/// The effective policy `exec_runs.policy` keeps (§7.1): the caller's
+/// The effective policy `exec_runs.policy` keeps: the caller's
 /// input, plus the folder as the record shows it and, for a dispatched
 /// run, the Launch its wrapper execs (A10): the argv as `start` derives it,
 /// the other runtime's pane variables unset, and no PATH (the worker adds
-/// its own, S6).
+/// its own).
 #[allow(clippy::result_large_err)]
 fn effective(spec: &RunSpec, p: &PolicyInput, hosts: &BTreeMap<String, String>) -> Result<cs::Policy, ApiError> {
     let (shown, cwd) = match (&spec.workspace, &spec.placement) {
@@ -575,13 +575,13 @@ fn effective(spec: &RunSpec, p: &PolicyInput, hosts: &BTreeMap<String, String>) 
     Ok(cs::Policy { session_label: p.session_label.clone(), label: p.label.clone(), shown: Some(shown), launch, rest })
 }
 
-// ---- the pass's facts (§18.1) ------------------------------------------------------------
+// ---- the pass's facts -------------------------------------------------------------------
 
 /// What step 1 copies under the hub lock, so nothing in steps 2 to 4 reads
-/// memory under it again (§18.1).
+/// memory under it again.
 #[derive(Clone)]
 pub struct Facts {
-    pub clock: Arc<dyn Clock>, // §18.14 (M3r1-S17)
+    pub clock: Arc<dyn Clock>, // the hub's clock
     pub now_mono_ms: u64,      // clock.mono_ms() at the copy
     pub now: String,           // clock.wall() at the copy, RFC 3339 ms
     pub embedded_linked: bool, // Runs::linked
@@ -590,7 +590,7 @@ pub struct Facts {
     pub links: BTreeMap<WorkerId, LinkFacts>,
     /// Per provider, from `worker_api::Links` through `LinkSource`.
     pub provider_links: BTreeMap<ProviderId, LinkFacts>,
-    /// Dockets a run is held for (pen away, or otherwise unwritable): `Runs::held` (M3r1-B3).
+    /// Dockets a run is held for (pen away, or otherwise unwritable): `Runs::held`.
     pub held: BTreeMap<String, ReasonCode>,
     pub fair: scheduler::Fair, // Runs::fair
     pub pass: u64,
@@ -598,17 +598,17 @@ pub struct Facts {
 
 #[derive(Clone, Debug, Default)]
 pub struct LinkFacts {
-    /// From the last exchange, or from this control plane's boot if none since (M3r1-S9).
+    /// From the last exchange, or from this control plane's boot if none since.
     pub since_last_exchange_ms: u64,
     pub minor: u16,
     pub features: BTreeSet<String>,
-    /// Its last report; none before its first exchange after a restart (M3r1-S6).
+    /// Its last report; none before its first exchange after a restart.
     pub capacity: Option<CapacityNow>,
-    /// V18: an unacked Offer was withdrawn from this worker and it has not exchanged since.
+    /// An unacked Offer was withdrawn from this worker and it has not exchanged since.
     pub offer_silent: bool,
 }
 
-/// How long a hold on a docket lasts with no `docket` event for it (§18.1).
+/// How long a hold on a docket lasts with no `docket` event for it.
 pub const HELD_FOR_MS: u64 = 60_000;
 
 /// How long `Fair` remembers a flow with nothing queued after it last placed a run.
@@ -669,7 +669,7 @@ fn linked_workers(c: &rusqlite::Connection) -> Result<Vec<WorkerId>> {
     Ok(ids.iter().filter_map(|w| WorkerId::parse(w).ok()).collect())
 }
 
-/// One remote worker's link as `Links` knows it now, through M3-E's
+/// One remote worker's link as `Links` knows it now, through
 /// `LinkSource`: the time since its last exchange (or this boot) on the
 /// hub's clock, its session's minor and features, and its last report.
 fn link_facts(core: &Core, w: WorkerId) -> LinkFacts {
@@ -689,7 +689,7 @@ fn link_facts(core: &Core, w: WorkerId) -> LinkFacts {
     }
 }
 
-/// What `snapshot_on` reads beside the store: §18.13's settings, and how
+/// What `snapshot_on` reads beside the store: the execution settings, and how
 /// long a worker may go without an exchange.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -782,9 +782,9 @@ pub fn snapshot(c: &rusqlite::Connection) -> Result<Snapshot> {
     snapshot_of(c, &f, &Settings::last())
 }
 
-/// Step 2 (§18.1): the snapshot and the demand from one read transaction,
+/// A pass's step 2: the snapshot and the demand from one read transaction,
 /// on a reader, off the hub lock. A run on a held docket isn't in the
-/// demand (M3r1-B3), nor one whose current attempt hasn't ended.
+/// demand, nor one whose current attempt hasn't ended.
 pub fn snapshot_on(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<(Snapshot, Vec<Demand>)> {
     let mut snap = snapshot_of(c, f, s)?;
     let demand = demand_of(c, f, &mut snap)?;
@@ -804,7 +804,7 @@ fn snapshot_of(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<Snap
         .iter()
         .map(|a| scheduler::Account { name: a.name.clone(), apps: a.apps.clone(), workers: a.workers.clone(), max: a.max, charged: charge(&cs::permit_class(&a.name)) })
         .collect();
-    // A revoked worker's Rex stays its while an attempt it ran hasn't ended (M2-B r1, S2).
+    // A revoked worker's Rex stays its while an attempt it ran hasn't ended.
     let mut st = c.prepare(
         "SELECT r.instance, r.worker_id FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id
          WHERE w.state <> 'revoked' OR EXISTS (SELECT 1 FROM exec_attempts a WHERE a.worker_id = w.worker_id AND a.phase <> 'ended')",
@@ -815,7 +815,7 @@ fn snapshot_of(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<Snap
         .into_iter()
         .filter_map(|(i, w)| WorkerId::parse(&w).ok().map(|w| (i, w)))
         .collect();
-    // Live attempts per project, and the workspace keys they hold (held ones too, V8).
+    // Live attempts per project, and the workspace keys they hold (held ones too).
     let active = c
         .prepare(
             "SELECT r.project, COUNT(*) FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id
@@ -940,7 +940,7 @@ fn nothing_capable() -> crate::execution::worker::Capabilities {
     }
 }
 
-/// Every provider pool from non-revoked providers, as scheduler `PoolCandidate`s (§10.9, §18.3).
+/// Every provider pool from non-revoked providers, as scheduler `PoolCandidate`s.
 fn pools_of(c: &rusqlite::Connection, f: &Facts, stale_after_ms: u64, charges: &BTreeMap<String, u64>) -> Result<Vec<scheduler::PoolCandidate>> {
     use crate::execution::worker::{Grant, TrustClass};
     let charge = |class: &str| u32::try_from(charges.get(class).copied().unwrap_or(0)).unwrap_or(u32::MAX);
@@ -989,7 +989,7 @@ fn pools_of(c: &rusqlite::Connection, f: &Facts, stale_after_ms: u64, charges: &
     Ok(out)
 }
 
-/// The host pools (§19.1), by name.
+/// The host pools, by name.
 fn host_pools_of(c: &rusqlite::Connection) -> Result<BTreeMap<String, scheduler::HostPool>> {
     let mut st = c.prepare("SELECT name, generation, revision, projects, roles FROM exec_pools ORDER BY name")?;
     let host_pools: BTreeMap<String, scheduler::HostPool> = st
@@ -1012,7 +1012,7 @@ fn host_pools_of(c: &rusqlite::Connection) -> Result<BTreeMap<String, scheduler:
 
 /// The workers and host pools as `scheduler::any_other` reads them, with
 /// no settings and no link facts (rows 1 and 3 to 11 don't read them): for
-/// admission's per-worker permanent failure (§18.3).
+/// admission's per-worker permanent failure.
 pub fn candidates(c: &rusqlite::Connection) -> Result<(Vec<Candidate>, BTreeMap<String, scheduler::HostPool>)> {
     let f = Facts {
         clock: Arc::new(crate::clock::SystemClock),
@@ -1029,7 +1029,7 @@ pub fn candidates(c: &rusqlite::Connection) -> Result<(Vec<Candidate>, BTreeMap<
 }
 
 /// Every queued run the plan may take, oldest place first.
-/// S10 too: each basic run's host's Rex `host_id`, as its accept recorded it
+/// Each basic run's host's Rex `host_id`, as its accept recorded it
 /// (its policy's `instance`), goes into `snap.hosts`, so a Rex enrolled as a
 /// worker since then waits `identity_conflict` (one driver per Rex).
 fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &mut Snapshot) -> Result<Vec<Demand>> {
@@ -1086,7 +1086,7 @@ fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &mut Snapshot) -> Result
     Ok(out)
 }
 
-/// Row 0's facts (M3r1-S3): the run's attempts a worker declined, or
+/// Row 0's facts: the run's attempts a worker declined, or
 /// couldn't prepare, with whether it said so for good, from the event it
 /// sent (`exec_events`, by its worker and stream).
 pub(crate) fn declined(c: &rusqlite::Connection, r: &RunRow, now: &str) -> Result<Vec<scheduler::Declined>> {
@@ -1122,9 +1122,9 @@ pub(crate) fn declined(c: &rusqlite::Connection, r: &RunRow, now: &str) -> Resul
     Ok(out)
 }
 
-// ---- A3w: withdrawing what an unreachable worker holds (§18.8) -------------------------------
+// ---- A3w: withdrawing what an unreachable worker holds --------------------------------------
 
-/// Step 1 (§18.8, M3r1-S9): at the start of each pass, under its lock, an
+/// A pass's step 1: at the start of each pass, under its lock, an
 /// attempt with no Bind ever issued, on a worker that hasn't exchanged for
 /// `stale_after + withdraw_after` (or that's draining, quarantined or
 /// revoked), is withdrawn (A3w): its allocations released, its pending
@@ -1210,9 +1210,9 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
             due.push((me, w, label, why, false, ReasonCode::Withdrawn));
             continue;
         }
-        // V18: an attempt still Offered whose Offer row in exec_outbox is still
+        // Early withdrawal: an attempt still Offered whose Offer row in exec_outbox is still
         // pending, on a remote worker that has not exchanged since it was queued
-        // for at least execution.offer_unacked_after (hub monotonic clock, M3r1-S9).
+        // for at least execution.offer_unacked_after (hub monotonic clock).
         if phase == "offered" && kind != "embedded" {
             let pending_offer: bool = core.store.conn().query_row(
                 "SELECT EXISTS(SELECT 1 FROM exec_outbox WHERE run_id = ?1 AND n = ?2 AND state = 'pending' AND body LIKE '%\"type\":\"offer\"%')",
@@ -1356,11 +1356,11 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
         return Ok(false);
     }
     let Ok(step) = tr::step(&a.attempt(), &Event::Withdraw, Actor::Scheduler) else { return Ok(false) };
-    // V16: a principal's cmd_seq stays contiguous, so a pending Offer or
+    // A principal's cmd_seq stays contiguous, so a pending Offer or
     // Prepare for it is never voided (the worker's ack, its highest
     // contiguous cmd_seq, would never pass the hole). Each is rewritten in
     // place as its ReleaseOffer, same cmd_seq and command_id, still pending
-    // (M3r1-S9d: a reconnecting worker never reserves a dead offer). With
+    // (a reconnecting worker never reserves a dead offer). With
     // none pending (the Offer was acked), one ReleaseOffer is queued.
     if let Some(offer) = a.offer_id {
         let release = Command::ReleaseOffer(wire::ReleaseOffer { offer, attempt: me });
@@ -1388,7 +1388,7 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
     Ok(true)
 }
 
-/// V16: an attempt's pending Offer and Prepare rows, rewritten in place as
+/// An attempt's pending Offer and Prepare rows, rewritten in place as
 /// `cmd`, each keeping its principal, `cmd_seq` and `command_id`, still
 /// pending, on the run lane. A worker that never got them journals the
 /// release and acks past it; one that journaled the Offer already skips the
@@ -1414,7 +1414,7 @@ fn rewrite_pending(c: &rusqlite::Connection, me: AttemptRef, cmd: &Command) -> R
     Ok(rows.len())
 }
 
-// ---- reserving: the plan committed (§18.1 step 4) ---------------------------------------------
+// ---- reserving: the plan committed (step 4) -------------------------------------------------
 
 /// What `place` and `commit_plan` did for one run.
 #[derive(Debug, PartialEq)]
@@ -1425,7 +1425,7 @@ pub enum Placed {
     Offered(AttemptRef),
     /// A30: a basic attempt, whose create runs after the commit.
     Basic(AttemptRef),
-    /// It waits: its pen is away (S8), or its docket otherwise can't be written.
+    /// It waits: its pen is away, or its docket otherwise can't be written.
     Held { docket: String, pen: bool },
 }
 
@@ -1439,7 +1439,7 @@ pub struct Committed {
     pub skipped: usize,
     /// Each committed placement's flow and its fairness clock.
     served: Vec<(scheduler::FlowKey, u64)>,
-    /// Offered attempts and their target worker, for V18 monotonic tracking.
+    /// Offered attempts and their target worker, for early-withdrawal tracking on the monotonic clock.
     offered_workers: Vec<(AttemptRef, WorkerId)>,
     /// Offered attempts and their target provider, for V18 monotonic tracking.
     offered_providers: Vec<(AttemptRef, ProviderId)>,
@@ -1448,9 +1448,9 @@ pub struct Committed {
 /// Why a planned offer isn't committed.
 #[derive(Debug)]
 enum Recheck {
-    /// Its docket can't be written: the pen hold, written as a wait in its own savepoint (r2-N8).
+    /// Its docket can't be written: the pen hold, written as a wait in its own savepoint.
     Hold { docket: String, code: ReasonCode, text: String },
-    /// Anything else: nothing is written (M3r1-S2f).
+    /// Anything else: nothing is written.
     Skip(&'static str),
 }
 
@@ -1469,7 +1469,7 @@ fn skip(why: &'static str) -> anyhow::Error {
     Recheck::Skip(why).into()
 }
 
-/// Step 4 (§18.1): every planned offer rechecked and committed (A1, or A30
+/// A pass's step 4: every planned offer rechecked and committed (A1, or A30
 /// for a basic host), each in its own savepoint, and each wait's reason
 /// written when its code changed, in one `Core::commit`. A failed recheck
 /// writes nothing (the pen hold excepted, as a wait); a database error
@@ -1479,7 +1479,7 @@ pub fn commit_plan(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &Facts)
     commit_plan_with(core, plan, snap, facts, &accounts)
 }
 
-/// `commit_plan`, with the accounts as set now (M3r1-S2c, not the plan's),
+/// `commit_plan`, with the accounts as set now (not the plan's),
 /// read off the lock before it (and not at all with nothing to offer).
 pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &Facts, accounts: &[crate::settings::registry::AccountSetting]) -> Result<Committed> {
     let at = facts.now.clone();
@@ -1549,8 +1549,8 @@ pub fn commit_plan_with(core: &mut Core, plan: &Plan, snap: &Snapshot, facts: &F
 }
 
 /// A wait's reason, written in its own savepoint only when its class
-/// changed (V17: the capacity codes are one class) and the run is still at
-/// the plan's revision (M3r1-S2d). Whether it was written.
+/// changed (the capacity codes are one class) and the run is still at
+/// the plan's revision. Whether it was written.
 fn wait_in(tx: &mut Tx<'_>, run: RunId, revision: u64, code: ReasonCode, text: &str, at: &str) -> Result<bool> {
     let c = tx.conn();
     let Some(r) = cs::run(c, run)? else { return Ok(false) };
@@ -1563,13 +1563,13 @@ fn wait_in(tx: &mut Tx<'_>, run: RunId, revision: u64, code: ReasonCode, text: &
     Ok(true)
 }
 
-/// A pen hold's words (S8), as the wait stores them and a held run's
+/// A pen hold's words, as the wait stores them and a held run's
 /// explanation shows them.
 pub fn pen_away_text(docket: &str, holder: &str) -> String {
     format!("Waiting · {docket}'s pen is on {holder}: it starts when the pen comes back")
 }
 
-/// One planned offer, rechecked (§18.1's six checks), then committed.
+/// One planned offer, rechecked (six checks), then committed.
 fn offer_in(
     tx: &mut Tx<'_>,
     s: &mut crate::hub::Signer<'_>,
@@ -1590,7 +1590,7 @@ fn offer_in(
     {
         return Err(skip("the run has a live attempt"));
     }
-    // 2. A1's recheck (S8): a docket whose pen left holds the run.
+    // 2. A1's recheck: a docket whose pen left holds the run.
     match s.writable(tx, &r.docket) {
         Ok(()) => {}
         Err(Unwritable::PenAway { holder, .. }) => {
@@ -1609,7 +1609,7 @@ fn offer_in(
     let (placed, phase) = match &o.to {
         Destination::Worker { worker, kind } => {
             let Some(cand) = snap.workers.iter().find(|x| x.worker == *worker) else { return Err(skip("the worker isn't in the snapshot")) };
-            // 3. The worker, and a named host pool, as the snapshot read them (M3r1-S2a).
+            // 3. The worker, and a named host pool, as the snapshot read them.
             let rev: Option<i64> = c.query_row("SELECT revision FROM exec_workers WHERE worker_id = ?1 AND state <> 'revoked'", [worker.hex()], |x| x.get(0)).optional()?;
             if rev != i64::try_from(cand.revision).ok() {
                 return Err(skip("the worker changed"));
@@ -1622,7 +1622,7 @@ fn offer_in(
                     return Err(skip("the pool changed"));
                 }
             }
-            // 4. Its slots now, with the same unmanaged agents the plan used (M3r1-S2b).
+            // 4. Its slots now, with the same unmanaged agents the plan used.
             if !scheduler::unlimited(cand.slots) {
                 let charged = u32::try_from(cs::charged(c, &cs::slot_class(*worker))?).unwrap_or(u32::MAX);
                 let unmanaged = facts.links.get(worker).and_then(|l| l.capacity.as_ref()).map_or(0, |x| x.unmanaged_agents);
@@ -1635,7 +1635,7 @@ fn offer_in(
                     return Err(skip("its last slot is kept for interactive work"));
                 }
             }
-            // 5. Its permits, from the accounts as they're set now (M3r1-S2c).
+            // 5. Its permits, from the accounts as they're set now.
             let applying: Vec<&crate::settings::registry::AccountSetting> =
                 accounts.iter().filter(|a| a.apps.contains(&spec.agent.app) && (a.workers.contains("*") || a.workers.contains(&cand.label))).collect();
             for a in &applying {
@@ -1687,7 +1687,7 @@ fn offer_in(
             (Placed::Offered(me), begin.to)
         }
         Destination::Basic { worker } => {
-            // S10, rechecked: a Rex enrolled as a worker meanwhile has one driver already.
+            // Rechecked: a Rex enrolled as a worker meanwhile has one driver already.
             if let Some(id) = r.policy().rest.get("instance").and_then(Value::as_str)
                 && enrolled_runtime(c, id)?
             {
@@ -1773,7 +1773,7 @@ fn offer_in(
     Ok(placed)
 }
 
-/// §3.8's workspace key: `folder:<worker>:<path>`, `git:<repo>:isolated:<run>.<n>`,
+/// The workspace key: `folder:<worker>:<path>`, `git:<repo>:isolated:<run>.<n>`,
 /// `git:<repo>:blind:<run>.<n>`, `git:<repo>:writable:<lineage>`.
 pub fn workspace_key(w: &WorkspaceSpec, worker: WorkerId, me: AttemptRef) -> String {
     match w {
@@ -1784,7 +1784,7 @@ pub fn workspace_key(w: &WorkspaceSpec, worker: WorkerId, me: AttemptRef) -> Str
     }
 }
 
-/// A writable workspace's key, `git:<repo>:writable:<lineage>` (§3.8): one
+/// A writable workspace's key, `git:<repo>:writable:<lineage>`: one
 /// writer at a time holds it, across attempts (`exec_attempts_writer`).
 /// None for any other workspace.
 pub fn writer_key(w: &WorkspaceSpec, run: RunId) -> Option<String> {
@@ -1794,7 +1794,7 @@ pub fn writer_key(w: &WorkspaceSpec, run: RunId) -> Option<String> {
     }
 }
 
-/// The worker that holds a writable lineage's workspace (§26.5): reads
+/// The worker that holds a writable lineage's workspace: reads
 /// `exec_lineages` when a row exists (`state = 'live'`), falling back to the
 /// last attempt on its key for rows created before M4.
 pub fn lineage_home(c: &rusqlite::Connection, key: &str) -> Result<Option<WorkerId>> {
@@ -1809,7 +1809,7 @@ pub fn lineage_home(c: &rusqlite::Connection, key: &str) -> Result<Option<Worker
     Ok(w.and_then(|w| WorkerId::parse(&w).ok()))
 }
 
-/// Scheduler row 11 fields for a writable lineage: `(home, exclude, parked_reason, moving)` (§18.3, r2-N4).
+/// Scheduler row 11 fields for a writable lineage: `(home, exclude, parked_reason, moving)`.
 pub(crate) type LineageDemandFields = (Option<WorkerId>, Option<WorkerId>, Option<ReasonCode>, bool);
 
 pub(crate) fn lineage_demand_fields(c: &rusqlite::Connection, key: Option<&str>) -> Result<LineageDemandFields> {
@@ -1822,7 +1822,7 @@ pub(crate) fn lineage_demand_fields(c: &rusqlite::Connection, key: Option<&str>)
             LineageState::Live => (row.worker_id, None, None, false),
             LineageState::Moving => (None, row.prev_worker, None, true),
             LineageState::Parked => (None, None, Some(row.reason.unwrap_or(ReasonCode::CheckpointIncomplete)), false),
-            // An ended lineage is never placed anywhere (r1-SF10).
+            // An ended lineage is never placed anywhere.
             LineageState::Ended => (None, None, Some(ReasonCode::DocketClosed), false),
         });
     }
@@ -1831,7 +1831,7 @@ pub(crate) fn lineage_demand_fields(c: &rusqlite::Connection, key: Option<&str>)
 
 /// Whether a Rex installation (`host_id`) is an enrolled worker's runtime:
 /// a live worker's, or a revoked one's while an attempt it ran hasn't
-/// ended (M2-B r1, S2), as the snapshot's `runtimes` reads it.
+/// ended, as the snapshot's `runtimes` reads it.
 fn enrolled_runtime(c: &rusqlite::Connection, instance: &str) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS (SELECT 1 FROM exec_runtimes r JOIN exec_workers w ON w.worker_id = r.worker_id WHERE r.instance = ?1
@@ -1841,7 +1841,7 @@ fn enrolled_runtime(c: &rusqlite::Connection, instance: &str) -> Result<bool> {
     )?)
 }
 
-/// Whether an attempt not Ended, or held (V8), holds the key.
+/// Whether an attempt not Ended, or held, holds the key.
 fn key_held(c: &rusqlite::Connection, key: &str) -> Result<bool> {
     Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM exec_attempts WHERE workspace_key = ?1 AND (phase <> 'ended' OR held = 1))", [key], |r| r.get(0))?)
 }
@@ -1854,7 +1854,7 @@ fn refused_by_a_constraint(e: &anyhow::Error) -> bool {
 
 /// After a commit of the plan, under the same lock: offers go out, basic
 /// creates queue, holds are kept, fairness keeps what committed, and the
-/// loop is woken once more if a recheck failed (M3r1-S2e).
+/// loop is woken once more if a recheck failed.
 fn after_commit(core: &mut Core, done: Committed, facts: &Facts) {
     let now = facts.clock.mono_ms();
     let mut offered = false;
@@ -1873,7 +1873,7 @@ fn after_commit(core: &mut Core, done: Committed, facts: &Facts) {
     for run in done.waited {
         core.runs.changed(run);
     }
-    // Fairness keeps only what committed (§18.6): a skipped recheck leaves
+    // Fairness keeps only what committed: a skipped recheck leaves
     // its flow's previous value, and the clock moves by what was placed.
     for (flow, at) in done.served {
         core.runs.fair.clock = core.runs.fair.clock.max(at);
@@ -1889,9 +1889,9 @@ fn after_commit(core: &mut Core, done: Committed, facts: &Facts) {
     }
 }
 
-/// §5.4 #2 for one run, now, under the hub lock: the same snapshot, plan
+/// Placing one run, now, under the hub lock: the same snapshot, plan
 /// and recheck as a pass, with only this run in the demand (the fast path
-/// at submit, §18.1). A run on a held docket waits for a pass.
+/// at submit). A run on a held docket waits for a pass.
 pub fn place(core: &mut Core, run: RunId) -> Result<()> {
     let f = facts(core);
     let (snap, demand) = snapshot_on(core.store.conn(), &f, &Settings::last())?;
@@ -1906,7 +1906,7 @@ pub fn place(core: &mut Core, run: RunId) -> Result<()> {
 }
 
 /// Drive what's placed: a reserved offer is prepared (A2, then Prepare).
-/// M1-B's admission issues the rest as their edges commit: Bind after
+/// Admission issues the rest as their edges commit: Bind after
 /// Prepared (A5), a second Bind after a definite NotCreated (A8a), the
 /// Activate once the wrapper registered (A10, from A7's `registered` or the
 /// `Bound` after it), Settle after the tracker's end (A19t). True when a
@@ -1924,7 +1924,7 @@ pub fn drive(core: &mut Core) -> Result<bool> {
         }
     };
     if prepared || activated || moved {
-        // Every waiting exchange looks again, each worker's (M2-A).
+        // Every waiting exchange looks again, each worker's.
         core.runs.outbox.notify_waiters();
     }
     Ok(prepared || activated || moved)
@@ -1982,8 +1982,7 @@ enum PrepareChoice {
 }
 
 /// Inspect worker capabilities, trust class, previous `RevisionUnavailable`
-/// failures, and `exec_lineages` to choose `Prepare.source` and `Prepare.checkpoint`
-/// (§26.4, §26.5 step 5, M4r1-S3, r2-N4).
+/// failures, and `exec_lineages` to choose `Prepare.source` and `Prepare.checkpoint`.
 fn prepare_choice(c: &rusqlite::Connection, run: &RunRow, me: AttemptRef, worker: WorkerId, spec: &RunSpec) -> Result<PrepareChoice> {
     use crate::execution::views::LineageState;
     use crate::execution::worker::{Capabilities, Grant, TrustClass};
@@ -2008,7 +2007,7 @@ fn prepare_choice(c: &rusqlite::Connection, run: &RunRow, me: AttemptRef, worker
         |r| r.get(0),
     )?;
 
-    // §26.5 step 5 (r2-N4): set `Prepare.checkpoint` ONLY while the lineage is `moving`.
+    // Set `Prepare.checkpoint` ONLY while the lineage is `moving`.
     let mut lineage_generation: Option<u32> = None;
     if *mode == IsolationMode::Writable {
         let name = lineage.clone().unwrap_or_else(|| run.run_id.hex());
@@ -2039,7 +2038,7 @@ fn prepare_choice(c: &rusqlite::Connection, run: &RunRow, me: AttemptRef, worker
     }
 
     // Build's checker and pre-reviewers run from the lineage's verified bundle
-    // (§26.2, §26.9) rather than fetching an unpushed head from LocalClone.
+    // rather than fetching an unpushed head from LocalClone.
     if !prev_rev_unavail
         && let Some(src_val) = run.policy().rest.get("source")
         && let Ok(src) = serde_json::from_value::<CodeSource>(src_val.clone())
@@ -2047,7 +2046,7 @@ fn prepare_choice(c: &rusqlite::Connection, run: &RunRow, me: AttemptRef, worker
         return Ok(PrepareChoice::Ready { source: Some(src), checkpoint: None, lineage_generation });
     }
 
-    // §26.4: owner worker with the repo gets LocalClone; otherwise a Bundle.
+    // The owner worker with the repo gets LocalClone; otherwise a Bundle.
     // Keep M3 compatibility when a worker has no caps stored yet or has the repo with owner trust.
     if (worker_has_repo || caps.is_none()) && trust == TrustClass::Owner && !prev_rev_unavail {
         return Ok(PrepareChoice::Ready { source: Some(CodeSource::LocalClone { repo: repo.clone() }), checkpoint: None, lineage_generation });
@@ -2124,7 +2123,7 @@ fn prepare(core: &mut Core) -> Result<bool> {
 
 /// Build uncached git bundles off the hub lock for `Reserved` attempts and queue
 /// their `Prepare` commands; when bundle creation fails, end the attempt via
-/// A3b (`control::bundles::fail_a3b`, §26.4, §27.1).
+/// A3b (`control::bundles::fail_a3b`).
 pub async fn prepare_bundles(shared: &Shared) -> Result<usize> {
     struct Job {
         me: AttemptRef,
@@ -2225,7 +2224,7 @@ pub async fn prepare_bundles(shared: &Shared) -> Result<usize> {
     Ok(prepared)
 }
 
-/// One pass of the loop (§18.1): withdraw and copy the facts under the
+/// One pass of the loop: withdraw and copy the facts under the
 /// lock; read the snapshot and plan off it; commit the plan and drive what's
 /// placed under it again. Returns the basic creates to run, and the dockets
 /// a run is held for.
@@ -2233,8 +2232,8 @@ pub(crate) fn pass(shared: &Shared) -> (Vec<AttemptRef>, BTreeSet<String>) {
     // The settings, read before step 1's lock.
     let settings = Settings::now();
     // 1. Withdraw what's stuck, then copy the facts. Nothing is planned
-    // until the embedded worker's link has registered on this boot (§18.7:
-    // no queue opens on a half-read budget); what's placed is still driven.
+    // until the embedded worker's link has registered on this boot (no
+    // queue opens on a half-read budget); what's placed is still driven.
     let (f, readers, ready) = {
         let mut core = shared.lock();
         let ready = core.runs.worker.is_none() || core.runs.linked;
@@ -2310,9 +2309,9 @@ where
 
 /// The dispatcher's loop, supervised in `serve`: a pass, then wait for a
 /// wake (a submit, an admitted edge, a requeue), a change on a docket a
-/// run is held for (its pen's return, S8 note: the hold lifts), or five
+/// run is held for (its pen's return: the hold lifts), or five
 /// seconds. `prepare_bundles` and `verify_pending` run in their own supervised
-/// background tasks woken by each pass (r1-SF6).
+/// background tasks woken by each pass.
 pub async fn run(shared: Shared) {
     settle_left(&shared);
     let (wake, mut events) = {
@@ -2388,9 +2387,9 @@ pub async fn run(shared: Shared) {
     }
 }
 
-// ---- until_bound (§7.1, S6) --------------------------------------------------------
+// ---- until_bound ------------------------------------------------------------------
 
-/// V11c: before the loop's first pass, the basic attempts the last boot
+/// Before the loop's first pass, the basic attempts the last boot
 /// left, once per process (the loop may be started again).
 pub(crate) fn settle_left(shared: &Shared) {
     let leftover = {
@@ -2409,7 +2408,7 @@ pub(crate) fn settle_left(shared: &Shared) {
     }
 }
 
-/// V11c: the current basic attempts in Starting, or in Stopping with no
+/// The current basic attempts in Starting, or in Stopping with no
 /// live binding: a create the last boot ran, or was about to.
 fn left_basic(c: &rusqlite::Connection) -> Result<Vec<AttemptRef>> {
     let mut st = c.prepare(
@@ -2474,7 +2473,7 @@ pub async fn until_bound(shared: &Shared, run: RunId, timeout: Duration) -> Boun
     }
 }
 
-/// M1-F's F4: an embedded attempt that runs, whose live binding has its
+/// An embedded attempt that runs, whose live binding has its
 /// block but no session, takes the session from the mirror once it shows
 /// that pane, under the lock `bound_now` reads under. That's a wrapper
 /// that registered, and an exec admitted, before the mirror read the pane,
@@ -2541,7 +2540,7 @@ pub fn bound_now(c: &rusqlite::Connection, run: RunId) -> Result<Option<Bound>> 
     })
 }
 
-// ---- cancel (N3, §7.3) -------------------------------------------------------------
+// ---- cancel -----------------------------------------------------------------------
 
 /// What a cancel does with the agent's pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2553,7 +2552,7 @@ pub enum Pane {
     Close,
 }
 
-/// A cancel, as the owner API's `cancel` command carries it (§9.2).
+/// A cancel, as the owner API's `cancel` command carries it.
 #[derive(Clone, Debug)]
 pub struct Cancel {
     pub expected_revision: Option<Revision>,
@@ -2588,8 +2587,7 @@ struct After {
     outbox: bool,
 }
 
-/// The owner API's (and a controller's) cancel of a run (§7.3's two rows,
-/// N3, §4.4): refused when the revision moved (`stale_revision`) or the
+/// The owner API's (and a controller's) cancel of a run: refused when the revision moved (`stale_revision`) or the
 /// run ended (`already_ended`); a run still queued ends at once (R2); a
 /// tracker-owned attempt that runs, with `Pane::Keep`, ends in this commit
 /// (A19t, `canceled`), with its interrupt after; anything else goes to
@@ -2597,14 +2595,14 @@ struct After {
 /// or for a basic or attached one the control plane closes its pane after
 /// the commit, and the tracker ends it. A second cancel of a stopping run
 /// is a no-op.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+#[allow(clippy::result_large_err)] // The API's own error body.
 pub fn cancel(shared: &Shared, by: &Submitter, run: RunId, req: Cancel) -> Result<RunState, ApiError> {
     cancel_locked(&mut shared.lock(), by, run, req)
 }
 
 /// The owner API's cancel command: (its 200's bytes, kept by its ID in the
 /// cancel's commit, and whether they're a replay).
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+#[allow(clippy::result_large_err)] // The API's own error body.
 pub fn cancel_command(shared: &Shared, by: &Submitter, run: RunId, req: Cancel) -> Result<(String, bool), ApiError> {
     let mut core = shared.lock();
     let (_, kept, after) = cancel_in(&mut core, by, run, &req)?;
@@ -2614,7 +2612,7 @@ pub fn cancel_command(shared: &Shared, by: &Submitter, run: RunId, req: Cancel) 
 
 /// `cancel`, under the hub lock the caller holds (the owner API's checks
 /// and the cancel in one hold). Its runtime calls still run off the lock.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5).
+#[allow(clippy::result_large_err)] // The API's own error body.
 pub fn cancel_locked(core: &mut Core, by: &Submitter, run: RunId, req: Cancel) -> Result<RunState, ApiError> {
     let (state, _, after) = cancel_in(core, by, run, &req)?;
     finish_cancel(core, run, after);
@@ -2628,7 +2626,7 @@ type Kept = Option<(String, bool)>;
 fn cancel_in(core: &mut Core, by: &Submitter, run: RunId, req: &Cancel) -> Result<(RunState, Kept, After), ApiError> {
     let signer = core.runs.worker.as_ref().map(|w| w.signer.clone());
     // A pane its cancel keeps: its pending turn goes on the record first, as
-    // before any release (M1-D2's `before_release`).
+    // before any release (the `before_release` fault point).
     if req.pane == Pane::Keep
         && let Some(block) = keeps(core.store.conn(), run)
         && let Err(e) = crate::agents::before_release(core, &block)
@@ -2754,7 +2752,7 @@ fn cancel_tx(
         }
         return Ok(());
     };
-    // V11: a run already canceled is a no-op, in every phase. V13a: it
+    // A run already canceled is a no-op, in every phase. It
     // issues the close again, in any live phase, when it says `close_pane`,
     // or `keep_pane` after a first that closed; the state doesn't change.
     if r.desired == Desired::Cancel || a.phase == AttemptPhase::Stopping {
@@ -2780,7 +2778,7 @@ fn cancel_tx(
     }
     let binding = cs::binding_of(c, a.attempt_ref())?;
     let pane = binding.as_ref().and_then(|b| Some((b.session.clone().unwrap_or_default(), b.block.clone()?)));
-    // N3: a tracker-owned attempt that runs, its pane kept: it ends in this
+    // A tracker-owned attempt that runs, its pane kept: it ends in this
     // commit (A19t, canceled), and its interrupt runs after.
     if req.pane == Pane::Keep
         && a.kind.tracker_owned()
@@ -2811,9 +2809,9 @@ fn cancel_tx(
         after.outbox = a.kind.dispatched();
         return Ok(());
     }
-    // P3: an attempt still Offered at a provider (no worker yet): validate A20
-    // (Owner/Controller cancel), release the offer (V16 in-place rewrite or fresh
-    // ReleaseOffer), and end via A3w (`canceled`), matching a host run canceled
+    // An attempt still Offered at a provider (no worker yet): validate A20
+    // (Owner/Controller cancel), release the offer (rewriting a pending command
+    // in place, or a fresh ReleaseOffer), and end via A3w (`canceled`), matching a host run canceled
     // while Offered without using `void` or violating exec_attempts' CHECK.
     if a.worker_id.is_none()
         && let Some(p) = a.provider_id
@@ -2855,7 +2853,7 @@ fn cancel_tx(
         after.ended_attempts.push(a.attempt_ref());
         return Ok(());
     }
-    // A20: Stopping. The cancel commits first (§4.4).
+    // A20: Stopping. The cancel commits first.
     let step = tr::step(&a.attempt(), &Event::Cancel, by.actor()).map_err(|e| {
         let mut api = api_error(ErrorCode::InvalidState, format!("{}.{} can't be canceled while it's {} ({:?}).", r.alias(), a.n, cs::word(&a.phase), e.reason));
         api.revision = Some(r.revision);
@@ -2863,7 +2861,7 @@ fn cancel_tx(
     })?;
     let mut want = r.clone();
     want.desired = Desired::Cancel;
-    // A20u keeps the attempt's phase (V11a): the run's `desired` is its
+    // A20u keeps the attempt's phase: the run's `desired` is its
     // change, written here (rev +1).
     if step.edge == Edge::A20u {
         want = cs::put_run(c, r, &want, &at)?;
@@ -2884,7 +2882,7 @@ fn cancel_tx(
         after.outbox = true;
     } else if let Some((session, block)) = pane {
         // A basic or attached run: the control plane closes the pane after
-        // the commit, and the tracker ends the attempt (N3).
+        // the commit, and the tracker ends the attempt.
         if req.pane == Pane::Close {
             after.close.push((session, block));
         } else {
@@ -2931,7 +2929,7 @@ fn finish_cancel(core: &mut Core, run: RunId, after: After) {
     });
 }
 
-/// A forced pen move (§7.4's last sentence): every attempt on `docket`
+/// A forced pen move: every attempt on `docket`
 /// that blocks it is canceled (A20), its pane closed, under the hub lock
 /// the move holds. The aliases canceled (`D-12/r2.1`), for its reply.
 /// `fleet::pen` calls it.
@@ -2962,7 +2960,7 @@ pub fn cancel_blocking(core: &mut Core, docket: &str) -> Result<Vec<String>> {
     Ok(done)
 }
 
-/// Before `docket` is shared (§6.4, N9; V11d): each live run on it whose
+/// Before `docket` is shared: each live run on it whose
 /// pane the tracker doesn't hold is canceled (R2 in the queue; A20, or A20u
 /// for a basic one in Unknown, its pane closed), on the docket's own record
 /// while it's still written here. Runs on tracked panes are the tracker's
@@ -3003,9 +3001,9 @@ pub fn cancel_for_share(core: &mut Core, docket: &str, to: &str) -> Result<Vec<S
     Ok(done)
 }
 
-// ---- finish & refresh (§26.2, §26.8, M4r1-S15) --------------------------------------
+// ---- finish & refresh ---------------------------------------------------------------
 
-/// Controller finish (§26.2, §27.3): close a run's pane after its required
+/// Controller finish: close a run's pane after its required
 /// results are admitted without setting `desired = cancel`. Records
 /// `exec_runs.finish_requested_at` and bumps revision; for a remote worker
 /// queues `Command::Finish` on the control lane; for the embedded worker closes
@@ -3099,7 +3097,7 @@ pub fn finish(shared: &Shared, _by: &Submitter, run: RunId) -> Result<RunState, 
     Ok(state)
 }
 
-/// Queue `Command::Refresh` for a live Git attempt (§26.8): fetches `head` into
+/// Queue `Command::Refresh` for a live Git attempt: fetches `head` into
 /// `git_ref` (typically `refs/wh/round-head`) without touching the working tree.
 pub async fn refresh(shared: &Shared, attempt: AttemptRef, head: crate::execution::ids::GitOid, git_ref: &str) -> Result<()> {
     use crate::execution::worker::{Capabilities, Grant, TrustClass};
@@ -3159,7 +3157,7 @@ pub fn pane_of(c: &rusqlite::Connection, a: AttemptRef) -> Result<Option<(String
 /// Whether the cancel a canceled attempt already had asked to close its
 /// pane: an embedded one's Cancel says so; a basic or attached attempt
 /// still live after a cancel had one that closed (a `keep_pane` one of a
-/// followed pane ends it in its own commit, N3).
+/// followed pane ends it in its own commit).
 fn closed_first(c: &rusqlite::Connection, a: &cs::AttemptRow) -> Result<bool> {
     if !a.kind.dispatched() {
         return Ok(true);
@@ -3181,12 +3179,12 @@ fn tracked(core: &Core, a: AttemptRef) -> Result<bool> {
     Ok(cs::binding_of(core.store.conn(), a)?.and_then(|b| b.block).is_some_and(|b| core.agents.by_block.contains_key(&b)))
 }
 
-/// How long a share waits for the runs it canceled to end (V11d): a basic
+/// How long a share waits for the runs it canceled to end: a basic
 /// create's wait, and a margin.
 pub const SHARE_WAIT: Duration = Duration::from_secs(45);
 
-/// V13d, before `docket` becomes a shared docket's alias (N9: a shared
-/// docket has no runs). It judges what's live, not what it canceled, under
+/// Before `docket` becomes a shared docket's alias (a shared docket
+/// has no runs). It judges what's live, not what it canceled, under
 /// the hub lock each time it looks:
 /// 1. **Look:** every live run on the docket not on a tracked pane.
 /// 2. **Cancel** those not yet at `desired = cancel` (R2; A20, or A20u).
@@ -3222,7 +3220,7 @@ pub async fn clear_for_share(shared: &Shared, docket: &str, wait: Duration) -> s
     }
 }
 
-/// V13d step 4, in the same lock hold that makes the alias: everything
+/// The share's step 4, in the same lock hold that makes the alias: everything
 /// rechecked (the pen, `shared_as`, the live runs). Only basic Unknown runs
 /// at `desired = cancel` left: they're marked lost (A28, `via: share`), and
 /// the alias can be made. Anything else live refuses, and nothing is
@@ -3305,9 +3303,9 @@ fn live_on(core: &Core, docket: &str) -> Result<Vec<(RunRow, Option<cs::AttemptR
     Ok(out)
 }
 
-/// V11d: a basic run left Unknown by a share's wait ends `lost` (A28, as the
+/// A basic run left Unknown by a share's wait ends `lost` (A28, as the
 /// owner's `mark_lost`), held until absence proof, `via: share`. Only a
-/// run at `desired = cancel` (V13d).
+/// run at `desired = cancel`.
 fn lost_for_share(core: &mut Core, r: &RunRow, a: &cs::AttemptRow) -> Result<()> {
     let me = a.attempt_ref();
     core.commit(&[Who::Hub, Who::Owner], |tx, s| {
@@ -3341,11 +3339,11 @@ fn keeps(c: &rusqlite::Connection, run: RunId) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests;
 
-// ---- the owner API's dispatcher (§9, M1-E's seam) ---------------------------------------
+// ---- the owner API's dispatcher ------------------------------------------------------
 
 /// `control::api::Dispatch` on this dispatcher: the owner API's submit,
 /// cancel and retry go through the same entry points as every other
-/// surface (§7.1).
+/// surface.
 pub struct Dispatcher;
 
 impl api::Dispatch for Dispatcher {

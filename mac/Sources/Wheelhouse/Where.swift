@@ -510,7 +510,7 @@ struct StartWords: View {
     }
 }
 
-// MARK: - M3 Placement picker & 300 ms debounced preview (§18.5, §18.10, §24.1–§24.2)
+// MARK: - M3 Placement picker & 300 ms debounced preview
 
 enum WorkspaceChoice: String, CaseIterable, Identifiable, Hashable, Sendable {
     case folder
@@ -763,7 +763,7 @@ extension PlacementTarget {
     }
 }
 
-/// Workspace + placement target + priority + 300 ms debounced placement preview (§24.1–§24.2).
+/// Workspace + placement target + priority + 300 ms debounced placement preview.
 struct PlacementPicker: View {
     @Binding var state: PlacementState
     let docket: String?

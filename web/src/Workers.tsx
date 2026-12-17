@@ -37,16 +37,15 @@ import { fetchV1, runBook, since, usePools, useWorkers } from "./book";
 import { attemptShort, kindWords, newCommandId, runHref, seenNote, slotsWords, workerRunsOn, workerSeen, workerTone, type WorkerView } from "./runs";
 import { useToast } from "./ui";
 
-// The workers runs go to (docs/fleet-v2.md §9.2, §10.3, §19.2–§19.4, §23.2,
-// §24.2): full WorkerView (pools, labels, slots, backend, link, attempts),
+// The workers runs go to: full WorkerView (pools, labels, slots, backend, link, attempts),
 // grant editing, key rotation by invite, drain, undrain, revoke, and invite
 // with pools and labels. Backed by RunBook's change feed with a 10 s detail
-// refresh for live capacity and link stats (§21.1).
+// refresh for live capacity and link stats.
 
 /** A worker's live attempts change with its runs: their `run` events, and the stream reopening. */
 const followRuns = (c: Change) => c.runs.size > 0 || c.changesSeq !== null;
 
-/** How often a detail view refreshes live capacity/link stats (§21.1). */
+/** How often a detail view refreshes live capacity/link stats. */
 const DETAIL_EVERY = 10_000;
 const ELSEWHERE_EVERY = 30_000;
 
@@ -125,7 +124,7 @@ export function WorkersSection({ initialWorker }: { initialWorker?: string }) {
   );
 }
 
-// ---- the invite (§10.3 step 1, §19.4 pools & labels) --------------------------
+// ---- the invite (pools & labels) --------------------------------
 
 function InviteFlow({
   step,
@@ -346,7 +345,7 @@ function WorkerRow({
 
 type DetailPanel = null | { kind: "action"; action: WorkerAction } | { kind: "grant" } | { kind: "rotate" };
 
-/** Full WorkerView (§23.2): pools, labels, slots, backend, link, attempts, plus grant, rotate, drain, undrain, revoke. */
+/** Full WorkerView: pools, labels, slots, backend, link, attempts, plus grant, rotate, drain, undrain, revoke. */
 function WorkerDetail({
   id,
   fallback,
@@ -540,7 +539,7 @@ function WorkerDetail({
   );
 }
 
-/** Edit a worker's grant: pools, labels, projects, roles, max slots (§19.2). */
+/** Edit a worker's grant: pools, labels, projects, roles, max slots. */
 function WorkerGrantForm({
   w: shown,
   hostPools,
@@ -660,7 +659,7 @@ function WorkerGrantForm({
   );
 }
 
-/** Issue a rotation invite (`rotate: true`) for a live worker (§19.4). Code shown once, never stored. */
+/** Issue a rotation invite (`rotate: true`) for a live worker. Code shown once, never stored. */
 function WorkerRotateFlow({ w, onBack, onDone }: { w: WorkerView; onBack: () => void; onDone: () => void }) {
   const toast = useToast();
   const [ttl, setTtl] = useState(TTLS[0].s);
@@ -821,7 +820,7 @@ function WorkerCommandForm({ w: shown, action, onBack, onDone }: { w: WorkerView
   );
 }
 
-// ---- the runs another control plane placed here (M2-B's `elsewhere`) ----------------
+// ---- the runs another control plane placed here (`elsewhere`) ----------------------
 
 function ElsewhereRuns() {
   const { data } = useData<{ elsewhere?: Elsewhere[] }>("/api/v1/runs?status=live&limit=1", followRuns, { every: ELSEWHERE_EVERY });

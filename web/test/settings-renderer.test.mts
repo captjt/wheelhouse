@@ -63,7 +63,7 @@ test("canRenderSchemaEntry covers every single one of the 22 registry Kinds", ()
     { kind: "secret" },
     { kind: "lua_file" },
     { kind: "saved_views" },
-    // Fleet v2's object settings (docs/fleet-v2.md §18.13), read-only for now.
+    // Fleet v2's object settings, read-only for now.
     { kind: "accounts" },
     { kind: "aging", keys: ["normal", "background"] },
     { kind: "admission", keys: ["submit_per_s", "submit_burst", "queued_max", "queued_per_project"] },

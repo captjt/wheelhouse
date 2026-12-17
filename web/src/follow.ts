@@ -6,8 +6,8 @@
 // `docket` {docket}, `turn` {docket, block}, `needs` {docket, block},
 // `build` {docket}, `review` {docket?}, `live` {dockets?} (some agent's live
 // state; at most every 300 ms), `message` {id, …}, `team`, `notify`
-// {docket?}, `run` {run, docket, revision} (a run's new revision,
-// docs/fleet-v2.md §9.2: only the views of runs read it again). `hello` is a
+// {docket?}, `run` {run, docket, revision} (a run's new revision:
+// only the views of runs read it again). `hello` is a
 // named event the stream starts with; the app sees the stream open instead.
 
 /** What changed over one burst of events. */
@@ -28,7 +28,7 @@ export type Change = {
   settingsChanged: Set<string>;
   /** Runs `run` events named, each with its docket and the newest revision said. Only reads of runs follow them. */
   runs: Map<string, { docket: string; revision: number }>;
-  /** Highest change-feed sequence from `{"type": "changes", "seq": N}` hints (§21.4). Only RunBook follows it. */
+  /** Highest change-feed sequence from `{"type": "changes", "seq": N}` hints. Only RunBook follows it. */
   changesSeq: number | null;
   /** When the burst's last event arrived (performance.now()): a read begun after it has it all already. */
   at: number;
@@ -139,7 +139,7 @@ export function addEvent(c: Change, data: string, now: number, peer = false): Ch
       break;
     }
     case "changes": {
-      // The change feed's hint (docs/fleet-v2.md §21.4): RunBook follows it.
+      // The change feed's hint: RunBook follows it.
       if (peer) break;
       const seq = typeof ev.seq === "number" ? ev.seq : 0;
       c.changesSeq = c.changesSeq === null ? seq : Math.max(c.changesSeq, seq);

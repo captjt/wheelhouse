@@ -222,8 +222,11 @@ pub async fn pr_view(repo: &str, pr: i64, fields: &str) -> Result<Value> {
 
 /// The PR's diff. When GitHub refuses it as too large, one rebuilt from the
 /// PR's files instead (`diff_from_files`); any other failure is an error.
+/// Escape sequences are allowed: gh 2.107 refuses a diff holding raw ESC
+/// bytes (test vectors, say) without the flag, and the diff is read here,
+/// never printed to a terminal.
 pub async fn pr_diff(repo: &str, pr: i64) -> Result<String> {
-    match gh(&["pr", "diff", &pr.to_string(), "-R", repo], None).await {
+    match gh(&["pr", "diff", &pr.to_string(), "-R", repo, "--allow-escape-sequences"], None).await {
         Err(e) if diff_too_large(&e) => {
             let path = format!("repos/{repo}/pulls/{pr}/files?per_page=100");
             let out = gh(&["api", "--paginate", &path], None).await.with_context(|| format!("GitHub's diff of #{pr} is too large to show, and its files can't be read"))?;

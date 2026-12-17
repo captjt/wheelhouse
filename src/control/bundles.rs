@@ -1,4 +1,4 @@
-//! Code bundles for M4 workspaces (docs/fleet-v2.md §26.4, §27.1 A3b).
+//! Code bundles for M4 workspaces, and A3b when one can't be made.
 //!
 //! When a worker has no local clone for a repo, has `TrustClass::Sandbox`,
 //! is restoring a `moving` lineage, or lacked a thin bundle's prerequisite,
@@ -94,7 +94,7 @@ pub(crate) fn run_git(git: &Path, env: &[(String, String)], dir: &Path, args: &[
 }
 
 /// Run a git command in `dir` with a hard wall-clock `timeout`, killing and
-/// reaping the child process if it stalls (r2-SF2).
+/// reaping the child process if it stalls.
 pub(crate) fn run_git_timeout(git: &Path, env: &[(String, String)], dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
     let mut cmd = git_command(git, env, dir, args);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -151,7 +151,7 @@ fn git_command(git: &Path, env: &[(String, String)], dir: &Path, args: &[&str]) 
     cmd
 }
 
-/// Meta cache key for a bundle `(repo, base, head, full)` (§26.4).
+/// Meta cache key for a bundle `(repo, base, head, full)`.
 pub fn cache_key(repo: &str, base: Option<&GitOid>, head: &GitOid, full: bool) -> String {
     let base_part = if full { "full" } else { base.map_or("full", GitOid::as_str) };
     format!("exec.bundle:{repo}:{base_part}:{head}:{}", if full { "full" } else { "thin" })
@@ -172,7 +172,7 @@ pub type CutBundle = (Vec<u8>, BTreeMap<String, GitOid>, Option<GitOid>);
 
 /// Cut a git bundle (full or thin) from `clone` into bytes using a private
 /// `refs/wh/cut/*` ref (cleaned up on return) so shared owner branches under
-/// `refs/heads/*` are never moved (§26.4, r1-Nit).
+/// `refs/heads/*` are never moved.
 pub fn cut_bundle(clone: &Path, git: &Path, env: &[(String, String)], base: Option<&GitOid>, head: &GitOid, full: bool, _ref_name: &str) -> Result<CutBundle> {
     let lock = clone_lock(clone);
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -265,7 +265,7 @@ pub fn cached(c: &rusqlite::Connection, repo: &str, base: Option<&GitOid>, head:
 }
 
 /// Make (or reuse cached) a bundle from the control plane's clone off the hub
-/// lock, store it in `blobs` under bare hex, and return `CodeSource::Bundle` (§26.4).
+/// lock, store it in `blobs` under bare hex, and return `CodeSource::Bundle`.
 pub async fn make(shared: &Shared, repo: &str, base: Option<&GitOid>, head: &GitOid, full: bool) -> Result<CodeSource> {
     let settings = current_settings();
     make_with(shared, &settings, repo, base, head, full, "refs/wh/head").await
@@ -304,7 +304,7 @@ pub async fn make_with(shared: &Shared, settings: &Settings, repo: &str, base: O
     Ok(src)
 }
 
-/// A3b (§27.1): bundle creation failed before `Prepare` was sent.
+/// A3b: bundle creation failed before `Prepare` was sent.
 /// Ends the `Offered` or `Reserved` attempt `not_started` with `bundle_failed`,
 /// releases allocations, queues `ReleaseOffer` to its worker, and requeues the
 /// run (R4, counted). No record entry is written when requeued.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fleet v2's runs, end to end (docs/fleet-v2.md §14.2, M1-F): a scratch hub
+# Fleet v2's runs, end to end: a scratch hub
 # on stand-ins (scripts/runs-lib.sh), driven through its owner API and the
 # `wh` CLI. Each step names what it proves.
 #
@@ -10,7 +10,7 @@
 # - A stall (a second hub, its create's outcome never learned): quarantined
 #   by the sweep and shown in `wh attention`; `wh run mark-lost`, then
 #   `wh run retry`, which runs.
-# - T04 (last, on a hub of its own): 100 identical submits at once make one
+# - One run per request (last, on a hub of its own): 100 identical submits at once make one
 #   run; 100 different submits on 100 dockets make one run each, with no row
 #   lost or doubled.
 # The pen refused while a run starts is the fleet suite's (p6, two Macs),
@@ -67,11 +67,11 @@ STALL=$(awk '{print $1; exit}' "$t/stall-start")
 stall_cleanup() { [ -f "$b/pid" ] && hub_cleanup "$b"; }
 trap 'stall_cleanup; [ -f "$t/t04/pid" ] && hub_cleanup "$t/t04"; cleanup' EXIT
 
-# A run request (§3.2) for a folder on this Mac, on a docket or a new one.
+# A run request for a folder on this Mac, on a docket or a new one.
 run_request() { # request-id [docket]
   jq -nc --arg r "$1" --arg dk "${2:-}" --arg path "$d/home/code/api" '{v: 1, request_id: $r, spec: {v: 1,
     target: (if $dk == "" then {kind: "new_docket"} else {kind: "docket", docket: $dk} end),
-    role: {kind: "agent"}, agent: {app: "claude-code"}, prompt: {text: "T04"},
+    role: {kind: "agent"}, agent: {app: "claude-code"}, prompt: {text: "one run per request"},
     workspace: {kind: "folder", path: $path}, placement: {mode: "auto"}}}'
 }
 # Submit it, keeping the status, the headers and the body under $2.
@@ -89,7 +89,7 @@ claude_in() { jq -e --arg b "$1" '[.sessions[].windows[].blocks[] | select(.bloc
 block_of() { db "$d" "SELECT b.block FROM exec_bindings b JOIN exec_runs r ON r.run_id = b.run_id WHERE r.docket = '$1' ORDER BY b.created_at DESC LIMIT 1"; }
 
 step "wh start goes through the dispatcher and the real wrapper to one claim"
-# The feed's hint (§21.4) on /api/events, for the check after this start.
+# The feed's hint on /api/events, for the check after this start.
 curl -sN -H 'accept: text/event-stream' "$(hub_base "$d")/api/events" >"$t/events1" 2>/dev/null &
 sse=$!
 sleep 0.5
@@ -149,9 +149,9 @@ claude_in "$B2" || fail "$B2 closed, or its agent gone, though the pane was kept
 [ "$(count_kind "$d" "$D2" release)" = 1 ] && [ "$(count_run "$d" "$D2" ended)" = 1 ] || fail "$D2: releases $(count_kind "$d" "$D2" release), run ended $(count_run "$d" "$D2" ended)"
 ok "$R2 ended canceled in its own commit; $B2 still runs its agent; one release, one run ended"
 
-# R3-4: a close-cancel right after a keep-pane cancel (before the mirror has
+# A close-cancel right after a keep-pane cancel (before the mirror has
 # seen the new pane) still ends its run once its absence passes the grace.
-step "a close-cancel right after a keep-pane cancel ends its run (R3-4)"
+step "a close-cancel right after a keep-pane cancel ends its run"
 as_hub "$d" "$wh" start -C "$d/home/code/api" "After the keep" >"$t/start-r34" 2>&1 || fail "wh start: $(cat "$t/start-r34")"
 D4=$(db "$d" "SELECT docket FROM exec_runs ORDER BY created_at DESC LIMIT 1")
 B4=$(block_of "$D4")
@@ -208,18 +208,18 @@ as_hub "$b" "$wh" run show "$STALL" >"$t/show-stall" 2>&1 || true
 grep -q "$STALL.2  running" "$t/show-stall" || fail "wh run show: $(cat "$t/show-stall")"
 ok "$STALL ended lost on your word; retried, attempt 2 runs, with one claim"
 
-# ---- T04 ------------------------------------------------------------------------------
+# ---- One run per request ----------------------------------------------------------------
 
-# T04 last, on a fresh hub of its own: its 101 runs never start, and their
+# Last, on a fresh hub of its own: its 101 runs never start, and their
 # panes all close together at the register deadline (120 s), which would
 # crowd the other steps' hub.
 hub_cleanup "$d"
 d=$t/t04
 hub_setup "$d" $((port + 2))
-hub_serve "$d" "$wh" || fail "T04's hub didn't start: $(tail -5 "$d/hub.log")"
-hub_linked "$d" || fail "T04's worker didn't register"
+hub_serve "$d" "$wh" || fail "the last hub didn't start: $(tail -5 "$d/hub.log")"
+hub_linked "$d" || fail "the last hub's worker didn't register"
 
-step "T04: 100 identical submits at once make one run"
+step "100 identical submits at once make one run"
 # The panes these runs open stay empty: nothing runs in them, and nothing
 # is left running after the suite.
 world "$d" '.exec_argv = false | .play_wrapper = false'
@@ -247,9 +247,9 @@ D0=$(db "$d" "SELECT docket FROM exec_runs")
 [ "$(db "$d" "SELECT count(*) FROM dockets")" = 1 ] || fail "dockets made: $(db "$d" "SELECT count(*) FROM dockets")"
 ok "100 accepted (202), one run ($runs_named on $D0), one first answer and 99 replays, one request, attempt and docket, one run requested"
 
-step "T04: 100 different submits on 100 dockets make one run each, with no row lost or doubled"
+step "100 different submits on 100 dockets make one run each, with no row lost or doubled"
 for i in $(seq 100); do
-  hapi "$d" /api/dockets -X POST -d "{\"title\": \"T04 $i\"}" | jq -r .docket >>"$t/dockets"
+  hapi "$d" /api/dockets -X POST -d "{\"title\": \"submit $i\"}" | jq -r .docket >>"$t/dockets"
 done
 [ "$(sort -u "$t/dockets" | wc -l | tr -d ' ')" = 100 ] || fail "100 dockets: $(sort -u "$t/dockets" | wc -l)"
 i=0

@@ -1,7 +1,6 @@
-//! Round 3's regression tests on the control plane
-//! (spec/review-m2-a-r2.md): each fails at `57e0240`. Several are the
-//! verifier's probes (spec/m2a-r2-verify-probes.patch), asserting the
-//! fixed behavior.
+//! Round 3's regression tests on the control plane: each fails at
+//! `57e0240`. Several are the verifier's probes, asserting the fixed
+//! behavior.
 
 use super::tests::*;
 use super::*;
@@ -18,7 +17,7 @@ fn control_key_id(shared: &Shared) -> String {
 }
 
 /// Whether `h`'s `x-wh-control-sig` is the control key's over this
-/// refusal of the request signed `request_sig` (V14e).
+/// refusal of the request signed `request_sig`.
 fn refusal_signed(shared: &Shared, c: &Caller, h: &HeaderMap, status: StatusCode, body: &[u8], request_sig: &str, enrollment: u32) -> bool {
     let Some(sig) = h.get("x-wh-control-sig").and_then(|v| v.to_str().ok()) else { return false };
     let lines = wire::refusal_lines(c.control, &c.worker.hex(), enrollment, status.as_u16(), body, request_sig.as_bytes());
@@ -29,7 +28,7 @@ fn sig_of(req: &axum::http::Request<Body>) -> String {
     req.headers().get("x-wh-sig").unwrap().to_str().unwrap().to_string()
 }
 
-/// V14e: a refusal is signed by the control key, bound to the request it
+/// A refusal is signed by the control key, bound to the request it
 /// answers: it checks for that request's signature, and for no other.
 #[tokio::test]
 async fn r3_v14e_a_refusal_is_signed_and_bound_to_its_request() {
@@ -56,9 +55,8 @@ async fn r3_v14e_a_refusal_is_signed_and_bound_to_its_request() {
     assert!(refusal_signed(&shared, &c2, &h, status, &bytes, &mine, 1));
 }
 
-/// V14f (the verifier's probe `r2v_revoke_on_a_waiting_exchange`): the
-/// waiting exchange of a revoked session answers 200, signed, with the
-/// Revoke; the next request gets the signed final 401.
+/// The waiting exchange of a revoked session answers 200, signed,
+/// with the Revoke; the next request gets the signed final 401.
 #[tokio::test]
 async fn r3_v14f_a_revoke_answers_the_waiting_exchange_with_its_command() {
     let shared = hub();
@@ -105,9 +103,8 @@ fn unsigned_slow_put(shared: &Shared, w: WorkerId) -> tokio::task::JoinHandle<St
     })
 }
 
-/// V14g (the verifier's probe `r2v_upload_slots_taken_before_auth`): an
-/// unsigned upload naming a worker takes none of its slots, nor the
-/// control plane's: a signed one goes through while they hang.
+/// An unsigned upload naming a worker takes none of its slots, nor
+/// the control plane's: a signed one goes through while they hang.
 #[tokio::test]
 async fn r3_v14g_an_unsigned_upload_takes_no_slot() {
     let shared = hub();
@@ -133,7 +130,7 @@ async fn r3_v14g_an_unsigned_upload_takes_no_slot() {
     }
 }
 
-/// V14g: the signature is checked from the headers, before the body: a
+/// The signature is checked from the headers, before the body: a
 /// known worker's request with a bad signature is refused with its body
 /// unread.
 #[tokio::test]
@@ -161,7 +158,7 @@ async fn r3_v14g_a_bad_signature_is_refused_before_its_body() {
     assert!(read.load(Ordering::SeqCst) <= 1 << 20, "{} bytes of its body read", read.load(Ordering::SeqCst));
 }
 
-/// V14g: a body that isn't the one its `x-wh-content-sha256` names is 400,
+/// A body that isn't the one its `x-wh-content-sha256` names is 400,
 /// and its request is remembered as seen: sent again, it's refused.
 #[tokio::test]
 async fn r3_v14g_a_body_that_isnt_its_hash_is_400_and_seen() {
@@ -179,9 +176,8 @@ async fn r3_v14g_a_body_that_isnt_its_hash_is_400_and_seen() {
     assert!(String::from_utf8_lossy(&bytes).contains("sent before"));
 }
 
-/// N6 (the verifier's probe `r2v_rate_limited_still_writes_fleet_seen`):
-/// a request over its worker's rate is refused before `fleet_seen` is
-/// written: a 429 costs no database write.
+/// A request over its worker's rate is refused before `fleet_seen`
+/// is written: a 429 costs no database write.
 #[tokio::test]
 async fn r3_n6_a_429_writes_nothing() {
     let shared = hub();
@@ -207,7 +203,7 @@ async fn r3_n6_a_429_writes_nothing() {
     assert_eq!(count() - before, ok, "{ok} taken, {slow} slowed");
 }
 
-/// N1: an event the control plane drops (on an attempt its sender doesn't
+/// An event the control plane drops (on an attempt its sender doesn't
 /// hold) has its place acknowledged, and nothing else of it is kept.
 #[tokio::test]
 async fn r3_n1_a_dropped_events_place_is_acknowledged() {
@@ -256,7 +252,7 @@ fn binding(a: &cs::AttemptRow, block: &str) -> cs::BindingRow {
     }
 }
 
-/// N9: a remote pane's absence, as its worker shows it. A row its control
+/// A remote pane's absence, as its worker shows it. A row its control
 /// plane kept with no bytes (a refusal's) never hides the worker's `Ended`
 /// before it; a delta inventory is never proof, only a full one.
 #[tokio::test]

@@ -1,5 +1,5 @@
 {
-  "about": "M4: checks run where the checkout is, reported until the control plane repeats them (§26.7), round 2. mbp holds build:D-40 (generation 1) and reports both checks passing, run in a scratch worktree at the head; the hub writes check-report entries (said); passed_at still says they haven't run; the control plane repeats them from the bundle and writes check entries (witnessed); now passed_at holds.",
+  "about": "M4: checks run where the checkout is, reported until the control plane repeats them. mbp holds build:D-40 (generation 1) and reports both checks passing, run in a scratch worktree at the head; the hub writes check-report entries (said); passed_at still says they haven't run; the control plane repeats them from the bundle and writes check entries (witnessed); now passed_at holds.",
   "command": {
     "cmd_seq": 31,
     "lane": "run",
@@ -28,7 +28,7 @@
       }
     }
   },
-  "where": "a scratch worktree at the head (git worktree add --detach), removed after: never the lineage's own worktree (M4r1-S14)",
+  "where": "a scratch worktree at the head (git worktree add --detach), removed after: never the lineage's own worktree",
   "outputs": [
     {
       "digest": "sha256:5d8eb7fa9aaaad703c47ff874f31c1f362721b83011a53057a33547fdd867403",
@@ -95,7 +95,7 @@
   },
   "repeat": {
     "where": "<WH_STATE>/checks/D-40, a worktree of the Studio's own clone at the bundle's tip",
-    "runner": "checks::walled, as Build's checks run today (M4r1-S14)",
+    "runner": "checks::walled, as Build's checks run today",
     "check_entries": [
       {
         "kind": "check",

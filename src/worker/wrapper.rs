@@ -1,17 +1,17 @@
-//! The wrapper (docs/fleet-v2.md §8.3): `wh __activate --correlation <hex>
+//! The wrapper: `wh __activate --correlation <hex>
 //! --socket <path>`, what a new pane runs instead of its agent. Its argv
 //! holds no task and no secret. It skips `wh`'s startup work (no settings,
 //! no hub contact but the socket): `main.rs` hands it the arguments before
 //! anything else runs.
 //!
-//! 1. It announces itself with an OSC 7501 record (B5): id `wh`, app `wh`,
+//! 1. It announces itself with an OSC 7501 record: id `wh`, app `wh`,
 //!    state `working`, its correlation as the title.
 //! 2. It registers its pane (`REX_BLOCK`) and pid, retrying while the
 //!    socket is down.
 //! 3. It polls `activate` for its `Launch`, 120 s in all, then exits 75.
 //! 4. It applies the Launch's environment and folder, reports `exec`, and
-//!    only on a 200 clears its record (N4) and execs the agent. A transport
-//!    failure or a 5xx sends it back to `activate` for the same Launch (N1).
+//!    only on a 200 clears its record and execs the agent. A transport
+//!    failure or a 5xx sends it back to `activate` for the same Launch.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -33,19 +33,19 @@ pub const EXIT_TIMEOUT: i32 = 75;
 pub const EXIT_EXEC: i32 = 127;
 pub const EXIT_USAGE: i32 = 64;
 
-/// The whole budget: registering, then waiting for activation (§10.8).
+/// The whole budget: registering, then waiting for activation.
 const BUDGET: Duration = Duration::from_secs(120);
 /// One `activate` poll: the endpoint holds it up to 25 s.
 const POLL: Duration = Duration::from_secs(30);
 
-/// The OSC 7501 report the wrapper makes (§8.3 step 2): ESC ] 7501 ;
+/// The OSC 7501 report the wrapper makes: ESC ] 7501 ;
 /// pairs ESC \. `title` and `msg` are base64 of UTF-8 text, as the Program
 /// Status Protocol says; the rest is plain.
 pub fn report(correlation: &str) -> String {
     format!("\x1b]7501;state=working:id=wh:app=wh:title={}:msg={}\x1b\\", B64.encode(correlation), B64.encode(MESSAGE))
 }
 
-/// The report that clears it (N4): `state=clear` for its id alone.
+/// The report that clears it: `state=clear` for its id alone.
 pub const CLEAR: &str = "\x1b]7501;state=clear:id=wh\x1b\\";
 
 pub const MESSAGE: &str = "Waiting for Wheelhouse to start this agent";
@@ -53,7 +53,7 @@ pub const MESSAGE: &str = "Waiting for Wheelhouse to start this agent";
 /// `wh __activate …`, when `main` sees it first: its exit status.
 pub fn run_if_asked() -> Option<i32> {
     // Never `std::env::args`: it panics on a word that isn't UTF-8, and
-    // this runs first for every `wh` command (C9).
+    // this runs first for every `wh` command.
     asked(std::env::args_os().skip(1)).map(|rest| run(&rest))
 }
 
@@ -109,7 +109,7 @@ pub fn run(args: &[String]) -> i32 {
     say(MESSAGE);
     let started = Instant::now();
     let left = || BUDGET.saturating_sub(started.elapsed());
-    // Each call waits no longer than the budget has left (C11): a last poll
+    // Each call waits no longer than the budget has left: a last poll
     // that starts with a second left gives up with it, not 30 s later.
     let within = |most: Duration| bounded(most, left());
     let body = json!({ "correlation": a.correlation, "block": block, "pid": std::process::id() });
@@ -166,7 +166,7 @@ pub fn run(args: &[String]) -> i32 {
         match post(&a.socket, super::local::EXEC, &json!({ "correlation": a.correlation, "ok": true }), Duration::from_secs(60)) {
             Ok((200, _)) => {}
             Ok((status, v)) if (400..500).contains(&status) => return nothing(&v),
-            // A failed admission: back to activate for the same Launch (N1).
+            // A failed admission: back to activate for the same Launch.
             _ => {
                 if left().is_zero() {
                     return timeout();
@@ -177,7 +177,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         emit(CLEAR);
         let why = exec(&launch);
-        // Only here when the exec failed: say so, and to the worker (N10).
+        // Only here when the exec failed: say so, and to the worker.
         let _ = post(&a.socket, super::local::EXEC, &json!({ "correlation": a.correlation, "ok": false, "why": why }), Duration::from_secs(10));
         eprintln!("{why}");
         return EXIT_EXEC;
@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(CLEAR, "\x1b]7501;state=clear:id=wh\x1b\\");
     }
 
-    /// C11: a call never waits past what the budget has left.
+    /// A call never waits past what the budget has left.
     #[test]
     fn a_call_waits_no_longer_than_the_budget_left() {
         let s = Duration::from_secs;
@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(bounded(s(30), Duration::ZERO), None, "spent: no more calls");
     }
 
-    /// C9: only `__activate` first; a word that isn't UTF-8 is never a panic.
+    /// Only `__activate` first; a word that isn't UTF-8 is never a panic.
     #[test]
     fn it_runs_only_when_asked_and_reads_any_word() {
         use std::os::unix::ffi::OsStringExt;

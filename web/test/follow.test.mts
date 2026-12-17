@@ -239,7 +239,7 @@ test("the whole state, or a delta over nothing it can place, isn't folded", () =
   assert.equal(cursorOf({ cursor: "" }), null);
 });
 
-// The owner API's `run` event (docs/fleet-v2.md §9.2): only the views of
+// The owner API's `run` event: only the views of
 // runs read again for it (src/runs.ts).
 const RUN = "7c1e5a0b9d2f4e6a8b3c1d0e9f8a7b6c";
 

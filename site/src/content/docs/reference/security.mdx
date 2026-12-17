@@ -179,9 +179,53 @@ on it, so you can see who joined and when. Review's and Build's dockets refuse j
 protocol's. A message from another agent carries no more authority than any
 other text, and the agents' instructions say so.
 
-### Two Macs
+### An agent can't act as you
 
-[Paired Macs](/fleet/overview/) <Experimental of="fleet" tag /> trust each other only as far as you set:
+The hub asks the system which process is calling, on its socket and on its
+local and tailnet listeners, and a process running under one of this Mac's
+agent panes is an agent, whatever it says. An agent is refused when it tries
+to:
+
+- answer a permission prompt ("An agent can't answer a permission prompt;
+  you do.");
+- change Settings, in any section;
+- authorize, deny or settle a GitHub write, move a Build's working copy,
+  change pools, invite, grant, drain or revoke a worker, or type into another
+  Mac's agent;
+- stop the hub, change Setup, push subscriptions or a team, pair or unpair a
+  Mac, or enroll this Mac's worker or take it out;
+- reply to a message addressed to you, or decide for you in the composer.
+
+What it writes (notes, messages, memory, the intent) is always under its own
+pane's name, never yours. Its own work stays open to it: cancelling its own
+run, starting or discarding a Build, picking up a PR for review.
+
+### A fleet
+
+In a [fleet](/fleet/overview/) <Experimental of="fleet" tag />, the Studio
+decides and the workers run:
+
+- **A worker enrolls with a code you carry.** It's good once, for 15 minutes
+  unless you say otherwise, and never goes on a command line or in a log. The
+  Studio keeps only its hash. The worker checks the Studio's key against the
+  fingerprint the invite shows, and pins it.
+- **Every request is signed**, by the worker's key one way and the Studio's
+  the other. A revoked worker's key stops working at once.
+- **Only the Studio writes to GitHub**, with its own `gh` login. Workers
+  never get GitHub credentials, and agents on them have the tokens taken out
+  of their environment. Every write is kept before it's sent, and goes out
+  once.
+- **A run's agent reaches only its own docket.** Its `wh` goes through its
+  worker, with a token for that run alone. It can't approve, change
+  Settings, or start or cancel other runs, and what it reports (its checks,
+  what it did) is marked said, not witnessed.
+- **A worker's checks don't open a gate.** The Studio runs them again itself.
+
+See [How it stays correct](/fleet/correct/).
+
+### Paired hubs
+
+[Paired hubs](/fleet/pair/) <Experimental of="fleet" tag /> trust each other only as far as you set:
 
 - **Every entry is signed** and checked against the fleet log's keys before
   the other Mac keeps it. Each docket has one writer, the Mac holding its
@@ -208,11 +252,15 @@ reviews. Running as you, an agent can:
 - read your files, including `~/.config/gh` and Keychain items the `security`
   tool can read without asking;
 - undo the environment the wall sets up, and push with your credentials;
-- call the hub on 127.0.0.1 or its socket, the way the app and `wh` do. A
-  caller that doesn't say which pane it's in counts as you, so it can approve
-  prompts, post reviews or start agents. It can change Settings too: a gate to
-  Auto, a repo's checks, a guide or brief. Settings refuses what reaches
-  outside the wall: agents' programs and args, any extra argument to an agent
+- call the hub on 127.0.0.1 or its socket, the way the app and `wh` do. The
+  hub refuses a process under an agent's pane on what's
+  [yours to do](#an-agent-cant-act-as-you). A process it can't trace to a
+  pane counts as you, so it can approve prompts, post reviews or change
+  Settings: a background job an agent left running, for example, or one in a
+  fresh pane it opened with `rex`. If the hub can't look up the caller on its
+  local listeners, it lets the call through, and logs that once, so the app
+  is never locked out. Herdr's agents aren't traced. Settings refuses what
+  reaches outside the wall, whoever asks: agents' programs and args, any extra argument to an agent
   other than a model (`--model X` or `-m X`), `PATH`, `caches`, `extra_caches`,
   `wall.mcp`, Lua functions, and writing or restoring `review.lua` or
   `build.lua` over the API. Nothing sent to the API is run by LuaJIT. The one
@@ -225,6 +273,11 @@ reviews. Running as you, an agent can:
 A Mac you name in `fleet.answer` can do to your agents what you can from
 this Mac's app: approve, deny, and type to them. Who pressed is that Mac's
 word. Name only a Mac you'd let sit at this one.
+
+The same goes for a fleet's workers: anything on your tailnet signed in as
+you counts as you on the Studio. Enroll only your own Macs. A worker runs
+the agents the Studio gives it, as you, with your files: an agent on it can
+do there what an agent can do on any Mac.
 
 Two narrow gaps remain in what the hub itself does:
 

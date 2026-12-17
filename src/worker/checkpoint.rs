@@ -1,15 +1,14 @@
-//! Worker-side checkpoint cutting, packing, restoration and recovery
-//! (docs/fleet-v2.md §26.5, §29.4, r2-N7).
+//! Worker-side checkpoint cutting, packing, restoration and recovery.
 //!
 //! - [`pack`] delegates to `execution::workspace::pack_ustar` so checkpoint
 //!   tars match `m4/checkpoint.json` byte for byte.
 //! - [`scan_worktree`] diffs a writable worktree against `tip`, filters
 //!   dirty paths through `ustar_split`, records exclusions (`ignored`,
 //!   `oversized`, `symlink_outside`, `lfs`, `submodule`), and computes
-//!   §26.5's `tree_digest` over every file a restore produces.
+//!   the `tree_digest` over every file a restore produces.
 //! - [`cut`] cuts the thin bundle (`base..HEAD`), packs the tar, uploads all
 //!   three blobs, hits kill point `checkpoint.cut`, and journals
-//!   `CheckpointReady` (gated by `checkpoints.v1`, V19).
+//!   `CheckpointReady` (gated by `checkpoints.v1`).
 //! - [`apply_and_verify`] applies a checkpoint's tar, deletions and
 //!   exclusions to a clean worktree at `tip` and verifies the recomputed
 //!   tree digest matches `cp.tree`.
@@ -28,7 +27,7 @@ use crate::execution::ids::{AttemptRef, ControlId, Digest, GitOid};
 use crate::execution::wire::{EventBody, Lane, Stream};
 use crate::execution::workspace::{CHECKPOINT_VERSION, Checkpoint, ExcludeWhy, Excluded, FileChange, ReturnBundle, pack_ustar, tree_digest, ustar_split};
 
-/// Maximum size of a single dirty file carried in a checkpoint tar (§26.5): 25 MiB.
+/// Maximum size of a single dirty file carried in a checkpoint tar: 25 MiB.
 pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 
 /// `wj_meta` key prefix for pending checkpoint cuts that survive `checkpoint.cut` crashes.
@@ -36,8 +35,8 @@ pub const PENDING_PREFIX: &str = "cp.pending.";
 
 const QUIET: [&str; 4] = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
 
-/// Pack `(path, mode, bytes)` entries into §26.5's reproducible POSIX ustar
-/// tar (r2-N7). Reproduces `m4/checkpoint.json`'s tar byte for byte.
+/// Pack `(path, mode, bytes)` entries into a reproducible POSIX ustar
+/// tar. Reproduces `m4/checkpoint.json`'s tar byte for byte.
 pub fn pack<'a>(entries: impl IntoIterator<Item = (&'a str, u32, &'a [u8])>) -> Result<Vec<u8>> {
     pack_ustar(entries).map_err(|e| anyhow!("{e}"))
 }
@@ -135,7 +134,7 @@ fn map_apply_fs_err(err: SafeFsError) -> Refusal {
 
 /// Walk `worktree` via `safe_fs` (skipping only top-level `.git`; `.tmp/inputs`
 /// is checked) and refuse any symlink whose real-filesystem resolution leaves
-/// `worktree`, touches `.git`, or has `..` after a missing component (r4-B1-r3).
+/// `worktree`, touches `.git`, or has `..` after a missing component.
 pub fn verify_worktree_symlinks(worktree: &Path) -> std::result::Result<(), Refusal> {
     let root = safe_fs::Root::open(worktree).map_err(map_apply_fs_err)?;
     root.verify_all_symlinks().map_err(map_apply_fs_err)
@@ -179,13 +178,13 @@ pub struct Scanned {
 }
 
 /// Scan `worktree` against `tip` via `safe_fs`: compute `dirty`, `excluded`,
-/// tar inputs, and §26.5's `tree_digest` over every file a restore produces.
+/// tar inputs, and the `tree_digest` over every file a restore produces.
 ///
 /// Every file read goes through [`safe_fs::Root::read_scan_entry`] (no symlink
 /// parents, `O_NOFOLLOW | O_NONBLOCK`, regular files only, `nlink <= 1`).
 /// Symlinked parents (including under `.tmp/inputs/**`) are recorded as
-/// `ExcludeWhy::SymlinkOutside` and never read (r4-B-cut). Hard links and
-/// non-regular files (FIFOs, devices, sockets) are refused immediately (r4-SF2, r4-SF3).
+/// `ExcludeWhy::SymlinkOutside` and never read. Hard links and
+/// non-regular files (FIFOs, devices, sockets) are refused immediately.
 pub fn scan_worktree(worktree: &Path, git: &Path, env: &[(String, String)], tip: &GitOid) -> Result<Scanned> {
     let root = safe_fs::Root::open(worktree).map_err(|e| anyhow!("opening worktree {}: {e}", worktree.display()))?;
 
@@ -225,7 +224,7 @@ pub fn scan_worktree(worktree: &Path, git: &Path, env: &[(String, String)], tip:
         excluded_map.entry(path.to_string()).or_insert(ExcludeWhy::Ignored);
     }
 
-    // 3. Untracked non-ignored files (M4r1-S5: carried unless excluded).
+    // 3. Untracked non-ignored files (carried unless excluded).
     let raw_untracked = run_git(git, env, worktree, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let mut untracked: BTreeSet<String> = BTreeSet::new();
     for rec in raw_untracked.split(|&b| b == 0) {
@@ -268,7 +267,7 @@ pub fn scan_worktree(worktree: &Path, git: &Path, env: &[(String, String)], tip:
                 continue;
             }
         };
-        // Scan and restore agree on leaving `.tmp/inputs` out of the tree (r4-SF4);
+        // Scan and restore agree on leaving `.tmp/inputs` out of the tree;
         // symlinked parents under `.tmp/inputs/**` were already recorded excluded above.
         if is_tmp_inputs_path(path) {
             continue;
@@ -402,7 +401,7 @@ fn detect_lfs_paths(worktree: &Path, git: &Path, env: &[(String, String)], paths
 
 /// Apply `cp` (its `dirty` writes/deletions and `excluded` removals) onto a
 /// clean worktree checked out at `cp.tip` via `safe_fs`, then verify every
-/// symlink in the resulting worktree and recompute §26.5's `tree_digest`
+/// symlink in the resulting worktree and recompute the `tree_digest`
 /// against `cp.tree`.
 pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8]>) -> std::result::Result<Digest, Refusal> {
     let root = safe_fs::Root::open(worktree).map_err(map_apply_fs_err)?;
@@ -421,7 +420,7 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
     };
 
     // Validate every path, refuse `.tmp/inputs` entries, and verify all
-    // checked-out symlinks before touching disk (r4-B1-r3).
+    // checked-out symlinks before touching disk.
     for change in &cp.dirty {
         let path = match change {
             FileChange::Delete { path } | FileChange::Write { path, .. } => path,
@@ -446,12 +445,12 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
     if root.lstat_exists(".tmp/inputs").map_err(map_apply_fs_err)? {
         return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: "tracked entries under .tmp/inputs are not allowed".into() });
     }
-    // Sweep any leftover `.wh-tmp-*` regular files from an interrupted apply (r5-Nit).
+    // Sweep any leftover `.wh-tmp-*` regular files from an interrupted apply.
     root.sweep_tmp_files().map_err(map_apply_fs_err)?;
     root.verify_all_symlinks().map_err(map_apply_fs_err)?;
 
     // Pass 1a: apply all deletions first (unlinking tracked regular files or
-    // symlinks safely via `unlinkat` and pruning empty ancestor dirs, r5-SF4).
+    // symlinks safely via `unlinkat` and pruning empty ancestor dirs).
     for change in &cp.dirty {
         if let FileChange::Delete { path } = change {
             root.unlink_file_or_symlink(path).map_err(map_apply_fs_err)?;
@@ -459,7 +458,7 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
     }
 
     // Pass 1b: remove excluded paths via dirfd walk before writes so a tracked
-    // folder replaced by a regular file is cleared confined first (r5-SF4).
+    // folder replaced by a regular file is cleared confined first.
     for ex in &cp.excluded {
         if ex.why == ExcludeWhy::UnsafePath {
             continue;
@@ -492,7 +491,7 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
     }
 
     // Pass 3: apply symlink entries last via `symlinkat`, creating missing parent
-    // directories confined first so links in new folders resolve cleanly (r5-B).
+    // directories confined first so links in new folders resolve cleanly.
     for (path, target_str) in &deferred_symlinks {
         root.ensure_parent_dir(path).map_err(map_apply_fs_err)?;
         if !root.symlink_resolves_inside(Path::new(path), Path::new(target_str)) {
@@ -502,7 +501,7 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
     }
 
     // Re-verify EVERY symlink in the worktree (tracked and checkpoint, `.tmp/inputs` included)
-    // after the last pass and before computing the tree digest (r4-B1-r3).
+    // after the last pass and before computing the tree digest.
     root.verify_all_symlinks().map_err(map_apply_fs_err)?;
     if root.lstat_exists(".tmp/inputs").map_err(map_apply_fs_err)? {
         return Err(Refusal { reason: ReasonCode::CheckpointIncomplete, permanent: true, detail: "tracked entries under .tmp/inputs are not allowed".into() });
@@ -515,7 +514,7 @@ pub fn apply_and_verify(worktree: &Path, cp: &Checkpoint, files_tar: Option<&[u8
     Ok(computed)
 }
 
-/// Compute §26.5's `tree_digest` over every file currently in `worktree`
+/// Compute the `tree_digest` over every file currently in `worktree`
 /// (excluding `.git` lookalikes and `.tmp/inputs/`) via `safe_fs`.
 pub fn compute_worktree_tree(worktree: &Path) -> Result<Digest> {
     let root = safe_fs::Root::open(worktree).map_err(|e| anyhow!("{e}"))?;
@@ -528,7 +527,7 @@ fn compute_worktree_tree_from_root(root: &safe_fs::Root) -> std::result::Result<
 }
 
 /// Persisted in `wj_meta` while a checkpoint cut is in progress so a crash at
-/// `checkpoint.cut` re-cuts from the same worktree on recovery (§29.4).
+/// `checkpoint.cut` re-cuts from the same worktree on recovery.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PendingCut {
     pub control: ControlId,
@@ -546,7 +545,7 @@ fn pending_key(control: ControlId, attempt: AttemptRef) -> String {
 
 /// Cut a checkpoint from `worktree`, upload its bundle, tar and manifest blobs,
 /// hit kill point `checkpoint.cut`, and journal `CheckpointReady` (when the
-/// control plane negotiated `checkpoints.v1`, V19). Returns the manifest digest.
+/// control plane negotiated `checkpoints.v1`). Returns the manifest digest.
 pub async fn cut(worker: &Worker, pending: &PendingCut) -> Result<Digest> {
     let key = pending_key(pending.control, pending.attempt);
     let pending_json = serde_json::to_string(pending)?;
@@ -603,10 +602,10 @@ pub async fn cut(worker: &Worker, pending: &PendingCut) -> Result<Digest> {
     let cp_bytes = serde_json::to_vec(&cp)?;
     let cp_digest = worker.put_blob(pending.control, pending.attempt, "checkpoint", &cp_bytes).await?;
 
-    // §29.4 kill point: bundle & blobs uploaded, `CheckpointReady` not yet journaled.
+    // Kill point: bundle & blobs uploaded, `CheckpointReady` not yet journaled.
     crate::fault::point("checkpoint.cut");
 
-    // V19: journal `CheckpointReady` only when the control plane negotiated `checkpoints.v1`.
+    // Journal `CheckpointReady` only when the control plane negotiated `checkpoints.v1`.
     let supports = worker.control_supports(pending.control, "checkpoints.v1");
     worker.tx(|t| {
         if supports {
@@ -620,7 +619,7 @@ pub async fn cut(worker: &Worker, pending: &PendingCut) -> Result<Digest> {
 }
 
 /// Re-cut any pending checkpoint whose process crashed at `checkpoint.cut`
-/// before `CheckpointReady` was journaled (§29.4).
+/// before `CheckpointReady` was journaled.
 pub async fn recover_pending(worker: &Worker) -> Result<Vec<Digest>> {
     let entries = worker.journal(|j| j.metas(PENDING_PREFIX))?;
     let mut out = Vec::new();

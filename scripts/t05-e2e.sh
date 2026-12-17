@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# T05, the kill matrix (docs/fleet-v2.md §14.2), end to end. For each fault
+# T05, the kill matrix, end to end. For each fault
 # point (src/fault.rs), a scratch hub on stand-ins (scripts/runs-lib.sh)
 # starts an agent as `wh start` does, dies at the point (a build with the
 # faults feature, WH_FAULT=<name>: the process aborts there, as a crash or
@@ -42,7 +42,7 @@ fi
 
 # Each point dies the first time it's reached (NAME@N: the N-th time).
 # admit.commit's first batch is the worker's Reserved; @3 is a later one
-# (Bound, Registered), WH-FLEET §6's lost acknowledgment proper.
+# (Bound, Registered): a lost acknowledgment proper.
 points=(accept.commit dispatch.planned dispatch.commit dispatch.committed reserve.journal launch.intent launch.created wrapper.registered
   activate.issued activate.consumed exec.admitting exec.admitted tracker.release tracker.released admit.commit admit.commit@3)
 [ $# -eq 0 ] || points=("$@")
@@ -73,8 +73,7 @@ run_is() { # dir status [phase]
 # again: one run, running, on one pane fake-rex made once, with one claim and
 # one activation, nothing ended, its stand-in agent running in its pane; and
 # its request ID replays to the same run, making nothing. `attempts` is 2
-# for M1's reading of the `reserve.journal` and `admit.commit` rows (M1-F,
-# lead): the new boot declines the reservation (A3 `new_boot`), and the run
+# for M1's reading of the `reserve.journal` and `admit.commit` rows: the new boot declines the reservation (A3 `new_boot`), and the run
 # is placed again on attempt 2, with nothing on the record.
 recovered_running() { # dir request-id cwd [attempts]
   local d=$1 attempts=${4:-1} run docket expect_creates=1 expect_acts=1
@@ -82,7 +81,7 @@ recovered_running() { # dir request-id cwd [attempts]
   run=$(runs "$d" | jq -r '.[0].run')
   docket=$(runs "$d" | jq -r '.[0].docket')
   if [ "$attempts" = 1_or_2 ]; then
-    # r5-S-C: launch.created may recover on attempt 1 (1 pane, 1 activation),
+    # launch.created may recover on attempt 1 (1 pane, 1 activation),
     # or if Activate was journaled before the kill and unconsumed, boot
     # recovery fences attempt 1 ActivationExpired (closing pane 1 with proof)
     # and R4 places attempt 2 (2 creates, 1 live pane, 2 activations issued,
@@ -123,8 +122,8 @@ recovered_running() { # dir request-id cwd [attempts]
   echo "  recovered: $(runs "$d" | jq -c '.[0] | {alias, status, attempt: .current, phase: .attempts[-1].phase}'), $expect_creates pane(s) made (1 live), 1 claim, $expect_acts activation(s) issued, no run ended; the replay names $run"
 }
 
-# M1's reading (one process, M1-F, lead) of the rows whose reservation the
-# new boot declines, plus launch.created (r5-S-C: attempt 1 running, or
+# M1's reading (one process) of the rows whose reservation the
+# new boot declines, plus launch.created (attempt 1 running, or
 # activation_expired then attempt 2 running).
 attempts_of() {
   case ${1%@*} in
@@ -251,7 +250,7 @@ row() { # point index
   esac
   case $p in
     launch.intent)
-      # §8.6 row 2: spawn 1 never made, then a new spawn, made once.
+      # Spawn 1 never made, then a new spawn, made once.
       check "spawn 1 not created, spawn 2 created" eq "$(jdb "$d" "SELECT group_concat(spawn || ':' || create_state, ' ') FROM (SELECT * FROM wj_launches ORDER BY spawn)")" "1:not_created 2:created" || return 1
       ;;
     launch.created)

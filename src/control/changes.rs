@@ -1,22 +1,22 @@
-//! The change feed (docs/fleet-v2.md §21): `GET /api/v1/snapshot`, a
+//! The change feed: `GET /api/v1/snapshot`, a
 //! consistent starting point in pages, and `GET /api/v1/changes`, the
 //! ordered changes after a cursor, with 410 `cursor_expired` for a cursor
 //! from another epoch, below the floor, or past the newest change. And the
-//! `changes` hint on `/api/events` (§21.4), for a client holding no long
+//! `changes` hint on `/api/events`, for a client holding no long
 //! poll.
 //!
 //! - Every page is one read transaction on a reader of its own, never under
-//!   the hub lock (S6): its checks, its rows and its objects agree.
-//! - A change row orders its subject, never the object's revision
-//!   (M3r1-B1). Each change carries its row's `seq` and the subject's
-//!   current object, built by `control::views` (M3-A), as the owner API
+//!   the hub lock: its checks, its rows and its objects agree.
+//! - A change row orders its subject, never the object's revision.
+//!   Each change carries its row's `seq` and the subject's
+//!   current object, built by `control::views`, as the owner API
 //!   builds it.
 //! - The long poll arms its wait on `Store::changed` before it reads, and
-//!   holds no reader while it waits (M3r1-S14).
+//!   holds no reader while it waits.
 //! - Compaction, which raises the floor, is `control::compact`'s.
 //!
-//! M3-F merges `routes()` into the router and supervises `hints` in
-//! `serve`.
+//! The server merges `routes()` into its router, and `serve` supervises
+//! `hints`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -41,43 +41,43 @@ use crate::execution::feed::{Change, ChangeOp, ChangesPage, Cursor, SnapshotPage
 use crate::execution::worker::WorkerState;
 use crate::hub::{Core, Shared};
 
-/// Meta `exec.changes_floor` (§21.5): every change at or below it was
+/// Meta `exec.changes_floor`: every change at or below it was
 /// compacted away, and a cursor below it is 410. Absent: 0.
 pub const META_CHANGES_FLOOR: &str = "exec.changes_floor";
 
-/// A page's most items or rows (§21.3, §21.4).
+/// A page's most items or rows.
 pub const MAX_LIMIT: u64 = 500;
 
 /// A snapshot page's items when the caller names no `limit`.
 const SNAPSHOT_LIMIT: u64 = 200;
 
-/// The longest a long poll waits (§21.4). With no `wait_ms`, it doesn't.
+/// The longest a long poll waits. With no `wait_ms`, it doesn't.
 pub const MAX_WAIT_MS: u64 = 25_000;
 
-/// How long an ended run stays in a snapshot (§21.3): 7 days.
+/// How long an ended run stays in a snapshot: 7 days.
 const ENDED_SHOWN_MS: i64 = 7 * 24 * 3600 * 1000;
 
-/// The snapshot's kinds, in its order (§21.3, M5).
+/// The snapshot's kinds, in its order.
 const KINDS: [&str; 7] = ["run", "worker", "provider", "pool", "docket", "effect", "lineage"];
 
-/// The `changes` hint comes at most this often (§21.4).
+/// The `changes` hint comes at most this often.
 const HINT_GAP: Duration = Duration::from_millis(250);
 
 // ---- where a worker's link facts come from ---------------------------------------------
 
-/// What a worker's object reads of its link (§23.2), given the hub: its
+/// What a worker's object reads of its link, given the hub: its
 /// capacity, its link and its runtimes as last seen.
 pub type Links = Arc<dyn Fn(&Core) -> Arc<dyn LinkSource + Send + Sync> + Send + Sync>;
 
 /// This build's link facts: the hub's `worker_api::Links`, which
-/// implements `LinkSource` (M3-E), as the owner routes read them (M3-F).
+/// implements `LinkSource`, as the owner routes read them.
 fn hub_links() -> Links {
     Arc::new(|core: &Core| Arc::new(core.workers.clone()) as Arc<dyn LinkSource + Send + Sync>)
 }
 
 // ---- routes ----------------------------------------------------------------------------
 
-/// `/api/v1/snapshot` and `/api/v1/changes`, for M3-F to merge.
+/// `/api/v1/snapshot` and `/api/v1/changes`, for the server to merge.
 pub fn routes() -> Router<Shared> {
     routes_with(hub_links())
 }
@@ -115,7 +115,7 @@ fn as_api(e: anyhow::Error) -> ApiError {
     }
 }
 
-/// `{"error": ApiError}` with its status (§9.4).
+/// `{"error": ApiError}` with its status.
 fn error(e: ApiError) -> Response {
     let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(json!({ "error": e }))).into_response()
@@ -125,7 +125,7 @@ fn malformed(message: impl Into<String>) -> ApiError {
     api_error(ErrorCode::Malformed, message)
 }
 
-/// Read on a reader of its own, never under the hub lock (S6); a store in
+/// Read on a reader of its own, never under the hub lock; a store in
 /// memory (tests) has none, so it's read under the lock there.
 fn read<R>(shared: &Shared, mut f: impl FnMut(&Connection) -> Result<R>) -> Result<R> {
     let readers = shared.lock().store.readers();
@@ -135,11 +135,10 @@ fn read<R>(shared: &Shared, mut f: impl FnMut(&Connection) -> Result<R>) -> Resu
     }
 }
 
-/// §21.4 5: every page rechecks its caller. In M3 the feed is the owner's
-/// alone, on the owner's listeners (§9.1); a run's token, a sandbox's
-/// credential or any other bearer is refused, as §9.6 gives none a route
-/// here.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+/// Every page rechecks its caller. In M3 the feed is the owner's
+/// alone, on the owner's listeners; a run's token, a sandbox's
+/// credential or any other bearer is refused: none has a route here.
+#[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
 fn owner(h: &HeaderMap) -> std::result::Result<(), ApiError> {
     match h.get(header::AUTHORIZATION) {
         None => Ok(()),
@@ -157,8 +156,8 @@ pub struct Bounds {
     pub newest: u64,
 }
 
-/// Read in the page's own transaction. `newest` is never below the floor
-/// (M3-D r1): a feed compacted down to nothing hands out its floor as a
+/// Read in the page's own transaction. `newest` is never below the
+/// floor: a feed compacted down to nothing hands out its floor as a
 /// snapshot's cursor, never one below it.
 pub fn bounds(c: &Connection) -> Result<Bounds> {
     let meta = |k: &str| -> Result<Option<String>> { Ok(c.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0)).optional()?) };
@@ -169,11 +168,11 @@ pub fn bounds(c: &Connection) -> Result<Bounds> {
 }
 
 impl Bounds {
-    /// A cursor's or a page token's epoch and seq against them (§21.3 4,
-    /// §21.4 1): 410 from another epoch (the store was restored), below
-    /// the floor (compacted away), or past the newest change (a store
-    /// copied from a backup that kept its epoch, M3r1-S14).
-    #[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+    /// A cursor's or a page token's epoch and seq against them: 410 from
+    /// another epoch (the store was restored), below the floor (compacted
+    /// away), or past the newest change (a store copied from a backup that
+    /// kept its epoch).
+    #[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
     pub fn check(&self, epoch: &str, seq: u64) -> std::result::Result<(), ApiError> {
         let gone = |m: &str| Err(api_error(ErrorCode::CursorExpired, m));
         if epoch != self.epoch {
@@ -191,7 +190,7 @@ impl Bounds {
 
 // ---- what a caller asks for ------------------------------------------------------------
 
-/// `kinds=` and `docket=` (§21.3, §21.4).
+/// `kinds=` and `docket=`.
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
     /// None: every kind. A kind this build doesn't serve matches nothing.
@@ -219,7 +218,7 @@ impl Filter {
 }
 
 /// A number from the query: its default when absent, at most `max`.
-#[allow(clippy::result_large_err)] // The API's own error body (§3.5), answered as it is.
+#[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
 fn number(q: &HashMap<String, String>, key: &str, default: u64, max: u64) -> std::result::Result<u64, ApiError> {
     match q.get(key) {
         None => Ok(default),
@@ -227,7 +226,7 @@ fn number(q: &HashMap<String, String>, key: &str, default: u64, max: u64) -> std
     }
 }
 
-/// A later snapshot page's place (§21.3 2): `p1.<epoch>.<cursor seq>.<kind>.<last id>`.
+/// A later snapshot page's place: `p1.<epoch>.<cursor seq>.<kind>.<last id>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub epoch: String,
@@ -254,7 +253,7 @@ impl Token {
 
 // ---- the objects ------------------------------------------------------------------------
 
-/// A subject's current object as a change at `seq` (§21.4 2): an upsert
+/// A subject's current object as a change at `seq`: an upsert
 /// with its object and the object's own revision, or a removal once it's
 /// gone (a revoked worker, a deleted pool) or its row says so, with the
 /// row's revision. `row` is the change row's op and revision; none for a
@@ -264,7 +263,7 @@ impl Token {
 ///
 /// A subject whose object can't be built from what the store holds (a
 /// grant that isn't JSON, a value this build can't read) never fails the
-/// page (M3-D r1): it's logged with a correlation and served as a
+/// page: it's logged with a correlation and served as a
 /// removal, or left out of a snapshot. Only the database's own failure
 /// (busy, full, broken) fails the page, to be asked again.
 fn change(c: &Connection, key: &str, seq: u64, row: Option<(ChangeOp, u64)>, links: &dyn LinkSource, now: &str) -> Result<Option<Change>> {
@@ -342,7 +341,7 @@ const UNREADABLE_KEPT: usize = 16;
 static UNREADABLE: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
 /// A subject that can't be read: logged with a correlation, and kept
-/// among the last few for `wh doctor` (M3-F) to show.
+/// among the last few for `wh doctor` to show.
 fn unreadable(key: &str, served: bool, e: &anyhow::Error) {
     let correlation = &cs::new_id().hex()[..8];
     let what = if served { "sent as a removal" } else { "left out of a snapshot" };
@@ -356,15 +355,15 @@ fn unreadable(key: &str, served: bool, e: &anyhow::Error) {
 }
 
 /// The subjects the feed couldn't read lately, oldest first: for `wh
-/// doctor`'s fleet checks (M3-F).
-#[allow(dead_code)] // `wh doctor` (M3-F) shows them.
+/// doctor`'s fleet checks.
+#[allow(dead_code)] // `wh doctor` shows them.
 pub fn unreadable_lately() -> Vec<String> {
     UNREADABLE.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
 }
 
 // ---- GET /api/v1/snapshot ---------------------------------------------------------------
 
-/// One snapshot page (§21.3), in one read transaction. Page one fixes the
+/// One snapshot page, in one read transaction. Page one fixes the
 /// cursor at the newest change first, then reads current objects: live
 /// runs and runs ended in the last 7 days (with `docket=`, every run on
 /// it), every worker and pool not removed, open dockets' hints; in kind
@@ -415,7 +414,7 @@ pub fn snapshot_page(c: &Connection, f: &Filter, limit: u64, token: Option<&Toke
     Ok(SnapshotPage { cursor: Cursor::at(&b.epoch, seq), items: items.into_iter().map(|(_, _, c)| c).collect(), page })
 }
 
-/// Up to `n` ids of one kind after `after`, in id order, as §21.3 1 picks them.
+/// Up to `n` ids of one kind after `after`, in id order.
 fn ids(c: &Connection, kind: &str, f: &Filter, after: Option<&str>, n: usize, now: &str) -> Result<Vec<String>> {
     let after = after.unwrap_or("");
     let n = n as i64;
@@ -494,7 +493,7 @@ async fn snapshot(State(shared): State<Shared>, Extension(links): Extension<Link
 
 // ---- GET /api/v1/changes ----------------------------------------------------------------
 
-/// One read of the changes after `from` (§21.4 1–3), in one read
+/// One read of the changes after `from`, in one read
 /// transaction: the cursor checked, up to `limit` rows scanned in order,
 /// those matching the filter kept, each subject once at its last row's
 /// place with its current object. `next` is the highest seq scanned,
@@ -527,7 +526,7 @@ pub fn changes_page(c: &Connection, epoch: &str, from: u64, f: &Filter, limit: u
     Ok(ChangesPage { changes, next: Cursor::at(&b.epoch, high), more })
 }
 
-/// §21.4 4, the long poll: a read with nothing for the caller arms its
+/// The long poll: a read with nothing for the caller arms its
 /// wait on `changed` first, then reads (each read takes a reader and lets
 /// it go), then waits, holding nothing, until a change or `deadline`. A
 /// notice sent before the wait was armed would never reach it
@@ -580,7 +579,7 @@ async fn changes(State(shared): State<Shared>, Extension(links): Extension<Links
 
 // ---- the hint on /api/events -------------------------------------------------------------
 
-/// `/api/events`' `{"type": "changes", "seq": N}` (§21.4): after each
+/// `/api/events`' `{"type": "changes", "seq": N}`: after each
 /// commit that wrote a change row, at most one per 250 ms, so a client
 /// holding no long poll knows to ask. Supervised in `serve`.
 pub async fn hints(shared: Shared) {

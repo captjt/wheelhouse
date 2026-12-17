@@ -1,5 +1,5 @@
 //! A made-up local Rex on `rex::testing::MockServer`, for the Api
-//! backend's tests and its follower's (docs/fleet-v2.md §29.2, M3-C). It
+//! backend's tests and its follower's. It
 //! answers from a world in `scripts/fake-rex`'s shape, so one world can be
 //! read by both followers: `{"host_id", "instance_id", "sessions":
 //! [{"session_id", "label", "windows": [{"window_id", "label", "blocks":
@@ -238,7 +238,7 @@ impl MockRex {
             Ok(json!({}))
         });
         // Deduplicate create calls by `(instance_id, method, idempotency_key)`
-        // as Rex does for the lifetime of a server boot (§22.5).
+        // as Rex does for the lifetime of a server boot.
         fn dedupe(w: &mut Value, method: &str, p: &Value, make: impl FnOnce(&mut Value) -> Result<Value, ::rex::ApiError>) -> Result<Value, ::rex::ApiError> {
             let key = p["idempotency_key"].as_str().filter(|k| !k.is_empty()).map(|k| {
                 let boot = w["instance_id"].as_str().unwrap_or("mock-boot-1");

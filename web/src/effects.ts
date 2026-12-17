@@ -1,4 +1,4 @@
-// Outward effects ledger helpers and owner API commands (docs/fleet-v2.md §25, §28.4).
+// Outward effects ledger helpers and owner API commands.
 // Pure logic except `sendEffectCommand` which takes a `Fetcher`, so `node --test` runs it all.
 
 import {
@@ -37,7 +37,7 @@ export function docketCrumb(
   return { path: "/view/active", title: "Active" };
 }
 
-/** Human label for an effect kind (§25.2, §25.3). */
+/** Human label for an effect kind. */
 export function effectKindLabel(kind: EffectKind): string {
   switch (kind) {
     case "push":
@@ -57,7 +57,7 @@ export function effectKindLabel(kind: EffectKind): string {
   }
 }
 
-/** Human label for an effect state (§25.3). */
+/** Human label for an effect state. */
 export function effectStateLabel(state: EffectState): string {
   switch (state) {
     case "proposed":
@@ -215,7 +215,7 @@ export function orderEffects(effects: EffectView[]): EffectView[] {
   });
 }
 
-/** Plain explanation for the owner of what happened and what to do next (§25.4, §25.9). */
+/** Plain explanation for the owner of what happened and what to do next. */
 export type EffectGuidance = {
   tone: "warn" | "error" | "info";
   headline: string;
@@ -294,7 +294,7 @@ export function effectGuidance(e: Pick<EffectView, "kind" | "state" | "target" |
   return null;
 }
 
-/** Display summary of a provider receipt (§25.3). */
+/** Display summary of a provider receipt. */
 export function receiptSummary(r?: ProviderReceipt | null): { text: string; url?: string; badge?: string } | null {
   if (!r) return null;
   switch (r.kind) {
@@ -435,7 +435,7 @@ export type EffectCommandSent =
   | { kind: "refused"; code: string; message: string }
   | { kind: "unknown"; message: string };
 
-/** Send an owner command to `POST /api/v1/effects/{effect}/commands` (§28.4). */
+/** Send an owner command to `POST /api/v1/effects/{effect}/commands`. */
 export async function sendEffectCommand(
   f: Fetcher,
   e: EffectView,

@@ -1,7 +1,7 @@
-//! `wh store restore` and `wh store rotate` (docs/fleet-v2.md §21.5, §23.1):
+//! `wh store restore` and `wh store rotate`:
 //! the hub's store, with the hub stopped.
 //!
-//! - `restore <backup>` puts a backup in place with M3-A's
+//! - `restore <backup>` puts a backup in place with
 //!   `Store::restore_from`: the backup is copied beside the store and
 //!   checked first, the live store moves aside whole, and the copy gets a
 //!   new feed epoch, a new store instance and a raised authority. It says
@@ -156,7 +156,7 @@ pub fn restored_text(backup: &std::path::Path, r: &crate::store::Restored) -> St
 mod tests {
     use super::*;
 
-    /// §21.5 (M3-A r1): what a restore says, the two control plane IDs
+    /// What a restore says, the two control plane IDs
     /// when they differ.
     #[test]
     fn a_restore_says_where_the_old_store_went() {
@@ -176,7 +176,7 @@ mod tests {
         assert!(!restored_text(std::path::Path::new("/tmp/backup.db"), &same).contains("The backup is control plane"));
     }
 
-    /// Review r1 Nit 8: I/O errors during restore are `unavailable` (exit 1),
+    /// I/O errors during restore are `unavailable` (exit 1),
     /// not `invalid_spec`; missing or invalid backup files stay `invalid_spec`.
     #[test]
     fn io_errors_are_unavailable_not_invalid_spec() {
