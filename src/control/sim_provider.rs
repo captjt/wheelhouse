@@ -753,9 +753,7 @@ impl SimProvider {
             let sbx_name = format!("sb-{}", q.affinity_key.to_ascii_lowercase());
             let mut created_or_woken = false;
             if !self.sandboxes.contains_key(&sbx_name) || self.sandboxes.get(&sbx_name).is_some_and(|s| s.gone) {
-                let prev_enr = self.sandboxes.get(&sbx_name).map(|s| s.enrollment).unwrap_or(0);
-                let mut sbx = SimSandbox::new(self.provider_id, sbx_name.clone(), self.rng.seed32())?;
-                sbx.enrollment = if prev_enr > 0 { prev_enr + 1 } else { 1 };
+                let sbx = SimSandbox::new(self.provider_id, sbx_name.clone(), self.rng.seed32())?;
                 self.sandboxes.insert(sbx_name.clone(), sbx);
                 created_or_woken = true;
             }
@@ -857,6 +855,7 @@ impl SimProvider {
             }
             let welcome: Welcome = serde_json::from_slice(&bytes)?;
             let sbx = self.sandboxes.get_mut(name).unwrap();
+            sbx.enrollment = welcome.header.principal.enrollment();
             sbx.header = Some(welcome.header);
         }
 
@@ -2022,5 +2021,54 @@ mod tests {
             assert_eq!(world2.attempts(run2)[0].phase, AttemptPhase::Ended);
             assert_eq!(attempt_allocs(&world2, a_res.attempt_ref()), 0);
         }
+    }
+
+    /// R3 P2 (probe P8): after `SandboxGone { volume_kept: false }`, a recreated
+    /// sandbox with a new receipt key has its row reactivated at enrollment 2.
+    /// It registers with enrollment 1 (all a fresh pod knows), learns enrollment 2
+    /// from the signed Welcome, exchanges at enrollment 2, and completes with a
+    /// verified DSSE receipt signed at enrollment 2.
+    #[tokio::test]
+    async fn r3_p2_recreated_sandbox_learns_raised_enrollment_from_welcome() {
+        let mut world = SimWorld::new("m5-r3-p2", 310);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.shared.lock().open(&crate::hub::Who::Hub, "R3 P2 review", serde_json::json!({ "protocol": "review" })).unwrap();
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&docket, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let name = format!("sb-{}", docket.to_ascii_lowercase());
+        let a1 = world.current_attempt(run1).unwrap();
+        world.providers[pidx].complete_attempt(&name, a1.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run1).status == RunStatus::Ended).await.unwrap();
+
+        // Volume deleted -> row revoked at enrollment 1.
+        world.providers[pidx].delete_volume(&name, true).unwrap();
+        world.step(1_000).await.unwrap();
+        let wid = enroll::sandbox_worker(world.providers[pidx].provider_id, &name);
+        let row_gone = cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap();
+        assert_eq!(row_gone.state, "revoked");
+        assert_eq!(row_gone.enrollment, 1);
+
+        // Next run recreates the sandbox with a new key; force its starting
+        // enrollment to 1 (what a fresh pod knows before Welcome).
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&docket, spec, &req2).unwrap();
+        world.run_until(3_000, 100, |w| matches!(w.phase(run2), Some(AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Running))).await.unwrap();
+        {
+            let sbx = world.providers[pidx].sandboxes.get_mut(&name).unwrap();
+            sbx.enrollment = 1;
+            sbx.header = None;
+        }
+        world.run_until(10_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
+        assert_eq!(world.providers[pidx].sandboxes[&name].enrollment, 2, "recreated sandbox must adopt enrollment 2 from Welcome");
+        assert_eq!(cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap().enrollment, 2);
+
+        // Complete run2 with DSSE receipt at the learned enrollment 2.
+        let a2 = world.current_attempt(run2).unwrap();
+        world.providers[pidx].complete_attempt(&name, a2.attempt_ref(), Outcome::Exited, 0).unwrap();
+        world.run_until(5_000, 250, |w| w.run_row(run2).status == RunStatus::Ended).await.unwrap();
+        assert_eq!(world.run_row(run2).outcome, Some(Outcome::Exited));
     }
 }

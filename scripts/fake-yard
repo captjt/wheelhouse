@@ -253,8 +253,10 @@ class FakeSandbox:
         self.receipt_seed = os.urandom(32)
         self.receipt_pub = ed25519_public(self.receipt_seed).hex()
         self.receipt_key = f"ed25519:{self.receipt_pub}"
+        self.enrollment = 1
         self.header: dict[str, Any] | None = None
         self.cmd_acked = 0
+        self.seen_cmd_seqs: set[int] = set()
         self.seen_cmds: set[str] = set()
         self.principal_seq = 0
         self.attempt_seqs: dict[tuple[str, int], int] = {}
@@ -393,6 +395,7 @@ class FakeYard:
         self.boot = id128()
         self.header: dict[str, Any] | None = None
         self.cmd_acked = 0
+        self.seen_cmd_seqs: set[int] = set()
         self.seen_cmds: set[str] = set()
         self.principal_seq = 0
         self.pending_events: list[dict[str, Any]] = []
@@ -541,12 +544,11 @@ class FakeYard:
     def _emit_capacity_reserved(self, offer_id: str, attempt: dict[str, Any], affinity_key: str) -> None:
         sbx_name = f"sb-{affinity_key.lower()}"
         sbx = self.sandboxes.get(sbx_name)
-        if sbx is None:
+        if sbx is None or sbx.gone:
             sbx = FakeSandbox(self, sbx_name)
             self.sandboxes[sbx_name] = sbx
-        elif sbx.suspended or sbx.gone:
+        elif sbx.suspended:
             sbx.suspended = False
-            sbx.gone = False
             sbx.volume_wiped = False
             sbx.boot = id128()
             sbx.header = None
@@ -625,8 +627,9 @@ class FakeYard:
                     self.pending_events = [e for e in self.pending_events if int(e["seq"]) > aseq]
             for cmd in data.get("commands", []):
                 seq = int(cmd["cmd_seq"])
-                if seq > self.cmd_acked:
-                    self.cmd_acked = seq
+                self.seen_cmd_seqs.add(seq)
+                while self.cmd_acked + 1 in self.seen_cmd_seqs:
+                    self.cmd_acked += 1
                 cid = cmd["command"]
                 if cid in self.seen_cmds:
                     continue
@@ -701,7 +704,7 @@ class FakeYard:
                     "minor_min": 0,
                     "minor_max": 1,
                     "control": self.control,
-                    "principal": {"kind": "worker", "worker": sbx.worker_id, "enrollment": 1},
+                    "principal": {"kind": "worker", "worker": sbx.worker_id, "enrollment": sbx.enrollment},
                     "boot": sbx.boot,
                     "capabilities": sandbox_capabilities(sbx.instance_name(), sbx.boot),
                     "inventory": sbx.inventory(),
@@ -714,7 +717,9 @@ class FakeYard:
                     print(f"fake-yard sandbox {sbx.name} register {st}: {resp.decode('utf-8', 'replace')}", file=sys.stderr, flush=True)
                     sbx.header = None
                     return st
-                sbx.header = json.loads(resp)["header"]
+                welcome_hdr = json.loads(resp)["header"]
+                sbx.header = welcome_hdr
+                sbx.enrollment = int(welcome_hdr["principal"]["enrollment"])
         with self.lock:
             if sbx.header is None:
                 return sbx.last_status
@@ -744,8 +749,9 @@ class FakeYard:
         for cmd in cmds:
             with self.lock:
                 seq = int(cmd["cmd_seq"])
-                if seq > sbx.cmd_acked:
-                    sbx.cmd_acked = seq
+                sbx.seen_cmd_seqs.add(seq)
+                while sbx.cmd_acked + 1 in sbx.seen_cmd_seqs:
+                    sbx.cmd_acked += 1
                 cid = cmd["command"]
                 if cid in sbx.seen_cmds:
                     continue
@@ -884,7 +890,7 @@ class FakeYard:
                         "class": "worker",
                         "control": self.control,
                         "worker": sbx.worker_id,
-                        "enrollment": 1,
+                        "enrollment": sbx.enrollment,
                         "boot": sbx.boot,
                         "attempt": {"run": r, "n": n},
                         "outcome": outcome,
@@ -927,7 +933,7 @@ class FakeYard:
                 "minor_min": 0,
                 "minor_max": 1,
                 "control": self.control,
-                "principal": {"kind": "worker", "worker": sbx.worker_id, "enrollment": 1},
+                "principal": {"kind": "worker", "worker": sbx.worker_id, "enrollment": sbx.enrollment},
                 "boot": sbx.boot,
                 "capabilities": sandbox_capabilities(sbx.instance_name(), sbx.boot),
                 "inventory": sbx.inventory(),
@@ -953,6 +959,8 @@ class FakeYard:
                 "sandboxes": {
                     name: {
                         "worker_id": s.worker_id,
+                        "enrollment": s.enrollment,
+                        "receipt_key": s.receipt_key,
                         "boot": s.boot,
                         "suspended": s.suspended,
                         "gone": s.gone,

@@ -1650,7 +1650,14 @@ pub(crate) fn negotiated_features(c: &rusqlite::Connection, principal: &str, cap
 /// signed Welcome.
 pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Result<Welcome, Deny> {
     let principal = r.principal;
-    if principal != who.principal() {
+    let principal_ok = match who.kind {
+        // P2 (§10.3, §10.4): a sandbox worker's Register matches on its derived
+        // worker ID and whsbx1 credential, not on the enrollment it names; the
+        // signed Welcome returns the row's current enrollment.
+        AuthedKind::Sandbox { .. } => matches!(principal, Principal::Worker { worker, .. } if worker == who.worker),
+        _ => principal == who.principal(),
+    };
+    if !principal_ok {
         return Err(unauthenticated("The Register names another worker, or another enrollment, than its signature.").into());
     }
     if r.control != who.control {
@@ -1754,7 +1761,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         if state == "revoked" {
             return Ok(Err(final_401("This worker was revoked here.", REVOKED)));
         }
-        if enrollment != i64::from(who.enrollment) {
+        if !is_sandbox && enrollment != i64::from(who.enrollment) {
             return Ok(Err(final_401("This worker enrolled again elsewhere: this enrollment is over.", NOT_ENROLLED)));
         }
         // Its observation is current from its Register on, and its minor and
@@ -1842,9 +1849,9 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         }
         let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
         let counts = link_counts_principal(tx.conn(), &worker_principal)?;
-        Ok(Ok((connection as u64, acks, resume, grant, counts, features)))
+        Ok(Ok((connection as u64, enrollment as u32, acks, resume, grant, counts, features)))
     });
-    let (connection, acks, resume, grant, (pending, stopped), features) = match res {
+    let (connection, row_enrollment, acks, resume, grant, (pending, stopped), features) = match res {
         Ok((Ok(x), _)) => x,
         Ok((Err(e), _)) => return Err(e),
         Err(e) => return Err(unavailable("a register", &e).into()),
@@ -1882,8 +1889,9 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         f.grant_sent = f.grant_welcomed;
     }
     links.took_inventory(who.worker, &r.inventory);
+    let welcome_principal = if is_sandbox { Principal::Worker { worker: who.worker, enrollment: row_enrollment } } else { principal };
     let mut w = Welcome {
-        header: Header { v: wire::PROTOCOL_MAJOR, minor, control: who.control, authority: who.authority, principal, session, connection, boot: r.boot },
+        header: Header { v: wire::PROTOCOL_MAJOR, minor, control: who.control, authority: who.authority, principal: welcome_principal, session, connection, boot: r.boot },
         features,
         grant,
         tuning: Tuning::default(),

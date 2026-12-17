@@ -3311,7 +3311,7 @@ A used, expired or unknown code is 403 with nothing more said. Enrollment is ind
 worker_id = first 16 bytes of SHA-256("wh-sandbox-worker/v1\n" || <provider id, 32 hex> || "\n" || <sandbox id>)
 ```
 
-At `CapacityReserved` (A2), or at its first `register` if that comes first, the control plane upserts its `exec_workers` row (`kind: sandbox`, `trust: sandbox`, the pool's grant). `exec_workers_sandbox` keeps it to one row.
+At `CapacityReserved` (A2), or at its first `register` if that comes first, the control plane upserts its `exec_workers` row (`kind: sandbox`, `trust: sandbox`, the pool's grant). `exec_workers_sandbox` keeps it to one row. When a recreated sandbox registers, the control plane matches on the derived worker ID and `whsbx1` credential rather than the enrollment the sandbox names, and returns the row's current `enrollment` in the signed `Welcome.header.principal`; the sandbox adopts that value for its exchanges and receipts from then on.
 
 **Rotation and re-enrollment.** A new key under the same worker ID raises `enrollment`. The old key, sessions and in-flight commands die with it. Attempts the old enrollment held go to Unknown until the new one's inventory reconciles them (T07).
 
@@ -3326,7 +3326,7 @@ At `CapacityReserved` (A2), or at its first `register` if that comes first, the 
    - Runtime instances: each `RuntimeCap::instance` (Rex's `host_id`) goes into `exec_runtimes` for this worker. A runtime whose `boot` (`instance_id`) differs from the last one seen restarted: its attempts are reconciled as §8.6 says, and later inventories carry the new `boot` (B5). One that another live worker holds is a **duplicate**: that runtime is quarantined for both (no offers, attempts on it `Inspect`) until an owner revokes one (T07, I06).
    - Reconcile every attempt the control plane has on this worker against the inventory, by the §8.6 table: `Continue` when the binding is live with its correlation and generation under complete coverage; `Inspect` when coverage is partial; `Stop` when it was canceled or superseded meanwhile; `Void` for an offer or reservation the control plane no longer holds. A new boot voids unused offers (A3).
    - `acks`: `exec_cursors.committed` per stream the worker reported.
-3. `Welcome` goes back with the verdicts, the grant, the tuning, and its signature.
+3. `Welcome` goes back with the verdicts, the grant, the tuning, and its signature. For a sandbox worker, `Register` matches on the derived worker ID and `whsbx1` credential rather than the enrollment the sandbox names, and `Welcome.header.principal` carries the row's authoritative `enrollment` for the sandbox's subsequent exchanges and receipts.
 4. After that, inventory travels as deltas on `exchange` (`base` = the last revision). A delta whose `base` isn't the control plane's last → `snapshot_wanted: true`, and the worker sends a full one. Freshness is the receiver's monotonic time since the last exchange; nothing orders by the worker's clock (WH-FLEET §5).
 
 ### 10.5 Sequences, acknowledgments and replay

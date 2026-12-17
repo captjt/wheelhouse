@@ -227,6 +227,36 @@ RUN2_TOKEN=$(yard_api "/status" | jq -r --arg s "$SBX_NAME" --arg r "$RUN2" '.sa
 [ -n "$RUN2_TOKEN" ] && [ "$RUN2_TOKEN" != "null" ] || fail "run 2 missing run token"
 ok "run 1 ended with DSSE receipt + keep_volume=true; run 2 reused the single derived worker row"
 
+step "delete volume (SandboxGone) -> recreate sandbox with new key -> learn enrollment 2 from Welcome (P2 / probe P8)"
+OLD_RKEY=$(yard_api "/status" | jq -r --arg s "$SBX_NAME" '.sandboxes[$s].receipt_key')
+yard_api "/complete" -X POST -d "{\"sandbox\":\"$SBX_NAME\",\"run\":\"$RUN2\",\"outcome\":\"exited\",\"exit\":0}" >/dev/null
+until_ "run 2 ends" 15 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN2' --json | jq -r .status)\" = ended ]"
+yard_api "/delete-volume" -X POST -d "{\"sandbox\":\"$SBX_NAME\",\"emit_gone\":true}" >/dev/null
+until_ "sandbox row revoked after SandboxGone(volume_kept=false)" 15 bash -c "[ \"\$(sqlite3 '$t/a/state/wheelhouse.db' \"SELECT state FROM exec_workers WHERE worker_id = '$ACTUAL_WID'\")\" = revoked ]"
+
+api "/api/dockets/$D1/set" -X POST -d '{"status":"in_progress"}' >/dev/null || fail "reopen docket $D1 for recreated sandbox"
+r3=$(on a "$wh" run start --docket "$D1" --repo acme/api --head "$SHA" --pool yard:rex-claude --json "Run 3 on recreated sandbox") || fail "start run 3: $r3"
+RUN3=$(jq -r .run.run <<<"$r3")
+until_ "run 3 reaches running on recreated sandbox (enrollment 2)" 25 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN3' --json | jq -r '.attempts[-1].phase')\" = running ]"
+NEW_RKEY=$(yard_api "/status" | jq -r --arg s "$SBX_NAME" '.sandboxes[$s].receipt_key')
+[ "$NEW_RKEY" != "$OLD_RKEY" ] || fail "recreated sandbox reused old receipt key: $NEW_RKEY"
+SBX_ENR=$(yard_api "/status" | jq -r --arg s "$SBX_NAME" '.sandboxes[$s].enrollment')
+DB_ENR=$(db "SELECT enrollment FROM exec_workers WHERE worker_id = '$ACTUAL_WID'")
+[ "$SBX_ENR" = 2 ] && [ "$DB_ENR" = 2 ] || fail "expected enrollment 2 on recreated sandbox, got yard=$SBX_ENR db=$DB_ENR"
+WORKER_ROWS=$(db "SELECT COUNT(*) FROM exec_workers WHERE provider_id = '$PROV_ID'")
+[ "$WORKER_ROWS" = 1 ] || fail "expected 1 exec_workers row after recreate, got $WORKER_ROWS"
+yard_api "/complete" -X POST -d "{\"sandbox\":\"$SBX_NAME\",\"run\":\"$RUN3\",\"outcome\":\"exited\",\"exit\":0}" >/dev/null
+until_ "run 3 ends with enrollment-2 receipt" 15 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN3' --json | jq -r .status)\" = ended ]"
+[ "$(on a "$wh" run show "$RUN3" --json | jq -r .outcome)" = exited ] || fail "run 3 outcome != exited"
+ok "recreated sandbox minted a new receipt key, learned enrollment 2 from Welcome, and completed run 3 with a verified receipt"
+
+api "/api/dockets/$D1/set" -X POST -d '{"status":"in_progress"}' >/dev/null || fail "reopen docket $D1 for run 4"
+r4=$(on a "$wh" run start --docket "$D1" --repo acme/api --head "$SHA" --pool yard:rex-claude --json "Run 4 for revoke check") || fail "start run 4: $r4"
+RUN4=$(jq -r .run.run <<<"$r4")
+until_ "run 4 reaches running" 25 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN4' --json | jq -r '.attempts[-1].phase')\" = running ]"
+RUN4_TOKEN=$(yard_api "/status" | jq -r --arg s "$SBX_NAME" --arg r "$RUN4" '.sandboxes[$s].run_tokens[$r]')
+[ -n "$RUN4_TOKEN" ] && [ "$RUN4_TOKEN" != "null" ] || fail "run 4 missing run token"
+
 step "stale whsbx1 credential refused 401"
 yard_api "/stale-cred" -X POST -d '{"stale":true}' >/dev/null
 stale_st=$(yard_api "/probe" -X POST -d "{\"sandbox\":\"$SBX_NAME\"}" | jq -r .status)
@@ -238,10 +268,10 @@ ok "stale whsbx1 refused 401; fresh whsbx1 accepted 200"
 
 step "revoke provider yard -> immediate 401 on sandbox & run token, 403 on owner provider routes, A22 Unknown, feed remove"
 for path in "/api/v1/providers" "/api/v1/providers/yard"; do
-  st403=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $RUN2_TOKEN" "$a_url$path")
+  st403=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $RUN4_TOKEN" "$a_url$path")
   [ "$st403" = 403 ] || fail "agent token on GET $path returned $st403, expected 403"
 done
-st403_cmd=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'x-wheelhouse: 1' -H 'content-type: application/json' -H "authorization: Bearer $RUN2_TOKEN" -d '{}' "$a_url/api/v1/providers/yard/commands")
+st403_cmd=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'x-wheelhouse: 1' -H 'content-type: application/json' -H "authorization: Bearer $RUN4_TOKEN" -d '{}' "$a_url/api/v1/providers/yard/commands")
 [ "$st403_cmd" = 403 ] || fail "agent token on POST /api/v1/providers/yard/commands returned $st403_cmd, expected 403"
 
 CURSOR=$(api "/api/v1/snapshot?kinds=provider" | jq -r .cursor)
@@ -254,11 +284,11 @@ until_ "fake-yard received ReleaseSandbox(keep_volume=false) and Revoke (S3/P5)"
 rev_probe=$(yard_api "/probe" -X POST -d "{\"sandbox\":\"$SBX_NAME\"}" | jq -r .status)
 [ "$rev_probe" = 401 ] || fail "revoked provider's sandbox probe returned $rev_probe, expected 401"
 
-tok_after=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $RUN2_TOKEN" "$a_url/agent/v1/brief")
+tok_after=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $RUN4_TOKEN" "$a_url/agent/v1/brief")
 [ "$tok_after" = 401 ] || fail "revoked provider's sandbox run token returned $tok_after, expected 401"
 
-p2=$(attempt_phase "$RUN2")
-[ "$p2" = unknown ] || fail "run 2 phase after provider revoke is $p2, expected unknown (A22)"
+p4=$(attempt_phase "$RUN4")
+[ "$p4" = unknown ] || fail "run 4 phase after provider revoke is $p4, expected unknown (A22)"
 
 chg=$(api "/api/v1/changes?cursor=$CURSOR&kinds=provider") || fail "changes after revoke"
 jq -e --arg p "$PROV_ID" '.changes | any(.subject.kind == "provider" and .subject.provider == $p and .op == "remove")' <<<"$chg" >/dev/null || fail "provider removal missing from changes: $chg"
