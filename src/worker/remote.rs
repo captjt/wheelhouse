@@ -1435,10 +1435,11 @@ async fn enroll_route(State(shared): State<crate::hub::Shared>, axum::Json(b): a
             // `execution.control` names it, beside this hub's own
             // control plane: the starts that are its go there from now on.
             let set = crate::control::forward::set_control(&shared, Some(&p.endpoint));
-            if let Err(e) = &set {
-                say!("worker: enrolled, but execution.control wasn't set: {e:#}");
+            let control_error = set.as_ref().err().map(|e| format!("{e:#}"));
+            if let Some(e) = &control_error {
+                say!("worker: enrolled, but execution.control wasn't set: {e}");
             }
-            axum::Json(json!({ "pin": p, "control_set": set.is_ok() })).into_response()
+            axum::Json(json!({ "pin": p, "control_set": set.is_ok(), "control_error": control_error })).into_response()
         }
         Err(e) => {
             let status = match e.downcast_ref::<Refused>() {

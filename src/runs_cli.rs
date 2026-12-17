@@ -1465,6 +1465,16 @@ pub fn worker(cmd: WorkerCmd) -> Result<()> {
                     p["enrollment"]
                 );
             }
+            // Enrolled, but this Mac's new work still starts here: say why,
+            // and fail, so neither you nor a script takes it as done.
+            if a.body["control_set"] == json!(false) {
+                let why = a.body["control_error"].as_str().unwrap_or("its settings couldn't be saved");
+                let url = a.body["pin"]["endpoint"].as_str().unwrap_or("URL");
+                return Err(exit(
+                    1,
+                    Some(format!("But new dockets still start on this Mac, as execution.control wasn't set: {why}. Once that's fixed: wh settings set execution.control {url}")),
+                ));
+            }
             Ok(())
         }
         WorkerCmd::Rotate { control, code, json: json_out } => {
