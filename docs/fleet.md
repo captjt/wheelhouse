@@ -252,17 +252,17 @@ other error. `--json` prints the answer, or the error, on stdout.
 | `placing` | Offered to a worker, which is reserving a slot and preparing its workspace |
 | `starting` | Its pane is opening |
 | `running`, `waiting` | Its agent runs; `waiting` while it waits on a person (a permission prompt) |
+| `suspended` | Its provider's sandbox is paused while idle. It wakes when a person or a command needs it ([Providers and sandboxes](#providers-and-sandboxes)) |
 | `finishing`, `stopping` | Its agent ended and its results are being collected; or a cancel is waiting for the pane to close |
 | `uncertain` | Wheelhouse can't tell whether its agent still runs |
 | `ended` | With an outcome: `exited` (an interactive agent left), `completed` (a role's result arrived), `failed`, `canceled`, `lost`, `not_started`, `superseded` |
 
 A run whose attempt never started for a reason worth retrying is queued
-again by itself, up to 3 times. `suspended` is for providers' sandboxes,
-which aren't supported yet.
+again by itself, up to 3 times.
 
 An attempt's own phase is finer: `offered`, `reserved`, `preparing`,
-`starting`, `running`, `waiting`, `finishing`, `stopping`, `unknown`,
-`quarantined`, `ended`. Beside it, each attempt shows how well it's seen:
+`starting`, `running`, `waiting`, `suspended`, `finishing`, `stopping`,
+`unknown`, `quarantined`, `ended`. Beside it, each attempt shows how well it's seen:
 `current` (its worker reported in the last 30 s, seeing the pane fully),
 `stale` (it reports, but can't see this pane fully), `unreachable` (its
 worker hasn't reported for 30 s), or `unknown` (nothing trustworthy yet,
@@ -336,6 +336,7 @@ contain a hostile one.
 | This Mac (none given, for a folder) | The Mac the run is made on: a folder is a path on one Mac. From the phone or the web app, that's the Studio |
 | A worker (`--on mbp`) | That worker only; the run waits for it while it's away |
 | A pool (`--pool mac`) | One of the pool's members. A Git workspace only |
+| A provider's pool (`--pool yard:rex-claude`) | A sandbox from that provider ([Providers and sandboxes](#providers-and-sandboxes)). A Git workspace only, sent as a bundle. Never by `--auto` |
 
 A Git workspace (`--repo acme/api --head SHA`) is a checkout made for the
 run on whichever worker takes it, from that worker's clone of the repo, or
@@ -389,6 +390,9 @@ project's live runs.
 | Waiting · no free slot: … | Every worker it may use is full | Wait, or raise `execution.slots` or a worker's `--slots` |
 | Waiting · the claude account is at its limit (6 of 6) | An account is full | Wait, or raise its `max` |
 | Waiting · other runs took the free slots first this pass | Fair turns | Nothing |
+| Waiting · queued at provider (position 2) | Its provider is finding or making a sandbox | Nothing: the offer stays alive while the provider says so |
+| Waiting · pool yard:rex-claude is at its limit (4 of 4) | The provider's pool is at its `max` | Wait, or have the provider offer more |
+| Waiting · no provider offers pool yard:rex-claude | No provider offers that pool now | Check `wh providers show yard` |
 | Pen away | Its docket's pen is on a paired Mac | `wh pen ask` |
 
 **Offers that go nowhere.** An offer the worker never acknowledges goes
@@ -452,6 +456,169 @@ their events wait in its journal.
 **The Studio is off.** There's no stand-in: nothing new starts on any
 worker, and no prompt can be answered. Workers keep their agents running
 and reconnect when it's back.
+
+### Providers and sandboxes
+
+A **provider** is a service that makes sandboxes on demand, such as a
+controller in a Kubernetes cluster. Each **sandbox** is a worker of its
+own that the provider starts for a docket's runs, pauses while it's idle,
+and releases when the docket is done. You enroll the provider once; its
+sandboxes never enroll themselves. No real provider ships yet: the control
+plane's side is built, and tested against stand-ins (below).
+
+#### Enrolling a provider
+
+```sh
+wh workers invite yard --provider --pool yard:rex-claude --projects 'acme/*' --roles agent
+```
+
+- **The code** goes into the provider's own configuration, never on a
+  command line (the stand-in reads it from a file). The provider makes its
+  own key and enrolls with it over `POST /worker/v1/enroll`, as a provider,
+  and the Studio adds it to `exec_providers`.
+- **Its grant** names repos, roles and labels as a worker's does, and its
+  pools, each named `<provider>:<template>` under its own name
+  (`yard:rex-claude`). A pool under another name is refused.
+- **What's refused.** `--rotate` ("Providers don't use rotation invites"),
+  a name a live provider already has, and a key a live worker or provider
+  already holds. A revoked provider enrolls again under its name with a
+  new invite and a new key: it keeps its ID, at the next enrollment. Its
+  old key is refused.
+- **Two processes as one provider** (two boots taking turns) quarantine it
+  until you revoke it.
+
+On the Studio:
+
+| Command | Does |
+| --- | --- |
+| `wh providers ls` | Every provider: its state, link and pools |
+| `wh providers show yard` | One, with its pools, grant and link |
+| `wh providers grant yard [--pools …] [--labels …] [--projects …] [--roles …]` | Change what it takes. Each option given replaces its own |
+| `wh providers drain yard`, `wh providers undrain yard` | No new runs for it, or runs again. Offers it hasn't filled go back to the queue; its sandboxes go on |
+| `wh providers revoke yard --reason "…"` | Revoke it ([below](#credentials-and-revoking)) |
+
+The routes behind them are `GET /api/v1/providers`, `GET
+/api/v1/providers/{provider}` and `POST
+/api/v1/providers/{provider}/commands` (with `expected_revision` and a
+`command_id`, as a worker's). They're the owner's: a request with a run
+token gets 403. A sandbox is in `wh workers ls` as a `sandbox` worker,
+named `<provider>:<sandbox>`.
+
+#### Pools that are providers
+
+At each register, a provider offers its pools. Each names the pool
+(`yard:rex-claude`), its template, what a sandbox from it can do (its OS,
+agents, tools and workspace modes), its affinity (`docket`: a docket's runs
+go to the same sandbox), and, optionally, a `max` of sandboxes at once. An
+offer not under the provider's own name is dropped and logged. `wh pools
+ls` lists provider pools beside host pools, and Settings → Pools shows
+them, read only: nothing on the Studio changes them, and the change feed
+carries them.
+
+A run goes to a provider's pool only when you name it: `wh run start --pool
+yard:rex-claude --repo acme/api --head SHA "…"`. `--auto`, a host pool and
+`--on` never place a run on a provider or a sandbox. The checks are the
+worker's, against the provider and its offer: the provider active and
+reporting, the pool in its grant and in its offer, the role and repo, the
+offer's capabilities, a Git workspace (a sandbox gets its code as a bundle
+from the Studio, never a folder or a clone of its own), the pool's `max`,
+room to prepare, account permits, and the workspace lock.
+
+#### A sandbox's life
+
+| Step | From | What happens |
+| --- | --- | --- |
+| Reserve | Studio | The run's attempt is offered to the provider: `ReserveCapacity`, with the pool and the docket as its affinity key, good for 30 s. The run is `placing` |
+| Queued | Provider | `CapacityQueued`, as often as it needs: each renews the offer for 30 s more. The run waits at the `provider` stage: "Waiting · queued at provider (position 2)" |
+| Declined | Provider | `CapacityDeclined`: the attempt ends not started, and the run is queued again |
+| Reserved | Provider | `CapacityReserved`, naming the sandbox, its worker ID and its receipt key. The Studio checks the worker ID (below), then adds or updates the sandbox's worker: kind `sandbox`, trust `sandbox`, the provider's grant, the receipt key as its key. The attempt is bound to it and takes its slot |
+| Registers | Sandbox | The sandbox registers and exchanges as a worker, with a `whsbx1` credential. Until it does, its attempt is judged by its provider's link, for up to `execution.sandbox_start_after` (600 s); then by its own. One that never reports in that time ends not started (`sandbox_start_timeout`), and the retry counts, so a pool whose sandboxes never start ends the run |
+| Runs | Sandbox | Prepare, bind, activate, as on a Mac. Its agent's `wh` uses its run token straight to the Studio, and its hooks go there too. Receipts are checked against its receipt key |
+| Suspended | Provider | `SandboxSuspended`: its running and waiting attempts go `suspended`. Its slot is freed; the pool's `max` still counts it, and it keeps its permits and workspace. A suspended attempt is never taken back for being quiet |
+| Woken | Studio | When a person or a command needs it (an answer, a message, a cancel), the Studio queues `Wake`. The provider says `SandboxResumed`, and the sandbox registers with a new boot: a live pane takes the attempt back to `running` or `waiting` |
+| Released | Studio | Once the sandbox has no live attempt: `ReleaseSandbox`, keeping its volume while the docket is open (Review's and Build's stay open between rounds), deleting it once the docket is done or dropped. A sweep also catches dockets closed elsewhere |
+| Gone | Provider | `SandboxGone`. With the volume kept, only what's observed changes. With it deleted, the sandbox's worker is retired (its credentials and run tokens refused); an attempt not started yet ends not started, and a live one is settled by proof: not started if it never activated, lost if it did. Never by time |
+
+**One sandbox, one worker.** A sandbox's worker ID is the first 16 bytes
+of SHA-256 over `wh-sandbox-worker/v1`, the provider's ID and the
+sandbox's name, so a pod replaced under the same name (paused and resumed)
+is the same worker, never new capacity. A new receipt key under that name
+raises its enrollment, retires the old key, and revokes the old run
+tokens. A sandbox that registers before its `CapacityReserved` arrives is
+taken only while its provider has an offer waiting for it; otherwise it's
+told to register again after.
+
+#### Credentials and revoking
+
+A provider signs each request as a worker does, with `x-wh-provider` and
+its own key, and the Studio checks it the same way: the time window,
+replay, its own rate, the body's hash, and signed refusals.
+
+A sandbox carries `Authorization: Bearer whsbx1.<payload>.<signature>`,
+minted by its provider and signed with the provider's key. The payload
+names the control plane, the provider, the sandbox, its worker ID, its
+boot, `rk` and `exp`. The Studio takes it when:
+
+- the provider is active or draining, and signed it;
+- it's for this control plane, and the worker is the sandbox's derived ID;
+- `exp` hasn't passed (with the 5-minute allowance), and is at most 10
+  minutes ahead of the Studio's clock. So no credential works for more
+  than 15 minutes after the Studio first sees it, whatever the provider's
+  clock says;
+- `rk`, the receipt key's fingerprint (the first 16 bytes of SHA-256 over
+  `ed25519:<hex>`), matches the sandbox's current key once it has one. A
+  retired key's credential gets a final 401; an unknown one a temporary
+  401, so a new pod that's ahead of its `CapacityReserved` tries again;
+- the sandbox isn't gone or revoked.
+
+Logs never hold one: `whsbx1.` tokens are redacted.
+
+| To | Run | What happens |
+| --- | --- | --- |
+| Stop a provider for good | `wh providers revoke yard --reason "…"` | At once, its key and every credential it minted stop working, its sandboxes' workers are revoked with their run tokens, their live attempts go uncertain, and offers it hasn't filled end not started, their runs queued again. Its pending commands are voided; a `ReleaseSandbox` for each sandbox (its volume deleted) and then `Revoke` go to it in one signed reply to its next exchange, and after that it gets a final 401 |
+| Stop one sandbox | `wh workers revoke yard:sbx-1 --reason "…"` | It sticks to that sandbox name whatever receipt key comes later: the provider must use a new name. A reservation onto it is refused, and the run queued again |
+| Send a provider nothing new | `wh providers drain yard` | Its unfilled offers go back to the queue. Its sandboxes keep their runs, and their credentials still work |
+
+#### Restarts
+
+- **The Studio's hub restarts.** Every session ends, and the provider and
+  its sandboxes register again, as workers do. Commands queued for them
+  (`ReserveCapacity`, `Wake`, `ReleaseSandbox`) are kept until
+  acknowledged. An offer's renewal and a sandbox's start allowance are held
+  in memory, so both count again from the hub's start: a queued offer has
+  30 s to be reported queued again, and a reserved sandbox has
+  `execution.sandbox_start_after` again to register.
+- **The provider goes quiet.** After 30 s, its unfilled offers show
+  `unreachable`. After `execution.withdraw_after` more (2 minutes), they go
+  back to the queue. An offer it doesn't acknowledge within
+  `execution.offer_unacked_after` goes back too. Sandboxes that have
+  registered are judged by their own links, as Macs are.
+- **The provider restarts.** Its register lists the reservations it still
+  holds; an acknowledged offer it no longer holds ends not started
+  (`new_boot`), and its run is queued again. Its sandboxes are workers of
+  their own and aren't touched.
+- **A sandbox's pod is replaced.** It's the same worker. Its new boot
+  registers, and its attempts are settled against what it reports, as a
+  Mac's are; an attempt its new boot doesn't have (its volume was lost)
+  is settled by proof, as above.
+
+#### Stand-ins, and what isn't built
+
+- **`SimProvider`** (`src/control/sim_provider.rs`) runs in the
+  simulator, on its fake clock, against the control plane's real routes.
+  It enrolls as a provider, offers pools, mints `whsbx1` credentials, and
+  runs sandboxes that prepare from a bundle, run, sign receipts, pause when
+  idle and wake on `Wake`. The provider tests and the simulated soak use it.
+- **`scripts/fake-yard`** is the same over HTTP, for `scripts/e2e.sh
+  providers`: enroll from a code file, queue for a while
+  (`--queue-s`), pause idle sandboxes (`--idle-suspend-s`), and faults: a
+  deleted volume, going quiet, stale credentials.
+- **Not built.** A real provider; the worker that runs inside a sandbox
+  (a Linux build of the worker); handing a sandbox its credential and
+  receipt key (a Kubernetes Secret), and refreshing that credential
+  through the provider's gateway; and a provider's merged attempt stream
+  (attempt events come from each sandbox; one from a provider is refused).
+  Real Kubernetes workers are follow-on work.
 
 ### Answering from anywhere
 
@@ -669,10 +836,12 @@ is in use, and why. Rex hosts reached with `rex -S` stay on the command.
 The `exec_*` tables, by what they do (each is in [Every table,
 classed](#every-table-classed)):
 
-- **Workers:** `exec_workers` (each worker, its grant and state),
-  `exec_worker_keys`, `exec_runtimes` (which worker drives each Rex),
-  `exec_invites` (by hash), `exec_pools`, `exec_audit` (your actions on
-  workers, pools and invites), `exec_providers` (unused until providers).
+- **Workers:** `exec_workers` (each worker, a provider's sandboxes
+  included, its grant and state), `exec_worker_keys`, `exec_runtimes`
+  (which worker drives each Rex), `exec_invites` (by hash), `exec_pools`
+  (host pools), `exec_providers` (each provider, its grant, state and the
+  pools it offers), `exec_audit` (your actions on workers, providers, pools
+  and invites).
 - **Runs:** `exec_requests` and `exec_owner_commands` (for answering a
   replay), `exec_runs`, `exec_attempts`, `exec_bindings`,
   `exec_activations`, `exec_allocations` (slots and permits held),
@@ -689,10 +858,11 @@ None of them crosses to a paired hub, and none is ever taken from one.
 
 **The change feed.** The apps and `wh run follow` read
 `/api/v1/snapshot` once, then `/api/v1/changes` from its cursor (a long
-poll of up to 25 s), for runs, workers, pools, effects, lineages and
-docket hints. Each change row is written by a trigger in the same
-transaction as what changed. A cursor that's too old, from another epoch,
-or past the end gets 410, and the client takes a fresh snapshot.
+poll of up to 25 s), for runs, workers, providers, pools (a provider's
+included), effects, lineages and docket hints. Each change row is written
+by a trigger in the same transaction as what changed. A cursor that's too
+old, from another epoch, or past the end gets 410, and the client takes a
+fresh snapshot.
 
 **Compaction and retention**, hourly, in batches under the hub lock:
 
@@ -718,13 +888,14 @@ anything.
 | To see | Run |
 | --- | --- |
 | Every worker: kind, state, last heard, pools, slots, Rex backend, live runs | `wh workers ls`, `wh workers show mbp` |
+| Every provider: state, link, pools and grant | `wh providers ls`, `wh providers show yard` |
 | A worker's own view: its links, Rex backend and why, journal, what it holds, its workspaces | `wh worker status` on that Mac (it reads its own journal, not the Studio) |
 | Why a run waits, or went where it did | `wh run why S-12/r1`, `wh run start --preview` |
 | A run and its attempts | `wh run show S-12/r1` |
 | The pools | `wh pools ls` |
 | The effects | `wh effect ls` |
 | What needs you | `wh attention` |
-| The hub's log | `wh logs`. The control plane's lines start with `runs:`, the workers' link with `workers:` ("workers: mbp hasn't exchanged for 30 s: its 4 live attempt(s) are unreachable") |
+| The hub's log | `wh logs`. The control plane's lines start with `runs:`, the workers' link with `workers:` ("workers: mbp hasn't exchanged for 30 s: its 4 live attempt(s) are unreachable"), and providers' with `providers:` |
 
 `wh doctor` has a **Fleet** group, from `GET /api/v1/doctor`, each line
 with its fix:
@@ -770,7 +941,13 @@ The bad ones that need you show in the Inbox's Attention too.
 - **Agents run as you.** A host worker's agents can read the worker's key,
   every run's token file and the hub's socket. Only a separate user or a
   sandbox could contain a hostile agent.
-- **No providers.** Cloud providers and sandboxes aren't supported yet.
+- **No real provider yet.** The control plane takes providers and their
+  sandboxes, tested against stand-ins only. What runs inside a sandbox, how
+  it gets its credential, and real Kubernetes workers are follow-on work
+  ([Stand-ins, and what isn't built](#stand-ins-and-what-isnt-built)).
+- **Providers are command-line only.** `wh providers` and its routes
+  manage them; the apps show their pools, read only, and their sandboxes
+  as workers. `wh doctor` has no line for them yet.
 
 ## Who a hub is
 

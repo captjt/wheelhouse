@@ -222,7 +222,7 @@ by its docket, `S-12/r1`, and an attempt `S-12/r1.2`. Each command takes
 | Command | What it does |
 | --- | --- |
 | `wh run start [-C DIR] [--docket D] "prompt"` | Start an agent as a run, and print `S-12/r1 queued (request …)`. `--codex`, `--agy`, `--pi` and `--title` as for `wh start`. `--wait` follows it until its agent runs |
-| `wh run start … --on mbp`, `--auto`, `--pool NAME` | Where it runs: that worker, wherever it fits, or one of a pool's workers. Without them, a folder runs on this Mac and a Git workspace wherever it fits |
+| `wh run start … --on mbp`, `--auto`, `--pool NAME` | Where it runs: that worker, wherever it fits, or one of a pool's workers (or, for a provider's pool such as `yard:rex-claude`, one of its sandboxes). Without them, a folder runs on this Mac and a Git workspace wherever it fits |
 | `wh run start … --repo OWNER/NAME --head SHA [--base SHA]` | A fresh Git checkout of that commit, in place of a folder |
 | `wh run start … --requires X`, `--priority interactive\|normal\|background` | A label or tool the worker must have (repeat it), and how soon it goes |
 | `wh run start … --preview` | Where it would start, or why it would wait. Starts nothing |
@@ -246,13 +246,17 @@ On the Studio:
 | --- | --- |
 | `wh workers ls` | The workers: each one's state, when it was last heard, its pools, slots in use, Rex backend, and live runs |
 | `wh workers show W` | One worker, with its live attempts |
-| `wh workers invite NAME [--projects …] [--roles …] [--slots N] [--pool P] [--label L] [--ttl 15m]` | A one-use code for a Mac to enroll as NAME, shown once. `--rotate` makes one for a new key on a worker enrolled already |
+| `wh workers invite NAME [--projects …] [--roles …] [--slots N] [--pool P] [--label L] [--ttl 15m]` | A one-use code for a Mac to enroll as NAME, shown once. `--rotate` makes one for a new key on a worker enrolled already. `--provider` makes one for a sandbox provider, with its pools as `NAME:<template>` |
 | `wh workers grant W [--projects …] [--roles …] [--slots N] [--pools …] [--labels …]` | Change what a worker takes. Each option given replaces its own |
 | `wh workers drain W`, `wh workers undrain W` | Send it no new runs, or send them again. What it runs goes on |
 | `wh workers revoke W --reason "…"` | It takes nothing more, and its key stops working. Its live runs go uncertain |
 | `wh pools ls`, `wh pools show NAME` | The pools, and who's in each |
 | `wh pools set NAME [--description …] [--projects …] [--roles …]` | Make a pool, or change what its runs may be |
 | `wh pools rm NAME` | Remove one no worker, invite or live run names |
+| `wh providers ls`, `wh providers show P` | Sandbox providers: each one's state, link, pools and grant |
+| `wh providers grant P [--pools …] [--labels …] [--projects …] [--roles …]` | Change what a provider takes. Each option given replaces its own |
+| `wh providers drain P`, `wh providers undrain P` | Send it no new runs, or send them again |
+| `wh providers revoke P --reason "…"` | Its key and its sandboxes' credentials stop working at once, and its sandboxes are released |
 
 On the Mac that's a worker:
 
