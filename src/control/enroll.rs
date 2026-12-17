@@ -192,6 +192,7 @@ pub const SANDBOX_MAX_S: i64 = 10 * 60;
 
 /// What a `whsbx1` credential says (§10.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SandboxClaim {
     pub v: u32,
     pub control: ControlId,
@@ -201,6 +202,11 @@ pub struct SandboxClaim {
     pub boot: crate::execution::ids::BootId,
     /// Unix seconds.
     pub exp: i64,
+}
+
+/// Whether a sandbox name is valid (§10.3, S6): 1 to 128 ASCII characters of `[A-Za-z0-9._-]`.
+pub fn sandbox_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// The worker ID a sandbox has (§10.3): the first 16 bytes of
@@ -254,6 +260,7 @@ pub fn verify_sandbox(bearer: &str, c: &SandboxCheck<'_>) -> Result<SandboxClaim
     anyhow::ensure!(keys::verify_by(c.provider_key, &sandbox_message(&payload), &sig), "the provider didn't sign this credential");
     let claim: SandboxClaim = serde_json::from_slice(&payload).map_err(|e| anyhow!("its payload isn't a sandbox claim: {e}"))?;
     anyhow::ensure!(claim.v == 1, "a sandbox credential of version {}", claim.v);
+    anyhow::ensure!(sandbox_name_ok(&claim.sandbox), "the sandbox name isn't valid");
     anyhow::ensure!(claim.control == c.control, "the credential is for another control plane");
     anyhow::ensure!(claim.provider == c.provider, "the credential is another provider's");
     anyhow::ensure!(claim.worker == sandbox_worker(claim.provider, &claim.sandbox), "the credential's worker isn't its sandbox's");
@@ -683,14 +690,18 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
                 return Ok(Err(NotEnrolled::Bad(api_error(ErrorCode::LabelTaken, format!("A provider is enrolled as {label} already.")))));
             }
             // Re-enroll a revoked provider under its existing ID, raising enrollment.
-            let again: Option<(String, i64)> = c
-                .query_row("SELECT provider_id, enrollment FROM exec_providers WHERE label = ?1 AND state = 'revoked' ORDER BY updated_at DESC LIMIT 1", [&label], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
+            // A revoked provider must bring a new key so credentials minted before the revoke stay dead (S4).
+            let again: Option<(String, i64, String)> = c
+                .query_row("SELECT provider_id, enrollment, key FROM exec_providers WHERE label = ?1 AND state = 'revoked' ORDER BY updated_at DESC LIMIT 1", [&label], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })
                 .optional()?;
             let grant_s = serde_json::to_string(&grant)?;
             let (provider, enrollment) = match again {
-                Some((id, n)) => {
+                Some((id, n, old_key)) => {
+                    if req.key == old_key {
+                        return Ok(Err(NotEnrolled::Bad(api_error(ErrorCode::Malformed, "Re-enrolling a revoked provider requires a new key."))));
+                    }
                     let provider = ProviderId::parse(&id).map_err(|e| anyhow!("{e}"))?;
                     let enrollment = n as EnrollmentGen + 1;
                     c.execute(

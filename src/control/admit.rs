@@ -881,6 +881,9 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
             Ok((Disposition::Admitted, None, None))
         }
         EventBody::CapacityReserved { offer, sandbox, worker, receipt_key } => {
+            if !super::enroll::sandbox_name_ok(&sandbox) {
+                return refused(ReasonCode::IdentityConflict);
+            }
             if super::enroll::sandbox_worker(provider, &sandbox) != worker {
                 return refused(ReasonCode::IdentityConflict);
             }
@@ -906,11 +909,11 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                 };
                 offers.into_iter().find(|o| o.pool == want).map(|o| o.capabilities)
             });
-            super::providers::upsert_sandbox_worker(c, provider, &sandbox, worker, Some(&receipt_key), pool_caps.as_ref(), at)?;
+            let enrollment = super::providers::upsert_sandbox_worker(c, provider, &sandbox, worker, Some(&receipt_key), pool_caps.as_ref(), at)?;
             c.execute(
-                "UPDATE exec_attempts SET worker_id = ?3, enrollment = 1, first_enrollment = 1, obs_quality = 'current', obs_reason = NULL, obs_at = ?4
+                "UPDATE exec_attempts SET worker_id = ?3, enrollment = ?4, first_enrollment = ?4, obs_quality = 'current', obs_reason = NULL, obs_at = ?5
                  WHERE run_id = ?1 AND n = ?2",
-                params![a.run_id.hex(), a.n, worker.hex(), at],
+                params![a.run_id.hex(), a.n, worker.hex(), i64::from(enrollment), at],
             )?;
             let slots = run.spec().map(|s| s.resources.slots).unwrap_or(1);
             cs::allocate(c, a.attempt_ref(), &cs::slot_class(worker), slots, "claimed", at)?;
@@ -976,12 +979,16 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                     }
                 }
             } else {
-                // Volume deleted: mark sandbox worker revoked so verify_sandbox
-                // sees gone = true, revoke run tokens, end unbound via A3, and
-                // reconcile live attempts to Lost or NotStarted by positive proof.
-                let exists: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM exec_workers WHERE worker_id = ?1)", [worker.hex()], |r| r.get(0))?;
+                // Volume deleted: unknown sandbox names are a no-op (S1); for a known
+                // sandbox row, mark it revoked so verify_sandbox sees gone = true, revoke
+                // run tokens, end unbound via A3, and reconcile live attempts by proof.
+                let exists: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM exec_workers WHERE worker_id = ?1 AND kind = 'sandbox' AND provider_id = ?2)",
+                    params![worker.hex(), provider.hex()],
+                    |r| r.get(0),
+                )?;
                 if !exists {
-                    super::providers::upsert_sandbox_worker(c, provider, &sandbox, worker, None, None, at)?;
+                    return Ok((Disposition::Admitted, None, None));
                 }
                 c.execute("UPDATE exec_workers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE worker_id = ?1", params![worker.hex(), at])?;
                 super::agent_api::revoke_worker(c, worker, at)?;

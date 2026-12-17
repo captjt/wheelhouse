@@ -190,18 +190,26 @@ struct Row {
     state: String,
     kind: String,
     label: String,
+    provider_id: Option<String>,
 }
 
 fn row(c: &rusqlite::Connection, w: WorkerId) -> Result<Option<Row>> {
-    Ok(c.query_row("SELECT key, enrollment, state, kind, label FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
-        Ok(Row { key: r.get::<_, Option<String>>(0)?.unwrap_or_default(), enrollment: r.get::<_, i64>(1)? as EnrollmentGen, state: r.get(2)?, kind: r.get(3)?, label: r.get(4)? })
+    Ok(c.query_row("SELECT key, enrollment, state, kind, label, provider_id FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
+        Ok(Row {
+            key: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+            enrollment: r.get::<_, i64>(1)? as EnrollmentGen,
+            state: r.get(2)?,
+            kind: r.get(3)?,
+            label: r.get(4)?,
+            provider_id: r.get(5)?,
+        })
     })
     .optional()?)
 }
 
 fn provider_row(c: &rusqlite::Connection, p: ProviderId) -> Result<Option<Row>> {
     Ok(c.query_row("SELECT key, enrollment, state, kind, label FROM exec_providers WHERE provider_id = ?1", [p.hex()], |r| {
-        Ok(Row { key: r.get(0)?, enrollment: r.get::<_, i64>(1)? as EnrollmentGen, state: r.get(2)?, kind: r.get(3)?, label: r.get(4)? })
+        Ok(Row { key: r.get(0)?, enrollment: r.get::<_, i64>(1)? as EnrollmentGen, state: r.get(2)?, kind: r.get(3)?, label: r.get(4)?, provider_id: None })
     })
     .optional()?)
 }
@@ -312,13 +320,28 @@ fn known(c: &rusqlite::Connection, worker: WorkerId) -> std::result::Result<Row,
     }
 }
 
+/// Whether a revoked provider still has pending `ReleaseSandbox` or `Revoke`
+/// commands waiting to be delivered once on its next exchange (S3/P5, V14f).
+fn provider_has_pending_revoke(c: &rusqlite::Connection, provider: ProviderId) -> Result<bool> {
+    let principal = cs::provider_principal(provider);
+    let pending = cs::outbox_pending(c, &principal)?;
+    Ok(pending.iter().any(|cmd| matches!(cmd.body, Command::Revoke(_) | Command::ReleaseSandbox(_))))
+}
+
 /// The provider a request names, as it is now: known and taking requests
-/// (`active`, `draining`, or `quarantined`, which still reports).
-fn known_provider(c: &rusqlite::Connection, provider: ProviderId) -> std::result::Result<Row, Deny> {
+/// (`active`, `draining`, or `quarantined`, which still reports), plus one
+/// post-revoke exchange while `ReleaseSandbox`/`Revoke` are still pending (S3/P5).
+fn known_provider_for(c: &rusqlite::Connection, provider: ProviderId, allow_revoke_drain: bool) -> std::result::Result<Row, Deny> {
     let r = provider_row(c, provider).map_err(|e| Deny::from(unavailable("reading a provider", &e)))?;
     match r {
         Some(r) if matches!(r.state.as_str(), "active" | "draining" | "quarantined") => Ok(r),
-        Some(r) if r.state == "revoked" => Err(final_401("This provider was revoked here.", REVOKED)),
+        Some(r) if r.state == "revoked" => {
+            if allow_revoke_drain && provider_has_pending_revoke(c, provider).map_err(|e| Deny::from(unavailable("reading provider outbox", &e)))? {
+                Ok(r)
+            } else {
+                Err(final_401("This provider was revoked here.", REVOKED))
+            }
+        }
         _ => Err(final_401("This provider isn't enrolled here.", NOT_ENROLLED)),
     }
 }
@@ -349,13 +372,18 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
         let c = core.store.conn();
         let prov = provider_row(c, peek.provider).map_err(|e| Deny::from(unavailable("reading a provider", &e)))?;
         let prov = match prov {
-            Some(r) if r.state == "active" => r,
+            Some(r) if matches!(r.state.as_str(), "active" | "draining") => r,
             Some(r) if r.state == "revoked" => return Err(final_401("This sandbox's provider was revoked here.", REVOKED)),
-            Some(_) => return Err(unauthenticated("This sandbox's provider isn't active.").into()),
+            Some(_) => return Err(unauthenticated("This sandbox's provider isn't active or draining.").into()),
             None => return Err(final_401("This sandbox's provider isn't enrolled here.", NOT_ENROLLED)),
         };
         let derived = enroll::sandbox_worker(peek.provider, &peek.sandbox);
         let wrow = row(c, derived).map_err(|e| Deny::from(unavailable("reading a sandbox worker", &e)))?;
+        if let Some(ref wr) = wrow
+            && (wr.kind != "sandbox" || wr.provider_id.as_deref() != Some(peek.provider.hex().as_str()))
+        {
+            return Err(unauthenticated("This sandbox credential doesn't match a sandbox worker of this provider.").into());
+        }
         let gone = wrow.as_ref().is_some_and(|r| r.state == "revoked");
         let enrollment = wrow.as_ref().map_or(1, |r| r.enrollment);
         let label = wrow.as_ref().map_or_else(|| format!("{}:{}", prov.label, peek.sandbox), |r| r.label.clone());
@@ -371,19 +399,25 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
     let check = enroll::SandboxCheck { control, provider: peek.provider, provider_key: &prov.key, gone, now_ms };
     // Signature verified off the hub lock.
     let claim = enroll::verify_sandbox(bearer, &check).map_err(|e| Deny::from(unauthenticated(format!("Sandbox credential refused: {e}."))))?;
-    // Recheck under the hub lock and enforce per-sandbox rate limit.
+    // Recheck under the hub lock and enforce both provider and sandbox rate limits (S1, S6, Drain).
     {
         let core = shared.lock();
         let c = core.store.conn();
         match provider_row(c, claim.provider).map_err(|e| Deny::from(unavailable("reading a provider", &e)))? {
-            Some(now_p) if now_p.state == "active" && now_p.key == prov.key => {}
+            Some(now_p) if matches!(now_p.state.as_str(), "active" | "draining") && now_p.key == prov.key => {}
             Some(now_p) if now_p.state == "revoked" => return Err(final_401("This sandbox's provider was revoked here.", REVOKED)),
-            Some(_) => return Err(unauthenticated("This sandbox's provider isn't active.").into()),
+            Some(_) => return Err(unauthenticated("This sandbox's provider isn't active or draining.").into()),
             None => return Err(final_401("This sandbox's provider isn't enrolled here.", NOT_ENROLLED)),
         }
-        if row(c, claim.worker).map_err(|e| Deny::from(unavailable("reading a sandbox worker", &e)))?.is_some_and(|r| r.state == "revoked") {
-            return Err(unauthenticated("The sandbox is gone.").into());
+        if let Some(wr) = row(c, claim.worker).map_err(|e| Deny::from(unavailable("reading a sandbox worker", &e)))? {
+            if wr.kind != "sandbox" || wr.provider_id.as_deref() != Some(claim.provider.hex().as_str()) {
+                return Err(unauthenticated("This sandbox credential doesn't match a sandbox worker of this provider.").into());
+            }
+            if wr.state == "revoked" {
+                return Err(unauthenticated("The sandbox is gone.").into());
+            }
         }
+        links.rate_limit_peer(PeerKey::Provider(claim.provider))?;
         links.rate_limit_peer(PeerKey::Worker(claim.worker))?;
     }
     Ok(Authed {
@@ -417,12 +451,13 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap) 
     let now = crate::fleet::link::now_ms();
     let Headers { peer, time: t, sig, body } = signed_headers(h, now, has_provider)?;
     let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path()).to_string();
+    let allow_revoke_drain = *method == Method::POST && uri.path() == "/worker/v1/exchange";
     let (r, control, authority, links) = {
         let core = shared.lock();
         let c = core.store.conn();
         let r = match peer {
             PeerKey::Worker(w) => known(c, w)?,
-            PeerKey::Provider(p) => known_provider(c, p)?,
+            PeerKey::Provider(p) => known_provider_for(c, p, allow_revoke_drain)?,
         };
         let control: Option<String> = c
             .query_row("SELECT v FROM meta WHERE k = ?1", [cs::META_CONTROL], |x| x.get(0))
@@ -455,7 +490,7 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap) 
         // when it's so now, else one that passes (M2-A r1, Proto-S6).
         let recheck = match peer {
             PeerKey::Worker(w) => known(core.store.conn(), w),
-            PeerKey::Provider(p) => known_provider(core.store.conn(), p),
+            PeerKey::Provider(p) => known_provider_for(core.store.conn(), p, allow_revoke_drain),
         };
         match recheck {
             Ok(now_r) if now_r == r => {}
@@ -1633,10 +1668,31 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         let c = tx.conn();
         let w = who.worker;
         if let AuthedKind::Sandbox { provider, ref sandbox, .. } = who.kind {
-            // §10.3: a sandbox worker may register before its provider's
-            // CapacityReserved lands. Ensure its row exists with the provider's grant.
+            // S2: re-read exec_providers.state (and key) inside the commit so a register
+            // racing a revoke never leaves an active sandbox row behind.
+            match provider_row(c, provider)? {
+                Some(now_p) if now_p.state == "revoked" => {
+                    return Ok(Err(final_401("This sandbox's provider was revoked here.", REVOKED)));
+                }
+                Some(now_p) if matches!(now_p.state.as_str(), "active" | "draining") && now_p.key == who.key => {}
+                Some(_) => {
+                    return Ok(Err(unauthenticated("This sandbox's provider isn't active or draining.").into()));
+                }
+                None => {
+                    return Ok(Err(final_401("This sandbox's provider isn't enrolled here.", NOT_ENROLLED)));
+                }
+            }
+            // §10.3 + S1: a sandbox worker may register before its provider's
+            // CapacityReserved lands ONLY while its provider holds an unbound
+            // Offered attempt. Otherwise refuse with a transient 401 so a provider
+            // cannot mint unbounded sandbox rows.
             let exists: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM exec_workers WHERE worker_id = ?1)", [w.hex()], |x| x.get(0))?;
             if !exists {
+                let has_unbound_offer: bool =
+                    c.query_row("SELECT EXISTS (SELECT 1 FROM exec_attempts WHERE provider_id = ?1 AND worker_id IS NULL AND phase = 'offered')", [provider.hex()], |x| x.get(0))?;
+                if !has_unbound_offer {
+                    return Ok(Err(unauthenticated("No pending offer waits for this sandbox yet: register again after CapacityReserved.").into()));
+                }
                 super::providers::upsert_sandbox_worker(c, provider, sandbox, w, None, None, &at)?;
             }
         }
@@ -1793,7 +1849,17 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
     let principal = r.principal;
     let tag = principal.tag();
     let provider_principal = cs::provider_principal(p);
-    let pools_json = serde_json::to_string(&r.pools).map_err(|e| Deny::from(unavailable("encoding provider pools", &e.into())))?;
+    // S5 / P13: a provider's pool must be named `<own label>:<template>` with a valid template name.
+    let mut valid_pools = Vec::with_capacity(r.pools.len());
+    for offer in &r.pools {
+        let expected = format!("{}:{}", who.label, offer.template);
+        if offer.pool == expected && crate::control::pools::name_ok(&offer.template) {
+            valid_pools.push(offer.clone());
+        } else {
+            say!("providers: {} ({}) offered invalid pool {:?} (template {:?}): dropped", who.label, p.short(), offer.pool, offer.template);
+        }
+    }
+    let pools_json = serde_json::to_string(&valid_pools).map_err(|e| Deny::from(unavailable("encoding provider pools", &e.into())))?;
     let mut core = shared.lock();
     let key = enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?;
     let links = core.workers.clone();
@@ -2231,6 +2297,37 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         let mut core = shared.lock();
         (enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?, core.workers.clone())
     };
+    // S3 / P5 (V14f for providers): if this provider is already revoked and still has
+    // pending ReleaseSandbox / Revoke commands (e.g. it was between polls when revoked),
+    // deliver them once in a signed 200 reply without admitting events, then final 401 after.
+    if let AuthedKind::Provider(p) = who.kind {
+        let drain_cmds: Option<Vec<WireCommand>> = {
+            let mut core = shared.lock();
+            let is_revoked = provider_row(core.store.conn(), p).map_err(|e| Deny::from(unavailable("reading a provider", &e)))?.is_some_and(|r| r.state == "revoked");
+            if is_revoked {
+                let pending = cs::outbox_pending(core.store.conn(), &principal).map_err(|e| Deny::from(unavailable("reading commands", &e)))?;
+                let revoke_cmds: Vec<WireCommand> = pending.into_iter().filter(|c| matches!(c.body, Command::Revoke(_) | Command::ReleaseSandbox(_))).collect();
+                if revoke_cmds.is_empty() {
+                    return Err(final_401("This provider was revoked here.", REVOKED));
+                }
+                if let Some(max_seq) = revoke_cmds.iter().map(|c| c.cmd_seq).max() {
+                    let _ = core.store.write(|tx| {
+                        cs::ack_commands(tx.conn(), &principal, max_seq)?;
+                        Ok(())
+                    });
+                }
+                Some(revoke_cmds)
+            } else {
+                None
+            }
+        };
+        if let Some(revoke_cmds) = drain_cmds {
+            let reply =
+                ExchangeResponse { header: req.header.clone(), acks: Vec::new(), commands: fill(revoke_cmds, &tuning), need: Vec::new(), snapshot_wanted: false, grant: None };
+            let bytes = serde_json::to_vec(&reply).map_err(|e| Deny::from(unavailable("an exchange's reply", &e.into())))?;
+            return Ok((key, who.control, h.session, bytes));
+        }
+    }
     if links.is_cloned_peer(peer) {
         return Err(api_error(ErrorCode::DuplicateWorker, format!("Two processes register as {}: it's quarantined until an owner revokes it.", who.label)).into());
     }
@@ -2284,6 +2381,15 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             let revoke: Vec<WireCommand> = commands.into_iter().filter(|c| matches!(c.body, Command::Revoke(_) | Command::ReleaseSandbox(_))).collect();
             if revoke.is_empty() {
                 return Err(final_401("This peer was revoked here.", REVOKED));
+            }
+            if matches!(who.kind, AuthedKind::Provider(_))
+                && let Some(max_seq) = revoke.iter().map(|c| c.cmd_seq).max()
+            {
+                let mut core = shared.lock();
+                let _ = core.store.write(|tx| {
+                    cs::ack_commands(tx.conn(), &principal, max_seq)?;
+                    Ok(())
+                });
             }
             break revoke;
         }

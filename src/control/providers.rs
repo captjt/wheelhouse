@@ -253,9 +253,10 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
                 if reason.trim().is_empty() {
                     return Err(refused(ErrorCode::InvalidSpec, "Say why it's revoked (--reason)."));
                 }
-                // Void pending commands; queue Revoke for the waiting exchange.
+                // Void pending commands; queue ReleaseSandbox for every sandbox first and
+                // Revoke last (both in Lane::Control) so the revoked principal's sequence
+                // ends with Revoke (§10.5, S3/P5).
                 c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&subject])?;
-                cs::outbox_push(c, &subject, Lane::Control, None, None, Command::Revoke(wire::Revoke { reason: reason.clone() }), &at)?;
                 c.execute("UPDATE exec_providers SET state = 'revoked', session_id = NULL, updated_at = ?2 WHERE provider_id = ?1", params![provider.hex(), at])?;
                 // End unbound provider offers via A3 (requeued).
                 let unbound: Vec<(String, u32)> = {
@@ -277,9 +278,9 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
                     }
                 }
                 // V25: revoke all sandboxes owned by this provider, their tokens,
-                // and their attempts, and queue ReleaseSandbox for each sandbox.
+                // and their attempts, and queue ReleaseSandbox before Revoke.
                 let sandboxes: Vec<(String, Option<String>)> = {
-                    let mut st = tx.conn().prepare("SELECT worker_id, sandbox FROM exec_workers WHERE provider_id = ?1 AND state <> 'revoked'")?;
+                    let mut st = tx.conn().prepare("SELECT worker_id, sandbox FROM exec_workers WHERE provider_id = ?1 AND state <> 'revoked' ORDER BY created_at, worker_id")?;
                     st.query_map([provider.hex()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
                 };
                 for (wid, sbx) in sandboxes {
@@ -293,10 +294,11 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
                         cs::release_held(tx.conn(), a, &at)?;
                     }
                     if let Some(sandbox) = sbx {
-                        cs::outbox_push(tx.conn(), &subject, Lane::Run, None, None, Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox, keep_volume: false }), &at)?;
+                        cs::outbox_push(tx.conn(), &subject, Lane::Control, None, None, Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox, keep_volume: false }), &at)?;
                     }
                     revoked_sandboxes.push(w);
                 }
+                cs::outbox_push(tx.conn(), &subject, Lane::Control, None, None, Command::Revoke(wire::Revoke { reason: reason.clone() }), &at)?;
             }
         }
         let c = tx.conn();
@@ -354,6 +356,15 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
 /// (§10.3): `kind: sandbox`, `trust: sandbox`, the provider's grant, and
 /// `receipt_key` (when provided by `CapacityReserved`). Keeps one row across
 /// pod replacements (`exec_workers_sandbox`).
+///
+/// Rules (S2, S4, P8, Drain):
+/// - The provider must be `active` or `draining`.
+/// - Never clears `quarantined`.
+/// - When `receipt_key` differs from the existing row's key, raises `enrollment`,
+///   archives the old enrollment's outbox/streams (V14c, cmd_seq restarts at 1),
+///   retires the old key, revokes old tokens, and reactivates a `revoked` row.
+/// - Never reactivates a `revoked` row when the key is unchanged or absent.
+/// - Returns the row's current `EnrollmentGen`.
 pub fn upsert_sandbox_worker(
     c: &Connection,
     provider: ProviderId,
@@ -362,8 +373,10 @@ pub fn upsert_sandbox_worker(
     receipt_key: Option<&str>,
     pool_caps: Option<&Capabilities>,
     at: &str,
-) -> Result<()> {
+) -> Result<crate::execution::ids::EnrollmentGen> {
     let prov = cs::provider(c, provider)?.ok_or_else(|| anyhow!("no provider {provider}"))?;
+    anyhow::ensure!(matches!(prov.state.as_str(), "active" | "draining"), "provider {} is {}, not active or draining", prov.label, prov.state);
+    anyhow::ensure!(enroll::sandbox_name_ok(sandbox), "invalid sandbox name");
     let mut grant: Grant = serde_json::from_str(&prov.grant_json).unwrap_or(Grant {
         revision: 1,
         projects: Default::default(),
@@ -380,15 +393,48 @@ pub fn upsert_sandbox_worker(
     let existing = cs::worker(c, worker)?;
     match existing {
         Some(row) => {
-            let new_key = receipt_key.map(str::to_string).or(row.key.clone());
-            c.execute(
-                "UPDATE exec_workers SET label = ?2, key = COALESCE(?3, key), state = 'active', grant_json = ?4,
-                   capabilities = COALESCE(?5, capabilities), provider_id = ?6, sandbox = ?7, updated_at = ?8 WHERE worker_id = ?1",
-                params![worker.hex(), label, new_key, grant_s, caps_s, provider.hex(), sandbox, at],
-            )?;
-            if let Some(k) = receipt_key {
-                enroll::worker_keys(c, worker, None, row.enrollment, k, at)?;
+            anyhow::ensure!(row.kind == "sandbox", "worker {worker} is not a sandbox row");
+            if row.state == "quarantined" {
+                // Quarantine holds until an owner revokes it (M3r1-S10, S4/P8).
+                return Ok(row.enrollment);
             }
+            let key_changed = match (receipt_key, row.key.as_deref()) {
+                (Some(new_k), Some(old_k)) => new_k != old_k,
+                (Some(_), None) => row.state == "revoked", // fresh key after a keyless revoked row raises enrollment
+                (None, _) => false,
+            };
+            if row.state == "revoked" && !key_changed {
+                // Never reactivate a revoked sandbox without a new receipt key (S4/P8).
+                return Ok(row.enrollment);
+            }
+            let enrollment = if key_changed {
+                let next = row.enrollment + 1;
+                let wp = cs::worker_principal(worker);
+                c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&wp])?;
+                enroll::archive_principal(c, &wp, row.enrollment)?;
+                enroll::worker_keys(c, worker, Some((row.enrollment, row.key.as_deref())), next, receipt_key.unwrap(), at)?;
+                super::agent_api::revoke_worker(c, worker, at)?;
+                c.execute(
+                    "UPDATE exec_workers SET label = ?2, key = ?3, enrollment = ?4, state = 'active', grant_json = ?5,
+                       capabilities = COALESCE(?6, capabilities), provider_id = ?7, sandbox = ?8,
+                       session_id = NULL, boot_id = NULL, connection = 0, commands_acked = 0, inventory_rev = 0,
+                       obs_quality = 'unknown', updated_at = ?9 WHERE worker_id = ?1",
+                    params![worker.hex(), label, receipt_key, i64::from(next), grant_s, caps_s, provider.hex(), sandbox, at],
+                )?;
+                next
+            } else {
+                let new_key = receipt_key.map(str::to_string).or(row.key.clone());
+                c.execute(
+                    "UPDATE exec_workers SET label = ?2, key = COALESCE(?3, key), grant_json = ?4,
+                       capabilities = COALESCE(?5, capabilities), provider_id = ?6, sandbox = ?7, updated_at = ?8 WHERE worker_id = ?1",
+                    params![worker.hex(), label, new_key, grant_s, caps_s, provider.hex(), sandbox, at],
+                )?;
+                if let Some(k) = receipt_key {
+                    enroll::worker_keys(c, worker, None, row.enrollment, k, at)?;
+                }
+                row.enrollment
+            };
+            Ok(enrollment)
         }
         None => {
             c.execute(
@@ -399,9 +445,9 @@ pub fn upsert_sandbox_worker(
             if let Some(k) = receipt_key {
                 enroll::worker_keys(c, worker, None, 1, k, at)?;
             }
+            Ok(1)
         }
     }
-    Ok(())
 }
 
 /// Queue `Wake {sandbox}` to `worker`'s provider when `worker` is a sandbox
@@ -670,5 +716,441 @@ mod tests {
         // 4. Sandbox run token on /agent/v1/brief is refused (401).
         let req_agent = Request::builder().method("GET").uri("/agent/v1/brief").header("authorization", format!("Bearer {secret}")).body(Body::empty()).unwrap();
         assert_eq!(app.clone().oneshot(req_agent).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    fn r2_test_hub() -> (Shared, ControlId) {
+        let shared = crate::control::worker_api::tests::hub();
+        let control = cs::control_id(shared.lock().store.conn()).unwrap();
+        (shared, control)
+    }
+
+    fn r2_enroll_provider(shared: &Shared, label: &str, seed: u8) -> (ProviderId, Key) {
+        let grant = enroll::GrantInput {
+            projects: ["*".into()].into(),
+            roles: [crate::execution::spec::RoleKind::Agent].into(),
+            pools: [format!("{label}:rex-claude")].into(),
+            ..Default::default()
+        };
+        let inv =
+            enroll::invite(shared, enroll::InviteRequest { label: label.into(), kind: enroll::EnrollKind::Provider, rotate: false, grant: Some(grant), ttl_s: None }).unwrap();
+        let key = Key::from_seed("prov", &[seed; 32]).unwrap();
+        let enrolled = enroll::enroll(
+            shared,
+            &enroll::Enroll { v: 1, code: inv.code, kind: enroll::EnrollKind::Provider, key: key.keyid(), label: label.into(), capabilities: None, prior: None },
+        )
+        .unwrap();
+        (ProviderId(enrolled.worker.0), key)
+    }
+
+    fn r2_inv() -> wire::Inventory {
+        wire::Inventory {
+            revision: 1,
+            base: None,
+            runtimes: vec![],
+            reservations: vec![],
+            launches: vec![],
+            capacity: wire::CapacityNow { slots_total: 1, slots_free: 1, unmanaged_agents: 0, disk_free_mb: 0, draining: false },
+        }
+    }
+
+    fn r2_mint(pkey: &Key, control: ControlId, provider: ProviderId, sandbox: &str, boot: BootId) -> String {
+        let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let worker = enroll::sandbox_worker(provider, sandbox);
+        enroll::sandbox_credential(pkey, &enroll::SandboxClaim { v: 1, control, provider, sandbox: sandbox.into(), worker, boot, exp: now_s + 480 })
+    }
+
+    fn r2_sandbox_reg(control: ControlId, worker: WorkerId, enrollment: u32, boot: BootId) -> wire::Register {
+        wire::Register {
+            v: 1,
+            minor_min: 0,
+            minor_max: 1,
+            control,
+            principal: wire::Principal::Worker { worker, enrollment },
+            boot,
+            capabilities: None,
+            pools: vec![],
+            inventory: r2_inv(),
+            cursors: wire::Cursors { commands_acked: 0, written: vec![] },
+        }
+    }
+
+    fn r2_provider_reg(control: ControlId, provider: ProviderId, boot: BootId, pools: Vec<wire::PoolOffer>) -> wire::Register {
+        wire::Register {
+            v: 1,
+            minor_min: 0,
+            minor_max: 1,
+            control,
+            principal: wire::Principal::Provider { provider, enrollment: 1 },
+            boot,
+            capabilities: None,
+            pools,
+            inventory: r2_inv(),
+            cursors: wire::Cursors { commands_acked: 0, written: vec![] },
+        }
+    }
+
+    async fn r2_send(shared: &Shared, method: &str, uri: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> (StatusCode, serde_json::Value) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = crate::control::worker_api::routes(shared.clone()).merge(crate::control::agent_api::routes(shared.clone())).with_state(shared.clone());
+        let mut b = Request::builder().method(method).uri(uri).header("content-type", "application/json");
+        for (k, v) in headers {
+            b = b.header(k, v);
+        }
+        let resp = app.oneshot(b.body(Body::from(body)).unwrap()).await.unwrap();
+        let st = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20).await.unwrap();
+        (st, serde_json::from_slice(&bytes).unwrap_or(json!({ "raw": String::from_utf8_lossy(&bytes) })))
+    }
+
+    fn r2_signed_provider(pkey: &Key, control: ControlId, provider: ProviderId, enrollment: u32, path: &str, body: &[u8]) -> Vec<(String, String)> {
+        static NEXT_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        let now = crate::fleet::link::now_ms();
+        let t = NEXT_MS.fetch_max(now, std::sync::atomic::Ordering::SeqCst).max(now) + 1;
+        NEXT_MS.store(t, std::sync::atomic::Ordering::SeqCst);
+        crate::control::worker_api::sign_provider_request(pkey, control, provider, enrollment, "POST", path, body, t).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+    }
+
+    /// S1: first sandbox register without an unbound Offered attempt is refused with
+    /// transient 401 (no row created); SandboxGone for unknown names creates no rows;
+    /// sandbox requests also charge the provider's rate bucket.
+    #[tokio::test]
+    async fn r2_s1_unbounded_sandbox_rows_and_provider_rate_bucket() {
+        let (shared, control) = r2_test_hub();
+        let (provider, pkey) = r2_enroll_provider(&shared, "yard", 71);
+        // 1. Register before any offer: must be refused with transient 401 and insert 0 rows.
+        let boot = BootId(cs::new_id());
+        let wid = enroll::sandbox_worker(provider, "ghost-001");
+        let cred = r2_mint(&pkey, control, provider, "ghost-001", boot);
+        let body = serde_json::to_vec(&r2_sandbox_reg(control, wid, 1, boot)).unwrap();
+        let (st, v) = r2_send(&shared, "POST", "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred}"))], body).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "register without offer must be refused 401: {v}");
+        assert!(v.get("refusal").is_none(), "refusal must be transient (no final refusal field): {v}");
+        let rows: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_workers WHERE provider_id = ?1", [provider.hex()], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "no sandbox row created without an unbound offer");
+
+        // 2. SandboxGone for unknown names inserts 0 rows.
+        let pboot = BootId(cs::new_id());
+        let preg = serde_json::to_vec(&r2_provider_reg(control, provider, pboot, vec![])).unwrap();
+        let (pst, pw) = r2_send(&shared, "POST", "/worker/v1/register", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/register", &preg), preg).await;
+        assert_eq!(pst, StatusCode::OK, "{pw}");
+        let header: wire::Header = serde_json::from_value(pw["header"].clone()).unwrap();
+        let events: Vec<wire::WireEvent> = (0..5)
+            .map(|i| {
+                let ev = wire::EventBody::SandboxGone { sandbox: format!("never-{i}"), volume_kept: false };
+                let bytes = serde_json::to_string(&ev).unwrap();
+                wire::WireEvent {
+                    stream: wire::Stream::Principal,
+                    seq: i + 1,
+                    event: crate::execution::ids::EventId(cs::new_id()),
+                    lane: wire::Lane::Run,
+                    digest: crate::execution::ids::Digest::of(bytes.as_bytes()),
+                    bytes,
+                }
+            })
+            .collect();
+        let ex = serde_json::to_vec(&wire::ExchangeRequest { header, ack_commands: 0, events, inventory: None, wait_ms: 0 }).unwrap();
+        let (est, ev) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex), ex).await;
+        assert_eq!(est, StatusCode::OK, "{ev}");
+        let rows_after: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_workers WHERE provider_id = ?1", [provider.hex()], |r| r.get(0)).unwrap();
+        assert_eq!(rows_after, 0, "SandboxGone for unknown names must insert 0 rows");
+
+        // 3. Sandbox requests charge the provider's rate bucket too (burst past RATE_BURST=400 across distinct sandbox names hits 429).
+        let mut hit_429 = false;
+        for i in 0..500 {
+            let s = format!("flood-{i}");
+            let b = BootId(cs::new_id());
+            let w = enroll::sandbox_worker(provider, &s);
+            let c = r2_mint(&pkey, control, provider, &s, b);
+            let body = serde_json::to_vec(&r2_sandbox_reg(control, w, 1, b)).unwrap();
+            let (st, _) = r2_send(&shared, "POST", "/worker/v1/register", vec![("authorization".into(), format!("Bearer {c}"))], body).await;
+            if st == StatusCode::TOO_MANY_REQUESTS {
+                hit_429 = true;
+                break;
+            }
+        }
+        assert!(hit_429, "flooding distinct sandbox names must trip the provider's rate bucket (429)");
+    }
+
+    /// S2: register racing a revoke re-reads `exec_providers.state` inside the commit
+    /// and refuses with final 401 `revoked`, leaving 0 active sandbox rows.
+    #[tokio::test]
+    async fn r2_s2_register_racing_revoke_refused_final_revoked() {
+        use axum::http::{HeaderMap, HeaderValue, Method};
+        let (shared, control) = r2_test_hub();
+        let (provider, pkey) = r2_enroll_provider(&shared, "yard", 72);
+        // Seed an unbound offer so first-register would be allowed while active.
+        {
+            let at = crate::time::now_ms();
+            let core = shared.lock();
+            let c = core.store.conn();
+            let run_id = RunId(cs::new_id());
+            let spec = crate::control::admit::tests::spec_a();
+            let digest = crate::execution::digest::spec_digest(&spec);
+            c.execute(
+                "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec_digest, spec, policy, principal, origin, desired, status, revision, current_n, holds_role, created_at, updated_at, queue_seq, queued_at)
+                 VALUES (?1, 'D-72', 1, 'agent', ?2, ?3, '{}', 'owner', 'api', 'run', 'placing', 1, 1, 1, ?4, ?4, 1, ?4)",
+                params![run_id.hex(), digest.as_str(), serde_json::to_string(&spec).unwrap(), at],
+            )
+            .unwrap();
+            cs::insert_provider_attempt(
+                c,
+                &cs::NewProviderAttempt {
+                    run_id,
+                    n: 1,
+                    provider_id: provider,
+                    offer_id: OfferId(cs::new_id()),
+                    workspace_key: "git:acme/api:isolated:1",
+                    placement: None,
+                    at: &at,
+                },
+            )
+            .unwrap();
+        }
+        let sandbox = "late-race";
+        let boot = BootId(cs::new_id());
+        let wid = enroll::sandbox_worker(provider, sandbox);
+        let cred = r2_mint(&pkey, control, provider, sandbox, boot);
+        let mut h = HeaderMap::new();
+        h.insert("authorization", HeaderValue::from_str(&format!("Bearer {cred}")).unwrap());
+        let who = crate::control::worker_api::authenticate(&shared, &Method::POST, &"/worker/v1/register".parse().unwrap(), &h).expect("authed before revoke");
+        // Revoke lands before register commits.
+        command(
+            &shared,
+            "yard",
+            &ProviderCommand { command_id: CommandId(cs::new_id()), action: WorkerAction::Revoke, expected_revision: 1, reason: Some("race".into()), grant: None },
+        )
+        .unwrap();
+        let err = crate::control::worker_api::register(&shared, &who, r2_sandbox_reg(control, wid, 1, boot)).expect_err("register after revoke must fail");
+        assert_eq!(err.refusal, Some("revoked"), "must return final revoked refusal: {err:?}");
+        let active: i64 =
+            shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_workers WHERE provider_id = ?1 AND state = 'active'", [provider.hex()], |r| r.get(0)).unwrap();
+        assert_eq!(active, 0, "no active sandbox row may survive a revoke race");
+    }
+
+    /// S3 + P5: revoking a provider queues ReleaseSandbox before Revoke and delivers them
+    /// in one signed 200 exchange reply even when the provider is between polls, before the final 401.
+    #[tokio::test]
+    async fn r2_s3_p5_revoked_provider_delivers_releases_before_revoke_between_polls() {
+        let (shared, control) = r2_test_hub();
+        let (provider, pkey) = r2_enroll_provider(&shared, "yard", 73);
+        let pboot = BootId(cs::new_id());
+        let preg = serde_json::to_vec(&r2_provider_reg(control, provider, pboot, vec![])).unwrap();
+        let (pst, pw) = r2_send(&shared, "POST", "/worker/v1/register", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/register", &preg), preg).await;
+        assert_eq!(pst, StatusCode::OK, "{pw}");
+        let header: wire::Header = serde_json::from_value(pw["header"].clone()).unwrap();
+        let wid = enroll::sandbox_worker(provider, "sb-rel");
+        let sbx_key = Key::from_seed("sbx-rel", &[73u8; 32]).unwrap();
+        {
+            let at = crate::time::now_ms();
+            let core = shared.lock();
+            upsert_sandbox_worker(core.store.conn(), provider, "sb-rel", wid, Some(&sbx_key.keyid()), None, &at).unwrap();
+        }
+        // Revoke while provider is NOT parked in an exchange.
+        let rev = cs::provider(shared.lock().store.conn(), provider).unwrap().unwrap().revision;
+        command(
+            &shared,
+            "yard",
+            &ProviderCommand { command_id: CommandId(cs::new_id()), action: WorkerAction::Revoke, expected_revision: rev, reason: Some("retire".into()), grant: None },
+        )
+        .unwrap();
+        // Next exchange receives one signed 200 carrying ReleaseSandbox first and Revoke last.
+        let ex1 = serde_json::to_vec(&wire::ExchangeRequest { header: header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+        let (st1, v1) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex1), ex1).await;
+        assert_eq!(st1, StatusCode::OK, "first post-revoke exchange must deliver releases+revoke: {v1}");
+        let resp1: wire::ExchangeResponse = serde_json::from_value(v1).unwrap();
+        let kinds: Vec<&'static str> = resp1
+            .commands
+            .iter()
+            .map(|c| match c.body {
+                Command::ReleaseSandbox(_) => "release_sandbox",
+                Command::Revoke(_) => "revoke",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["release_sandbox", "revoke"], "ReleaseSandbox must precede Revoke: {:?}", resp1.commands);
+        assert!(resp1.commands[0].cmd_seq < resp1.commands[1].cmd_seq);
+        // Subsequent exchange gets signed final 401 `revoked`.
+        let ex2 = serde_json::to_vec(&wire::ExchangeRequest { header, ack_commands: resp1.commands.last().unwrap().cmd_seq, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+        let (st2, v2) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex2), ex2).await;
+        assert_eq!(st2, StatusCode::UNAUTHORIZED, "second post-revoke exchange must get 401: {v2}");
+        assert_eq!(v2["refusal"], "revoked");
+    }
+
+    /// S4 + P8: new receipt_key raises sandbox enrollment & archives old outbox (cmd_seq restarts at 1);
+    /// upsert never clears quarantined and never reactivates revoked with the same key;
+    /// re-enrolling a revoked provider refuses the old key.
+    #[test]
+    fn r2_s4_p8_sandbox_reenrollment_quarantine_and_provider_new_key() {
+        let (shared, _control) = r2_test_hub();
+        let (provider, pkey) = r2_enroll_provider(&shared, "yard", 74);
+        let wid = enroll::sandbox_worker(provider, "sb-recreate");
+        let k1 = Key::from_seed("sbx-k1", &[11u8; 32]).unwrap();
+        let k2 = Key::from_seed("sbx-k2", &[12u8; 32]).unwrap();
+        let at = crate::time::now_ms();
+        {
+            let core = shared.lock();
+            let c = core.store.conn();
+            upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k1.keyid()), None, &at).unwrap();
+            // Push a pending command on enrollment 1's stream (cmd_seq = 1).
+            cs::outbox_push(c, &cs::worker_principal(wid), Lane::Control, None, None, Command::Drain(wire::Drain { reason: "old".into() }), &at).unwrap();
+            // Mark revoked, then upsert with SAME key -> stays revoked!
+            c.execute("UPDATE exec_workers SET state = 'revoked' WHERE worker_id = ?1", [wid.hex()]).unwrap();
+            let _ = upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k1.keyid()), None, &at);
+            assert_eq!(cs::worker(c, wid).unwrap().unwrap().state, "revoked", "same key must not reactivate revoked sandbox");
+
+            // Upsert with NEW key -> reactivates, raises enrollment to 2, archives old outbox so next cmd_seq is 1!
+            upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k2.keyid()), None, &at).unwrap();
+            let row = cs::worker(c, wid).unwrap().unwrap();
+            assert_eq!(row.state, "active");
+            assert_eq!(row.enrollment, 2, "new receipt_key must raise sandbox enrollment");
+            let old_pending = cs::outbox_pending(c, &cs::worker_principal(wid)).unwrap();
+            assert!(old_pending.is_empty(), "old enrollment's outbox must be archived (V14c): {old_pending:?}");
+            let next_cmd = cs::outbox_push(c, &cs::worker_principal(wid), Lane::Control, None, None, Command::Drain(wire::Drain { reason: "new".into() }), &at).unwrap();
+            assert_eq!(next_cmd.cmd_seq, 1, "cmd_seq must restart at 1 after V14c archive");
+
+            // Quarantined row must NEVER be cleared by upsert, even with a new key.
+            let k3 = Key::from_seed("sbx-k3", &[13u8; 32]).unwrap();
+            c.execute("UPDATE exec_workers SET state = 'quarantined' WHERE worker_id = ?1", [wid.hex()]).unwrap();
+            let _ = upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k3.keyid()), None, &at);
+            assert_eq!(cs::worker(c, wid).unwrap().unwrap().state, "quarantined", "upsert must never clear quarantined");
+        }
+
+        // Re-enrolling a revoked provider with the SAME key must be refused; NEW key succeeds.
+        command(
+            &shared,
+            "yard",
+            &ProviderCommand { command_id: CommandId(cs::new_id()), action: WorkerAction::Revoke, expected_revision: 1, reason: Some("rotate".into()), grant: None },
+        )
+        .unwrap();
+        let inv = enroll::invite(&shared, enroll::InviteRequest { label: "yard".into(), kind: enroll::EnrollKind::Provider, rotate: false, grant: None, ttl_s: None }).unwrap();
+        let same_res = enroll::enroll(
+            &shared,
+            &enroll::Enroll { v: 1, code: inv.code.clone(), kind: enroll::EnrollKind::Provider, key: pkey.keyid(), label: "yard".into(), capabilities: None, prior: None },
+        );
+        assert!(same_res.is_err(), "re-enrolling a revoked provider with its old key must be refused");
+        let new_key = Key::from_seed("prov-new", &[75u8; 32]).unwrap();
+        let ok_res = enroll::enroll(
+            &shared,
+            &enroll::Enroll { v: 1, code: inv.code, kind: enroll::EnrollKind::Provider, key: new_key.keyid(), label: "yard".into(), capabilities: None, prior: None },
+        );
+        assert!(ok_res.is_ok(), "re-enrolling a revoked provider with a new key must succeed: {ok_res:?}");
+    }
+
+    /// S5 + P13: provider pool offers whose name is not `<own label>:<template>`
+    /// (with valid pool template name) are dropped at register.
+    #[tokio::test]
+    async fn r2_s5_p13_provider_pool_names_validated_at_register() {
+        let (shared, control) = r2_test_hub();
+        let (provider, pkey) = r2_enroll_provider(&shared, "yard", 76);
+        let caps = crate::control::sim_provider::sandbox_capabilities("yard", "activation.delivery_gate");
+        let offers = vec![
+            wire::PoolOffer {
+                pool: "yard:rex-claude".into(),
+                template: "rex-claude".into(),
+                capabilities: caps.clone(),
+                affinity: crate::execution::worker::Affinity::Docket,
+                max: Some(4),
+            },
+            wire::PoolOffer { pool: "mac".into(), template: "mac".into(), capabilities: caps.clone(), affinity: crate::execution::worker::Affinity::Docket, max: Some(4) },
+            wire::PoolOffer { pool: "other:gpu".into(), template: "gpu".into(), capabilities: caps.clone(), affinity: crate::execution::worker::Affinity::Docket, max: Some(4) },
+            wire::PoolOffer { pool: "yard:wrong".into(), template: "rex-claude".into(), capabilities: caps, affinity: crate::execution::worker::Affinity::Docket, max: Some(4) },
+        ];
+        let pboot = BootId(cs::new_id());
+        let preg = serde_json::to_vec(&r2_provider_reg(control, provider, pboot, offers)).unwrap();
+        let (pst, pw) = r2_send(&shared, "POST", "/worker/v1/register", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/register", &preg), preg).await;
+        assert_eq!(pst, StatusCode::OK, "{pw}");
+        let view = get_one(&shared, "yard").unwrap();
+        let names: Vec<String> = view.pools.into_iter().map(|p| p.name).collect();
+        assert_eq!(names, vec!["yard:rex-claude".to_string()], "only valid <label>:<template> offers kept: {names:?}");
+    }
+
+    /// S6: sandbox names restricted to `[A-Za-z0-9._-]{1,128}`, `deny_unknown_fields` on `SandboxClaim`,
+    /// and derived row checked to be `kind = 'sandbox'` with matching `provider_id`.
+    #[test]
+    fn r2_s6_sandbox_names_deny_unknown_fields_and_row_kind() {
+        use base64::Engine;
+        let (shared, control) = r2_test_hub();
+        let (provider, pkey) = r2_enroll_provider(&shared, "yard", 77);
+        let now_ms = crate::fleet::link::now_ms();
+        let now_s = now_ms / 1000;
+        let check = enroll::SandboxCheck { control, provider, provider_key: &pkey.keyid(), gone: false, now_ms };
+
+        // Invalid sandbox names refused by verify_sandbox.
+        for bad in ["", "bad\nname", "has space", "a/b", &"x".repeat(129)] {
+            let boot = BootId(cs::new_id());
+            let cred = r2_mint(&pkey, control, provider, bad, boot);
+            assert!(enroll::verify_sandbox(&cred, &check).is_err(), "bad sandbox name {bad:?} must be refused");
+        }
+        // Valid name passes.
+        let good = r2_mint(&pkey, control, provider, "sb-d_1.ok", BootId(cs::new_id()));
+        assert!(enroll::verify_sandbox(&good, &check).is_ok());
+
+        // Unknown field in SandboxClaim payload refused (deny_unknown_fields).
+        let boot = BootId(cs::new_id());
+        let wid = enroll::sandbox_worker(provider, "sb-extra");
+        let payload = serde_json::to_vec(&json!({
+            "v": 1, "control": control, "provider": provider, "sandbox": "sb-extra",
+            "worker": wid, "boot": boot, "exp": now_s + 300, "extra_field": true
+        }))
+        .unwrap();
+        let mut msg = b"wh-sandbox-cred/v1\n".to_vec();
+        msg.extend_from_slice(&payload);
+        let sig = pkey.sign(&msg);
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let raw_cred = format!("whsbx1.{}.{}", b64.encode(&payload), b64.encode(sig));
+        assert!(enroll::verify_sandbox(&raw_cred, &check).is_err(), "unknown field in SandboxClaim must be refused");
+
+        // Derived row with kind != 'sandbox' refused at authenticate_sandbox.
+        let bad_sbx = "sb-host-collision";
+        let coll_wid = enroll::sandbox_worker(provider, bad_sbx);
+        let at = crate::time::now_ms();
+        shared
+            .lock()
+            .store
+            .conn()
+            .execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, revision, created_at, updated_at)
+                 VALUES (?1, 'host', 'host-coll', ?2, 1, 'active', '{}', 1, ?3, ?3)",
+                params![coll_wid.hex(), pkey.keyid(), at],
+            )
+            .unwrap();
+        let cred_coll = r2_mint(&pkey, control, provider, bad_sbx, boot);
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("authorization", axum::http::HeaderValue::from_str(&format!("Bearer {cred_coll}")).unwrap());
+        let auth_res = crate::control::worker_api::authenticate(&shared, &axum::http::Method::POST, &"/worker/v1/register".parse().unwrap(), &h);
+        assert!(auth_res.is_err(), "sandbox credential matching a non-sandbox worker row must be refused");
+    }
+
+    /// Drain decision: a draining provider's running sandboxes keep authenticating and exchanging.
+    #[tokio::test]
+    async fn r2_drain_draining_provider_sandboxes_keep_working() {
+        let (shared, control) = r2_test_hub();
+        let (provider, pkey) = r2_enroll_provider(&shared, "yard", 78);
+        let wid = enroll::sandbox_worker(provider, "sb-drain");
+        let sbx_key = Key::from_seed("sbx-drain", &[78u8; 32]).unwrap();
+        {
+            let at = crate::time::now_ms();
+            let core = shared.lock();
+            upsert_sandbox_worker(core.store.conn(), provider, "sb-drain", wid, Some(&sbx_key.keyid()), None, &at).unwrap();
+        }
+        // Drain the provider.
+        command(
+            &shared,
+            "yard",
+            &ProviderCommand { command_id: CommandId(cs::new_id()), action: WorkerAction::Drain, expected_revision: 1, reason: Some("maint".into()), grant: None },
+        )
+        .unwrap();
+        // Existing sandbox can still register and exchange while provider is draining!
+        let boot = BootId(cs::new_id());
+        let cred = r2_mint(&pkey, control, provider, "sb-drain", boot);
+        let reg_body = serde_json::to_vec(&r2_sandbox_reg(control, wid, 1, boot)).unwrap();
+        let (st, v) = r2_send(&shared, "POST", "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred}"))], reg_body).await;
+        assert_eq!(st, StatusCode::OK, "draining provider's sandbox must keep registering: {v}");
+        let welcome: wire::Welcome = serde_json::from_value(v).unwrap();
+        let ex_body = serde_json::to_vec(&wire::ExchangeRequest { header: welcome.header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+        let (st_ex, v_ex) = r2_send(&shared, "POST", "/worker/v1/exchange", vec![("authorization".into(), format!("Bearer {cred}"))], ex_body).await;
+        assert_eq!(st_ex, StatusCode::OK, "draining provider's sandbox must keep exchanging: {v_ex}");
     }
 }
