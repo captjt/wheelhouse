@@ -1179,7 +1179,7 @@ EOF
   jq -se '[.[] | select(.kind == "rerequest")] | length == 0' "$g/gh/writes.jsonl" >/dev/null || fail "rerequest should not have been written before rollback"
 
   # Roll back wheelhouse.db via supported CLI `wh store restore`!
-  "$wh" store restore "$g/backup/wheelhouse.db" --json >/dev/null || fail "wh store restore failed"
+  "$wh" store restore "$g/backup/wheelhouse.db" --json >"$g/restore.out" 2>&1 || fail "wh store restore failed: $(cat "$g/restore.out")"
   start_c1 ""
   api -X POST "$base/api/settings" -d '{"execution": {"publisher": "on"}}' >/dev/null
 

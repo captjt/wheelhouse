@@ -1400,14 +1400,17 @@ async fn m4_q_r2_memory_routes_attribute_agents_and_refuse_owner_actions() {
         core.mirror.panes.get_mut("block:91").unwrap().records.clear();
         core.agents.by_block.insert("block:91".into(), crate::agents::Tracked::on_for_test(&d, "claude-code"));
     }
-    for (label, path, body) in [
-        ("remember", "/api/memory", json!({ "repo": "acme/api", "body": "orphan memory" }).to_string()),
-        ("forget", "/api/memory/forget", json!({ "id": agent_mem }).to_string()),
-        ("accept", "/api/memory/accept", json!({ "id": agent_mem }).to_string()),
-        ("keep", "/api/memory/keep", json!({ "id": agent_mem }).to_string()),
+    for (label, path, body, want) in [
+        ("remember", "/api/memory", json!({ "repo": "acme/api", "body": "orphan memory" }).to_string(), Some(AGENT_MEMORY_NEEDS_PANE)),
+        ("forget", "/api/memory/forget", json!({ "id": agent_mem }).to_string(), Some(AGENT_MEMORY_NEEDS_PANE)),
+        ("accept", "/api/memory/accept", json!({ "id": agent_mem }).to_string(), None),
+        ("keep", "/api/memory/keep", json!({ "id": agent_mem }).to_string(), None),
     ] {
         let (st, resp) = post(&hub.sock, path, &body).await;
         assert_eq!(st, 403, "untraceable agent on memory {label} must 403: {resp}");
+        if let Some(msg) = want {
+            assert!(resp.contains(msg), "untraceable agent on memory {label} must use memory wording ({msg}): {resp}");
+        }
     }
 
     // 5. Owner caller (plain shell) is unchanged: remember is accepted, accept & keep succeed.

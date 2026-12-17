@@ -24,7 +24,9 @@
 //!     `/api/v1/bindings/{binding}/deliveries`,
 //!     `/api/v1/bindings/{binding}/deliveries/{delivery}/resolve`, and
 //!     `/api/review/retry`; `PUT`/`DELETE /api/v1/pools/{name}`), hub setup and
-//!     admin (`POST /api/hub/stop`, `POST /api/setup/*`, `POST /api/team/*`,
+//!     admin (`POST /api/hub/stop`, `POST /api/setup/*`,
+//!     `POST /api/push/{subscribe,unsubscribe}`,
+//!     `POST /api/import/rex-reviewer`, `POST /api/team/*`,
 //!     `POST /api/fleet/{init,join,add,add/fetch,leave,revoke}`, and
 //!     `POST /api/v1/worker/{enroll,leave,rotate}`), and owner
 //!     replies (`POST /api/messages/{n}/reply` when addressed to `me`,
@@ -37,7 +39,9 @@
 //!     `POST /api/dockets/{id}/note`, `POST /api/dockets/{id}/intent`,
 //!     `POST /api/dockets/{id}/pen` and `POST /api/dockets/{id}/work` (refused
 //!     for agents), `POST /api/dockets/{id}/artifacts`, `POST /api/share`,
-//!     `POST /api/share/stop`, `POST /api/messages`,
+//!     `POST /api/share/stop`, `POST /api/memory` and `POST /api/memory/forget`
+//!     (attributed to the agent's verified pane), `POST /api/memory/{accept,keep}`
+//!     (refused for agents), `POST /api/messages`,
 //!     `POST /api/messages/{n}/reply` (non-owner threads),
 //!     `POST /api/messages/{n}/done` (only messages addressed to or sent by that
 //!     agent, never asks addressed to `me`), and `POST /api/review/post` (allows
@@ -694,6 +698,8 @@ pub const AGENT_OWNER_REPLY: &str = "An agent can't answer for you; you do.";
 pub const AGENT_ADMIN: &str = "An agent can't change the hub's setup; you do.";
 /// The words when an agent caller has no live agent pane to attribute to (r3-4).
 pub const AGENT_NEEDS_PANE: &str = "an agent's message needs its pane (REX_BLOCK or HC_TERMINAL_ID)";
+/// The words when an agent calls a memory write route with no live agent pane.
+pub const AGENT_MEMORY_NEEDS_PANE: &str = "an agent's memory needs its pane (REX_BLOCK or HC_TERMINAL_ID)";
 
 enum PeerDecision {
     Other,

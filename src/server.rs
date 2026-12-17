@@ -753,16 +753,25 @@ struct Note {
 /// `Some`), its sender is strictly its classified pane (never `me` /
 /// `Who::Owner`). If that pane is not a live agent pane in the mirror, the
 /// request is refused with 403 `AGENT_NEEDS_PANE` (r3-4).
-fn resolved_caller(
+fn resolved_caller_with(
     core: &crate::hub::Core,
     block: Option<&str>,
     agent: Option<&crate::peer::AgentCaller>,
+    needs_pane: &str,
 ) -> std::result::Result<crate::messages::Caller, (StatusCode, Json<Value>)> {
     let Some(a) = agent else {
         return Ok(crate::messages::caller(core, block));
     };
     let c = crate::messages::caller(core, Some(a.block.as_str()));
-    if matches!(c.who, Who::Agent { .. }) { Ok(c) } else { Err((StatusCode::FORBIDDEN, Json(json!({ "error": crate::peer::AGENT_NEEDS_PANE, "code": "forbidden" })))) }
+    if matches!(c.who, Who::Agent { .. }) { Ok(c) } else { Err((StatusCode::FORBIDDEN, Json(json!({ "error": needs_pane, "code": "forbidden" })))) }
+}
+
+fn resolved_caller(
+    core: &crate::hub::Core,
+    block: Option<&str>,
+    agent: Option<&crate::peer::AgentCaller>,
+) -> std::result::Result<crate::messages::Caller, (StatusCode, Json<Value>)> {
+    resolved_caller_with(core, block, agent, crate::peer::AGENT_NEEDS_PANE)
 }
 
 async fn note(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<Note>) -> ApiResult {
@@ -3428,7 +3437,8 @@ async fn memory_remember(State(shared): State<Shared>, agent: Option<axum::Exten
     let agent = agent.as_deref();
     let done = {
         let mut core = shared.lock();
-        let who = if agent.is_some() { resolved_caller(&core, req.block.as_deref(), agent)?.who } else { who_in(&core, req.block.as_deref()) };
+        let who =
+            if agent.is_some() { resolved_caller_with(&core, req.block.as_deref(), agent, crate::peer::AGENT_MEMORY_NEEDS_PANE)?.who } else { who_in(&core, req.block.as_deref()) };
         crate::memory::remember(&mut core, &who, req.write).map_err(refused)?
     };
     // Embed it, and give it other words, in the background.
@@ -3506,7 +3516,8 @@ struct MemoryId {
 async fn memory_forget(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<MemoryId>) -> ApiResult {
     let agent = agent.as_deref();
     let mut core = shared.lock();
-    let who = if agent.is_some() { resolved_caller(&core, req.block.as_deref(), agent)?.who } else { who_in(&core, req.block.as_deref()) };
+    let who =
+        if agent.is_some() { resolved_caller_with(&core, req.block.as_deref(), agent, crate::peer::AGENT_MEMORY_NEEDS_PANE)?.who } else { who_in(&core, req.block.as_deref()) };
     let done = crate::memory::forget(&mut core, &who, &req.id, req.why.as_deref()).map_err(refused)?;
     drop(core);
     // No vector kept for what isn't handed out any more.
