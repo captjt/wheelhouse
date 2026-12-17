@@ -5047,3 +5047,149 @@ async fn unknown_parent_ref_child_waits_without_backoff_and_confirms_on_parent_c
     assert_eq!(child.target, "acme/api#88");
     assert_eq!(child.state, EffectState::Confirmed, "child must confirm right after its parent confirms");
 }
+
+/// Round 3 item 1 (§25.5): when a parent effect ends Failed, Denied, or
+/// Invalidated after an E13 restore, its Unknown `ReviewersRequest { pr: PrRef::Parent }`
+/// child must also be invalidated (`parent_failed`) — both on owner resolve and
+/// via `cascade_orphaned_children` — while an Unknown `PrRef::Number` child is left alone.
+#[tokio::test]
+async fn unknown_parent_ref_child_is_invalidated_when_parent_resolves_failed() {
+    let w = TestWorld::new("m4q-r3-cascade-unknown", "2026-12-13T11:30:00.000Z");
+    let body_digest = Digest::of(b"PR body");
+    w.shared.lock().store.put_blob(body_digest.hex(), b"PR body", &w.clock.wall()).unwrap();
+    let _p0 = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+
+    let (push_id, pr_id, rev_parent_id, rev_num_id) = {
+        let mut core = w.shared.lock();
+        let at = core.clock.wall();
+        core.commit(&[Who::Hub], |tx, s| {
+            let push_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: format!("build:D-41:open:push:wh/D-41:{}:v1", w.tip_sha),
+                    controller: "build",
+                    docket: "D-41".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api refs/heads/wh/D-41".into(),
+                    payload: Payload::Push {
+                        repo: "acme/api".into(),
+                        branch: "wh/D-41".into(),
+                        new: w.tip_sha.clone(),
+                        bundle: w.bundle_digest.clone(),
+                        lease: None,
+                        rewrite: false,
+                    },
+                    parent: None,
+                },
+                &at,
+            )?;
+            let pr_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-41:open:pr:wh/D-41:v1".into(),
+                    controller: "build",
+                    docket: "D-41".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api (wh/D-41)".into(),
+                    payload: Payload::PrCreate {
+                        repo: "acme/api".into(),
+                        base: "main".into(),
+                        branch: "wh/D-41".into(),
+                        head: w.tip_sha.clone(),
+                        title: "fix".into(),
+                        body: body_digest.clone(),
+                        draft: false,
+                    },
+                    parent: Some(push_id),
+                },
+                &at,
+            )?;
+            let rev_parent_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-41:open:rerequest:v1".into(),
+                    controller: "build",
+                    docket: "D-41".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: String::new(),
+                    payload: Payload::ReviewersRequest {
+                        repo: "acme/api".into(),
+                        pr: PrRef::Parent(ParentRef { from_parent: ParentField::PrNumber }),
+                        reviewers: vec!["dana".into()],
+                    },
+                    parent: Some(pr_id),
+                },
+                &at,
+            )?;
+            let rev_num_id = propose_at(
+                tx,
+                s,
+                &Proposal {
+                    op_key: "build:D-41:open:rerequest-num:v1".into(),
+                    controller: "build",
+                    docket: "D-41".into(),
+                    run: None,
+                    repo: "acme/api".into(),
+                    target: "acme/api#99".into(),
+                    payload: Payload::ReviewersRequest { repo: "acme/api".into(), pr: PrRef::Number(99), reviewers: vec!["dana".into()] },
+                    parent: Some(pr_id),
+                },
+                &at,
+            )?;
+            authorize_checked(tx, s, push_id, approval("approved"), None, &at)?;
+            Ok((push_id, pr_id, rev_parent_id, rev_num_id))
+        })
+        .unwrap()
+        .0
+    };
+    let _ = push_id;
+
+    // Restore: authority 1 -> 2; boot runs E13, moving the chain to Unknown.
+    w.shared.lock().store.meta_set(cs::META_AUTHORITY, "2").unwrap();
+    let p = w.boot_publisher(Some(Arc::new(AtomicBool::new(true))), None).await;
+    let get = |id| effects::get(w.shared.lock().store.conn(), id).unwrap().unwrap();
+    assert_eq!(get(pr_id).state, EffectState::Unknown);
+    assert_eq!(get(rev_parent_id).state, EffectState::Unknown);
+    assert_eq!(get(rev_num_id).state, EffectState::Unknown);
+
+    // Owner resolves pr_create as Failed: its Unknown PrRef::Parent child must
+    // immediately become Invalidated(parent_failed), while PrRef::Number stays Unknown.
+    let pr_rev = get(pr_id).revision;
+    effects::apply_owner_command(
+        &w.shared,
+        pr_id,
+        &effects::EffectCommand {
+            command_id: crate::execution::ids::CommandId(cs::new_id()),
+            action: "resolve".into(),
+            expected_revision: pr_rev,
+            reason: Some("abandoned".into()),
+            resolve_as: Some(effects::ResolveAs::Failed),
+            receipt: None,
+            block: None,
+        },
+    )
+    .unwrap();
+
+    let parent_child = get(rev_parent_id);
+    assert_eq!(parent_child.state, EffectState::Invalidated, "Unknown PrRef::Parent child must be invalidated when parent resolves failed");
+    assert_eq!(parent_child.reason, Some(ReasonCode::ParentFailed));
+    assert_eq!(get(rev_num_id).state, EffectState::Unknown, "Unknown PrRef::Number child must not be invalidated by parent failure");
+
+    // Also verify publisher's `cascade_orphaned_children` sweeps an already-orphaned
+    // Unknown PrRef::Parent child on tick().
+    {
+        let core = w.shared.lock();
+        core.store.conn().execute("UPDATE exec_effects SET state = 'unknown', reason = 'restored', settled_at = NULL WHERE effect_id = ?1", [rev_parent_id.hex()]).unwrap();
+    }
+    assert_eq!(get(rev_parent_id).state, EffectState::Unknown);
+    p.tick().await.unwrap();
+    let swept = get(rev_parent_id);
+    assert_eq!(swept.state, EffectState::Invalidated, "cascade_orphaned_children must invalidate orphaned Unknown PrRef::Parent child");
+    assert_eq!(swept.reason, Some(ReasonCode::ParentFailed));
+}

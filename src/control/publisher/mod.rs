@@ -1037,12 +1037,30 @@ impl Publisher {
         let parents: Vec<EffectId> = {
             let c = core.store.conn();
             let mut st = c.prepare(
-                "SELECT DISTINCT p.effect_id FROM exec_effects p
+                "SELECT DISTINCT p.effect_id, ch.state, ch.kind, ch.payload FROM exec_effects p
                  JOIN exec_effects ch ON ch.parent = p.effect_id
-                 WHERE p.state IN ('failed', 'denied', 'invalidated') AND ch.state IN ('proposed', 'authorized')",
+                 WHERE p.state IN ('failed', 'denied', 'invalidated')
+                   AND (ch.state IN ('proposed', 'authorized') OR (ch.state = 'unknown' AND ch.kind = 'reviewers_request'))",
             )?;
-            let ids: Vec<String> = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            ids.into_iter().filter_map(|s| EffectId::parse(&s).ok()).collect()
+            let rows: Vec<(String, String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for (pid_s, ch_state, _ch_kind, ch_payload) in rows {
+                let needs_cascade = if ch_state == "unknown" {
+                    crate::execution::ids::Digest::parse(&ch_payload)
+                        .ok()
+                        .is_some_and(|d| matches!(effects::payload_of(c, &d), Ok(Payload::ReviewersRequest { pr: PrRef::Parent(_), .. })))
+                } else {
+                    true
+                };
+                if needs_cascade
+                    && let Ok(pid) = EffectId::parse(&pid_s)
+                    && seen.insert(pid)
+                {
+                    out.push(pid);
+                }
+            }
+            out
         };
         if parents.is_empty() {
             return Ok(());

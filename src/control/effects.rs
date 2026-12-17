@@ -1156,8 +1156,17 @@ pub fn invalidate_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: EffectId, why: Reas
     Ok(())
 }
 
-/// Invalidate every waiting (`Proposed` or `Authorized`) descendant of a parent
-/// that ended `Failed`, `Denied`, or `Invalidated` (§25.5, `parent_failed`).
+/// Whether `child` is an `Unknown` `ReviewersRequest` referencing its parent's
+/// PR number (`PrRef::Parent`). Such a child cannot have been sent without a
+/// `Confirmed` parent, so it is safe to invalidate when the parent ends
+/// `Failed`, `Denied`, or `Invalidated` (§25.5).
+pub(crate) fn is_parent_ref_unknown_child(c: &Connection, child: &EffectRow) -> bool {
+    child.state == Unknown && child.kind == EffectKind::ReviewersRequest && matches!(payload_of(c, &child.payload), Ok(Payload::ReviewersRequest { pr: PrRef::Parent(_), .. }))
+}
+
+/// Invalidate every waiting (`Proposed`, `Authorized`, or `Unknown`
+/// `ReviewersRequest { pr: PrRef::Parent }`) descendant of a parent that ended
+/// `Failed`, `Denied`, or `Invalidated` (§25.5, `parent_failed`).
 pub(crate) fn cascade_parent_failed(tx: &mut Tx<'_>, s: &mut Signer<'_>, parent: EffectId, at: &str) -> Result<Vec<EffectId>> {
     let mut invalidated = Vec::new();
     let mut queue = VecDeque::new();
@@ -1165,7 +1174,7 @@ pub(crate) fn cascade_parent_failed(tx: &mut Tx<'_>, s: &mut Signer<'_>, parent:
     while let Some(pid) = queue.pop_front() {
         let children = list_where(tx.conn(), "WHERE parent = ?1 ORDER BY created_at, effect_id", &[&pid.hex()])?;
         for child in children {
-            if matches!(child.state, Proposed | Authorized) {
+            if matches!(child.state, Proposed | Authorized) || is_parent_ref_unknown_child(tx.conn(), &child) {
                 let handled = (child.controller == hooks::OWNER_CONTROLLER).then_some(at);
                 tx.conn().execute(
                     "UPDATE exec_effects SET state = 'invalidated', reason = ?2, settled_at = ?3, handled_at = COALESCE(handled_at, ?4), next_at = NULL, revision = revision + 1, updated_at = ?3
