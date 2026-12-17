@@ -774,7 +774,7 @@ pub async fn retry_reviewer(shared: &Shared, key: &str, reviewer_name: &str) -> 
         (e, d)
     };
     if !e.is_v2() || e.state != "reviewing" {
-        bail!("{key} has no v2 round in progress");
+        bail!("{key} has no fleet round in progress");
     }
     let head = e.round_head.clone().ok_or_else(|| anyhow!("{key} has no round head"))?;
     let round = e.round;
@@ -815,7 +815,7 @@ pub async fn check_now(shared: &Shared, key: &str) -> Result<()> {
 pub async fn retry_action(shared: &Shared, key: &str, reviewer: Option<&str>) -> Result<Value> {
     let e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
     if !e.is_v2() || e.state != "reviewing" {
-        bail!("{key} has no v2 round in progress");
+        bail!("{key} has no fleet round in progress");
     }
     let target = reviewer.map(str::trim).filter(|s| !s.is_empty());
     if target == Some("checker") || (target.is_none() && e.phase() == "checking") {

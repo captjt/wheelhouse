@@ -204,11 +204,12 @@ pub enum WorkersCmd {
         #[arg(long = "label")]
         labels: Vec<String>,
         /// A new key for a worker enrolled here already, proven by its old
-        /// one: on it, wh worker rotate takes the code (§19.4).
+        /// one: on it, wh worker rotate takes the code.
         #[arg(long, conflicts_with = "provider")]
         rotate: bool,
-        /// Invite a provider instead of a host (after M5).
-        #[arg(long)]
+        // Hidden: providers can't enroll yet, and the control plane refuses one.
+        /// Invite a provider instead of a host.
+        #[arg(long, hide = true)]
         provider: bool,
         /// How long the code lasts: `15m`, `90s`, `1h`.
         #[arg(long, default_value = "15m")]
@@ -216,7 +217,7 @@ pub enum WorkersCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Change what a worker takes (§19.2): each option given replaces the
+    /// Change what a worker takes: each option given replaces the
     /// worker's own, and the rest is kept. A list option with nothing after
     /// it clears that list.
     Grant {
@@ -272,7 +273,7 @@ pub enum WorkersCmd {
     },
 }
 
-/// `wh pools` (§19.6): host pools, the groups of workers a run can name.
+/// `wh pools`: host pools, the groups of workers a run can name.
 #[derive(Subcommand)]
 pub enum PoolsCmd {
     /// The pools, with their members.
@@ -313,7 +314,7 @@ pub enum PoolsCmd {
     },
 }
 
-/// `wh worker` (§9.5): this Mac's worker, as another control plane's.
+/// `wh worker`: this Mac's worker, as another control plane's.
 #[derive(Subcommand)]
 pub enum WorkerCmd {
     /// Enroll this Mac's worker with a control plane, with a code from
@@ -339,7 +340,7 @@ pub enum WorkerCmd {
         json: bool,
     },
     /// Give this worker a new key, proven by its old one, with a code from
-    /// `wh workers invite NAME --rotate` there (§19.4). It asks for the
+    /// `wh workers invite NAME --rotate` there. It asks for the
     /// code; `--code -` reads it from stdin.
     Rotate {
         /// Which control plane, by its ID (when there's more than one).
@@ -367,7 +368,7 @@ pub enum WorkerCmd {
     },
 }
 
-/// `wh effect` (docs/fleet-v2.md §25, §28.4): outward GitHub effects.
+/// `wh effect`: outward GitHub effects.
 #[derive(Subcommand)]
 pub enum EffectCmd {
     /// Outward effects, newest first.
@@ -443,7 +444,7 @@ pub enum EffectCmd {
     },
 }
 
-/// `wh lineage` (docs/fleet-v2.md §26.5, §28.4): writable workspace lineages.
+/// `wh lineage`: writable workspace lineages.
 #[derive(Subcommand)]
 pub enum LineageCmd {
     /// One lineage, its home worker, state, last writer and verified checkpoint.

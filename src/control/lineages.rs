@@ -354,7 +354,7 @@ fn load_checkpoint_manifest(c: &Connection, d: &Digest) -> Result<Option<Checkpo
 /// Preview moving `lineage` (§26.5 step 3). Writes nothing.
 pub fn preview_move(core: &Core, lineage: &str, to: Option<WorkerId>) -> std::result::Result<PreviewMove, ApiError> {
     if to.is_some() {
-        return Err(api_error(ErrorCode::InvalidSpec, "Moving a lineage places its next builder run via §18 with no target pin; omit `to`."));
+        return Err(api_error(ErrorCode::InvalidSpec, "Moving a lineage takes no target: Wheelhouse places its next builder run itself. Omit `to`."));
     }
     let c = core.store.conn();
     let row = get(c, lineage)
@@ -405,7 +405,7 @@ pub fn move_lineage(core: &mut Core, lineage: &str, req: &MoveReq) -> std::resul
 
 fn move_lineage_inner(core: &mut Core, lineage: &str, req: &MoveReq, owner_cmd: Option<OwnerCmd<'_>>) -> std::result::Result<CommitOutcome, ApiError> {
     if req.to.is_some() {
-        return Err(api_error(ErrorCode::InvalidSpec, "Moving a lineage places its next builder run via §18 with no target pin; omit `to`."));
+        return Err(api_error(ErrorCode::InvalidSpec, "Moving a lineage takes no target: Wheelhouse places its next builder run itself. Omit `to`."));
     }
     let at = core.clock.wall();
     let (row, cp_d, manifest, lost_attempt) = {

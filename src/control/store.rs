@@ -642,7 +642,7 @@ pub fn migrate_m3(c: &Connection, now: &str) -> Result<()> {
     if rebuild && fk {
         c.execute_batch("PRAGMA foreign_keys = ON")?;
     }
-    out.context("M3's tables (docs/fleet-v2.md §18.12)")
+    out.context("migrating the fleet's placement tables")
 }
 
 // ---- M4's tables, columns, triggers and engine backfill (§25.7, §26.10, §21.7) ----

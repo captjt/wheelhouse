@@ -446,7 +446,7 @@ pub fn submit_in(
     if let Target::Docket { docket } = &spec.target
         && core.team.as_ref().is_some_and(|t| t.shares(docket) || t.aliases.contains_key(docket))
     {
-        let mut api = api_error(ErrorCode::InvalidSpec, "Shared dockets aren't in Fleet v2 yet.");
+        let mut api = api_error(ErrorCode::InvalidSpec, "Shared dockets can't take runs yet.");
         api.docket = Some(docket.clone());
         return Err(api);
     }
@@ -1473,7 +1473,7 @@ fn offer_in(
             (Placed::Basic(me), begin.to)
         }
         // A provider's pool is placed from M5 (M3r1-S19).
-        Destination::Pool { .. } => return Err(skip("provider pools come with M5")),
+        Destination::Pool { .. } => return Err(skip("provider pools can't take runs yet")),
     };
     let mut next = r.clone();
     next.status = tr::status_of(phase).unwrap_or(RunStatus::Placing);

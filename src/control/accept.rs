@@ -285,7 +285,7 @@ fn check_docket(tx: &Tx<'_>, s: &Signer<'_>, docket: &str) -> Result<()> {
                 docket,
             ));
         }
-        Err(Unwritable::Shared { .. }) => return Err(refuse_on(ErrorCode::InvalidSpec, "Shared dockets aren't in Fleet v2 yet.", docket)),
+        Err(Unwritable::Shared { .. }) => return Err(refuse_on(ErrorCode::InvalidSpec, "Shared dockets can't take runs yet.", docket)),
         Err(Unwritable::FleetLog) => return Err(refuse_on(ErrorCode::InvalidSpec, format!("{docket} is the fleet's log, not a docket to work on."), docket)),
         Err(Unwritable::NotOurs { .. }) => return Err(refuse_on(ErrorCode::DocketNotWritable, format!("{docket} isn't one of this hub's dockets."), docket)),
     }

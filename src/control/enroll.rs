@@ -476,7 +476,7 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
         return Err(api_error(ErrorCode::Malformed, "A worker's name is 1 to 40 letters, digits, dashes, dots or underscores."));
     }
     if req.kind == EnrollKind::Provider {
-        return Err(api_error(ErrorCode::UnsupportedFeature, "Providers enroll after M5: invite a host for now."));
+        return Err(api_error(ErrorCode::UnsupportedFeature, "Providers can't enroll yet: invite a host for now."));
     }
     // A rotation keeps the worker's grant unless one is given (§19.4).
     let given = req.grant.is_some();
@@ -578,7 +578,7 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
     }
     let Some((secret, _)) = parse_code(&req.code) else { return Err(NotEnrolled::Code) };
     if req.kind != EnrollKind::Host {
-        return Err(bad(ErrorCode::UnsupportedFeature, "Providers enroll after M5."));
+        return Err(bad(ErrorCode::UnsupportedFeature, "Providers can't enroll yet."));
     }
     if keys::public_from_keyid(&req.key).is_none() {
         return Err(bad(ErrorCode::Malformed, "A worker's key is ed25519:<64 hex digits>."));

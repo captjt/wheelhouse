@@ -333,7 +333,7 @@ enum Cmd {
         host: Option<String>,
         prompt: Option<String>,
     },
-    /// Runs: an agent's work on a docket, and each try of it (docs/fleet-v2.md).
+    /// Runs: an agent's work on a docket, and each try of it.
     /// start, ls, show, why, follow, cancel, retry, resolve, mark-lost.
     Run {
         #[command(subcommand)]
@@ -360,13 +360,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: store_cli::StoreCmd,
     },
-    /// Outward GitHub effects (docs/fleet-v2.md §25, §28.4): ls, show,
+    /// Outward GitHub effects: ls, show,
     /// authorize, deny, retry, resolve, lookup.
     Effect {
         #[command(subcommand)]
         cmd: runs_cli::EffectCmd,
     },
-    /// Writable workspace lineages (docs/fleet-v2.md §26.5, §28.4): show,
+    /// Writable workspace lineages: show,
     /// preview, move, restore.
     Lineage {
         #[command(subcommand)]

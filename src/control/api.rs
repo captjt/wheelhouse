@@ -280,7 +280,7 @@ fn request(shared: &Shared, body: &[u8]) -> std::result::Result<RunRequest, ApiE
     if let RawTarget::Docket { docket } = &req.spec.target {
         let d = docket.trim().to_ascii_uppercase();
         if shared.lock().team.as_ref().is_some_and(|t| t.shares(&d)) {
-            let mut e = api_error(ErrorCode::InvalidSpec, "Shared dockets aren't in Fleet v2 yet: start its agent with wh start.");
+            let mut e = api_error(ErrorCode::InvalidSpec, "Shared dockets can't take runs yet: start its agent with wh start.");
             e.docket = Some(d);
             return Err(e);
         }
@@ -291,7 +291,7 @@ fn request(shared: &Shared, body: &[u8]) -> std::result::Result<RunRequest, ApiE
         _ => crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr,
     };
     if herdr {
-        return Err(api_error(ErrorCode::InvalidSpec, "Fleet v2 runs agents in Rex only: start a Herdr agent with wh start."));
+        return Err(api_error(ErrorCode::InvalidSpec, "A fleet runs agents in Rex only: start a Herdr agent with wh start."));
     }
     Ok(req)
 }

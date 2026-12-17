@@ -615,7 +615,7 @@ pub fn conflict_key(s: &Stream) -> String {
 /// database error fails the batch, and then nothing of it is kept.
 pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Result<Batch> {
     let tag = principal.tag();
-    let Principal::Worker { worker, .. } = *principal else { bail!("providers come with M2") };
+    let Principal::Worker { worker, .. } = *principal else { bail!("providers can't send events yet") };
     // A remote binding's hooks keep its view here (B6, `control::live`).
     let live = core.live.clone();
     let at = core.clock.wall();

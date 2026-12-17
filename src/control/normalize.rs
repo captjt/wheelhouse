@@ -225,7 +225,7 @@ fn placement(p: Option<RawPlacement>, ctx: &Ctx) -> Result<Placement, ApiError> 
                 Some(worker) => Placement::Pin { worker, requires: BTreeSet::new() },
                 None => return Err(invalid("This device has no worker to run an agent on.")),
             },
-            Ok(crate::hosts::Host::Herdr(_)) => return Err(invalid("Fleet v2 runs agents in Rex only.")),
+            Ok(crate::hosts::Host::Herdr(_)) => return Err(invalid("A fleet runs agents in Rex only.")),
             Err(e) => return Err(invalid(format!("{e:#}."))),
         },
     })

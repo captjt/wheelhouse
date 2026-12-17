@@ -200,7 +200,7 @@ pub fn format_live_rounds(rounds: &[LiveRound]) -> String {
 }
 
 fn format_live_rounds_refusal(rounds: &[LiveRound]) -> String {
-    format!("Can't change execution.control while v2 rounds are live ({}): finish or cancel them first", format_live_rounds(rounds))
+    format!("Can't change execution.control while fleet rounds are live ({}): finish or cancel them first", format_live_rounds(rounds))
 }
 
 /// Warning text when a hand edit to `settings.json` changed `execution.control`
@@ -213,7 +213,7 @@ pub fn control_change_hand_edit_warning(core: &Core, before: &Value, after: &Val
     if rounds.is_empty() {
         return None;
     }
-    Some(format!("settings: execution.control changed on disk while v2 rounds are live ({}): finish or cancel them first", format_live_rounds(&rounds)))
+    Some(format!("settings: execution.control changed on disk while fleet rounds are live ({}): finish or cancel them first", format_live_rounds(&rounds)))
 }
 
 /// V22 refusal when `next` changes `execution.control` relative to `current`
@@ -247,7 +247,7 @@ pub fn control_change_refusal_for_patch(core: &Core, patch: &Value) -> Option<St
 /// entry (`restored`), with `current` already read off the hub lock.
 pub fn refuse_restored_settings(core: &Core, id: &str, current: Option<&Value>, restored: &Value) -> anyhow::Result<()> {
     if !live_v2_rounds(core.store.conn()).is_empty() {
-        let current = current.ok_or_else(|| anyhow::anyhow!("Settings can't be read, so restoring {id} while v2 rounds are live is refused"))?;
+        let current = current.ok_or_else(|| anyhow::anyhow!("Settings can't be read, so restoring {id} while fleet rounds are live is refused"))?;
         if let Some(msg) = control_change_refusal(core, current, restored) {
             anyhow::bail!("{msg}");
         }
