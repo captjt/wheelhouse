@@ -23,7 +23,7 @@ export HOME="$scratch/home"
 mkdir -p "$HOME"
 shift_by=${E2E_PORT_SHIFT:-0}
 export P04_PORT=$((7810 + shift_by))
-export WH_BIN="$root/target/release/wh"
+export P04_WH_BIN="$root/target/release/wh"
 
 "$test_bin" control::sim::p04::tests::p04_full_simulated_three_hundred_agents_and_feed \
   --exact --ignored --nocapture --test-threads=1

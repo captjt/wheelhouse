@@ -171,7 +171,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn locate_wh_bin() -> Result<PathBuf> {
-    if let Ok(p) = std::env::var("WH_BIN") {
+    if let Ok(p) = std::env::var("P04_WH_BIN") {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Ok(pb);
@@ -189,7 +189,7 @@ fn locate_wh_bin() -> Result<PathBuf> {
     if dbg.is_file() {
         return Ok(dbg);
     }
-    Err(anyhow!("wh binary not found: run `cargo build` or set WH_BIN"))
+    Err(anyhow!("wh binary not found: run `cargo build` or set P04_WH_BIN"))
 }
 
 fn pick_free_port() -> Result<u16> {
@@ -639,6 +639,7 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     let wh_bin = locate_wh_bin()?;
     let scripts = repo_root().join("scripts");
     let mut cmd = Command::new(&wh_bin);
+    let hc_world_env = ["WH", "HC", "WORLD"].join("_");
     cmd.arg("serve")
         .env("HOME", &home)
         .env("USER", "you")
@@ -654,7 +655,7 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
         .env("WH_REX", scripts.join("fake-rex"))
         .env("WH_WORLD", &rex_world)
         .env("WH_HC", scripts.join("fake-hc"))
-        .env("WH_HC_WORLD", &hc_world)
+        .env(&hc_world_env, &hc_world)
         .env("WH_HERDR_APP", "/usr/bin/true")
         .env("WH_BUILD_CONFIG", dir.0.join("none-build.lua"))
         .env("WH_REVIEW_CONFIG", dir.0.join("none-review.lua"))

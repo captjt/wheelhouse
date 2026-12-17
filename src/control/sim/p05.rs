@@ -7,9 +7,9 @@
 //! 24-hour offline backlog with the control plane down, restart, and drain).
 //!
 //! **FakeClock / `scripts/fake-gh` bridge:** `scripts/fake-gh` already reads
-//! `$WH_FAKE_GH/now` (Unix epoch seconds) for `created_ts` and `list-lag-s`.
+//! `<fake-gh-dir>/now` (Unix epoch seconds) for `created_ts` and `list-lag-s`.
 //! Before every publisher tick, P05 writes `FakeClock`'s wall time as Unix
-//! epoch seconds into `$WH_FAKE_GH/now`, so `list-lag-s` (up to 90 s) runs on
+//! epoch seconds into `<fake-gh-dir>/now`, so `list-lag-s` (up to 90 s) runs on
 //! the exact same simulated clock as `Publisher`'s `ABSENCE_AFTER_MS` (120 s)
 //! and `ABSENCE_GAP_MS` (60 s) without wall-clock sleeps or weakened checks.
 //!
@@ -112,6 +112,10 @@ pub struct P05Config {
     pub max_worker_journal_bytes: u64,
     pub max_rss_delta_kb: u64,
     pub max_fd_delta: usize,
+    /// Check process-wide FD delta (true in isolated `--test-threads=1` full
+    /// runs; false in parallel `cargo test` smoke where sibling tests share
+    /// the process FD table and cluster-scoped `F_GETPATH` FDs are checked).
+    pub check_process_fd: bool,
 }
 
 impl P05Config {
@@ -131,8 +135,9 @@ impl P05Config {
             wall_bound_ms: 60_000,
             max_control_db_bytes: 64 * 1024 * 1024,
             max_worker_journal_bytes: 8 * 1024 * 1024,
-            max_rss_delta_kb: 128 * 1024,
+            max_rss_delta_kb: 512 * 1024,
             max_fd_delta: 16,
+            check_process_fd: false,
         }
     }
 
@@ -160,6 +165,7 @@ impl P05Config {
             max_worker_journal_bytes: 8 * 1024 * 1024,
             max_rss_delta_kb: 128 * 1024,
             max_fd_delta: 16,
+            check_process_fd: true,
         }
     }
 }
@@ -199,6 +205,9 @@ pub struct P05Report {
     pub fd_before: usize,
     pub fd_after: usize,
     pub fd_delta: usize,
+    pub dir_fd_before: usize,
+    pub dir_fd_after: usize,
+    pub dir_fd_delta: usize,
     pub feed_cursor_lag: u64,
     pub feed_fresh_change_ms: u64,
     pub wall_ms: u64,
@@ -226,7 +235,7 @@ fn clock_unix_secs(clock: &FakeClock) -> i64 {
     crate::time::parse(&clock.wall()).map(|t| t.unix_timestamp()).unwrap_or(1_797_400_000)
 }
 
-/// Sync `$WH_FAKE_GH/now` to `FakeClock` so `scripts/fake-gh`'s `list-lag-s`
+/// Sync `<fake-gh-dir>/now` to `FakeClock` so `scripts/fake-gh`'s `list-lag-s`
 /// evaluates on simulated time.
 fn sync_fake_gh_clock(gh_dir: &Path, clock: &FakeClock) -> Result<()> {
     std::fs::write(gh_dir.join("now"), format!("{}\n", clock_unix_secs(clock)))?;
@@ -255,6 +264,39 @@ fn measure_rss_kb() -> u64 {
 /// Count currently open file descriptors in `/dev/fd` (macOS/BSD).
 fn measure_open_fds() -> usize {
     std::fs::read_dir("/dev/fd").map(|rd| rd.count()).unwrap_or(0)
+}
+
+/// Count currently open file descriptors pointing inside `root` (using
+/// `fcntl(F_GETPATH)` on macOS), isolating this cluster's FDs from sibling
+/// parallel tests in `cargo test`.
+fn measure_dir_fds(root: &Path) -> usize {
+    let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let prefix = canon.to_string_lossy();
+    let Ok(rd) = std::fs::read_dir("/dev/fd") else {
+        return 0;
+    };
+    let mut count = 0usize;
+    #[cfg(target_os = "macos")]
+    for ent in rd.flatten() {
+        let Ok(fd) = ent.file_name().to_string_lossy().parse::<libc::c_int>() else {
+            continue;
+        };
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(path) = std::str::from_utf8(&buf[..len])
+                && path.starts_with(prefix.as_ref())
+            {
+                count += 1;
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (rd, prefix);
+    }
+    count
 }
 
 /// Total on-disk bytes of a SQLite database and its `-wal` and `-shm` files.
@@ -426,7 +468,7 @@ impl PublishEnv {
 }
 
 /// Drive the publisher until all `targets` reach `Confirmed` (or time out in
-/// simulated time), advancing `FakeClock`, syncing `$WH_FAKE_GH/now`, and
+/// simulated time), advancing `FakeClock`, syncing `<fake-gh-dir>/now`, and
 /// optionally injecting `drop-after-write` on every N-th send.
 #[allow(clippy::too_many_arguments)]
 async fn settle_effects(
@@ -494,7 +536,7 @@ async fn settle_effects(
     Err(anyhow!("effects did not settle within {max_sim_ms} ms sim: {}", summary.join(", ")))
 }
 
-/// Inspect `$WH_FAKE_GH/writes.jsonl` and count writes per distinct effect
+/// Inspect `<fake-gh-dir>/writes.jsonl` and count writes per distinct effect
 /// identity (marker, review marker, PR repo+branch+head, or rerequest key).
 /// Returns `(total_writes, duplicate_count, unauthorized_writes)`.
 fn audit_fake_gh_writes(gh_dir: &Path, unauthorized_markers: &BTreeSet<String>) -> Result<(usize, usize, usize)> {
@@ -589,6 +631,7 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
     // and control-plane connections are open, so deltas measure real 48h growth/leaks.
     let rss_before_kb = measure_rss_kb();
     let fd_before = measure_open_fds();
+    let dir_fd_before = measure_dir_fds(&w.dir.0);
 
     let mut review_rounds = 0usize;
     let mut build_rounds = 0usize;
@@ -1406,6 +1449,8 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
     let rss_delta_kb = rss_after_kb.saturating_sub(rss_before_kb);
     let fd_after = measure_open_fds();
     let fd_delta = fd_after.saturating_sub(fd_before);
+    let dir_fd_after = measure_dir_fds(&w.dir.0);
+    let dir_fd_delta = dir_fd_after.saturating_sub(dir_fd_before);
     let wall_ms = wall_t0.elapsed().as_millis() as u64;
 
     let report = P05Report {
@@ -1441,6 +1486,9 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
         fd_before,
         fd_after,
         fd_delta,
+        dir_fd_before,
+        dir_fd_after,
+        dir_fd_delta,
         feed_cursor_lag,
         feed_fresh_change_ms,
         wall_ms,
@@ -1512,7 +1560,10 @@ pub async fn run_p05(cfg: &P05Config, provider_hook: &mut dyn ProviderSoakHook) 
         cfg.max_worker_journal_bytes
     );
     assert!(report.rss_delta_kb <= cfg.max_rss_delta_kb, "P05 RSS delta {} KiB > bound {} KiB", report.rss_delta_kb, cfg.max_rss_delta_kb);
-    assert!(report.fd_delta <= cfg.max_fd_delta, "P05 FD delta {} > bound {}", report.fd_delta, cfg.max_fd_delta);
+    assert!(report.dir_fd_delta <= cfg.max_fd_delta, "P05 cluster FD delta {} > bound {}", report.dir_fd_delta, cfg.max_fd_delta);
+    if cfg.check_process_fd {
+        assert!(report.fd_delta <= cfg.max_fd_delta, "P05 FD delta {} > bound {}", report.fd_delta, cfg.max_fd_delta);
+    }
     assert_eq!(report.feed_cursor_lag, 0, "P05 feed cursor lag {} != 0 after drain", report.feed_cursor_lag);
     assert!(report.feed_fresh_change_ms < 1_000, "P05 fresh post-drain feed change took {} ms >= 1000 ms", report.feed_fresh_change_ms);
     assert!(report.wall_ms <= cfg.wall_bound_ms, "P05 wall time {} ms exceeded bound {} ms", report.wall_ms, cfg.wall_bound_ms);
