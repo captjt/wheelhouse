@@ -134,7 +134,7 @@ done
 as() { # mac command...
   local d=$t/$1
   shift
-  ${exec_as:+exec} env HOME="$d/home" PATH="$d/bin:$PATH" WH_STATE="$d/state" WH_SOCKET="$(cat "$d/sock")" WH_HTTP="127.0.0.1:$(port_of "${d##*/}")" \
+  ${exec_as:+exec} env HOME="$d/home" USER=you PATH="$d/bin:$PATH" WH_STATE="$d/state" WH_SOCKET="$(cat "$d/sock")" WH_HTTP="127.0.0.1:$(port_of "${d##*/}")" \
     WH_SETTINGS="$d/settings.json" WH_REX="$here/fake-rex" WH_WORLD="$d/rex.json" \
     WH_REVIEW_CONFIG="$d/none.lua" WH_BUILD_CONFIG="$d/none.lua" WH_BUILD_DATA="$d/build" WH_REVIEW_DATA="$d/review" \
     WH_PUSH_SINK="$d/pushes.jsonl" "$@"
@@ -367,7 +367,7 @@ shoot() {
 }
 docket_js='(async () => { const seg = [...document.querySelectorAll(".docket-seg button")].find(b => b.textContent.trim() === "Docket"); if (seg && !seg.classList.contains("on")) { seg.click(); await new Promise(r => setTimeout(r, 450)); } })()'
 # The pen's entries in Activity, on the Mac that holds it now.
-activity_js='(async () => { const seg = [...document.querySelectorAll(".docket-seg button")].find(b => b.textContent.trim() === "Docket"); if (seg && !seg.classList.contains("on")) { seg.click(); await new Promise(r => setTimeout(r, 450)); } const h = [...document.querySelectorAll("*")].find(x => x.children.length === 0 && /handed the pen to/.test(x.textContent)); h?.scrollIntoView({block: "center"}); await new Promise(r => setTimeout(r, 400)); })()'
+activity_js='(async () => { const seg = [...document.querySelectorAll(".docket-seg button")].find(b => b.textContent.trim() === "Docket"); if (seg && !seg.classList.contains("on")) { seg.click(); await new Promise(r => setTimeout(r, 450)); } const h = [...document.querySelectorAll(".docket-main *")].filter(x => /handed the pen to/.test(x.textContent)).pop(); h?.scrollIntoView({block: "center"}); await new Promise(r => setTimeout(r, 400)); })()'
 # Hand to, pressed on a docket an agent works here: the hub asks first.
 hand_js='(async () => { const seg = [...document.querySelectorAll(".docket-seg button")].find(b => b.textContent.trim() === "Docket"); if (seg && !seg.classList.contains("on")) { seg.click(); await new Promise(r => setTimeout(r, 450)); } const b = [...document.querySelectorAll("button")].find(x => /^Hand to /.test(x.textContent.trim())); b?.click(); await new Promise(r => setTimeout(r, 900)); })()'
 mbp_url=$(base mbp)
