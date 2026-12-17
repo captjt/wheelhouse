@@ -181,6 +181,7 @@ impl SimProviderBuilder {
             queue_delay_ms: self.queue_delay_ms,
             sandbox_register_delay_ms: self.sandbox_register_delay_ms,
             stop_renewing_queued: false,
+            hold_activation: false,
             idle_suspend_ms: self.idle_suspend_ms,
             unreachable: false,
             queued_offers: Vec::new(),
@@ -425,6 +426,7 @@ pub struct SimProvider {
     pub queue_delay_ms: u64,
     pub sandbox_register_delay_ms: u64,
     pub stop_renewing_queued: bool,
+    pub hold_activation: bool,
     pub idle_suspend_ms: Option<u64>,
     pub unreachable: bool,
     queued_offers: Vec<QueuedOffer>,
@@ -468,9 +470,11 @@ impl SimProvider {
         self.queued_offers.clear();
     }
 
-    /// Mint a `whsbx1.` bearer credential signed by this provider's key.
+    /// Mint a `whsbx1.` bearer credential signed by this provider's key using
+    /// the simulated world's `FakeClock` (P10).
     pub fn mint_credential(&self, sandbox: &str, boot: BootId, ttl_s: i64) -> String {
-        let now_s = crate::fleet::link::now_ms().div_euclid(1000);
+        let now_s =
+            crate::time::parse(&self.clock.wall()).map(|t| (t.unix_timestamp_nanos() / 1_000_000_000) as i64).unwrap_or_else(|| crate::fleet::link::now_ms().div_euclid(1000));
         let worker = enroll::sandbox_worker(self.provider_id, sandbox);
         enroll::sandbox_credential(&self.key, &SandboxClaim { v: 1, control: self.control, provider: self.provider_id, sandbox: sandbox.into(), worker, boot, exp: now_s + ttl_s })
     }
@@ -950,6 +954,9 @@ impl SimProvider {
                     sbx.queue_attempt_event(b.attempt, Lane::Run, &EventBody::Registered { binding: b.binding, block })?;
                 }
                 Command::Activate(act) => {
+                    if self.hold_activation {
+                        continue;
+                    }
                     let sbx = self.sandboxes.get_mut(name).unwrap();
                     if let Some(a) = sbx.attempts.get_mut(&act.attempt) {
                         a.started = true;
@@ -1141,24 +1148,22 @@ mod tests {
         let a = world.current_attempt(run).unwrap();
         assert_eq!((a.phase, a.outcome, a.end_reason), (AttemptPhase::Ended, Some(Outcome::Lost), Some(ReasonCode::Lost)));
 
-        // Positive proof for an UNSTARTED attempt (Starting, never activated):
+        // Positive proof for an UNSTARTED attempt (Starting, never activated,
+        // reached through real Prepare -> Bound -> Registered events, P14):
         // deleted volume reconciles via A22 -> A24 to NotStarted (retryable).
+        world.providers[pidx].hold_activation = true;
         let docket2 = world.open_docket("Unstarted volume loss");
         let spec2 = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
         let req2 = world.rng.req_id();
         let run2 = world.submit(&docket2, spec2, &req2).unwrap();
-        // Advance until Reserved, then set Starting without activating, then delete volume.
-        world.run_until(5_000, 250, |w| w.phase(run2) == Some(AttemptPhase::Running)).await.unwrap();
-        let a2 = world.current_attempt(run2).unwrap();
+        world
+            .run_until(5_000, 250, |w| {
+                w.phase(run2) == Some(AttemptPhase::Starting)
+                    && w.current_attempt(run2).is_some_and(|a| cs::binding_of(w.shared.lock().store.conn(), a.attempt_ref()).ok().flatten().is_some())
+            })
+            .await
+            .unwrap();
         let sbx2 = format!("sb-{}", docket2.to_ascii_lowercase());
-        // Simulate a Starting attempt with an unconsumed activation (never became live).
-        {
-            let core = world.shared.lock();
-            let c = core.store.conn();
-            c.execute("UPDATE exec_attempts SET phase = 'starting' WHERE run_id = ?1 AND n = ?2", rusqlite::params![run2.hex(), a2.n]).unwrap();
-            c.execute("UPDATE exec_bindings SET state = 'pending' WHERE run_id = ?1 AND n = ?2", rusqlite::params![run2.hex(), a2.n]).unwrap();
-            c.execute("UPDATE exec_activations SET state = 'issued' WHERE run_id = ?1 AND n = ?2", rusqlite::params![run2.hex(), a2.n]).unwrap();
-        }
         world.providers[pidx].delete_volume(&sbx2, true).unwrap();
         world.run_until(3_000, 250, |w| w.attempts(run2)[0].phase == AttemptPhase::Ended).await.unwrap();
         let ended2 = &world.attempts(run2)[0];
@@ -1706,5 +1711,104 @@ mod tests {
         world.providers[pidx].complete_attempt(&s2, a2.attempt_ref(), Outcome::Exited, 0).unwrap();
         world.run_until(5_000, 250, |w| w.providers[pidx].releases.len() >= 2).await.unwrap();
         assert_eq!(world.providers[pidx].releases[1], (s2, false), "closed docket drops volume");
+    }
+
+    /// P10: SimProvider mints `whsbx1` `exp` from its FakeClock so a 24-hour
+    /// simulated run stays authenticated with zero 401s (required for P05).
+    #[tokio::test]
+    async fn r2_p10_24h_simulated_sandbox_run_has_no_401s() {
+        let mut world = SimWorld::new("m5-r2-p10", 210);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).build(&mut world).await.unwrap();
+        let docket = world.open_docket("P10 24h run");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run) == Some(AttemptPhase::Running)).await.unwrap();
+        let sbx_name = format!("sb-{}", docket.to_ascii_lowercase());
+        // 288 steps × 5 simulated minutes = 24 simulated hours (keep provider/sandbox exchanging every 5 min?
+        // Actually step 15 s or 5 min: with 288 × 5 min we advance 24 h; provider/sandbox refresh on every step).
+        for step in 0..288 {
+            world.step(300_000).await.unwrap();
+            let st = world.providers[pidx].sandboxes.get(&sbx_name).unwrap().last_status;
+            assert_eq!(st, Some(StatusCode::OK), "step {step} (t={}m) must not get 401", (step + 1) * 5);
+        }
+        assert_eq!(world.phase(run), Some(AttemptPhase::Running), "sandbox still Running after 24 simulated hours");
+    }
+
+    /// P11: Suspended keeps its `pool:` allocation and releases only `slot:`,
+    /// so a paused sandbox still counts against `PoolOffer.max` and waking it
+    /// never overcommits the pool.
+    #[tokio::test]
+    async fn r2_p11_paused_sandbox_keeps_pool_charge_against_max() {
+        let mut world = SimWorld::new("m5-r2-p11", 211);
+        seed_default_bundle(&world);
+        let pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(1)).build(&mut world).await.unwrap();
+        let d1 = world.open_docket("P11a");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req1 = world.rng.req_id();
+        let run1 = world.submit(&d1, spec.clone(), &req1).unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let s1 = format!("sb-{}", d1.to_ascii_lowercase());
+        let a1 = world.current_attempt(run1).unwrap();
+        let w1 = a1.worker_id.unwrap();
+        world.providers[pidx].suspend_sandbox(&s1).unwrap();
+        world.run_until(3_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Suspended)).await.unwrap();
+
+        let pclass = cs::pool_class(world.providers[pidx].provider_id, "yard:rex-claude");
+        let sclass = cs::slot_class(w1);
+        {
+            let core = world.shared.lock();
+            assert_eq!(cs::charged(core.store.conn(), &sclass).unwrap(), 0, "A16 releases slot: allocation");
+            assert_eq!(cs::charged(core.store.conn(), &pclass).unwrap(), 1, "A16 keeps pool: allocation charged");
+        }
+        // Second run must queue (NoCapacity) while run1's sandbox is paused at max 1.
+        let d2 = world.open_docket("P11b");
+        let req2 = world.rng.req_id();
+        let run2 = world.submit(&d2, spec, &req2).unwrap();
+        world.step(1_000).await.unwrap();
+        assert_eq!(world.run_row(run2).status, RunStatus::Queued, "paused sandbox still counts against pool max");
+        assert_eq!(world.run_row(run2).queue.as_ref().map(|q| q.code), Some(ReasonCode::NoCapacity));
+
+        // Wake run1 -> pool charge stays 1 (never 2).
+        let b = cs::binding_of(world.shared.lock().store.conn(), a1.attempt_ref()).unwrap().unwrap();
+        bindings::deliver(
+            &world.shared,
+            b.binding_id,
+            &bindings::DeliveryRequest { delivery_id: DeliveryId(random_id()), generation: b.generation, kind: DeliveryKind::Message, text: "wake".into(), wait_ms: 5_000 },
+        )
+        .unwrap();
+        world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
+        let charged = cs::charged(world.shared.lock().store.conn(), &pclass).unwrap();
+        assert_eq!(charged, 1, "pool charge remains 1 after wake");
+    }
+
+    /// P12: an `obs_quality` flip does not bump provider `revision`, and a single
+    /// UPDATE touching both `pools` and `obs_quality` raises `revision` at most once.
+    #[test]
+    fn r2_p12_provider_obs_flip_does_not_bump_revision_and_single_update_bumps_once() {
+        let world = SimWorld::new("m5-r2-p12", 212);
+        let core = world.shared.lock();
+        let c = core.store.conn();
+        let pid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let at = crate::time::now_ms();
+        c.execute(
+            "INSERT INTO exec_providers (provider_id, label, kind, key, enrollment, state, grant_json, revision, obs_quality, created_at, updated_at)
+             VALUES (?1, 'yard', 'yard', 'ed25519:00', 1, 'active', '{}', 1, 'unknown', ?2, ?2)",
+            rusqlite::params![pid, at],
+        )
+        .unwrap();
+        // Single UPDATE changing both `pools` and `obs_quality` raises revision from 1 -> 2 (NOT 3).
+        c.execute("UPDATE exec_providers SET pools = '[]', obs_quality = 'current', updated_at = ?2 WHERE provider_id = ?1", rusqlite::params![pid, at]).unwrap();
+        let rev1: i64 = c.query_row("SELECT revision FROM exec_providers WHERE provider_id = ?1", [pid], |r| r.get(0)).unwrap();
+        assert_eq!(rev1, 2, "single UPDATE changing pools + obs_quality must raise revision at most once");
+        let ch_before: i64 = c.query_row("SELECT COUNT(*) FROM exec_changes WHERE subject = ?1", [format!("provider:{pid}")], |r| r.get(0)).unwrap();
+
+        // Flipping `obs_quality` alone must NOT raise revision, while still emitting a change row.
+        c.execute("UPDATE exec_providers SET obs_quality = 'unreachable', updated_at = ?2 WHERE provider_id = ?1", rusqlite::params![pid, at]).unwrap();
+        let rev2: i64 = c.query_row("SELECT revision FROM exec_providers WHERE provider_id = ?1", [pid], |r| r.get(0)).unwrap();
+        assert_eq!(rev2, 2, "obs_quality flip alone must not bump provider revision");
+        let ch_after: i64 = c.query_row("SELECT COUNT(*) FROM exec_changes WHERE subject = ?1", [format!("provider:{pid}")], |r| r.get(0)).unwrap();
+        assert_eq!(ch_after, ch_before + 1, "obs_quality flip still emits a feed change row");
     }
 }

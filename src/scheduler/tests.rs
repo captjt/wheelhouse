@@ -1034,6 +1034,7 @@ fn plan_places_onto_provider_pool_never_auto() {
     let p = plan(&s, &ds, &Fair::default());
     assert_eq!(p.offers.len(), 2, "two offers fit max=2: {:?}", p.offers);
     assert!(p.offers.iter().all(|o| o.to == Destination::Pool { provider, pool: "yard:rex-claude".into() }));
+    assert!(!p.offers[0].note.codes.contains(&ReasonCode::Pinned), "provider pool placement note must not carry Pinned code (P14): {:?}", p.offers[0].note);
     assert_eq!(p.waits.len(), 1);
     assert_eq!(p.waits[0].code, ReasonCode::FairShare, "3rd run lost the 2 slots to earlier runs this pass");
     // Next pass (against the snapshot after pass 1): 3rd run waits NoCapacity.

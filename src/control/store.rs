@@ -910,10 +910,11 @@ CREATE TRIGGER IF NOT EXISTS exec_changes_provider_pools AFTER UPDATE OF state, 
          ));
 END;
 CREATE TRIGGER IF NOT EXISTS exec_changes_provider_obs AFTER UPDATE OF obs_quality ON exec_providers
-  WHEN OLD.obs_quality IS NOT NEW.obs_quality BEGIN
-  UPDATE exec_providers SET revision = revision + 1 WHERE provider_id = NEW.provider_id;
+  WHEN OLD.obs_quality IS NOT NEW.obs_quality
+   AND OLD.state IS NEW.state AND OLD.grant_json IS NEW.grant_json AND OLD.label IS NEW.label
+   AND OLD.enrollment IS NEW.enrollment AND OLD.pools IS NEW.pools BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at)
-  VALUES ('provider:' || NEW.provider_id, NEW.revision + 1, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
+  VALUES ('provider:' || NEW.provider_id, NEW.revision, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
 END;
 ";
 

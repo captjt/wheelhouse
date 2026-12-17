@@ -211,11 +211,11 @@ until_ "run 1 wakes to running" 20 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCK
 until_ "delivered text reached sandbox" 15 bash -c "curl -fsS '$yard_url/status' | jq -e --arg s '$SBX_NAME' '.sandboxes[\$s].delivered_texts | index(\"wake up yard sandbox\") != null'"
 ok "suspended sandbox woke on Deliver (A17) and received the delivered text"
 
-step "complete run 1 (closed plain docket -> keep_volume=false), reuse derived worker on run 2"
+step "complete run 1 (open docket -> keep_volume=true per P9), reuse derived worker on run 2"
 yard_api "/complete" -X POST -d "{\"sandbox\":\"$SBX_NAME\",\"run\":\"$RUN1\",\"outcome\":\"exited\",\"exit\":0}" >/dev/null
 until_ "run 1 ends" 15 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN1' --json | jq -r .status)\" = ended ]"
 [ "$(on a "$wh" run show "$RUN1" --json | jq -r .outcome)" = exited ] || fail "run 1 outcome != exited"
-until_ "ReleaseSandbox(keep_volume=false) received on closed docket" 15 bash -c "curl -fsS '$yard_url/status' | jq -e --arg s '$SBX_NAME' '.releases | any(.sandbox == \$s and .keep_volume == false)'"
+until_ "ReleaseSandbox(keep_volume=true) received on open docket" 15 bash -c "curl -fsS '$yard_url/status' | jq -e --arg s '$SBX_NAME' '.releases | any(.sandbox == \$s and .keep_volume == true)'"
 
 api "/api/dockets/$D1/set" -X POST -d '{"status":"in_progress"}' >/dev/null || fail "reopen docket $D1"
 r2=$(on a "$wh" run start --docket "$D1" --repo acme/api --head "$SHA" --pool yard:rex-claude --json "Second run on same docket") || fail "start run 2: $r2"
@@ -225,7 +225,7 @@ WORKER_ROWS=$(db "SELECT COUNT(*) FROM exec_workers WHERE provider_id = '$PROV_I
 [ "$WORKER_ROWS" = 1 ] || fail "expected 1 exec_workers row for derived sandbox, got $WORKER_ROWS"
 RUN2_TOKEN=$(yard_api "/status" | jq -r --arg s "$SBX_NAME" --arg r "$RUN2" '.sandboxes[$s].run_tokens[$r]')
 [ -n "$RUN2_TOKEN" ] && [ "$RUN2_TOKEN" != "null" ] || fail "run 2 missing run token"
-ok "run 1 ended with DSSE receipt + keep_volume=false; run 2 reused the single derived worker row"
+ok "run 1 ended with DSSE receipt + keep_volume=true; run 2 reused the single derived worker row"
 
 step "stale whsbx1 credential refused 401"
 yard_api "/stale-cred" -X POST -d '{"stale":true}' >/dev/null
@@ -246,6 +246,10 @@ st403_cmd=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'x-wheelhouse: 1'
 
 CURSOR=$(api "/api/v1/snapshot?kinds=provider" | jq -r .cursor)
 on a "$wh" providers revoke yard --reason "test revoke" --json | jq -e '.state == "revoked"' >/dev/null || fail "revoke yard"
+
+until_ "fake-yard received ReleaseSandbox(keep_volume=false) and Revoke (S3/P5)" 15 bash -c "
+  curl -fsS '$yard_url/status' | jq -e --arg s '$SBX_NAME' '.revoked == true and (.releases | any(.sandbox == \$s and .keep_volume == false))'
+"
 
 rev_probe=$(yard_api "/probe" -X POST -d "{\"sandbox\":\"$SBX_NAME\"}" | jq -r .status)
 [ "$rev_probe" = 401 ] || fail "revoked provider's sandbox probe returned $rev_probe, expected 401"

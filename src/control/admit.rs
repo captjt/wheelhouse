@@ -161,25 +161,15 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
     if step.edge == Edge::A2 {
         c.execute("UPDATE exec_allocations SET state = 'claimed', updated_at = ?3 WHERE run_id = ?1 AND n = ?2 AND state = 'provisional'", params![me.run.hex(), me.n, at])?;
     }
-    // §18.7, §18.9: a suspended agent is no load, so A16 releases its slot
-    // (and provider pool allocation, if any) and keeps its permits and workspace.
-    // Any edge out of Suspended to a phase that charges a slot (woken: A17,
-    // A17w; Unknown: A22; Quarantined: A26; Stopping: A20) charges it again,
-    // whatever else its worker took meanwhile: Unknown and Quarantined are never
-    // a free slot.
-    let pool_alloc_class: Option<String> = a.provider_id.and_then(|p| {
-        run.spec().ok().and_then(|s| match s.placement {
-            crate::execution::spec::Placement::Pool { pool, .. } => Some(cs::pool_class(p, &pool)),
-            _ => None,
-        })
-    });
+    // §18.7, §18.9, P11: A16 releases only `slot:<worker>` and keeps `pool:`
+    // (a paused sandbox still counts against the pool's `max`), permits, and
+    // workspace. Any edge out of Suspended to a phase that charges a slot
+    // (woken: A17, A17w; Unknown: A22; Quarantined: A26; Stopping: A20) charges
+    // `slot:<worker>` again.
     if step.edge == Edge::A16 {
         c.execute("UPDATE exec_attempts SET obs_quality = 'suspended', obs_reason = 'paused', obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![me.run.hex(), me.n, at])?;
         if let Some(w) = a.worker_id {
             cs::release_class(c, me, &cs::slot_class(w), &at)?;
-        }
-        if let Some(pc) = &pool_alloc_class {
-            cs::release_class(c, me, pc, &at)?;
         }
     } else if a.phase == AttemptPhase::Suspended && step.to != AttemptPhase::Suspended {
         if matches!(step.edge, Edge::A17 | Edge::A17w) {
@@ -189,9 +179,6 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
             let slots = run.spec().map(|s| s.resources.slots).unwrap_or(1);
             if let Some(w) = a.worker_id {
                 cs::allocate(c, me, &cs::slot_class(w), slots, "claimed", &at)?;
-            }
-            if let Some(pc) = &pool_alloc_class {
-                cs::allocate(c, me, pc, slots, "claimed", &at)?;
             }
         }
     }

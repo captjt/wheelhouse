@@ -1049,7 +1049,7 @@ impl<'a> Planner<'a> {
             let Some(best) = seen.iter().filter(|s| s.eligible()).max_by(|a, b| a.rank.key().cmp(&b.rank.key())) else { return false };
             let (i, rank) = (best.i, best.rank.clone());
             let p = &self.snap.pools[i];
-            let note = PlacementNote { codes: vec![ReasonCode::Pinned], text: format!("{} · pool", p.pool) };
+            let note = PlacementNote { codes: Vec::new(), text: format!("{} · pool", p.pool) };
             let permits: Vec<String> = self.snap.accounts.iter().filter(|a| a.applies(d.spec.agent.app, &p.label)).map(|a| a.name.clone()).collect();
             let to = Destination::Pool { provider: p.provider, pool: p.pool.clone() };
             self.commit(k, to, permits, rank, note, seen);
