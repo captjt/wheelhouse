@@ -776,13 +776,24 @@ impl Worker {
         }
         let root_path = if v1 { cwd } else { run_dir.as_path() };
         let fs_root = super::safe_fs::Root::open(root_path).map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("opening {}: {e}", root_path.display())))?;
+        let mut fetched: HashMap<crate::execution::ids::Digest, Vec<u8>> = HashMap::new();
         for inp in inputs {
-            let bytes = self.get_blob(control, a, &inp.digest).await.map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("fetching input {}: {e:#}", inp.name)))?;
-            if bytes.len() as u64 != inp.bytes || crate::execution::ids::Digest::of(&bytes) != inp.digest {
+            let bytes = match fetched.get(&inp.digest) {
+                Some(cached) => cached,
+                None => {
+                    let b =
+                        self.get_blob(control, a, &inp.digest).await.map_err(|e| Refusal::new(ReasonCode::PrepareFailed, false, format!("fetching input {}: {e:#}", inp.name)))?;
+                    if crate::execution::ids::Digest::of(&b) != inp.digest {
+                        return Err(Refusal::new(ReasonCode::PrepareFailed, false, format!("input {} failed size or digest check", inp.name)));
+                    }
+                    fetched.entry(inp.digest.clone()).or_insert(b)
+                }
+            };
+            if bytes.len() as u64 != inp.bytes {
                 return Err(Refusal::new(ReasonCode::PrepareFailed, false, format!("input {} failed size or digest check", inp.name)));
             }
             let rel_s = if v1 { format!(".tmp/inputs/{}/{}", inp.purpose, inp.name) } else { inp.name.clone() };
-            fs_root.write_file(&rel_s, &bytes, 0o644, true).map_err(|e| match e {
+            fs_root.write_file(&rel_s, bytes, 0o644, true).map_err(|e| match e {
                 super::safe_fs::SafeFsError::InvalidPath(d)
                 | super::safe_fs::SafeFsError::NameTooLong(d)
                 | super::safe_fs::SafeFsError::TooDeep(d)

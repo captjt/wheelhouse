@@ -804,3 +804,29 @@ private func sampleLineageDict(
         previewErrorMessage: "checkpoint_incomplete: build:D-3 has no verified checkpoint to move."
     ))
 }
+
+@Test func attemptEndWordsDropsOtherReasonAndKeepsRealReasons() {
+    let mk: (RunOutcome, String, Int?) -> AttemptState = { outcome, reason, exit in
+        AttemptState(
+            attempt: AttemptRef(run: "r1", n: 1),
+            alias: "D-2/r1.1",
+            worker: "w1",
+            provider: nil,
+            workerLabel: "this-mac",
+            activation: .required,
+            phase: .ended,
+            priorPhase: nil,
+            observation: .current(ageMs: 0),
+            revision: 2,
+            reason: nil,
+            placement: nil,
+            binding: nil,
+            end: AttemptEnd(outcome: outcome, reason: reason, at: "2026-12-16T12:00:00Z", exit: exit),
+            createdAt: "2026-12-16T11:55:00Z"
+        )
+    }
+    #expect(mk(.completed, "other", nil).endWords == "completed")
+    #expect(mk(.completed, "other", 0).endWords == "completed, exit 0")
+    #expect(mk(.completed, "other", nil).summaryLine == "r1.1 completed")
+    #expect(mk(.exited, "result_missing", nil).endWords == "exited: result missing")
+}

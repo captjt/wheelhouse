@@ -431,6 +431,45 @@ pub fn register_retry(controller: &'static str, handler: Arc<dyn RetryHandler>) 
     retry_handlers().write().expect("retry handlers lock poisoned").insert(controller.to_string(), handler);
 }
 
+/// Controller callback invoked in the same transaction after an owner command
+/// (`authorize` or `resolve`) updates one of its effects.
+pub trait OwnerCommandHook: Send + Sync {
+    fn on_command(&self, tx: &mut Tx<'_>, row: &EffectRow, action: &str, resolve_as: Option<ResolveAs>, at: &str) -> Result<()>;
+}
+
+fn owner_command_hooks() -> &'static RwLock<HashMap<String, Arc<dyn OwnerCommandHook>>> {
+    static H: OnceLock<RwLock<HashMap<String, Arc<dyn OwnerCommandHook>>>> = OnceLock::new();
+    H.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Register a controller's owner-command hook (`build`, etc.) at boot.
+pub fn register_owner_command(controller: &'static str, hook: Arc<dyn OwnerCommandHook>) {
+    owner_command_hooks().write().expect("owner command hooks lock poisoned").insert(controller.to_string(), hook);
+}
+
+#[cfg(test)]
+type OwnerHookOverrideMap = HashMap<String, Option<Arc<dyn OwnerCommandHook>>>;
+
+#[cfg(test)]
+fn scoped_owner_command_overrides() -> &'static RwLock<OwnerHookOverrideMap> {
+    static O: OnceLock<RwLock<OwnerHookOverrideMap>> = OnceLock::new();
+    O.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Look up a controller's registered owner-command hook.
+pub fn owner_command_hook(controller: &str) -> Option<Arc<dyn OwnerCommandHook>> {
+    #[cfg(test)]
+    if let Some(over) = scoped_owner_command_overrides().read().expect("owner command overrides lock poisoned").get(controller) {
+        return over.clone();
+    }
+    owner_command_hooks().read().expect("owner command hooks lock poisoned").get(controller).cloned()
+}
+
+#[cfg(test)]
+pub(crate) fn has_scoped_owner_command_override(controller: &str) -> bool {
+    scoped_owner_command_overrides().read().expect("owner command overrides lock poisoned").contains_key(controller)
+}
+
 #[cfg(test)]
 type RetryOverrideMap = HashMap<String, Option<Arc<dyn RetryHandler>>>;
 
@@ -460,6 +499,18 @@ pub(crate) struct RetryHandlerGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
     controller: String,
     prev: Option<Option<Arc<dyn RetryHandler>>>,
+    owner_prev: Option<Option<Option<Arc<dyn OwnerCommandHook>>>>,
+}
+
+#[cfg(test)]
+impl RetryHandlerGuard {
+    /// Also install a test-scoped owner-command hook for this guard's controller
+    /// (taking precedence over the process-global map) and restore it on drop.
+    pub(crate) fn with_owner_command(mut self, hook: Arc<dyn OwnerCommandHook>) -> Self {
+        let prev = scoped_owner_command_overrides().write().expect("owner command overrides lock poisoned").insert(self.controller.clone(), Some(hook));
+        self.owner_prev = Some(prev);
+        self
+    }
 }
 
 #[cfg(test)]
@@ -474,6 +525,17 @@ impl Drop for RetryHandlerGuard {
                 map.remove(&self.controller);
             }
         }
+        if let Some(oprev) = self.owner_prev.take() {
+            let mut omap = scoped_owner_command_overrides().write().expect("owner command overrides lock poisoned");
+            match oprev {
+                Some(v) => {
+                    omap.insert(self.controller.clone(), v);
+                }
+                None => {
+                    omap.remove(&self.controller);
+                }
+            }
+        }
     }
 }
 
@@ -484,15 +546,16 @@ impl Drop for RetryHandlerGuard {
 pub(crate) async fn scoped_retry_handler(controller: &str, handler: Arc<dyn RetryHandler>) -> RetryHandlerGuard {
     let lock = retry_test_lock().lock().await;
     let prev = scoped_retry_overrides().write().expect("retry overrides lock poisoned").insert(controller.to_string(), Some(handler));
-    RetryHandlerGuard { _lock: lock, controller: controller.to_string(), prev }
+    RetryHandlerGuard { _lock: lock, controller: controller.to_string(), prev, owner_prev: None }
 }
 
 /// Serialize a test that calls boot-time registration (`register_effect_hooks`,
-/// `register_hooks`) and restore the process-global retry registry on drop.
+/// `register_hooks`) and restore the process-global registries on drop.
 #[cfg(test)]
 pub(crate) struct RetryRegistryGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
     snapshot: HashMap<String, Arc<dyn RetryHandler>>,
+    owner_snapshot: HashMap<String, Arc<dyn OwnerCommandHook>>,
 }
 
 #[cfg(test)]
@@ -500,6 +563,8 @@ impl Drop for RetryRegistryGuard {
     fn drop(&mut self) {
         let mut map = retry_handlers().write().expect("retry handlers lock poisoned");
         *map = std::mem::take(&mut self.snapshot);
+        let mut omap = owner_command_hooks().write().expect("owner command hooks lock poisoned");
+        *omap = std::mem::take(&mut self.owner_snapshot);
     }
 }
 
@@ -507,7 +572,8 @@ impl Drop for RetryRegistryGuard {
 pub(crate) async fn guard_retry_registry() -> RetryRegistryGuard {
     let lock = retry_test_lock().lock().await;
     let snapshot = retry_handlers().read().expect("retry handlers lock poisoned").clone();
-    RetryRegistryGuard { _lock: lock, snapshot }
+    let owner_snapshot = owner_command_hooks().read().expect("owner command hooks lock poisoned").clone();
+    RetryRegistryGuard { _lock: lock, snapshot, owner_snapshot }
 }
 
 // ---- Refusal carrier (for clean rollback + typed ApiError) -------------------------------
@@ -1639,8 +1705,8 @@ fn apply_owner_command_with_retry_lookup(
                 let stored = tx.append_staged(&staged)?;
                 let basis = Basis { kind: BasisKind::Approval, entry: Some(stored.id), detail };
                 authorize_checked(tx, s, id, basis, None, &at)?;
-                if row.controller == "build" {
-                    crate::build::effects::settle_gate_ask_for_effect(tx, &row.docket, id, "authorized", &at)?;
+                if let Some(hook) = owner_command_hook(&row.controller) {
+                    hook.on_command(tx, &row, "authorize", None, &at)?;
                 }
                 wake_publisher = true;
             }
@@ -1652,8 +1718,8 @@ fn apply_owner_command_with_retry_lookup(
                 let as_state = req.resolve_as.expect("checked above");
                 let why = req.reason.as_deref().expect("checked above");
                 resolve(tx, s, id, as_state, why, &owner, req.receipt.clone(), &at)?;
-                if row.controller == "build" && as_state == ResolveAs::Confirmed {
-                    crate::build::effects::settle_gate_ask_for_effect(tx, &row.docket, id, "confirmed", &at)?;
+                if let Some(hook) = owner_command_hook(&row.controller) {
+                    hook.on_command(tx, &row, "resolve", Some(as_state), &at)?;
                 }
                 drive_hooks = true;
                 if as_state == ResolveAs::Confirmed {
@@ -2487,5 +2553,159 @@ mod tests {
         )
         .await;
         assert_eq!(st, 404, "owner plain zsh pane must pass lineage gate: {resp}");
+    }
+
+    #[tokio::test]
+    async fn owner_command_hook_is_registered_per_controller_not_hardcoded() {
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/control/effects.rs")).unwrap();
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(!prod.contains("settle_gate_ask_for_effect"), "control::effects must use a registered per-controller owner-command hook, not hard-code Build");
+
+        let _guard = guard_retry_registry().await;
+        crate::build::register_hooks();
+        assert!(owner_command_hook("build").is_some(), "build::register_hooks must register build's owner-command hook");
+
+        struct RecordingHook {
+            fail_on: Option<&'static str>,
+        }
+        impl OwnerCommandHook for RecordingHook {
+            fn on_command(&self, tx: &mut Tx<'_>, row: &EffectRow, action: &str, resolve_as: Option<ResolveAs>, _at: &str) -> Result<()> {
+                if self.fail_on == Some(action) {
+                    anyhow::bail!("simulated hook failure on {action}");
+                }
+                let val = format!("{action}:{:?}:{}", resolve_as, row.effect_id.short());
+                tx.conn().execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('test.owner_cmd_hook', ?1)", [val])?;
+                Ok(())
+            }
+        }
+        register_owner_command("custom_hook_ctl", Arc::new(RecordingHook { fail_on: None }));
+
+        let shared = Shared::new(crate::hub::test_core());
+        let (docket, id_auth, id_res) = {
+            let mut core = shared.lock();
+            let d = core.open(&Who::Owner, "Hook test", json!({})).unwrap();
+            let op1 = format!("custom:{d}:a:v1");
+            let op2 = format!("custom:{d}:b:v1");
+            let ((id1, id2), _) = core
+                .commit(&[Who::Hub], |tx, s| {
+                    let e1 = propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: op1.clone(),
+                            controller: "custom_hook_ctl",
+                            docket: d.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api#1".into(),
+                            payload: Payload::IssueComment { repo: "acme/api".into(), number: 1, body: format!("a\n\n{}", effect_marker(&op1)) },
+                            parent: None,
+                        },
+                        "2026-12-16T12:00:00.000Z",
+                    )?;
+                    let e2 = propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: op2.clone(),
+                            controller: "custom_hook_ctl",
+                            docket: d.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api#2".into(),
+                            payload: Payload::IssueComment { repo: "acme/api".into(), number: 2, body: format!("b\n\n{}", effect_marker(&op2)) },
+                            parent: None,
+                        },
+                        "2026-12-16T12:00:00.000Z",
+                    )?;
+                    tx.conn().execute("UPDATE exec_effects SET state = 'unknown' WHERE effect_id = ?1", [e2.hex()])?;
+                    Ok((e1, e2))
+                })
+                .unwrap();
+            (d, id1, id2)
+        };
+        let _ = docket;
+
+        // 1. Failing hook rolls back the authorize transaction atomically.
+        register_owner_command("custom_hook_ctl", Arc::new(RecordingHook { fail_on: Some("authorize") }));
+        let err = apply_owner_command(
+            &shared,
+            id_auth,
+            &EffectCommand {
+                command_id: CommandId(cs::new_id()),
+                action: "authorize".into(),
+                expected_revision: 1,
+                reason: Some("ok".into()),
+                resolve_as: None,
+                receipt: None,
+                block: None,
+            },
+        )
+        .err()
+        .expect("hook failure must abort authorize");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(get(shared.lock().store.conn(), id_auth).unwrap().unwrap().state, EffectState::Proposed, "hook error must roll back authorize");
+
+        // 2. Succeeding hook runs in the same transaction on authorize and resolve.
+        register_owner_command("custom_hook_ctl", Arc::new(RecordingHook { fail_on: None }));
+        apply_owner_command(
+            &shared,
+            id_auth,
+            &EffectCommand {
+                command_id: CommandId(cs::new_id()),
+                action: "authorize".into(),
+                expected_revision: 1,
+                reason: Some("ok".into()),
+                resolve_as: None,
+                receipt: None,
+                block: None,
+            },
+        )
+        .unwrap();
+        let meta_auth = shared.lock().store.meta_get("test.owner_cmd_hook").unwrap().unwrap();
+        assert!(meta_auth.starts_with("authorize:None:"), "unexpected hook meta: {meta_auth}");
+
+        apply_owner_command(
+            &shared,
+            id_res,
+            &EffectCommand {
+                command_id: CommandId(cs::new_id()),
+                action: "resolve".into(),
+                expected_revision: 1,
+                reason: Some("saw it".into()),
+                resolve_as: Some(ResolveAs::Confirmed),
+                receipt: Some(ProviderReceipt::Comment { id: 9, url: "u".into() }),
+                block: None,
+            },
+        )
+        .unwrap();
+        let meta_res = shared.lock().store.meta_get("test.owner_cmd_hook").unwrap().unwrap();
+        assert!(meta_res.starts_with("resolve:Some(Confirmed):"), "unexpected resolve hook meta: {meta_res}");
+    }
+
+    #[tokio::test]
+    async fn scoped_owner_command_hook_restores_on_drop() {
+        struct NoopRetry;
+        impl RetryHandler for NoopRetry {
+            fn retry(&self, _tx: &mut Tx<'_>, _s: &mut Signer<'_>, _old: &EffectView, _next_op_key: &str, _at: &str) -> Result<Option<EffectId>> {
+                Ok(None)
+            }
+        }
+        struct NoopOwner;
+        impl OwnerCommandHook for NoopOwner {
+            fn on_command(&self, _tx: &mut crate::store::Tx<'_>, _row: &EffectRow, _action: &str, _resolve_as: Option<ResolveAs>, _at: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let ctl = "scoped_owner_hook_test";
+        assert!(owner_command_hook(ctl).is_none());
+        {
+            let _guard = scoped_retry_handler(ctl, Arc::new(NoopRetry)).await.with_owner_command(Arc::new(NoopOwner));
+            assert!(has_scoped_owner_command_override(ctl));
+            assert!(owner_command_hook(ctl).is_some());
+        }
+        assert!(!has_scoped_owner_command_override(ctl));
+        assert!(owner_command_hook(ctl).is_none());
     }
 }

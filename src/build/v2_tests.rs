@@ -230,11 +230,11 @@ fn make_task(docket: &str, base: &GitOid) -> Task {
     }
 }
 
-/// Register Build's effect hook and retry handler for the duration of a test,
-/// serialized under `control::effects::scoped_retry_handler` so no test replaces
-/// or leaks into another test's retry handler mid-assertion (P8).
+/// Register Build's effect hook, retry handler, and owner-command hook for the
+/// duration of a test, serialized under `control::effects::scoped_retry_handler`
+/// so no test leaks hooks into another test (P8).
 async fn scoped_build_hooks() -> cefx::RetryHandlerGuard {
-    let guard = cefx::scoped_retry_handler("build", std::sync::Arc::new(befx::BuildRetryHandler)).await;
+    let guard = cefx::scoped_retry_handler("build", std::sync::Arc::new(befx::BuildRetryHandler)).await.with_owner_command(std::sync::Arc::new(befx::BuildOwnerCommandHook));
     crate::control::hooks::register("build", std::sync::Arc::new(befx::BuildEffectHook));
     guard
 }
@@ -3656,4 +3656,16 @@ async fn r5_nit5_transient_backoff_text_stable_and_survives_restart() {
     assert_eq!(failing, waiting);
     assert_eq!(failing, after_restart);
     assert_eq!(p["attempts"], json!(1));
+}
+
+#[tokio::test]
+async fn scoped_build_hooks_restores_owner_command_hook_on_drop() {
+    {
+        let _guard = scoped_build_hooks().await;
+        assert!(cefx::has_scoped_owner_command_override("build"), "scoped_build_hooks must install a scoped owner-command override");
+        assert!(cefx::owner_command_hook("build").is_some(), "scoped_build_hooks must expose build owner hook while held");
+    }
+    // Acquire the registry lock so no concurrent scoped_build_hooks() is active when asserting cleanup.
+    let _reg = cefx::guard_retry_registry().await;
+    assert!(!cefx::has_scoped_owner_command_override("build"), "dropping scoped_build_hooks must clear its scoped owner-command override");
 }

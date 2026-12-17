@@ -120,14 +120,16 @@ impl GitFixture {
         git_in(&clone, &env, &["add", "."]);
         git_in(&clone, &env, &["commit", "-m", "initial"]);
         let c1 = GitOid::parse(&git_in(&clone, &env, &["rev-parse", "HEAD"])).unwrap();
-        git_in(&clone, &env, &["push", "origin", "HEAD:refs/heads/main"]);
+        git_in(&origin, &env, &["fetch", clone.to_str().unwrap(), "HEAD:refs/heads/main"]);
+        git_in(&clone, &env, &["fetch", "origin"]);
 
         // Commit 2: second commit on main.
         std::fs::write(clone.join("src/lib.rs"), "pub fn retry() -> u32 {\n    1\n}\n").unwrap();
         git_in(&clone, &env, &["add", "src/lib.rs"]);
         git_in(&clone, &env, &["commit", "-m", "retry 1"]);
         let c2 = GitOid::parse(&git_in(&clone, &env, &["rev-parse", "HEAD"])).unwrap();
-        git_in(&clone, &env, &["push", "origin", "HEAD:refs/heads/main"]);
+        git_in(&origin, &env, &["fetch", clone.to_str().unwrap(), "HEAD:refs/heads/main"]);
+        git_in(&clone, &env, &["fetch", "origin"]);
 
         GitFixture { _dir: dir, root, origin, clone, env, c1, c2 }
     }

@@ -21,19 +21,30 @@
 //!     (`POST` to `/api/v1/effects/{effect}/commands`,
 //!     `/api/v1/lineages/{lineage}/commands`, `/api/v1/workers/invites`,
 //!     `/api/v1/workers/{worker}/commands`,
+//!     `/api/v1/bindings/{binding}/deliveries`,
 //!     `/api/v1/bindings/{binding}/deliveries/{delivery}/resolve`, and
-//!     `/api/review/retry`; `PUT`/`DELETE /api/v1/pools/{name}`), and owner
+//!     `/api/review/retry`; `PUT`/`DELETE /api/v1/pools/{name}`), hub setup and
+//!     admin (`POST /api/hub/stop`, `POST /api/setup/*`, `POST /api/team/*`,
+//!     `POST /api/fleet/{init,join,add,add/fetch,leave,revoke}`, and
+//!     `POST /api/v1/worker/{enroll,leave,rotate}`), and owner
 //!     replies (`POST /api/messages/{n}/reply` when addressed to `me`,
 //!     `POST /api/fleet/reply`, and `POST /api/dockets/{id}/proposals/{n}`).
 //!   - Classified (middleware attaches [`AgentCaller`] so handlers refuse
 //!     owner-only actions or attribute the caller strictly to its verified
-//!     pane, never `me`): `POST /api/dockets/{id}/compose` (refuses `/decide`,
-//!     `/task`, `@agent`; attributes notes and `/ask`), `POST /api/dockets/{id}/send`
-//!     (refused for agents), `POST /api/dockets/{id}/note`, `POST /api/messages`,
-//!     `POST /api/messages/{n}/reply` (non-owner threads), and
-//!     `POST /api/review/post` (allows only the PR's checker under `auto`).
-//!   - `POST /api/v1/runs/{run}/commands` stays open so agents can cancel their
-//!     own runs.
+//!     pane, never `me` or `"person"`): `POST /api/dockets/{id}/compose`
+//!     (refuses `/decide`, `/task`, `@agent`; attributes notes and `/ask`),
+//!     `POST /api/dockets/{id}/send` (refused for agents),
+//!     `POST /api/dockets/{id}/note`, `POST /api/dockets/{id}/intent`,
+//!     `POST /api/dockets/{id}/pen` and `POST /api/dockets/{id}/work` (refused
+//!     for agents), `POST /api/dockets/{id}/artifacts`, `POST /api/share`,
+//!     `POST /api/share/stop`, `POST /api/messages`,
+//!     `POST /api/messages/{n}/reply` (non-owner threads),
+//!     `POST /api/messages/{n}/done` (only messages addressed to or sent by that
+//!     agent, never asks addressed to `me`), and `POST /api/review/post` (allows
+//!     only the PR's checker under `auto`).
+//!   - Kept open to agents: `POST /api/v1/runs/{run}/commands` (so agents can
+//!     cancel their own runs), `POST /api/build/{start,discard}`,
+//!     `POST /api/review/{pickup,check,dismiss}`, and `POST /api/dockets/{id}/set`.
 //! - Agent panes are the mirror's on this Mac: those the tracker follows,
 //!   those this Mac's worker holds, and any where an agent runs; each one's
 //!   foreground process and its status records' reporters (checking the
@@ -121,6 +132,7 @@ pub enum Guarded {
     Settings,
     OwnerGate,
     OwnerReply,
+    Admin,
 }
 
 impl Guarded {
@@ -130,6 +142,7 @@ impl Guarded {
             Guarded::Settings => AGENT_SETTINGS,
             Guarded::OwnerGate => AGENT_OWNER_GATE,
             Guarded::OwnerReply => AGENT_OWNER_REPLY,
+            Guarded::Admin => AGENT_ADMIN,
         }
     }
 
@@ -139,6 +152,7 @@ impl Guarded {
             Guarded::Settings => "Settings change",
             Guarded::OwnerGate => "effect or workspace command",
             Guarded::OwnerReply => "reply to your message",
+            Guarded::Admin => "setup change",
         }
     }
 }
@@ -213,6 +227,27 @@ pub fn replies_via_fleet(method: &Method, path: &str) -> bool {
     matches!(parts.as_slice(), ["", "api", "fleet", "reply"])
 }
 
+fn percent_decode_segment(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// If a request is `POST /api/messages/{n}/reply`, return message id `n` so
 /// `no_agent_answers` can guard replies to messages addressed to `me` (r2-P4).
 pub fn message_reply_id(method: &Method, path: &str) -> Option<i64> {
@@ -221,7 +256,7 @@ pub fn message_reply_id(method: &Method, path: &str) -> Option<i64> {
     }
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
     match parts.as_slice() {
-        ["", "api", "messages", n, "reply"] => n.parse::<i64>().ok(),
+        ["", "api", "messages", n, "reply"] => percent_decode_segment(n)?.parse::<i64>().ok(),
         _ => None,
     }
 }
@@ -234,6 +269,32 @@ pub fn applies_a_proposal(method: &Method, path: &str) -> bool {
     }
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
     matches!(parts.as_slice(), ["", "api", "dockets", _, "proposals", _])
+}
+
+/// Whether a request acts on hub setup or admin routes (Jordan's #78):
+/// - `POST /api/hub/stop`
+/// - `POST /api/setup/*` (`secret`, `hooks`, `skill`, `memory/model`, `tailnet`, `push/unsubscribe`)
+/// - `POST /api/push/{subscribe,unsubscribe}`
+/// - `POST /api/import/rex-reviewer`
+/// - `POST /api/team/*` (`create`, `invite`, `join`, `share`, `new`, `role`, `remove`, `outbox/{n}`, `sync`, `dockets/{id}/{follow,people,trust}`)
+/// - `POST /api/fleet/{init,join,add,add/fetch,leave,revoke}`
+/// - `POST /api/v1/worker/{enroll,leave,rotate}`
+pub fn acts_on_admin(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(
+        parts.as_slice(),
+        ["", "api", "hub", "stop"]
+            | ["", "api", "setup", _, ..]
+            | ["", "api", "push", "subscribe" | "unsubscribe"]
+            | ["", "api", "import", "rex-reviewer"]
+            | ["", "api", "team", _, ..]
+            | ["", "api", "fleet", "init" | "join" | "add" | "leave" | "revoke"]
+            | ["", "api", "fleet", "add", "fetch"]
+            | ["", "api", "v1", "worker", "enroll" | "leave" | "rotate"]
+    )
 }
 
 /// Whether a request needs the middleware to classify an agent caller and
@@ -249,9 +310,18 @@ pub fn needs_caller_classification(method: &Method, path: &str) -> bool {
         ["", "api", "dockets", _, "compose"]
             | ["", "api", "dockets", _, "note"]
             | ["", "api", "dockets", _, "send"]
+            | ["", "api", "dockets", _, "intent"]
+            | ["", "api", "dockets", _, "pen"]
+            | ["", "api", "dockets", _, "work"]
+            | ["", "api", "dockets", _, "artifacts"]
+            | ["", "api", "memory"]
+            | ["", "api", "memory", "forget" | "keep" | "accept"]
             | ["", "api", "messages"]
             | ["", "api", "messages", _, "reply"]
+            | ["", "api", "messages", _, "done"]
             | ["", "api", "review", "post"]
+            | ["", "api", "share"]
+            | ["", "api", "share", "stop"]
     )
 }
 
@@ -263,6 +333,8 @@ pub fn guarded(method: &Method, path: &str) -> Option<Guarded> {
         Some(Guarded::Settings)
     } else if acts_on_owner_gate(method, path) {
         Some(Guarded::OwnerGate)
+    } else if acts_on_admin(method, path) {
+        Some(Guarded::Admin)
     } else if replies_via_fleet(method, path) || applies_a_proposal(method, path) {
         Some(Guarded::OwnerReply)
     } else {
@@ -618,6 +690,8 @@ pub const AGENT_SETTINGS: &str = "An agent can't change Settings; you do.";
 pub const AGENT_OWNER_GATE: &str = "An agent can't do this; it's yours to do (GitHub effects, workspaces, and the fleet's workers, pools and deliveries).";
 /// The words for an agent answering a message addressed to the owner (r2-P4).
 pub const AGENT_OWNER_REPLY: &str = "An agent can't answer for you; you do.";
+/// The words for an agent calling hub setup or admin routes (#78).
+pub const AGENT_ADMIN: &str = "An agent can't change the hub's setup; you do.";
 /// The words when an agent caller has no live agent pane to attribute to (r3-4).
 pub const AGENT_NEEDS_PANE: &str = "an agent's message needs its pane (REX_BLOCK or HC_TERMINAL_ID)";
 

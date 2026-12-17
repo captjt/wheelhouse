@@ -581,7 +581,11 @@ function PhoneApp({
   const workspace = useHub().state?.team?.workspace;
   usePullToRefresh(base, ptr, !docket, () => {
     window.dispatchEvent(new Event("wh:refresh"));
-    return page === "reviews" ? post("/api/review/check", {}).catch(() => {}) : Promise.resolve();
+    return page === "reviews"
+      ? post("/api/review/check", {}).catch(() => {})
+      : page === "effects"
+        ? runBook.readEffects().catch(() => {})
+        : Promise.resolve();
   });
   // Under a docket, the list it came from.
   const under = docket ? routeOf(lastList.path) : route;

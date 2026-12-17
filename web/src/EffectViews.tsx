@@ -65,7 +65,7 @@ export function EffectsView({ initialId }: { initialId?: string }) {
         </span>
         {attentionCount > 0 && <span className="run-chip run-warn m-hide">{attentionCount} need attention</span>}
         <span className="spacer" />
-        <button type="button" className="btn btn-small" onClick={reload}>
+        <button type="button" className="btn btn-small m-hide" onClick={reload}>
           Refresh
         </button>
       </header>

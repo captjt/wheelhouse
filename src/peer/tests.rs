@@ -42,6 +42,25 @@ fn only_a_prompts_answer_or_settings_write_is_checked() {
         (Method::POST, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/deliveries", Some(Guarded::OwnerGate)),
         (Method::GET, "/api/v1/bindings/8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b/deliveries/5ff69b3ad5bb7e468bc7b922752f60d2", None),
         (Method::GET, "/api/dockets/D-12/approve", None),
+        (Method::POST, "/api/hub/stop", Some(Guarded::Admin)),
+        (Method::GET, "/api/setup", None),
+        (Method::POST, "/api/setup/hooks", Some(Guarded::Admin)),
+        (Method::POST, "/api/setup/memory/model", Some(Guarded::Admin)),
+        (Method::GET, "/api/team", None),
+        (Method::POST, "/api/team/create", Some(Guarded::Admin)),
+        (Method::POST, "/api/team/dockets/D-1/trust", Some(Guarded::Admin)),
+        (Method::POST, "/api/fleet/init", Some(Guarded::Admin)),
+        (Method::POST, "/api/fleet/add/fetch", Some(Guarded::Admin)),
+        (Method::POST, "/api/v1/worker/enroll", Some(Guarded::Admin)),
+        (Method::POST, "/api/v1/worker/leave", Some(Guarded::Admin)),
+        (Method::POST, "/api/v1/worker/rotate", Some(Guarded::Admin)),
+        (Method::GET, "/api/v1/worker", None),
+        (Method::POST, "/api/build/start", None),
+        (Method::POST, "/api/build/discard", None),
+        (Method::POST, "/api/review/pickup", None),
+        (Method::POST, "/api/review/check", None),
+        (Method::POST, "/api/review/dismiss", None),
+        (Method::POST, "/api/dockets/D-12/set", None),
     ] {
         assert_eq!(guarded(&m, p), want, "{m} {p}");
     }
@@ -1055,4 +1074,416 @@ async fn r3_5_fleet_v2_owner_routes_refuse_agents_and_allow_owner() {
     let _ = other.wait();
     assert_eq!(st, 200, "owner POST delivery resolve must succeed: {resp}");
     assert_ne!(dst, 403, "the owner may type into a remote pane: {dresp}");
+}
+
+/// Item 4 (M4-Q, Jordan #78): admin routes refuse classified agent callers with
+/// 403 while workflow routes stay open to agents.
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_q_admin_routes_refuse_agents_and_keep_workflow_routes_open() {
+    let hub = Hub::new(std::process::id()).await;
+    let d = hub.shared.lock().open(&crate::hub::Who::Owner, "admin test", json!({})).unwrap();
+
+    let admin_routes = [
+        "/api/hub/stop",
+        "/api/setup/secret",
+        "/api/setup/hooks",
+        "/api/setup/skill",
+        "/api/setup/memory/model",
+        "/api/setup/tailnet",
+        "/api/setup/push/unsubscribe",
+        "/api/push/subscribe",
+        "/api/push/unsubscribe",
+        "/api/import/rex-reviewer",
+        "/api/team/create",
+        "/api/team/invite",
+        "/api/team/join",
+        "/api/team/share",
+        "/api/team/new",
+        "/api/team/role",
+        "/api/team/remove",
+        "/api/team/outbox/1",
+        "/api/team/sync",
+        "/api/team/dockets/D-1/follow",
+        "/api/team/dockets/D-1/people",
+        "/api/team/dockets/D-1/trust",
+        "/api/fleet/init",
+        "/api/fleet/join",
+        "/api/fleet/add/fetch",
+        "/api/fleet/add",
+        "/api/fleet/leave",
+        "/api/fleet/revoke",
+        "/api/v1/worker/enroll",
+        "/api/v1/worker/leave",
+        "/api/v1/worker/rotate",
+    ];
+
+    for path in admin_routes {
+        let (st, resp) = post(&hub.sock, path, "{}").await;
+        assert_eq!(st, 403, "agent POST {path} must be refused 403: {resp}");
+        assert!(resp.contains("An agent can't change the hub's setup; you do"), "unexpected refusal for {path}: {resp}");
+    }
+
+    // Workflow routes kept open to agents (not refused with 403 by peer middleware).
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/set"), &json!({ "status": "in_progress" }).to_string()).await;
+    assert_eq!(st, 200, "agent POST /api/dockets/{{id}}/set must stay open: {resp}");
+    for (path, body) in [
+        ("/api/build/start", json!({})),
+        ("/api/build/discard", json!({ "docket": d })),
+        ("/api/review/pickup", json!({ "key": "bad" })),
+        ("/api/review/check", json!({})),
+        ("/api/review/dismiss", json!({ "key": "bad" })),
+    ] {
+        let (st, resp) = post(&hub.sock, path, &body.to_string()).await;
+        assert_ne!(st, 403, "agent POST {path} must stay open: {resp}");
+    }
+
+    // Owner caller is not refused 403 on admin routes.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let owner_hub = Hub::new(other.id()).await;
+    let (st_w, resp_w) = post(&owner_hub.sock, "/api/v1/worker/leave", "{}").await;
+    let (st_f, resp_f) = post(&owner_hub.sock, "/api/fleet/leave", "{}").await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_ne!(st_w, 403, "owner POST /api/v1/worker/leave must not 403: {resp_w}");
+    assert_ne!(st_f, 403, "owner POST /api/fleet/leave must not 403: {resp_f}");
+}
+
+/// Item 5 (M4-Q, M4-G r4): older routes (`set_intent`, `pen`, `pen_work_retry`,
+/// `artifacts_attach`, `share`, `share_stop`) never trust a self-reported `block`
+/// from a classified agent, and `POST /api/messages/{n}/done` lets an agent close
+/// only its own non-owner messages and never the owner's asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_q_older_routes_attribute_agents_and_messages_done_protects_owner_asks() {
+    use base64::Engine;
+
+    let hub = Hub::new(std::process::id()).await;
+    let (d, ask_to_owner, msg_to_peer, msg_to_self, msg_from_self_to_peer) = {
+        let mut core = hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "item5", json!({})).unwrap();
+        let mut peer_pane = crate::mirror::Pane::new("session:wh", "block:93");
+        peer_pane.label = "D-13".into();
+        peer_pane.records.insert(String::new(), crate::mirror::Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() });
+        core.mirror.panes.insert("block:93".into(), peer_pane);
+        let self_addr = crate::messages::addr_of(&core, &core.mirror.panes["block:91"]);
+        let peer_addr = crate::messages::addr_of(&core, &core.mirror.panes["block:93"]);
+        let m_ask = core
+            .store
+            .insert_message(&crate::store::Message {
+                from_addr: self_addr.clone(),
+                from_block: Some("block:91".into()),
+                to_addr: "me".into(),
+                docket: Some(d.clone()),
+                body: "Open PR?".into(),
+                options: vec!["Open".into(), "Wait".into()],
+                status: "open".into(),
+                created_at: crate::time::now_ms(),
+                ..Default::default()
+            })
+            .unwrap();
+        let m_other = core
+            .store
+            .insert_message(&crate::store::Message {
+                from_addr: "me".into(),
+                to_addr: peer_addr.clone(),
+                to_block: Some("block:93".into()),
+                docket: Some(d.clone()),
+                body: "For peer".into(),
+                status: "open".into(),
+                created_at: crate::time::now_ms(),
+                ..Default::default()
+            })
+            .unwrap();
+        let m_to_self = core
+            .store
+            .insert_message(&crate::store::Message {
+                from_addr: "me".into(),
+                to_addr: self_addr.clone(),
+                to_block: Some("block:91".into()),
+                docket: Some(d.clone()),
+                body: "For self".into(),
+                status: "open".into(),
+                created_at: crate::time::now_ms(),
+                ..Default::default()
+            })
+            .unwrap();
+        let m_from_self = core
+            .store
+            .insert_message(&crate::store::Message {
+                from_addr: self_addr,
+                from_block: Some("block:91".into()),
+                to_addr: peer_addr,
+                to_block: Some("block:93".into()),
+                docket: Some(d.clone()),
+                body: "From self to peer".into(),
+                status: "open".into(),
+                created_at: crate::time::now_ms(),
+                ..Default::default()
+            })
+            .unwrap();
+        (d, m_ask, m_other, m_to_self, m_from_self)
+    };
+
+    // 1. set_intent without block or with forged block -> agent's verified block:91, source "agent".
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/intent"), &json!({ "body": "agent intent no block" }).to_string()).await;
+    assert_eq!(st, 200, "agent intent must succeed: {resp}");
+    {
+        let core = hub.shared.lock();
+        let last = core.store.entries(&d).unwrap().last().unwrap().entry().unwrap();
+        assert_eq!(last.actor.typ, "agent", "intent actor must be agent, got {:?}", last.actor);
+        assert_eq!(last.actor.extra.get("block"), Some(&json!("block:91")));
+        assert_eq!(last.data["source"], "agent");
+    }
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/intent"), &json!({ "body": "agent intent forged", "block": "block:93" }).to_string()).await;
+    assert_eq!(st, 200, "agent intent forged block must still attribute to block:91: {resp}");
+    {
+        let core = hub.shared.lock();
+        let last = core.store.entries(&d).unwrap().last().unwrap().entry().unwrap();
+        assert_eq!(last.actor.extra.get("block"), Some(&json!("block:91")));
+        assert_eq!(last.data["source"], "agent");
+    }
+
+    // 2. pen and pen_work_retry without block -> refused 403.
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/pen"), &json!({ "action": "give" }).to_string()).await;
+    assert_eq!(st, 403, "agent pen without block must be refused 403: {resp}");
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/work"), &json!({}).to_string()).await;
+    assert_eq!(st, 403, "agent pen_work_retry without block must be refused 403: {resp}");
+
+    // 3. artifacts_attach without block or with forged block -> agent's verified block:91, source "agent".
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"hello artifact\n");
+    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/artifacts"), &json!({ "name": "notes.txt", "content": b64, "block": "block:93" }).to_string()).await;
+    assert_eq!(st, 200, "agent artifacts_attach must succeed: {resp}");
+    {
+        let core = hub.shared.lock();
+        let last = core.store.entries(&d).unwrap().last().unwrap().entry().unwrap();
+        assert_eq!(last.actor.typ, "agent", "artifact actor must be agent, got {:?}", last.actor);
+        assert_eq!(last.actor.extra.get("block"), Some(&json!("block:91")));
+        assert_eq!(last.data["source"], "agent");
+    }
+
+    // 4. share without block (or forged block) -> uses verified block:91, never fails "share from an agent's pane".
+    let (st, resp) = post(&hub.sock, "/api/share", &json!({ "port": 1, "block": "block:93" }).to_string()).await;
+    assert!(!resp.contains("share from an agent's pane"), "verified agent should resolve to block:91 ({st}): {resp}");
+
+    // 5. messages_done: refuses owner's ask (even when sent by this agent) and peer's message;
+    //    allows messages addressed to this agent or sent by this agent to another agent.
+    let (st, resp) = post(&hub.sock, &format!("/api/messages/{ask_to_owner}/done"), "{}").await;
+    assert_eq!(st, 403, "agent must never close owner's ask: {resp}");
+    assert_eq!(hub.shared.lock().store.message(ask_to_owner).unwrap().unwrap().status, "open");
+
+    let (st, resp) = post(&hub.sock, &format!("/api/messages/{msg_to_peer}/done"), "{}").await;
+    assert_eq!(st, 403, "agent must not close another agent's message: {resp}");
+    assert_eq!(hub.shared.lock().store.message(msg_to_peer).unwrap().unwrap().status, "open");
+
+    let (st, resp) = post(&hub.sock, &format!("/api/messages/{msg_to_self}/done"), "{}").await;
+    assert_eq!(st, 200, "agent may close a message addressed to it: {resp}");
+    assert_eq!(hub.shared.lock().store.message(msg_to_self).unwrap().unwrap().status, "done");
+
+    let (st, resp) = post(&hub.sock, &format!("/api/messages/{msg_from_self_to_peer}/done"), "{}").await;
+    assert_eq!(st, 200, "agent may close a message it sent to a peer: {resp}");
+    assert_eq!(hub.shared.lock().store.message(msg_from_self_to_peer).unwrap().unwrap().status, "done");
+
+    // 6. Untraceable agent (no live agent record) -> refused 403 on all of them.
+    {
+        let mut core = hub.shared.lock();
+        core.mirror.panes.get_mut("block:91").unwrap().records.clear();
+        core.agents.by_block.insert("block:91".into(), crate::agents::Tracked::on_for_test(&d, "claude-code"));
+    }
+    for (label, path, body) in [
+        ("intent", format!("/api/dockets/{d}/intent"), json!({ "body": "orphan intent" }).to_string()),
+        ("pen", format!("/api/dockets/{d}/pen"), json!({ "action": "give" }).to_string()),
+        ("work", format!("/api/dockets/{d}/work"), json!({}).to_string()),
+        ("artifacts", format!("/api/dockets/{d}/artifacts"), json!({ "name": "o.txt", "content": b64 }).to_string()),
+        ("share", "/api/share".to_string(), json!({ "port": 1 }).to_string()),
+        ("share_stop", "/api/share/stop".to_string(), json!({}).to_string()),
+        ("messages_done", format!("/api/messages/{msg_to_self}/done"), "{}".to_string()),
+    ] {
+        let (st, resp) = post(&hub.sock, &path, &body).await;
+        assert_eq!(st, 403, "untraceable agent on {label} must 403: {resp}");
+    }
+
+    // 7. Owner caller is unchanged: intent is person, artifact is you, and owner can close asks.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let owner_hub = Hub::new(other.id()).await;
+    let (od, owner_ask) = {
+        let mut core = owner_hub.shared.lock();
+        let od = core.open(&crate::hub::Who::Owner, "owner5", json!({})).unwrap();
+        let m = core
+            .store
+            .insert_message(&crate::store::Message {
+                from_addr: "wh/D-1".into(),
+                to_addr: "me".into(),
+                docket: Some(od.clone()),
+                body: "Owner ask".into(),
+                status: "open".into(),
+                created_at: crate::time::now_ms(),
+                ..Default::default()
+            })
+            .unwrap();
+        (od, m)
+    };
+    let (st_i, resp_i) = post(&owner_hub.sock, &format!("/api/dockets/{od}/intent"), &json!({ "body": "owner intent" }).to_string()).await;
+    let (st_a, resp_a) = post(&owner_hub.sock, &format!("/api/dockets/{od}/artifacts"), &json!({ "name": "a.txt", "content": b64 }).to_string()).await;
+    let (st_d, resp_d) = post(&owner_hub.sock, &format!("/api/messages/{owner_ask}/done"), "{}").await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st_i, 200, "owner intent: {resp_i}");
+    assert_eq!(st_a, 200, "owner artifact: {resp_a}");
+    assert_eq!(st_d, 200, "owner messages_done: {resp_d}");
+    {
+        let core = owner_hub.shared.lock();
+        let entries = core.store.entries(&od).unwrap();
+        let art = entries.last().unwrap().entry().unwrap();
+        assert_eq!(art.actor.typ, "person");
+        assert_eq!(art.data["source"], "you");
+        let intent = entries[entries.len() - 2].entry().unwrap();
+        assert_eq!(intent.actor.typ, "person");
+        assert_eq!(intent.data["source"], "person");
+        assert_eq!(core.store.message(owner_ask).unwrap().unwrap().status, "done");
+    }
+}
+
+/// Round 2 item 5: memory write routes never trust a self-reported `block` from
+/// a classified agent. `memory_accept` and `memory_keep` refuse agents with 403,
+/// `memory_remember` and `memory_forget` attribute classified agents to their
+/// verified pane (refusing untraceable agents with 403), and owner callers are
+/// unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_q_r2_memory_routes_attribute_agents_and_refuse_owner_actions() {
+    let hub = Hub::new(std::process::id()).await;
+    let (owner_mem, agent_mem) = {
+        let mut core = hub.shared.lock();
+        let om = crate::memory::remember(
+            &mut core,
+            &crate::hub::Who::Owner,
+            crate::memory::Write { repo: "acme/api".into(), body: "Owner accepted rule for memory attribution test.".into(), typ: Some("convention".into()), ..Default::default() },
+        )
+        .unwrap();
+        let am = crate::memory::remember(
+            &mut core,
+            &crate::hub::Who::Agent { app: "claude-code".into(), block: "block:91".into(), session: None },
+            crate::memory::Write { repo: "acme/api".into(), body: "Agent proposed note pending owner acceptance.".into(), typ: Some("gotcha".into()), ..Default::default() },
+        )
+        .unwrap();
+        (om["id"].as_str().unwrap().to_string(), am["id"].as_str().unwrap().to_string())
+    };
+
+    // 1. Agent calling /api/memory with no block -> recorded as agent's verified pane (tier "agent"), never accepted/owner.
+    let (st, resp) = post(&hub.sock, "/api/memory", &json!({ "repo": "acme/api", "body": "Agent note omitting block." }).to_string()).await;
+    assert_eq!(st, 200, "agent memory_remember must succeed: {resp}");
+    let body_json: serde_json::Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+    assert_eq!(body_json["tier"], "agent", "agent remember without block must stay agent tier, never accepted: {body_json}");
+    let created_id = body_json["id"].as_str().unwrap().to_string();
+    {
+        let core = hub.shared.lock();
+        let mem = crate::memory::get(core.store.conn(), &created_id).unwrap().unwrap();
+        assert_eq!(mem.tier, "agent");
+        assert!(mem.actor.contains("claude-code") || mem.actor.contains("block:91"), "unexpected actor: {}", mem.actor);
+    }
+
+    // 2. Agent calling /api/memory/accept and /api/memory/keep with NO block -> refused 403.
+    let (st, resp) = post(&hub.sock, "/api/memory/accept", &json!({ "id": agent_mem }).to_string()).await;
+    assert_eq!(st, 403, "agent memory_accept without block must 403: {resp}");
+    let (st, resp) = post(&hub.sock, "/api/memory/keep", &json!({ "id": agent_mem }).to_string()).await;
+    assert_eq!(st, 403, "agent memory_keep without block must 403: {resp}");
+
+    // 3. Agent calling /api/memory/forget on owner's accepted memory with NO block -> refused (never acts as owner).
+    let (st, resp) = post(&hub.sock, "/api/memory/forget", &json!({ "id": owner_mem, "why": "stale" }).to_string()).await;
+    assert_eq!(st, 400, "agent must not forget owner's accepted memory by omitting block: {resp}");
+    // Agent forgetting its own memory without passing block still succeeds via its verified pane.
+    let (st, resp) = post(&hub.sock, "/api/memory/forget", &json!({ "id": created_id, "why": "superseded" }).to_string()).await;
+    assert_eq!(st, 200, "agent should forget its own memory via verified pane: {resp}");
+
+    // 4. Untraceable agent (no live agent record) -> 403 on all 4 memory write routes.
+    {
+        let mut core = hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "mem-orphan", json!({})).unwrap();
+        core.mirror.panes.get_mut("block:91").unwrap().records.clear();
+        core.agents.by_block.insert("block:91".into(), crate::agents::Tracked::on_for_test(&d, "claude-code"));
+    }
+    for (label, path, body) in [
+        ("remember", "/api/memory", json!({ "repo": "acme/api", "body": "orphan memory" }).to_string()),
+        ("forget", "/api/memory/forget", json!({ "id": agent_mem }).to_string()),
+        ("accept", "/api/memory/accept", json!({ "id": agent_mem }).to_string()),
+        ("keep", "/api/memory/keep", json!({ "id": agent_mem }).to_string()),
+    ] {
+        let (st, resp) = post(&hub.sock, path, &body).await;
+        assert_eq!(st, 403, "untraceable agent on memory {label} must 403: {resp}");
+    }
+
+    // 5. Owner caller (plain shell) is unchanged: remember is accepted, accept & keep succeed.
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let owner_hub = Hub::new(other.id()).await;
+    let (pending_id, pending_keep_id) = {
+        let mut core = owner_hub.shared.lock();
+        let a = crate::memory::remember(
+            &mut core,
+            &crate::hub::Who::Agent { app: "claude-code".into(), block: "block:91".into(), session: None },
+            crate::memory::Write { repo: "acme/api".into(), body: "Pending for owner accept.".into(), ..Default::default() },
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let k = crate::memory::remember(
+            &mut core,
+            &crate::hub::Who::Agent { app: "claude-code".into(), block: "block:91".into(), session: None },
+            crate::memory::Write { repo: "acme/api".into(), body: "Pending for owner keep.".into(), ..Default::default() },
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (a, k)
+    };
+    let (st_r, resp_r) = post(&owner_hub.sock, "/api/memory", &json!({ "repo": "acme/api", "body": "Owner memory stays accepted." }).to_string()).await;
+    let (st_a, resp_a) = post(&owner_hub.sock, "/api/memory/accept", &json!({ "id": pending_id }).to_string()).await;
+    let (st_k, resp_k) = post(&owner_hub.sock, "/api/memory/keep", &json!({ "id": pending_keep_id }).to_string()).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st_r, 200, "owner remember: {resp_r}");
+    assert!(resp_r.contains("\"tier\":\"accepted\""), "owner remember must stay accepted: {resp_r}");
+    assert_eq!(st_a, 200, "owner accept: {resp_a}");
+    assert_eq!(st_k, 200, "owner keep: {resp_k}");
+}
+
+/// Round 2 item 6: percent-encoded message ids on `POST /api/messages/{n}/reply`
+/// cannot bypass the owner-reply guard, and `messages_reply` also enforces the
+/// `to_addr == "me"` refusal inside the handler.
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_q_r2_owner_reply_guard_blocks_percent_encoded_message_id() {
+    let hub = Hub::new(std::process::id()).await;
+    let n = {
+        let mut core = hub.shared.lock();
+        let d = core.open(&crate::hub::Who::Owner, "pct-reply", json!({})).unwrap();
+        let self_addr = crate::messages::addr_of(&core, &core.mirror.panes["block:91"]);
+        core.store
+            .insert_message(&crate::store::Message {
+                from_addr: self_addr,
+                from_block: Some("block:91".into()),
+                to_addr: "me".into(),
+                docket: Some(d),
+                body: "Merge?".into(),
+                options: vec!["Yes".into(), "No".into()],
+                status: "open".into(),
+                created_at: crate::time::now_ms(),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let enc: String = n.to_string().bytes().map(|b| format!("%{b:02X}")).collect();
+    let enc_lower: String = n.to_string().bytes().map(|b| format!("%{b:02x}")).collect();
+    for path in [
+        format!("/api/messages/{n}/reply"),
+        format!("/api/messages/{enc}/reply"),
+        format!("/api/messages/{enc_lower}/reply"),
+        format!("/api/messages/+{n}/reply"),
+        format!("/api/messages/0{n}/reply"),
+    ] {
+        let (st, resp) = post(&hub.sock, &path, &json!({ "choice": "Yes", "body": "Yes" }).to_string()).await;
+        assert_eq!(st, 403, "agent POST {path} must be refused 403: {resp}");
+        assert!(resp.contains(AGENT_OWNER_REPLY.trim_end_matches('.')), "agent POST {path}: {resp}");
+    }
+    let core = hub.shared.lock();
+    assert_eq!(core.store.message(n).unwrap().unwrap().status, "open", "owner ask must stay open");
+    assert!(core.store.messages_where("reply_to = ?1", [n]).unwrap().is_empty(), "no reply may be written to owner ask");
 }
