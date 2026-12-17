@@ -216,11 +216,15 @@ fn newest_mtime_in(path: &Path) -> Result<SystemTime> {
 fn verify_wh_bin_fresh(bin: &Path) -> Result<()> {
     let bin_mtime = std::fs::metadata(bin).with_context(|| format!("stat {}", bin.display()))?.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let root = repo_root();
-    let src_mtime = newest_mtime_in(&root.join("src"))?;
-    let toml_mtime = newest_mtime_in(&root.join("Cargo.toml"))?;
-    let newest_src = src_mtime.max(toml_mtime);
+    let mut newest_src = newest_mtime_in(&root.join("src"))?;
+    for extra in ["Cargo.toml", "Cargo.lock", "build.rs"] {
+        let p = root.join(extra);
+        if p.exists() {
+            newest_src = newest_src.max(newest_mtime_in(&p)?);
+        }
+    }
     if bin_mtime < newest_src {
-        return Err(anyhow!("wh binary at {} is older than source files; rebuild with `cargo build --release --bin wh` (or run scripts/p04-e2e.sh)", bin.display()));
+        return Err(anyhow!("wh binary at {} is older than source/build inputs; rebuild with `cargo build --release --bin wh` (or run scripts/p04-e2e.sh)", bin.display()));
     }
     Ok(())
 }
@@ -701,13 +705,15 @@ fn collect_run_change_seqs(conn: &Connection, after_seq: u64) -> Result<(u64, BT
 /// smoke, freshly built `wh serve` subprocess for full) and assert every §30.3
 /// measure.
 pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
-    let run_t0 = Instant::now();
     let mut rng = Rng::new(cfg.seed);
     let clock = Arc::new(FakeClock::at(&crate::time::now_ms()));
 
     // In-process smoke sets process env vars (`WH_REX`, `WH_WORLD`, `WH_SETTINGS`,
     // `WH_STATE`) via `EnvGuard`, so serialize with other env-mutating tests.
+    // Start `run_t0` AFTER acquiring `ENV_LOCK` so time spent waiting on a sibling
+    // test (such as P02) is never charged against P04's own wall-time budget.
     let _env_lock = if cfg.in_process_server { Some(crate::settings::ENV_LOCK.lock().await) } else { None };
+    let run_t0 = Instant::now();
 
     let dir = SimDir(std::env::temp_dir().join(format!("wh-p04-{}-{}", cfg.tag, random_id().short())));
     let home = dir.0.join("home");
@@ -1129,30 +1135,31 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
         assert_eq!(st2, 409, "stale re-answer must answer 409 stale: {v2}");
         assert_eq!(v2["result"].as_str(), Some("stale"), "already-answered prompt must come back stale: {v2}");
     }
-    // Count every Command::Answer arriving at the worker BEFORE stand-in dedupe,
-    // plus post-dedupe actuations and Duplicate dispositions (M5-P r2 finding 3).
-    // Each confirmed `(binding, nonce)` must arrive exactly once; same-nonce
-    // replays must not re-issue `Command::Answer`. Only the deliberate stale
-    // test nonces (rejected 409 Stale without actuating) may arrive on the wire.
+    // Count distinct CommandIds arriving at the worker per `(binding, nonce)`
+    // BEFORE stand-in dedupe, plus post-dedupe actuations and Duplicate
+    // dispositions (M5-P r2 finding 3 & r2 nit 2). Each confirmed
+    // `(binding, nonce)` must see exactly one distinct CommandId; same-nonce
+    // replays must not issue a second Command::Answer.
     for (idx, (w_idx, _, att, bid, _, _, _)) in perm_targets.iter().enumerate() {
         let confirmed_nonce = crate::execution::ids::DeliveryId(answer_nonces[idx].3);
         let stale_nonce = deliberate_stale_nonces.get(bid).copied();
-        let received_for_confirmed = workers[*w_idx].answer_commands_received.get(&(*bid, confirmed_nonce)).copied().unwrap_or(0);
-        if received_for_confirmed == 0 {
+        let distinct_for_confirmed = workers[*w_idx].answer_commands_received.get(&(*bid, confirmed_nonce)).map_or(0, BTreeSet::len);
+        if distinct_for_confirmed == 0 {
             missing_decisions += 1;
-        } else if received_for_confirmed > 1 {
-            repeated_actuations += (received_for_confirmed - 1) as usize;
+        } else if distinct_for_confirmed > 1 {
+            repeated_actuations += distinct_for_confirmed - 1;
         }
-        for (&(b, n), &cnt) in &workers[*w_idx].answer_commands_received {
+        for (&(b, n), ids) in &workers[*w_idx].answer_commands_received {
             if b != *bid || n == confirmed_nonce {
                 continue;
             }
+            let cnt = ids.len();
             if Some(n) == stale_nonce {
                 if cnt > 1 {
-                    repeated_actuations += (cnt - 1) as usize;
+                    repeated_actuations += cnt - 1;
                 }
             } else {
-                repeated_actuations += cnt as usize;
+                repeated_actuations += cnt;
             }
         }
         let count = workers[*w_idx].actuations.get(bid).copied().unwrap_or(0);
@@ -1237,7 +1244,7 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     ro_conn.busy_timeout(Duration::from_secs(5))?;
     let mut last_change_seq = read_max_change_seq(&ro_conn)?;
 
-    let mut pending_emits: BTreeMap<String, VecDeque<u64>> = BTreeMap::new();
+    let mut pending_emits: BTreeMap<String, VecDeque<(u64, u64)>> = BTreeMap::new();
     let mut emitted_seqs: Vec<(u64, u64)> = Vec::with_capacity(cfg.min_burst_waves * total_agents);
     let mut wave_rates: Vec<f64> = Vec::with_capacity(cfg.min_burst_waves);
     let mut restarts_done = 0usize;
@@ -1295,6 +1302,9 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
         }
 
         // Journal all status changes across the workers, then exchange concurrently.
+        // Record `pre_max` before journaling so positional seq assignment can assert
+        // every assigned `exec_changes.seq` was written strictly after the emit.
+        let pre_max = read_max_change_seq(&ro_conn)?;
         let burst_t0 = Instant::now();
         let mut wave_emitted = 0usize;
         for (w_idx, w) in workers.iter_mut().enumerate() {
@@ -1304,7 +1314,7 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
             }
             let emit_ms = now_unix_ms();
             for att in &atts {
-                pending_emits.entry(att.run.hex()).or_default().push_back(emit_ms);
+                pending_emits.entry(att.run.hex()).or_default().push_back((emit_ms, pre_max));
             }
             wave_emitted += atts.len();
             if restart_set.contains(&w_idx) {
@@ -1368,8 +1378,10 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
         let burst_s = burst_t0.elapsed().as_secs_f64().max(1e-6);
         wave_rates.push(wave_emitted as f64 / burst_s);
 
-        // Read every newly committed `exec_changes` row for `run:<id>` and pair
-        // each flushed emit timestamp to its committed change seq.
+        // Read every newly committed `exec_changes` row for `run:<id>` and assign
+        // seqs by position (each Waiting/Resumed transition writes 2 `run:` rows:
+        // `exec_changes_attempt` and `exec_changes_run`; assert `seqs.len() == 2 * n`
+        // and `assigned > pre_max` for every emit).
         let (next_seq, by_run) = collect_run_change_seqs(&ro_conn, last_change_seq)?;
         last_change_seq = next_seq;
         for (run_hex, seqs) in by_run {
@@ -1378,10 +1390,11 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
                 if n == 0 {
                     continue;
                 }
-                let final_seq = *seqs.last().unwrap();
+                assert_eq!(seqs.len(), 2 * n, "run:{run_hex} wrote {} exec_changes rows for {n} status emits (expected {})", seqs.len(), 2 * n);
                 for i in 0..n {
-                    let emit_ms = q.pop_front().unwrap();
-                    let assigned = if i + 1 == n { final_seq } else { seqs[(i * seqs.len()) / n] };
+                    let (emit_ms, emit_pre_max) = q.pop_front().unwrap();
+                    let assigned = seqs[(i * 2) + 1];
+                    assert!(assigned > emit_pre_max, "run:{run_hex} assigned seq {assigned} <= pre_max {emit_pre_max}");
                     emitted_seqs.push((assigned, emit_ms));
                 }
             }
@@ -1409,10 +1422,11 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
                 if n == 0 {
                     continue;
                 }
-                let final_seq = *seqs.last().unwrap();
+                assert_eq!(seqs.len(), 2 * n, "run:{run_hex} flush wrote {} exec_changes rows for {n} status emits (expected {})", seqs.len(), 2 * n);
                 for i in 0..n {
-                    let emit_ms = q.pop_front().unwrap();
-                    let assigned = if i + 1 == n { final_seq } else { seqs[(i * seqs.len()) / n] };
+                    let (emit_ms, emit_pre_max) = q.pop_front().unwrap();
+                    let assigned = seqs[(i * 2) + 1];
+                    assert!(assigned > emit_pre_max, "run:{run_hex} flush assigned seq {assigned} <= pre_max {emit_pre_max}");
                     emitted_seqs.push((assigned, emit_ms));
                 }
             }
