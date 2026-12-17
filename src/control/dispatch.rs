@@ -1191,14 +1191,14 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                 (false, squiet, state.clone(), allowance_expired)
             };
             if gone || quiet {
-                let why = if gone {
-                    format!("which is {gone_state}")
+                let (why, reason) = if gone {
+                    (format!("which is {gone_state}"), ReasonCode::Withdrawn)
                 } else if counted {
-                    "whose sandbox never started".to_string()
+                    ("whose sandbox never started".to_string(), ReasonCode::SandboxStartTimeout)
                 } else {
-                    "which stopped reporting".to_string()
+                    ("which stopped reporting".to_string(), ReasonCode::Withdrawn)
                 };
-                due.push((me, w, label, why, counted));
+                due.push((me, w, label, why, counted, reason));
             }
             continue;
         }
@@ -1207,7 +1207,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
         let quiet = kind != "embedded" && lf.since_last_exchange_ms >= limit;
         if gone || quiet {
             let why = if gone { format!("which is {state}") } else { "which stopped reporting".to_string() };
-            due.push((me, w, label, why, false));
+            due.push((me, w, label, why, false, ReasonCode::Withdrawn));
             continue;
         }
         // V18: an attempt still Offered whose Offer row in exec_outbox is still
@@ -1224,7 +1224,7 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                 let age_ms = now_mono.saturating_sub(queued_mono);
                 let exchanged_since = core.workers.exchange_seq(w) > queued_seq;
                 if !exchanged_since && age_ms >= unacked_limit {
-                    due.push((me, w, label, "which didn't answer the offer".to_string(), false));
+                    due.push((me, w, label, "which didn't answer the offer".to_string(), false, ReasonCode::Withdrawn));
                     v18_workers.push((me, w, queued_seq));
                 }
             }
@@ -1283,8 +1283,8 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
     let at = clock.wall();
     let ((moved, release_providers), _) = core.commit(&[Who::Hub], |tx, s| {
         let mut moved = Vec::new();
-        for (me, w, label, why, counted) in &due {
-            if withdraw_one(tx, s, *me, *w, label, why, *counted, &at)? {
+        for (me, w, label, why, counted, reason) in &due {
+            if withdraw_one(tx, s, *me, *w, label, why, *counted, *reason, &at)? {
                 moved.push(*me);
             }
         }
@@ -1344,7 +1344,7 @@ fn withdraw_provider_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: At
 
 /// A3w for one attempt, its guards checked again in the transaction.
 #[allow(clippy::too_many_arguments)]
-fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef, w: WorkerId, label: &str, why: &str, counted: bool, at: &str) -> Result<bool> {
+fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef, w: WorkerId, label: &str, why: &str, counted: bool, reason: ReasonCode, at: &str) -> Result<bool> {
     let c = tx.conn();
     let (Some(r), Some(a)) = (cs::run(c, me.run)?, cs::attempt(c, me)?) else { return Ok(false) };
     if a.worker_id != Some(w) || cs::binding_of(c, me)?.is_some() || !cs::binds_of(c, me)?.is_empty() {
@@ -1376,8 +1376,8 @@ fn withdraw_one(tx: &mut Tx<'_>, s: &mut crate::hub::Signer<'_>, me: AttemptRef,
         let why = a.reason.filter(|r| *r == ReasonCode::CanceledByController).unwrap_or(ReasonCode::CanceledByOwner);
         Effects { end: Some(admit::End::new(Outcome::Canceled, why)), at: Some(at.to_string()), ..Default::default() }
     } else {
-        let end = admit::End { retryable: true, counted, ..admit::End::new(Outcome::NotStarted, ReasonCode::Withdrawn) };
-        Effects { end: Some(end), queue: Some((ReasonCode::Withdrawn, format!("Waiting · taken back from {label}, {why}"))), at: Some(at.to_string()), ..Default::default() }
+        let end = admit::End { retryable: true, counted, ..admit::End::new(Outcome::NotStarted, reason) };
+        Effects { end: Some(end), queue: Some((reason, format!("Waiting · taken back from {label}, {why}"))), at: Some(at.to_string()), ..Default::default() }
     };
     admit::apply(tx, s, &r, &a, step, fx)?;
     if a.provider_id.is_some() {

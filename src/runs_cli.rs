@@ -975,6 +975,9 @@ pub fn show_text(r: &Value) -> String {
     if r["desired"] == "cancel" && r["status"] != "ended" {
         out.push_str("    canceling\n");
     }
+    if r["status"] == "ended" && r["attempts"].as_array().and_then(|as_| as_.last()).and_then(|a| a["end"]["reason"].as_str()) == Some("sandbox_start_timeout") {
+        out.push_str("    reason: sandbox never started (start allowance expired)\n");
+    }
     if let Some(at) = r["finish_requested_at"].as_str()
         && r["status"] != "ended"
     {
@@ -1008,10 +1011,13 @@ pub fn show_text(r: &Value) -> String {
         }
         if let Some(e) = a["end"].as_object() {
             let exit = e.get("exit").and_then(Value::as_i64).map(|x| format!(", exit {x}")).unwrap_or_default();
+            let reason = match e.get("reason").and_then(Value::as_str).unwrap_or("?") {
+                "sandbox_start_timeout" => "sandbox never started (start allowance expired)".to_string(),
+                other => other.replace('_', " "),
+            };
             out.push_str(&format!(
-                "      ended {}: {}{exit}, {}\n",
+                "      ended {}: {reason}{exit}, {}\n",
                 e.get("outcome").and_then(Value::as_str).unwrap_or("?").replace('_', " "),
-                e.get("reason").and_then(Value::as_str).unwrap_or("?").replace('_', " "),
                 e.get("at").and_then(Value::as_str).unwrap_or("").replace('T', " ")
             ));
         }

@@ -2978,4 +2978,44 @@ mod tests {
         let drops: Vec<_> = world.providers[pidx].releases.iter().filter(|(n, keep)| n == &name && !keep).collect();
         assert_eq!(drops.len(), 1, "replicated docket close must release idle sandbox exactly once, got {:?}", world.providers[pidx].releases);
     }
+
+    /// R5 Item 5: when a pool's sandboxes never start and `sandbox_start_after`
+    /// elapses up to `MAX_REQUEUES`, the attempts end with the distinct
+    /// `sandbox_start_timeout` reason (not `withdrawn`) and `wh run show`
+    /// clearly reports that the sandbox never started.
+    #[tokio::test]
+    async fn r5_5_start_allowance_end_reason_and_run_show() {
+        let mut world = SimWorld::new("m5-r5-5", 505);
+        seed_default_bundle(&world);
+        let _pidx = SimProviderBuilder::new("yard", "rex-claude").max(Some(4)).sandbox_register_delay_ms(1_000_000_000).build(&mut world).await.unwrap();
+        let docket = world.open_docket("R5-5 start timeout reason");
+        let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
+        let req = world.rng.req_id();
+        let run = world.submit(&docket, spec, &req).unwrap();
+        for _ in 0..(6 * 45) {
+            world.step(10_000).await.unwrap();
+            if world.run_row(run).status == RunStatus::Ended {
+                break;
+            }
+        }
+        assert_eq!(world.run_row(run).status, RunStatus::Ended);
+        let atts = world.attempts(run);
+        assert_eq!(atts.len(), crate::execution::transition::MAX_REQUEUES as usize + 1);
+        for a in &atts {
+            assert_eq!(
+                a.end_reason.and_then(|r| serde_json::to_value(r).ok()),
+                Some(serde_json::json!("sandbox_start_timeout")),
+                "attempt {} ended with {:?}, expected sandbox_start_timeout",
+                a.n,
+                a.end_reason
+            );
+        }
+        let view = {
+            let core = world.shared.lock();
+            let obj = crate::control::views::run_object(core.store.conn(), run).unwrap().unwrap();
+            serde_json::to_value(&obj).unwrap()
+        };
+        let shown = crate::runs_cli::show_text(&view);
+        assert!(shown.contains("sandbox never started"), "wh run show must explain that the sandbox never started, got:\n{shown}");
+    }
 }
