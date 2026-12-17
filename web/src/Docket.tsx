@@ -93,6 +93,7 @@ import { STATUSES, canStartAgent, startLabel, statusItems } from "./views";
 import { CheckOutput, VerifySection } from "./Verify";
 import { checkState, checkWord, independence, shortSha } from "./evidence";
 import { runAliases, runLine } from "./runs";
+import { docketCrumb } from "./effects";
 import { mostUrgentRemoteAgent, remoteForAgent, remoteInspectorWords, remoteLiveIcon, type RemoteAgent } from "./bindings";
 import { useRemoteAgents } from "./Remote";
 import { IconAgents, IconPause, IconPlay } from "./icons";
@@ -898,10 +899,12 @@ export function DocketScreen({
           </span>
         </header>
       )}
-      {!embedded && !phone && (
+      {!embedded && !phone && (() => {
+        const crumb = docketCrumb(d, lastList);
+        return (
         <header className="view-head">
-          <a className="crumb" href={`#${lastList.path}`}>
-            {lastList.title}
+          <a className="crumb" href={`#${crumb.path}`}>
+            {crumb.title}
           </a>
           <IconChevron size={12} />
           <span className="crumb-here">{d.id}</span>
@@ -934,7 +937,8 @@ export function DocketScreen({
           {inspectorBtn}
           {d.live && <PaneButton id={d.id} live={d.live} />}
         </header>
-      )}
+        );
+      })()}
       {embedded && (
         <div className="embedded-head">
           <a className="row-id" href={`#/d/${d.id}`}>

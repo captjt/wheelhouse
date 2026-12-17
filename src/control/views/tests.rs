@@ -371,6 +371,18 @@ fn effect_view_builds_fields_permitted_and_parent_target() {
     assert_eq!(v_rev.target, "acme/api (the PR its parent opens)");
     assert_eq!(v_rev.permitted, ["deny"]);
 
+    // Set next_at on the Authorized child (must be kept, e.g. E7d Retry-After)
+    // and add an Unknown child with a future next_at (must be cleared on parent confirm).
+    let auth_next = "2026-12-13T12:05:00.000Z";
+    c.execute("UPDATE exec_effects SET next_at = ?2 WHERE effect_id = ?1", params![rev_id.hex(), auth_next]).unwrap();
+    let rev_unk_id = EffectId(Id128::from_bytes([0x84; 16]));
+    c.execute(
+        "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, parent, next_at, revision, created_at, updated_at)
+         VALUES (?1, 'build:D-40:open:rerequest-unk:v1', 'build', 'reviewers_request', 'D-40', 'acme/api', 'acme/api (the PR its parent opens)', ?2, 'unknown', ?3, ?4, 1, ?5, ?5)",
+        params![rev_unk_id.hex(), d2, pr_id.hex(), auth_next, AT],
+    )
+    .unwrap();
+
     // Parent confirms with PR #88: effect_view reads only the stored target (r1-S5);
     // calling `control::store::resolve_children` in the confirming transaction updates
     // the child's stored target, raises its revision, and writes a change row.
@@ -381,15 +393,19 @@ fn effect_view_builds_fields_permitted_and_parent_target() {
     let v_rev_before = effect_view(c, rev_id).unwrap().unwrap();
     assert_eq!(v_rev_before.target, "acme/api (the PR its parent opens)", "r1-S5: effect_view must not resolve parent target at read time");
     let seq_before: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM exec_changes", [], |r| r.get(0)).unwrap();
-    assert_eq!(cs::resolve_children(c, pr_id, AT).unwrap(), 1);
+    assert_eq!(cs::resolve_children(c, pr_id, AT).unwrap(), 2);
     let v_rev = effect_view(c, rev_id).unwrap().unwrap();
     assert_eq!(v_rev.target, "acme/api#88");
     assert_eq!(v_rev.revision, 2);
+    let auth_next_after: Option<String> = c.query_row("SELECT next_at FROM exec_effects WHERE effect_id = ?1", [rev_id.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(auth_next_after.as_deref(), Some(auth_next), "resolve_children must keep Authorized next_at (e.g. Retry-After)");
+    let unk_next_after: Option<String> = c.query_row("SELECT next_at FROM exec_effects WHERE effect_id = ?1", [rev_unk_id.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(unk_next_after, None, "resolve_children must clear Unknown child next_at on parent confirm");
     let changed: Vec<(String, i64)> = {
-        let mut st = c.prepare("SELECT subject, revision FROM exec_changes WHERE seq > ?1").unwrap();
+        let mut st = c.prepare("SELECT subject, revision FROM exec_changes WHERE seq > ?1 ORDER BY seq ASC").unwrap();
         st.query_map([seq_before], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
     };
-    assert_eq!(changed, [(format!("effect:{rev_id}"), 2)]);
+    assert_eq!(changed, [(format!("effect:{rev_id}"), 2), (format!("effect:{rev_unk_id}"), 2)]);
     // Idempotent: calling resolve_children again changes nothing.
     assert_eq!(cs::resolve_children(c, pr_id, AT).unwrap(), 0);
 

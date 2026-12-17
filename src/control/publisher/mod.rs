@@ -197,7 +197,13 @@ impl GhCredential {
 
     /// Spawn `gh` directly with V21's cleared env and publisher-owned `GH_CONFIG_DIR`.
     async fn run_gh_raw(&self, args: &[&str], stdin: Option<String>) -> std::result::Result<(bool, String, String), ProviderError> {
+        #[cfg(test)]
+        if self.gh_override.is_none() {
+            panic!("control::publisher::GhCredential::run_gh_raw() called in a unit test without a gh_override test stand-in");
+        }
         let bin = self.bin()?;
+        #[cfg(test)]
+        crate::review::github::assert_test_gh_bin_is_standin(&bin, "control::publisher::GhCredential::run_gh_raw()");
         if let Some(ref gh_cfg) = self.gh_config_dir {
             push::ensure_gh_config_dir(gh_cfg, self.owner_gh_dir.as_deref(), false).map_err(ProviderError::Local)?;
         }
@@ -996,21 +1002,33 @@ impl Publisher {
 
     fn eligible_unknown(&self) -> Result<Vec<EffectRow>> {
         let core = self.shared.lock();
+        let c = core.store.conn();
         let now = core.clock.wall();
-        let rows = effects::list_where(core.store.conn(), "WHERE state = 'unknown' ORDER BY created_at ASC, effect_id ASC", &[])?;
-        Ok(rows
-            .into_iter()
-            .filter(|r| {
-                // If already proved absent at MAX_SENDS, wait for the owner (no polling loop).
-                if r.sends >= MAX_SENDS && r.absence_proved_at.is_some() {
-                    return false;
+        let rows = effects::list_where(c, "WHERE state = 'unknown' ORDER BY created_at ASC, effect_id ASC", &[])?;
+        let mut eligible = Vec::with_capacity(rows.len());
+        for r in rows {
+            // If already proved absent at MAX_SENDS, wait for the owner (no polling loop).
+            if r.sends >= MAX_SENDS && r.absence_proved_at.is_some() {
+                continue;
+            }
+            if r.next_at.as_deref().is_some_and(|t| t > now.as_str()) {
+                continue;
+            }
+            // A ReviewersRequest child referencing its parent's PR number cannot
+            // be looked up until its parent is Confirmed; skip without bumping
+            // next_at or recording a failed lookup (mirrors eligible_authorized_per_repo).
+            if r.kind == EffectKind::ReviewersRequest
+                && let Some(pid) = r.parent
+                && matches!(effects::payload_of(c, &r.payload), Ok(Payload::ReviewersRequest { pr: PrRef::Parent(_), .. }))
+            {
+                let pstate: Option<String> = c.query_row("SELECT state FROM exec_effects WHERE effect_id = ?1", [pid.hex()], |row| row.get(0)).optional()?;
+                if pstate.as_deref() != Some("confirmed") {
+                    continue;
                 }
-                match &r.next_at {
-                    None => true,
-                    Some(t) => t.as_str() <= now.as_str(),
-                }
-            })
-            .collect())
+            }
+            eligible.push(r);
+        }
+        Ok(eligible)
     }
 
     fn cascade_orphaned_children(&self) -> Result<()> {
@@ -1019,12 +1037,30 @@ impl Publisher {
         let parents: Vec<EffectId> = {
             let c = core.store.conn();
             let mut st = c.prepare(
-                "SELECT DISTINCT p.effect_id FROM exec_effects p
+                "SELECT DISTINCT p.effect_id, ch.state, ch.kind, ch.payload FROM exec_effects p
                  JOIN exec_effects ch ON ch.parent = p.effect_id
-                 WHERE p.state IN ('failed', 'denied', 'invalidated') AND ch.state IN ('proposed', 'authorized')",
+                 WHERE p.state IN ('failed', 'denied', 'invalidated')
+                   AND (ch.state IN ('proposed', 'authorized') OR (ch.state = 'unknown' AND ch.kind = 'reviewers_request'))",
             )?;
-            let ids: Vec<String> = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            ids.into_iter().filter_map(|s| EffectId::parse(&s).ok()).collect()
+            let rows: Vec<(String, String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for (pid_s, ch_state, _ch_kind, ch_payload) in rows {
+                let needs_cascade = if ch_state == "unknown" {
+                    crate::execution::ids::Digest::parse(&ch_payload)
+                        .ok()
+                        .is_some_and(|d| matches!(effects::payload_of(c, &d), Ok(Payload::ReviewersRequest { pr: PrRef::Parent(_), .. })))
+                } else {
+                    true
+                };
+                if needs_cascade
+                    && let Ok(pid) = EffectId::parse(&pid_s)
+                    && seen.insert(pid)
+                {
+                    out.push(pid);
+                }
+            }
+            out
         };
         if parents.is_empty() {
             return Ok(());

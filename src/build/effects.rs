@@ -2413,9 +2413,24 @@ impl RetryHandler for BuildRetryHandler {
     }
 }
 
-/// Register Build's [`EffectHook`] and [`RetryHandler`] on the process-wide
-/// registries (§25.8, §25.9). Safe to call multiple times (idempotent).
+/// Build's per-controller owner-command hook: settles open/push gate asks in
+/// the same transaction when the owner authorizes or confirms a Build effect.
+pub struct BuildOwnerCommandHook;
+
+impl effects::OwnerCommandHook for BuildOwnerCommandHook {
+    fn on_command(&self, tx: &mut Tx<'_>, row: &effects::EffectRow, action: &str, resolve_as: Option<effects::ResolveAs>, at: &str) -> Result<()> {
+        match (action, resolve_as) {
+            ("authorize", _) => settle_gate_ask_for_effect(tx, &row.docket, row.effect_id, "authorized", at),
+            ("resolve", Some(effects::ResolveAs::Confirmed)) => settle_gate_ask_for_effect(tx, &row.docket, row.effect_id, "confirmed", at),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Register Build's [`EffectHook`], [`RetryHandler`] and [`OwnerCommandHook`]
+/// on the process-wide registries (§25.8, §25.9). Safe to call multiple times (idempotent).
 pub fn register() {
     hooks::register("build", Arc::new(BuildEffectHook));
     effects::register_retry("build", Arc::new(BuildRetryHandler));
+    effects::register_owner_command("build", Arc::new(BuildOwnerCommandHook));
 }

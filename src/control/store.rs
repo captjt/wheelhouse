@@ -2622,7 +2622,10 @@ pub fn resolve_children(c: &Connection, parent: crate::execution::ids::EffectId,
         let Some(number) = resolved_number else { continue };
         let new_target = format!("{repo}#{number}");
         if new_target != target {
-            c.execute("UPDATE exec_effects SET target = ?2, revision = revision + 1, updated_at = ?3 WHERE effect_id = ?1", params![child_id, new_target, at])?;
+            c.execute(
+                "UPDATE exec_effects SET target = ?2, next_at = CASE WHEN state = 'unknown' THEN NULL ELSE next_at END, revision = revision + 1, updated_at = ?3 WHERE effect_id = ?1",
+                params![child_id, new_target, at],
+            )?;
             updated += 1;
         }
     }

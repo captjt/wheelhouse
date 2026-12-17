@@ -871,6 +871,44 @@ fn r7_na_fake_rex_block_ids_are_uuid_like() {
     }
 }
 
+/// Item 8 (M4-Q): under `exec_argv: true`, `fake-rex new` passes the unique
+/// session id chosen inside the locked edit into the spawned pane's
+/// `REX_SESSION`, not the colliding pre-lock name.
+#[test]
+fn fake_rex_exec_argv_uses_unique_session_id_chosen_in_lock() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wsid-{}", random_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let world = World(dir.0.join("world.json"));
+    std::fs::write(
+        &world.0,
+        json!({
+            "sessions": [{ "session_id": "session:dup", "label": "dup", "windows": [] }],
+            "exec_argv": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let seen = dir.0.join("seen-sid");
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let script = format!("printf '%s' \"$REX_SESSION\" > '{}'", seen.display());
+    let out =
+        std::process::Command::new(&fake).args(["new", "dup", "-c", "/", "--window", "w", "--json", "--", "/bin/sh", "-c", &script]).env("WH_WORLD", &world.0).output().unwrap();
+    assert!(out.status.success(), "fake-rex new: {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let returned_sid = v["session_id"].as_str().unwrap();
+    assert_ne!(returned_sid, "session:dup", "colliding session name must get a unique id");
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&seen)
+            && !text.is_empty()
+        {
+            assert_eq!(text.trim(), returned_sid, "pane REX_SESSION must match the unique session_id chosen inside the lock");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the pane's program never wrote its REX_SESSION");
+}
+
 /// B4, B5: a Rex restore that leaves a shell where the wrapper was, with a
 /// new `instance_id`: the recovery on the changed instance ends it through
 /// `WrapperGone`.

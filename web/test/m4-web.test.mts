@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   buildEffectCommandBody,
+  docketCrumb,
   effectActionView,
   effectCommandDraft,
   effectCommandReady,
@@ -32,11 +33,14 @@ import {
   sendRestoreFromBranch,
 } from "../src/lineages.ts";
 import {
+  endWords,
   FEED_KINDS,
   formatBytes,
   groupRunsForDocket,
   RunBook,
   runRoleLabel,
+  whyWords,
+  type AttemptState,
   type EffectDetailResponse,
   type EffectView,
   type Fetcher,
@@ -549,4 +553,62 @@ test("RunBook.readEffects follows next pagination using after= (matching control
   assert.equal(got.effects.length, 2);
   assert.equal(book.effect("eff-p1")?.effect, "eff-p1");
   assert.equal(book.effect("eff-p2")?.effect, "eff-p2");
+});
+
+test("m4-q polish: endWords drops 'other' reason and keeps real reasons", () => {
+  const mk = (outcome: string, reason: string, exit?: number): AttemptState => ({
+    attempt: { run: "r1", n: 1 },
+    alias: "D-2/r1.1",
+    worker: "w1",
+    worker_label: "this-mac",
+    activation: "required",
+    phase: "ended",
+    observation: { quality: "current", age_ms: 0 },
+    revision: 2,
+    end: { outcome, reason, exit, at: "2026-12-16T12:00:00Z" },
+    created_at: "2026-12-16T11:55:00Z",
+  });
+  assert.equal(endWords(mk("completed", "other")), "completed");
+  assert.equal(endWords(mk("completed", "other", 0)), "completed, exit 0");
+  assert.equal(endWords(mk("exited", "result_missing")), "exited: result missing");
+
+  // whyWords: drops "other" only; missing/empty reason keeps returning null even with prior_phase.
+  const mkWhy = (reason?: string | null, prior_phase?: AttemptState["prior_phase"]): AttemptState => ({
+    attempt: { run: "r1", n: 1 },
+    alias: "D-2/r1.1",
+    worker: "w1",
+    worker_label: "this-mac",
+    activation: "required",
+    phase: "unknown",
+    prior_phase,
+    reason,
+    observation: { quality: "current", age_ms: 0 },
+    revision: 2,
+    created_at: "2026-12-16T11:55:00Z",
+  });
+  assert.equal(whyWords(mkWhy(null, "starting")), null);
+  assert.equal(whyWords(mkWhy("", "starting")), null);
+  assert.equal(whyWords(mkWhy("other", "starting")), "(was starting)");
+  assert.equal(whyWords(mkWhy("other", null)), null);
+  assert.equal(whyWords(mkWhy("create_unknown", "starting")), "create unknown (was starting)");
+});
+
+test("m4-q polish: phone Effects header hides desktop Refresh button so it never floats over LargeTitle", () => {
+  const src = readFileSync(new URL("../src/EffectViews.tsx", import.meta.url), "utf8");
+  const head = src.split("<header className=\"view-head\">")[1]?.split("</header>")[0] ?? "";
+  assert.ok(head.includes("Refresh"), "expected desktop Refresh button in view-head");
+  assert.match(head, /className="[^"]*\bm-hide\b[^"]*"[^>]*>\s*Refresh/, "Refresh button in view-head must carry m-hide on phone");
+});
+
+test("m4-q polish: docket opened from Effects uses the docket's own place in its breadcrumb", () => {
+  const docketSrc = readFileSync(new URL("../src/Docket.tsx", import.meta.url), "utf8");
+  assert.ok(docketSrc.includes("docketCrumb("), "Docket.tsx must resolve breadcrumb via docketCrumb()");
+
+  const fromEffects = { path: "/effects", title: "Effects" };
+  assert.deepEqual(docketCrumb({ status: "in_progress", protocol: "review" }, fromEffects), { path: "/reviews", title: "Reviews" });
+  assert.deepEqual(docketCrumb({ status: "in_progress", protocol: "build" }, fromEffects), { path: "/builds", title: "Builds" });
+  assert.deepEqual(docketCrumb({ status: "todo", protocol: "none" }, fromEffects), { path: "/view/active", title: "Active" });
+  assert.deepEqual(docketCrumb({ status: "done", protocol: "none" }, fromEffects), { path: "/view/done", title: "Done" });
+  assert.deepEqual(docketCrumb({ status: "todo", protocol: "none" }, { path: "/effects/eff-1", title: "Effects" }), { path: "/view/active", title: "Active" });
+  assert.deepEqual(docketCrumb({ status: "todo", protocol: "none" }, { path: "/inbox", title: "Inbox" }), { path: "/inbox", title: "Inbox" });
 });

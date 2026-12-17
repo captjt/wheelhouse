@@ -45,6 +45,8 @@ suites=(
   "workers|7790|0 1|scripts/workers-e2e.sh"
   # Fleet v2's placement, pools, wh run why and change feed (M3-Q, §29.3).
   "placement|7800|0 1 2|scripts/placement-e2e.sh"
+  # Fleet v2's M4 effects, checkpoints, blind review, Build, T20 and M4 kill points (M4-Q, §29.4).
+  "effects|7810|0 1 2 3 4 5|scripts/effects-e2e.sh"
   # Fleet v2's provider path, sandboxes, suspend/wake, and V25 revoke (M5-A, §10.9).
   "providers|7820|0 1 2|scripts/providers-e2e.sh"
 )
@@ -125,7 +127,7 @@ logs=${logs//\/\//\/}
 # build is put back (cargo keeps both, so that's only a copy).
 need_faults=""
 for s in "${chosen[@]}"; do
-  case $(field "$s" 1) in t05 | build-rex | review-rex | fleet) need_faults=1 ;; esac
+  case $(field "$s" 1) in t05 | build-rex | review-rex | fleet | effects) need_faults=1 ;; esac
 done
 if [ -n "$need_faults" ]; then
   cargo build --release --quiet --features faults --manifest-path "$root/Cargo.toml"
