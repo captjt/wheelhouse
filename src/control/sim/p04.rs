@@ -1262,7 +1262,7 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
             triggered_410 = true;
         }
 
-        let body = if wave % 2 == 0 { EventBody::Waiting { reason: ReasonCode::PermissionPrompt, prompt: None } } else { EventBody::Resumed };
+        let body = if wave.is_multiple_of(2) { EventBody::Waiting { reason: ReasonCode::PermissionPrompt, prompt: None } } else { EventBody::Resumed };
 
         // Pick seeded workers for restarts (overlapping unacked events), drops, and dups.
         let mut restart_set = BTreeSet::new();

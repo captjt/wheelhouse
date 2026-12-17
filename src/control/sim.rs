@@ -15,7 +15,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(test)]
 pub mod p04;
+#[cfg(test)]
 pub mod p05;
 
 use anyhow::{Context, Result, anyhow};
