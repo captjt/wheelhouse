@@ -53,7 +53,11 @@ pub fn with_effort(agent: &str, args: &[String], level: Option<&str>) -> Vec<Str
     out
 }
 
-const CODEX_DEFAULTS: [&str; 6] = ["--approve-for-me", "--no-alt-screen", "--disable", "apps", "-c", "plugins.\"github@openai-curated\".enabled=false"];
+/// Codex's own update check is off: an outdated Codex asks "Update now?"
+/// at start, a prompt no reviewer answers, and the round sat on it until
+/// the pane-settle timeout.
+const CODEX_DEFAULTS: [&str; 8] =
+    ["--approve-for-me", "--no-alt-screen", "--disable", "apps", "-c", "plugins.\"github@openai-curated\".enabled=false", "-c", "check_for_update_on_startup=false"];
 
 pub fn program(cfg: &Config, agent: &str) -> String {
     cfg.agent(agent).program.map(|p| crate::paths::expand(&p).to_string_lossy().into_owned()).unwrap_or_else(|| agent.to_string())
@@ -1389,6 +1393,13 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn codex_never_stops_to_offer_an_update() {
+        let cfg = crate::review::config::from_value("/x".into(), serde_json::json!({ "repos": { "o/api": { "checkout": "/src/api" } } })).unwrap();
+        let a = base_args(&cfg, "codex", &[]);
+        assert!(a.windows(2).any(|w| w == ["-c", "check_for_update_on_startup=false"]), "{a:?}");
     }
 
     #[test]
