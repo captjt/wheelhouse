@@ -47,6 +47,9 @@ pub fn dispatched_launch(cfg: &Config, agent: &str, extra_args: &[String], effor
             "plugins.\"github@openai-curated\".enabled=false",
             "-c",
             "sandbox_workspace_write.network_access=true",
+            // No "Update now?" at start: nobody's there to answer it.
+            "-c",
+            "check_for_update_on_startup=false",
         ]
         .iter()
         .map(|x| x.to_string())
@@ -136,6 +139,9 @@ pub fn argv(cfg: &Config, s: &Spec) -> Launch {
             "plugins.\"github@openai-curated\".enabled=false",
             "-c",
             "sandbox_workspace_write.network_access=true",
+            // No "Update now?" at start: nobody's there to answer it.
+            "-c",
+            "check_for_update_on_startup=false",
         ]
         .iter()
         .map(|x| x.to_string())
@@ -206,6 +212,24 @@ pub fn argv(cfg: &Config, s: &Spec) -> Launch {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_codex_builder_never_stops_to_offer_an_update() {
+        let rc = crate::review::config::from_value("/x".into(), json!({ "repos": { "o/api": { "checkout": "/src/api" } } })).unwrap();
+        let cfg = super::super::config::from_value(None, json!({}), Some(&rc)).unwrap();
+        let spec = Spec {
+            agent: "codex",
+            extra_args: &[],
+            resume: None,
+            worktree: Path::new("/w/D-1"),
+            checkout: Path::new("/src/api"),
+            effort: None,
+            title: "wheelhouse build D-1 builder",
+        };
+        assert!(argv(&cfg, &spec).argv.join(" ").contains("-c check_for_update_on_startup=false"));
+        let d = dispatched_launch(&cfg, "codex", &[], None, "t");
+        assert!(d.argv.join(" ").contains("-c check_for_update_on_startup=false"), "{:?}", d.argv);
+    }
 
     #[test]
     fn a_builder_starts_behind_the_wall() {
