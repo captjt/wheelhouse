@@ -774,8 +774,17 @@ fn descends(anc: &Ancestry, pid: i32, ancestor: i32) -> bool {
 /// registered wrapper's pid after its exec). A hook from an agent the
 /// pane's agent runs (a `claude -p` from a tool) isn't: it never ends the
 /// run, nor speaks for it.
-fn own_agents_hook(anc: &Ancestry, peer: i32, agent: i32) -> bool {
+///
+/// `program` is the one the run launched (`claude`). On a worker whose PATH
+/// finds a wrapper of that name, which stays and runs the real one under it
+/// (`proxy claude` over `claude`), the registered process is the wrapper.
+/// The agent is then the process named `program` right under it. One that
+/// agent runs has it in between, so it still isn't.
+pub fn own_agents_hook(anc: &Ancestry, peer: i32, agent: i32, program: &str) -> bool {
     const SHELLS: [&str; 9] = ["sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "csh", "env"];
+    let program = norm_proc_name(program);
+    let wrapped = !program.is_empty() && anc.get(&agent).is_some_and(|(_, name)| name != program);
+    let mut under_wrapper = false;
     let mut p = match anc.get(&peer) {
         Some(&(pp, _)) => pp,
         None => return false,
@@ -786,6 +795,10 @@ fn own_agents_hook(anc: &Ancestry, peer: i32, agent: i32) -> bool {
         }
         match anc.get(&p) {
             Some((pp, name)) if SHELLS.contains(&name.as_str()) && *pp > 1 => p = *pp,
+            Some((pp, name)) if wrapped && !under_wrapper && name == program && *pp > 1 => {
+                under_wrapper = true;
+                p = *pp;
+            }
             _ => return false,
         }
     }
@@ -1018,7 +1031,8 @@ impl Agents {
                 // Only the pane's own agent's hooks speak for the run: one
                 // from an agent it runs (a `claude -p` from a tool) is left.
                 let agent = l.registered.as_ref().map_or(0, |r| r.pid as i32);
-                if !peer.pid.is_some_and(|p| own_agents_hook(&anc, p, agent)) {
+                let program = l.activation.as_ref().and_then(|a| a.activate.as_ref()).and_then(|a| a.launch.argv.first()).map(String::as_str).unwrap_or_default();
+                if !peer.pid.is_some_and(|p| own_agents_hook(&anc, p, agent, program)) {
                     return (StatusCode::OK, Json(json!({ "ignored": "not the pane's own agent" }))).into_response();
                 }
                 if let Err(ms) = HOOKS.take(l.binding, "hook", 20.0, 200.0) {

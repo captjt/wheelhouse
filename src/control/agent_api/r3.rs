@@ -5,7 +5,7 @@
 
 use super::tests::raw;
 use super::*;
-use crate::worker::local::{Ancestry, may_activate, may_register};
+use crate::worker::local::{Ancestry, may_activate, may_register, own_agents_hook};
 use crate::worker::remote::tests::{pair, until_phase};
 
 /// A process tree: 1 ← 10 (a shell) ← 20 (curl); 1 ← 30 (unrelated).
@@ -32,6 +32,47 @@ fn r3_activate_only_from_the_live_wrapper_or_below_it() {
     let mut dead = t.clone();
     dead.remove(&10);
     assert!(!may_activate(&dead, 10, 10) && !may_activate(&dead, 20, 10), "a dead wrapper's activate is refused");
+}
+
+/// A pane's tree, from its registered process (100) down. Each hook is `wh`,
+/// run by a shell of the agent's.
+fn pane(rows: &[(i32, i32, &str)]) -> Ancestry {
+    rows.iter().map(|&(p, pp, n)| (p, (pp, n.to_string()))).collect()
+}
+
+#[test]
+fn a_wrapped_agents_hooks_speak_for_its_run() {
+    // `claude` on the worker's PATH is a wrapper that stays: proxy → claude.
+    let t = pane(&[
+        (100, 1, "proxy"),
+        (110, 100, "claude"),
+        (111, 110, "sh"),
+        (112, 111, "wh"),
+        // `claude -p` from that Claude's tool, and its hook.
+        (120, 110, "zsh"),
+        (121, 120, "claude"),
+        (122, 121, "sh"),
+        (123, 122, "wh"),
+        // Something else the wrapper runs.
+        (130, 100, "node"),
+        (131, 130, "wh"),
+    ]);
+    assert!(own_agents_hook(&t, 112, 100, "claude"), "the pane's own agent, under its wrapper");
+    assert!(own_agents_hook(&t, 112, 100, "/opt/bin/claude"), "the program by its path");
+    assert!(!own_agents_hook(&t, 123, 100, "claude"), "one the agent runs");
+    assert!(!own_agents_hook(&t, 131, 100, "claude"), "another program under the wrapper");
+    assert!(!own_agents_hook(&t, 112, 100, ""), "a launch that names no program");
+    // The same, with a wrapper that starts the agent through a shell script.
+    let t = pane(&[(100, 1, "proxy"), (105, 100, "sh"), (110, 105, "claude"), (112, 110, "wh")]);
+    assert!(own_agents_hook(&t, 112, 100, "claude"));
+}
+
+#[test]
+fn an_unwrapped_agents_rule_is_as_it_was() {
+    let t = pane(&[(100, 1, "claude"), (101, 100, "sh"), (102, 101, "wh"), (110, 100, "zsh"), (111, 110, "claude"), (112, 111, "wh"), (120, 1, "claude"), (121, 120, "wh")]);
+    assert!(own_agents_hook(&t, 102, 100, "claude"), "its own");
+    assert!(!own_agents_hook(&t, 112, 100, "claude"), "one from an agent it runs");
+    assert!(!own_agents_hook(&t, 121, 100, "claude"), "another pane's");
 }
 
 /// Over the worker's socket, from this test's own process: a dead pid and
