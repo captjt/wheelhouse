@@ -141,11 +141,15 @@ struct ChatView: View {
         let on = d.onAgents
         let target = d.member(block: to).flatMap { $0.on ? $0 : nil } ?? on.first
         let tlive = d.hasAgents ? target?.live : d.live
-        let state = tlive?.state
-        let reason = store.state?.staleReason(for: tlive)
-        let canSend = tlive != nil && state != .error && reason == nil
+        // On another Mac: its worker says what it's doing, and takes a message only between turns.
+        let remotes = RemoteAgent.byBlock(d, store.runBook.remoteAgents(for: d.id))
+        let remote = tlive == nil ? target.flatMap { remotes[$0.block] } : nil
+        let state = tlive?.state ?? (remote?.ready == true ? remote?.icon : nil)
+        let app = target.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
+        let reason = remote.map { $0.refuses(app) } ?? store.state?.staleReason(for: tlive)
+        let canSend = (tlive != nil || remote != nil) && state != .error && reason == nil
         let mode = Fleet.compose(state, penAway: d.penAway)
-        let willQueue = mode == .queue
+        let willQueue = mode == .queue && remote == nil
         // At work on another Mac: its hub takes a message from here only between turns.
         let waits = mode == .wait
         // While it works: ↩ queues it for the turn's end; Send now (⌘⇧↩)
@@ -153,8 +157,8 @@ struct ChatView: View {
         let showSteer = (state == .working || state == .starting) && tlive?.steer == true
         let canSteer = showSteer && canSend
         let empty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let app = target.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
         let now = d.lives.filter { only == nil || $0.agent?.block == only }
+        let elsewhere = on.filter { only == nil || $0.block == only }.compactMap { a in remotes[a.block].map { (agent: a, remote: $0) } }
 
         VStack(spacing: 0) {
             if d.crew.count > 1 {
@@ -182,7 +186,14 @@ struct ChatView: View {
                             .frame(maxWidth: .infinity, alignment: .trailing)
                         }
                         ForEach(pending, id: \.self) { t in YouBubble(text: t).opacity(0.6).frame(maxWidth: .infinity, alignment: .trailing) }
-                        if now.isEmpty {
+                        ForEach(elsewhere, id: \.remote.id) { x in
+                            HStack(spacing: 6) {
+                                LiveIcon(state: x.remote.icon, size: 12)
+                                Text("\(d.several ? x.agent.label : appName(x.agent.app)) · \(x.remote.words)")
+                            }
+                            .font(.system(size: 12)).foregroundStyle(K.muted)
+                        }
+                        if now.isEmpty, elsewhere.isEmpty {
                             NowLine(d: d, agent: d.member(block: only), live: nil)
                         } else {
                             ForEach(Array(now.enumerated()), id: \.offset) { _, x in NowLine(d: d, agent: x.agent, live: x.live) }
@@ -200,12 +211,13 @@ struct ChatView: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 6) {
-                if let reason {
+                // For an agent on another Mac the box itself says why, and its line above says how it is.
+                if let reason, remote == nil {
                     Text(reason)
                         .font(.system(size: 11.5))
                         .foregroundStyle(K.muted)
                         .fixedSize(horizontal: false, vertical: true)
-                } else if state == .done && canSend {
+                } else if state == .done && canSend && remote == nil {
                     HStack(spacing: 6) {
                         LiveIcon(state: .done, size: 11)
                         Text("\(app) finished its turn · reply below to continue")
@@ -218,7 +230,7 @@ struct ChatView: View {
                         Menu {
                             ForEach(on) { a in
                                 Button { to = a.block } label: {
-                                    Label("\(a.label) · \(a.live?.state.word ?? "Not running")", systemImage: a.block == target?.block ? "checkmark" : "")
+                                    Label("\(a.label) · \(a.live?.state.word ?? remotes[a.block]?.words ?? "Not running")", systemImage: a.block == target?.block ? "checkmark" : "")
                                 }
                             }
                         } label: {
@@ -233,7 +245,7 @@ struct ChatView: View {
                     }
                     Editor(
                         text: $text,
-                        placeholder: tlive == nil ? "\(app) isn't running" : state == .error ? "\(app) stopped with an error" : waits ? Fleet.waitsWords(app, on: d.penAway ?? "") : willQueue ? "Queue a message for \(app)…" : state == .done ? "Reply to \(app)…" : "Message \(app)…",
+                        placeholder: tlive == nil && remote == nil ? "\(app) isn't running" : remote != nil && reason != nil ? reason! : state == .error ? "\(app) stopped with an error" : waits ? Fleet.waitsWords(app, on: d.penAway ?? "") : willQueue ? "Queue a message for \(app)…" : state == .done ? "Reply to \(app)…" : "Message \(app)…",
                         returnSends: true,
                         minHeight: 20,
                         maxHeight: 180,
@@ -289,6 +301,18 @@ struct ChatView: View {
         // The one picked, if it's still on; else the lead (no block).
         let target = d.member(block: to).flatMap { $0.on ? $0 : nil }
         let live = d.hasAgents ? (target ?? d.onAgents.first)?.live : d.live
+        if live == nil, !t.isEmpty, !busy, let r = RemoteAgent.of(target ?? d.onAgents.first, in: store.runBook.remoteAgents(for: d.id)) {
+            guard r.refuses(appName(d.agent?.app)) == nil else { return }
+            busy = true
+            Task {
+                if await store.send(d.id, t, to: r) {
+                    text = ""
+                    sent.append(t)
+                }
+                busy = false
+            }
+            return
+        }
         guard !t.isEmpty, !busy, let live, !live.stale else { return }
         guard steer || Fleet.compose(live.state, penAway: d.penAway) != .wait else { return }
         busy = true
