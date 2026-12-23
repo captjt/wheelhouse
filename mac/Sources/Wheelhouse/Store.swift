@@ -138,6 +138,8 @@ final class Store {
     /// Bumps on an event that may move Traffic: a message sent, an agent's
     /// state (a message's status changes with it), a docket's change.
     private(set) var trafficChanges = 0
+    /// Moves on each `live` event: a page with another Mac's agents reads them again.
+    private(set) var liveChanges = 0
     /// Bumps when anything may have changed unseen (following the hub
     /// again): Traffic reads its window whole, not only past its cursor.
     private(set) var trafficResets = 0
@@ -314,6 +316,8 @@ final class Store {
     func heard(_ ev: JSON) {
         if ["needs", "notify"].contains(ev["type"].str) { hurry = true }
         if Self.movesTraffic(ev) { trafficChanges += 1 }
+        // One from a worker's agent names no docket, and isn't in /api/state.
+        if ev["type"].str == "live" { liveChanges += 1 }
         if ev["type"].str == "changes" {
             let seq = ev["seq"].int.map { UInt64(max(0, $0)) }
             runBook.onHint(seq: seq)
@@ -927,6 +931,12 @@ final class Store {
         if r["steered"].bool { toast("Sent: it reads it at its next step") }
         else if r["queued"].int != nil { toast("Queued: everything queued goes in together when the turn ends") }
         return true
+    }
+
+    /// Message an agent another Mac's worker runs: typed in between its
+    /// turns, never queued.
+    func send(_ id: String, _ text: String, to a: RemoteAgent) async -> Bool {
+        await act("/api/dockets/\(id)/send", ["text": text, "block": a.binding, "nonce": Self.pressNonce(), "queue": false], slow: true) != nil
     }
 
     func unqueue(_ id: String, _ q: Int) {

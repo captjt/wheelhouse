@@ -95,6 +95,9 @@ final class RunBook {
     @ObservationIgnored private var feedEffectVersions: [String: Int] = [:]
     /// Whether `GET /api/v1/runs?docket=<d>&status=all&limit=200` returned a `next` cursor.
     @ObservationIgnored private var docketHasMore: [String: Bool] = [:]
+    /// Per docket, its live runs as last read whole: `live` and a binding's
+    /// `blocked_by` aren't in the feed.
+    private(set) var liveRuns: [String: [String: RunState]] = [:]
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var wakeContinuation: CheckedContinuation<Void, Never>?
     @ObservationIgnored private var pendingWake = false
@@ -358,6 +361,7 @@ final class RunBook {
     func clearForResnapshot() {
         generation &+= 1
         runs.removeAll()
+        liveRuns.removeAll()
         workers.removeAll()
         pools.removeAll()
         providerPoolsList.removeAll()
@@ -672,6 +676,40 @@ final class RunBook {
         }
         workers[worker.worker] = worker
         bumpVersion()
+    }
+
+    // MARK: - Agents on other Macs
+
+    /// The docket's agents that another Mac's worker runs: the feed says
+    /// which there are, and the last read what each is doing.
+    func remoteAgents(for docket: String) -> [RemoteAgent] {
+        let read = liveRuns[docket] ?? [:]
+        let merged = runs(for: docket).map { r -> RunState in
+            guard let d = read[r.run] else { return r }
+            var r = r
+            r.live = d.live
+            if d.revision >= r.revision { r.attempts = d.attempts }
+            return r
+        }
+        return RemoteAgent.all(merged, workers: workers)
+    }
+
+    /// Read what they're doing now. Nothing is asked for a docket with none.
+    func loadLiveRuns(_ docket: String) async {
+        guard !RemoteAgent.all(runs(for: docket), workers: workers).isEmpty else {
+            if liveRuns[docket] != nil { liveRuns[docket] = nil }
+            return
+        }
+        let gen = generation
+        let path = "/api/v1/runs?docket=\(Self.queryEncode(docket))&status=live"
+        guard let res = try? await transport.get(path, longPoll: false),
+              !Task.isCancelled, gen == generation,
+              (200 ..< 300).contains(res.status),
+              let page = try? await Self.decodeOffMain(RunsListResponse.self, from: res.data),
+              !Task.isCancelled, gen == generation
+        else { return }
+        let next = Dictionary(page.runs.map { ($0.run, $0) }, uniquingKeysWith: { a, _ in a })
+        if liveRuns[docket] != next { liveRuns[docket] = next }
     }
 
     // MARK: - Detail reads & periodic worker refresh

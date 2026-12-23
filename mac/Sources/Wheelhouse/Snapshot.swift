@@ -59,6 +59,9 @@ enum Snapshot {
     /// "Retry failed webhook deliveries", which keeps "Webhooks sync".
     static let snapCall = ProcessInfo.processInfo.environment["WH_SNAP_CALL"] ?? "D-6"
 
+    /// The docket whose Chat to show (`WH_SNAP_CHAT`): one with its agent on another Mac, say.
+    static let snapChat = ProcessInfo.processInfo.environment["WH_SNAP_CHAT"] ?? "D-6"
+
     static let shots: [Shot] = [
         Shot(name: "docket", place: .active, select: "D-6") { _ in docketTab("docket") },
         Shot(name: "inbox", place: .inbox),
@@ -67,7 +70,7 @@ enum Snapshot {
         // Every agent, Rex's sessions with Herdr's, and a Rex agent's docket.
         Shot(name: "agents", place: .agents, select: "D-6"),
         Shot(name: "docket-herdr", place: .active, select: snapHerdr) { _ in docketTab("docket") },
-        Shot(name: "chat", place: .active, select: "D-6") { _ in docketTab("chat") },
+        Shot(name: "chat", place: .active, select: snapChat) { _ in docketTab("chat") },
         Shot(name: "reviews", place: .reviews, select: snapReview),
         Shot(name: "board", place: .all),
         Shot(name: "display", place: .active, select: "D-6", target: .popover) { _ in

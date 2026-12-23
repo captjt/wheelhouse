@@ -426,10 +426,18 @@ struct RunBinding: Hashable, Sendable, Codable {
     var agentSession: String?
     var correlation: String?
     let state: BindingState
+    /// A message that may have gone in: nothing more is typed until it's resolved.
+    var blockedBy: BlockedBy?
+
+    struct BlockedBy: Hashable, Sendable, Codable {
+        let delivery: String
+        let state: String
+    }
 
     enum CodingKeys: String, CodingKey {
         case binding, attempt, generation, worker, runtime, instance, session, window, block, label, correlation, state
         case agentSession = "agent_session"
+        case blockedBy = "blocked_by"
     }
 }
 
@@ -579,11 +587,13 @@ struct RunState: Hashable, Sendable, Codable, Identifiable {
     var results: [ResultView]
     var finishRequestedAt: String?
     var permitted: [RunAction]?
+    /// What its agent is doing now. Only a read of the runs has it, not the feed.
+    var live: RunLive?
 
     var id: String { run }
 
     enum CodingKeys: String, CodingKey {
-        case run, alias, docket, role, desired, status, revision, queue, current, outcome, project, priority, attempts, results, permitted
+        case run, alias, docket, role, desired, status, revision, queue, current, outcome, project, priority, attempts, results, permitted, live
         case specDigest = "spec_digest"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
@@ -658,6 +668,7 @@ struct RunState: Hashable, Sendable, Codable, Identifiable {
         } else {
             permitted = nil
         }
+        live = try? c.decodeIfPresent(RunLive.self, forKey: .live)
     }
 
     /// Status as `wh run ls` says it: `running`, `uncertain`, `ended: canceled`.

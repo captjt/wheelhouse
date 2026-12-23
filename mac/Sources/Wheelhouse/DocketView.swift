@@ -239,6 +239,12 @@ struct DocketView: View {
         .task(id: "\(id) \(store.changes(of: id))") { loader.load(id, hub: store.hub, epoch: store.epoch) }
         // Load full run history (up to 200) for this docket so runs older than the 7-day feed snapshot appear.
         .task(id: "\(id):\(store.runBook.snapshotGeneration)") { await store.runBook.loadDocketRuns(id) }
+        // What its agents on other Macs are doing: read again when any agent's state, this docket or its runs change.
+        .task(id: "\(id) \(store.liveChanges) \(store.changes(of: id)) \(store.runBook.version)") {
+            // Events come in bursts: one read for them all.
+            try? await Task.sleep(for: .milliseconds(200))
+            if !Task.isCancelled { await store.runBook.loadLiveRuns(id) }
+        }
         // While the Listener reads a call, look again now and then: it can take minutes.
         .task(id: page?.calls?.contains(where: \.reading) == true) {
             guard page?.calls?.contains(where: \.reading) == true else { return }
@@ -937,6 +943,8 @@ struct Chips: View {
             .disabled(d.penAway != nil)
             if let l = d.live {
                 HStack(spacing: 5) { LiveIcon(state: l.state, size: 12); Text(l.state.word) }.modifier(ChipLook(tint: K.live(l.state)))
+            } else if let r = RemoteAgent.of(d.onAgents.first, in: store.runBook.remoteAgents(for: d.id)) {
+                HStack(spacing: 5) { LiveIcon(state: r.icon, size: 12); Text(r.words) }.modifier(ChipLook(tint: K.live(r.icon)))
             }
             if let r = d.review {
                 Link(destination: r.url ?? URL(string: "https://github.com")!) {
@@ -1148,6 +1156,7 @@ struct Properties: View {
                 // The lead (or the one agent); the Agents section lists them all.
                 if let a = d.onAgents.first ?? d.leftAgents.first, d.proto != "review", !d.isCall, task == nil {
                     let on = d.onAgents.count
+                    let remote = RemoteAgent.of(a, in: store.runBook.remoteAgents(for: d.id))
                     prop(d.several ? "Lead" : "Agent") {
                         HStack(spacing: 6) {
                             AppAvatar(app: a.app, size: 15)
@@ -1157,9 +1166,10 @@ struct Properties: View {
                     }
                     prop("Now") {
                         HStack(spacing: 6) {
-                            LiveIcon(state: a.live?.state ?? .idle, size: 12)
-                            Text(a.live.map { "\($0.state.word)\($0.since.map { " · \(ago($0))" } ?? "")" } ?? (a.on ? "Not running" : "Ended\(a.left.map { " · \($0)" } ?? "")"))
+                            LiveIcon(state: a.live?.state ?? remote?.icon ?? .idle, size: 12)
+                            Text(a.live.map { "\($0.state.word)\($0.since.map { " · \(ago($0))" } ?? "")" } ?? remote?.words ?? (a.on ? "Not running" : "Ended\(a.left.map { " · \($0)" } ?? "")"))
                                 .lineLimit(1)
+                                .help(remote?.words ?? "")
                             if d.canStartAgent {
                                 Button(on > 0 ? "Add one…" : "Start one…") { nav.starting = d.id }.buttonStyle(.link)
                                     .help(on > 0 ? "Add an agent beside the \(plural(on, "one")) on this docket, in a new \(store.spawnRuntime) pane" : "Start an agent on this docket again, in a new \(store.spawnRuntime) pane")
@@ -1185,7 +1195,7 @@ struct Properties: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(a.live == nil || reason != nil)
-                        .help(reason ?? (a.live == nil ? "" : "Open the pane in \(a.runtime)"))
+                        .help(reason ?? (a.live == nil ? remote.map { "Its pane is on \($0.worker)" } ?? "" : "Open the pane in \(a.runtime)"))
                     }
                     if let cwd = a.cwd {
                         prop("Folder") {
@@ -1421,6 +1431,8 @@ struct AgentLine: View {
 
     var body: some View {
         let l = a.live
+        let remote = RemoteAgent.of(a, in: store.runBook.remoteAgents(for: d.id))
+        let state = l?.state ?? remote?.icon
         let reason = store.state?.staleReason(for: l)
         let block = d.blockFor(a)
         HStack(alignment: .top, spacing: 10) {
@@ -1439,9 +1451,9 @@ struct AgentLine: View {
                 .font(.system(size: 12))
                 HStack(spacing: 6) {
                     if a.on {
-                        LiveIcon(state: l?.state ?? .idle, size: 11)
-                        Text(l.map { "\($0.state.word)\($0.since.map { " · \(ago($0))" } ?? "")" } ?? "Not running")
-                            .foregroundStyle(l?.state == .blocked ? K.blocked : l?.state == .error ? K.error : K.text2)
+                        LiveIcon(state: state ?? .idle, size: 11)
+                        Text(l.map { "\($0.state.word)\($0.since.map { " · \(ago($0))" } ?? "")" } ?? remote?.words ?? "Not running")
+                            .foregroundStyle(state == .blocked ? K.blocked : state == .error ? K.error : K.text2)
                             .lineLimit(1)
                             .fixedSize()
                     } else {
@@ -1529,10 +1541,11 @@ struct Composer: View {
         let agentName = leadAgent.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
         let target = hasAgent ? (targetOverride ?? defaultComposerTarget(for: d)) : .note
         let targetLive = leadAgent?.live ?? d.live
-        let staleWhy = store.state?.staleReason(for: targetLive)
+        let remote = targetLive == nil ? RemoteAgent.of(leadAgent, in: store.runBook.remoteAgents(for: d.id)) : nil
+        let staleWhy = remote.map { $0.refuses(agentName) } ?? store.state?.staleReason(for: targetLive)
         // Another Mac's agent, busy: its hub takes a message from here only between turns, never queued.
         let busyOn = target == .agent && kind == .note && Fleet.compose(targetLive?.state, penAway: d.penAway) == .wait ? d.penAway : nil
-        let sendBlocked = target == .agent && kind == .note && (targetLive == nil || targetLive?.state == .error || staleWhy != nil || busyOn != nil)
+        let sendBlocked = target == .agent && kind == .note && ((targetLive == nil && remote == nil) || targetLive?.state == .error || staleWhy != nil || busyOn != nil)
         let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let trayWarn = tray.contains { $0.failure != nil } ? "Remove the image that couldn't be added" : !Images.ready(tray) ? "Adding the images…" : nil
         let placeholder: String = {
@@ -1556,7 +1569,8 @@ struct Composer: View {
                     : "A note of \(tray.count == 1 ? "this image" : "these images"); the agents find them in their brief"
             }
             if kind == .note && target == .agent {
-                return "Messages \(agentName) directly (queued while it works) · switch to Note on record for a passive note"
+                return remote.map { "Messages \(agentName) on \($0.worker), between its turns · switch to Note on record for a passive note" }
+                    ?? "Messages \(agentName) directly (queued while it works) · switch to Note on record for a passive note"
             }
             return Compose.hint(kind, d.id)
         }()
@@ -1777,7 +1791,9 @@ struct Composer: View {
         Task {
             switch submission {
             case let .sendToAgent(body, block):
-                if await store.send(d.id, body, block: block) {
+                let remote = RemoteAgent.of(d.member(block: block), in: store.runBook.remoteAgents(for: d.id))
+                let went = if let remote { await store.send(d.id, body, to: remote) } else { await store.send(d.id, body, block: block) }
+                if went {
                     if text.trimmingCharacters(in: .whitespacesAndNewlines) == t { text = "" }
                 }
             case let .compose(body):

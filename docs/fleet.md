@@ -925,6 +925,9 @@ The bad ones that need you show in the Inbox's Attention too.
   run from the web app or the phone runs on the Studio. From a shell, `wh
   run start --on mbp -C DIR` puts one on another Mac. Wheelhouse.app starts
   agents on its own Mac or a Rex host, as before.
+- **Wheelhouse.app shows a worker's agent, and messages it between its
+  turns.** Its permission prompts, and a message that may have gone in, are
+  settled in the web app, on the phone or in its pane.
 - **`--on studio` from an enrolled laptop fails**: the laptop looks the
   name up on its own hub ("There's no worker studio."). Leave `--on` out to
   run on the laptop, use `--auto`, or start the run on the Studio.
