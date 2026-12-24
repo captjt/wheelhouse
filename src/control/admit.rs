@@ -1563,13 +1563,12 @@ fn admit_subagents(
 
     // Dedupe against both committed docket entries and queued record-outbox entries.
     let mut existing_data: Vec<Value> = {
-        let mut st = c.prepare("SELECT envelope FROM entries WHERE docket = ?1 ORDER BY seq")?;
+        let mut st = c.prepare("SELECT envelope FROM entries WHERE docket = ?1 AND kind = 'subagents' ORDER BY seq")?;
         let envs: Vec<String> = st.query_map([&run.docket], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
         envs.into_iter()
             .filter_map(|env| serde_json::from_str::<Envelope>(&env).ok())
             .filter_map(|env| env.payload_bytes().ok())
             .filter_map(|b| serde_json::from_slice::<crate::record::Entry>(&b).ok())
-            .filter(|e| e.kind == "subagents")
             .map(|e| e.data)
             .collect()
     };
