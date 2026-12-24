@@ -5,6 +5,7 @@ import { setFleet, type FleetMessage } from "./fleet";
 import { mergeStates, onPeers, peers, phoneApp, readable, routed, setPeers, setRoutes, type AwayMac, type PeerRead } from "./hubs";
 import { QUIET, QUIET_PAGE, quietFor, retryAfter, Stalled, unanswered } from "./patience";
 import { useToast } from "./ui";
+import { answerBody, answerPath, answeredFrom, type PromptAsk } from "./bindings";
 
 // One stream of the hub's events for the whole app. Each burst of events
 // becomes a Change (follow.ts), and each read decides whether it's one it
@@ -516,8 +517,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
         reload();
       }, fail),
     runChecks: (id) =>
-      post<{ run: string; checks: string[] }>(`/api/dockets/${id}/check`, {}).then((r) => {
-        toast(`Running ${r.checks.map((c) => c).join(", ")} on ${id}`);
+      post<{ run?: string; remote?: boolean; worker?: string; checks: string[] }>(`/api/dockets/${id}/check`, {}).then((r) => {
+        if (r.remote && r.worker) {
+          toast(`Dispatched checks (${r.checks.join(", ")}) to ${r.worker}`);
+        } else {
+          toast(`Running ${r.checks.map((c) => c).join(", ")} on ${id}`);
+        }
         reload();
       }, fail),
     closeOnWord: (id, reason) =>
@@ -530,13 +535,67 @@ export function HubProvider({ children }: { children: ReactNode }) {
     rename: (id, title) => post(`/api/dockets/${id}/set`, { title }).then(reload, fail),
     note: (id, body) => post(`/api/dockets/${id}/note`, { body }).then(reload, fail),
     openInRex: (id, block) =>
-      post(`/api/dockets/${id}/open${block ? `?block=${encodeURIComponent(block)}` : ""}`).then(
-        () => toast(`Showing ${id}'s pane in ${block ? runtimeTitle(runtimeOf(block)) : paneRuntime(byId.get(id))}`),
+      post<{ remote?: boolean; worker?: string }>(`/api/dockets/${id}/open${block ? `?block=${encodeURIComponent(block)}` : ""}`).then(
+        (r) =>
+          toast(
+            r?.remote
+              ? `Focused ${id}'s pane in Rex${r.worker ? ` on ${r.worker}` : ""}`
+              : `Showing ${id}'s pane in ${block ? runtimeTitle(runtimeOf(block)) : paneRuntime(byId.get(id))}`,
+          ),
         (e: Error) => toast(e.message, "error"),
       ),
     answer: (d, approve, live) => {
       const l = live ?? d.live;
       if (!l) return Promise.resolve();
+      const rem = l as Live & { remote?: boolean; binding?: string; run?: string; alias?: string; generation?: number; worker?: string };
+      const rl = rem.remote ? d.remote_agents?.find((r) => r.binding === (rem.binding || l.block)) ?? d.remote_live : null;
+      if (rem.remote && (rem.binding || rl?.binding)) {
+        const binding = rem.binding || rl!.binding;
+        const digest = rl?.prompt?.digest ?? rl?.prompt_digest ?? "";
+        if (!digest) {
+          toast("Wheelhouse can't verify this prompt's digest: open the pane to answer it.", "error");
+          return Promise.resolve();
+        }
+        const ask: PromptAsk = {
+          docket: d.id,
+          run: rem.run || rl?.run || "",
+          alias: rem.alias || rl?.alias || d.id,
+          binding,
+          generation: rem.generation ?? rl?.generation ?? 1,
+          worker: rem.worker || rl?.worker || "remote worker",
+          prompt: {
+            record: rl?.prompt?.record ?? l.record ?? "",
+            updated_at: rl?.prompt?.updated_at ?? l.since ?? new Date().toISOString(),
+            kind: rl?.prompt?.kind ?? l.kind ?? "permission",
+            words: rl?.prompt?.words ?? l.msg ?? null,
+            digest,
+          },
+          at: rl?.prompt?.updated_at ?? l.since ?? null,
+        };
+        const choice = approve ? "approve" : "deny";
+        return fetch(answerPath(binding), {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json", "X-Wheelhouse": "web" },
+          body: JSON.stringify(answerBody(ask, choice, pressNonce())),
+          signal: AbortSignal.timeout(30_000),
+        })
+          .then(async (res) => {
+            const text = await res.text();
+            let body: unknown = text;
+            try {
+              body = text ? JSON.parse(text) : null;
+            } catch {
+              /* plain text */
+            }
+            const a = answeredFrom({ status: res.status, etag: res.headers.get("ETag"), body }, ask, choice);
+            toast(a.headline + (a.detail ? ` ${a.detail}` : ""), a.result === "confirmed" && a.cleared ? undefined : "error");
+            reload();
+          })
+          .catch((e: Error) => {
+            toast(`${e.message || "The hub didn't answer"}. It may have gone in: look at ${ask.alias}'s pane on ${ask.worker}.`, "error");
+            reload();
+          });
+      }
       return post<{ cleared: boolean; now: string }>(`/api/dockets/${d.id}/${approve ? "approve" : "deny"}`, {
         record: l.record ?? "",
         updated_at: l.since ?? null,

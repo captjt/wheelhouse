@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { appName, followedRuntimes, groupAgents, liveAgents, quick, paneRuntime, runtimeOf, runtimeTitle, staleReason, type Docket, type HubAgent, type HubState } from "./api";
+import { appName, effectiveLive, followedRuntimes, groupAgents, liveAgents, quick, paneRuntime, runtimeOf, runtimeTitle, staleReason, type Docket, type HubAgent, type HubState } from "./api";
 import {
   AppAvatar,
   IconAgents,
@@ -32,6 +32,7 @@ import {
   DEFAULT_DESKTOP_PREFS,
   attentionGroupKey,
   docketRepo,
+  docketWorkers,
   matchesSavedView,
   slugifyViewId,
   sortDocketsByOrder,
@@ -43,6 +44,7 @@ import {
   type SavedView,
   type SavedViewFilters,
 } from "./uiPrefs";
+import { runBook } from "./book";
 
 export type { GroupBy };
 
@@ -68,13 +70,14 @@ export function rowMenu(d: Docket, hub: ReturnType<typeof useHub>, pane: ReturnT
   const items: MenuItem[] = [
     { key: "open", label: "Open", hint: "↩", onPick: () => go(`/d/${d.id}`) },
   ];
-  if (d.live) {
-    const reason = staleReason(hub.state, d.live);
-    if (focusHere(d)) items.push({ key: "rex", label: `Open in ${paneRuntime(d)}`, icon: <IconTerminal size={14} />, hint: "O", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.openInRex(d.id) });
-    items.push({ key: "peek", label: focusHere(d) ? "Peek at pane" : "View pane", icon: <IconEye size={14} />, hint: focusHere(d) ? undefined : "O", disabled: !!reason, title: reason ?? undefined, onPick: () => pane.view(d.id) });
-    if (quick(d.live)) {
-      items.push({ key: "approve", label: <>Approve <span className="menu-sub">{d.live.msg}</span></>, disabled: !!reason, title: reason ?? undefined, onPick: () => hub.answer(d, true) });
-      items.push({ key: "deny", label: "Deny", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.answer(d, false) });
+  const live = effectiveLive(d);
+  if (live) {
+    const reason = staleReason(hub.state, live);
+    if (!live.remote && focusHere(d)) items.push({ key: "rex", label: `Open in ${paneRuntime(d)}`, icon: <IconTerminal size={14} />, hint: "O", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.openInRex(d.id) });
+    items.push({ key: "peek", label: !live.remote && focusHere(d) ? "Peek at pane" : "View pane", icon: <IconEye size={14} />, hint: !live.remote && focusHere(d) ? undefined : "O", disabled: !!reason, title: reason ?? undefined, onPick: () => pane.view(d.id, live.remote ? (live.binding ?? undefined) : undefined) });
+    if (quick(live)) {
+      items.push({ key: "approve", label: <>Approve <span className="menu-sub">{live.msg}</span></>, disabled: !!reason, title: reason ?? undefined, onPick: () => hub.answer(d, true, live) });
+      items.push({ key: "deny", label: "Deny", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.answer(d, false, live) });
     }
   }
   items.push(
@@ -222,7 +225,13 @@ function DocketCollection({
     k: () => move(-1),
     ArrowUp: () => move(-1),
     Enter: () => current && go(`/d/${current.id}`),
-    o: () => current?.live && !current.live.stale && pane.act(current.id),
+    o: () => {
+      const live = effectiveLive(current);
+      if (current && live && !live.stale && !live.unreachable) {
+        if (live.remote) pane.view(current.id, live.binding ?? undefined);
+        else pane.act(current.id);
+      }
+    },
     s: () => {
       if (!current) return;
       const el = document.querySelector<HTMLElement>(`[data-id="${current.id}"] .row-status`);
@@ -397,6 +406,7 @@ function filtersEqual(a: SavedViewFilters, b: SavedViewFilters): boolean {
   return (
     (a.repo ?? "") === (b.repo ?? "") &&
     (a.session ?? "") === (b.session ?? "") &&
+    (a.worker ?? "") === (b.worker ?? "") &&
     (a.runtime ?? "") === (b.runtime ?? "") &&
     (a.protocol ?? "") === (b.protocol ?? "") &&
     sa === sb &&
@@ -428,6 +438,7 @@ export function SavedViewScreen({ id }: { id: string }) {
     setFilters({
       repo: saved.filters.repo ?? null,
       session: saved.filters.session ?? null,
+      worker: saved.filters.worker ?? null,
       runtime: saved.filters.runtime ?? null,
       protocol: saved.filters.protocol ?? null,
       status: saved.filters.status ? [...saved.filters.status] : null,
@@ -444,18 +455,25 @@ export function SavedViewScreen({ id }: { id: string }) {
   const facets = useMemo(() => {
     const repoSet = new Set<string>();
     const sessionSet = new Set<string>();
+    const workerSet = new Set<string>();
     for (const d of hub.state?.dockets ?? []) {
       const r = docketRepo(d, hub.state);
       if (r) repoSet.add(r);
       if (d.agent?.rex_session) sessionSet.add(d.agent.rex_session);
+      for (const w of docketWorkers(d)) workerSet.add(w);
+    }
+    for (const w of runBook.workers() ?? []) {
+      if (w.kind !== "embedded" && w.label) workerSet.add(w.label);
     }
     if (filters.repo) repoSet.add(filters.repo);
     if (filters.session) sessionSet.add(filters.session);
+    if (filters.worker) workerSet.add(filters.worker);
     return {
       repos: [...repoSet].sort((a, b) => a.localeCompare(b)),
       sessions: [...sessionSet].sort((a, b) => a.localeCompare(b)),
+      workers: [...workerSet].sort((a, b) => a.localeCompare(b)),
     };
-  }, [hub.state, filters.repo, filters.session]);
+  }, [hub.state, filters.repo, filters.session, filters.worker]);
 
   const effectiveView: SavedView = useMemo(
     () => ({
@@ -609,6 +627,22 @@ export function SavedViewScreen({ id }: { id: string }) {
           </option>
         ))}
       </select>
+
+      {facets.workers.length > 0 && (
+        <select
+          className={`saved-select${filters.worker ? " on" : ""}`}
+          aria-label="Filter by worker"
+          value={filters.worker ?? ""}
+          onChange={(e) => setFilters((f) => ({ ...f, worker: e.target.value || null }))}
+        >
+          <option value="">All workers</option>
+          {facets.workers.map((w) => (
+            <option key={w} value={w}>
+              on {w}
+            </option>
+          ))}
+        </select>
+      )}
 
       <select
         className={`saved-select${filters.runtime ? " on" : ""}`}
@@ -780,14 +814,16 @@ function RowLine({
   useClock();
   const activeFields = fields ?? DEFAULT_DESKTOP_PREFS.row_fields;
   const show = (f: RowField) => activeFields.includes(f);
+  const live = effectiveLive(d);
   const where = d.agent?.rex_session;
   const rawPath = d.live?.cwd || d.agent?.cwd || "";
   const pathShort = rawPath ? shortPath(rawPath) : "";
+  const appId = d.agent?.app || d.remote_live?.app;
   const statusRef = useRef<HTMLButtonElement>(null);
   return (
     <a className={`row${selected ? " sel" : ""}`} href={`#/d/${d.id}`} data-id={d.id} onMouseMove={onHover} onContextMenu={onMenu}>
-      <span className="row-live" title={liveWord(d.live?.state)}>
-        <LiveIcon state={d.live?.state} />
+      <span className="row-live" title={live?.worker ? `${liveWord(live.state)} on ${live.worker}` : liveWord(live?.state)}>
+        <LiveIcon state={live?.state} />
       </span>
       {show("id") && <span className="row-id">{d.id}</span>}
       {show("status") && (
@@ -807,10 +843,15 @@ function RowLine({
       <span className="row-title">
         <TitleText d={d} />
       </span>
-      {show("note") && d.live?.state === "blocked" && d.live.msg && <span className="row-note">{d.live.msg}</span>}
+      {show("note") && live?.state === "blocked" && live.msg && <span className="row-note">{live.msg}</span>}
       <span className="spacer" />
       <span className="row-end">
-        <StaleChip live={d.live} />
+        <StaleChip live={live} />
+        {live?.remote && live.worker && (
+          <span className="node-chip" title={`Running on ${live.worker}`}>
+            on {live.worker}
+          </span>
+        )}
         {show("repo") && repo && (
           <span className="chip row-repo" title={`Repo ${repo}`}>
             <IconBranch size={11} />
@@ -828,7 +869,7 @@ function RowLine({
           </span>
         )}
         {show("session") && where && <SessionChip name={where} />}
-        {show("agent") && (d.agent ? <AppAvatar app={d.agent.app} /> : <span className="avatar avatar-none" />)}
+        {show("agent") && (appId ? <AppAvatar app={appId} /> : <span className="avatar avatar-none" />)}
         {show("age") && (
           <span className="row-age" title={d.updated_at}>
             {ago(d.updated_at)}
@@ -852,25 +893,32 @@ const Card = memo(function Card({
 }) {
   const activeFields = fields ?? DEFAULT_DESKTOP_PREFS.row_fields;
   const show = (f: RowField) => activeFields.includes(f);
+  const live = effectiveLive(d);
+  const appId = d.agent?.app || d.remote_live?.app;
   return (
     <a className="card" href={`#/d/${d.id}`} onContextMenu={onMenu}>
       <div className="card-top">
         {show("id") && <span className="row-id">{d.id}</span>}
         <span className="spacer" />
-        {show("agent") && d.agent && <AppAvatar app={d.agent.app} size={16} />}
+        {show("agent") && appId && <AppAvatar app={appId} size={16} />}
       </div>
       <div className="card-title">
         <TitleText d={d} />
       </div>
       <div className="card-foot">
         {show("status") && <StatusIcon status={d.status} size={13} />}
-        {d.live && (
+        {live && (
           <span className="card-live">
-            <LiveIcon state={d.live.state} size={12} />
-            {liveWord(d.live.state)}
+            <LiveIcon state={live.state} size={12} />
+            {liveWord(live.state)}
           </span>
         )}
-        <StaleChip live={d.live} />
+        {live?.remote && live.worker && (
+          <span className="node-chip" title={`Running on ${live.worker}`}>
+            on {live.worker}
+          </span>
+        )}
+        <StaleChip live={live} />
         <span className="spacer" />
         {show("repo") && repo && (
           <span className="chip row-repo" title={`Repo ${repo}`}>
@@ -894,19 +942,20 @@ type AgentLine = HubAgent;
  * where it runs on the second, and what it's asking you, whole, when it
  * needs you. The desktop's columns don't fit a phone's width. */
 function AgentPhoneRow({ a, d, by, runtimes, reason, onPane }: { a: AgentLine; d?: Docket; by: "session" | "docket"; runtimes: number; reason: string | null; onPane: () => void }) {
-  const runtime = runtimeTitle(a.runtime ?? runtimeOf(a.block));
+  const runtime = a.remote ? "Rex" : runtimeTitle(a.runtime ?? runtimeOf(a.block));
   const app = appName(a.app);
-  const title = by === "docket" ? a.role || app : d ? <TitleText d={d} /> : `${app}, on no docket`;
+  const title = by === "docket" ? a.role || app : d ? <TitleText d={d} /> : a.title || `${app}, on no docket`;
   // The group's head names the session or docket, and the runtime when
   // there's one; a pane named for its docket says nothing more.
   const where = [
     by === "docket" ? null : a.role,
-    by === "docket" ? a.rex_session : null,
-    runtimes > 1 ? runtime : null,
-    a.pane && a.pane !== a.docket ? `pane ${a.pane}` : null,
+    by === "docket" ? (a.remote ? null : a.rex_session) : null,
+    !a.remote && runtimes > 1 ? runtime : null,
+    a.remote ? a.alias : a.pane && a.pane !== a.docket ? `pane ${a.pane}` : null,
     shortPath(a.cwd) || null,
   ].filter(Boolean);
   const asks = a.state === "blocked" && a.msg;
+  const canFocus = !a.remote && focusHere(d);
   return (
     <a className={`agent-prow state-${a.state}`} href={a.docket ? `#/d/${a.docket}` : undefined}>
       <span className="ap-live">
@@ -921,6 +970,11 @@ function AgentPhoneRow({ a, d, by, runtimes, reason, onPane }: { a: AgentLine; d
         {by === "session" ? <span className="row-id">{a.docket || "—"}</span> : null}
         <AppAvatar app={a.app} size={14} />
         {by === "session" ? <span>{app}</span> : null}
+        {a.remote && a.worker && (
+          <span className="node-chip" title={`Running on ${a.worker}`}>
+            on {a.worker}
+          </span>
+        )}
         <StaleChip live={a} />
         {where.map((w, i) => (
           <span key={i} className="ap-where">
@@ -932,14 +986,14 @@ function AgentPhoneRow({ a, d, by, runtimes, reason, onPane }: { a: AgentLine; d
         <button
           className="icon-btn ap-pane"
           disabled={!!reason}
-          title={reason ?? (focusHere(d) ? `Open in ${runtime}` : "View pane")}
-          aria-label={focusHere(d) ? `Open in ${runtime}` : "View pane"}
+          title={reason ?? (canFocus ? `Open in ${runtime}` : "View pane")}
+          aria-label={canFocus ? `Open in ${runtime}` : "View pane"}
           onClick={(e) => {
             e.preventDefault();
             if (!reason) onPane();
           }}
         >
-          {focusHere(d) ? <IconTerminal size={16} /> : <IconEye size={16} />}
+          {canFocus ? <IconTerminal size={16} /> : <IconEye size={16} />}
         </button>
       ) : null}
       {asks ? <span className="ap-asks">{a.msg}</span> : null}
@@ -1021,10 +1075,17 @@ export function AgentsView() {
                 {list.map((a) => {
                   const d = a.docket ? hub.byId.get(a.docket) : undefined;
                   const reason = staleReason(hub.state, a);
-                  if (phone) return <AgentPhoneRow key={a.block} a={a} d={d} by={by} runtimes={runtimes} reason={reason} onPane={() => a.docket && pane.act(a.docket, a.block)} />;
+                  const rowKey = a.binding || a.block;
+                  const openPane = () => {
+                    if (!a.docket) return;
+                    if (a.remote && a.binding) pane.view(a.docket, a.binding);
+                    else pane.act(a.docket, a.block);
+                  };
+                  const canFocus = !a.remote && focusHere(d);
+                  if (phone) return <AgentPhoneRow key={rowKey} a={a} d={d} by={by} runtimes={runtimes} reason={reason} onPane={openPane} />;
                   return (
                     <a
-                      key={a.block}
+                      key={rowKey}
                       className="row agent-row"
                       href={a.docket ? `#/d/${a.docket}` : undefined}
                       onContextMenu={(e) => {
@@ -1044,22 +1105,27 @@ export function AgentsView() {
                             {a.role || appName(a.app)}
                             <span className="muted">
                               {" "}
-                              · {a.rex_session || "—"} · {runtimeTitle(a.runtime ?? runtimeOf(a.block))}
+                              · {a.remote && a.worker ? `on ${a.worker}` : `${a.rex_session || "—"} · ${runtimeTitle(a.runtime ?? runtimeOf(a.block))}`}
                             </span>
                           </>
                         ) : d ? (
                           <TitleText d={d} />
                         ) : (
-                          appName(a.app)
+                          a.title || appName(a.app)
                         )}
                         {by === "session" && a.role ? <span className="muted"> · {a.role}</span> : null}
+                        {a.remote && a.worker && (
+                          <span className="node-chip" title={`Running on ${a.worker}`}>
+                            on {a.worker}
+                          </span>
+                        )}
                         <StaleChip live={a} />
                       </span>
                       <span className={`agent-state state-${a.state}`} title={a.msg || ""}>
                         {a.state === "blocked" && a.msg ? a.msg : liveWord(a.state)}
                       </span>
-                      <span className="agent-pane" title={`Pane ${a.pane}`}>
-                        {a.pane || "pane"}
+                      <span className="agent-pane" title={a.remote ? `Run ${a.alias || ""}` : `Pane ${a.pane}`}>
+                        {a.remote ? a.alias || "remote" : a.pane || "pane"}
                       </span>
                       <span className="row-path" title={a.cwd || ""}>
                         {shortPath(a.cwd)}
@@ -1067,13 +1133,13 @@ export function AgentsView() {
                       <button
                         className="icon-btn"
                         disabled={!!reason}
-                        title={reason ?? (focusHere(d) ? `Open in ${runtimeTitle(a.runtime ?? runtimeOf(a.block))}` : "View pane")}
+                        title={reason ?? (canFocus ? `Open in ${runtimeTitle(a.runtime ?? runtimeOf(a.block))}` : "View pane")}
                         onClick={(e) => {
                           e.preventDefault();
-                          if (!reason && a.docket) pane.act(a.docket, a.block);
+                          if (!reason) openPane();
                         }}
                       >
-                        {focusHere(d) ? <IconTerminal size={14} /> : <IconEye size={14} />}
+                        {canFocus ? <IconTerminal size={14} /> : <IconEye size={14} />}
                       </button>
                     </a>
                   );

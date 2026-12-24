@@ -59,7 +59,7 @@ const clockOf = (ms: number) => {
   return d.toDateString() === new Date().toDateString() ? t : `${d.toLocaleDateString([], { month: "short", day: "numeric" })}, ${t}`;
 };
 
-const PILL: Record<string, string> = { open: "warn", waiting: "warn", delivered: "ok", read: "ok", answered: "ok", sent: "ok", failed: "err", done: "dim", dropped: "dim", cancelled: "dim", remote: "dim" };
+const PILL: Record<string, string> = { open: "warn", waiting: "warn", queued: "warn", sending: "warn", delivered: "ok", read: "ok", answered: "ok", sent: "ok", failed: "err", done: "dim", dropped: "dim", cancelled: "dim", remote: "dim" };
 
 /**
  * Traffic: who's talking to whom, live. Agents are nodes that pull toward
@@ -214,7 +214,15 @@ export function TrafficView() {
   }, [reduce]);
 
   const agents: AgentLite[] = hub.state?.agents ?? [];
-  const byBlock = useMemo(() => new Map(agents.map((a) => [a.block, a])), [agents]);
+  const agentKey = (a: AgentLite) => (a.remote && a.binding ? `binding:${a.binding}` : a.block);
+  const byBlock = useMemo(() => {
+    const m = new Map<string, AgentLite>();
+    for (const a of agents) {
+      if (a.block) m.set(a.block, a);
+      if (a.binding) m.set(`binding:${a.binding}`, a);
+    }
+    return m;
+  }, [agents]);
   const titles = useMemo(() => new Map((hub.state?.dockets ?? []).map((d) => [d.id, d.title])), [hub.state?.dockets]);
   const now = Date.now();
 
@@ -233,7 +241,7 @@ export function TrafficView() {
     }
     const keys = new Set<string>([YOU]);
     for (const it of vis) keys.add(it.from).add(it.to);
-    if (quiet) for (const a of agents) keys.add(a.block);
+    if (quiet) for (const a of agents) keys.add(agentKey(a));
     const nodes: GraphNode[] = [...keys].map((key) => {
       const a = byBlock.get(key);
       const docket = a?.docket ?? docketOf.get(key) ?? null;
@@ -241,7 +249,7 @@ export function TrafficView() {
       return {
         key,
         name: nameOf(key, addrs.get(key), a),
-        sub: [docket, a ? a.state : key === YOU || key === HUB ? "" : "pane closed"].filter(Boolean).join(" · "),
+        sub: [docket, a ? a.state : key === YOU || key === HUB ? "" : "pane closed", a?.remote && a.worker ? `on ${a.worker}` : ""].filter(Boolean).join(" · "),
         app: a?.app ?? apps.get(key) ?? null,
         state,
         note: a?.msg ?? undefined,
@@ -319,7 +327,7 @@ export function TrafficView() {
     replayRef.current.push(window.setTimeout(() => setReplay(null), at + 2500));
   };
 
-  const working = agents.filter((a) => a.state === "working").length;
+  const working = agents.filter((a) => a.state === "working" || a.state === "starting").length;
   const msgs = view.vis.filter((i) => i.kind === "message");
   const median = medianDelivery(msgs);
   const flight = view.vis.filter((i) => FLIGHT.has(i.status)).length;
@@ -434,7 +442,8 @@ function Row({ it, now, open, body, bodyErr, from, to, app, title, onToggle }: {
       <button className="tr-row-main" aria-expanded={open} onClick={onToggle}>
         <span className="tr-row-top">
           <span className="tr-time">{clockOf(it.created)}</span>
-          <span className={`tr-pill ${PILL[it.status] ?? ""}`}>{it.kind === "prompt" ? `prompt ${it.status}` : it.status}</span>
+          <span className={`tr-pill ${PILL[it.status] ?? ""}`}>{it.kind === "prompt" ? (it.remote ? `delivery ${it.status}` : `prompt ${it.status}`) : it.status}</span>
+          {it.remote && it.worker && <span className="node-chip">on {it.worker}</span>}
           {it.kind === "message" && (
             <span className="tr-num">
               #{it.id}

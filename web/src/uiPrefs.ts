@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import { get, liveAgents, runtimeOf, type Docket, type HubState } from "./api.ts";
+import { effectiveLive, get, liveAgents, runtimeOf, workerFromHost, type Docket, type HubState } from "./api.ts";
 
 export type Density = "compact" | "default" | "comfortable";
 export type FontSize = "small" | "default" | "large";
@@ -8,7 +8,7 @@ export type ListLayout = "list" | "board";
 export type GroupBy = "attention" | "status" | "session" | "repo" | "none";
 export type OrderBy = "updated" | "created" | "priority" | "title";
 export type RowField = "id" | "status" | "session" | "agent" | "turns" | "age" | "repo" | "path" | "note";
-export type PhoneTabId = "inbox" | "active" | "reviews" | "builds" | "agents" | "traffic" | "memory" | "recap";
+export type PhoneTabId = "inbox" | "active" | "reviews" | "builds" | "agents" | "traffic" | "effects" | "memory" | "recap";
 export type DocketTabId = "activity" | "intent" | "calls" | "decisions" | "verify" | "artifacts";
 
 export const ALL_ROW_FIELDS: readonly { id: RowField; label: string }[] = [
@@ -30,6 +30,7 @@ export const ALL_PHONE_TABS: readonly { id: PhoneTabId; label: string }[] = [
   { id: "builds", label: "Builds" },
   { id: "agents", label: "Agents" },
   { id: "traffic", label: "Traffic" },
+  { id: "effects", label: "Effects" },
   { id: "memory", label: "Memory" },
   { id: "recap", label: "Recap" },
 ];
@@ -82,6 +83,7 @@ export type PhonePrefs = {
 export type SavedViewFilters = {
   repo?: string | null;
   session?: string | null;
+  worker?: string | null;
   runtime?: string | null;
   protocol?: string | null;
   status?: string[] | null;
@@ -122,7 +124,7 @@ export const DEFAULT_DESKTOP_PREFS: DesktopPrefs = {
   group_by: "attention",
   order_by: "updated",
   row_fields: ["id", "status", "session", "agent", "turns", "age", "note"],
-  sidebar_order: ["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "team", "memory", "recap"],
+  sidebar_order: ["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "effects", "team", "memory", "recap"],
   sidebar_hidden: [],
   pinned_views: ["waiting-on-me", "building", "reviewing", "stalled", "by-repo"],
   pinned_sessions: [],
@@ -267,16 +269,33 @@ export function docketRepo(d: Docket, state?: HubState | null): string | null {
   return parts[parts.length - 1] ?? null;
 }
 
+/** Workers currently running an agent on `d` (from `remote_live`, `remote_agents`, or `agents[].host`). */
+export function docketWorkers(d: Docket): string[] {
+  const out = new Set<string>();
+  if (d.remote_live?.worker) out.add(d.remote_live.worker);
+  for (const r of d.remote_agents ?? []) if (r.worker) out.add(r.worker);
+  for (const a of d.agents ?? []) {
+    if (a.remote_live?.worker) out.add(a.remote_live.worker);
+    const w = workerFromHost(a.host);
+    if (w) out.add(w);
+  }
+  const hw = workerFromHost(d.agent?.host);
+  if (hw) out.add(hw);
+  return [...out];
+}
+
 /**
  * Canonical "needs you" predicate for a docket, matching Inbox and the
- * `waiting-on-me` saved view: any live agent blocked on a prompt/question,
+ * `waiting-on-me` saved view: any live (local or remote) agent blocked on a prompt/question,
  * an open inbox message on this docket, or a review PR gate needing you.
  */
 export function docketNeedsYou(d: Docket, state?: HubState | null): boolean {
   const lives = liveAgents(d);
+  const eff = effectiveLive(d);
   return (
     lives.some((a) => a.live?.state === "blocked") ||
-    d.live?.state === "blocked" ||
+    (d.remote_agents?.some((r) => !r.unreachable && (r.state === "blocked" || !!r.prompt)) ?? false) ||
+    eff?.state === "blocked" ||
     (state?.messages?.some((m) => m.docket === d.id) ?? false) ||
     (state?.review?.prs?.some((p) => p.docket === d.id && !!p.attention) ?? false)
   );
@@ -284,11 +303,12 @@ export function docketNeedsYou(d: Docket, state?: HubState | null): boolean {
 
 /** Attention group key used by desktop and phone Active/All/Saved lists. */
 export function attentionGroupKey(d: Docket, state?: HubState | null): "blocked" | "error" | "working" | "done" | "idle" | "todo" | "closed" | "dropped" {
+  const eff = effectiveLive(d);
   if (docketNeedsYou(d, state)) return "blocked";
-  if (d.live?.state === "error") return "error";
-  if (d.live?.state === "working" || d.live?.state === "starting") return "working";
-  if (d.live?.state === "done") return "done";
-  if (d.live) return "idle";
+  if (eff?.state === "error") return "error";
+  if (eff?.state === "working" || eff?.state === "starting") return "working";
+  if (eff?.state === "done") return "done";
+  if (eff) return "idle";
   if (d.status === "todo" || d.status === "in_progress") return "todo";
   if (d.status === "done") return "closed";
   return "dropped";
@@ -297,11 +317,16 @@ export function attentionGroupKey(d: Docket, state?: HubState | null): "blocked"
 /** Whether a docket matches a saved view's filter predicate. */
 export function matchesSavedView(d: Docket, view: SavedView, state?: HubState | null): boolean {
   const f = view.filters;
+  const eff = effectiveLive(d);
   if (f.status && f.status.length > 0 && !f.status.includes(d.status)) return false;
   if (f.protocol && d.protocol !== f.protocol) return false;
   if (f.session && (d.agent?.rex_session ?? "") !== f.session) return false;
+  if (f.worker) {
+    const workers = docketWorkers(d);
+    if (!workers.includes(f.worker)) return false;
+  }
   if (f.runtime) {
-    const rt = d.live?.runtime ?? (d.live?.block ? runtimeOf(d.live.block) : d.agent?.block ? runtimeOf(d.agent.block) : null);
+    const rt = eff?.runtime ?? (eff?.block ? runtimeOf(eff.block) : d.agent?.block ? runtimeOf(d.agent.block) : null);
     if (rt !== f.runtime) return false;
   }
   if (f.repo) {
@@ -312,7 +337,7 @@ export function matchesSavedView(d: Docket, view: SavedView, state?: HubState | 
   if (f.stalled) {
     const hasStallAtt =
       state?.attention?.some((a) => a.docket === d.id && (a.kind === "quiet" || a.kind === "long" || a.kind === "held")) ?? false;
-    const isHeldOrQuiet = !!d.hold || hasStallAtt || d.live?.state === "error" || !!d.live?.stale;
+    const isHeldOrQuiet = !!d.hold || hasStallAtt || eff?.state === "error" || !!eff?.stale || !!eff?.unreachable;
     if (!isHeldOrQuiet) return false;
   }
   return true;
@@ -335,8 +360,10 @@ export function sortDocketsByOrder(dockets: readonly Docket[], orderBy: OrderBy)
       return list.sort((a, b) => (a.title || a.id).localeCompare(b.title || b.id, undefined, { sensitivity: "base" }));
     case "priority":
       return list.sort((a, b) => {
-        const ra = a.live?.state ? (PRIORITY_RANK[a.live.state] ?? 4) : a.status === "in_progress" ? 4 : 5;
-        const rb = b.live?.state ? (PRIORITY_RANK[b.live.state] ?? 4) : b.status === "in_progress" ? 4 : 5;
+        const la = effectiveLive(a);
+        const lb = effectiveLive(b);
+        const ra = la?.state ? (PRIORITY_RANK[la.state] ?? 4) : a.status === "in_progress" ? 4 : 5;
+        const rb = lb?.state ? (PRIORITY_RANK[lb.state] ?? 4) : b.status === "in_progress" ? 4 : 5;
         return ra - rb || (b.updated_at || "").localeCompare(a.updated_at || "");
       });
     case "updated":
@@ -443,6 +470,7 @@ function serializeCustomView(v: SavedView) {
     filters: {
       repo: v.filters.repo ?? null,
       session: v.filters.session ?? null,
+      ...(v.filters.worker ? { worker: v.filters.worker } : {}),
       runtime: v.filters.runtime ?? null,
       protocol: v.filters.protocol ?? null,
       status: v.filters.status ?? null,

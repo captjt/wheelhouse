@@ -28,15 +28,23 @@ export type TrafficMessage = {
   body?: string;
 };
 
-/** A prompt you queued for a working agent, as `/api/traffic` serves it. */
+/** A prompt you queued for a working agent, or a Fleet v2 remote delivery, as `/api/traffic` serves it. */
 export type TrafficPrompt = {
   id: number;
   docket: string;
+  to?: string | null;
   to_block: string;
   to_app?: string | null;
   excerpt: string;
   size: number;
   status: string;
+  state?: string | null;
+  kind?: string | null;
+  disposition?: string | null;
+  delivery?: string | null;
+  binding?: string | null;
+  worker?: string | null;
+  remote?: boolean;
   created_at: string;
   sent_at?: string | null;
   body?: string;
@@ -78,6 +86,9 @@ export type Item = {
   replyTo: number | null;
   status: string;
   why: string | null;
+  /** Fleet v2 remote delivery metadata, when sent to a worker binding. */
+  remote?: boolean;
+  worker?: string | null;
   /** Milliseconds since the epoch. */
   created: number;
   updated: number;
@@ -135,14 +146,22 @@ export function fromMessage(m: TrafficMessage): Item {
 }
 
 export function fromPrompt(p: TrafficPrompt): Item {
-  return {
+  const why =
+    p.state === "uncertain"
+      ? "may have gone in"
+      : p.state === "refused"
+        ? "nothing was typed"
+        : p.state === "stale"
+          ? "pane moved on"
+          : null;
+  const item: Item = {
     uid: `p${p.id}`,
     kind: "prompt",
     id: p.id,
     from: YOU,
     to: p.to_block,
     fromAddr: YOU,
-    toAddr: null,
+    toAddr: p.to ?? null,
     fromApp: null,
     toApp: p.to_app ?? null,
     fromMember: null,
@@ -154,10 +173,13 @@ export function fromPrompt(p: TrafficPrompt): Item {
     choice: null,
     replyTo: null,
     status: p.status,
-    why: null,
+    why,
     created: ms(p.created_at),
     updated: ms(p.sent_at ?? p.created_at),
   };
+  if (p.remote) item.remote = true;
+  if (p.worker) item.worker = p.worker;
+  return item;
 }
 
 /** What one answer changed in the items held. */
@@ -280,16 +302,29 @@ export function timing(it: Item, now: number): string {
 }
 
 /** A live agent as the graph needs it (a subset of `HubAgent`). */
-export type AgentLite = { block: string; app?: string | null; state?: string | null; rex_session?: string | null; pane?: string | null; docket?: string | null; msg?: string | null };
+export type AgentLite = {
+  block: string;
+  binding?: string | null;
+  worker?: string | null;
+  alias?: string | null;
+  remote?: boolean;
+  app?: string | null;
+  state?: string | null;
+  rex_session?: string | null;
+  pane?: string | null;
+  docket?: string | null;
+  msg?: string | null;
+};
 
 /** A node's name: the address its messages used (what agents call it), else its live pane's, else its block's tail. */
 export function nameOf(key: string, addr: string | undefined, agent: AgentLite | undefined): string {
   if (key === YOU) return "You";
   if (key === HUB) return "Wheelhouse";
   if (addr) return addr;
+  if (agent?.remote && agent.worker) return `${agent.worker}/${agent.alias || agent.docket || agent.app || "agent"}`;
   if (agent?.pane) return agent.rex_session ? `${agent.rex_session}/${agent.pane}` : agent.pane;
-  if (agent) return `${agent.app ?? "agent"} ${key.replace(/^block:/, "").slice(0, 8)}`;
-  return key.replace(/^block:/, "").slice(0, 8);
+  if (agent) return `${agent.app ?? "agent"} ${key.replace(/^(?:block:|binding:)/, "").slice(0, 8)}`;
+  return key.replace(/^(?:block:|binding:)/, "").slice(0, 8);
 }
 
 /** The addresses each node was called by, latest last: what to name panes the hub no longer sees. */

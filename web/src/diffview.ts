@@ -26,6 +26,9 @@ export type DiffView = {
   untracked_more: number;
   /** Every comment on the docket's diff, every version's (src/comments.rs). */
   comments?: DiffComment[];
+  /** Served from a remote Fleet v2 worker via `"interactive.v1"` `GitDiff` RPC. */
+  remote?: boolean;
+  worker?: string | null;
 };
 
 /** Where a comment is: a file's line or lines, on the new side (`additions`) or the old (`deletions`), between two commits (`to` none for the working tree, on `head`). */
@@ -132,14 +135,15 @@ export function countsLabel(added: number, removed: number): string {
 }
 
 /** Where the code was read from, for the line under the title. */
-export function sourceLabel(v: Pick<DiffView, "source" | "dir">): string {
+export function sourceLabel(v: Pick<DiffView, "source" | "dir" | "remote" | "worker">): string {
+  const onWorker = v.remote && v.worker ? ` on ${v.worker}` : "";
   switch (v.source) {
     case "worktree":
-      return `Worktree · ${v.dir ?? ""}`;
+      return `Worktree${onWorker} · ${v.dir ?? ""}`;
     case "folder":
-      return `Folder · ${v.dir ?? ""}`;
+      return `Folder${onWorker} · ${v.dir ?? ""}`;
     case "checkout":
-      return `The worktree is gone; read from ${v.dir ?? "the repo's checkout"}`;
+      return `The worktree is gone; read from ${v.dir ?? "the repo's checkout"}${onWorker}`;
     case "record":
       return "The checkout is gone; this is the patch the record kept with its checks";
   }

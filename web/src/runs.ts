@@ -176,6 +176,7 @@ export type RunState = {
   /** A live remote binding's status, waiting permission prompt, and observation (`control::live`). */
   live?: {
     state?: string | null;
+    state_since?: string | null;
     prompt?: { record: string; updated_at: string; kind?: string | null; words?: string | null; digest: string } | null;
     seen?: Observation | null;
   } | null;
@@ -318,6 +319,23 @@ export type WorkerView = {
   last_seen_at?: string | null;
   /** `GET /api/v1/workers/{worker}` only: its live attempts in full. */
   live?: AttemptState[];
+};
+
+/** A sandbox provider as served by `/api/v1/providers*` and the `provider:` feed subject. */
+export type ProviderView = {
+  provider: string;
+  label: string;
+  kind: string;
+  state: string;
+  enrollment?: number;
+  revision: number;
+  observation: Observation;
+  grant?: Grant | null;
+  pools: PoolView[];
+  link?: LinkView | null;
+  attempts: AttemptBrief[];
+  quarantine_reason?: string | null;
+  last_seen_at?: string | null;
 };
 
 /** One pool member on PoolView. */
@@ -825,22 +843,25 @@ class FeedError extends Error {
  * events). Also retains M2 readList/readRun compatibility when the feed
  * hasn't been started or isn't served by an older hub.
  */
-/** Default kinds subscribed on `/api/v1/snapshot` and `/api/v1/changes` (M4). */
-export const FEED_KINDS = "run,worker,pool,effect,lineage";
+/** Default kinds subscribed on `/api/v1/snapshot` and `/api/v1/changes` (S-141). */
+export const FEED_KINDS = "run,worker,provider,pool,effect,lineage";
 
 export class RunBook {
   private runs = new Map<string, Held>();
   private lists = new Map<string, { ids: string[]; more: boolean }>();
   private workersMap = new Map<string, WorkerView>();
+  private providersMap = new Map<string, ProviderView>();
   private poolsMap = new Map<string, PoolView>();
   private effectsMap = new Map<string, EffectView>();
   private lineagesMap = new Map<string, LineageView>();
   /** Highest change-feed seq seen per subject (including removals), for ordering. */
   private runSeqs = new Map<string, number>();
   private workerSeqs = new Map<string, number>();
+  private providerSeqs = new Map<string, number>();
   private poolSeqs = new Map<string, number>();
   private effectSeqs = new Map<string, number>();
   private lineageSeqs = new Map<string, number>();
+  private maxProviderSeq = 0;
   private maxPoolSeq = 0;
   private maxEffectSeq = 0;
   private maxLineageSeq = 0;
@@ -863,6 +884,7 @@ export class RunBook {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryToken = 0;
   private stopped = false;
+  private removedProviders = new Set<string>();
   private removedEffects = new Set<string>();
   private removedLineages = new Set<string>();
   /** Bumped on every change, so a view can tell it moved on. */
@@ -994,6 +1016,16 @@ export class RunBook {
     return this.workerSeqs.get(id) ?? 0;
   }
 
+  /** Highest change-feed sequence applied for a provider. */
+  providerSeq(id: string): number {
+    return this.providerSeqs.get(id) ?? 0;
+  }
+
+  /** Highest change-feed sequence applied for any provider. */
+  providersSeq(): number {
+    return this.maxProviderSeq;
+  }
+
   /** Highest change-feed sequence applied for any pool. */
   poolsSeq(): number {
     return this.maxPoolSeq;
@@ -1029,6 +1061,29 @@ export class RunBook {
   worker(id: string): WorkerView | undefined {
     if (this.resyncing) return undefined;
     return this.workersMap.get(id);
+  }
+
+  /** All providers currently held from the feed or direct reads, sorted by label (undefined while unsynced or resyncing). */
+  providers(): ProviderView[] | undefined {
+    if (this.resyncing) return undefined;
+    if (!this.feedActive && this.providersMap.size === 0) return undefined;
+    return [...this.providersMap.values()].sort((a, b) => a.label.localeCompare(b.label) || a.provider.localeCompare(b.provider));
+  }
+
+  /** One provider from the book. */
+  provider(id: string): ProviderView | undefined {
+    if (this.resyncing) return undefined;
+    return this.providersMap.get(id);
+  }
+
+  /** Store a provider from a direct read or command response without clobbering a newer revision or resurrecting a removal. */
+  putProvider(provider: ProviderView) {
+    if (this.removedProviders.has(provider.provider)) return;
+    const had = this.providersMap.get(provider.provider);
+    if (had && had.revision > provider.revision) return;
+    if (this.feedActive && this.providerSeqs.has(provider.provider) && had && had.revision === provider.revision) return;
+    this.providersMap.set(provider.provider, provider);
+    this.changed();
   }
 
   /** All pools currently held from the feed, sorted by name (undefined while unsynced or resyncing). */
@@ -1187,6 +1242,24 @@ export class RunBook {
         }
         return false;
       }
+      case "provider": {
+        const id = typeof ch.subject.provider === "string" ? ch.subject.provider : "";
+        if (!id) return false;
+        const prev = this.providerSeqs.get(id) ?? -1;
+        if (ch.seq <= prev) return false;
+        this.providerSeqs.set(id, ch.seq);
+        if (ch.seq > this.maxProviderSeq) this.maxProviderSeq = ch.seq;
+        if (ch.op === "remove") {
+          this.removedProviders.add(id);
+          return this.providersMap.delete(id);
+        }
+        if (ch.op === "upsert" && ch.object && typeof ch.object === "object") {
+          this.removedProviders.delete(id);
+          this.providersMap.set(id, ch.object as ProviderView);
+          return true;
+        }
+        return false;
+      }
       case "pool": {
         const name = typeof ch.subject.pool === "string" ? ch.subject.pool : "";
         if (!name) return false;
@@ -1238,7 +1311,7 @@ export class RunBook {
         return false;
       }
       default:
-        // docket hints, provider, or future kinds: ignored safely.
+        // docket hints or future kinds: ignored safely.
         return false;
     }
   }
@@ -1251,16 +1324,20 @@ export class RunBook {
     this.runs.clear();
     this.lists.clear();
     this.workersMap.clear();
+    this.providersMap.clear();
     this.poolsMap.clear();
     this.effectsMap.clear();
     this.lineagesMap.clear();
     this.runSeqs.clear();
     this.workerSeqs.clear();
+    this.providerSeqs.clear();
     this.poolSeqs.clear();
     this.effectSeqs.clear();
     this.lineageSeqs.clear();
+    this.removedProviders.clear();
     this.removedEffects.clear();
     this.removedLineages.clear();
+    this.maxProviderSeq = 0;
     this.maxPoolSeq = 0;
     this.maxEffectSeq = 0;
     this.maxLineageSeq = 0;
@@ -1308,16 +1385,20 @@ export class RunBook {
       if (expired) continue;
       this.runs.clear();
       this.workersMap.clear();
+      this.providersMap.clear();
       this.poolsMap.clear();
       this.effectsMap.clear();
       this.lineagesMap.clear();
       this.runSeqs.clear();
       this.workerSeqs.clear();
+      this.providerSeqs.clear();
       this.poolSeqs.clear();
       this.effectSeqs.clear();
       this.lineageSeqs.clear();
+      this.removedProviders.clear();
       this.removedEffects.clear();
       this.removedLineages.clear();
+      this.maxProviderSeq = 0;
       this.maxPoolSeq = 0;
       this.maxEffectSeq = 0;
       this.maxLineageSeq = 0;
@@ -1459,6 +1540,46 @@ export class RunBook {
       if (l && !l.ids.includes(run.run)) l.ids.push(run.run);
       this.changed();
     });
+  }
+
+  /** Read all providers (`GET /api/v1/providers`), without clobbering feed-owned providers. */
+  readProviders(): Promise<ProviderView[]> {
+    let out: ProviderView[] = [];
+    return this.once("providers:list", async () => {
+      const g = await this.f("/api/v1/providers");
+      if (g.status === 404) return;
+      if (g.status !== 200) throw new Error(errorOf(g).message);
+      const body = g.body as { providers?: ProviderView[] };
+      let dirty = false;
+      for (const p of body.providers ?? []) {
+        out.push(p);
+        if (this.removedProviders.has(p.provider)) continue;
+        if (this.feedActive && this.providerSeqs.has(p.provider)) continue;
+        const had = this.providersMap.get(p.provider);
+        if (!had || had.revision < p.revision) {
+          this.providersMap.set(p.provider, p);
+          dirty = true;
+        }
+      }
+      if (dirty) this.changed();
+    }).then(() => out);
+  }
+
+  /** Read one provider (`GET /api/v1/providers/{id}`). */
+  async readProvider(id: string): Promise<ProviderView> {
+    const seqBefore = this.providerSeqs.get(id) ?? -1;
+    const g = await this.f(`/api/v1/providers/${encodeURIComponent(id)}`);
+    if (g.status !== 200) throw new Error(errorOf(g).message);
+    const view = g.body as ProviderView;
+    const seqAfter = this.providerSeqs.get(id) ?? -1;
+    if (seqAfter === seqBefore && !this.removedProviders.has(id)) {
+      const had = this.providersMap.get(id);
+      if (!had || had.revision < view.revision || (!this.feedActive && had.revision === view.revision)) {
+        this.providersMap.set(id, view);
+        this.changed();
+      }
+    }
+    return view;
   }
 
   /** Read all pages of effects (`GET /api/v1/effects`) following `next` cursors, without clobbering feed-owned effects. */

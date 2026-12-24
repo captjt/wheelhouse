@@ -2,7 +2,7 @@
 // shortcuts, and the canonical "needs you" count (F1.1, F1.2, F3.4, F3.7).
 // Pure TypeScript (no React/JSX) so `npm test` runs it directly in Node.
 
-import { liveAgents, type Docket, type HubState, type Msg, type ReviewPr } from "./api.ts";
+import { liveAgents, type Ask, type Attention, type Docket, type HubState, type Msg, type ReviewPr } from "./api.ts";
 import { fleetMessageKey, fleetReviewKey, type FleetItems } from "./fleet.ts";
 
 /** Launch / default route for empty hash or `/`. */
@@ -27,7 +27,8 @@ export function isNavActive(path: string, here: string): boolean {
     here === path.slice(1) ||
     (path === DEFAULT_ROUTE && here === "") ||
     (path === "/settings" && here.startsWith("settings/")) ||
-    (path === "/memory" && here.startsWith("memory/"))
+    (path === "/memory" && here.startsWith("memory/")) ||
+    (path === "/effects" && here.startsWith("effects/"))
   );
 }
 
@@ -40,6 +41,7 @@ export type SidebarViewId =
   | "done"
   | "agents"
   | "traffic"
+  | "effects"
   | "team"
   | "memory"
   | "recap"
@@ -73,6 +75,7 @@ export const SIDEBAR_VIEWS: readonly SidebarView[] = [
   { id: "done", label: "Done", path: "/view/done", goKey: "x", cmdKey: "⌘6", inMainNav: true },
   { id: "agents", label: "Agents", path: "/agents", goKey: "n", cmdKey: "⌘7", inMainNav: true },
   { id: "traffic", label: "Traffic", path: "/traffic", goKey: "f", inMainNav: true },
+  { id: "effects", label: "Effects", path: "/effects", goKey: "e", inMainNav: true },
   { id: "team", label: "Team", path: "/team", goKey: "t", inMainNav: true, teamOnly: true },
   { id: "memory", label: "Memory", path: "/memory", goKey: "m", cmdKey: "⌘8", inMainNav: true },
   { id: "recap", label: "Recap", path: "/recap", goKey: "p", cmdKey: "⌘9", inMainNav: true },
@@ -109,9 +112,9 @@ export const KEYMAP_ENTRIES: readonly KeymapEntry[] = [
   { scope: "Global", key: "c", binding: "c", action: "New docket" },
   {
     scope: "Global",
-    key: "g then i r b a d x n f t m p s",
+    key: "g then i r b a d x n f e t m p s",
     binding: "g",
-    action: "Go to view (Inbox, Reviews, Builds, Active, All, Done, Agents, Traffic, Team, Memory, Recap, Settings)",
+    action: "Go to view (Inbox, Reviews, Builds, Active, All, Done, Agents, Traffic, Effects, Team, Memory, Recap, Settings)",
   },
 
   // Inbox
@@ -180,6 +183,11 @@ export function readSnoozed(now = Date.now()): Record<string, number> {
   }
 }
 
+/** Stable Inbox key for a remote Fleet v2 prompt (shared across `Inbox`, `keymap`, and snooze). */
+export function remotePromptKey(id: { binding?: string | null; run?: string | null; docket?: string | null }): string {
+  return `rp:${id.binding || id.run || id.docket || "unknown"}`;
+}
+
 /**
  * Pure mirror of `inboxItems` keys & kinds so `needsYouCount` and `hasUrgent`
  * can run in both browser and Node unit tests with exact Inbox parity.
@@ -189,8 +197,11 @@ export function inboxEntries(
   messages: readonly Msg[] = [],
   prs: readonly ReviewPr[] = [],
   fleet?: FleetItems | null,
+  attention: readonly Attention[] = [],
+  asks: readonly Ask[] = [],
 ): NeedsYouEntry[] {
   const items: NeedsYouEntry[] = [];
+  const seenRemote = new Set<string>();
   for (const p of prs) {
     if (!p.attention) continue;
     items.push({ key: `rv:${p.full_key}`, kind: "review" });
@@ -200,6 +211,19 @@ export function inboxEntries(
     items.push({ key: `m${m.id}`, kind: "message" });
   }
   for (const m of fleet?.messages ?? []) items.push({ key: fleetMessageKey(m), kind: "message" });
+  for (const a of attention) {
+    if (a.kind !== "prompt") continue;
+    const key = remotePromptKey(a);
+    seenRemote.add(key);
+    items.push({ key, kind: "blocked" });
+  }
+  for (const ask of asks) {
+    if (!ask.remote || ask.what !== "blocked") continue;
+    const key = remotePromptKey(ask);
+    if (seenRemote.has(key)) continue;
+    seenRemote.add(key);
+    items.push({ key, kind: "blocked" });
+  }
   for (const d of dockets) {
     const s = d.live?.state;
     const open = d.status === "todo" || d.status === "in_progress";
@@ -222,10 +246,15 @@ export function inboxEntries(
   return items;
 }
 
-export type NeedsYouState = (Pick<HubState, "dockets" | "messages" | "review"> & Partial<Pick<HubState, "fleet_items" | "attention">>) | null | undefined;
+export type NeedsYouState = (Pick<HubState, "dockets" | "messages" | "review"> & Partial<Pick<HubState, "fleet_items" | "attention" | "asks">>) | null | undefined;
 
 /** Agents on other Macs waiting on a permission prompt (kind `prompt` attention items): asks, like a local agent's. */
-export const remotePrompts = (state: NeedsYouState): number => (state?.attention ?? []).filter((a) => a.kind === "prompt").length;
+export const remotePrompts = (state: NeedsYouState): number => {
+  const seen = new Set<string>();
+  for (const a of state?.attention ?? []) if (a.kind === "prompt") seen.add(remotePromptKey(a));
+  for (const ask of state?.asks ?? []) if (ask.remote && ask.what === "blocked") seen.add(remotePromptKey(ask));
+  return seen.size;
+};
 
 /** Visible (non-snoozed) Inbox entries for the given hub state. */
 export function visibleNeedsYou(
@@ -235,7 +264,7 @@ export function visibleNeedsYou(
 ): NeedsYouEntry[] {
   if (!state) return [];
   const map = snoozed ?? readSnoozed(now);
-  const all = inboxEntries(state.dockets ?? [], state.messages ?? [], state.review?.prs ?? [], state.fleet_items);
+  const all = inboxEntries(state.dockets ?? [], state.messages ?? [], state.review?.prs ?? [], state.fleet_items, state.attention ?? [], state.asks ?? []);
   return all.filter((it) => !((map[it.key] ?? 0) > now));
 }
 
@@ -246,14 +275,15 @@ export function visibleNeedsYou(
  * and Phone Inbox tab badge.
  *
  * Counts every visible (non-snoozed) item waiting on your answer now
- * (`blocked`, `message`, `review`); failures are counted separately via `failedCount`.
+ * (`blocked`, `message`, `review`, including Fleet v2 remote prompts);
+ * failures are counted separately via `failedCount`.
  */
 export function needsYouCount(
   state: NeedsYouState,
   now = Date.now(),
   snoozed?: Record<string, number>,
 ): number {
-  return visibleNeedsYou(state, now, snoozed).filter((it) => isAnswerableKind(it.kind)).length + remotePrompts(state);
+  return visibleNeedsYou(state, now, snoozed).filter((it) => isAnswerableKind(it.kind)).length;
 }
 
 /** Visible (non-snoozed) failure count shown beside the waiting-on-you count. */
@@ -274,5 +304,5 @@ export function hasUrgent(
   now = Date.now(),
   snoozed?: Record<string, number>,
 ): boolean {
-  return remotePrompts(state) > 0 || visibleNeedsYou(state, now, snoozed).some((it) => isAnswerableKind(it.kind) || it.kind === "error");
+  return visibleNeedsYou(state, now, snoozed).some((it) => isAnswerableKind(it.kind) || it.kind === "error");
 }

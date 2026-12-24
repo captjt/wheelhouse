@@ -288,6 +288,11 @@ function Changes({ id, embedded }: { id: string; embedded?: boolean }) {
         )}
         <span className="view-title ch-title" title={title}>
           Changes
+          {view?.remote && view.worker && (
+            <span className="node-chip" title={`Live diff from worker ${view.worker}`}>
+              on {view.worker}
+            </span>
+          )}
           {view && (
             <span className="ch-counts">
               <span className="ch-add">+{view.added}</span> <span className="ch-del">−{view.removed}</span>
