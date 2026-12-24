@@ -7,11 +7,16 @@ protocol RunFeedTransport: Sendable {
     func get(_ path: String, longPoll: Bool) async throws -> HubClient.RawResponse
     func post(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse
     func put(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse
+    func patch(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse
     func delete(_ path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> HubClient.RawResponse
 }
 
 extension RunFeedTransport {
     func put(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        HubClient.RawResponse(status: 501, data: Data(), etag: nil)
+    }
+
+    func patch(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
         HubClient.RawResponse(status: 501, data: Data(), etag: nil)
     }
 
@@ -31,6 +36,10 @@ extension HubClient: RunFeedTransport {
 
     func put(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
         try await rawPut(path, body, timeout: timeout)
+    }
+
+    func patch(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        try await rawPatch(path, body, timeout: timeout)
     }
 
     func delete(_ path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> HubClient.RawResponse {
@@ -1047,6 +1056,9 @@ final class RunBook {
                     merged.observation = w.observation
                     merged.capacity = w.capacity
                     merged.link = w.link
+                    merged.config = w.config
+                    merged.configReport = w.configReport
+                    merged.capabilities = w.capabilities
                     if let seen = w.lastSeenAt, existing.lastSeenAt == nil || seen > existing.lastSeenAt! {
                         merged.lastSeenAt = seen
                     }
@@ -1674,6 +1686,125 @@ final class RunBook {
             {
                 mergeRun(accepted.run, fromCommand: true)
                 return .success(accepted.run)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    // MARK: - Centralized worker configuration & local worker enrollment
+
+    /// Read a worker's full desired/local/effective/locked config (`GET /api/v1/workers/{worker}/config`).
+    func fetchWorkerConfig(_ id: String) async -> Result<WorkerConfigView, FeedSyncError> {
+        let path = "/api/v1/workers/\(Self.pathEncode(id))/config"
+        do {
+            let res = try await transport.get(path, longPoll: false)
+            if (200 ..< 300).contains(res.status),
+               let view = try? await Self.decodeOffMain(WorkerConfigView.self, from: res.data)
+            {
+                return .success(view)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    /// Update a worker's control-plane config overrides (`PATCH /api/v1/workers/{worker}/config`)
+    /// with CAS `expected_revision` and optional `command_id`; automatically reloads on `409 stale_revision`.
+    func patchWorkerConfig(
+        worker id: String,
+        expectedRevision: UInt64,
+        patch: [String: Any],
+        commandId: String? = nil
+    ) async -> WorkerConfigOutcome {
+        let path = "/api/v1/workers/\(Self.pathEncode(id))/config"
+        var body: [String: Any] = [
+            "expected_revision": expectedRevision,
+            "patch": patch,
+        ]
+        if let commandId, !commandId.isEmpty {
+            body["command_id"] = commandId
+        }
+        let res: HubClient.RawResponse
+        do {
+            res = try await transport.patch(path, body: body, timeout: Self.commandTimeoutSeconds)
+        } catch {
+            let ns = error as NSError
+            let why = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut)
+                ? "The hub didn't answer in \(Int(Self.commandTimeoutSeconds)) s"
+                : Self.errorMessage(error)
+            return .unknown(message: "\(why). It may have gone through: reload and check the configuration.")
+        }
+        if (200 ..< 300).contains(res.status),
+           let updated = try? JSONDecoder().decode(WorkerConfigView.self, from: res.data)
+        {
+            return .done(updated)
+        }
+        let err = Self.decodeApiError(res)
+        if err.code != "stale_revision" {
+            return .refused(code: err.code, message: err.message)
+        }
+        if case let .success(fresh) = await fetchWorkerConfig(id) {
+            return .stale(message: err.message, view: fresh)
+        }
+        return .stale(message: err.message, view: nil)
+    }
+
+    /// Read this Mac's local worker status (`GET /api/v1/worker/status`).
+    func fetchLocalWorkerStatus() async -> Result<LocalWorkerStatus, FeedSyncError> {
+        do {
+            let res = try await transport.get("/api/v1/worker/status", longPoll: false)
+            if (200 ..< 300).contains(res.status),
+               let status = try? await Self.decodeOffMain(LocalWorkerStatus.self, from: res.data)
+            {
+                return .success(status)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    /// Enroll this Mac's local worker with a control plane (`POST /api/v1/worker/enroll`).
+    func enrollThisWorker(server: String, code: String, name: String? = nil) async -> Result<EnrollWorkerResponse, FeedSyncError> {
+        var body: [String: Any] = [
+            "server": server.trimmingCharacters(in: .whitespacesAndNewlines),
+            "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            body["name"] = name
+        }
+        do {
+            let res = try await transport.post("/api/v1/worker/enroll", body: body, timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status),
+               let enrolled = try? JSONDecoder().decode(EnrollWorkerResponse.self, from: res.data)
+            {
+                return .success(enrolled)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    /// Leave a remote control plane from this Mac's local worker (`POST /api/v1/worker/leave`).
+    func leaveControlPlane(control: String? = nil, newKey: Bool = false) async -> Result<LeaveWorkerResponse, FeedSyncError> {
+        var body: [String: Any] = ["new_key": newKey]
+        if let control = control?.trimmingCharacters(in: .whitespacesAndNewlines), !control.isEmpty {
+            body["control"] = control
+        }
+        do {
+            let res = try await transport.post("/api/v1/worker/leave", body: body, timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status),
+               let left = try? JSONDecoder().decode(LeaveWorkerResponse.self, from: res.data)
+            {
+                return .success(left)
             }
             let err = Self.decodeApiError(res)
             return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))

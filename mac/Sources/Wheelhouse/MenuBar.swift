@@ -446,6 +446,11 @@ private struct HubSettings: View {
                     Button("Verify Every Record") { store.verifyAll() }
                 }
             }
+            if isLocal {
+                WorkerEnrollmentSection(
+                    onConnectControlPlane: envOverride == nil ? { url in applyAddress(url) } : nil
+                )
+            }
             SetupHubSections()
         }
         .formStyle(.grouped)

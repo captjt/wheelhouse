@@ -183,6 +183,10 @@ final class HubClient: @unchecked Sendable {
         try await rawWrite(method: "PUT", path: path, body: body, timeout: timeout)
     }
 
+    func rawPatch(_ path: String, _ body: [String: Any], timeout: TimeInterval = 30) async throws -> RawResponse {
+        try await rawWrite(method: "PATCH", path: path, body: body, timeout: timeout)
+    }
+
     func rawDelete(_ path: String, _ body: [String: Any]? = nil, timeout: TimeInterval = 30) async throws -> RawResponse {
         try await rawWrite(method: "DELETE", path: path, body: body, timeout: timeout)
     }
