@@ -130,8 +130,9 @@ impl Worker {
         let stopped = if self.is_remote(control) { self.remote_stopped(control) } else { self.mem(|m| m.draining || m.revoked) };
         // A full outbox takes no new work; control and terminal events go on.
         let full = self.outbox_full(control);
+        let eff_slots = self.effective_slots();
         // Read before the journal's lock: the mirror is the hub's.
-        let unmanaged = if self.settings.slots == u32::MAX { 0 } else { self.unmanaged_agents(&self.observe.panes())? };
+        let unmanaged = if eff_slots == u32::MAX { 0 } else { self.unmanaged_agents(&self.observe.panes())? };
         let stream = Stream::Attempt { attempt: o.attempt };
         // The key the reservation keeps is checked against the workspace
         // offered, so what the key says is the spec's.
@@ -160,7 +161,7 @@ impl Worker {
             if let Some(reason) = by_grant {
                 return decline(reason, false);
             }
-            if t.slots_held()? + u64::from(unmanaged) + u64::from(o.resources.slots) > u64::from(self.settings.slots) {
+            if t.slots_held()? + u64::from(unmanaged) + u64::from(o.resources.slots) > u64::from(eff_slots) {
                 return decline(ReasonCode::NoCapacity, false);
             }
             let r = Reservation {
@@ -230,6 +231,9 @@ impl Worker {
             }
             match space {
                 Some(WorkspaceSpec::Folder { path }) if std::path::Path::new(&path).is_dir() => {
+                    if let Err(why) = self.folder_allowed(std::path::Path::new(&path)) {
+                        return failed(ReasonCode::PrepareFailed, true, why);
+                    }
                     if let Err(r) = super::workspace::validate_inputs(&p.inputs) {
                         return failed(r.reason, r.permanent, r.detail);
                     }

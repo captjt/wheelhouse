@@ -640,6 +640,7 @@ impl SimProvider {
                 commands_acked: self.cmd_acked,
                 written: if self.principal_seq > 0 { vec![wire::StreamCursor { stream: Stream::Principal, seq: self.principal_seq }] } else { vec![] },
             },
+            config_report: None,
         };
         let (status, bytes) = self.post_provider_signed("/worker/v1/register", serde_json::to_vec(&reg)?).await?;
         if status == StatusCode::UNAUTHORIZED {
@@ -665,7 +666,16 @@ impl SimProvider {
             let _ = self.register().await;
         }
         let Some(header) = self.header.clone() else { return Ok(None) };
-        let req = ExchangeRequest { header, ack_commands: self.cmd_acked, events: self.pending_events.clone(), inventory: None, wait_ms: 0, rpc_replies: vec![] };
+        let req = ExchangeRequest {
+            header,
+            ack_commands: self.cmd_acked,
+            events: self.pending_events.clone(),
+            inventory: None,
+            wait_ms: 0,
+            rpc_replies: vec![],
+            config_report: None,
+            capabilities: None,
+        };
         let (status, bytes) = self.post_provider_signed("/worker/v1/exchange", serde_json::to_vec(&req)?).await?;
         if status == StatusCode::UNAUTHORIZED {
             self.header = None;
@@ -927,6 +937,7 @@ impl SimProvider {
                     pools: vec![],
                     inventory: sbx.inventory(&instance),
                     cursors: Cursors { commands_acked: sbx.cmd_acked, written: vec![] },
+                    config_report: None,
                 }
             };
             let (status, bytes) = post_raw(self.shared.clone(), "/worker/v1/register", auth_hdr.clone(), serde_json::to_vec(&reg)?).await?;
@@ -945,7 +956,16 @@ impl SimProvider {
             let sbx = self.sandboxes.get_mut(name).unwrap();
             let Some(header) = sbx.header.clone() else { return Ok(()) };
             let inv = if !sbx.attempts.is_empty() { Some(sbx.inventory(&instance)) } else { None };
-            ExchangeRequest { header, ack_commands: sbx.cmd_acked, events: sbx.pending_events.clone(), inventory: inv, wait_ms: 0, rpc_replies: vec![] }
+            ExchangeRequest {
+                header,
+                ack_commands: sbx.cmd_acked,
+                events: sbx.pending_events.clone(),
+                inventory: inv,
+                wait_ms: 0,
+                rpc_replies: vec![],
+                config_report: None,
+                capabilities: None,
+            }
         };
         let (status, bytes) = post_raw(self.shared.clone(), "/worker/v1/exchange", auth_hdr.clone(), serde_json::to_vec(&req)?).await?;
         self.sandboxes.get_mut(name).unwrap().last_status = Some(status);
@@ -1317,6 +1337,8 @@ mod tests {
             inventory: None,
             wait_ms: 0,
             rpc_replies: vec![],
+            config_report: None,
+            capabilities: None,
         })
         .unwrap();
 
@@ -2215,6 +2237,7 @@ mod tests {
                     subagents: vec![],
                 },
                 cursors: Cursors { commands_acked: 0, written: vec![] },
+                config_report: None,
             };
             let (st, _) =
                 post_raw(world.shared.clone(), "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred}"))], serde_json::to_vec(&reg).unwrap()).await.unwrap();
@@ -2605,6 +2628,7 @@ mod tests {
                 subagents: vec![],
             },
             cursors: Cursors { commands_acked: 99, written: vec![] },
+            config_report: None,
         };
         let (st, body) =
             post_raw(world.shared.clone(), "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred_old}"))], serde_json::to_vec(&stale_reg).unwrap())
@@ -2798,7 +2822,17 @@ mod tests {
                 connection: 1,
                 boot,
             };
-            let ex_body = serde_json::to_vec(&ExchangeRequest { header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] }).unwrap();
+            let ex_body = serde_json::to_vec(&ExchangeRequest {
+                header,
+                ack_commands: 0,
+                events: vec![],
+                inventory: None,
+                wait_ms: 0,
+                rpc_replies: vec![],
+                config_report: None,
+                capabilities: None,
+            })
+            .unwrap();
             let (st_ex, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", auth.clone(), ex_body).await.unwrap();
             assert_eq!(st_ex, StatusCode::UNAUTHORIZED);
 
@@ -2822,6 +2856,7 @@ mod tests {
                     subagents: vec![],
                 },
                 cursors: Cursors { commands_acked: 0, written: vec![] },
+                config_report: None,
             };
             let (st_reg, _) = post_raw(world.shared.clone(), "/worker/v1/register", auth, serde_json::to_vec(&reg).unwrap()).await.unwrap();
             assert_eq!(st_reg, StatusCode::UNAUTHORIZED);
@@ -2888,6 +2923,7 @@ mod tests {
                 subagents: vec![],
             },
             cursors: Cursors { commands_acked: 0, written: vec![] },
+            config_report: None,
         };
         let auth_old = vec![("authorization".to_string(), format!("Bearer {old_cred}"))];
         let (st_reg, body_reg) = post_raw(world.shared.clone(), "/worker/v1/register", auth_old.clone(), serde_json::to_vec(&stale_reg).unwrap()).await.unwrap();
@@ -2898,7 +2934,17 @@ mod tests {
 
         // Stale credential also refused final 401 not_enrolled on exchange and blobs.
         let new_header = world.providers[pidx].sandboxes[&name].header.clone().unwrap();
-        let ex_body = serde_json::to_vec(&ExchangeRequest { header: new_header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] }).unwrap();
+        let ex_body = serde_json::to_vec(&ExchangeRequest {
+            header: new_header,
+            ack_commands: 0,
+            events: vec![],
+            inventory: None,
+            wait_ms: 0,
+            rpc_replies: vec![],
+            config_report: None,
+            capabilities: None,
+        })
+        .unwrap();
         let (st_ex, body_ex) = post_raw(world.shared.clone(), "/worker/v1/exchange", auth_old.clone(), ex_body).await.unwrap();
         let v_ex: serde_json::Value = serde_json::from_slice(&body_ex).unwrap_or_default();
         assert_eq!(st_ex, StatusCode::UNAUTHORIZED, "stale rk on exchange must be 401");
@@ -3118,6 +3164,7 @@ mod tests {
             pools: vec![],
             inventory: world.providers[pidx].sandboxes.get_mut(&name).unwrap().inventory(&format!("sbx-yard-{name}")),
             cursors: Cursors { commands_acked: 0, written: vec![] },
+            config_report: None,
         };
         let (st_race, body_race) =
             post_raw(world.shared.clone(), "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred_k2}"))], serde_json::to_vec(&reg_k2).unwrap()).await.unwrap();
@@ -3153,6 +3200,7 @@ mod tests {
                 subagents: vec![],
             },
             cursors: Cursors { commands_acked: 0, written: vec![] },
+            config_report: None,
         };
         let (st_old, body_old) =
             post_raw(world.shared.clone(), "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred_k1}"))], serde_json::to_vec(&reg_k1).unwrap()).await.unwrap();
@@ -3210,6 +3258,7 @@ mod tests {
                 subagents: vec![],
             },
             cursors: Cursors { commands_acked: 0, written: vec![] },
+            config_report: None,
         };
         let (st, body) =
             post_raw(world.shared.clone(), "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred}"))], serde_json::to_vec(&reg).unwrap()).await.unwrap();

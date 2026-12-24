@@ -53,6 +53,7 @@ impl Sim {
             pools: vec![],
             inventory: inventory(1, None, instance),
             cursors: wire::Cursors { commands_acked: 0, written: vec![] },
+            config_report: None,
         };
         let body = serde_json::to_vec(&r).unwrap();
         loop {
@@ -115,9 +116,17 @@ async fn pass(n: usize, quiet: usize, slow_inventory: bool, offsets: bool) -> Re
             let w = s.register(&format!("host-sim-{i}")).await.unwrap_or_else(|e| panic!("sim-{i}: {e:?}"));
             let mut acked = 0u64;
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                let body =
-                    serde_json::to_vec(&ExchangeRequest { header: w.header.clone(), ack_commands: acked, events: vec![], inventory: None, wait_ms: 2_000, rpc_replies: vec![] })
-                        .unwrap();
+                let body = serde_json::to_vec(&ExchangeRequest {
+                    header: w.header.clone(),
+                    ack_commands: acked,
+                    events: vec![],
+                    inventory: None,
+                    wait_ms: 2_000,
+                    rpc_replies: vec![],
+                    config_report: None,
+                    capabilities: None,
+                })
+                .unwrap();
                 let (status, bytes) = s.post("/worker/v1/exchange", body).await;
                 if status != 200 {
                     retried.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -245,6 +254,7 @@ async fn register_auto_worker(s: &Sim, instance: &str, slots: u32) -> Welcome {
         pools: vec![],
         inventory: inv,
         cursors: wire::Cursors { commands_acked: 0, written: vec![] },
+        config_report: None,
     };
     let body = serde_json::to_vec(&r).unwrap();
     let (status, bytes) = s.post("/worker/v1/register", body).await;
@@ -311,7 +321,17 @@ async fn v18_withdraws_offer_when_worker_goes_dark_mid_long_poll() {
     let w_dark = register_auto_worker(&dark, "host-dark", 4).await;
 
     // One short healthy poll before going dark.
-    let body = serde_json::to_vec(&ExchangeRequest { header: w_dark.header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 100, rpc_replies: vec![] }).unwrap();
+    let body = serde_json::to_vec(&ExchangeRequest {
+        header: w_dark.header.clone(),
+        ack_commands: 0,
+        events: vec![],
+        inventory: None,
+        wait_ms: 100,
+        rpc_replies: vec![],
+        config_report: None,
+        capabilities: None,
+    })
+    .unwrap();
     let (st, _) = dark.post("/worker/v1/exchange", body).await;
     assert_eq!(st, 200);
 
@@ -320,7 +340,17 @@ async fn v18_withdraws_offer_when_worker_goes_dark_mid_long_poll() {
     let dark_bg = dark.clone();
     let hdr_dark = w_dark.header.clone();
     let held = tokio::spawn(async move {
-        let body = serde_json::to_vec(&ExchangeRequest { header: hdr_dark, ack_commands: 0, events: vec![], inventory: None, wait_ms: 10_000, rpc_replies: vec![] }).unwrap();
+        let body = serde_json::to_vec(&ExchangeRequest {
+            header: hdr_dark,
+            ack_commands: 0,
+            events: vec![],
+            inventory: None,
+            wait_ms: 10_000,
+            rpc_replies: vec![],
+            config_report: None,
+            capabilities: None,
+        })
+        .unwrap();
         let (st, bytes) = dark_bg.post("/worker/v1/exchange", body).await;
         assert_eq!(st, 200);
         let r: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
@@ -414,9 +444,17 @@ async fn v18_never_fires_on_healthy_long_polling_workers() {
             let w = register_auto_worker(&s, &format!("host-lp-{i}"), 16).await;
             let mut acked = 0u64;
             loop {
-                let body =
-                    serde_json::to_vec(&ExchangeRequest { header: w.header.clone(), ack_commands: acked, events: vec![], inventory: None, wait_ms: 10_000, rpc_replies: vec![] })
-                        .unwrap();
+                let body = serde_json::to_vec(&ExchangeRequest {
+                    header: w.header.clone(),
+                    ack_commands: acked,
+                    events: vec![],
+                    inventory: None,
+                    wait_ms: 10_000,
+                    rpc_replies: vec![],
+                    config_report: None,
+                    capabilities: None,
+                })
+                .unwrap();
                 let (status, bytes) = s.post("/worker/v1/exchange", body).await;
                 if status != 200 {
                     tokio::time::sleep(Duration::from_millis(100)).await;

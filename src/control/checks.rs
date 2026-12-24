@@ -743,6 +743,7 @@ mod tests {
                         },
                         features: feats,
                         grant: None,
+                        config: None,
                         tuning: Default::default(),
                         acks: vec![],
                         resume: vec![],

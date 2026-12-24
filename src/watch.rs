@@ -92,6 +92,7 @@ pub struct State {
     reported_broken: Option<Option<FileStamp>>,
     /// Last non-NotFound read error on `settings.json` (logged/sent once per transition).
     reported_read_err: Option<String>,
+    worker_json: Option<FileStamp>,
     review_lua: Option<FileStamp>,
     build_lua: Option<FileStamp>,
     broken_review_lua: Option<String>,
@@ -112,6 +113,7 @@ impl State {
         self.pending_broken = None;
         self.reported_broken = None;
         self.reported_read_err = None;
+        self.worker_json = stamp(&crate::worker::config::worker_config_path());
         self.review_lua = stamp(&crate::review::config::path());
         self.build_lua = stamp(&crate::build::config::path());
         self.broken_review_lua = None;
@@ -338,11 +340,24 @@ pub fn poll_once(shared: &Shared) -> Vec<String> {
         }
     }
 
+    // 2b. worker.json (hot-reloads local worker config without restart)
+    let mut worker_config_changed = changed.iter().any(|k| k == "file:settings.json" || k.starts_with("execution.") || k.starts_with("power."));
+    let wp = crate::worker::config::worker_config_path();
+    let cur_worker = stamp(&wp);
+    if cur_worker != st.worker_json {
+        st.worker_json = cur_worker;
+        worker_config_changed = true;
+    }
+
     // 3. guides/ and briefs/{build,review}/
     let d: PathBuf = dir();
     diff_dir(&d.join("guides"), "doc:guide/", &mut st.guides, &mut changed);
     diff_dir(&d.join("briefs/build"), "doc:build/brief/", &mut st.briefs_build, &mut changed);
     diff_dir(&d.join("briefs/review"), "doc:review/brief/", &mut st.briefs_review, &mut changed);
+
+    if worker_config_changed && let Some(w) = crate::worker::installed() {
+        w.reload_local_config();
+    }
 
     if !changed.is_empty() {
         // Lock order: `settings_lock` is already held; take `Core` briefly (< 1 ms).

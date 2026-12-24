@@ -16,7 +16,7 @@ use super::input::{Answer, Delivery, DeliveryDisposition, InputReadiness};
 use super::journal::{JournalLaunch, JournalReservation};
 use super::spec::{AgentProfile, Resources, ResultSpec, RoleSpec, WorkspaceSpec};
 use super::state::WakePolicy;
-use super::worker::{Affinity, Capabilities, Grant};
+use super::worker::{Affinity, Capabilities, Grant, WorkerConfig, WorkerConfigReport};
 use super::workspace::{CodeSource, ReturnBundle, WorkspaceKey};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
@@ -32,6 +32,11 @@ pub const TELEMETRY_FEATURE: &str = "telemetry.v1";
 /// question picker read/pick, pane focus, owner folder browse, live git diff)
 /// and mid-turn steering deliveries.
 pub const INTERACTIVE_FEATURE: &str = "interactive.v1";
+
+/// Optional minor-1 feature for live control-plane-managed worker configuration
+/// (`Welcome.config`, `ExchangeResponse.config`, `Register.config_report`,
+/// `ExchangeRequest.config_report`, and live `ExchangeRequest.capabilities`).
+pub const CONFIG_FEATURE: &str = "config.v1";
 
 /// Maximum usage rows carried in a single `UsageReported` telemetry event.
 pub const MAX_USAGE_ROWS: usize = 256;
@@ -96,6 +101,9 @@ pub struct Register {
     pub pools: Vec<PoolOffer>,
     pub inventory: Inventory, // always a full snapshot here
     pub cursors: Cursors,
+    /// Worker local/effective config and runtime telemetry report (`config.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_report: Option<WorkerConfigReport>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,6 +132,9 @@ pub struct Welcome {
     pub features: BTreeSet<String>, // the negotiated intersection
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Grant>,
+    /// Control-plane managed worker configuration (`config.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<WorkerConfig>,
     pub tuning: Tuning,
     pub acks: Vec<StreamCursor>,    // committed cursors, per stream it reported
     pub resume: Vec<ResumeVerdict>, // one per attempt in its inventory
@@ -227,6 +238,12 @@ pub struct ExchangeRequest {
     /// Replies to transient `RpcCommand`s received in a prior `ExchangeResponse`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rpc_replies: Vec<RpcReply>,
+    /// Updated worker config provenance & health report (`config.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_report: Option<WorkerConfigReport>,
+    /// Updated worker capabilities (`config.v1`), sent whenever slots/repos/tools/agents change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -243,6 +260,9 @@ pub struct ExchangeResponse {
     /// (M3) The worker's grant, from the first reply after it changed until its next Register.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Grant>,
+    /// Control-plane managed worker configuration (`config.v1`), pushed whenever revision advances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<WorkerConfig>,
     /// Transient interactive RPCs to execute off-lock and answer via `ExchangeRequest.rpc_replies`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rpcs: Vec<RpcCommand>,

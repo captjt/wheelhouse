@@ -317,15 +317,16 @@ impl ControlLink for Embedded {
             let session = SessionId(cs::new_id());
             let at = crate::time::now_ms();
             let caps = r.capabilities.as_ref().map(serde_json::to_string).transpose()?;
+            let report_json = r.config_report.as_ref().map(serde_json::to_string).transpose()?;
             let mut core = self.shared.lock();
-            let (connection, authority, acks, resume, grant, features) = core.store.write(|tx| {
+            let (connection, authority, acks, resume, grant, config, features) = core.store.write(|tx| {
                 let c = tx.conn();
                 let prev_features = cs::principal_features(c, &principal)?;
                 let features = super::worker_api::negotiated_features(c, &principal, r.capabilities.as_ref(), minor)?;
                 let features_json = serde_json::to_string(&features)?;
                 c.execute(
-                    "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), last_seen_at = ?5, updated_at = ?5, minor = ?6, features = ?7 WHERE worker_id = ?1",
-                    params![worker.hex(), session.hex(), r.boot.hex(), caps, at, i64::from(minor), features_json],
+                    "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), last_seen_at = ?5, updated_at = ?5, minor = ?6, features = ?7, config_report_json = COALESCE(?8, config_report_json) WHERE worker_id = ?1",
+                    params![worker.hex(), session.hex(), r.boot.hex(), caps, at, i64::from(minor), features_json, report_json],
                 )?;
                 let connection: i64 = c.query_row("SELECT connection FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |x| x.get(0)).context("the embedded worker isn't enrolled")?;
                 for rt in r.inventory.runtimes.iter().filter(|rt| !rt.instance.is_empty()) {
@@ -364,7 +365,7 @@ impl ControlLink for Embedded {
                     };
                     resume.push(ResumeVerdict { attempt, verdict });
                 }
-                Ok((connection as u64, cs::authority(c)?, acks, resume, grant_of(c, worker)?, features))
+                Ok((connection as u64, cs::authority(c)?, acks, resume, grant_of(c, worker)?, cs::worker_config(c, worker)?, features))
             })?;
             // Its capacity and runtimes, for the views: it has no
             // link of its own to show.
@@ -372,17 +373,24 @@ impl ControlLink for Embedded {
             if let Some(g) = &grant {
                 core.workers.grant_went(worker, g.revision, true);
             }
+            let config_supported = features.contains(wire::CONFIG_FEATURE);
+            core.workers.config_went(worker, config.revision, true, config_supported);
             core.runs.set_linked();
             core.runs.wake();
             drop(core);
-            // Its grant, before anything the link brings next.
+            let welcome_config = (config_supported && config.revision > 0).then_some(config);
+            // Its grant & managed config, before anything the link brings next.
             if let (Some(g), Some(w)) = (&grant, &self.w) {
                 w.set_grant(self.control, r.principal.enrollment(), g.clone());
+            }
+            if let (Some(cfg), Some(w)) = (&welcome_config, &self.w) {
+                w.apply_remote_config(self.control, cfg.clone());
             }
             Ok(Welcome {
                 header: Header { v: wire::PROTOCOL_MAJOR, minor, control: self.control, authority, principal: r.principal, session, connection, boot: r.boot },
                 features,
                 grant,
+                config: welcome_config,
                 tuning: wire::Tuning::default(),
                 acks,
                 resume,
@@ -405,6 +413,8 @@ impl ControlLink for Embedded {
             let principal = cs::worker_principal(worker);
             let wait = Duration::from_millis(u64::from(req.wait_ms.min(wire::Tuning::default().max_wait_ms)));
             let deadline = tokio::time::Instant::now() + wait;
+            let caps_json = req.capabilities.as_ref().map(serde_json::to_string).transpose()?;
+            let report_json = req.config_report.as_ref().map(serde_json::to_string).transpose()?;
             let (acks, need, rpc) = {
                 let mut core = self.shared.lock();
                 let rpc = core.rpc.clone();
@@ -415,8 +425,21 @@ impl ControlLink for Embedded {
                         "UPDATE exec_workers SET last_seen_at = ?2, commands_acked = MAX(commands_acked, ?3) WHERE worker_id = ?1",
                         params![worker.hex(), at, req.ack_commands as i64],
                     )?;
+                    if caps_json.is_some() || report_json.is_some() {
+                        tx.conn().execute(
+                            "UPDATE exec_workers SET capabilities = COALESCE(?2, capabilities), config_report_json = COALESCE(?3, config_report_json), updated_at = ?4 WHERE worker_id = ?1",
+                            params![worker.hex(), caps_json, report_json, at],
+                        )?;
+                    }
                     Ok(())
                 })?;
+                if let Some(caps) = &req.capabilities {
+                    core.workers.set_runtimes(worker, caps.runtimes.clone());
+                    core.runs.wake();
+                }
+                if let Some(rep) = &req.config_report {
+                    core.workers.config_acked(worker, rep.applied_revision);
+                }
                 let out = if req.events.is_empty() {
                     (Vec::new(), Vec::new())
                 } else {
@@ -440,15 +463,16 @@ impl ControlLink for Embedded {
             }
             loop {
                 let notified = self.outbox.notified();
-                let (commands, grant, links) = {
+                let (commands, grant, config, links) = {
                     let core = self.shared.lock();
-                    (cs::outbox_pending(core.store.conn(), &principal)?, grant_of(core.store.conn(), worker)?, core.workers.clone())
+                    (cs::outbox_pending(core.store.conn(), &principal)?, grant_of(core.store.conn(), worker)?, cs::worker_config(core.store.conn(), worker)?, core.workers.clone())
                 };
-                // A changed grant answers a waiting exchange, and goes
-                // on every reply until the next Register.
+                // A changed grant or managed config answers a waiting exchange, and goes
+                // on every reply until confirmed.
                 let granted = grant.as_ref().is_some_and(|g| links.grant_unsent(worker, g.revision));
+                let config_changed = links.config_unsent(worker, config.revision);
                 let has_rpcs = rpc.has_pending(worker);
-                let done = !commands.is_empty() || !req.events.is_empty() || granted || has_rpcs || tokio::time::Instant::now() >= deadline;
+                let done = !commands.is_empty() || !req.events.is_empty() || granted || config_changed || has_rpcs || tokio::time::Instant::now() >= deadline;
                 if done {
                     let grant = grant.filter(|g| links.grant_due(worker, g.revision));
                     if let Some(g) = &grant {
@@ -458,11 +482,18 @@ impl ControlLink for Embedded {
                             w.set_grant(self.control, req.header.principal.enrollment(), g.clone());
                         }
                     }
+                    let config = links.config_due(worker, config.revision).then_some(config);
+                    if let Some(cfg) = &config {
+                        links.config_went(worker, cfg.revision, false, true);
+                        if let Some(w) = &self.w {
+                            w.apply_remote_config(self.control, cfg.clone());
+                        }
+                    }
                     if commands.iter().any(|c| matches!(c.body, wire::Command::Activate(_))) {
                         crate::fault::point("activate.issued");
                     }
                     let rpcs = rpc.take_for(worker);
-                    return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false, grant, rpcs });
+                    return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false, grant, config, rpcs });
                 }
                 tokio::select! {
                     _ = notified => {}

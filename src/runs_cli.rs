@@ -244,6 +244,49 @@ pub enum WorkersCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show or live-update a worker's managed configuration (slots, disk floor,
+    /// register deadline, Rex backend, power, local repo checkouts, allowed
+    /// folders, extra PATH dirs). With no edit flags, prints desired, local,
+    /// locked, and effective settings.
+    Config {
+        #[arg(add = complete::workers())]
+        worker: String,
+        /// Maximum concurrent runs on this worker (0 = unlimited).
+        #[arg(long)]
+        slots: Option<u32>,
+        /// Minimum free disk space in MB required for new runs.
+        #[arg(long)]
+        min_disk: Option<u64>,
+        /// Seconds a spawned agent has to register (10..=600).
+        #[arg(long)]
+        register_deadline: Option<u64>,
+        /// Rex backend mode: auto, api, or cli.
+        #[arg(long, value_parser = ["auto", "api", "cli"])]
+        rex: Option<String>,
+        /// Keep this worker Mac awake while Wheelhouse runs.
+        #[arg(long)]
+        keep_awake: Option<bool>,
+        /// Allow keeping awake on battery power.
+        #[arg(long)]
+        on_battery: Option<bool>,
+        /// Add or update a local git checkout on this worker (`owner/name=/path`; repeatable).
+        #[arg(long = "checkout")]
+        checkouts: Vec<String>,
+        /// Remove a managed local git checkout (`owner/name`; repeatable).
+        #[arg(long = "unset-checkout")]
+        unset_checkouts: Vec<String>,
+        /// Restrict folder runs to these roots (repeatable; replaces list).
+        #[arg(long = "allowed-folder")]
+        allowed_folders: Vec<String>,
+        /// Extra directories prepended to PATH on this worker (repeatable; replaces list).
+        #[arg(long = "path-dir")]
+        path_dirs: Vec<String>,
+        /// Clear a control-plane override back to worker local/default (repeatable).
+        #[arg(long = "clear")]
+        clear: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Send a worker no new runs; what it runs goes on.
     Drain {
         #[arg(add = complete::workers())]
@@ -1359,6 +1402,21 @@ fn workers_m2(cmd: WorkersCmd) -> Result<()> {
             }
             worker_command_with(&worker, "grant", reason, Some(grant), json_out)
         }
+        WorkersCmd::Config {
+            worker,
+            slots,
+            min_disk,
+            register_deadline,
+            rex,
+            keep_awake,
+            on_battery,
+            checkouts,
+            unset_checkouts,
+            allowed_folders,
+            path_dirs,
+            clear,
+            json: json_out,
+        } => workers_config(&worker, slots, min_disk, register_deadline, rex, keep_awake, on_battery, checkouts, unset_checkouts, allowed_folders, path_dirs, clear, json_out),
         WorkersCmd::Drain { worker, reason, json: json_out } => worker_command(&worker, "drain", reason, json_out),
         WorkersCmd::Undrain { worker, reason, json: json_out } => worker_command(&worker, "undrain", reason, json_out),
         WorkersCmd::Revoke { worker, reason, json: json_out } => worker_command(&worker, "revoke", Some(reason), json_out),
@@ -1397,6 +1455,207 @@ pub fn duration_s(s: &str) -> Option<u64> {
 /// Drain, undrain or revoke, checked against the enrollment just read.
 fn worker_command(worker: &str, action: &str, reason: Option<String>, json_out: bool) -> Result<()> {
     worker_command_with(worker, action, reason, None, json_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn workers_config(
+    worker: &str,
+    slots: Option<u32>,
+    min_disk: Option<u64>,
+    register_deadline: Option<u64>,
+    rex: Option<String>,
+    keep_awake: Option<bool>,
+    on_battery: Option<bool>,
+    checkouts: Vec<String>,
+    unset_checkouts: Vec<String>,
+    allowed_folders: Vec<String>,
+    path_dirs: Vec<String>,
+    clear: Vec<String>,
+    json_out: bool,
+) -> Result<()> {
+    let cur = ask("GET", &format!("/api/v1/workers/{}/config", seg(worker)), &[], None, json_out, "")?;
+    if !cur.ok() {
+        return Err(refused(&cur, json_out));
+    }
+    let has_edits = slots.is_some()
+        || min_disk.is_some()
+        || register_deadline.is_some()
+        || rex.is_some()
+        || keep_awake.is_some()
+        || on_battery.is_some()
+        || !checkouts.is_empty()
+        || !unset_checkouts.is_empty()
+        || !allowed_folders.is_empty()
+        || !path_dirs.is_empty()
+        || !clear.is_empty();
+    if !has_edits {
+        if json_out {
+            println!("{}", cur.body);
+        } else {
+            print!("{}", worker_config_text(&cur.body));
+        }
+        return Ok(());
+    }
+    let id = cur.body["worker"].as_str().unwrap_or(worker).to_string();
+    let expected_revision = cur.body["revision"].as_u64().unwrap_or(0);
+    let mut patch = serde_json::Map::new();
+    for k in &clear {
+        let key = match k.trim() {
+            "min-disk" | "min_disk" => "min_disk_mb",
+            "register-deadline" | "register_deadline" => "register_deadline_s",
+            "keep-awake" | "keep_awake" => "power_keep_awake",
+            "on-battery" | "on_battery" => "power_on_battery",
+            "allowed-folders" => "allowed_folders",
+            "path-dirs" => "path_dirs",
+            other => other,
+        };
+        patch.insert(key.to_string(), Value::Null);
+    }
+    if let Some(v) = slots {
+        patch.insert("slots".into(), json!(v));
+    }
+    if let Some(v) = min_disk {
+        patch.insert("min_disk_mb".into(), json!(v));
+    }
+    if let Some(v) = register_deadline {
+        patch.insert("register_deadline_s".into(), json!(v));
+    }
+    if let Some(v) = rex {
+        patch.insert("rex".into(), json!(v));
+    }
+    if let Some(v) = keep_awake {
+        patch.insert("power_keep_awake".into(), json!(v));
+    }
+    if let Some(v) = on_battery {
+        patch.insert("power_on_battery".into(), json!(v));
+    }
+    if !checkouts.is_empty() || !unset_checkouts.is_empty() {
+        let mut map = serde_json::Map::new();
+        if !clear.iter().any(|k| k.trim() == "checkouts")
+            && let Some(existing) = cur.body["desired"]["checkouts"].as_object()
+        {
+            for (k, v) in existing {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        for spec in &checkouts {
+            let Some((repo, path)) = spec.split_once('=') else {
+                return Err(exit(2, Some(format!("--checkout takes owner/name=/path, not {spec:?}"))));
+            };
+            map.insert(repo.trim().to_ascii_lowercase(), json!(path.trim()));
+        }
+        for repo in &unset_checkouts {
+            map.remove(&repo.trim().to_ascii_lowercase());
+        }
+        patch.insert("checkouts".into(), if map.is_empty() { Value::Null } else { Value::Object(map) });
+    }
+    if !allowed_folders.is_empty() {
+        patch.insert("allowed_folders".into(), json!(allowed_folders));
+    }
+    if !path_dirs.is_empty() {
+        patch.insert("path_dirs".into(), json!(path_dirs));
+    }
+    let body = json!({
+        "expected_revision": expected_revision,
+        "command_id": new_id(),
+        "patch": Value::Object(patch),
+    });
+    let a = ask("PATCH", &format!("/api/v1/workers/{}/config", seg(&id)), &[], Some(&body), json_out, &format!("wh workers config {worker} shows it"))?;
+    if !a.ok() {
+        return Err(refused(&a, json_out));
+    }
+    if json_out {
+        println!("{}", a.body);
+    } else {
+        print!("{}", worker_config_text(&a.body));
+    }
+    Ok(())
+}
+
+/// Human-readable output for `wh workers config WORKER`.
+pub fn worker_config_text(v: &Value) -> String {
+    let label = v["label"].as_str().unwrap_or("?");
+    let rev = v["revision"].as_u64().unwrap_or(0);
+    let report = &v["report"];
+    let sync = if report.is_null() {
+        "no report yet".to_string()
+    } else {
+        let applied = report["applied_revision"].as_u64().unwrap_or(0);
+        if applied >= rev { format!("applied rev {applied}") } else { format!("pending sync (applied rev {applied} < rev {rev})") }
+    };
+    let mut out = format!("{label} · config rev {rev} ({sync})\n");
+    if let Some(ver) = report["version"].as_str() {
+        let rex = report["rex_backend"].as_str().unwrap_or("?");
+        let reason = report["rex_reason"].as_str().map(|r| format!(" ({r})")).unwrap_or_default();
+        out.push_str(&format!("  build: {ver} · rex: {rex}{reason}\n"));
+    }
+    if let Some(cap) = report["slots_ceiling"].as_u64() {
+        out.push_str(&format!("  local slots_ceiling: {cap}\n"));
+    }
+    let locked: std::collections::BTreeSet<&str> = v["locked_keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let desired = &v["desired"];
+    let local = &report["local"];
+    let effective = &v["effective"];
+    let source = |key: &str| -> &'static str {
+        if locked.contains(key) {
+            "locked"
+        } else if !desired[key].is_null() {
+            "control plane"
+        } else if !local[key].is_null() {
+            "worker local"
+        } else {
+            "default"
+        }
+    };
+    let fmt_val = |key: &str, val: &Value| -> String {
+        match (key, val) {
+            ("slots", Value::Number(n)) if n.as_u64() == Some(0) => "unlimited".into(),
+            (_, Value::Null) => "-".into(),
+            (_, Value::Bool(b)) => b.to_string(),
+            (_, Value::Number(n)) => n.to_string(),
+            (_, Value::String(s)) => s.clone(),
+            (_, Value::Array(a)) => {
+                if a.is_empty() {
+                    "(any)".into()
+                } else {
+                    a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+                }
+            }
+            (_, Value::Object(m)) => {
+                if m.is_empty() {
+                    "-".into()
+                } else {
+                    m.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("?"))).collect::<Vec<_>>().join(", ")
+                }
+            }
+        }
+    };
+    for key in crate::execution::worker::WORKER_CONFIG_KEYS {
+        let eff = fmt_val(key, &effective[key]);
+        let src = source(key);
+        let extra = if locked.contains(key) && !desired[key].is_null() { format!(" (control plane asked for {})", fmt_val(key, &desired[key])) } else { String::new() };
+        out.push_str(&format!("  {key:<20} {eff:<28} [{src}]{extra}\n"));
+    }
+    if let Some(tools) = v["capabilities"]["tools"].as_array()
+        && !tools.is_empty()
+    {
+        let names: Vec<&str> = tools.iter().filter_map(Value::as_str).collect();
+        out.push_str(&format!("  tools: {}\n", names.join(", ")));
+    }
+    if let Some(agents) = v["capabilities"]["agents"].as_array()
+        && !agents.is_empty()
+    {
+        let items: Vec<String> = agents
+            .iter()
+            .filter_map(|a| {
+                let app = a["app"].as_str()?;
+                let hooks = a["hooks"].as_bool().unwrap_or(true);
+                Some(if hooks { app.to_string() } else { format!("{app} (no hooks)") })
+            })
+            .collect();
+        out.push_str(&format!("  agents: {}\n", items.join(", ")));
+    }
+    out
 }
 
 /// A worker command, with a grant's change when it's one.

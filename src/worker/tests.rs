@@ -1269,6 +1269,7 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
                     header,
                     features: Default::default(),
                     grant: None,
+                    config: None,
                     tuning: Tuning { max_wait_ms: 50, ..Tuning::default() },
                     acks: vec![],
                     resume: vec![],
@@ -1286,7 +1287,7 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
                 if !sent_events && pending.is_empty() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                Ok(ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None, rpcs: vec![] })
+                Ok(ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None, config: None, rpcs: vec![] })
             })
         }
     }
@@ -1732,7 +1733,16 @@ impl super::link::ControlLink for R2Link {
                 boot: r.boot,
             };
             let tuning = crate::execution::wire::Tuning { max_wait_ms: 50, ..Default::default() };
-            Ok(crate::execution::wire::Welcome { header, features: Default::default(), grant: None, tuning, acks: vec![], resume: self.resume.clone(), signature: None })
+            Ok(crate::execution::wire::Welcome {
+                header,
+                features: Default::default(),
+                grant: None,
+                config: None,
+                tuning,
+                acks: vec![],
+                resume: self.resume.clone(),
+                signature: None,
+            })
         })
     }
     fn exchange(&self, r: crate::execution::wire::ExchangeRequest) -> super::link::BoxFut<'_, anyhow::Result<crate::execution::wire::ExchangeResponse>> {
@@ -1745,7 +1755,7 @@ impl super::link::ControlLink for R2Link {
             if idle {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Ok(crate::execution::wire::ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None, rpcs: vec![] })
+            Ok(crate::execution::wire::ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None, config: None, rpcs: vec![] })
         })
     }
 }

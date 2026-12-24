@@ -68,7 +68,7 @@ pub const MAX_REGISTERS: usize = 8;
 /// Events held past a hole, per stream.
 pub const HOLD_MAX: usize = 64;
 /// What this control plane says it can do, for the Register's negotiation.
-pub const FEATURES: [&str; 11] = [
+pub const FEATURES: [&str; 12] = [
     "activation.exec_gate",
     "activation.delivery_gate",
     "inputs.v1",
@@ -81,6 +81,7 @@ pub const FEATURES: [&str; 11] = [
     "subagents.v1",
     wire::TELEMETRY_FEATURE,
     wire::INTERACTIVE_FEATURE,
+    wire::CONFIG_FEATURE,
 ];
 
 // ---- signed requests -------------------------------------------------------------------
@@ -738,6 +739,12 @@ struct Facts {
     /// newest any reply since did.
     grant_welcomed: Option<u64>,
     grant_sent: Option<u64>,
+    /// Whether the last Register negotiated `config.v1`.
+    config_supported: bool,
+    /// The config revision last confirmed by Register or `config_report.applied_revision`,
+    /// and the newest revision any reply since carried.
+    config_welcomed: Option<u64>,
+    config_sent: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -1337,6 +1344,57 @@ impl Links {
         f.grant_sent = Some(revision);
     }
 
+    /// Whether `w`'s managed config revision needs to be included on replies
+    /// (different from the revision confirmed at Register or by `config_report`).
+    pub(crate) fn config_due(&self, w: WorkerId, revision: u64) -> bool {
+        self.config_due_peer(PeerKey::Worker(w), revision)
+    }
+
+    fn config_due_peer(&self, peer: PeerKey, revision: u64) -> bool {
+        lock(&self.0.facts).get(&peer).is_some_and(|f| f.config_supported && f.config_welcomed.is_some_and(|r| r != revision))
+    }
+
+    /// Whether a waiting exchange of `w` should wake now to push a new managed config.
+    pub(crate) fn config_unsent(&self, w: WorkerId, revision: u64) -> bool {
+        self.config_unsent_peer(PeerKey::Worker(w), revision)
+    }
+
+    fn config_unsent_peer(&self, peer: PeerKey, revision: u64) -> bool {
+        lock(&self.0.facts).get(&peer).is_some_and(|f| f.config_supported && f.config_welcomed.is_some_and(|r| r != revision) && f.config_sent != Some(revision))
+    }
+
+    pub(crate) fn config_went(&self, w: WorkerId, revision: u64, welcome: bool, supported: bool) {
+        self.config_went_peer(PeerKey::Worker(w), revision, welcome, supported);
+    }
+
+    fn config_went_peer(&self, peer: PeerKey, revision: u64, welcome: bool, supported: bool) {
+        let mut facts = lock(&self.0.facts);
+        let f = facts.entry(peer).or_default();
+        if welcome {
+            f.config_supported = supported;
+            f.config_welcomed = Some(revision);
+        }
+        f.config_sent = Some(revision);
+    }
+
+    pub(crate) fn config_acked(&self, w: WorkerId, applied_revision: u64) {
+        self.config_acked_peer(PeerKey::Worker(w), applied_revision);
+    }
+
+    fn config_acked_peer(&self, peer: PeerKey, applied_revision: u64) {
+        let mut facts = lock(&self.0.facts);
+        if let Some(f) = facts.get_mut(&peer)
+            && f.config_welcomed.is_some()
+        {
+            f.config_welcomed = Some(applied_revision);
+        }
+    }
+
+    pub(crate) fn set_runtimes(&self, w: WorkerId, runtimes: Vec<crate::execution::worker::RuntimeCap>) {
+        let mut facts = lock(&self.0.facts);
+        facts.entry(PeerKey::Worker(w)).or_default().runtimes = Some(runtimes);
+    }
+
     /// The counts a link's view shows: its pending commands as of its last
     /// exchange, and its stopped streams when they were read again.
     fn counted_peer(&self, peer: PeerKey, pending: u32, stopped: Option<u32>) {
@@ -1766,6 +1824,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     }
     let claimed_enrollment = principal.enrollment();
     let caps = r.capabilities.as_ref().map(serde_json::to_string).transpose().map_err(|e| Deny::from(unavailable("a register", &e.into())))?;
+    let report_json = r.config_report.as_ref().map(serde_json::to_string).transpose().map_err(|e| Deny::from(unavailable("a register", &e.into())))?;
     let mut core = shared.lock();
     let key = enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?;
     let links = core.workers.clone();
@@ -1868,8 +1927,9 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         let features_json = serde_json::to_string(&features)?;
         c.execute(
             "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), inventory_rev = ?5,
-               commands_acked = ?6, last_seen_at = ?7, updated_at = ?7, obs_quality = 'current', minor = ?8, features = ?9 WHERE worker_id = ?1",
-            params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at, i64::from(minor), features_json],
+               commands_acked = ?6, last_seen_at = ?7, updated_at = ?7, obs_quality = 'current', minor = ?8, features = ?9,
+               config_report_json = COALESCE(?10, config_report_json) WHERE worker_id = ?1",
+            params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at, i64::from(minor), features_json, report_json],
         )?;
         let connection: i64 = c.query_row("SELECT connection FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?;
         // One driver per Rex: a Rex another live worker drives is a
@@ -1941,10 +2001,11 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         let resume = verdicts(tx, s, w, &r, quarantined, is_sandbox, new_boot, &at)?;
         let voided = if new_boot { void_unused(tx, s, w, is_sandbox, &r)? } else { Vec::new() };
         let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
+        let config = cs::worker_config(tx.conn(), w)?;
         let counts = link_counts_principal(tx.conn(), &worker_principal)?;
-        Ok(Ok((connection as u64, enrollment as u32, acks, resume, grant, counts, features, voided)))
+        Ok(Ok((connection as u64, enrollment as u32, acks, resume, grant, config, counts, features, voided)))
     });
-    let (connection, row_enrollment, acks, resume, grant, (pending, stopped), features, voided) = match res {
+    let (connection, row_enrollment, acks, resume, grant, config, (pending, stopped), features, voided) = match res {
         Ok((Ok(x), _)) => x,
         Ok((Err(e), _)) => return Err(e),
         Err(e) => return Err(unavailable("a register", &e).into()),
@@ -1988,13 +2049,18 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         // The Welcome carries the grant: replies carry it again only once it changes.
         f.grant_welcomed = grant.as_ref().map(|g| g.revision);
         f.grant_sent = f.grant_welcomed;
+        f.config_supported = features.contains(wire::CONFIG_FEATURE);
+        f.config_welcomed = Some(config.revision);
+        f.config_sent = Some(config.revision);
     }
     links.took_inventory(who.worker, &r.inventory);
     let welcome_principal = if is_sandbox { Principal::Worker { worker: who.worker, enrollment: row_enrollment } } else { principal };
+    let welcome_config = (features.contains(wire::CONFIG_FEATURE) && config.revision > 0).then_some(config);
     let mut w = Welcome {
         header: Header { v: wire::PROTOCOL_MAJOR, minor, control: who.control, authority: who.authority, principal: welcome_principal, session, connection, boot: r.boot },
         features,
         grant,
+        config: welcome_config,
         tuning: Tuning::default(),
         acks,
         resume,
@@ -2129,6 +2195,7 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
         header: Header { v: wire::PROTOCOL_MAJOR, minor, control: who.control, authority: who.authority, principal, session, connection, boot: r.boot },
         features,
         grant,
+        config: None,
         tuning: Tuning::default(),
         acks,
         resume,
@@ -2544,6 +2611,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
                 need: Vec::new(),
                 snapshot_wanted: false,
                 grant: None,
+                config: None,
                 rpcs: Vec::new(),
             };
             let bytes = serde_json::to_vec(&reply).map_err(|e| Deny::from(unavailable("an exchange's reply", &e.into())))?;
@@ -2571,6 +2639,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     let deadline = tokio::time::Instant::now() + wait;
     let outbox = shared.lock().runs.outbox.clone();
     let mut grant: Option<crate::execution::worker::Grant>;
+    let mut config: Option<crate::execution::worker::WorkerConfig>;
     let mut was_superseded = false;
     let mut was_revoked = false;
     let commands = loop {
@@ -2583,23 +2652,26 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             // outbox_push and via Register's in-place ReleaseOffer rewrite.
             let pending = cs::outbox_pending(c, &principal).map_err(|e| Deny::from(unavailable("reading commands", &e)))?;
             let pending_count = pending.len().min(u32::MAX as usize) as u32;
-            let st: Option<(Option<String>, String, String)> = match who.kind {
+            let st: Option<(Option<String>, String, String, Option<String>)> = match who.kind {
                 AuthedKind::Provider(p) => c
-                    .query_row("SELECT session_id, state, grant_json FROM exec_providers WHERE provider_id = ?1", [p.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+                    .query_row("SELECT session_id, state, grant_json FROM exec_providers WHERE provider_id = ?1", [p.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, None)))
                     .optional()
                     .map_err(|e| Deny::from(unavailable("reading a provider", &e.into())))?,
                 AuthedKind::Host | AuthedKind::Sandbox { .. } => c
-                    .query_row("SELECT session_id, state, grant_json FROM exec_workers WHERE worker_id = ?1", [who.worker.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+                    .query_row("SELECT session_id, state, grant_json, config_json FROM exec_workers WHERE worker_id = ?1", [who.worker.hex()], |x| {
+                        Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?))
+                    })
                     .optional()
                     .map_err(|e| Deny::from(unavailable("reading a worker", &e.into())))?,
             };
-            grant = st.as_ref().and_then(|(_, _, g)| serde_json::from_str(g).ok());
+            grant = st.as_ref().and_then(|(_, _, g, _)| serde_json::from_str(g).ok());
+            config = st.as_ref().and_then(|(_, _, _, cfg)| cfg.as_deref().and_then(|s| serde_json::from_str(s).ok()));
             // The pending count is the list just read; the stopped streams
             // are read again at most every STOPPED_EVERY.
             let stopped = if links.stopped_due_peer(peer) { stopped_streams_principal(c, &principal).ok() } else { None };
             links.counted_peer(peer, pending_count, stopped);
-            let revoked = st.as_ref().is_some_and(|(_, state, _)| state == "revoked");
-            let gone = st.is_none_or(|(s, state, _)| state == "revoked" || s.as_deref() != Some(h.session.hex().as_str()));
+            let revoked = st.as_ref().is_some_and(|(_, state, _, _)| state == "revoked");
+            let gone = st.is_none_or(|(s, state, _, _)| state == "revoked" || s.as_deref() != Some(h.session.hex().as_str()));
             (pending, gone, revoked)
         };
         // Revoked as it waits: answered 200, signed, with the Revoke that
@@ -2627,11 +2699,12 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             return Err(unauthenticated("This session is over: register again.").into());
         }
         let superseded = !links.current(&principal, ticket);
-        // A grant no reply carried yet answers now: the peer judges its
-        // next Offer by it.
+        // A grant or config no reply carried yet answers now: the peer judges its
+        // next Offer and local settings by it.
         let granted = grant.as_ref().is_some_and(|g| links.grant_unsent_peer(peer, g.revision));
+        let config_changed = !who.is_provider() && config.as_ref().is_some_and(|cfg| links.config_unsent_peer(peer, cfg.revision));
         let has_rpcs = !who.is_provider() && rpc.has_pending(who.worker);
-        if !commands.is_empty() || had_events || superseded || granted || has_rpcs || tokio::time::Instant::now() >= deadline {
+        if !commands.is_empty() || had_events || superseded || granted || config_changed || has_rpcs || tokio::time::Instant::now() >= deadline {
             // A superseded exchange is answered empty but for acks.
             was_superseded = superseded;
             break if superseded { Vec::new() } else { commands };
@@ -2650,8 +2723,12 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     if let Some(g) = &grant {
         links.grant_went_peer(peer, g.revision, false);
     }
+    let config = if who.is_provider() { None } else { config.filter(|cfg| links.config_due_peer(peer, cfg.revision)) };
+    if let Some(cfg) = &config {
+        links.config_went_peer(peer, cfg.revision, false, true);
+    }
     let rpcs = if !who.is_provider() && !was_superseded && !was_revoked { rpc.take_for(who.worker) } else { Vec::new() };
-    let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted, grant, rpcs };
+    let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted, grant, config, rpcs };
     let bytes = serde_json::to_vec(&reply).map_err(|e| Deny::from(unavailable("an exchange's reply", &e.into())))?;
     Ok((key, who.control, h.session, bytes))
 }
@@ -2708,10 +2785,18 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
     if !now.is_some_and(|(s, conn, state)| s.as_deref() == Some(h.session.hex().as_str()) && conn as u64 == h.connection && state != "revoked") {
         return Ok(None);
     }
+    let caps_json = req.capabilities.as_ref().map(serde_json::to_string).transpose()?;
+    let report_json = req.config_report.as_ref().map(serde_json::to_string).transpose()?;
     let (inv_rev, reconnected_dockets): (i64, Vec<String>) = core.store.write(|tx| {
         let c = tx.conn();
         cs::ack_commands(c, principal, req.ack_commands)?;
         c.execute("UPDATE exec_workers SET last_seen_at = ?2, commands_acked = MAX(commands_acked, ?3) WHERE worker_id = ?1", params![w.hex(), at, req.ack_commands as i64])?;
+        if caps_json.is_some() || report_json.is_some() {
+            c.execute(
+                "UPDATE exec_workers SET capabilities = COALESCE(?2, capabilities), config_report_json = COALESCE(?3, config_report_json), updated_at = ?4 WHERE worker_id = ?1",
+                params![w.hex(), caps_json, report_json, at],
+            )?;
+        }
         let dockets: Vec<String> = {
             let mut st = c.prepare("SELECT DISTINCT r.docket FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id WHERE a.worker_id = ?1 AND a.phase <> 'ended' AND a.obs_quality = 'unreachable'")?;
             st.query_map([w.hex()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
@@ -2725,6 +2810,13 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         c.execute("UPDATE exec_workers SET obs_quality = 'current', updated_at = ?2 WHERE worker_id = ?1 AND obs_quality <> 'current'", params![w.hex(), at])?;
         Ok((c.query_row("SELECT inventory_rev FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?, dockets))
     })?;
+    if let Some(caps) = &req.capabilities {
+        links.set_runtimes(w, caps.runtimes.clone());
+        core.runs.wake();
+    }
+    if let Some(rep) = &req.config_report {
+        links.config_acked_peer(peer, rep.applied_revision);
+    }
     if !reconnected_dockets.is_empty() {
         core.live_changed_for(&reconnected_dockets);
         for d in &reconnected_dockets {

@@ -680,6 +680,7 @@ mod tests {
             },
             features: ["activation.exec_gate".to_string(), FEATURE.to_string()].into(),
             grant: None,
+            config: None,
             tuning: Tuning::default(),
             acks: vec![],
             resume: vec![],

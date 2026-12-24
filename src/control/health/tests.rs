@@ -524,3 +524,88 @@ fn r1_n3_gh_socket_advice_matches_alert_kind_not_substring() {
     let fix = fx[0].fix.as_deref().unwrap_or("");
     assert!(fix.contains("wh up") && fix.contains("publisher/gh") && !fix.contains("gh config set"), "GhSocket must advise hub restart or publisher/gh dir: {fix}");
 }
+
+/// `wh doctor` providers check flags draining, unreachable, and quarantined providers,
+/// and reports `ok` when all enrolled providers are reporting.
+#[test]
+fn providers_doctor_checks() {
+    let shared = crate::control::worker_api::tests::hub();
+    let core = shared.lock();
+    let pid = |hex: &str| hex.to_string();
+    sql(
+        &core,
+        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, obs_quality, last_seen_at, created_at, updated_at)
+         VALUES (?1, 'yard', 'yard-ok', 'ed25519:11', 1, 'active', '{}', 'current', '2026-12-13T11:59:30.000Z', ?2, ?2)",
+        [pid("11111111111111111111111111111111"), NOW.to_string()],
+    );
+    let found = run(&core, &facts(&core));
+    let p = of(&found, "providers");
+    assert_eq!(p.len(), 1);
+    assert_eq!((p[0].level, p[0].text.as_str()), (Level::Ok, "1 provider reporting"));
+
+    // Add draining, unreachable, and quarantined providers.
+    sql(
+        &core,
+        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, obs_quality, last_seen_at, created_at, updated_at)
+         VALUES (?1, 'yard', 'yard-drain', 'ed25519:22', 1, 'draining', '{}', 'current', '2026-12-13T11:59:00.000Z', ?2, ?2)",
+        [pid("22222222222222222222222222222222"), NOW.to_string()],
+    );
+    sql(
+        &core,
+        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, obs_quality, last_seen_at, created_at, updated_at)
+         VALUES (?1, 'yard', 'yard-down', 'ed25519:33', 1, 'active', '{}', 'unreachable', '2026-12-13T11:40:00.000Z', ?2, ?2)",
+        [pid("33333333333333333333333333333333"), NOW.to_string()],
+    );
+    sql(
+        &core,
+        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, obs_quality, last_seen_at, created_at, updated_at)
+         VALUES (?1, 'yard', 'yard-quar', 'ed25519:44', 1, 'quarantined', '{}', 'current', '2026-12-13T11:59:00.000Z', ?2, ?2)",
+        [pid("44444444444444444444444444444444"), NOW.to_string()],
+    );
+    let found = run(&core, &facts(&core));
+    let p = of(&found, "providers");
+    assert!(p.iter().any(|x| x.level == Level::Note && x.text.contains("yard-drain") && x.text.contains("draining")), "{p:?}");
+    assert!(p.iter().any(|x| x.level == Level::Warn && x.text.contains("yard-down")), "{p:?}");
+    assert!(p.iter().any(|x| x.level == Level::Bad && x.text.contains("yard-quar") && x.text.contains("quarantined")), "{p:?}");
+}
+
+/// `wh doctor` `worker_config` check warns on locked-key drift, `slots_ceiling`
+/// clamping, unsynced revision while online, and missing agent hooks.
+#[test]
+fn worker_config_doctor_checks() {
+    let shared = crate::control::worker_api::tests::hub();
+    let mbp = host(&shared, "mbp", 14);
+    let core = shared.lock();
+    let desired = json!({
+        "revision": 3,
+        "slots": 8,
+        "path_dirs": ["/custom/bin"]
+    })
+    .to_string();
+    let report = json!({
+        "applied_revision": 2,
+        "local": { "path_dirs": ["/local/bin"] },
+        "effective": { "revision": 2, "slots": 4, "path_dirs": ["/local/bin"] },
+        "locked_keys": ["path_dirs"],
+        "slots_ceiling": 4
+    })
+    .to_string();
+    let caps = json!({
+        "agents": [
+            { "app": "claude-code", "hooks": false },
+            { "app": "codex", "hooks": true }
+        ]
+    })
+    .to_string();
+    sql(
+        &core,
+        "UPDATE exec_workers SET obs_quality = 'current', last_seen_at = '2026-12-13T11:59:30.000Z', config_json = ?2, config_report_json = ?3, capabilities = ?4 WHERE worker_id = ?1",
+        [mbp.hex(), desired, report, caps],
+    );
+    let found = run(&core, &facts(&core));
+    let wc = of(&found, "worker_config");
+    assert!(wc.iter().any(|x| x.level == Level::Warn && x.text.contains("locally locked") && x.text.contains("path_dirs")), "{wc:?}");
+    assert!(wc.iter().any(|x| x.level == Level::Warn && x.text.contains("slots_ceiling") && x.text.contains("4")), "{wc:?}");
+    assert!(wc.iter().any(|x| x.level == Level::Warn && x.text.contains("not applied config rev 3")), "{wc:?}");
+    assert!(wc.iter().any(|x| x.level == Level::Warn && x.text.contains("missing Wheelhouse hooks") && x.text.contains("claude-code")), "{wc:?}");
+}

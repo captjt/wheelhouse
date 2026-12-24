@@ -3536,6 +3536,8 @@ pub fn worker_settings_with(wrapper: std::path::PathBuf, socket: std::path::Path
     };
     settings.workspace.min_disk_mb = exec.min_disk_mb;
     settings.repos = Some(crate::worker::link::configured_repos);
+    settings.probe = true;
+    settings.use_local_config = true;
     (settings, rex)
 }
 

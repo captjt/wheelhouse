@@ -882,6 +882,8 @@ pub const M5_COLUMNS: &[(&str, &str)] = &[
     ("exec_providers", "features TEXT"),
     ("exec_workers", "owner_revoked INTEGER NOT NULL DEFAULT 0"),
     ("exec_workers", "volume_released_at TEXT"),
+    ("exec_workers", "config_json TEXT NOT NULL DEFAULT '{}'"),
+    ("exec_workers", "config_report_json TEXT"),
 ];
 
 /// M5's indexes for the closed-docket sandbox sweep.
@@ -925,6 +927,15 @@ CREATE TRIGGER IF NOT EXISTS exec_changes_provider_obs AFTER UPDATE OF obs_quali
    AND OLD.enrollment IS NEW.enrollment AND OLD.pools IS NEW.pools BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at)
   VALUES ('provider:' || NEW.provider_id, NEW.revision, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_worker_config AFTER UPDATE OF config_json, config_report_json ON exec_workers
+  WHEN (OLD.config_json IS NOT NEW.config_json OR OLD.config_report_json IS NOT NEW.config_report_json)
+   AND OLD.state IS NEW.state AND OLD.grant_json IS NEW.grant_json AND OLD.label IS NEW.label
+   AND OLD.enrollment IS NEW.enrollment AND OLD.key IS NEW.key AND OLD.capabilities IS NEW.capabilities
+   AND OLD.obs_quality IS NEW.obs_quality AND OLD.minor IS NEW.minor BEGIN
+  UPDATE exec_workers SET revision = revision + 1 WHERE worker_id = NEW.worker_id;
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  VALUES ('worker:' || NEW.worker_id, NEW.revision + 1, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
 END;
 ";
 
@@ -1195,6 +1206,18 @@ pub fn worker(c: &Connection, w: WorkerId) -> Result<Option<WorkerRow>> {
         })
         .optional()?;
     row.map(|(w, kind, label, key, enrollment, state)| Ok(WorkerRow { worker_id: id(&w, WorkerId)?, kind, label, key, enrollment, state })).transpose()
+}
+
+/// Read the control-plane managed `WorkerConfig` for `w` (defaulting to revision 0 / empty).
+pub fn worker_config(c: &Connection, w: WorkerId) -> Result<crate::execution::worker::WorkerConfig> {
+    let raw: Option<String> = c.query_row("SELECT config_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| r.get(0)).optional()?;
+    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+}
+
+/// Read the worker's last reported `WorkerConfigReport`, if any.
+pub fn worker_config_report(c: &Connection, w: WorkerId) -> Result<Option<crate::execution::worker::WorkerConfigReport>> {
+    let raw: Option<Option<String>> = c.query_row("SELECT config_report_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| r.get(0)).optional()?;
+    Ok(raw.flatten().and_then(|s| serde_json::from_str(&s).ok()))
 }
 
 /// A provider, as `exec_providers` keeps it: the columns the control plane reads.

@@ -716,3 +716,183 @@ async fn the_link_takes_the_fixtures_signed_replies_and_refuses_a_changed_byte()
     }
     server.abort();
 }
+
+/// End-to-end Sprint 3 two-hub test (`config.v1`):
+/// 1. Worker starts with local `worker.json` (`locked_keys: ["path_dirs"]`,
+///    `slots_ceiling: 2`, local `path_dirs`) and reports `config_report` on Register.
+/// 2. Control plane `PATCH /api/v1/workers/{w}/config` pushes `slots`, `min_disk_mb`,
+///    `register_deadline_s`, `allowed_folders`, decoupled `checkouts` (no `review.lua`/`build.lua`),
+///    and a blocked `path_dirs` override live over `/worker/v1/exchange` WITHOUT restarting the worker.
+/// 3. Worker applies them live, respects `locked_keys` + `slots_ceiling`, updates `Capabilities`
+///    (`workspace.repos` + `limits.slots`), and reports `applied_revision == 1` back to Studio.
+/// 4. `wh doctor` (`worker_config` check) flags the locked-key drift & `slots_ceiling` clamp.
+/// 5. `allowed_folders` rejects a folder outside the allowlist at `Prepare` (`GrantProject`),
+///    while allowing a folder inside it.
+/// 6. A `WorkspaceSpec::Git` isolated run on the decoupled checkout repo prepares & runs cleanly
+///    via `LocalClone` with zero `review.lua`/`build.lua` configured!
+#[tokio::test]
+async fn sprint3_live_config_push_locks_allowed_folders_and_decoupled_checkouts() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let cp_dir = TestDir(std::env::temp_dir().join(format!("wh-s3-cp-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&cp_dir.0).unwrap();
+    let a = Plane::start(&cp_dir.0).await;
+
+    // Build a Mac worker with local `worker.json` enabled (locking `path_dirs`, capping `slots_ceiling: 2`).
+    let mut b = Mac::new("s3-cfg").await;
+    let worker_json = b.dir.0.join("worker.json");
+    std::fs::write(
+        &worker_json,
+        json!({
+            "min_disk_mb": 1024,
+            "path_dirs": ["/opt/local/bin"],
+            "locked_keys": ["path_dirs"],
+            "slots_ceiling": 2
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Restart worker cleanly with `use_local_config = true` pointing at `worker_json` (no review/build repos!).
+    for t in b.worker_tasks.drain(..) {
+        t.abort();
+        let _ = t.await;
+    }
+    let mut settings = super::super::Settings::new(wh_bin(), b.dir.0.join("w.sock"));
+    settings.path = Some(format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", b.dir.0.join("bin").display()));
+    settings.gone_grace = Duration::from_millis(600);
+    settings.tick = Duration::from_millis(200);
+    settings.use_local_config = true;
+    settings.worker_config_path = Some(worker_json.clone());
+    b.w = Worker::open(
+        &b.dir.0.join("worker"),
+        settings,
+        Arc::new(super::super::observe::MirrorObserve(b.hub.clone())),
+        super::super::rex::RexAdapter::open(super::super::rex::RexSetting::Cli),
+    )
+    .unwrap();
+    b.start_worker().await;
+
+    // Invite with `projects: ["*"]` so Git workspaces are allowed by grant.
+    let inv_req: crate::control::enroll::InviteRequest =
+        serde_json::from_value(json!({ "label": "mbp", "grant": { "roles": ["agent"], "projects": ["*"], "max_slots": 8 } })).unwrap();
+    let code = crate::control::enroll::invite(&a.shared, inv_req).unwrap().code;
+    let pin = b.w.enroll(&a.url(), &code, Some("mbp"), None).await.unwrap();
+    b.until("mbp registers with config_report", || crate::control::enroll::get_config(&a.shared, "mbp").ok().and_then(|v| v.report).is_some()).await;
+
+    let initial = crate::control::enroll::get_config(&a.shared, "mbp").unwrap();
+    let rep0 = initial.report.expect("initial config_report");
+    assert_eq!(rep0.applied_revision, 0);
+    assert!(rep0.locked_keys.contains("path_dirs"));
+    assert_eq!(rep0.slots_ceiling, Some(2));
+    assert!(rep0.version.is_some());
+    assert_eq!(rep0.rex_backend.as_deref(), Some("cli"));
+
+    // Create a local git clone with an origin remote naming `acme/demo` on the worker host (NO review.lua or build.lua anywhere!).
+    let bare_dir = b.dir.0.join("origin/acme/demo.git");
+    let repo_dir = b.dir.0.join("acme-demo");
+    std::fs::create_dir_all(&bare_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args).current_dir(cwd).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t");
+        for (k, v) in crate::paths::test_git_env() {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&bare_dir, &["init", "--bare", "-b", "main"]);
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+    run_git(&repo_dir, &["remote", "add", "origin", bare_dir.to_str().unwrap()]);
+    run_git(&repo_dir, &["push", "-u", "origin", "main"]);
+    let head_sha = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let allowed_root = b.dir.0.join("allowed");
+    let inside_dir = allowed_root.join("project");
+    let outside_dir = b.dir.0.join("forbidden");
+    std::fs::create_dir_all(&inside_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // Push live configuration from Studio WITHOUT restarting mbp.
+    let patch_req: crate::control::enroll::PatchWorkerConfig = serde_json::from_value(json!({
+        "expected_revision": 0,
+        "command_id": cs::new_id(),
+        "patch": {
+            "slots": 5,
+            "min_disk_mb": 128,
+            "register_deadline_s": 90,
+            "checkouts": { "acme/demo": repo_dir.to_string_lossy() },
+            "allowed_folders": [allowed_root.to_string_lossy()],
+            "path_dirs": ["/blocked/by/lock"]
+        }
+    }))
+    .unwrap();
+    crate::control::enroll::patch_config(&a.shared, "mbp", &patch_req).unwrap();
+
+    // Wait for mbp to receive, apply, and report applied_revision == 1 + updated capabilities live.
+    b.until("mbp applies config rev 1 live without restart", || {
+        crate::control::enroll::get_config(&a.shared, "mbp").ok().is_some_and(|v| {
+            v.report.as_ref().is_some_and(|r| r.applied_revision == 1) && v.capabilities.as_ref().is_some_and(|c| c.workspace.repos.contains("acme/demo") && c.limits.slots == 2)
+        })
+    })
+    .await;
+
+    // Verify live worker runtime settings directly (no restart happened!).
+    assert_eq!(b.w.effective_slots(), 2, "slots clamped by local slots_ceiling=2");
+    assert_eq!(b.w.effective_min_disk_mb(), 128);
+    assert_eq!(b.w.effective_register_deadline(), Duration::from_secs(90));
+    assert_eq!(b.w.effective_path_dirs(), vec!["/opt/local/bin".to_string()], "locked path_dirs preserved");
+    assert!(b.w.effective_checkouts().contains_key("acme/demo"));
+
+    // Verify wh doctor surfaces locked-key drift & slots_ceiling clamping.
+    let doc = crate::control::health::all(&a.shared).unwrap();
+    let wc: Vec<_> = doc.iter().filter(|c| c.check == "worker_config").collect();
+    assert!(wc.iter().any(|c| c.text.contains("locally locked") && c.text.contains("path_dirs")), "{wc:?}");
+    assert!(wc.iter().any(|c| c.text.contains("slots_ceiling") && c.text.contains("2")), "{wc:?}");
+
+    // Folder outside `allowed_folders` fails permanently at Prepare (`prepare_failed`, never requeued).
+    let bad_run = a.submit(pin.worker, &outside_dir, "outside");
+    until_phase(&b, &a, bad_run, 1, AttemptPhase::Ended).await;
+    let bad_att = a.attempt(bad_run, 1);
+    assert_eq!(bad_att.outcome, Some(crate::execution::codes::Outcome::NotStarted));
+    assert_eq!(bad_att.end_reason, Some(crate::execution::codes::ReasonCode::PrepareFailed));
+    assert_eq!(a.run(bad_run).status, RunStatus::Ended);
+
+    // Folder inside `allowed_folders` succeeds and reaches Running!
+    let ok_run = a.submit(pin.worker, &inside_dir, "inside");
+    until_phase(&b, &a, ok_run, 1, AttemptPhase::Running).await;
+    // Cancel ok_run cleanly so slots stay free.
+    crate::control::dispatch::cancel(
+        &a.shared,
+        &crate::control::dispatch::Submitter::Owner,
+        ok_run,
+        crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, None),
+    )
+    .unwrap();
+    until_phase(&b, &a, ok_run, 1, AttemptPhase::Ended).await;
+
+    // Decoupled Git run on `acme/demo` prepares via LocalClone (no review.lua / build.lua) and reaches Running!
+    let git_spec = json!({
+        "v": 1,
+        "target": { "kind": "new_docket" },
+        "role": { "kind": "agent" },
+        "agent": { "app": "claude-code" },
+        "prompt": { "text": "check decoupled clone" },
+        "workspace": { "kind": "git", "repo": "acme/demo", "head": head_sha, "mode": "isolated" },
+        "placement": { "mode": "pin", "worker": pin.worker },
+    });
+    let git_req: crate::execution::spec::RunRequest = serde_json::from_value(json!({ "v": 1, "request_id": cs::new_id(), "spec": git_spec })).unwrap();
+    let git_run = crate::control::dispatch::submit(
+        &a.shared,
+        &crate::control::dispatch::Submitter::Owner,
+        git_req,
+        crate::control::dispatch::Origin::Api,
+        crate::control::dispatch::PolicyInput::start(),
+    )
+    .unwrap()
+    .run;
+    until_phase(&b, &a, git_run, 1, AttemptPhase::Running).await;
+}

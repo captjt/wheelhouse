@@ -4878,6 +4878,7 @@ async fn r7_second_register_never_requeues_a_row_twice() {
             subagents: Vec::new(),
         },
         cursors: Cursors { commands_acked: 0, written: Vec::new() },
+        config_report: None,
     };
 
     // 1. Downgrade to minor 0 -> all 7 minor-1 commands are superseded.

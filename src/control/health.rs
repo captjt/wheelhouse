@@ -157,19 +157,37 @@ struct WorkerRow {
     label: String,
     kind: String,
     state: String,
+    obs_quality: String,
     last_seen_at: Option<String>,
     updated_at: Option<String>,
     caps: Option<Value>,
+    config: crate::execution::worker::WorkerConfig,
+    config_report: Option<crate::execution::worker::WorkerConfigReport>,
 }
 
 fn workers(c: &Connection) -> Result<Vec<WorkerRow>> {
-    let mut st = c.prepare("SELECT worker_id, label, kind, state, last_seen_at, updated_at, capabilities FROM exec_workers WHERE state <> 'revoked' ORDER BY label")?;
-    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_, Option<String>>(6)?)))?;
+    type Row = (String, String, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+    let mut st = c.prepare(
+        "SELECT worker_id, label, kind, state, obs_quality, last_seen_at, updated_at, capabilities, config_json, config_report_json
+         FROM exec_workers WHERE state <> 'revoked' ORDER BY label",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, label, kind, state, last_seen_at, updated_at, caps) = row?;
+        let (id, label, kind, state, obs_quality, last_seen_at, updated_at, caps, cfg_raw, rep_raw): Row = row?;
         let id = WorkerId::parse(&id).map_err(|e| anyhow!("{id:?}: {e}"))?;
-        out.push(WorkerRow { id, label, kind, state, last_seen_at, updated_at, caps: caps.and_then(|c| serde_json::from_str(&c).ok()) });
+        out.push(WorkerRow {
+            id,
+            label,
+            kind,
+            state,
+            obs_quality,
+            last_seen_at,
+            updated_at,
+            caps: caps.and_then(|c| serde_json::from_str(&c).ok()),
+            config: cfg_raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+            config_report: rep_raw.and_then(|s| serde_json::from_str(&s).ok()),
+        });
     }
     Ok(out)
 }
@@ -185,6 +203,8 @@ pub fn checks(c: &Connection, f: &Facts) -> Result<Vec<Check>> {
     let ws = workers(c)?;
     control_plane(c, f, &mut out)?;
     reporting(&ws, f, &mut out);
+    providers(c, f, &mut out)?;
+    worker_config(&ws, f, &mut out);
     quarantined(c, &ws, &mut out)?;
     duplicate_rex(&ws, &mut out);
     rex_backend(f, &mut out);
@@ -238,6 +258,122 @@ fn reporting(ws: &[WorkerRow], f: &Facts, out: &mut Vec<Check>) {
     let hosts = ws.iter().filter(|w| w.kind == "host").count();
     if quiet == 0 && hosts > 0 {
         out.push(Check::new("workers_reporting", Level::Ok, format!("{hosts} worker{} reporting", if hosts == 1 { "" } else { "s" }), None));
+    }
+}
+
+/// Providers: offline/unreachable, quarantined, or draining sandbox providers.
+fn providers(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
+    type Row = (String, String, String, String, Option<String>);
+    let mut st = c.prepare("SELECT provider_id, label, state, obs_quality, last_seen_at FROM exec_providers WHERE state <> 'revoked' ORDER BY label")?;
+    let rows: Vec<Row> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut issues = 0usize;
+    for (id, label, state, obs_quality, last_seen_at) in &rows {
+        let subj = format!("provider:{id}");
+        if state == "quarantined" {
+            let why: Option<String> = rusqlite::OptionalExtension::optional(c.query_row(
+                "SELECT reason FROM exec_audit WHERE action = 'quarantine' AND subject = ?1 ORDER BY rowid DESC LIMIT 1",
+                [&subj],
+                |r| r.get::<_, Option<String>>(0),
+            ))?
+            .flatten();
+            issues += 1;
+            out.push(
+                Check::new(
+                    "providers",
+                    Level::Bad,
+                    format!("provider {label} is quarantined: {}", why.unwrap_or_else(|| "contradictory evidence".into())),
+                    Some(format!("wh providers revoke {label} --reason TEXT")),
+                )
+                .about(subj),
+            );
+        } else if state == "draining" {
+            issues += 1;
+            out.push(Check::new("providers", Level::Note, format!("provider {label} is draining: it gets no new runs"), Some(format!("wh providers undrain {label}"))).about(subj));
+        } else if obs_quality == "unreachable" || last_seen_at.as_deref().and_then(|at| age_ms(at, &f.now)).is_some_and(|a| a >= 10 * 60 * 1000) {
+            let age = last_seen_at.as_deref().and_then(|at| age_ms(at, &f.now));
+            let level = if age.is_some_and(|a| a >= 24 * 3600 * 1000) { Level::Bad } else { Level::Warn };
+            let text = match age {
+                Some(a) => format!("provider {label} hasn't reported for {}", span(a)),
+                None => format!("provider {label} is unreachable"),
+            };
+            issues += 1;
+            out.push(Check::new("providers", level, text, Some(format!("wh providers show {label}"))).about(subj).since(last_seen_at.clone()));
+        }
+    }
+    if issues == 0 {
+        out.push(Check::new("providers", Level::Ok, format!("{} provider{} reporting", rows.len(), if rows.len() == 1 { "" } else { "s" }), None));
+    }
+    Ok(())
+}
+
+/// Worker configuration drift & hook hygiene:
+/// - Control-plane override set on a key the worker locally locked (or exceeding its local `slots_ceiling`)
+/// - Online worker has not applied the control plane's desired config revision yet
+/// - Online worker has installed agent CLIs missing Wheelhouse hooks
+fn worker_config(ws: &[WorkerRow], f: &Facts, out: &mut Vec<Check>) {
+    for w in ws {
+        let online = w.kind == "embedded" || w.obs_quality == "current" || f.links.registered(w.id);
+        if let Some(rep) = &w.config_report {
+            let locked_conflicts: Vec<String> = w.config.set_keys().intersection(&rep.locked_keys).cloned().collect();
+            if !locked_conflicts.is_empty() {
+                let first = &locked_conflicts[0];
+                out.push(
+                    Check::new(
+                        "worker_config",
+                        Level::Warn,
+                        format!("{} ignores control-plane override(s) for locally locked key(s): {}", w.label, locked_conflicts.join(", ")),
+                        Some(format!("wh workers config {} --clear {first}, or unlock in ~/.config/wheelhouse/worker.json on {}", w.label, w.label)),
+                    )
+                    .about(subject(w)),
+                );
+            }
+            if let (Some(desired_slots), Some(cap)) = (w.config.slots, rep.slots_ceiling.filter(|&c| c > 0))
+                && !rep.locked_keys.contains("slots")
+                && (desired_slots == 0 || desired_slots > cap)
+            {
+                let asked = if desired_slots == 0 { "unlimited".to_string() } else { desired_slots.to_string() };
+                out.push(
+                    Check::new(
+                        "worker_config",
+                        Level::Warn,
+                        format!("{} clamps control-plane slots ({asked}) to its local slots_ceiling ({cap})", w.label),
+                        Some(format!("wh workers config {} --slots {cap}, or raise slots_ceiling in ~/.config/wheelhouse/worker.json on {}", w.label, w.label)),
+                    )
+                    .about(subject(w)),
+                );
+            }
+        }
+        if online && w.config.revision > 0 {
+            let applied = w.config_report.as_ref().map_or(0, |r| r.applied_revision);
+            if applied < w.config.revision {
+                out.push(
+                    Check::new(
+                        "worker_config",
+                        Level::Warn,
+                        format!("{} has not applied config rev {} yet (applied rev {applied})", w.label, w.config.revision),
+                        Some(format!("wh workers config {}", w.label)),
+                    )
+                    .about(subject(w)),
+                );
+            }
+        }
+        if online && let Some(agents) = w.caps.as_ref().and_then(|c| c["agents"].as_array()) {
+            let missing_hooks: Vec<&str> = agents.iter().filter(|a| a["hooks"].as_bool() == Some(false)).filter_map(|a| a["app"].as_str()).collect();
+            if !missing_hooks.is_empty() {
+                out.push(
+                    Check::new(
+                        "worker_config",
+                        Level::Warn,
+                        format!("{} is missing Wheelhouse hooks for: {}", w.label, missing_hooks.join(", ")),
+                        Some(format!("run `wh hooks install` on {}", w.label)),
+                    )
+                    .about(subject(w)),
+                );
+            }
+        }
     }
 }
 

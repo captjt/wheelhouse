@@ -1418,6 +1418,7 @@ async fn r1_open1_register_requeues_superseded_when_features_grow() {
             subagents: Vec::new(),
         },
         cursors: Cursors { commands_acked: 0, written: Vec::new() },
+        config_report: None,
     };
 
     // 1. Worker rolls back to minor 0 (features shrink to empty) -> Register supersedes ReleaseLineage.

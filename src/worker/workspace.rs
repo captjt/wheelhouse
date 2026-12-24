@@ -667,15 +667,23 @@ impl Worker {
         Ok(Some(canon))
     }
 
-    /// The clones it can prepare from, by repo: the settings' own, or
-    /// Build's and Review's config when the worker reports repos (the hub's).
+    /// The clones it can prepare from, by repo: legacy Build/Review config (when
+    /// enabled), test overrides, plus decoupled worker `checkouts` (from `worker.json`
+    /// or pushed by the control plane via `config.v1`). Worker `checkouts` work even
+    /// when local Review/Build configs are absent or disabled.
     /// Blocking: run it off the async threads.
     fn clones(&self) -> BTreeMap<String, PathBuf> {
-        match &self.settings.workspace.clones {
+        let mut out = match &self.settings.workspace.clones {
             Some(c) => c.clone(),
             None if self.settings.repos.is_some() => configured_clones(),
             None => BTreeMap::new(),
+        };
+        for (repo, path) in self.effective_checkouts() {
+            if path.is_dir() {
+                out.insert(repo, path);
+            }
         }
+        out
     }
 
     async fn clones_now(&self) -> BTreeMap<String, PathBuf> {
@@ -1004,8 +1012,9 @@ impl Worker {
         }
         super::link::refresh_disk(root.clone()).await;
         let free = super::link::disk_free_mb(&root);
-        if free > 0 && free < self.settings.workspace.min_disk_mb {
-            return Err(Refusal::new(ReasonCode::DiskLow, false, format!("{free} MiB free, below {} MiB", self.settings.workspace.min_disk_mb)));
+        let min_disk = self.effective_min_disk_mb();
+        if free > 0 && free < min_disk {
+            return Err(Refusal::new(ReasonCode::DiskLow, false, format!("{free} MiB free, below {min_disk} MiB")));
         }
         if std::fs::symlink_metadata(path).is_ok() {
             let _ = tokio::fs::remove_dir_all(path).await;
@@ -1613,8 +1622,9 @@ impl Worker {
         // The free space ws/'s volume keeps (0: not known yet, which passes).
         super::link::refresh_disk(at.root.to_path_buf()).await;
         let free = super::link::disk_free_mb(at.root);
-        if free > 0 && free < self.settings.workspace.min_disk_mb {
-            return Err(Refusal::new(ReasonCode::DiskLow, false, format!("{free} MiB free where worktrees go, below {} MiB", self.settings.workspace.min_disk_mb)));
+        let min_disk = self.effective_min_disk_mb();
+        if free > 0 && free < min_disk {
+            return Err(Refusal::new(ReasonCode::DiskLow, false, format!("{free} MiB free where worktrees go, below {min_disk} MiB")));
         }
         // A folder an earlier boot left for this attempt is this worker's own.
         if std::fs::symlink_metadata(path).is_ok() {
@@ -2176,8 +2186,11 @@ impl RepoWatch {
             return false;
         }
         self.checked = Instant::now();
-        let Some(list) = w.settings.repos else { return false };
-        let now = tokio::task::spawn_blocking(list).await.unwrap_or_default();
+        let mut now = match w.settings.repos {
+            Some(list) => tokio::task::spawn_blocking(list).await.unwrap_or_default(),
+            None => BTreeSet::new(),
+        };
+        now.extend(w.effective_config_repos());
         now != self.sent
     }
 }

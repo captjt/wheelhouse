@@ -196,6 +196,7 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
 /// - `PUT` / `DELETE /api/v1/pools/{name}`
 /// - `POST /api/v1/workers/invites`
 /// - `POST /api/v1/workers/{worker}/commands`
+/// - `PATCH /api/v1/workers/{worker}/config`
 /// - `POST /api/v1/bindings/{binding}/deliveries` (typing into a remote
 ///   agent's pane, the fleet's `/send`),
 ///   `POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve`, and
@@ -222,6 +223,7 @@ pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
                 | ["", "api", "review", "retry"]
         ),
         Method::GET => matches!(parts.as_slice(), ["", "api", "v1", "workers", _, "browse"]),
+        Method::PATCH => matches!(parts.as_slice(), ["", "api", "v1", "workers", _, "config"]),
         Method::PUT | Method::DELETE => matches!(parts.as_slice(), ["", "api", "v1", "pools", _]),
         _ => false,
     }

@@ -19,7 +19,7 @@ use crate::execution::ids::{AttemptRef, Digest, EffectId, GitOid, ProviderId, Ru
 use crate::execution::state::{AttemptPhase, Desired, Observation, RunState, RunStatus};
 use crate::execution::views::{AttemptBrief, LineageCheckpoint, LineageState, LineageView, LinkView, PoolKind, PoolMember, PoolView, ProviderView, RuntimeView, WorkerView};
 use crate::execution::wire::{CapacityNow, Coverage, PoolOffer};
-use crate::execution::worker::{Capabilities, CreateIdempotency, Grant, ProviderKind, WorkerKind, WorkerState};
+use crate::execution::worker::{Capabilities, CreateIdempotency, Grant, ProviderKind, WorkerConfig, WorkerConfigReport, WorkerKind, WorkerState};
 use crate::execution::workspace::Checkpoint;
 
 /// A worker's link facts, which the store doesn't hold. `worker_api::Links`
@@ -167,18 +167,22 @@ pub fn effective_slots(grant: &Grant, caps: Option<&Capabilities>) -> Option<u32
 /// (`Clock::wall`), which an observation's age counts to. None for a
 /// worker there isn't.
 pub fn worker_view(c: &Connection, w: WorkerId, links: &dyn LinkSource, now: &str) -> Result<Option<WorkerView>> {
-    type Row = (String, String, String, i64, i64, String, Option<String>, Option<String>, String);
+    type Row = (String, String, String, i64, i64, String, Option<String>, Option<String>, String, Option<String>, Option<String>);
     let row: Option<Row> = c
-        .query_row("SELECT label, kind, state, enrollment, revision, grant_json, capabilities, last_seen_at, obs_quality FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
-        })
+        .query_row(
+            "SELECT label, kind, state, enrollment, revision, grant_json, capabilities, last_seen_at, obs_quality, config_json, config_report_json FROM exec_workers WHERE worker_id = ?1",
+            [w.hex()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+        )
         .optional()?;
-    let Some((label, kind, state, enrollment, revision, grant, caps, last_seen_at, quality)) = row else { return Ok(None) };
+    let Some((label, kind, state, enrollment, revision, grant, caps, last_seen_at, quality, config_raw, config_report_raw)) = row else { return Ok(None) };
     let kind: WorkerKind = cs::parse(&kind)?;
     let state: WorkerState = cs::parse(&state)?;
     let grant: Grant = serde_json::from_str(&grant).with_context(|| format!("worker {w}'s grant"))?;
     // What a worker sent that this build can't read is shown as unknown.
     let capabilities: Option<Capabilities> = caps.and_then(|x| serde_json::from_str(&x).ok());
+    let config: Option<WorkerConfig> = config_raw.and_then(|x| serde_json::from_str::<WorkerConfig>(&x).ok()).filter(|cfg| cfg.revision > 0 || !cfg.is_empty());
+    let config_report: Option<WorkerConfigReport> = config_report_raw.and_then(|x| serde_json::from_str(&x).ok());
     let slots = effective_slots(&grant, capabilities.as_ref());
     let charged = cs::charged(c, &cs::slot_class(w))?.min(u64::from(u32::MAX)) as u32;
     // Its last report, with the control plane's own numbers for its slots:
@@ -267,6 +271,8 @@ pub fn worker_view(c: &Connection, w: WorkerId, links: &dyn LinkSource, now: &st
         attempts,
         quarantine_reason,
         last_seen_at,
+        config,
+        config_report,
     }))
 }
 

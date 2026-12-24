@@ -315,7 +315,7 @@ impl Worker {
         let now = Instant::now();
         let register_late = l.registered.is_none()
             && matches!(l.create, CreateOutcome::Created { .. })
-            && self.mem(|m| *m.created_at.entry(key).or_insert(now)).elapsed() > self.settings.register_deadline;
+            && self.mem(|m| *m.created_at.entry(key).or_insert(now)).elapsed() > self.effective_register_deadline();
         let (labelled, ambiguous) = match (l.block(), l.label.as_deref()) {
             (None, Some(name)) => {
                 let named: Vec<&PaneView> = panes.iter().filter(|p| format!("{}/{}", p.session_label, p.label) == name).collect();

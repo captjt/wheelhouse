@@ -98,7 +98,17 @@ async fn the_link_source_answers_from_the_register_and_its_exchanges() {
     // A partial inventory's coverage is what the runtime shows next.
     let mut inv = super::tests::inventory(2, Some(1), "host-mbp");
     inv.runtimes[0].coverage = Coverage::Partial { missing: vec!["s1".into()] };
-    let body = serde_json::to_vec(&ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: vec![], inventory: Some(inv), wait_ms: 0, rpc_replies: vec![] }).unwrap();
+    let body = serde_json::to_vec(&ExchangeRequest {
+        header: w.header.clone(),
+        ack_commands: 0,
+        events: vec![],
+        inventory: Some(inv),
+        wait_ms: 0,
+        rpc_replies: vec![],
+        config_report: None,
+        capabilities: None,
+    })
+    .unwrap();
     send(&shared, c.request("POST", "/worker/v1/exchange", &body)).await;
     assert!(matches!(links.runtimes(c.worker).unwrap()[0].coverage, Coverage::Partial { .. }));
     assert_eq!(links.link(c.worker).unwrap().inventory_rev, 2);
@@ -483,13 +493,14 @@ fn rotate_and_register(shared: &Shared) -> (Authed, Welcome) {
         pools: vec![],
         inventory: super::tests::inventory(1, None, "3f1c2b7a-5d4e-4c3b-9a8f-7e6d5c4b3a21"),
         cursors: wire::Cursors { commands_acked: 0, written: vec![] },
+        config_report: None,
     };
     let w = register(shared, &who, reg).unwrap_or_else(|e| panic!("{:?}", e.api));
     (who, w)
 }
 
 async fn send_as(shared: &Shared, who: &Authed, w: &Welcome, events: Vec<WireEvent>) -> ExchangeResponse {
-    let req = ExchangeRequest { header: w.header.clone(), ack_commands: 0, events, inventory: None, wait_ms: 0, rpc_replies: vec![] };
+    let req = ExchangeRequest { header: w.header.clone(), ack_commands: 0, events, inventory: None, wait_ms: 0, rpc_replies: vec![], config_report: None, capabilities: None };
     let (_, _, _, bytes) = exchange(shared, who, req).await.unwrap_or_else(|e| panic!("{:?}", e.api));
     serde_json::from_slice(&bytes).unwrap()
 }
@@ -531,6 +542,8 @@ async fn after_a_rotation_the_attempt_stream_goes_on_and_a_new_key_receipt_is_ad
         inventory: None,
         wait_ms: 0,
         rpc_replies: vec![],
+        config_report: None,
+        capabilities: None,
     };
     assert!(exchange(&shared, &old, req).await.is_err(), "an old session's exchange is refused");
     // A request the old key signs at the old enrollment: 401, never taken.

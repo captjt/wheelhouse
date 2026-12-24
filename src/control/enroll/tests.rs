@@ -343,3 +343,125 @@ fn sandbox_credential_total_life_is_at_most_15_minutes() {
     assert!(verify_sandbox(&mint(t0_s - 300), &check_at(t0_s)).is_ok(), "300 s past exp accepted");
     assert!(verify_sandbox(&mint(t0_s - 301), &check_at(t0_s)).is_err(), "301 s past exp refused");
 }
+
+/// Centralized per-worker configuration: `GET`/`PATCH /api/v1/workers/{w}/config`,
+/// CAS (`expected_revision`), `command_id` idempotency, validation bounds, `null`
+/// override clearing, `WorkerView` + change-feed propagation, and agent `403` guard.
+#[tokio::test]
+async fn worker_config_get_patch_cas_validation_null_clear_and_agent_guard() {
+    let shared = hub();
+    let c = Caller::new(&shared, "mbp", laptop_key());
+
+    // Initial GET returns revision 0 and system defaults as effective.
+    let v0 = get_config(&shared, "mbp").unwrap();
+    assert_eq!(v0.worker, c.worker);
+    assert_eq!(v0.revision, 0);
+    assert!(v0.desired.is_empty());
+    assert_eq!(v0.effective.min_disk_mb, Some(2048));
+    assert_eq!(v0.effective.register_deadline_s, Some(60));
+    assert_eq!(v0.effective.rex.as_deref(), Some("auto"));
+
+    // PATCH with command_id updates desired config, bumps revision to 1, and audits.
+    let cmd_id = crate::execution::ids::CommandId(cs::new_id());
+    let req1: PatchWorkerConfig = serde_json::from_value(json!({
+        "expected_revision": 0,
+        "command_id": cmd_id,
+        "patch": {
+            "slots": 6,
+            "min_disk_mb": 4096,
+            "register_deadline_s": 90,
+            "rex": "api",
+            "power_keep_awake": true,
+            "power_on_battery": true,
+            "checkouts": { "Acme/API": "~/git/api" },
+            "allowed_folders": ["~/git"],
+            "path_dirs": ["/opt/homebrew/bin"]
+        }
+    }))
+    .unwrap();
+    let raw1 = patch_config(&shared, "mbp", &req1).unwrap();
+    let v1: WorkerConfigView = serde_json::from_str(&raw1).unwrap();
+    assert_eq!(v1.revision, 1);
+    assert_eq!(v1.desired.slots, Some(6));
+    assert_eq!(v1.desired.min_disk_mb, Some(4096));
+    assert_eq!(v1.desired.register_deadline_s, Some(90));
+    assert_eq!(v1.desired.rex.as_deref(), Some("api"));
+    assert_eq!(v1.desired.power_keep_awake, Some(true));
+    assert_eq!(v1.desired.power_on_battery, Some(true));
+    assert_eq!(v1.desired.checkouts.as_ref().and_then(|m| m.get("acme/api")).map(String::as_str), Some("~/git/api"));
+    assert_eq!(v1.effective.slots, Some(6));
+
+    // Idempotent replay with same command_id returns identical bytes.
+    assert_eq!(patch_config(&shared, "mbp", &req1).unwrap(), raw1);
+    // Reusing command_id with different body returns 409 request_conflict.
+    let conflict: PatchWorkerConfig = serde_json::from_value(json!({
+        "expected_revision": 0,
+        "command_id": cmd_id,
+        "patch": { "slots": 3 }
+    }))
+    .unwrap();
+    assert_eq!(patch_config(&shared, "mbp", &conflict).unwrap_err().code, ErrorCode::RequestConflict);
+
+    // Stale expected_revision returns 409 stale_revision with current revision.
+    let stale: PatchWorkerConfig = serde_json::from_value(json!({
+        "expected_revision": 0,
+        "patch": { "slots": 3 }
+    }))
+    .unwrap();
+    let stale_err = patch_config(&shared, "mbp", &stale).unwrap_err();
+    assert_eq!((stale_err.code, stale_err.revision), (ErrorCode::StaleRevision, Some(1)));
+
+    // Validation rejects unknown keys, out-of-range bounds, bad rex, bad checkout slug, relative paths.
+    for bad in [
+        json!({ "expected_revision": 1, "patch": { "unknown_key": 1 } }),
+        json!({ "expected_revision": 1, "patch": { "slots": 10001 } }),
+        json!({ "expected_revision": 1, "patch": { "min_disk_mb": 2000000 } }),
+        json!({ "expected_revision": 1, "patch": { "register_deadline_s": 5 } }),
+        json!({ "expected_revision": 1, "patch": { "register_deadline_s": 601 } }),
+        json!({ "expected_revision": 1, "patch": { "rex": "herdr" } }),
+        json!({ "expected_revision": 1, "patch": { "checkouts": { "not-a-slug": "/tmp/a" } } }),
+        json!({ "expected_revision": 1, "patch": { "checkouts": { "acme/api": "relative/path" } } }),
+        json!({ "expected_revision": 1, "patch": { "allowed_folders": ["relative"] } }),
+    ] {
+        let req: PatchWorkerConfig = serde_json::from_value(bad).unwrap();
+        assert_eq!(patch_config(&shared, "mbp", &req).unwrap_err().code, ErrorCode::InvalidSpec);
+    }
+
+    // Sending null clears control-plane override back to local/default and bumps revision to 2.
+    let clear: PatchWorkerConfig = serde_json::from_value(json!({
+        "expected_revision": 1,
+        "patch": { "slots": null, "checkouts": null, "rex": null }
+    }))
+    .unwrap();
+    let v2: WorkerConfigView = serde_json::from_str(&patch_config(&shared, "mbp", &clear).unwrap()).unwrap();
+    assert_eq!(v2.revision, 2);
+    assert_eq!(v2.desired.slots, None);
+    assert_eq!(v2.desired.checkouts, None);
+    assert_eq!(v2.desired.rex, None);
+    assert_eq!(v2.effective.rex.as_deref(), Some("auto"));
+
+    // WorkerView exposes config and exec_audit recorded config updates.
+    {
+        let core = shared.lock();
+        let view = crate::control::views::worker_view(core.store.conn(), c.worker, &crate::control::views::NoLinks, &core.clock.wall()).unwrap().unwrap();
+        assert_eq!(view.config.as_ref().map(|cfg| cfg.revision), Some(2));
+        let audit_n: i64 = core.store.conn().query_row("SELECT COUNT(*) FROM exec_audit WHERE action = 'config'", [], |r| r.get(0)).unwrap();
+        assert_eq!(audit_n, 2);
+    }
+
+    // Agent caller guard: PATCH /api/v1/workers/{w}/config is owner-gated (403 for agent processes).
+    assert!(crate::peer::acts_on_owner_gate(&axum::http::Method::PATCH, &format!("/api/v1/workers/{}/config", c.worker.hex())));
+    assert_eq!(crate::peer::guarded(&axum::http::Method::PATCH, &format!("/api/v1/workers/{}/config", c.worker.hex())), Some(crate::peer::Guarded::OwnerGate));
+    // Socket request without peer credentials fails closed with 403 on PATCH /api/v1/workers/{w}/config.
+    let req = axum::http::Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/v1/workers/{}/config", c.worker.hex()))
+        .header("host", "127.0.0.1:7500")
+        .header("x-wheelhouse", "cli")
+        .header("content-type", "application/json")
+        .extension(crate::peer::OnSocket)
+        .body(axum::body::Body::from(r#"{"expected_revision":2,"patch":{"slots":2}}"#))
+        .unwrap();
+    let (status, _, _) = send(&shared, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

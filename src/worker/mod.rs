@@ -23,6 +23,7 @@
 pub mod checkpoint;
 pub mod checks;
 pub mod commands;
+pub mod config;
 pub mod deliver;
 pub mod journal;
 #[cfg(test)]
@@ -31,6 +32,7 @@ pub mod link;
 pub mod local;
 pub mod observe;
 pub mod partition;
+pub mod probe;
 pub mod readiness;
 pub mod recover;
 pub mod remote;
@@ -49,9 +51,9 @@ pub mod workspace;
 pub mod wrapper;
 
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::execution::codes::ReasonCode;
@@ -104,6 +106,16 @@ pub struct Settings {
     /// Build and Review configure, unless a test gives its own, and the git
     /// it runs.
     pub workspace: workspace::Settings,
+    /// When true, probe real installed agent CLIs, hooks, and developer tools
+    /// on PATH (enabled by `worker::boot`; off by default in unit tests).
+    pub probe: bool,
+    /// When true, load and hot-reload `~/.config/wheelhouse/worker.json` +
+    /// `settings.json` local config overrides (enabled by `worker::boot`).
+    pub use_local_config: bool,
+    /// Optional explicit path to `worker.json` (for tests).
+    pub worker_config_path: Option<PathBuf>,
+    /// Optional initial local config file (for tests without touching disk).
+    pub initial_local_config: Option<config::LocalWorkerFile>,
 }
 
 impl Settings {
@@ -121,6 +133,10 @@ impl Settings {
             slots: u32::MAX,
             repos: None,
             workspace: Default::default(),
+            probe: false,
+            use_local_config: false,
+            worker_config_path: None,
+            initial_local_config: None,
         }
     }
 
@@ -243,6 +259,9 @@ pub struct Inner {
     pub rex: rex::RexAdapter,
     pub observe: Arc<dyn Observe>,
     pub settings: Settings,
+    /// Leaf RwLock for hot-reloadable worker configuration (`config.v1`).
+    /// Never held across I/O, awaits, or the hub lock.
+    live_config: RwLock<config::LiveConfig>,
     admit: OnceLock<Arc<dyn Admit>>,
     blobs: OnceLock<Arc<dyn Blobs>>,
     mem: Mutex<Memory>,
@@ -302,7 +321,25 @@ impl Worker {
         for p in remote::Pin::all(&journal)? {
             partition.set_name(p.control, p.name());
         }
-        Ok(Worker(Arc::new(Inner {
+        let local_file = if let Some(init) = settings.initial_local_config.clone() {
+            Some(init)
+        } else if settings.use_local_config {
+            let wf = settings.worker_config_path.clone().unwrap_or_else(config::worker_config_path);
+            let sv = crate::settings::load().unwrap_or_default();
+            Some(config::load_local(&wf, &sv))
+        } else {
+            None
+        };
+        let mut live_cfg = config::LiveConfig::from_settings(&settings, local_file);
+        for (k, v) in journal.metas(config::META_CONFIG_PREFIX)? {
+            let Some(hex) = k.strip_prefix(config::META_CONFIG_PREFIX) else { continue };
+            if let (Ok(cid), Ok(cfg)) = (ControlId::parse(hex), serde_json::from_str::<crate::execution::worker::WorkerConfig>(&v)) {
+                live_cfg.applied_revision.insert(cid, cfg.revision);
+                live_cfg.remote_by_control.insert(cid, cfg);
+            }
+        }
+        live_cfg.recompute();
+        let w = Worker(Arc::new(Inner {
             journal: Mutex::new(journal),
             worker,
             boot,
@@ -313,6 +350,7 @@ impl Worker {
             rex,
             observe,
             settings,
+            live_config: RwLock::new(live_cfg),
             admit: OnceLock::new(),
             blobs: OnceLock::new(),
             mem: Mutex::new(Memory { draining, ..Memory::default() }),
@@ -322,7 +360,9 @@ impl Worker {
             path_env: OnceLock::new(),
             creates: tokio::sync::watch::Sender::new(0),
             remote: remote::Remotes::default(),
-        })))
+        }));
+        w.sync_rex_setting();
+        Ok(w)
     }
 
     /// Lock-free handle to `worker::results` state for `agents::tick`.
@@ -412,6 +452,145 @@ impl Worker {
         f(&mut self.mem.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    // ---- Hot-reloadable worker configuration (`config.v1`) --------------------
+
+    /// Effective slot limit (`u32::MAX` for unlimited/0).
+    pub fn effective_slots(&self) -> u32 {
+        let s = self.live_config.read().unwrap_or_else(|e| e.into_inner()).effective.slots.unwrap_or(0);
+        if s == 0 { u32::MAX } else { s }
+    }
+
+    /// Effective wrapper register deadline.
+    pub fn effective_register_deadline(&self) -> Duration {
+        let secs = self.live_config.read().unwrap_or_else(|e| e.into_inner()).effective.register_deadline_s;
+        match secs {
+            Some(s) if s > 0 => Duration::from_secs(s),
+            _ => self.settings.register_deadline,
+        }
+    }
+
+    /// Effective minimum free disk MiB for workspace prep.
+    pub fn effective_min_disk_mb(&self) -> u64 {
+        self.live_config.read().unwrap_or_else(|e| e.into_inner()).effective.min_disk_mb.unwrap_or(self.settings.workspace.min_disk_mb)
+    }
+
+    /// Effective repo checkouts from local + control-plane config (tilde-expanded).
+    pub fn effective_checkouts(&self) -> BTreeMap<String, PathBuf> {
+        let raw = self.live_config.read().unwrap_or_else(|e| e.into_inner()).effective.checkouts.clone().unwrap_or_default();
+        raw.into_iter().filter(|(k, v)| crate::execution::worker::WorkerConfig::valid_repo_slug(k) && !v.trim().is_empty()).map(|(k, v)| (k, config::expand_tilde(&v))).collect()
+    }
+
+    /// Existing local checkout repo slugs declared in worker config (decoupled from Review/Build).
+    pub fn effective_config_repos(&self) -> BTreeSet<String> {
+        self.effective_checkouts().into_iter().filter(|(_, p)| p.is_dir()).map(|(slug, _)| slug).collect()
+    }
+
+    /// Check whether a Folder workspace path is allowed by this worker's effective `allowed_folders`.
+    pub fn folder_allowed(&self, path: &Path) -> std::result::Result<(), String> {
+        let allowed = self.live_config.read().unwrap_or_else(|e| e.into_inner()).effective.allowed_folders.clone();
+        config::check_folder_allowed(path, allowed.as_deref())
+    }
+
+    /// Effective extra PATH directories from worker config (tilde-expanded).
+    pub fn effective_path_dirs(&self) -> Vec<String> {
+        let raw = self.live_config.read().unwrap_or_else(|e| e.into_inner()).effective.path_dirs.clone().unwrap_or_default();
+        raw.into_iter().map(|p| config::expand_tilde(&p).to_string_lossy().into_owned()).filter(|p| !p.is_empty()).collect()
+    }
+
+    /// Build the worker's `WorkerConfigReport` for `control`.
+    pub fn config_report(&self, control: ControlId) -> crate::execution::worker::WorkerConfigReport {
+        let used = self.rex.in_use();
+        self.live_config.read().unwrap_or_else(|e| e.into_inner()).report(control, used.backend.to_string(), used.why)
+    }
+
+    /// Apply a `WorkerConfig` pushed by `control` (`Welcome.config` or `ExchangeResponse.config`)
+    /// live without restarting the worker. Persists to `wj_meta` and wakes exchanges.
+    pub fn apply_remote_config(&self, control: ControlId, cfg: crate::execution::worker::WorkerConfig) {
+        if let Ok(json) = serde_json::to_string(&cfg) {
+            let key = format!("{}{}", config::META_CONFIG_PREFIX, control.hex());
+            if let Err(e) = self.journal(|j| j.set_meta(&key, &json)) {
+                say!("worker: persisting remote config from {}: {e:#}", control.short());
+            }
+        }
+        let (path_changed, power_ov) = {
+            let mut lc = self.live_config.write().unwrap_or_else(|e| e.into_inner());
+            let prev_path = lc.effective.path_dirs.clone();
+            lc.applied_revision.insert(control, cfg.revision);
+            lc.remote_by_control.insert(control, cfg);
+            lc.recompute();
+            let path_changed = lc.effective.path_dirs != prev_path;
+            let power_ov = (lc.effective.power_keep_awake, lc.effective.power_on_battery);
+            (path_changed, power_ov)
+        };
+        if path_changed {
+            probe::invalidate();
+        }
+        self.sync_rex_setting();
+        self.sync_power_override(power_ov);
+        self.events.notify_waiters();
+    }
+
+    /// Reload local config (`worker.json` + `settings.json`), recompute effective settings,
+    /// invalidate cached probes if PATH changed, and wake links so Studio sees the update.
+    pub fn reload_local_config(&self) {
+        let (use_files, path_override) = {
+            let lc = self.live_config.read().unwrap_or_else(|e| e.into_inner());
+            (lc.use_local_files, lc.worker_file_override.clone())
+        };
+        if !use_files {
+            return;
+        }
+        let wf = path_override.unwrap_or_else(config::worker_config_path);
+        let sv = crate::settings::load().unwrap_or_default();
+        let loaded = config::load_local(&wf, &sv);
+        let power_ov = {
+            let mut lc = self.live_config.write().unwrap_or_else(|e| e.into_inner());
+            lc.local = loaded.config;
+            lc.locked_keys = loaded.locked_keys;
+            lc.slots_ceiling = loaded.slots_ceiling;
+            lc.recompute();
+            (lc.effective.power_keep_awake, lc.effective.power_on_battery)
+        };
+        probe::invalidate();
+        self.sync_rex_setting();
+        self.sync_power_override(power_ov);
+        self.events.notify_waiters();
+    }
+
+    fn sync_rex_setting(&self) {
+        let rex = self.live_config.read().unwrap_or_else(|e| e.into_inner()).effective.rex.clone();
+        if let Some(r) = rex.as_deref() {
+            let parsed = match r {
+                "auto" => rex::RexSetting::Auto,
+                "api" => rex::RexSetting::Api,
+                "cli" => rex::RexSetting::Cli,
+                _ => return,
+            };
+            self.rex.set_setting(parsed);
+        }
+    }
+
+    fn sync_power_override(&self, (keep, battery): (Option<bool>, Option<bool>)) {
+        // Only the installed hub worker controls this Mac's live macOS power assertions
+        // (isolated test workers must not mutate process-global power state).
+        if installed().is_some_and(|w| w.worker == self.worker) {
+            crate::power::set_worker_override(keep, battery);
+        }
+    }
+
+    /// Base PATH synchronously (without blocking on a login shell), combined with `effective_path_dirs`.
+    pub(crate) fn effective_path_sync(&self) -> String {
+        let base = self.settings.path.clone().or_else(|| self.path_env.get().cloned()).unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+        let extra = self.effective_path_dirs();
+        if extra.is_empty() {
+            base
+        } else if base.is_empty() {
+            extra.join(":")
+        } else {
+            format!("{}:{base}", extra.join(":"))
+        }
+    }
+
     /// Queue an ephemeral RPC reply for `control` and wake the link's exchange immediately.
     pub(super) fn push_rpc_reply(&self, control: ControlId, reply: crate::execution::wire::RpcReply) {
         self.mem(|m| {
@@ -437,16 +616,24 @@ impl Worker {
     }
 
     /// The PATH a Launch gets: the setting's, or the login shell's,
-    /// read once per boot, off the hub's lock.
+    /// read once per boot, off the hub's lock, prepended with any effective `path_dirs`.
     pub async fn path_env(&self) -> String {
-        if let Some(p) = &self.settings.path {
-            return p.clone();
+        let base = if let Some(p) = &self.settings.path {
+            p.clone()
+        } else if let Some(p) = self.path_env.get() {
+            p.clone()
+        } else {
+            let p = tokio::task::spawn_blocking(|| crate::review::agentcli::agent_path(&[])).await.unwrap_or_default();
+            self.path_env.get_or_init(|| p).clone()
+        };
+        let extra = self.effective_path_dirs();
+        if extra.is_empty() {
+            base
+        } else if base.is_empty() {
+            extra.join(":")
+        } else {
+            format!("{}:{base}", extra.join(":"))
         }
-        if let Some(p) = self.path_env.get() {
-            return p.clone();
-        }
-        let p = tokio::task::spawn_blocking(|| crate::review::agentcli::agent_path(&[])).await.unwrap_or_default();
-        self.path_env.get_or_init(|| p).clone()
     }
 
     /// The wrapper's argv for a launch: `<wh> __activate --correlation <hex> --socket <path>`.

@@ -118,7 +118,7 @@ struct Choice {
 }
 
 pub struct RexAdapter {
-    setting: RexSetting,
+    setting: Mutex<RexSetting>,
     cli: Rex,
     api: ApiRex,
     ids: Arc<Mutex<RexIds>>,
@@ -194,7 +194,7 @@ impl RexAdapter {
     fn build(setting: RexSetting, endpoint: std::result::Result<::rex::Endpoint, String>, waits: Waits) -> RexAdapter {
         let ids = Arc::new(Mutex::new(RexIds::default()));
         RexAdapter {
-            setting,
+            setting: Mutex::new(setting),
             cli: Rex::default(),
             api: ApiRex::new(endpoint, ids.clone(), waits),
             ids,
@@ -205,7 +205,24 @@ impl RexAdapter {
     }
 
     pub fn setting(&self) -> RexSetting {
-        self.setting
+        *self.setting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Update the desired Rex backend live (`config.v1` hot reload). Resets the
+    /// cached decision when the setting changes so the next operation re-evaluates.
+    pub fn set_setting(&self, next: RexSetting) {
+        let changed = {
+            let mut s = self.setting.lock().unwrap_or_else(|e| e.into_inner());
+            if *s == next {
+                false
+            } else {
+                *s = next;
+                true
+            }
+        };
+        if changed {
+            self.choice(|c| c.decided = false);
+        }
     }
 
     fn choice<R>(&self, f: impl FnOnce(&mut Choice) -> R) -> R {
@@ -301,7 +318,7 @@ impl RexAdapter {
     }
 
     async fn decide(&self) {
-        let (api, why) = match self.setting {
+        let (api, why) = match self.setting() {
             RexSetting::Cli => (false, "cli: execution.rex is cli".to_string()),
             RexSetting::Auto if wh_rex_set() => (false, "cli: WH_REX set".to_string()),
             RexSetting::Auto => match self.api.connect(true).await {
@@ -326,7 +343,7 @@ impl RexAdapter {
     /// installed: no `server.status` read can then show it a Rex that came
     /// up since the worker booted.
     pub async fn try_api_again(&self) {
-        if self.setting != RexSetting::Auto || wh_rex_set() || self.on_api() {
+        if self.setting() != RexSetting::Auto || wh_rex_set() || self.on_api() {
             return;
         }
         let _one = self.choosing.lock().await;
@@ -345,7 +362,7 @@ impl RexAdapter {
         }
         match self.api.connected().await {
             Ok(c) => Ok(Some(c)),
-            Err(e) if self.setting == RexSetting::Auto && self.api.failures() >= FALLBACK_AFTER => {
+            Err(e) if self.setting() == RexSetting::Auto && self.api.failures() >= FALLBACK_AFTER => {
                 say!("worker: Rex's API is gone ({e:#})");
                 self.set(false, format!("cli: fell back after {FALLBACK_AFTER} failed reconnects"));
                 Ok(None)
@@ -373,7 +390,7 @@ impl RexAdapter {
             }
         };
         let before = std::mem::replace(&mut *self.ids.lock().unwrap_or_else(|e| e.into_inner()), now.clone());
-        let again = choose_again(self.setting, wh_rex_set(), self.on_api(), &self.choice(|c| c.at_boot.clone()), &now.boot);
+        let again = choose_again(self.setting(), wh_rex_set(), self.on_api(), &self.choice(|c| c.at_boot.clone()), &now.boot);
         if again {
             let _one = self.choosing.lock().await;
             self.decide().await;
