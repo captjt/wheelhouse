@@ -1404,7 +1404,7 @@ async fn run_checks(State(shared): State<Shared>, Path(id): Path<String>) -> Api
         }
         // Prefer the live HEAD straight off the remote worker's worktree when reachable.
         let live_head = if let Some(attempt) = active_attempt {
-            let ask = crate::diffs::Ask { stat: true, ..Default::default() };
+            let ask = crate::execution::wire::DiffAsk { stat: true, ..Default::default() };
             crate::control::rpc::call(
                 &shared,
                 worker_id,
@@ -1586,10 +1586,11 @@ async fn fetch_remote_diff(
     target: (crate::execution::ids::AttemptRef, crate::execution::ids::WorkerId, String, bool, Option<String>),
 ) -> Result<Value> {
     let (attempt, worker, label, live, base) = target;
+    let wire_ask = crate::execution::wire::DiffAsk { from: ask.from.clone(), to: ask.to.clone(), path: ask.path.clone(), old_path: ask.old_path.clone(), stat: ask.stat };
     let mut v = crate::control::rpc::call(
         shared,
         worker,
-        crate::execution::wire::RpcRequest::GitDiff { attempt, docket: id.to_string(), live: Some(live), base, ask: ask.clone() },
+        crate::execution::wire::RpcRequest::GitDiff { attempt, docket: id.to_string(), live: Some(live), base, ask: wire_ask },
         Duration::from_secs(30),
     )
     .await

@@ -426,5 +426,11 @@ its trust boundary (docs/security.md).
 | `hub.luajit` | file path | `"luajit"` | `WH_LUAJIT` | Program path used to evaluate review.lua and build.lua. (read-only) (restart required) |
 | `hub.tailscale` | file path | `"tailscale"` | `WH_TAILSCALE` | Program path used for tailscale status and serve. (read-only) (restart required) |
 | `hub.web_dir` | folder path | none | `WH_WEB_DIR` | Directory served for the web UI instead of the embedded bundle. (read-only) (restart required) |
+| `hub.control` | text | none | `WH_CONTROL` | Control-plane URL targeted by the wh CLI (overrides execution.control unless --local or WH_LOCAL is set). (read-only) |
+| `hub.local` | boolean | `false` | `WH_LOCAL` | Forces the wh CLI to talk to the local Unix socket instead of a remote control plane (same as --local). (read-only) |
+| `hub.worker_config` | file path | `"~/.config/wheelhouse/worker.json"` | `WH_WORKER_CONFIG` | Path to this Mac's local worker.json configuration file. (read-only) |
+| `hub.git_host` | text | `"github.com"` | `WH_GIT_HOST` | Git hostname used by the outward publisher for push remotes and GitHub Enterprise Server (default github.com). (read-only) (restart required) |
+| `hub.publisher_git` | file path | none | `WH_PUBLISHER_GIT` | Explicit absolute path to the git executable used by the outward publisher (skips standard path probing). (read-only) (restart required) |
+| `hub.publisher_gh` | file path | none | `WH_PUBLISHER_GH` | Explicit absolute path to the GitHub CLI (gh) executable used by the outward publisher (skips standard path probing). (read-only) (restart required) |
 
 <!-- END GENERATED REGISTRY -->

@@ -312,8 +312,24 @@ pub enum RpcRequest {
         live: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
-        ask: crate::diffs::Ask,
+        ask: DiffAsk,
     },
+}
+
+/// Self-contained diff query carried by [`RpcRequest::GitDiff`] (matching the
+/// JSON shape of the hub's diff request while keeping the execution protocol isolated).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffAsk {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    #[serde(default)]
+    pub stat: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

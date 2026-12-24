@@ -135,6 +135,9 @@ pub fn load_local(worker_file: &Path, settings_val: &Value) -> LocalWorkerFile {
         if c.path_dirs.is_some() {
             local.config.path_dirs = c.path_dirs;
         }
+        if c.report_unmanaged.is_some() {
+            local.config.report_unmanaged = c.report_unmanaged;
+        }
         local.locked_keys.extend(parsed.locked_keys);
         if parsed.slots_ceiling.is_some() {
             local.slots_ceiling = parsed.slots_ceiling;
@@ -201,11 +204,16 @@ impl LiveConfig {
         }
     }
 
+    /// Active control-plane managed config (highest non-zero revision across enrolled control planes).
+    pub fn active_remote(&self) -> Option<&WorkerConfig> {
+        self.remote_by_control.values().filter(|c| c.revision > 0).max_by_key(|c| c.revision)
+    }
+
     /// Recompute `effective` from `local` + the active remote config(s).
     /// When a remote control plane pushed a config, its overrides apply (preferring
     /// the highest non-zero revision across enrolled control planes if multiple exist).
     pub fn recompute(&mut self) {
-        let active_remote = self.remote_by_control.values().filter(|c| c.revision > 0).max_by_key(|c| c.revision);
+        let active_remote = self.active_remote();
         self.effective = WorkerConfig::resolve(&self.local, active_remote, &self.locked_keys, self.slots_ceiling);
     }
 

@@ -640,8 +640,8 @@ mod tests {
         assert_eq!((values(&c), helps(&c)), (vec!["mbp".to_string()], vec!["embedded · active".to_string()]));
         // The commands are there to complete (M3).
         assert_eq!(tab(&["wh", "run", ""]), ["start", "ls", "show", "why", "follow", "cancel", "retry", "resolve", "mark-lost", "help"]);
-        assert_eq!(tab(&["wh", "workers", ""]), ["ls", "show", "invite", "grant", "drain", "undrain", "revoke", "help"]);
-        assert_eq!(tab(&["wh", "worker", ""]), ["enroll", "status", "rotate", "leave", "help"]);
+        assert_eq!(tab(&["wh", "workers", ""]), ["ls", "show", "invite", "grant", "config", "drain", "undrain", "revoke", "help"]);
+        assert_eq!(tab(&["wh", "worker", ""]), ["serve", "enroll", "status", "rotate", "leave", "help"]);
         assert_eq!(tab(&["wh", "pools", ""]), ["ls", "show", "set", "rm", "help"]);
         assert_eq!(tab(&["wh", "store", ""]), ["restore", "rotate", "help"]);
         assert_eq!(tab(&["wh", "run", "start", "--priority", ""]), ["interactive", "normal", "background"]);
@@ -702,7 +702,7 @@ mod tests {
         assert_eq!(tab(&["wh", "hooks", "i"]), ["install"]);
         assert_eq!(tab(&["wh", "import", ""]), ["rex-reviewer"]);
         assert_eq!(tab(&["wh", "send", "--s"]), ["--subject"]);
-        assert_eq!(tab(&["wh", "check", "D-4", "--"]), ["--wait", "--help"]);
+        assert_eq!(tab(&["wh", "check", "D-4", "--"]), ["--wait", "--local", "--help"]);
     }
 
     fn world() -> Value {

@@ -275,6 +275,9 @@ pub struct Inner {
     /// Lock-free leaf tracking attempts whose final embedded result check finished.
     pub results: results::Results,
     pub rex: rex::RexAdapter,
+    /// Initial `RexSetting` passed to `Worker::open`, preserved whenever neither
+    /// local config nor control-plane config explicitly overrides `rex`.
+    initial_rex: rex::RexSetting,
     pub observe: Arc<dyn Observe>,
     pub settings: Settings,
     /// Leaf RwLock for hot-reloadable worker configuration (`config.v1`).
@@ -366,6 +369,7 @@ impl Worker {
             }
         }
         live_cfg.recompute();
+        let initial_rex = rex.setting();
         let w = Worker(Arc::new(Inner {
             journal: Mutex::new(journal),
             worker,
@@ -375,6 +379,7 @@ impl Worker {
             partition,
             results: results::Results::default(),
             rex,
+            initial_rex,
             observe,
             settings,
             live_config: RwLock::new(live_cfg),
@@ -531,9 +536,14 @@ impl Worker {
     }
 
     /// Whether this worker reports hand-opened local Rex agent panes (`unmanaged.v1`).
+    /// Defaults to `true` for standalone / thin workers (`wh worker serve`, no local
+    /// control plane) and `false` for embedded workers inside a full dual-brain hub
+    /// (whose own control plane already owns local unmanaged panes), unless explicitly
+    /// overridden via `worker.json` or control-plane `WorkerConfig`.
     pub fn effective_report_unmanaged(&self) -> bool {
         let g = self.live_config.read().unwrap_or_else(|e| e.into_inner());
-        g.effective.report_unmanaged.unwrap_or(true)
+        let remote_val = if g.locked_keys.contains("report_unmanaged") { None } else { g.active_remote().and_then(|r| r.report_unmanaged) };
+        remote_val.or(g.local.report_unmanaged).unwrap_or_else(|| self.admit.get().is_none())
     }
 
     /// Record an adopted hand-opened pane from `control` without disturbing the pane.
@@ -620,7 +630,17 @@ impl Worker {
     /// Build the worker's `WorkerConfigReport` for `control`.
     pub fn config_report(&self, control: ControlId) -> crate::execution::worker::WorkerConfigReport {
         let used = self.rex.in_use();
-        self.live_config.read().unwrap_or_else(|e| e.into_inner()).report(control, used.backend.to_string(), used.why)
+        let mut rep = self.live_config.read().unwrap_or_else(|e| e.into_inner()).report(control, used.backend.to_string(), used.why);
+        rep.effective.report_unmanaged = Some(self.effective_report_unmanaged());
+        rep.effective.rex = Some(
+            match self.rex.setting() {
+                rex::RexSetting::Auto => "auto",
+                rex::RexSetting::Api => "api",
+                rex::RexSetting::Cli => "cli",
+            }
+            .to_string(),
+        );
+        rep
     }
 
     /// Apply a `WorkerConfig` pushed by `control` (`Welcome.config` or `ExchangeResponse.config`)
@@ -678,16 +698,19 @@ impl Worker {
     }
 
     fn sync_rex_setting(&self) {
-        let rex = self.live_config.read().unwrap_or_else(|e| e.into_inner()).effective.rex.clone();
-        if let Some(r) = rex.as_deref() {
-            let parsed = match r {
-                "auto" => rex::RexSetting::Auto,
-                "api" => rex::RexSetting::Api,
-                "cli" => rex::RexSetting::Cli,
-                _ => return,
-            };
-            self.rex.set_setting(parsed);
-        }
+        let desired = {
+            let lc = self.live_config.read().unwrap_or_else(|e| e.into_inner());
+            let remote_rex = if lc.locked_keys.contains("rex") { None } else { lc.active_remote().and_then(|r| r.rex.as_deref()) };
+            remote_rex.or(lc.local.rex.as_deref()).map(str::to_string)
+        };
+        let next = match desired.as_deref() {
+            Some("auto") => rex::RexSetting::Auto,
+            Some("api") => rex::RexSetting::Api,
+            Some("cli") => rex::RexSetting::Cli,
+            Some(_) => return,
+            None => self.initial_rex,
+        };
+        self.rex.set_setting(next);
     }
 
     fn sync_power_override(&self, (keep, battery): (Option<bool>, Option<bool>)) {

@@ -268,8 +268,9 @@ async fn git_diff(
     docket: String,
     live_hint: Option<bool>,
     base_hint: Option<String>,
-    ask: crate::diffs::Ask,
+    ask: crate::execution::wire::DiffAsk,
 ) -> RpcReply {
+    let ask = crate::diffs::Ask { from: ask.from, to: ask.to, path: ask.path, old_path: ask.old_path, stat: ask.stat };
     if let Err(e) = ask.check() {
         return err(id, ErrorCode::Malformed, format!("{e:#}"));
     }
