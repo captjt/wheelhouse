@@ -1,0 +1,44 @@
+{
+  "about": "A docket worked for two weeks by many agents, for the phone's shots of a long record (scripts/shot.py, long_docket). Made up.",
+  "title": "Move checkout to the new payments API",
+  "agents": [
+    {"role": "lead", "app": "claude-code", "on": true, "state": "working"},
+    {"role": "migrations", "app": "codex", "on": true, "state": "working"},
+    {"role": "e2e tests", "app": "claude-code", "on": true, "state": "idle"},
+    {"role": "refunds", "app": "claude-code", "left": 1},
+    {"role": "codex reviewer", "app": "codex", "left": 1},
+    {"role": "claude reviewer", "app": "claude-code", "left": 1},
+    {"role": "webhooks", "app": "claude-code", "left": 3},
+    {"role": "load test", "app": "codex", "left": 4},
+    {"role": "docs", "app": "claude-code", "left": 5},
+    {"role": "saved cards", "app": "claude-code", "left": 7},
+    {"role": "spike", "app": "codex", "left": 10},
+    {"role": "planner", "app": "claude-code", "left": 11}
+  ],
+  "today": [
+    [4, "lead", "turn", "Refunds are on the new API in staging, and all 41 checkout tests pass. What's left: the saved cards of 312 customers, which I'd move tonight."],
+    [9, "e2e tests", "turn", "The checkout suite passes against the new sandbox: 41 tests, 3 of them new, for a card that needs 3-D Secure."],
+    [16, "you", "prompt", "Good. Keep the old client until Friday, then take it out.", "lead"],
+    [22, "migrations", "artifact", "Saved cards: what moves, and how to undo it"],
+    [31, "migrations", "turn", "The dry run moved 312 of 312 saved cards with no mismatch. It takes 40 seconds, and undoing it takes 10."],
+    [38, "lead", "note", "Decided with the refunds agent: a refund goes to whichever API took the payment, so old orders keep working."],
+    [52, "refunds", "turn", "Partial refunds work on both APIs now. The new one wants the amount in cents and the reason as a code, so I mapped our five reasons."],
+    [64, "you", "prompt", "Does a partial refund still email the customer?", "refunds"],
+    [71, "claude reviewer", "turn", "Two findings, both fixed in the last commit: a retry could charge twice, and the timeout was longer than the page's own."]
+  ],
+  "days": [
+    [1, 46], [2, 38], [3, 57], [4, 22], [5, 31], [7, 64], [8, 40], [9, 28], [10, 35], [11, 19]
+  ],
+  "lines": [
+    ["turn", "The payment form reads its key from the server now, so rotating it needs no deploy."],
+    ["note", "The sandbox rejects test cards from before October. The new ones are in the fixtures."],
+    ["prompt", "Run the whole checkout suite again, then tell the reviewer it's ready."],
+    ["turn", "Moved the last three callers off the old client. Nothing imports it but the refund path."],
+    ["turn", "Read both APIs' errors side by side: four of ours have no match, and I listed what each should say."],
+    ["artifact", "Payment errors, old and new"],
+    ["turn", "A declined card shows the bank's reason again. The test covers the six most common ones."],
+    ["note", "Webhooks from the new API arrive twice in the sandbox, so each is kept by its event id."],
+    ["turn", "The load test held 200 checkouts a second for ten minutes. The slowest one in a hundred took 410 ms."],
+    ["prompt", "Leave gift cards out of this. They're their own docket."]
+  ]
+}
