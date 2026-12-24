@@ -70,7 +70,8 @@ enum Place: Hashable {
         case .team: "team"
         case .memory: "memory"
         case .recap: "recap"
-        case .effects, .session, .saved: nil
+        case .effects: "effects"
+        case .session, .saved: nil
         }
     }
 
@@ -84,6 +85,7 @@ enum Place: Hashable {
         case "done": .done
         case "agents": .agents
         case "traffic": .traffic
+        case "effects": .effects
         case "team": .team
         case "memory": .memory
         case "recap": .recap
@@ -97,8 +99,8 @@ enum Place: Hashable {
 
     /// Places reached by G then a key, with no ⌘ number: `order` numbers ⌘1–⌘9 by
     /// position, and a tenth would ask for "⌘10". In the sidebar they sit where
-    /// `DesktopUiPrefs.defaultSidebarOrder` puts them (Traffic after Agents).
-    static let goOnly: [(Place, String)] = [(.traffic, "f")]
+    /// `DesktopUiPrefs.defaultSidebarOrder` puts them (Traffic & Effects after Agents).
+    static let goOnly: [(Place, String)] = [(.traffic, "f"), (.effects, "e")]
 
     /// Resolve a `G` then `<key>` shortcut to a place (including `.team` when in a workspace).
     static func forGoKey(_ key: String, hasTeam: Bool = false) -> Place? {
@@ -157,6 +159,13 @@ struct EffectInspectTarget: Identifiable, Hashable {
 final class WorkersNav {
     static let shared = WorkersNav()
     var selectedWorkerId: String?
+}
+
+/// Shared selection state for Settings › Providers when opened from Pools or Palette.
+@Observable @MainActor
+final class ProvidersNav {
+    static let shared = ProvidersNav()
+    var selectedProviderId: String?
 }
 
 /// One window's place: its section, what's selected in each list, and the
@@ -226,6 +235,13 @@ final class Nav {
     func openWorker(_ workerId: String? = nil) {
         WorkersNav.shared.selectedWorkerId = workerId
         UserDefaults.standard.set("workers", forKey: "settingsTab")
+        Windows.openSettings?()
+    }
+
+    /// Open Settings › Providers, optionally focusing a specific provider.
+    func openProvider(_ providerId: String? = nil) {
+        ProvidersNav.shared.selectedProviderId = providerId
+        UserDefaults.standard.set("providers", forKey: "settingsTab")
         Windows.openSettings?()
     }
 
@@ -404,6 +420,7 @@ enum Keymap {
         "x": .done,
         "n": .agents,
         "f": .traffic,
+        "e": .effects,
         "t": .team,
         "m": .memory,
         "p": .recap,
@@ -414,7 +431,7 @@ enum Keymap {
         Entry(scope: .global, key: "⌘K / /", binding: "/", action: "Command palette / search", guardNote: nil, undoSeconds: nil),
         Entry(scope: .global, key: "⌘,", binding: ",", action: "Settings", guardNote: nil, undoSeconds: nil),
         Entry(scope: .global, key: "c", binding: "c", action: "New docket", guardNote: nil, undoSeconds: nil),
-        Entry(scope: .global, key: "g then i r b a d x n f t m p s", binding: "g", action: "Go to view (Inbox, Reviews, Builds, Active, All, Done, Agents, Traffic, Team, Memory, Recap, Settings)", guardNote: nil, undoSeconds: nil),
+        Entry(scope: .global, key: "g then i r b a d x n f e t m p s", binding: "g", action: "Go to view (Inbox, Reviews, Builds, Active, All, Done, Agents, Traffic, Effects, Team, Memory, Recap, Settings)", guardNote: nil, undoSeconds: nil),
         // Inbox
         Entry(scope: .inbox, key: "J / ↓", binding: "j", action: "Next row", guardNote: nil, undoSeconds: nil),
         Entry(scope: .inbox, key: "K / ↑", binding: "k", action: "Previous row", guardNote: nil, undoSeconds: nil),

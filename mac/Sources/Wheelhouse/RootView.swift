@@ -214,6 +214,9 @@ struct Sidebar: View {
                         row(.active, count: store.dockets.filter(\.isOpen).count, height: rowHeight)
                     case .agents:
                         row(.agents, count: s?.agents.count ?? 0, height: rowHeight)
+                    case .effects:
+                        let effectAlerts = store.runBook.effectAttentionCount
+                        row(.effects, count: effectAlerts, alert: effectAlerts > 0, height: rowHeight)
                     case .team:
                         if let t = s?.team, t.inOne {
                             Label(t.name, systemImage: Place.team.symbol)
@@ -225,8 +228,6 @@ struct Sidebar: View {
                         row(place, height: rowHeight)
                     }
                 }
-                let effectAlerts = store.runBook.effectAttentionCount
-                row(.effects, count: effectAlerts, alert: effectAlerts > 0, height: rowHeight)
             }
             if !views.isEmpty {
                 Section("Views") {
@@ -773,7 +774,7 @@ struct ShortcutsSheet: View {
             ("Go", [
                 ("⌘K  or  /", "Search dockets and commands"),
                 ("⌘1 … ⌘9", "Inbox, Reviews, Builds, Active, All, Done, Agents, Memory, Recap"),
-                ("G, then I R B A D X N T M P S", "Go to any view (Team when in workspace, Settings)"),
+                ("G, then I R B A D X N F E T M P S", "Go to any view (Traffic, Effects, Team when in workspace, Settings)"),
                 ("⌘R", "Refresh"),
                 ("⌘,", "Settings: standing orders, agents, repos, guides"),
             ]),

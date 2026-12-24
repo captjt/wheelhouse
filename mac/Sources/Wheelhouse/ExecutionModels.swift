@@ -1792,6 +1792,125 @@ struct WorkersListResponse: Hashable, Sendable, Codable {
     let workers: [WorkerView]
 }
 
+// MARK: - Providers
+
+/// Complete provider view served by `GET /api/v1/providers`, `GET /api/v1/providers/{provider}`,
+/// and the change feed (`subject.kind == "provider"`).
+struct ProviderView: Hashable, Sendable, Codable, Identifiable {
+    let provider: String
+    let label: String
+    let kind: String
+    let state: WorkerState
+    let enrollment: Int
+    let revision: UInt64
+    var observation: RunObservation
+    let grant: WorkerGrant
+    var pools: [PoolView]
+    var link: LinkView?
+    var attempts: [AttemptBrief]
+    var quarantineReason: String?
+    var lastSeenAt: String?
+
+    var id: String { provider }
+
+    enum CodingKeys: String, CodingKey {
+        case provider, label, kind, state, enrollment, revision, observation, grant, pools, link, attempts
+        case quarantineReason = "quarantine_reason"
+        case lastSeenAt = "last_seen_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decode(String.self, forKey: .provider)
+        label = try c.decode(String.self, forKey: .label)
+        kind = try c.decode(String.self, forKey: .kind)
+        state = try c.decode(WorkerState.self, forKey: .state)
+        enrollment = try c.decode(Int.self, forKey: .enrollment)
+        revision = try c.decode(UInt64.self, forKey: .revision)
+        observation = try c.decode(RunObservation.self, forKey: .observation)
+        grant = try c.decode(WorkerGrant.self, forKey: .grant)
+        pools = try c.decodeIfPresent([PoolView].self, forKey: .pools) ?? []
+        link = try c.decodeIfPresent(LinkView.self, forKey: .link)
+        attempts = try c.decodeIfPresent([AttemptBrief].self, forKey: .attempts) ?? []
+        quarantineReason = try c.decodeIfPresent(String.self, forKey: .quarantineReason)
+        lastSeenAt = try c.decodeIfPresent(String.self, forKey: .lastSeenAt)
+    }
+
+    var seenWords: String {
+        let why = observation.reason.map { ": \(words($0))" } ?? ""
+        return "\(words(observation.quality))\(why)"
+    }
+
+    var tone: ExecutionTone {
+        if state == .revoked || state == .quarantined { return .error }
+        if state == .draining { return .progress }
+        switch observation {
+        case .unreachable: return .warn
+        case .current: return .working
+        default: return .idle
+        }
+    }
+
+    var allowedActions: [WorkerAction] {
+        if state == .revoked { return [] }
+        if state == .quarantined { return [.revoke] }
+        return state == .draining ? [.undrain, .revoke] : [.drain, .revoke]
+    }
+
+    func actionView(_ action: WorkerAction) -> WorkerActionView {
+        let count = attempts.count
+        let runsText: String
+        if count == 0 {
+            runsText = "No sandbox attempt is live on it."
+        } else if count == 1 {
+            runsText = "Its 1 live sandbox attempt will be released and marked uncertain."
+        } else {
+            runsText = "Its \(count) live sandbox attempts will be released and marked uncertain."
+        }
+        switch action {
+        case .drain:
+            return WorkerActionView(
+                action: action,
+                label: "Drain",
+                ask: "Drain \(label)?",
+                detail: "It gets no new sandbox placements. Active sandboxes keep running.",
+                needsReason: false,
+                destructive: false
+            )
+        case .undrain:
+            return WorkerActionView(
+                action: action,
+                label: "Undrain",
+                ask: "Let \(label) take sandboxes again?",
+                detail: "New runs can place onto \(label)'s pools again.",
+                needsReason: false,
+                destructive: false
+            )
+        case .revoke:
+            return WorkerActionView(
+                action: action,
+                label: "Revoke",
+                ask: "Revoke \(label)?",
+                detail: "Its key stops working at once, and it can't come back without a new invite. \(runsText)",
+                needsReason: true,
+                destructive: true
+            )
+        }
+    }
+}
+
+struct ProvidersListResponse: Hashable, Sendable, Codable {
+    let providers: [ProviderView]
+}
+
+/// Result of `POST /api/v1/providers/{provider}/commands`.
+enum ProviderCommandOutcome: Equatable, Sendable {
+    case done(ProviderView)
+    case stale(message: String, provider: ProviderView?)
+    case refused(code: String, message: String)
+    case unknown(message: String)
+}
+
 // MARK: - Pools & Docket hints
 
 struct PoolMember: Hashable, Sendable, Codable {
@@ -1961,6 +2080,7 @@ enum FeedChangeOp: Hashable, Sendable, Codable {
 enum FeedObject: Hashable, Sendable {
     case run(RunState)
     case worker(WorkerView)
+    case provider(ProviderView)
     case pool(PoolView)
     case docket(DocketHint)
     case effect(EffectView)
@@ -2000,6 +2120,8 @@ struct FeedChange: Hashable, Sendable, Decodable {
             object = .run(try c.decode(RunState.self, forKey: .object))
         case .worker:
             object = .worker(try c.decode(WorkerView.self, forKey: .object))
+        case .provider:
+            object = .provider(try c.decode(ProviderView.self, forKey: .object))
         case .pool:
             object = .pool(try c.decode(PoolView.self, forKey: .object))
         case .docket:
@@ -2008,7 +2130,7 @@ struct FeedChange: Hashable, Sendable, Decodable {
             object = .effect(try c.decode(EffectView.self, forKey: .object))
         case .lineage:
             object = .lineage(try c.decode(LineageView.self, forKey: .object))
-        case .provider, .other:
+        case .other:
             object = .ignored
         }
     }

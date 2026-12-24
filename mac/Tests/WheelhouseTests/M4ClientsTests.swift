@@ -208,7 +208,7 @@ private func sampleLineageDict(
     let book = RunBook(transport: transport, longPollWaitMs: 0)
     try await book.syncStep()
     let reqs = await transport.requests
-    #expect(reqs[0].path.contains("kinds=run,worker,pool,effect,lineage"))
+    #expect(reqs[0].path.contains("kinds=run,worker,provider,pool,effect,lineage"))
     #expect(book.effect("5f2af97c7f55e80de20289756831369b")?.state == .unknown)
     #expect(book.lineage("build:D-40")?.state == .live)
 

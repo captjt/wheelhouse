@@ -116,3 +116,241 @@ private func object(_ x: some Encodable) throws -> Any { try JSONSerialization.j
     await book.loadLiveRuns("S-7")
     #expect(book.remoteAgents(for: "S-7").map(\.words) == ["Working on laptop"])
 }
+
+@Test func remotePromptDecodingTapsAnsweredAndDeliveryBlock() throws {
+    let r = try run(
+        state: "blocked",
+        prompt: [
+            "record": "rec-42",
+            "updated_at": "2026-12-01T10:05:00Z",
+            "kind": "permission",
+            "words": "Run cargo test?",
+            "digest": "sha256:abc123",
+        ],
+        blocked: true
+    )
+    let ra = try one(r)
+    #expect(ra.generation == 1)
+    #expect(ra.prompt?.record == "rec-42")
+    #expect(ra.prompt?.updatedAt == "2026-12-01T10:05:00Z")
+    #expect(ra.prompt?.digest == "sha256:abc123")
+    #expect(ra.blockedBy?.delivery == "n1")
+    #expect(ra.deliveryBlock?.delivery == "n1")
+    // No dead-end "web app" copy anywhere in refuses().
+    #expect(ra.refuses("Claude Code")?.contains("web app") == false)
+
+    let ask = try #require(ra.promptAsk(docket: "S-7"))
+    #expect(ask.digest == "sha256:abc123")
+    #expect(ask.wordsText == "Run cargo test?")
+
+    var taps = PromptTaps(makeNonce: { "0123456789abcdef0123456789abcdef" })
+    let n1 = taps.tap(ask, choice: .approve)
+    #expect(n1 == "0123456789abcdef0123456789abcdef")
+    // Double tap while in flight is ignored.
+    #expect(taps.tap(ask, choice: .approve) == nil)
+    taps.done()
+    // "Check again" replays the exact same nonce for the same prompt & choice.
+    #expect(taps.again(ask, choice: .approve) == n1)
+    taps.done()
+    #expect(taps.again(ask, choice: .deny) == nil)
+
+    let confirmed = RemoteAnswered.parse(
+        status: 200,
+        data: try JSONSerialization.data(withJSONObject: ["result": "confirmed", "cleared": true]),
+        ask: ask,
+        choice: .approve
+    )
+    #expect(confirmed.isSettled)
+    #expect(confirmed.headline.contains("Approved"))
+
+    let stale = RemoteAnswered.parse(
+        status: 409,
+        data: try JSONSerialization.data(withJSONObject: ["result": "stale", "why": "Prompt changed."]),
+        ask: ask,
+        choice: .approve
+    )
+    #expect(!stale.isSettled)
+    if case .stale = stale {} else { Issue.record("expected .stale") }
+
+    let uncertain = RemoteAnswered.parse(
+        status: 502,
+        data: try JSONSerialization.data(withJSONObject: ["result": "uncertain"]),
+        ask: ask,
+        choice: .approve
+    )
+    if case .uncertain = uncertain {} else { Issue.record("expected .uncertain") }
+
+    // T11 structured 502 / 409 parsing.
+    let del502 = RemoteDelivered.parse(
+        status: 502,
+        data: try JSONSerialization.data(withJSONObject: ["error": "Timed out. It may have gone in.", "delivery": "d999", "binding": "b1"]),
+        binding: "b1",
+        nonce: "fallback"
+    )
+    #expect(del502 == .unclear(words: "Timed out. It may have gone in.", binding: "b1", delivery: "d999"))
+
+    let del409 = RemoteDelivered.parse(
+        status: 409,
+        data: try JSONSerialization.data(withJSONObject: ["error": "Blocked by earlier message", "delivery": "d888", "binding": "b1"]),
+        binding: "b1",
+        nonce: "fallback"
+    )
+    #expect(del409 == .blocked(words: "Blocked by earlier message", binding: "b1", delivery: "d888"))
+
+    let steered = RemoteDelivered.parse(
+        status: 200,
+        data: try JSONSerialization.data(withJSONObject: ["ok": true, "delivery": "d777", "steered": true]),
+        binding: "b1",
+        nonce: "fallback"
+    )
+    #expect(steered == .delivered(delivery: "d777", steered: true))
+}
+
+@Test func remoteAgentMostUrgentAndCanSteer() throws {
+    let idle = try one(try run(state: "idle"))
+    let working = try one(try run(state: "working"))
+    let blocked = try one(try run(state: "blocked", prompt: ["record": "r", "kind": "permission", "digest": "d", "updated_at": "2026-12-01T10:00:00Z"]))
+    #expect(RemoteAgent.mostUrgent(in: [idle, working])?.state == .working)
+    #expect(RemoteAgent.mostUrgent(in: [idle, working, blocked])?.waiting == true)
+    #expect(working.canSteer(fallbackApp: "claude-code") == true)
+    #expect(working.canSteer(fallbackApp: "pi") == false)
+    #expect(idle.canSteer(fallbackApp: "claude-code") == false)
+}
+
+@Test @MainActor func remotePromptsFlowIntoInboxNeedsYouCountAndSavedViewWorkerFilter() throws {
+    let rawState: [String: Any] = [
+        "dockets": [[
+            "id": "S-42",
+            "title": "Remote refactor",
+            "status": "in_progress",
+            "protocol": "agent",
+            "created_at": "2026-12-01T10:00:00Z",
+            "updated_at": "2026-12-01T10:05:00Z",
+            "remote_live": [
+                "block": "block:9",
+                "app": "claude-code",
+                "state": "blocked",
+                "worker": "mbp",
+                "host": "worker:mbp",
+                "binding": "b99",
+                "run": "r99",
+                "alias": "S-42/r1",
+                "generation": 2,
+                "remote": true,
+                "prompt": [
+                    "record": "rec-9",
+                    "updated_at": "2026-12-01T10:05:00Z",
+                    "kind": "permission",
+                    "words": "Approve rm -rf tmp?",
+                    "digest": "sha256:999",
+                ],
+            ],
+            "remote_agents": [[
+                "block": "block:9",
+                "app": "claude-code",
+                "state": "blocked",
+                "worker": "mbp",
+                "host": "worker:mbp",
+                "binding": "b99",
+                "run": "r99",
+                "alias": "S-42/r1",
+                "generation": 2,
+                "remote": true,
+                "prompt": [
+                    "record": "rec-9",
+                    "updated_at": "2026-12-01T10:05:00Z",
+                    "kind": "permission",
+                    "words": "Approve rm -rf tmp?",
+                    "digest": "sha256:999",
+                ],
+            ]],
+        ]],
+        "asks": [[
+            "docket": "S-42",
+            "what": "blocked",
+            "kind": "permission",
+            "msg": "Approve rm -rf tmp?",
+            "remote": true,
+            "binding": "b99",
+            "worker": "mbp",
+            "run": "r99",
+            "alias": "S-42/r1",
+            "generation": 2,
+            "record": "rec-9",
+            "updated_at": "2026-12-01T10:05:00Z",
+            "prompt_digest": "sha256:999",
+        ]],
+        "attention": [[
+            "kind": "prompt",
+            "docket": "S-42",
+            "title": "Remote refactor",
+            "run": "r99",
+            "alias": "S-42/r1",
+            "binding": "b99",
+            "generation": 2,
+            "worker": "mbp",
+            "text": "Approve rm -rf tmp?",
+            "at": "2026-12-01T10:05:00Z",
+            "prompt": [
+                "record": "rec-9",
+                "updated_at": "2026-12-01T10:05:00Z",
+                "kind": "permission",
+                "words": "Approve rm -rf tmp?",
+                "digest": "sha256:999",
+            ],
+        ]],
+    ]
+    let state = HubState(try JSON.parse(JSONSerialization.data(withJSONObject: rawState)))
+    let inbox = Store.inbox(state)
+    // Deduplicated across attention + asks + remote_agents into a single primary blocked InboxItem.
+    #expect(inbox.count == 1)
+    #expect(inbox[0].id == "rp:b99")
+    #expect(inbox[0].kind == .blocked)
+    #expect(inbox[0].remotePrompt?.binding == "b99")
+    #expect(inbox[0].remotePrompt?.digest == "sha256:999")
+    #expect(Store.urgent(state) == 1)
+    #expect(Notifier.needsYouCount(items: inbox) == 1)
+    #expect(Keymap.needsYouCount(inbox, snoozed: []) == 1)
+    // Deduplicated out of Concerns so it isn't shown twice.
+    #expect(Store.concerns(state, inbox: inbox).isEmpty)
+
+    // SavedView worker filter & docketNeedsYou parity.
+    let d = try #require(state.byId["S-42"])
+    #expect(UiPrefs.docketNeedsYou(d, state: state))
+    let viewMatch = SavedView(id: "mbp", name: "MBP", builtin: false, filters: SavedViewFilters(worker: "mbp"), groupBy: .attention, orderBy: .updated, layout: .list)
+    let viewMiss = SavedView(id: "mini", name: "Mini", builtin: false, filters: SavedViewFilters(worker: "mini"), groupBy: .attention, orderBy: .updated, layout: .list)
+    #expect(UiPrefs.matches(d, view: viewMatch, state: state))
+    #expect(!UiPrefs.matches(d, view: viewMiss, state: state))
+    #expect(viewMatch.filters.toJSONDict()["worker"] as? String == "mbp")
+}
+
+@Test @MainActor func runBookFollowsProviderSubjectsOnFeed() async throws {
+    let providerObj: [String: Any] = [
+        "provider": "p1",
+        "label": "docker-eu",
+        "kind": "container",
+        "state": "active",
+        "enrollment": 1,
+        "revision": 3,
+        "observation": ["quality": "current"],
+        "grant": ["revision": 1, "roles": ["agent"], "projects": ["*"], "pools": ["docker-eu:default"], "max_slots": 8, "trust": "sandbox", "labels": []],
+        "pools": [],
+        "attempts": [],
+    ]
+    let snapshot: [String: Any] = [
+        "cursor": "c1.3f9a2c4e5b6d7081.10",
+        "items": [[
+            "seq": 10,
+            "subject": ["kind": "provider", "provider": "p1"],
+            "op": "upsert",
+            "revision": 3,
+            "object": providerObj,
+        ]],
+    ]
+    let hub = try Hub([snapshot])
+    let book = RunBook(transport: hub)
+    try await book.syncStep()
+    #expect(hub.asked.first?.contains("provider") == true)
+    #expect(book.orderedProviders.count == 1)
+    #expect(book.provider("p1")?.label == "docker-eu")
+}

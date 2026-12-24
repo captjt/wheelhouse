@@ -159,6 +159,9 @@ private struct PanelItem: View {
                     HStack(spacing: 6) {
                         Text(it.title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
                         Spacer(minLength: 4)
+                        if let w = it.remoteWorker {
+                            Chip(text: "on \(w)", color: K.muted)
+                        }
                         StaleChip(live: live, reason: store.state?.staleReason(for: live))
                         Text(ago(it.at)).font(.system(size: 11)).foregroundStyle(.tertiary)
                     }
@@ -166,7 +169,9 @@ private struct PanelItem: View {
                 }
             }
             Group {
-                if let p = it.pr, p.attention?.kind == "ready" {
+                if let rp = it.remotePrompt {
+                    PromptCard(ask: rp, row: true)
+                } else if let p = it.pr, p.attention?.kind == "ready" {
                     ReviewActions(p: p, small: true)
                 } else if let m = it.msg, !m.options.isEmpty {
                     OptionButtons(m: m)

@@ -267,6 +267,18 @@ struct RunDetailView: View {
                     if let run {
                         subtitle(run: run)
 
+                        let promptState = RemotePromptAsk.forRunDetail(run, attention: store.state?.attention ?? [])
+                        ForEach(promptState.asks) { ask in
+                            PromptCard(ask: ask, onPeek: { nav.peek(run.docket, block: ask.binding) })
+                        }
+                        ForEach(promptState.notices, id: \.self) { notice in
+                            Callout(tone: .blocked) {
+                                Text(notice)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(K.text)
+                            }
+                        }
+
                         if run.desired == .cancel && run.status != .ended {
                             Callout(tone: .blocked) {
                                 Text("Canceling: it stops once its pane is shown closed.")

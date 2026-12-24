@@ -50,7 +50,26 @@ struct PaletteOverlay: View {
         var out: [Command] = []
         // What needs you, answerable right here.
         for it in store.inbox {
-            if it.kind == .blocked, let d = it.docket, let l = it.live ?? d.live, l.pickable, !l.stale {
+            if let rp = it.remotePrompt {
+                out.append(Command(id: "rap-\(rp.binding)", group: "Needs you", label: "Approve \(rp.alias) on \(rp.worker): \(rp.wordsText)", symbol: "checkmark.circle", keywords: "approve permission yes remote \(rp.docket) \(rp.worker)") {
+                    let nonce = Store.pressNonce()
+                    Task {
+                        let ans = await store.runBook.answerBinding(rp, choice: .approve, nonce: nonce)
+                        store.toast(ans.headline, error: !ans.isSettled)
+                        store.reload()
+                        await store.runBook.loadLiveRuns(rp.docket)
+                    }
+                })
+                out.append(Command(id: "rdn-\(rp.binding)", group: "Needs you", label: "Deny \(rp.alias) on \(rp.worker): \(rp.wordsText)", symbol: "xmark.circle", keywords: "deny permission no remote \(rp.docket) \(rp.worker)") {
+                    let nonce = Store.pressNonce()
+                    Task {
+                        let ans = await store.runBook.answerBinding(rp, choice: .deny, nonce: nonce)
+                        store.toast(ans.headline, error: !ans.isSettled)
+                        store.reload()
+                        await store.runBook.loadLiveRuns(rp.docket)
+                    }
+                })
+            } else if it.kind == .blocked, let d = it.docket, let l = it.live ?? d.live, l.pickable, !l.stale {
                 let whose = it.who.map { "\(d.id) · \($0)" } ?? d.id
                 out.append(Command(id: "pk-\(it.id)", group: "Needs you", label: "Answer \(whose): \(l.msg ?? "question")", symbol: "list.bullet.circle", keywords: "answer question picker choice \(d.title) \(it.who ?? "")") { reveal(); nav.show(d.id, store: store) })
             } else if it.kind == .blocked, let d = it.docket, let l = it.live ?? d.live, l.short, !l.stale {
@@ -93,6 +112,30 @@ struct PaletteOverlay: View {
                     }
                 }
             }
+            for r in store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents) where !r.unreachable {
+                out.append(Command(id: "rfocus-\(r.binding)", group: d.id, label: "Focus \(r.alias) on \(r.worker)", symbol: "terminal", keywords: "focus open rex remote \(r.worker)") { store.focusRemote(binding: r.binding, worker: r.worker) })
+                out.append(Command(id: "rpeek-\(r.binding)", group: d.id, label: "Peek at \(r.alias) on \(r.worker)", symbol: "eye", keywords: "screen terminal message send remote \(r.worker)") { reveal(); nav.peek(d.id, block: r.binding) })
+                if let rp = r.promptAsk(docket: d.id) {
+                    out.append(Command(id: "rap-\(r.binding)", group: d.id, label: "Approve \(r.alias) on \(r.worker): \(rp.wordsText)", symbol: "checkmark.circle", keywords: "permission yes allow remote \(r.worker)") {
+                        let nonce = Store.pressNonce()
+                        Task {
+                            let ans = await store.runBook.answerBinding(rp, choice: .approve, nonce: nonce)
+                            store.toast(ans.headline, error: !ans.isSettled)
+                            store.reload()
+                            await store.runBook.loadLiveRuns(d.id)
+                        }
+                    })
+                    out.append(Command(id: "rdn-\(r.binding)", group: d.id, label: "Deny \(r.alias) on \(r.worker)", symbol: "xmark.circle", keywords: "permission no reject remote \(r.worker)") {
+                        let nonce = Store.pressNonce()
+                        Task {
+                            let ans = await store.runBook.answerBinding(rp, choice: .deny, nonce: nonce)
+                            store.toast(ans.headline, error: !ans.isSettled)
+                            store.reload()
+                            await store.runBook.loadLiveRuns(d.id)
+                        }
+                    })
+                }
+            }
             if d.hold != nil {
                 out.append(Command(id: "resume", group: d.id, label: "Resume: take it off hold", symbol: "play.circle", hint: "⇧⌘H", keywords: "hold unpause continue") { store.resume(d.id) })
             } else {
@@ -133,14 +176,14 @@ struct PaletteOverlay: View {
             if p == .agents {
                 // No ⌘ number (Place.goOnly): G then its key.
                 for (q, k) in Place.goOnly {
-                    out.append(Command(id: "go-\(k)", group: "Go to", label: q.title, symbol: q.symbol, hint: "G \(k.uppercased())", keywords: q == .traffic ? "traffic messages agents talking live flow graph" : "") { reveal(); nav.go(q) })
+                    let kw = q == .traffic ? "traffic messages agents talking live flow graph" : q == .effects ? "effects github push pr review publish unknown failed" : ""
+                    out.append(Command(id: "go-\(k)", group: "Go to", label: q.title, symbol: q.symbol, hint: "G \(k.uppercased())", keywords: kw) { reveal(); nav.go(q) })
                 }
             }
             if p == .agents, let t = store.state?.team, t.inOne {
                 out.append(Command(id: "go-t", group: "Go to", label: t.name, symbol: Place.team.symbol, hint: "G T", keywords: "team workspace shared") { reveal(); nav.go(.team) })
             }
         }
-        out.append(Command(id: "go-effects", group: "Go to", label: "Effects", symbol: Place.effects.symbol, keywords: "effects github push pr review publish unknown failed") { reveal(); nav.go(.effects) })
         out.append(Command(id: "go-s", group: "Go to", label: "Settings", symbol: "gearshape", hint: "⌘,", keywords: "settings preferences config options") { openSettingsTab("orders") })
         out += [
             Command(id: "verify", group: "Record", label: "Verify every docket's record", symbol: "checkmark.shield", keywords: "check chain signatures") { store.verifyAll() },

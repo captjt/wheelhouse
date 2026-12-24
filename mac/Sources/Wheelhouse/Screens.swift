@@ -291,13 +291,37 @@ struct InboxScreen: View {
         case "k":
             nav.select(ids[max(0, i - 1)], in: .inbox)
         case "o":
-            if let d, let l = item?.live ?? d.live, !l.stale {
+            if let rp = item?.remotePrompt {
+                store.focusRemote(binding: rp.binding, worker: rp.worker)
+            } else if let l = item?.live, l.remote, let b = l.binding, !l.stale {
+                store.focusRemote(binding: b, worker: l.worker ?? "worker")
+            } else if let d, let l = item?.live ?? d.live, !l.stale {
                 store.openInRex(d.id, block: d.blockFor(item?.agent))
             }
         case "a":
+            if let rp = item?.remotePrompt {
+                let nonce = Store.pressNonce()
+                Task {
+                    let ans = await store.runBook.answerBinding(rp, choice: .approve, nonce: nonce)
+                    store.toast(ans.headline, error: !ans.isSettled)
+                    store.reload()
+                    await store.runBook.loadLiveRuns(rp.docket)
+                }
+                return .handled
+            }
             guard let it = item, it.kind == .blocked, it.docket != nil, let l = it.live ?? it.docket?.live, l.answerable, !l.stale else { return .ignored }
             Task { await store.answer(it, approve: true) }
         case "x":
+            if let rp = item?.remotePrompt {
+                let key = "deny-remote-\(rp.binding)-\(rp.digest)"
+                DelayedUndo.shared.schedule(key: key, toastMessage: "Denying prompt in 5s…", store: store) {
+                    let ans = await store.runBook.answerBinding(rp, choice: .deny, nonce: Store.pressNonce())
+                    store.toast(ans.headline, error: !ans.isSettled)
+                    store.reload()
+                    await store.runBook.loadLiveRuns(rp.docket)
+                }
+                return .handled
+            }
             guard let it = item, it.kind == .blocked, it.docket != nil, let l = it.live ?? it.docket?.live, l.answerable, !l.stale else { return .ignored }
             scheduleDeny(it)
         case "r":
@@ -451,7 +475,26 @@ struct InboxScreen: View {
 
     @ViewBuilder
     private func leading(_ it: InboxItem) -> some View {
-        if it.kind == .blocked, it.docket != nil, let l = it.live ?? it.docket?.live, l.answerable, !l.stale {
+        if let rp = it.remotePrompt {
+            Button {
+                let nonce = Store.pressNonce()
+                Task {
+                    let ans = await store.runBook.answerBinding(rp, choice: .approve, nonce: nonce)
+                    store.toast(ans.headline, error: !ans.isSettled)
+                    store.reload()
+                    await store.runBook.loadLiveRuns(rp.docket)
+                }
+            } label: { Label("Approve", systemImage: "checkmark") }.tint(K.working)
+            Button {
+                let key = "deny-remote-\(rp.binding)-\(rp.digest)"
+                DelayedUndo.shared.schedule(key: key, toastMessage: "Denying prompt in 5s…", store: store) {
+                    let ans = await store.runBook.answerBinding(rp, choice: .deny, nonce: Store.pressNonce())
+                    store.toast(ans.headline, error: !ans.isSettled)
+                    store.reload()
+                    await store.runBook.loadLiveRuns(rp.docket)
+                }
+            } label: { Label("Deny", systemImage: "xmark") }.tint(K.error)
+        } else if it.kind == .blocked, it.docket != nil, let l = it.live ?? it.docket?.live, l.answerable, !l.stale {
             Button { Task { await store.answer(it, approve: true) } } label: { Label("Approve", systemImage: "checkmark") }.tint(K.working)
             Button { scheduleDeny(it) } label: { Label("Deny", systemImage: "xmark") }.tint(K.error)
         }
@@ -633,6 +676,7 @@ struct InboxRow: View {
     @Binding var replyingRowId: String?
     var onUnsnooze: (() -> Void)? = nil
     @Environment(Store.self) private var store
+    @Environment(Nav.self) private var nav
     @State private var expandedPrompt = false
     @State private var quickReplyText = ""
     @State private var quickReplySending = false
@@ -692,7 +736,10 @@ struct InboxRow: View {
                 }
 
                 // Inline actions per Inbox item kind.
-                if let fm = it.fleetMsg {
+                if let rp = it.remotePrompt {
+                    PromptCard(ask: rp, row: true, onPeek: { nav.peek(rp.docket, block: rp.binding) })
+                        .padding(.top, 2)
+                } else if let fm = it.fleetMsg {
                     FleetMessageCard(m: fm, compact: true).padding(.top, 2)
                 } else if let fr = it.fleetReview {
                     Text("Read only here: answer it on \(macName(fr.node))\(fr.away ? ", \(Fleet.waitingOn(fr.node))" : "").")
@@ -704,12 +751,22 @@ struct InboxRow: View {
                     OptionButtons(m: m, externalRevise: $revisingRow)
                 } else if it.kind == .blocked, let d = it.docket, let l = live {
                     if l.pickable {
-                        QuestionPicker(id: d.id, block: d.blockFor(it.agent), live: l) {
+                        QuestionPicker(id: d.id, block: l.binding ?? d.blockFor(it.agent), live: l) {
                             if let msg = l.msg {
                                 Text(msg)
                                     .font(.system(size: 11.5, design: .monospaced))
                                     .foregroundStyle(K.text2)
                                     .lineLimit(3)
+                            }
+                        }
+                        .padding(.top, 2)
+                    } else if l.remote, !l.stale {
+                        HStack(spacing: 6) {
+                            Button("Peek pane") { nav.peek(d.id, block: l.binding ?? l.block) }
+                                .controlSize(.small)
+                            if let b = l.binding, let w = l.worker {
+                                Button("Focus on \(w)") { store.focusRemote(binding: b, worker: w) }
+                                    .controlSize(.small)
                             }
                         }
                         .padding(.top, 2)
@@ -788,7 +845,13 @@ struct InboxRow: View {
         guard !trimmed.isEmpty, !quickReplySending else { return }
         quickReplySending = true
         Task {
-            if await store.send(d.id, trimmed, block: d.blockFor(it.agent)) {
+            let sentOk: Bool
+            if let l = it.live, l.remote, let r = store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents).first(where: { $0.binding == l.binding }) {
+                sentOk = await store.send(d.id, trimmed, to: r)
+            } else {
+                sentOk = await store.send(d.id, trimmed, block: d.blockFor(it.agent))
+            }
+            if sentOk {
                 quickReplyText = ""
                 replyingRowId = nil
             }

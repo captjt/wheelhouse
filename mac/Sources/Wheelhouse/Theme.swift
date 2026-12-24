@@ -639,11 +639,12 @@ struct SavedViewFilters: Equatable, Hashable, Sendable {
     var runtime: String? = nil
     var protocolName: String? = nil
     var status: [String]? = nil
+    var worker: String? = nil
     var needsMe: Bool = false
     var stalled: Bool = false
 
     func toJSONDict() -> [String: Any] {
-        [
+        var dict: [String: Any] = [
             "repo": repo.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
             "session": session.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
             "runtime": runtime.flatMap { $0.isEmpty ? nil : $0 } ?? NSNull(),
@@ -652,6 +653,10 @@ struct SavedViewFilters: Equatable, Hashable, Sendable {
             "needs_me": needsMe,
             "stalled": stalled,
         ]
+        if let w = worker, !w.isEmpty {
+            dict["worker"] = w
+        }
+        return dict
     }
 }
 
@@ -680,7 +685,7 @@ struct SavedView: Identifiable, Equatable, Hashable, Sendable {
 /// All 15 `ui.desktop.*` settings matching the hub's Display schema.
 struct DesktopUiPrefs: Equatable, Sendable {
     static let defaultRowFields: [UiRowField] = [.id, .status, .session, .agent, .turns, .age, .note]
-    static let defaultSidebarOrder: [String] = ["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "team", "memory", "recap"]
+    static let defaultSidebarOrder: [String] = ["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "effects", "team", "memory", "recap"]
     static let defaultPinnedViews: [String] = ["waiting-on-me", "building", "reviewing", "stalled", "by-repo"]
     static let defaultDocketTabs: [String] = ["activity", "intent", "calls", "decisions", "verify", "artifacts"]
 
@@ -803,6 +808,7 @@ final class UiPrefs {
                     runtime: f["runtime"].text,
                     protocolName: f["protocol"].text,
                     status: rawStatuses,
+                    worker: f["worker"].text,
                     needsMe: f["needs_me"].bool,
                     stalled: f["stalled"].bool
                 )
@@ -867,24 +873,47 @@ final class UiPrefs {
         if let repo = f.repo, !repo.isEmpty {
             guard let r = docketRepo(d, state: state), r == repo else { return false }
         }
+        if let worker = f.worker, !worker.isEmpty {
+            let needle = worker.lowercased()
+            var workers = Set<String>()
+            if let w = d.remoteLive?.worker { workers.insert(w.lowercased()) }
+            for ra in d.remoteAgents {
+                if let w = ra.worker { workers.insert(w.lowercased()) }
+            }
+            for a in d.onAgents {
+                if let h = a.host, h.hasPrefix("worker:") {
+                    workers.insert(String(h.dropFirst("worker:".count)).lowercased())
+                }
+            }
+            if let h = d.agent?.host, h.hasPrefix("worker:") {
+                workers.insert(String(h.dropFirst("worker:".count)).lowercased())
+            }
+            if !workers.contains(needle) { return false }
+        }
         if f.needsMe, !docketNeedsYou(d, state: state) { return false }
         if f.stalled {
             let hasStallConcern = state?.attention.contains(where: {
                 $0.docket == d.id && ($0.kind == "quiet" || $0.kind == "long" || $0.kind == "held")
             }) ?? false
-            let isStalled = d.hold != nil || hasStallConcern || d.live?.state == .error || d.live?.stale == true
+            let eff = d.effectiveLive
+            let isStalled = d.hold != nil || hasStallConcern || eff?.state == .error || eff?.stale == true
             if !isStalled { return false }
         }
         return true
     }
 
     /// Canonical "needs you" predicate for a docket, matching Inbox and `waiting-on-me`:
-    /// any blocked live agent, an open inbox message on this docket, or a review PR gate needing attention.
+    /// any blocked live agent (local or remote), an open inbox message on this docket,
+    /// or a review PR gate needing attention.
     nonisolated static func docketNeedsYou(_ d: Docket, state: HubState?) -> Bool {
         d.lives.contains(where: { $0.live.state == .blocked }) ||
             d.live?.state == .blocked ||
+            d.remoteLive?.state == .blocked ||
+            d.remoteAgents.contains(where: { $0.state == .blocked }) ||
             (state?.messages.contains(where: { $0.docket == d.id }) ?? false) ||
-            (state?.prs.contains(where: { $0.docket == d.id && $0.attention != nil }) ?? false)
+            (state?.prs.contains(where: { $0.docket == d.id && $0.attention != nil }) ?? false) ||
+            (state?.attention.contains(where: { $0.kind == "prompt" && $0.docket == d.id }) ?? false) ||
+            (state?.asks.contains(where: { $0.docket == d.id && $0.what == "blocked" }) ?? false)
     }
 
     /// Sort dockets by the chosen ordering without mutating the input.
@@ -912,7 +941,7 @@ final class UiPrefs {
     }
 
     nonisolated private static func priorityRank(_ d: Docket) -> Int {
-        switch d.live?.state {
+        switch d.effectiveLive?.state {
         case .blocked: 0
         case .error: 1
         case .working, .starting: 2
