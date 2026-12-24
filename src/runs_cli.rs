@@ -269,6 +269,9 @@ pub enum WorkersCmd {
         /// Allow keeping awake on battery power.
         #[arg(long)]
         on_battery: Option<bool>,
+        /// Report hand-opened local Rex agent panes to the control plane for remote prompts & adoption.
+        #[arg(long)]
+        report_unmanaged: Option<bool>,
         /// Add or update a local git checkout on this worker (`owner/name=/path`; repeatable).
         #[arg(long = "checkout")]
         checkouts: Vec<String>,
@@ -1450,13 +1453,16 @@ fn workers_m2(cmd: WorkersCmd) -> Result<()> {
             rex,
             keep_awake,
             on_battery,
+            report_unmanaged,
             checkouts,
             unset_checkouts,
             allowed_folders,
             path_dirs,
             clear,
             json: json_out,
-        } => workers_config(&worker, slots, min_disk, register_deadline, rex, keep_awake, on_battery, checkouts, unset_checkouts, allowed_folders, path_dirs, clear, json_out),
+        } => workers_config(
+            &worker, slots, min_disk, register_deadline, rex, keep_awake, on_battery, report_unmanaged, checkouts, unset_checkouts, allowed_folders, path_dirs, clear, json_out,
+        ),
         WorkersCmd::Drain { worker, reason, json: json_out } => worker_command(&worker, "drain", reason, json_out),
         WorkersCmd::Undrain { worker, reason, json: json_out } => worker_command(&worker, "undrain", reason, json_out),
         WorkersCmd::Revoke { worker, reason, json: json_out } => worker_command(&worker, "revoke", Some(reason), json_out),
@@ -1506,6 +1512,7 @@ fn workers_config(
     rex: Option<String>,
     keep_awake: Option<bool>,
     on_battery: Option<bool>,
+    report_unmanaged: Option<bool>,
     checkouts: Vec<String>,
     unset_checkouts: Vec<String>,
     allowed_folders: Vec<String>,
@@ -1523,6 +1530,7 @@ fn workers_config(
         || rex.is_some()
         || keep_awake.is_some()
         || on_battery.is_some()
+        || report_unmanaged.is_some()
         || !checkouts.is_empty()
         || !unset_checkouts.is_empty()
         || !allowed_folders.is_empty()
@@ -1545,6 +1553,7 @@ fn workers_config(
             "register-deadline" | "register_deadline" => "register_deadline_s",
             "keep-awake" | "keep_awake" => "power_keep_awake",
             "on-battery" | "on_battery" => "power_on_battery",
+            "report-unmanaged" => "report_unmanaged",
             "allowed-folders" => "allowed_folders",
             "path-dirs" => "path_dirs",
             other => other,
@@ -1568,6 +1577,9 @@ fn workers_config(
     }
     if let Some(v) = on_battery {
         patch.insert("power_on_battery".into(), json!(v));
+    }
+    if let Some(v) = report_unmanaged {
+        patch.insert("report_unmanaged".into(), json!(v));
     }
     if !checkouts.is_empty() || !unset_checkouts.is_empty() {
         let mut map = serde_json::Map::new();

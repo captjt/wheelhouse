@@ -17,7 +17,8 @@ use super::Worker;
 use crate::execution::ids::{ControlId, EnrollmentGen};
 use crate::execution::journal::ReservationState;
 use crate::execution::wire::{
-    CapacityNow, Cursors, ExchangeRequest, ExchangeResponse, Header, Inventory, PROTOCOL_MAJOR, PaneSeen, Principal, PromptSeen, Register, RuntimeInventory, Verdict, Welcome,
+    CapacityNow, Cursors, ExchangeRequest, ExchangeResponse, Header, Inventory, PROTOCOL_MAJOR, PaneSeen, Principal, PromptSeen, Register, RuntimeInventory, UnmanagedPane,
+    Verdict, Welcome,
 };
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -150,9 +151,49 @@ pub(super) fn pane_prompt(records: &[crate::mirror::Record]) -> Option<PromptSee
     Some(PromptSeen { record: r.id.clone(), updated_at, kind: "permission".into(), words, digest })
 }
 
+/// Extract the canonical agent app name (`claude-code`, `codex`, `agy`, `pi`)
+/// from a local Rex pane's status records or foreground process name.
+pub(super) fn pane_app(p: &super::observe::PaneView) -> Option<String> {
+    let from_rec = p.records.iter().filter(|r| !r.is_wrapper()).find_map(|r| r.effective_app.as_deref().or(r.app.as_deref())).map(|a| crate::mirror::canonical_app(a).to_string());
+    from_rec.or_else(|| match p.process.as_deref() {
+        Some("claude") => Some("claude-code".into()),
+        Some("codex") => Some("codex".into()),
+        Some("agy") => Some("agy".into()),
+        Some("pi") => Some("pi".into()),
+        _ => None,
+    })
+}
+
 impl Worker {
-    /// A full inventory: the local Rex's managed panes and its
-    /// coverage, the reservations and launches that haven't ended.
+    /// Collect hand-opened local Rex agent panes eligible for `unmanaged.v1`
+    /// reporting to `control`.
+    pub(super) fn unmanaged_panes_for(&self, control: ControlId, panes: &[super::observe::PaneView]) -> Result<Vec<UnmanagedPane>> {
+        if !self.is_remote(control) || !self.effective_report_unmanaged() || !self.control_supports(control, crate::execution::wire::UNMANAGED_FEATURE) {
+            return Ok(Vec::new());
+        }
+        let managed: std::collections::BTreeSet<String> = self.read(|t| Ok(super::open_launches(t)?.into_iter().filter_map(|l| l.block().map(str::to_string)).collect()))?;
+        let mut out: Vec<UnmanagedPane> = panes
+            .iter()
+            .filter(|p| p.is_agent() && !managed.contains(&p.block) && !self.partition.contains(&p.block))
+            .map(|p| UnmanagedPane {
+                block: p.block.clone(),
+                session: p.session.clone(),
+                session_label: p.session_label.clone(),
+                label: p.label.clone(),
+                app: pane_app(p),
+                cwd: p.cwd.clone(),
+                state: pane_state(&p.records),
+                prompt: pane_prompt(&p.records),
+                session_id: None,
+            })
+            .collect();
+        out.sort_by(|a, b| a.block.cmp(&b.block));
+        Ok(out)
+    }
+
+    /// A full inventory: the local Rex's managed and adopted panes and its
+    /// coverage, unmanaged agent panes (`unmanaged.v1`), and open reservations
+    /// and launches.
     pub fn inventory(&self, control: ControlId) -> Result<Inventory> {
         let (reservations, launches) = self.read(|t| {
             let r: Vec<_> = t
@@ -183,9 +224,30 @@ impl Worker {
                 });
             }
         }
+        // Adopted hand-opened panes held for `control` (`unmanaged.v1`).
+        for a in self.adopted_for(control) {
+            if seen.iter().any(|p| p.block == a.block) {
+                continue;
+            }
+            if let Some(p) = panes.iter().find(|p| p.block == a.block) {
+                let state = pane_state(&p.records);
+                let prompt = pane_prompt(&p.records);
+                seen.push(PaneSeen {
+                    block: p.block.clone(),
+                    session: p.session.clone(),
+                    label: p.label.clone(),
+                    binding: Some((a.binding, a.generation)),
+                    correlation: None,
+                    state,
+                    input: None,
+                    prompt,
+                });
+            }
+        }
         // Capacity is this Mac's, across every control plane: the
         // other link's attempts are charged here too, never "unmanaged".
         let unmanaged = self.unmanaged_agents(&panes)?;
+        let unmanaged_panes = self.unmanaged_panes_for(control, &panes)?;
         let held = self.read(|t| t.slots_held())?;
         let slots = self.effective_slots();
         let free = u64::from(slots).saturating_sub(held + u64::from(unmanaged));
@@ -198,7 +260,7 @@ impl Worker {
         Ok(Inventory {
             revision: 1,
             base: None,
-            runtimes: vec![RuntimeInventory { instance: ids.instance, boot: ids.boot, coverage, panes: seen, unmanaged }],
+            runtimes: vec![RuntimeInventory { instance: ids.instance, boot: ids.boot, coverage, panes: seen, unmanaged, unmanaged_panes }],
             reservations,
             launches: launches.iter().map(|l| l.view()).collect(),
             capacity: CapacityNow {
@@ -254,6 +316,7 @@ impl Worker {
                 crate::execution::wire::TELEMETRY_FEATURE,
                 crate::execution::wire::INTERACTIVE_FEATURE,
                 crate::execution::wire::CONFIG_FEATURE,
+                crate::execution::wire::UNMANAGED_FEATURE,
             ]
             .into_iter()
             .map(String::from)

@@ -16,7 +16,7 @@
 //!   with the agent's session, a prompt's note, a turn.
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -92,10 +92,44 @@ impl Agent {
     }
 }
 
+/// Look up an active adopted hand-opened pane (`exec_adopted_panes`) as a remote [`Agent`].
+pub fn adopted_agent(c: &Connection, binding: BindingId) -> Result<Option<Agent>> {
+    type Row = (String, String, u32, String, String, String, String);
+    let row: Option<Row> = c
+        .query_row(
+            "SELECT a.worker_id, a.block, a.generation, a.docket, a.app, a.label, w.label
+             FROM exec_adopted_panes a
+             JOIN exec_workers w ON w.worker_id = a.worker_id
+             WHERE a.binding_id = ?1 AND a.ended_at IS NULL AND w.state IN ('active', 'draining')",
+            [binding.hex()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()?;
+    let Some((worker_s, block, generation, docket, app, pane_label, worker_label)) = row else { return Ok(None) };
+    let Ok(worker) = WorkerId::parse(&worker_s) else { return Ok(None) };
+    let run = RunId(binding.0);
+    Ok(Some(Agent {
+        binding,
+        generation,
+        attempt: AttemptRef { run, n: 0 },
+        run,
+        docket: docket.clone(),
+        app,
+        worker,
+        worker_label,
+        block,
+        pane: if pane_label.is_empty() { docket } else { pane_label },
+        session: None,
+        phase: AttemptPhase::Running,
+        prompt: None,
+    }))
+}
+
 /// The remote agent a binding holds, if it's a remote worker's (never the
-/// embedded one's: that pane is the tracker's).
+/// embedded one's: that pane is the tracker's). Checks both managed bindings
+/// (`exec_bindings`) and active adopted panes (`exec_adopted_panes`).
 pub fn agent(c: &Connection, binding: BindingId) -> Result<Option<Agent>> {
-    let Some(b) = cs::binding(c, binding)? else { return Ok(None) };
+    let Some(b) = cs::binding(c, binding)? else { return adopted_agent(c, binding) };
     if cs::embedded_worker(c)? == Some(b.worker_id) {
         return Ok(None);
     }
@@ -299,6 +333,70 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
             block: block.unwrap_or_default(),
             app,
             role,
+            state,
+            since,
+            msg,
+            kind,
+            record,
+            updated_at,
+            host: format!("worker:{worker_label}"),
+            worker: worker_label,
+            binding,
+            run,
+            generation,
+            unreachable,
+            blocked_by,
+            prompt,
+            prompt_digest,
+            short,
+            plain,
+            last_turn: view.as_ref().and_then(|v| v.last_turn.clone()),
+            turn_at: view.as_ref().and_then(|v| v.turn_at.clone()),
+        });
+    }
+    // Also project active adopted hand-opened remote panes (`unmanaged.v1`).
+    type AdoptedRow = (String, u32, String, String, String, String, String, String, String);
+    let mut ast = c.prepare(
+        "SELECT a.binding_id, a.generation, a.block, a.created_at, a.docket, a.app, a.worker_id, w.label, w.obs_quality
+         FROM exec_adopted_panes a
+         JOIN exec_workers w ON w.worker_id = a.worker_id
+         WHERE a.ended_at IS NULL
+           AND w.state IN ('active', 'draining')
+         ORDER BY a.created_at",
+    )?;
+    let adopted_rows: Vec<AdoptedRow> =
+        ast.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (bid_s, generation, block, created_at, docket, app, worker_s, worker_label, obs_quality) in adopted_rows {
+        if embedded.as_deref() == Some(worker_s.as_str()) {
+            continue;
+        }
+        let Ok(binding) = BindingId::parse(&bid_s) else { continue };
+        let run = RunId(binding.0);
+        let view = live.get(binding);
+        let prompt = view.as_ref().and_then(|v| v.prompt.clone());
+        let state = if prompt.is_some() { "blocked".to_string() } else { view.as_ref().and_then(|v| v.state.clone()).unwrap_or_else(|| "running".into()) };
+        let since = view
+            .as_ref()
+            .and_then(|v| v.state_since.clone())
+            .or_else(|| prompt.as_ref().map(|p| p.updated_at.clone()))
+            .or_else(|| view.as_ref().and_then(|v| v.hook_at.clone()))
+            .or(Some(created_at));
+        let msg =
+            prompt.as_ref().and_then(|p| p.words.clone().or_else(|| (!p.record.is_empty()).then(|| p.record.clone()))).or_else(|| view.as_ref().and_then(|v| v.last_turn.clone()));
+        let kind = prompt.as_ref().map(|p| p.kind.clone());
+        let record = prompt.as_ref().map(|p| p.record.clone());
+        let updated_at = prompt.as_ref().map(|p| p.updated_at.clone());
+        let prompt_digest = prompt.as_ref().map(|p| p.digest.as_str().to_string());
+        let short = prompt.as_ref().is_some_and(|p| p.words.as_deref().is_some_and(|w| w.lines().count() <= 4));
+        let plain = prompt.as_ref().is_some_and(|p| p.words.is_some());
+        let blocked_by = super::bindings::blocking(c, binding, generation)?.map(|(delivery, st)| json!({ "delivery": delivery, "state": st }));
+        let unreachable = obs_quality == "unreachable";
+        out.push(ActiveRemote {
+            alias: format!("{docket}/adopted"),
+            docket,
+            block,
+            app,
+            role: None,
             state,
             since,
             msg,
@@ -640,6 +738,75 @@ impl Bindings {
         dockets
     }
 
+    /// Project a single remote binding's live state and optional waiting
+    /// permission prompt immediately (used when auto-adopting an unmanaged pane
+    /// so notifications & Inbox fire before the worker's next round-trip).
+    pub fn project_pane(&self, a: &Agent, state: Option<String>, prompt: Option<PromptSeen>) -> InventoryLive {
+        let mut out = InventoryLive::default();
+        let prompt = if crate::approve::answers(&a.app) { prompt.and_then(valid_prompt) } else { None };
+        let now = crate::time::now_ms();
+        self.with(|m| {
+            let v = m.entry(a.binding).or_insert_with(|| View {
+                docket: a.docket.clone(),
+                block: a.block.clone(),
+                worker: a.worker_label.clone(),
+                worker_id: Some(a.worker),
+                session: a.session.clone(),
+                pending_prompt: None,
+                app: crate::subagents::normalize_app(&a.app).map(str::to_string),
+                label: Some(a.label.clone()),
+                round: None,
+                began_at: Some(a.began_at.clone()),
+                attempt: Some(a.attempt),
+                ..View::default()
+            });
+            v.docket = a.docket.clone();
+            v.block = a.block.clone();
+            v.worker_id = Some(a.worker);
+            v.worker = a.worker_label.clone();
+            v.app = crate::subagents::normalize_app(&a.app).map(str::to_string);
+            v.label = Some(a.label.clone());
+            v.began_at = Some(a.began_at.clone());
+            v.attempt = Some(a.attempt);
+            let old_prompt = v.prompt.clone();
+            let old_state = v.state.clone();
+            v.prompt = prompt;
+            if let Some(st) = state {
+                v.state = Some(st);
+            } else if v.state.as_deref() == Some("blocked") && v.prompt.is_none() {
+                v.state = None;
+            }
+            if v.state != old_state {
+                v.state_since = v.state.as_ref().map(|_| now.clone());
+            }
+            let was_needing = matches!(old_state.as_deref(), Some("blocked" | "error"));
+            let now_needing = matches!(v.state.as_deref(), Some("blocked" | "error"));
+            if (v.prompt != old_prompt || was_needing != now_needing) && !out.prompt_dockets.contains(&a.docket) {
+                out.prompt_dockets.push(a.docket.clone());
+            }
+            if v.state != old_state && !out.state_dockets.contains(&a.docket) {
+                out.state_dockets.push(a.docket.clone());
+            }
+            let needs_now = if let Some(p) = &v.prompt {
+                Some(("blocked".to_string(), Some(p.updated_at.clone()), Some(p.digest.clone())))
+            } else if now_needing {
+                let what = v.state.clone().unwrap_or_else(|| "blocked".into());
+                Some((what, v.state_since.clone(), None))
+            } else {
+                None
+            };
+            if let Some(key) = needs_now {
+                if v.last_needs.as_ref() != Some(&key) {
+                    out.needs.push(NeedsEvent { docket: a.docket.clone(), binding: a.binding, worker: a.worker_label.clone(), what: key.0.clone(), updated_at: key.1.clone() });
+                    v.last_needs = Some(key);
+                }
+            } else {
+                v.last_needs = None;
+            }
+        });
+        out
+    }
+
     /// Update views from `worker`'s inventory (`PaneSeen.state`, `PaneSeen.prompt`,
     /// and `Inventory.subagents`), returning the dockets whose live state or prompt changed.
     pub fn apply_inventory(&self, c: &Connection, worker: WorkerId, inv: &Inventory) -> Result<InventoryLive> {
@@ -814,6 +981,78 @@ impl Bindings {
 /// The most of a hook's text that's kept from one event: a prompt, or a
 /// turn's last message. The worker cuts them too, to fit an event (64 KiB).
 pub const HOOK_TEXT_MAX: usize = 16 * 1024;
+
+/// A remote `Hook` event for an adopted hand-opened pane (`Stream::Principal`
+/// with `data.binding`), applied in the exchange's commit.
+#[allow(clippy::too_many_arguments)]
+pub fn hook_adopted(
+    tx: &mut Tx<'_>,
+    s: &mut Signer<'_>,
+    live: &Bindings,
+    worker: WorkerId,
+    binding: BindingId,
+    event: &str,
+    session: Option<&str>,
+    p: &Value,
+) -> Result<HookOutcome> {
+    let p = if p["payload"].is_object() { &p["payload"] } else { p };
+    let Some(agent) = adopted_agent(tx.conn(), binding)? else { return Ok(HookOutcome::default()) };
+    if agent.worker != worker || s.writable(tx, &agent.docket).is_err() {
+        return Ok(HookOutcome::default());
+    }
+    let session = session.or_else(|| p["session_id"].as_str()).or_else(|| p["conversationId"].as_str()).filter(|s| !s.is_empty());
+    live.update(&agent, |v| {
+        if let Some(sess) = session {
+            v.session = Some(sess.to_string());
+        }
+    });
+    match event {
+        "UserPromptSubmit" | "PreInvocation" => {
+            if event == "PreInvocation" && p["invocationNum"].as_i64().is_some_and(|n| n > 0) {
+                return Ok(HookOutcome::default());
+            }
+            let prompt = p["prompt"].as_str().or_else(|| p["lastUserInput"].as_str()).unwrap_or_default().trim();
+            if prompt.is_empty() || crate::agents::from_the_harness(prompt) {
+                return Ok(HookOutcome::default());
+            }
+            live.update(&agent, |v| {
+                v.state = Some("working".into());
+                v.state_since = v.hook_at.clone();
+            });
+            let block = agent.block.clone();
+            let matched = match_delivery(tx.conn(), agent.binding, agent.generation, prompt)?;
+            if matched == DeliveryMatch::AlreadyNoted {
+                return Ok(HookOutcome::default());
+            }
+            let from = if matched == DeliveryMatch::NoteAsWheelhouse { json!("wheelhouse") } else { Value::Null };
+            let entry = put(tx, s, &agent, "note", &Who::Owner, Some(prompt.to_string()), json!({ "via": "prompt", "session": session, "block": block, "from": from }))?;
+            Ok(HookOutcome { entry: Some(entry), turn: None })
+        }
+        "Stop" => {
+            if p["stop_hook_active"].as_bool() == Some(true) || p["continuationActive"].as_bool() == Some(true) {
+                return Ok(HookOutcome::default());
+            }
+            let msg = p["last_assistant_message"].as_str().map(str::to_string).filter(|m| !m.trim().is_empty());
+            let summary = msg.as_deref().and_then(crate::agents::summarize);
+            let at = crate::time::now_ms();
+            live.update(&agent, |v| {
+                v.state = Some("idle".into());
+                v.state_since = Some(at.clone());
+                v.turn_at = Some(at.clone());
+                if summary.is_some() {
+                    v.last_turn = summary.clone();
+                }
+            });
+            let Some(msg) = msg else { return Ok(HookOutcome::default()) };
+            let text = summary.clone().unwrap_or_else(|| msg.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(200).collect());
+            let block = agent.block.clone();
+            let entry = put(tx, s, &agent, "turn", &Who::Hub, Some(msg.clone()), json!({ "state": "done", "summary": summary, "block": block }))?;
+            let turn = TurnEvent { docket: agent.docket, binding: agent.binding, block, worker: agent.worker_label, app: agent.app, text };
+            Ok(HookOutcome { entry: Some(entry), turn: Some(turn) })
+        }
+        _ => Ok(HookOutcome::default()),
+    }
+}
 
 /// A remote `Hook` event on attempt `a`'s stream, applied in the exchange's
 /// commit: the entries `agents::hook` writes for a local pane, keyed by the

@@ -105,6 +105,32 @@ impl Worker {
         self.read(|t| t.latest_launch(binding)).ok().flatten().filter(|l| l.control == control)
     }
 
+    /// Resolve `(session, block)` for a live managed launch OR an adopted
+    /// hand-opened pane at `generation` (for `Deliver` and `Answer`).
+    pub(super) fn live_pane_at(&self, control: ControlId, binding: BindingId, generation: BindingGen) -> Option<(String, String)> {
+        if let Some((_, session, block)) = self.live_at(control, binding, generation) {
+            return Some((session, block));
+        }
+        let adopted = self.adopted_of(control, binding).filter(|a| a.generation == generation)?;
+        match self.observe.pane(&adopted.block) {
+            super::observe::Seen::Here(p) => Some((p.session, adopted.block)),
+            _ => None,
+        }
+    }
+
+    /// Resolve `(session, block)` for a live managed launch OR an adopted
+    /// hand-opened pane at its current generation (for interactive RPCs).
+    pub(super) fn live_pane_any(&self, control: ControlId, binding: BindingId) -> Option<(String, String)> {
+        if let Some((_, session, block)) = self.live_any(control, binding) {
+            return Some((session, block));
+        }
+        let adopted = self.adopted_of(control, binding)?;
+        match self.observe.pane(&adopted.block) {
+            super::observe::Seen::Here(p) => Some((p.session, adopted.block)),
+            _ => None,
+        }
+    }
+
     /// The launch, live for input at `generation`: its agent ran, it isn't
     /// void or canceled, and it's at that generation. Its session and pane.
     pub(super) fn live_at(&self, control: ControlId, binding: BindingId, generation: BindingGen) -> Option<(Launch, String, String)> {
@@ -166,7 +192,7 @@ impl Worker {
         let settle = |disp| self.settle_once(control, d.delivery, d.binding, d.generation, disp);
         // Rule 5: an older generation, or a binding that isn't live (or is
         // another control plane's), is stale at once: never kept for later.
-        let Some((_, session, block)) = self.live_at(control, d.binding, d.generation) else { return settle(DeliveryDisposition::Stale) };
+        let Some((session, block)) = self.live_pane_at(control, d.binding, d.generation) else { return settle(DeliveryDisposition::Stale) };
         if d.steer {
             // Mid-turn steer: verify the agent supports steering and is not
             // waiting on a prompt, journal intent before typing, and paste+enter.
@@ -240,7 +266,7 @@ impl Worker {
         if late(a) {
             return settle(DeliveryDisposition::Stale);
         }
-        let Some((_, session, block)) = self.live_at(control, a.binding, a.generation) else { return settle(DeliveryDisposition::Stale) };
+        let Some((session, block)) = self.live_pane_at(control, a.binding, a.generation) else { return settle(DeliveryDisposition::Stale) };
         // One answer per pane at a time (here and the hub's own approve):
         // a second waits for the first, then reads the pane again.
         let until = tokio::time::Instant::now() + PANE_WAIT;
@@ -371,9 +397,7 @@ impl Worker {
     /// mirror shows it: none when it can't tell.
     pub(super) fn app_named(&self, block: &str) -> Option<String> {
         match self.observe.pane(block) {
-            super::observe::Seen::Here(p) => {
-                p.records.iter().filter(|r| !r.is_wrapper()).find_map(|r| r.effective_app.clone().or(r.app.clone())).map(|a| crate::mirror::canonical_app(&a).to_string())
-            }
+            super::observe::Seen::Here(p) => super::link::pane_app(&p),
             _ => None,
         }
     }

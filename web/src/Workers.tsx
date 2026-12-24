@@ -655,6 +655,7 @@ type ConfigDraft = {
   rex: string;
   power_keep_awake: boolean;
   power_on_battery: boolean;
+  report_unmanaged: boolean;
   checkouts: CheckoutRow[];
   allowed_folders: string[];
   path_dirs: string[];
@@ -673,6 +674,7 @@ function draftFromConfigView(view: WorkerConfigView): ConfigDraft {
     rex: eff.rex ?? "auto",
     power_keep_awake: eff.power_keep_awake ?? true,
     power_on_battery: eff.power_on_battery ?? false,
+    report_unmanaged: eff.report_unmanaged ?? true,
     checkouts,
     allowed_folders: [...(eff.allowed_folders ?? [])],
     path_dirs: [...(eff.path_dirs ?? [])],
@@ -713,6 +715,9 @@ function buildConfigPatch(view: WorkerConfigView, draft: ConfigDraft): { patch: 
   }
   if (!locked.has("power_on_battery") && draft.power_on_battery !== base.power_on_battery) {
     patch.power_on_battery = draft.power_on_battery;
+  }
+  if (!locked.has("report_unmanaged") && draft.report_unmanaged !== base.report_unmanaged) {
+    patch.report_unmanaged = draft.report_unmanaged;
   }
   if (!locked.has("checkouts")) {
     const cleanRows = draft.checkouts
@@ -996,6 +1001,20 @@ function WorkerConfigPanel({ w, onBack, onChanged }: { w: WorkerView; onBack: ()
               onChange={(e) => setDraft({ ...draft, power_on_battery: e.target.checked })}
             />
             <span className="small">{draft.power_on_battery ? "Enabled" : "Disabled"}</span>
+          </label>
+        </div>
+
+        {/* Report unmanaged local Rex panes */}
+        <div className="worker-cfg-item">
+          {renderHead("report_unmanaged", "Report local Rex agent panes", "default on · auto-docket & remote prompts")}
+          <label className="run-check" style={{ margin: 0 }}>
+            <input
+              type="checkbox"
+              disabled={busy || isLocked("report_unmanaged")}
+              checked={draft.report_unmanaged}
+              onChange={(e) => setDraft({ ...draft, report_unmanaged: e.target.checked })}
+            />
+            <span className="small">{draft.report_unmanaged ? "Enabled" : "Disabled"}</span>
           </label>
         </div>
 

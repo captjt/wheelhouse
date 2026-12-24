@@ -1322,6 +1322,13 @@ private struct WorkerConfigForm: View {
                 .disabled(busy || view.isLocked(.powerOnBattery))
         }
 
+        configField(view: view, key: .reportUnmanaged, title: "Report local Rex agent panes", hint: "default on · remote prompts & adoption") {
+            Toggle(draft.wrappedValue.reportUnmanaged ? "Enabled" : "Disabled", isOn: draft.reportUnmanaged)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 12))
+                .disabled(busy || view.isLocked(.reportUnmanaged))
+        }
+
         // Local repo checkouts
         configField(view: view, key: .checkouts, title: "Local repo checkouts", hint: "owner/name -> local path") {
             VStack(alignment: .leading, spacing: 6) {

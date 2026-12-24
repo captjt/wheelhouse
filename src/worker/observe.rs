@@ -17,6 +17,7 @@ pub struct PaneView {
     pub session_label: String,
     pub window: Option<String>,
     pub label: String,
+    pub cwd: Option<String>,
     /// The foreground process's name and pid.
     pub process: Option<String>,
     pub pid: Option<u32>,
@@ -48,6 +49,7 @@ impl PaneView {
 
 /// What the mirror shows of one pane.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Seen {
     Here(PaneView),
     /// Shown gone: closed, or missing from a full read of its server.
@@ -85,6 +87,7 @@ fn view(m: &crate::mirror::Mirror, p: &crate::mirror::Pane) -> PaneView {
         session_label: m.session_label(&p.session_id).to_string(),
         window: p.window_id.clone(),
         label: p.label.clone(),
+        cwd: p.cwd.clone(),
         process: p.process.clone(),
         pid: p.pid,
         records: p.records.values().cloned().collect(),

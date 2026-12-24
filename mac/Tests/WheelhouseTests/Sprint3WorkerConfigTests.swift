@@ -165,10 +165,12 @@ struct Sprint3WorkerConfigTests {
         #expect(draft.buildPatch(against: view).patch.isEmpty)
 
         draft.slots = "8"
+        draft.reportUnmanaged = false
         draft.pathDirs = [WorkerStringRow(value: "/ignored/locked")]
         let validBuilt = draft.buildPatch(against: view)
         #expect(validBuilt.problem == nil)
         #expect(validBuilt.patch["slots"] as? Int == 8)
+        #expect(validBuilt.patch["report_unmanaged"] as? Bool == false)
         #expect(validBuilt.patch["path_dirs"] == nil)
 
         draft.registerDeadlineS = "5"

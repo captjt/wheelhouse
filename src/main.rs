@@ -899,7 +899,27 @@ fn main() {
         Some(Cmd::Join { docket, role }) => {
             let d = normalize(&docket);
             let block = crate::runtime::pane_from_env().ok_or_else(|| anyhow::anyhow!("run this in an agent's Rex pane or Herdr terminal"));
-            block.and_then(|b| client::json("POST", "/api/join", Some(&json!({ "block": b, "docket": d, "role": role })))).map(|v| {
+            block.and_then(|b| {
+                if let Some(remote) = client::remote_control_url() {
+                    let (st, bytes) = client::call_local("GET", "/api/v1/worker/status", &[], None, std::time::Duration::from_secs(5))?;
+                    if !(200..300).contains(&st) {
+                        anyhow::bail!("couldn't read this Mac's local worker status (HTTP {st}); start `wh worker serve` or pass `--local`");
+                    }
+                    let status: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                    let links = status["links"].as_array().cloned().unwrap_or_default();
+                    let target = remote.trim_end_matches('/');
+                    let chosen = links
+                        .iter()
+                        .find(|l| l["endpoint"].as_str().map(|e| e.trim_end_matches('/') == target).unwrap_or(false))
+                        .or_else(|| if links.len() == 1 { links.first() } else { None })
+                        .and_then(|l| l["worker"].as_str())
+                        .ok_or_else(|| anyhow::anyhow!("this Mac's worker isn't enrolled with {remote}; run `wh worker enroll` first"))?;
+                    let v = client::json("POST", &format!("/api/v1/workers/{chosen}/adopt"), Some(&json!({ "block": b, "docket": d })))?;
+                    let wlabel = v["worker_label"].as_str().unwrap_or(chosen);
+                    println!("on {d} (adopted remote pane {b} on {wlabel}). `wh brief` says who they are");
+                    return Ok(());
+                }
+                let v = client::json("POST", "/api/join", Some(&json!({ "block": b, "docket": d, "role": role })))?;
                 let n = v["others"].as_u64().unwrap_or(0);
                 let beside = match n {
                     0 => String::new(),
@@ -911,6 +931,7 @@ fn main() {
                 } else {
                     println!("on {d}{beside}. `wh brief` says who they are");
                 }
+                Ok(())
             })
         }
         Some(Cmd::Leave { reason }) => {

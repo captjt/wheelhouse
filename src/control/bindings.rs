@@ -210,10 +210,57 @@ pub enum NotLive {
     Away(String),
 }
 
+/// Look up an active adopted hand-opened pane (`exec_adopted_panes`) as a
+/// synthetic [`BindingRow`] plus `(docket, app, ended)`.
+fn adopted_binding_row(c: &Connection, b: BindingId) -> Result<Option<(BindingRow, String, String, bool)>> {
+    type Row = (String, String, u32, String, String, String, Option<String>);
+    let row: Option<Row> = c
+        .query_row("SELECT worker_id, block, generation, docket, app, label, ended_at FROM exec_adopted_panes WHERE binding_id = ?1", [b.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        })
+        .optional()?;
+    let Some((worker_s, block, generation, docket, app, label, ended_at)) = row else { return Ok(None) };
+    let Ok(worker_id) = WorkerId::parse(&worker_s) else { return Ok(None) };
+    let ended = ended_at.is_some();
+    let row = BindingRow {
+        binding_id: b,
+        run_id: crate::execution::ids::RunId(b.0),
+        n: 0,
+        generation,
+        worker_id,
+        instance: String::new(),
+        session: None,
+        window: None,
+        block: Some(block),
+        label: if label.is_empty() { docket.clone() } else { label },
+        agent_session: None,
+        activation: crate::execution::state::ActivationMode::NotRequired,
+        correlation: None,
+        state: if ended { BindingState::Released } else { BindingState::Live },
+    };
+    Ok(Some((row, docket, app, ended)))
+}
+
 /// The binding `b` as it takes input at `generation`, read now.
 pub fn target(core: &Core, b: BindingId, generation: Option<BindingGen>) -> Result<std::result::Result<Target, NotLive>> {
     let c = core.store.conn();
-    let Some(binding) = cs::binding(c, b)? else { return Ok(Err(NotLive::Missing)) };
+    let Some(binding) = cs::binding(c, b)? else {
+        let Some((adopted, docket, app, ended)) = adopted_binding_row(c, b)? else { return Ok(Err(NotLive::Missing)) };
+        if let Some(g) = generation
+            && g != adopted.generation
+        {
+            return Ok(Err(NotLive::Generation(adopted.generation)));
+        }
+        let alias = format!("{docket}/adopted");
+        if ended {
+            return Ok(Err(NotLive::Gone(format!("{alias}'s agent isn't in that pane now."))));
+        }
+        if let Some(why) = away(core, adopted.worker_id)? {
+            return Ok(Err(NotLive::Away(why)));
+        }
+        let principal = cs::worker_principal(adopted.worker_id);
+        return Ok(Ok(Target { binding: adopted, docket, alias, app, principal, wake_provider: None }));
+    };
     let (Some(run), Some(at)) = (cs::run(c, binding.run_id)?, cs::attempt(c, binding.attempt_ref())?) else { return Ok(Err(NotLive::Missing)) };
     let alias = run.alias();
     if let Some(g) = generation
@@ -300,17 +347,33 @@ pub fn remote_agents(c: &Connection, docket: &str) -> Result<Vec<(BindingRow, cr
 /// `None`: the docket's own path, as today. Several remote agents and none
 /// named is refused: never a guess.
 pub fn remote_on(core: &Core, docket: &str, want: Option<&str>) -> std::result::Result<Option<BindingRow>, String> {
-    let remote = remote_agents(core.store.conn(), docket).map_err(|e| format!("{e:#}"))?;
-    if remote.is_empty() {
+    let mut bindings: Vec<BindingRow> = remote_agents(core.store.conn(), docket).map_err(|e| format!("{e:#}"))?.into_iter().map(|(b, _)| b).collect();
+    if let Ok(mut st) = core.store.conn().prepare(
+        "SELECT a.binding_id FROM exec_adopted_panes a
+         JOIN exec_workers w ON w.worker_id = a.worker_id
+         WHERE a.docket = ?1 AND a.ended_at IS NULL AND w.state IN ('active', 'draining')
+         ORDER BY a.created_at, a.binding_id",
+    ) && let Ok(rows) = st.query_map([docket], |r| r.get::<_, String>(0))
+    {
+        for bid_s in rows.flatten() {
+            if let Ok(bid) = BindingId::parse(&bid_s)
+                && let Ok(Some((b, _, _, false))) = adopted_binding_row(core.store.conn(), bid)
+                && !bindings.iter().any(|x| x.binding_id == b.binding_id)
+            {
+                bindings.push(b);
+            }
+        }
+    }
+    if bindings.is_empty() {
         return Ok(None);
     }
     match want.filter(|w| !w.is_empty()) {
-        Some(w) => Ok(remote.into_iter().map(|(b, _)| b).find(|b| b.binding_id.hex() == w)),
+        Some(w) => Ok(bindings.into_iter().find(|b| b.binding_id.hex() == w)),
         None => {
             let tracked = core.agents.by_block.values().any(|t| t.docket == docket);
-            match remote.as_slice() {
+            match bindings.as_slice() {
                 _ if tracked => Ok(None),
-                [(one, _)] => Ok(Some(one.clone())),
+                [one] => Ok(Some(one.clone())),
                 _ => Err(format!("{docket} has agents on more than one Mac: say which one.")),
             }
         }
@@ -533,7 +596,13 @@ pub fn deliver(shared: &Shared, b: BindingId, req: &DeliveryRequest) -> std::res
 pub fn expire(shared: &Shared, id: DeliveryId) -> Result<bool> {
     let mut core = shared.lock();
     let (done, docket) = core.store.write(|tx| {
-        let docket = row(tx.conn(), id)?.and_then(|r| cs::binding(tx.conn(), r.binding).ok().flatten()).and_then(|b| cs::run(tx.conn(), b.run_id).ok().flatten()).map(|r| r.docket);
+        let docket = row(tx.conn(), id)?.and_then(|r| {
+            if let Ok(Some(b)) = cs::binding(tx.conn(), r.binding) {
+                cs::run(tx.conn(), b.run_id).ok().flatten().map(|run| run.docket)
+            } else {
+                adopted_binding_row(tx.conn(), r.binding).ok().flatten().map(|(_, d, _, _)| d)
+            }
+        });
         let done = expire_in(tx.conn(), id)?;
         Ok((done, docket))
     })?;
@@ -574,7 +643,13 @@ enum CommandNow {
 /// same `cmd_seq` and command ID, so the worker's acknowledgments stay
 /// contiguous. A command the worker acknowledged can't be called back.
 fn neutralize(c: &Connection, binding: BindingId, id: DeliveryId) -> Result<CommandNow> {
-    let Some(b) = cs::binding(c, binding)? else { return Ok(CommandNow::Missing) };
+    let b = match cs::binding(c, binding)? {
+        Some(b) => b,
+        None => match adopted_binding_row(c, binding)? {
+            Some((b, _, _, _)) => b,
+            None => return Ok(CommandNow::Missing),
+        },
+    };
     let principal = cs::worker_principal(b.worker_id);
     let mut st = c.prepare("SELECT cmd_seq, state, body FROM exec_outbox WHERE principal = ?1 AND lane = 'input' AND run_id = ?2 AND n = ?3")?;
     let rows: Vec<(i64, String, String)> = st.query_map(params![principal, b.run_id.hex(), b.n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
@@ -651,7 +726,11 @@ pub fn resolve(shared: &Shared, b: BindingId, id: DeliveryId) -> std::result::Re
             Ok(taken)
         })
         .map_err(|e| refuse(ErrorCode::Unavailable, format!("{e:#}")))?;
-    let docket = cs::binding(core.store.conn(), b).ok().flatten().and_then(|br| cs::run(core.store.conn(), br.run_id).ok().flatten()).map(|r| r.docket);
+    let docket = if let Ok(Some(br)) = cs::binding(core.store.conn(), b) {
+        cs::run(core.store.conn(), br.run_id).ok().flatten().map(|r| r.docket)
+    } else {
+        adopted_binding_row(core.store.conn(), b).ok().flatten().map(|(_, d, _, _)| d)
+    };
     if let Some(d) = docket {
         core.live_changed_for(&[d]);
     } else {
@@ -922,7 +1001,13 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
 pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindings, worker: WorkerId, id: DeliveryId, disp: &DeliveryDisposition) -> Result<()> {
     let c = tx.conn();
     let Some(r) = row(c, id)? else { return Ok(()) };
-    let Some(b) = cs::binding(c, r.binding)? else { return Ok(()) };
+    let (b, adopted_docket) = match cs::binding(c, r.binding)? {
+        Some(b) => (b, None),
+        None => match adopted_binding_row(c, r.binding)? {
+            Some((b, docket, _, _)) => (b, Some(docket)),
+            None => return Ok(()),
+        },
+    };
     if b.worker_id != worker || !matches!(r.state.as_str(), "queued" | "expired") {
         return Ok(());
     }
@@ -931,9 +1016,13 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindi
         "UPDATE exec_deliveries SET state = ?2, disposition = ?3, updated_at = ?4 WHERE delivery_id = ?1",
         params![id.hex(), state_of(first), serde_json::to_string(first)?, crate::time::now_ms()],
     )?;
+    let docket_and_run = match adopted_docket {
+        Some(d) => Some((d, b.run_id, None)),
+        None => cs::run(c, b.run_id)?.map(|run| (run.docket, run.run_id, Some(b.n))),
+    };
     if is_answer(&r.kind)
         && let DeliveryDisposition::Delivered { started } = first
-        && let Some(run) = cs::run(c, b.run_id)?
+        && let Some((docket, run_id, opt_n)) = docket_and_run
     {
         let label: String = c.query_row("SELECT label FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| r.get(0)).unwrap_or_default();
         let shown = shown_take(id).unwrap_or_default();
@@ -951,7 +1040,7 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindi
         if let Some(rec) = shown.record {
             data["record"] = json!(rec);
         }
-        record_outbox::write(tx, s, RunEntry { docket: &run.docket, kind: "approval", body: shown.words, data, blobs: Vec::new(), run: run.run_id, n: Some(b.n) })?;
+        record_outbox::write(tx, s, RunEntry { docket: &docket, kind: "approval", body: shown.words, data, blobs: Vec::new(), run: run_id, n: opt_n })?;
     } else if !is_answer(&r.kind) && r.kind != "initial_prompt" && matches!(first, DeliveryDisposition::Delivered { .. }) {
         if r.noted.as_deref() == Some("hook") {
             tx.conn().execute("UPDATE exec_deliveries SET noted = 'both' WHERE delivery_id = ?1", [id.hex()])?;
@@ -959,8 +1048,8 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindi
             && let Some(raw) = r.text.as_deref()
             && let text = raw.trim()
             && !text.is_empty()
-            && let Some(run) = cs::run(tx.conn(), b.run_id)?
-            && s.writable(tx, &run.docket).is_ok()
+            && let Some((docket, _, _)) = docket_and_run
+            && s.writable(tx, &docket).is_ok()
         {
             let data = json!({
                 "via": "prompt",
@@ -970,11 +1059,11 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindi
                 "binding": b.binding_id,
                 "delivery": id,
             });
-            let st = s.sign(tx, &run.docket, "note", &crate::hub::Who::Owner, Some(text.to_string()), data, Vec::new())?;
+            let st = s.sign(tx, &docket, "note", &crate::hub::Who::Owner, Some(text.to_string()), data, Vec::new())?;
             tx.append_staged(&st)?;
-            let untitled = tx.state(&run.docket)?.is_some_and(|st| st.title_source == "pane");
+            let untitled = tx.state(&docket)?.is_some_and(|st| st.title_source == "pane");
             if untitled && let Some(title) = crate::agents::title_from(text) {
-                let st = s.sign(tx, &run.docket, "set", &crate::hub::Who::Hub, None, json!({ "title": title, "title_source": "prompt" }), Vec::new())?;
+                let st = s.sign(tx, &docket, "set", &crate::hub::Who::Hub, None, json!({ "title": title, "title_source": "prompt" }), Vec::new())?;
                 tx.append_staged(&st)?;
             }
             tx.conn().execute("UPDATE exec_deliveries SET noted = 'delivered' WHERE delivery_id = ?1", [id.hex()])?;

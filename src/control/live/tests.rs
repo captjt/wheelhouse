@@ -53,6 +53,7 @@ fn inv_with(rev: u64, binding: BindingId, state: Option<&str>, prompt: Option<Pr
                 prompt,
             }],
             unmanaged: 0,
+            unmanaged_panes: Vec::new(),
         }],
         reservations: Vec::new(),
         launches: Vec::new(),

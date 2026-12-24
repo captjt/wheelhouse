@@ -198,8 +198,8 @@ pub enum WorkerState {
 }
 
 /// All recognized `WorkerConfig` field keys (for validation, locking, and `--clear`).
-pub const WORKER_CONFIG_KEYS: [&str; 9] =
-    ["slots", "min_disk_mb", "register_deadline_s", "rex", "power_keep_awake", "power_on_battery", "checkouts", "allowed_folders", "path_dirs"];
+pub const WORKER_CONFIG_KEYS: [&str; 10] =
+    ["slots", "min_disk_mb", "register_deadline_s", "rex", "power_keep_awake", "power_on_battery", "checkouts", "allowed_folders", "path_dirs", "report_unmanaged"];
 
 /// Versioned per-worker managed configuration stored on the control plane,
 /// pushed over `/worker/v1/exchange`, and resolved against the worker's own
@@ -226,6 +226,10 @@ pub struct WorkerConfig {
     pub allowed_folders: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_dirs: Option<Vec<String>>,
+    /// Report hand-opened local Rex agent panes to the control plane (`unmanaged.v1`).
+    /// Defaults to `true` for owner-class host workers (`false` for sandboxes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_unmanaged: Option<bool>,
 }
 
 /// Provenance and runtime health report sent by a worker in `Register` and
@@ -265,6 +269,7 @@ impl WorkerConfig {
             checkouts: None,
             allowed_folders: None,
             path_dirs: None,
+            report_unmanaged: Some(true),
         }
     }
 
@@ -279,6 +284,7 @@ impl WorkerConfig {
             && self.checkouts.as_ref().is_none_or(BTreeMap::is_empty)
             && self.allowed_folders.is_none()
             && self.path_dirs.is_none()
+            && self.report_unmanaged.is_none()
     }
 
     /// Keys explicitly overridden (non-`None`) in this config.
@@ -310,6 +316,9 @@ impl WorkerConfig {
         }
         if self.path_dirs.is_some() {
             out.insert("path_dirs".into());
+        }
+        if self.report_unmanaged.is_some() {
+            out.insert("report_unmanaged".into());
         }
         out
     }
@@ -346,6 +355,9 @@ impl WorkerConfig {
         }
         if let Some(v) = &local.path_dirs {
             eff.path_dirs = Some(v.clone());
+        }
+        if let Some(v) = local.report_unmanaged {
+            eff.report_unmanaged = Some(v);
         }
 
         if let Some(r) = remote {
@@ -396,6 +408,11 @@ impl WorkerConfig {
                 && let Some(v) = &r.path_dirs
             {
                 eff.path_dirs = Some(v.clone());
+            }
+            if !locked_keys.contains("report_unmanaged")
+                && let Some(v) = r.report_unmanaged
+            {
+                eff.report_unmanaged = Some(v);
             }
         }
 

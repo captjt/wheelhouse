@@ -148,6 +148,21 @@ CREATE TABLE IF NOT EXISTS exec_owner_tokens (  -- cryptographic owner client to
   revoked_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS exec_adopted_panes (  -- hand-opened remote Rex panes adopted onto dockets (`unmanaged.v1`)
+  worker_id TEXT NOT NULL REFERENCES exec_workers(worker_id),
+  block TEXT NOT NULL,
+  binding_id TEXT NOT NULL UNIQUE,
+  generation INTEGER NOT NULL DEFAULT 1,
+  docket TEXT NOT NULL,
+  app TEXT NOT NULL,
+  cwd TEXT,
+  label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  ended_at TEXT,
+  PRIMARY KEY (worker_id, block)
+);
+CREATE INDEX IF NOT EXISTS exec_adopted_panes_docket ON exec_adopted_panes(docket) WHERE ended_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS exec_attempts (
   run_id TEXT NOT NULL REFERENCES exec_runs(run_id),
   n INTEGER NOT NULL,
@@ -905,6 +920,20 @@ CREATE TABLE IF NOT EXISTS exec_owner_tokens (
   last_used_at TEXT,
   revoked_at TEXT
 );
+CREATE TABLE IF NOT EXISTS exec_adopted_panes (
+  worker_id TEXT NOT NULL REFERENCES exec_workers(worker_id),
+  block TEXT NOT NULL,
+  binding_id TEXT NOT NULL UNIQUE,
+  generation INTEGER NOT NULL DEFAULT 1,
+  docket TEXT NOT NULL,
+  app TEXT NOT NULL,
+  cwd TEXT,
+  label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  ended_at TEXT,
+  PRIMARY KEY (worker_id, block)
+);
+CREATE INDEX IF NOT EXISTS exec_adopted_panes_docket ON exec_adopted_panes(docket) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS exec_workers_unreleased_sandbox
   ON exec_workers(worker_id)
   WHERE kind = 'sandbox' AND state <> 'revoked' AND volume_released_at IS NULL;
@@ -1223,6 +1252,12 @@ pub fn worker(c: &Connection, w: WorkerId) -> Result<Option<WorkerRow>> {
         })
         .optional()?;
     row.map(|(w, kind, label, key, enrollment, state)| Ok(WorkerRow { worker_id: id(&w, WorkerId)?, kind, label, key, enrollment, state })).transpose()
+}
+
+/// Read the current `Grant` for `w`, if present.
+pub fn worker_grant(c: &Connection, w: WorkerId) -> Result<Option<crate::execution::worker::Grant>> {
+    let raw: Option<String> = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| r.get(0)).optional()?;
+    raw.map(|s| serde_json::from_str(&s).map_err(Into::into)).transpose()
 }
 
 /// Read the control-plane managed `WorkerConfig` for `w` (defaulting to revision 0 / empty).

@@ -84,12 +84,13 @@ function sampleConfigView(overrides: Partial<WorkerConfigView> = {}): WorkerConf
 
 test("workerConfigKeySource respects locked > control_plane > worker_local > default", () => {
   const view = sampleConfigView();
-  assert.equal(WORKER_CONFIG_KEYS.length, 9);
+  assert.equal(WORKER_CONFIG_KEYS.length, 10);
   assert.equal(workerConfigKeySource(view, "path_dirs"), "locked");
   assert.equal(workerConfigKeySource(view, "slots"), "control_plane");
   assert.equal(workerConfigKeySource(view, "checkouts"), "control_plane");
   assert.equal(workerConfigKeySource(view, "min_disk_mb"), "worker_local");
   assert.equal(workerConfigKeySource(view, "register_deadline_s"), "default");
+  assert.equal(workerConfigKeySource(view, "report_unmanaged"), "default");
 
   assert.equal(workerConfigSourceLabel("locked"), "Locked by worker");
   assert.equal(workerConfigSourceLabel("control_plane"), "Control plane");

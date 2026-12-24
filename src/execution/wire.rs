@@ -38,6 +38,11 @@ pub const INTERACTIVE_FEATURE: &str = "interactive.v1";
 /// `ExchangeRequest.config_report`, and live `ExchangeRequest.capabilities`).
 pub const CONFIG_FEATURE: &str = "config.v1";
 
+/// Optional minor-1 feature for reporting hand-opened local Rex agent panes
+/// (`RuntimeInventory.unmanaged_panes`) and adopting them onto control-plane
+/// dockets (`Command::AdoptPane` / `Command::ReleaseAdopted`).
+pub const UNMANAGED_FEATURE: &str = "unmanaged.v1";
+
 /// Maximum usage rows carried in a single `UsageReported` telemetry event.
 pub const MAX_USAGE_ROWS: usize = 256;
 
@@ -397,6 +402,9 @@ pub enum Command {
     RunChecks(RunChecks),           // run lane
     ReleaseLineage(ReleaseLineage), // control lane
     Finish(Finish),                 // control lane
+    // Sprint 4 (`unmanaged.v1`), protocol minor 1 optional feature
+    AdoptPane(AdoptPane),           // control lane
+    ReleaseAdopted(ReleaseAdopted), // control lane
 }
 
 impl Command {
@@ -408,6 +416,7 @@ impl Command {
             Command::RunChecks(_) => Some("checks.v1"),
             Command::ReleaseLineage(_) => Some("lineages.v1"),
             Command::Finish(_) => Some("finish.v1"),
+            Command::AdoptPane(_) | Command::ReleaseAdopted(_) => Some(UNMANAGED_FEATURE),
             Command::Prepare(p) if p.checkpoint.is_some() => Some("checkpoints.v1"),
             Command::Prepare(p) if p.lineage_generation.is_some() => Some("lineages.v1"),
             Command::Activate(a) if !a.results.is_empty() => Some("results.v1"),
@@ -437,6 +446,22 @@ pub struct ReleaseLineage {
 pub struct Finish {
     pub attempt: AttemptRef,
     pub generation: BindingGen,
+}
+
+/// Adopt an already-running hand-opened local Rex pane onto a control-plane
+/// docket without restarting or closing it (`unmanaged.v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptPane {
+    pub block: String,
+    pub docket: String,
+    pub binding: BindingId,
+    pub generation: BindingGen,
+}
+
+/// Release a previously adopted pane hold on the worker (`unmanaged.v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAdopted {
+    pub binding: BindingId,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -881,15 +906,37 @@ pub struct Inventory {
     pub subagents: Vec<AttemptSubagents>,
 }
 
+/// A hand-opened local Rex agent pane reported by an owner-class worker
+/// when `"unmanaged.v1"` is negotiated and `report_unmanaged` is enabled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnmanagedPane {
+    pub block: String,
+    pub session: String,
+    pub session_label: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptSeen>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuntimeInventory {
     pub instance: String,
     pub boot: String, // Rex's instance_id when read
     pub coverage: Coverage,
-    /// Managed panes and wrapper candidates only. Unmanaged panes stay the
-    /// owner's local business: counted, never listed.
+    /// Managed and adopted panes.
     pub panes: Vec<PaneSeen>,
     pub unmanaged: u32,
+    /// Hand-opened local agent panes reported when `"unmanaged.v1"` is active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmanaged_panes: Vec<UnmanagedPane>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

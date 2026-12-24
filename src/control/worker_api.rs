@@ -68,7 +68,7 @@ pub const MAX_REGISTERS: usize = 8;
 /// Events held past a hole, per stream.
 pub const HOLD_MAX: usize = 64;
 /// What this control plane says it can do, for the Register's negotiation.
-pub const FEATURES: [&str; 12] = [
+pub const FEATURES: [&str; 13] = [
     "activation.exec_gate",
     "activation.delivery_gate",
     "inputs.v1",
@@ -82,6 +82,7 @@ pub const FEATURES: [&str; 12] = [
     wire::TELEMETRY_FEATURE,
     wire::INTERACTIVE_FEATURE,
     wire::CONFIG_FEATURE,
+    wire::UNMANAGED_FEATURE,
 ];
 
 // ---- signed requests -------------------------------------------------------------------
@@ -2733,30 +2734,237 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     Ok((key, who.control, h.session, bytes))
 }
 
-/// Feed `worker`'s inventory (`PaneSeen.state` and `PaneSeen.prompt`) into
-/// `control::live`, and notify clients: a `docket` event whenever a prompt
-/// appears, changes or clears, `needs` for newly arrived or changed prompts
-/// and errors (deduplicated), and `live_changed` for any state move.
-pub(crate) fn apply_inventory_live(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inventory) {
-    match core.live.apply_inventory(core.store.conn(), worker, inv) {
-        Ok(moved) => {
-            let mut live_dockets = moved.state_dockets;
-            for d in &moved.prompt_dockets {
-                if !live_dockets.contains(d) {
-                    live_dockets.push(d.clone());
-                }
+struct UnmanagedReconciled {
+    state_dockets: Vec<String>,
+    prompt_dockets: Vec<String>,
+    needs: Vec<super::live::NeedsEvent>,
+}
+
+/// Auto-adopt hand-opened agent panes reported by a trusted owner-class host
+/// worker (`unmanaged.v1`), and retire adopted panes that vanished under
+/// complete coverage.
+fn reconcile_unmanaged_panes(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inventory) -> Result<UnmanagedReconciled> {
+    let mut state_dockets = Vec::new();
+    let mut prompt_dockets = Vec::new();
+    let mut needs = Vec::new();
+    let mut poked = false;
+
+    let Some(row) = cs::worker(core.store.conn(), worker)? else {
+        return Ok(UnmanagedReconciled { state_dockets, prompt_dockets, needs });
+    };
+    let trust_owner = cs::worker_grant(core.store.conn(), worker)?.is_some_and(|g| g.trust == crate::execution::worker::TrustClass::Owner);
+    let owner_host = row.kind == "host" && matches!(row.state.as_str(), "active" | "draining") && trust_owner;
+    if !owner_host {
+        return Ok(UnmanagedReconciled { state_dockets, prompt_dockets, needs });
+    }
+
+    let unmanaged: Vec<&wire::UnmanagedPane> = inv.runtimes.iter().flat_map(|rt| rt.unmanaged_panes.iter()).collect();
+    let principal = cs::worker_principal(worker);
+    let now = crate::time::now_ms();
+
+    for up in &unmanaged {
+        let app = up.app.clone().unwrap_or_else(|| "claude-code".into());
+        let existing: Option<(String, u32, String)> = core
+            .store
+            .conn()
+            .query_row(
+                "SELECT binding_id, generation, docket FROM exec_adopted_panes WHERE worker_id = ?1 AND block = ?2 AND ended_at IS NULL",
+                params![worker.hex(), up.block],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let (binding, generation, docket) = if let Some((bid_s, cur_gen, docket)) = existing
+            && let Ok(bid) = crate::execution::ids::BindingId::parse(&bid_s)
+        {
+            let pending: bool = core
+                .store
+                .conn()
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM exec_outbox WHERE principal = ?1 AND state = 'pending' AND body LIKE ?2)",
+                    params![principal, format!("%\"adopt_pane\"%{}%", bid.hex())],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !pending {
+                let cmd = wire::Command::AdoptPane(wire::AdoptPane { block: up.block.clone(), docket: docket.clone(), binding: bid, generation: cur_gen });
+                core.store.write(|tx| {
+                    cs::outbox_push(tx.conn(), &principal, wire::Lane::Control, None, None, cmd, &now)?;
+                    Ok(())
+                })?;
+                poked = true;
             }
-            if !live_dockets.is_empty() {
-                core.live_changed_for(&live_dockets);
+            (bid, cur_gen, docket)
+        } else {
+            let title = if !up.label.trim().is_empty() && !up.label.starts_with("block:") {
+                up.label.trim().to_string()
+            } else if let Some(base) = up.cwd.as_deref().and_then(|c| std::path::Path::new(c).file_name()).and_then(|n| n.to_str()).filter(|s| !s.is_empty()) {
+                base.to_string()
+            } else {
+                format!("{} on {}", crate::mirror::app_name(&app), row.label)
+            };
+            let docket = core.open(&crate::hub::Who::Hub, &title, json!({ "source": "remote_unmanaged", "worker": row.label, "block": up.block, "app": app }))?;
+            let _ = core.append(
+                &docket,
+                "observed",
+                &crate::hub::Who::Hub,
+                None,
+                json!({
+                    "what": "adopted_pane",
+                    "worker": row.label,
+                    "block": up.block,
+                    "app": app,
+                    "cwd": up.cwd,
+                    "session": up.session_label,
+                }),
+            );
+            let bid = crate::execution::ids::BindingId(cs::new_id());
+            let first_gen = 1u32;
+            let cmd = wire::Command::AdoptPane(wire::AdoptPane { block: up.block.clone(), docket: docket.clone(), binding: bid, generation: first_gen });
+            core.store.write(|tx| {
+                tx.conn().execute(
+                    "INSERT INTO exec_adopted_panes (worker_id, block, binding_id, generation, docket, app, cwd, label, created_at, ended_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)
+                     ON CONFLICT (worker_id, block) DO UPDATE SET
+                       binding_id = excluded.binding_id,
+                       generation = excluded.generation,
+                       docket = excluded.docket,
+                       app = excluded.app,
+                       cwd = excluded.cwd,
+                       label = excluded.label,
+                       created_at = excluded.created_at,
+                       ended_at = NULL",
+                    params![worker.hex(), up.block, bid.hex(), first_gen, docket, app, up.cwd, up.label, now],
+                )?;
+                cs::outbox_push(tx.conn(), &principal, wire::Lane::Control, None, None, cmd, &now)?;
+                Ok(())
+            })?;
+            poked = true;
+            if !state_dockets.contains(&docket) {
+                state_dockets.push(docket.clone());
             }
-            for d in moved.prompt_dockets {
-                let _ = core.events.send(json!({ "type": "docket", "docket": d }));
-            }
-            for n in moved.needs {
-                let _ = core.events.send(n.to_json());
+            (bid, first_gen, docket)
+        };
+
+        let agent = super::live::Agent {
+            binding,
+            generation,
+            attempt: AttemptRef { run: crate::execution::ids::RunId(binding.0), n: 0 },
+            run: crate::execution::ids::RunId(binding.0),
+            docket,
+            app,
+            worker,
+            worker_label: row.label.clone(),
+            block: up.block.clone(),
+            pane: if up.label.is_empty() { up.block.clone() } else { up.label.clone() },
+            session: up.session_id.clone(),
+            phase: AttemptPhase::Running,
+            prompt: None,
+        };
+        let moved = core.live.project_pane(&agent, up.state.clone(), up.prompt.clone());
+        for d in moved.state_dockets {
+            if !state_dockets.contains(&d) {
+                state_dockets.push(d);
             }
         }
+        for d in moved.prompt_dockets {
+            if !prompt_dockets.contains(&d) {
+                prompt_dockets.push(d);
+            }
+        }
+        needs.extend(moved.needs);
+    }
+
+    let complete = !inv.runtimes.is_empty() && inv.runtimes.iter().all(|rt| matches!(rt.coverage, wire::Coverage::Complete));
+    if complete {
+        let mut present_blocks: BTreeSet<&str> = BTreeSet::new();
+        for rt in &inv.runtimes {
+            for p in &rt.panes {
+                present_blocks.insert(&p.block);
+            }
+            for u in &rt.unmanaged_panes {
+                present_blocks.insert(&u.block);
+            }
+        }
+        let active_rows: Vec<(String, String, String)> = {
+            let mut st = core.store.conn().prepare("SELECT block, binding_id, docket FROM exec_adopted_panes WHERE worker_id = ?1 AND ended_at IS NULL")?;
+            st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let gone: Vec<(String, String, String)> = active_rows.into_iter().filter(|(blk, _, _)| !present_blocks.contains(blk.as_str())).collect();
+        if !gone.is_empty() {
+            core.store.write(|tx| {
+                for (blk, _, _) in &gone {
+                    tx.conn().execute("UPDATE exec_adopted_panes SET ended_at = ?3 WHERE worker_id = ?1 AND block = ?2 AND ended_at IS NULL", params![worker.hex(), blk, now])?;
+                }
+                Ok(())
+            })?;
+            for (_, bid_s, docket) in gone {
+                if let Ok(bid) = crate::execution::ids::BindingId::parse(&bid_s) {
+                    core.live.forget(bid);
+                }
+                if !state_dockets.contains(&docket) {
+                    state_dockets.push(docket.clone());
+                }
+                if !prompt_dockets.contains(&docket) {
+                    prompt_dockets.push(docket);
+                }
+            }
+        }
+    }
+
+    if poked {
+        core.runs.outbox.notify_waiters();
+        core.workers.poke(&principal);
+    }
+    Ok(UnmanagedReconciled { state_dockets, prompt_dockets, needs })
+}
+
+/// Feed `worker`'s inventory (`PaneSeen.state` and `PaneSeen.prompt`, plus
+/// `unmanaged_panes` auto-adoption under `unmanaged.v1`) into `control::live`,
+/// and notify clients: a `docket` event whenever a prompt appears, changes or
+/// clears, `needs` for newly arrived or changed prompts and errors
+/// (deduplicated), and `live_changed` for any state move.
+pub(crate) fn apply_inventory_live(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inventory) {
+    let mut live_dockets = Vec::new();
+    let mut prompt_dockets = Vec::new();
+    let mut needs = Vec::new();
+    match reconcile_unmanaged_panes(core, worker, inv) {
+        Ok(r) => {
+            live_dockets.extend(r.state_dockets);
+            prompt_dockets.extend(r.prompt_dockets);
+            needs.extend(r.needs);
+        }
+        Err(e) => say!("workers: reconciling unmanaged panes for {}: {e:#}", worker.short()),
+    }
+    match core.live.apply_inventory(core.store.conn(), worker, inv) {
+        Ok(moved) => {
+            for d in moved.state_dockets {
+                if !live_dockets.contains(&d) {
+                    live_dockets.push(d);
+                }
+            }
+            for d in moved.prompt_dockets {
+                if !prompt_dockets.contains(&d) {
+                    prompt_dockets.push(d);
+                }
+            }
+            needs.extend(moved.needs);
+        }
         Err(e) => say!("workers: applying live pane inventory for {}: {e:#}", worker.short()),
+    }
+    for d in &prompt_dockets {
+        if !live_dockets.contains(d) {
+            live_dockets.push(d.clone());
+        }
+    }
+    if !live_dockets.is_empty() {
+        core.live_changed_for(&live_dockets);
+    }
+    for d in prompt_dockets {
+        let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+    }
+    for n in needs {
+        let _ = core.events.send(n.to_json());
     }
 }
 

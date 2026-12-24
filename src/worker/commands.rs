@@ -114,6 +114,15 @@ impl Worker {
             Command::RunChecks(rc) => super::checks::run(self, control, cmd, rc)?,
             Command::ReleaseLineage(rl) => self.release_lineage_cmd(control, cmd, rl)?,
             Command::Finish(f) => self.finish_cmd(control, cmd, f).await?,
+            // Sprint 4 (`unmanaged.v1`): adopt or release a hand-opened local Rex pane.
+            Command::AdoptPane(a) => {
+                self.adopt_pane(control, a)?;
+                self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+            }
+            Command::ReleaseAdopted(r) => {
+                self.release_adopted(control, r.binding)?;
+                self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+            }
         }
         Ok(())
     }

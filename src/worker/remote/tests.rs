@@ -11,6 +11,7 @@ use crate::control::store as cs;
 use crate::execution::ids::RunId;
 use crate::execution::state::{AttemptPhase, RunStatus};
 use crate::hub::{Shared, TestDir};
+use rusqlite::OptionalExtension;
 use std::path::{Path, PathBuf};
 
 /// A loopback TCP proxy in front of the control plane: what a restart cuts
@@ -1028,4 +1029,192 @@ async fn sprint4_thin_worker_serve_zero_db_agent_proxy_and_config_sync() {
         }
     }
     running.stop();
+}
+
+/// Sprint 4 Task 4.2: unmanaged MacBook Rex pane reporting & adoption (`unmanaged.v1`).
+/// Verifies:
+/// 1. Hand-opened Claude Code pane with a waiting permission prompt in `mbp`'s local Rex
+///    mirror is reported via `unmanaged.v1` -> Studio auto-opens ONE docket, broadcasts
+///    `"needs"`, pushes `Command::AdoptPane` -> `mbp` adopts without restarting the agent.
+/// 2. Studio captures the adopted pane's live screen via `interactive.v1` RPC and approves
+///    its permission prompt via `control::bindings::answer` -> `mbp` presses `"1"`, prompt clears.
+/// 3. Worker restart does NOT open a duplicate docket for the same `(worker, block)`.
+/// 4. Explicit `POST /api/v1/workers/{worker}/adopt` moves/joins the pane onto a target docket.
+/// 5. Setting `report_unmanaged: false` via `config.v1` suppresses new unmanaged pane reporting.
+#[tokio::test]
+async fn sprint4_unmanaged_pane_auto_adopt_prompt_answer_rpc_restart_and_opt_out() {
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-s4-unmanaged-{}", cs::new_id().short())));
+    let cp_dir = dir.0.join("cp");
+    std::fs::create_dir_all(&cp_dir).unwrap();
+    let a = Plane::start(&cp_dir).await;
+    let mut b = Mac::new("unmanaged").await;
+
+    let code = a.invite("mbp");
+    let pin = b.w.enroll(&a.url(), &code, Some("mbp"), None).await.unwrap();
+    b.until("mbp registers with Studio", || a.worker_row(pin.worker).2.is_some()).await;
+
+    let mut ev_rx = a.shared.lock().events.subscribe();
+
+    // 1. Hand-opened Claude Code pane with waiting permission prompt appears in mbp's local Rex.
+    let prompt_ts = "2026-12-24T12:00:00.000Z";
+    std::fs::write(
+        &b.world.0,
+        json!({
+            "sessions": [{
+                "session_id": "session:hand",
+                "label": "hand",
+                "windows": [{
+                    "window_id": "window:hand-1",
+                    "label": "feature-x",
+                    "blocks": [{
+                        "block_id": "block:hand-1",
+                        "label": "feature-x",
+                        "cwd": "/tmp/feature-x",
+                        "process": "claude",
+                        "screen": "Allow running `git status`?\n1. Yes\n2. No",
+                        "records": [{
+                            "id": "perm-1",
+                            "state": "blocked",
+                            "kind": "permission",
+                            "app": "claude-code",
+                            "msg": "Run git status",
+                            "updated_at": prompt_ts
+                        }]
+                    }]
+                }]
+            }],
+            "exec_argv": true,
+            "host_id": "host-mbp",
+            "instance_id": "rex-boot-1",
+            "home": b.dir.0
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Wait for Studio to auto-open a docket, adopt the pane, project the blocked prompt,
+    // and push Command::AdoptPane back to mbp.
+    b.until("Studio auto-adopts hand-opened pane and mbp stores adoption", || {
+        let adopted_on_cp: Option<(String, String)> = a
+            .shared
+            .lock()
+            .store
+            .conn()
+            .query_row("SELECT binding_id, docket FROM exec_adopted_panes WHERE worker_id = ?1 AND block = 'block:hand-1' AND ended_at IS NULL", [pin.worker.hex()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .ok();
+        let Some((bid_s, _)) = adopted_on_cp else { return false };
+        let Ok(bid) = crate::execution::ids::BindingId::parse(&bid_s) else { return false };
+        let live_has_prompt = a.shared.lock().live.get(bid).is_some_and(|v| v.state.as_deref() == Some("blocked") && v.prompt.is_some());
+        let worker_adopted = b.w.adopted_for(pin.control).iter().any(|ap| ap.block == "block:hand-1");
+        live_has_prompt && worker_adopted
+    })
+    .await;
+
+    // Verify no pane was spawned/restarted by adoption (`creates` stayed 0).
+    assert_eq!(b.world.read()["creates"].as_u64().unwrap_or(0), 0, "adoption must not spawn/restart a pane");
+
+    let (binding_s, auto_docket, generation): (String, String, u32) = a
+        .shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT binding_id, docket, generation FROM exec_adopted_panes WHERE worker_id = ?1 AND block = 'block:hand-1' AND ended_at IS NULL", [pin.worker.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    let binding = crate::execution::ids::BindingId::parse(&binding_s).unwrap();
+
+    // Verify Studio broadcast a `"needs"` event for the auto-opened docket.
+    let mut saw_needs = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if ev["type"] == "needs" && ev["docket"] == auto_docket {
+            saw_needs = true;
+        }
+    }
+    assert!(saw_needs, "Studio should broadcast a `needs` event for the remote unmanaged prompt");
+
+    // 2. Studio captures the adopted pane's live screen via `interactive.v1` RPC.
+    let screen_val = crate::control::bindings::screen(&a.shared, binding, 200).await.unwrap();
+    assert!(screen_val["text"].as_str().unwrap_or("").contains("Allow running `git status`?"), "captured screen: {screen_val}");
+
+    // Studio approves the waiting permission prompt via `control::bindings::answer`.
+    let prompt_digest = a.shared.lock().live.get(binding).and_then(|v| v.prompt).expect("waiting prompt").digest;
+    let ans = crate::control::bindings::answer(
+        &a.shared,
+        binding,
+        &crate::control::bindings::AnswerRequest {
+            nonce: crate::execution::ids::DeliveryId(cs::new_id()),
+            generation,
+            prompt: prompt_digest,
+            choice: crate::execution::input::AnswerChoice::Approve,
+        },
+        crate::control::bindings::Shown::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans.result, "confirmed", "prompt approval failed: {ans:?}");
+    assert!(ans.cleared, "prompt should clear after approving");
+
+    // Verify mbp pressed `"1"` in `block:hand-1` and Studio live state cleared the prompt.
+    let keys = b.world.read()["keys"].as_array().cloned().unwrap_or_default();
+    assert!(keys.iter().any(|k| k["block"] == "block:hand-1" && k["keys"] == json!(["1"])), "expected key `1` sent to block:hand-1: {keys:?}");
+    b.until("Studio clears prompt and marks adopted pane idle", || a.shared.lock().live.get(binding).is_some_and(|v| v.prompt.is_none() && v.state.as_deref() == Some("idle")))
+        .await;
+
+    // 3. Restart worker: adopted pane persists across restart with NO duplicate docket created.
+    b.restart_worker().await;
+    b.until("mbp reconnects after restart", || a.worker_row(pin.worker).3 >= 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let count: i64 = a
+        .shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT COUNT(*) FROM exec_adopted_panes WHERE worker_id = ?1 AND block = 'block:hand-1'", [pin.worker.hex()], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "reconnect/restart must not duplicate adopted pane rows");
+    let still_docket: String =
+        a.shared.lock().store.conn().query_row("SELECT docket FROM exec_adopted_panes WHERE worker_id = ?1 AND block = 'block:hand-1'", [pin.worker.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(still_docket, auto_docket, "restart must keep the same docket");
+
+    // 4. Explicit `POST /api/v1/workers/{worker}/adopt` (used by `wh join S-N`) moves pane to target docket.
+    let target_docket = a.shared.lock().open(&crate::hub::Who::Owner, "explicit-join-target", json!({})).unwrap();
+    let adopt_res = crate::control::enroll::adopt_pane(
+        &a.shared,
+        "mbp",
+        &crate::control::enroll::AdoptPaneRequest { block: "block:hand-1".into(), docket: target_docket.clone(), app: None, label: None },
+    )
+    .unwrap();
+    assert_eq!(adopt_res["docket"], json!(target_docket));
+    b.until("mbp updates adopted pane to explicit target docket", || b.w.adopted_for(pin.control).iter().any(|ap| ap.block == "block:hand-1" && ap.docket == target_docket)).await;
+
+    // 5. Setting `report_unmanaged: false` suppresses reporting & auto-adoption of new hand-opened panes.
+    let opt_out: crate::control::enroll::PatchWorkerConfig =
+        serde_json::from_value(json!({ "expected_revision": 0, "command_id": cs::new_id(), "patch": { "report_unmanaged": false } })).unwrap();
+    crate::control::enroll::patch_config(&a.shared, "mbp", &opt_out).unwrap();
+    b.until("mbp applies report_unmanaged = false live", || !b.w.effective_report_unmanaged()).await;
+
+    let mut wj = b.world.read();
+    wj["sessions"][0]["windows"][0]["blocks"].as_array_mut().unwrap().push(json!({
+        "block_id": "block:hand-2",
+        "label": "private-agent",
+        "cwd": "/tmp/private",
+        "process": "claude",
+        "records": [{ "id": "", "state": "idle", "app": "claude-code", "updated_at": "2026-12-24T12:05:00.000Z" }]
+    }));
+    std::fs::write(&b.world.0, wj.to_string()).unwrap();
+    // Wait for local Rex mirror to see block:hand-2, then give multiple sweep ticks to prove Studio ignores it.
+    b.until("mbp mirror observes block:hand-2", || matches!(b.w.observe.pane("block:hand-2"), crate::worker::observe::Seen::Here(_))).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let hand2: Option<String> = a
+        .shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT docket FROM exec_adopted_panes WHERE worker_id = ?1 AND block = 'block:hand-2'", [pin.worker.hex()], |r| r.get(0))
+        .optional()
+        .unwrap();
+    assert_eq!(hand2, None, "report_unmanaged = false must suppress reporting & auto-docket for block:hand-2");
 }

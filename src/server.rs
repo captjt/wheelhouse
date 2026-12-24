@@ -6589,6 +6589,7 @@ mod tests {
                     prompt: Some(PromptSeen { kind: "permission".into(), record: "rec-1".into(), updated_at: now.clone(), words: Some(words.clone()), digest: p_digest.clone() }),
                 }],
                 unmanaged: 0,
+                unmanaged_panes: Vec::new(),
             }],
             reservations: Vec::new(),
             launches: Vec::new(),

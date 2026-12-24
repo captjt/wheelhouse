@@ -224,6 +224,7 @@ fn router(w: Worker, shutdown: Arc<Notify>) -> Router {
         .route("/api/v1/worker/enroll", post(enroll_route))
         .route("/api/v1/worker/leave", post(leave_route))
         .route("/api/v1/worker/rotate", post(rotate_route))
+        .route("/api/hook", post(hook_route))
         .route("/api/hub/stop", post(stop_route))
         .with_state(state);
     super::local::router(w).merge(admin)
@@ -330,6 +331,30 @@ async fn rotate_route(State(st): State<AppState>, axum::Json(b): axum::Json<Rota
         }
         Err(e) => fail(StatusCode::CONFLICT, format!("{e:#}")),
     }
+}
+
+async fn hook_route(State(st): State<AppState>, body: axum::body::Bytes) -> Response {
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let (Some(event), Some(block)) = (v["event"].as_str(), v["block"].as_str()) else {
+        return axum::Json(json!({})).into_response();
+    };
+    if let Some(adopted) = st.worker.adopted_by_block(block) {
+        let mut data = v.get("payload").cloned().unwrap_or_else(|| json!({}));
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("binding".into(), json!(adopted.binding));
+            if let Some(agent) = v["agent"].as_str() {
+                obj.insert("agent".into(), json!(agent));
+            }
+        }
+        let session = v["payload"]["session_id"].as_str().or_else(|| v["payload"]["conversationId"].as_str()).map(str::to_string);
+        let ev = crate::execution::wire::EventBody::Hook { event: event.to_string(), session, data };
+        if let Err(e) = st.worker.tx(|t| t.event(adopted.control, &crate::execution::wire::Stream::Principal, crate::execution::wire::Lane::Run, &ev).map(|_| ())) {
+            say!("worker: journaling adopted hook for {block}: {e:#}");
+        } else {
+            st.worker.events.notify_waiters();
+        }
+    }
+    axum::Json(json!({})).into_response()
 }
 
 async fn stop_route(State(st): State<AppState>) -> Response {

@@ -199,6 +199,19 @@ pub trait Admit: Send + Sync {
     fn exec_failed(&self, s: &ExecStart, why: &str);
 }
 
+/// Persisted adopted hand-opened pane (`unmanaged.v1`), kept in `wj_meta`
+/// under `adopted.<control>.<binding>` so worker restarts preserve holds.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdoptedPane {
+    pub control: ControlId,
+    pub block: String,
+    pub docket: String,
+    pub binding: BindingId,
+    pub generation: BindingGen,
+}
+
+pub(crate) const META_ADOPTED_PREFIX: &str = "adopted.";
+
 /// A managed remote pane's live status and waiting permission prompt, tracked
 /// across ticks so changes wake the remote link's exchange immediately.
 type RemotePaneSeen = (BindingId, Option<String>, Option<crate::execution::wire::PromptSeen>);
@@ -239,6 +252,10 @@ struct Memory {
     subagents_at: HashMap<ControlId, Instant>,
     /// Fingerprints already emitted via `EventBody::Subagents` for `(control, attempt, session, id)`.
     subagents_emitted: HashMap<(ControlId, AttemptRef, String, String), crate::subagents::SubagentFingerprint>,
+    /// Last seen unmanaged agent panes per remote control plane (`unmanaged.v1`).
+    unmanaged_seen: HashMap<ControlId, Vec<crate::execution::wire::UnmanagedPane>>,
+    /// Hand-opened local Rex panes adopted by a remote control plane (`unmanaged.v1`).
+    adopted: HashMap<(ControlId, BindingId), AdoptedPane>,
     /// Last emitted usage telemetry rows per remote attempt, so steady state
     /// journals nothing when transcripts haven't changed.
     usage_sent: HashMap<(ControlId, AttemptRef), HashMap<telemetry::RowKey, telemetry::RowVal>>,
@@ -322,6 +339,15 @@ impl Worker {
         for p in remote::Pin::all(&journal)? {
             partition.set_name(p.control, p.name());
         }
+        let mut adopted_map = HashMap::new();
+        for (_k, v) in journal.metas(META_ADOPTED_PREFIX)? {
+            if let Ok(a) = serde_json::from_str::<AdoptedPane>(&v) {
+                let remote = remote::remote_in(&journal, a.control);
+                let dummy = AttemptRef { run: crate::execution::ids::RunId(a.binding.0), n: 0 };
+                partition.hold(&a.block, partition::Held { control: a.control, attempt: dummy, remote });
+                adopted_map.insert((a.control, a.binding), a);
+            }
+        }
         let local_file = if let Some(init) = settings.initial_local_config.clone() {
             Some(init)
         } else if settings.use_local_config {
@@ -354,7 +380,7 @@ impl Worker {
             live_config: RwLock::new(live_cfg),
             admit: OnceLock::new(),
             blobs: OnceLock::new(),
-            mem: Mutex::new(Memory { draining, ..Memory::default() }),
+            mem: Mutex::new(Memory { draining, adopted: adopted_map, ..Memory::default() }),
             activations: tokio::sync::Notify::new(),
             events: tokio::sync::Notify::new(),
             booted: tokio::sync::watch::Sender::new(false),
@@ -502,6 +528,93 @@ impl Worker {
     pub fn effective_power(&self) -> (bool, bool) {
         let g = self.live_config.read().unwrap_or_else(|e| e.into_inner());
         (g.effective.power_keep_awake.unwrap_or(true), g.effective.power_on_battery.unwrap_or(false))
+    }
+
+    /// Whether this worker reports hand-opened local Rex agent panes (`unmanaged.v1`).
+    pub fn effective_report_unmanaged(&self) -> bool {
+        let g = self.live_config.read().unwrap_or_else(|e| e.into_inner());
+        g.effective.report_unmanaged.unwrap_or(true)
+    }
+
+    /// Record an adopted hand-opened pane from `control` without disturbing the pane.
+    pub fn adopt_pane(&self, control: ControlId, a: &crate::execution::wire::AdoptPane) -> Result<()> {
+        let entry = AdoptedPane { control, block: a.block.clone(), docket: a.docket.clone(), binding: a.binding, generation: a.generation };
+        let key = format!("{META_ADOPTED_PREFIX}{}.{}", control.hex(), a.binding.hex());
+        let json = serde_json::to_string(&entry)?;
+        // Remove any earlier adopted binding for the same (control, block) before inserting the new one.
+        let replaced: Vec<BindingId> = self.mem(|m| {
+            let old: Vec<BindingId> = m.adopted.values().filter(|x| x.control == control && x.block == a.block && x.binding != a.binding).map(|x| x.binding).collect();
+            for bid in &old {
+                m.adopted.remove(&(control, *bid));
+            }
+            m.adopted.insert((control, a.binding), entry);
+            old
+        });
+        self.journal(|j| {
+            for bid in &replaced {
+                let old_key = format!("{META_ADOPTED_PREFIX}{}.{}", control.hex(), bid.hex());
+                let _ = j.forget_meta(&old_key);
+            }
+            j.set_meta(&key, &json)
+        })?;
+        let remote = self.held_as(control);
+        let dummy = AttemptRef { run: crate::execution::ids::RunId(a.binding.0), n: 0 };
+        self.partition.hold(&a.block, partition::Held { control, attempt: dummy, remote });
+        self.events.notify_waiters();
+        Ok(())
+    }
+
+    /// Release an adopted pane hold.
+    pub fn release_adopted(&self, control: ControlId, binding: BindingId) -> Result<()> {
+        let removed = self.mem(|m| m.adopted.remove(&(control, binding)));
+        let key = format!("{META_ADOPTED_PREFIX}{}.{}", control.hex(), binding.hex());
+        let _ = self.journal(|j| j.forget_meta(&key));
+        if let Some(a) = removed {
+            let still_held = self.mem(|m| m.adopted.values().any(|x| x.block == a.block));
+            if !still_held {
+                self.partition.remove(&a.block);
+            }
+            self.events.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// Active adopted panes held for `control`.
+    pub fn adopted_for(&self, control: ControlId) -> Vec<AdoptedPane> {
+        let mut out: Vec<AdoptedPane> = self.mem(|m| m.adopted.values().filter(|a| a.control == control).cloned().collect());
+        out.sort_by_key(|a| a.binding);
+        out
+    }
+
+    /// Look up one adopted pane by `(control, binding)`.
+    pub fn adopted_of(&self, control: ControlId, binding: BindingId) -> Option<AdoptedPane> {
+        self.mem(|m| m.adopted.get(&(control, binding)).cloned())
+    }
+
+    /// Look up an active adopted pane by its local Rex `block` ID (for `/api/hook` forwarding).
+    pub fn adopted_by_block(&self, block: &str) -> Option<AdoptedPane> {
+        self.mem(|m| m.adopted.values().find(|a| a.block == block).cloned())
+    }
+
+    /// Whether `block` is held as any adopted pane.
+    pub fn adopted_block_held(&self, block: &str) -> bool {
+        self.mem(|m| m.adopted.values().any(|a| a.block == block))
+    }
+
+    /// Under complete local Rex coverage, release any adopted pane whose pane
+    /// closed or whose agent exited, returning `true` if any were released.
+    pub fn prune_gone_adopted(&self, panes: &[observe::PaneView], complete: bool) -> bool {
+        if !complete {
+            return false;
+        }
+        let gone: Vec<AdoptedPane> = self.mem(|m| m.adopted.values().filter(|a| !panes.iter().any(|p| p.block == a.block && p.is_agent())).cloned().collect());
+        if gone.is_empty() {
+            return false;
+        }
+        for a in gone {
+            let _ = self.release_adopted(a.control, a.binding);
+        }
+        true
     }
 
     /// Build the worker's `WorkerConfigReport` for `control`.

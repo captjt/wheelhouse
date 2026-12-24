@@ -2350,6 +2350,7 @@ table a hub's store has is one of three:
 | `exec_requests` | Node-local | Each request ID's run and first response, for replay |
 | `exec_owner_commands` | Node-local | Each owner command ID's result, for replay |
 | `exec_owner_tokens` | Node-local | Cryptographic owner client token SHA-256 hashes |
+| `exec_adopted_panes` | Node-local | Hand-opened remote Rex panes adopted onto dockets |
 | `exec_attempts` | Node-local | Each run's attempts, placement and phase |
 | `exec_bindings` | Node-local | Each attempt's runtime target and generation |
 | `exec_activations` | Node-local | One-time activations issued, and their fate |

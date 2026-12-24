@@ -1919,6 +1919,7 @@ enum WorkerConfigKey: String, Hashable, Sendable, CaseIterable, Identifiable {
     case rex
     case powerKeepAwake = "power_keep_awake"
     case powerOnBattery = "power_on_battery"
+    case reportUnmanaged = "report_unmanaged"
     case checkouts
     case allowedFolders = "allowed_folders"
     case pathDirs = "path_dirs"
@@ -1959,6 +1960,7 @@ struct WorkerConfig: Hashable, Sendable, Codable {
     var rex: String?
     var powerKeepAwake: Bool?
     var powerOnBattery: Bool?
+    var reportUnmanaged: Bool?
     var checkouts: [String: String]?
     var allowedFolders: [String]?
     var pathDirs: [String]?
@@ -1969,6 +1971,7 @@ struct WorkerConfig: Hashable, Sendable, Codable {
         case registerDeadlineS = "register_deadline_s"
         case powerKeepAwake = "power_keep_awake"
         case powerOnBattery = "power_on_battery"
+        case reportUnmanaged = "report_unmanaged"
         case allowedFolders = "allowed_folders"
         case pathDirs = "path_dirs"
     }
@@ -1981,6 +1984,7 @@ struct WorkerConfig: Hashable, Sendable, Codable {
         rex: String? = nil,
         powerKeepAwake: Bool? = nil,
         powerOnBattery: Bool? = nil,
+        reportUnmanaged: Bool? = nil,
         checkouts: [String: String]? = nil,
         allowedFolders: [String]? = nil,
         pathDirs: [String]? = nil
@@ -1992,6 +1996,7 @@ struct WorkerConfig: Hashable, Sendable, Codable {
         self.rex = rex
         self.powerKeepAwake = powerKeepAwake
         self.powerOnBattery = powerOnBattery
+        self.reportUnmanaged = reportUnmanaged
         self.checkouts = checkouts
         self.allowedFolders = allowedFolders
         self.pathDirs = pathDirs
@@ -2006,6 +2011,7 @@ struct WorkerConfig: Hashable, Sendable, Codable {
         rex = try c.decodeIfPresent(String.self, forKey: .rex)
         powerKeepAwake = try c.decodeIfPresent(Bool.self, forKey: .powerKeepAwake)
         powerOnBattery = try c.decodeIfPresent(Bool.self, forKey: .powerOnBattery)
+        reportUnmanaged = try c.decodeIfPresent(Bool.self, forKey: .reportUnmanaged)
         checkouts = try c.decodeIfPresent([String: String].self, forKey: .checkouts)
         allowedFolders = try c.decodeIfPresent([String].self, forKey: .allowedFolders)
         pathDirs = try c.decodeIfPresent([String].self, forKey: .pathDirs)
@@ -2019,6 +2025,7 @@ struct WorkerConfig: Hashable, Sendable, Codable {
         case .rex: rex != nil
         case .powerKeepAwake: powerKeepAwake != nil
         case .powerOnBattery: powerOnBattery != nil
+        case .reportUnmanaged: reportUnmanaged != nil
         case .checkouts: checkouts.map { !$0.isEmpty } ?? false
         case .allowedFolders: allowedFolders != nil
         case .pathDirs: pathDirs != nil
@@ -2190,6 +2197,7 @@ struct WorkerConfigDraft: Equatable, Sendable {
     var rex: String
     var powerKeepAwake: Bool
     var powerOnBattery: Bool
+    var reportUnmanaged: Bool
     var checkouts: [WorkerCheckoutEntry]
     var allowedFolders: [WorkerStringRow]
     var pathDirs: [WorkerStringRow]
@@ -2206,6 +2214,7 @@ struct WorkerConfigDraft: Equatable, Sendable {
             rex: eff.rex ?? "auto",
             powerKeepAwake: eff.powerKeepAwake ?? true,
             powerOnBattery: eff.powerOnBattery ?? false,
+            reportUnmanaged: eff.reportUnmanaged ?? true,
             checkouts: desCheckouts,
             allowedFolders: (eff.allowedFolders ?? []).map { WorkerStringRow(value: $0) },
             pathDirs: (eff.pathDirs ?? []).map { WorkerStringRow(value: $0) }
@@ -2260,6 +2269,9 @@ struct WorkerConfigDraft: Equatable, Sendable {
         }
         if !view.isLocked(.powerOnBattery), powerOnBattery != base.powerOnBattery {
             patch["power_on_battery"] = powerOnBattery
+        }
+        if !view.isLocked(.reportUnmanaged), reportUnmanaged != base.reportUnmanaged {
+            patch["report_unmanaged"] = reportUnmanaged
         }
         if !view.isLocked(.checkouts) {
             let clean = checkouts

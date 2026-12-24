@@ -83,7 +83,14 @@ pub(crate) fn inventory(revision: u64, base: Option<u64>, instance: &str) -> Inv
     Inventory {
         revision,
         base,
-        runtimes: vec![RuntimeInventory { instance: instance.into(), boot: "rex-boot-1".into(), coverage: Coverage::Complete, panes: vec![], unmanaged: 0 }],
+        runtimes: vec![RuntimeInventory {
+            instance: instance.into(),
+            boot: "rex-boot-1".into(),
+            coverage: Coverage::Complete,
+            panes: vec![],
+            unmanaged: 0,
+            unmanaged_panes: vec![],
+        }],
         reservations: vec![],
         launches: vec![],
         capacity: CapacityNow { slots_free: 4, slots_total: 4, unmanaged_agents: 0, disk_free_mb: 100_000, draining: false },

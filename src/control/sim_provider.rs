@@ -400,7 +400,7 @@ impl SimSandbox {
         Inventory {
             revision: self.inv_rev,
             base: None,
-            runtimes: vec![RuntimeInventory { instance: instance.into(), boot: self.boot.hex(), coverage: Coverage::Complete, panes, unmanaged: 0 }],
+            runtimes: vec![RuntimeInventory { instance: instance.into(), boot: self.boot.hex(), coverage: Coverage::Complete, panes, unmanaged: 0, unmanaged_panes: vec![] }],
             reservations,
             launches,
             capacity: CapacityNow { slots_total: 1, slots_free: 1u32.saturating_sub(used), unmanaged_agents: 0, disk_free_mb: 32_768, draining: false },

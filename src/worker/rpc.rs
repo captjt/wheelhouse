@@ -46,7 +46,7 @@ pub async fn execute(w: &Worker, control: ControlId, cmd: RpcCommand) -> RpcRepl
 }
 
 async fn capture_screen(w: &Worker, control: ControlId, id: CommandId, binding: BindingId, lines: usize) -> RpcReply {
-    let Some((_, session, block)) = w.live_any(control, binding) else {
+    let Some((session, block)) = w.live_pane_any(control, binding) else {
         return err(id, ErrorCode::NotFound, "That pane isn't open on this worker.");
     };
     let n = lines.clamp(1, 600);
@@ -70,7 +70,7 @@ fn app_from_records(w: &Worker, block: &str, records: &[crate::mirror::Record]) 
 }
 
 async fn read_picker(w: &Worker, control: ControlId, id: CommandId, binding: BindingId) -> RpcReply {
-    let Some((_, session, block)) = w.live_any(control, binding) else {
+    let Some((session, block)) = w.live_pane_any(control, binding) else {
         return err(id, ErrorCode::NotFound, "That pane isn't open on this worker.");
     };
     let records = match w.rex.records(&session, &block).await {
@@ -99,7 +99,7 @@ async fn pick(w: &Worker, control: ControlId, id: CommandId, binding: BindingId,
         Ok(a) => a,
         Err(e) => return err(id, ErrorCode::Malformed, format!("Invalid picker action: {e}")),
     };
-    let Some((_, session, block)) = w.live_any(control, binding) else {
+    let Some((session, block)) = w.live_pane_any(control, binding) else {
         return err(id, ErrorCode::NotFound, "That pane isn't open on this worker.");
     };
     let Some(_answering) = crate::approve::Answering::take(&block) else {
@@ -222,7 +222,7 @@ async fn pick(w: &Worker, control: ControlId, id: CommandId, binding: BindingId,
 }
 
 async fn focus_pane(w: &Worker, control: ControlId, id: CommandId, binding: BindingId) -> RpcReply {
-    let Some((_, session, block)) = w.live_any(control, binding) else {
+    let Some((session, block)) = w.live_pane_any(control, binding) else {
         return err(id, ErrorCode::NotFound, "That pane isn't open on this worker.");
     };
     let window = match w.observe.pane(&block) {

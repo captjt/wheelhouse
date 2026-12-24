@@ -313,6 +313,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/v1/workers/invites", post(invite_route))
         .route("/api/v1/workers/{worker}/commands", post(command_route))
         .route("/api/v1/workers/{worker}/config", get(config_get_route).patch(config_patch_route))
+        .route("/api/v1/workers/{worker}/adopt", post(adopt_pane_route))
 }
 
 /// `{"error": ApiError}` with its status.
@@ -1433,6 +1434,10 @@ fn apply_config_patch(base: &WorkerConfig, patch: &serde_json::Map<String, Value
                     Some(list)
                 };
             }
+            "report_unmanaged" => {
+                next.report_unmanaged =
+                    if v.is_null() { None } else { Some(v.as_bool().ok_or_else(|| refused(ErrorCode::InvalidSpec, "report_unmanaged must be a boolean or null."))?) };
+            }
             _ => unreachable!("checked against WORKER_CONFIG_KEYS"),
         }
     }
@@ -1546,6 +1551,142 @@ pub fn patch_config(shared: &Shared, name: &str, req: &PatchWorkerConfig) -> std
             Ok(response)
         }
         Err(e) => Err(as_api("updating worker config", e)),
+    }
+}
+
+/// Request body for `POST /api/v1/workers/{worker}/adopt`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct AdoptPaneRequest {
+    pub block: String,
+    pub docket: String,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+async fn adopt_pane_route(State(shared): State<Shared>, Path(worker): Path<String>, body: Bytes) -> Response {
+    let req: AdoptPaneRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't an adopt request: {e}."))),
+    };
+    let sh = shared.clone();
+    match tokio::task::spawn_blocking(move || adopt_pane(&sh, &worker, &req)).await {
+        Ok(Ok(v)) => axum::Json(v).into_response(),
+        Ok(Err(e)) => error(e),
+        Err(e) => error(unavailable("adopting pane", &anyhow!("{e}"))),
+    }
+}
+
+/// `POST /api/v1/workers/{worker}/adopt`: explicitly join a hand-opened (or
+/// already auto-adopted) remote pane on `worker` onto a target Studio docket.
+pub fn adopt_pane(shared: &Shared, name: &str, req: &AdoptPaneRequest) -> std::result::Result<Value, ApiError> {
+    let block = req.block.trim();
+    let docket = crate::normalize(&req.docket);
+    if block.is_empty() {
+        return Err(api_error(ErrorCode::InvalidSpec, "block is required."));
+    }
+    if docket.is_empty() {
+        return Err(api_error(ErrorCode::InvalidSpec, "docket is required."));
+    }
+    let mut core = shared.lock();
+    let at = crate::time::now_ms();
+    if core.store.state(&docket).map_err(|e| unavailable("reading docket", &e))?.is_none() {
+        return Err(api_error(ErrorCode::NotFound, format!("There's no docket {docket}.")));
+    }
+    let res = core.store.write(|tx| {
+        let c = tx.conn();
+        let Some(worker) = worker_named(c, name)? else {
+            return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", name.trim())));
+        };
+        let Some(row) = cs::worker(c, worker)? else {
+            return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", name.trim())));
+        };
+        let trust_owner = cs::worker_grant(c, worker)?.is_some_and(|g| g.trust == crate::execution::worker::TrustClass::Owner);
+        if row.state == "revoked" || row.kind != "host" || !trust_owner {
+            return Err(refused(ErrorCode::InvalidState, format!("{} cannot adopt local panes.", row.label)));
+        }
+        let existing: Option<(String, u32, String, String, String)> = c
+            .query_row("SELECT binding_id, generation, app, label, docket FROM exec_adopted_panes WHERE worker_id = ?1 AND block = ?2", params![worker.hex(), block], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?;
+        let (binding, generation, app, label, old_docket) = match existing {
+            Some((bid_s, cur_gen, cur_app, cur_label, cur_docket)) => {
+                let bid = crate::execution::ids::BindingId::parse(&bid_s).unwrap_or_else(|_| crate::execution::ids::BindingId(cs::new_id()));
+                (bid, cur_gen + 1, req.app.clone().unwrap_or(cur_app), req.label.clone().unwrap_or(cur_label), Some(cur_docket))
+            }
+            None => (crate::execution::ids::BindingId(cs::new_id()), 1u32, req.app.clone().unwrap_or_else(|| "claude-code".into()), req.label.clone().unwrap_or_default(), None),
+        };
+        c.execute(
+            "INSERT INTO exec_adopted_panes (worker_id, block, binding_id, generation, docket, app, cwd, label, created_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, NULL)
+             ON CONFLICT (worker_id, block) DO UPDATE SET
+               binding_id = excluded.binding_id,
+               generation = excluded.generation,
+               docket = excluded.docket,
+               app = excluded.app,
+               label = excluded.label,
+               created_at = excluded.created_at,
+               ended_at = NULL",
+            params![worker.hex(), block, binding.hex(), generation, docket, app, label, at],
+        )?;
+        let principal = cs::worker_principal(worker);
+        let cmd = wire::Command::AdoptPane(wire::AdoptPane { block: block.to_string(), docket: docket.clone(), binding, generation });
+        cs::outbox_push(c, &principal, Lane::Control, None, None, cmd, &at)?;
+        audit(c, "owner", "adopt_pane", &principal, Some(&format!("{block} -> {docket}")), &at)?;
+        Ok((worker, row.label, binding, generation, app, label, old_docket))
+    });
+    match res {
+        Ok((worker, worker_label, binding, generation, app, label, old_docket)) => {
+            let _ = core.append(
+                &docket,
+                "observed",
+                &crate::hub::Who::Hub,
+                None,
+                json!({ "what": "adopted_pane", "worker": worker_label, "block": block, "app": app, "via": "adopt" }),
+            );
+            let existing_view = core.live.get(binding);
+            let agent = super::live::Agent {
+                binding,
+                generation,
+                attempt: AttemptRef { run: crate::execution::ids::RunId(binding.0), n: 0 },
+                run: crate::execution::ids::RunId(binding.0),
+                docket: docket.clone(),
+                app,
+                worker,
+                worker_label: worker_label.clone(),
+                block: block.to_string(),
+                pane: if label.is_empty() { block.to_string() } else { label },
+                session: existing_view.as_ref().and_then(|v| v.session.clone()),
+                phase: AttemptPhase::Running,
+                prompt: None,
+            };
+            let _ = core.live.project_pane(&agent, existing_view.as_ref().and_then(|v| v.state.clone()), existing_view.and_then(|v| v.prompt));
+            let mut touched = vec![docket.clone()];
+            if let Some(old) = old_docket
+                && old != docket
+            {
+                touched.push(old);
+            }
+            core.live_changed_for(&touched);
+            for d in &touched {
+                let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+            }
+            let links = core.workers.clone();
+            core.runs.outbox.notify_waiters();
+            drop(core);
+            links.poke(&cs::worker_principal(worker));
+            Ok(json!({
+                "worker": worker,
+                "worker_label": worker_label,
+                "block": block,
+                "docket": docket,
+                "binding": binding,
+                "generation": generation,
+            }))
+        }
+        Err(e) => Err(as_api("adopting pane", e)),
     }
 }
 

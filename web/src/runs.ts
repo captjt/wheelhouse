@@ -303,6 +303,7 @@ export const WORKER_CONFIG_KEYS = [
   "rex",
   "power_keep_awake",
   "power_on_battery",
+  "report_unmanaged",
   "checkouts",
   "allowed_folders",
   "path_dirs",
@@ -319,6 +320,7 @@ export type WorkerConfig = {
   rex?: "auto" | "api" | "cli" | string | null;
   power_keep_awake?: boolean | null;
   power_on_battery?: boolean | null;
+  report_unmanaged?: boolean | null;
   checkouts?: Record<string, string> | null;
   allowed_folders?: string[] | null;
   path_dirs?: string[] | null;

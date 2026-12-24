@@ -1615,6 +1615,7 @@ mod tests {
                     prompt: None,
                 }],
                 unmanaged: 0,
+                unmanaged_panes: Vec::new(),
             }],
             reservations: Vec::new(),
             launches: Vec::new(),

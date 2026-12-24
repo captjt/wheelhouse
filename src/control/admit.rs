@@ -1101,6 +1101,13 @@ fn admit_one(
                 *turn = outcome.turn;
                 return Ok((Disposition::Admitted, None, outcome.entry));
             }
+            if let (EventBody::Hook { event, session, data }, Stream::Principal) = (&body, &ev.stream)
+                && let Some(bid) = data["binding"].as_str().and_then(|h| crate::execution::ids::BindingId::parse(h).ok())
+            {
+                let outcome = super::live::hook_adopted(tx, s, live, worker, bid, event, session.as_deref(), data)?;
+                *turn = outcome.turn;
+                return Ok((Disposition::Admitted, None, outcome.entry));
+            }
             if let EventBody::Delivered { delivery, disposition } = &body {
                 crate::control::bindings::delivered(tx, s, live, worker, *delivery, disposition)?;
             }
