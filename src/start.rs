@@ -2822,9 +2822,8 @@ mod tests {
             let second = AttemptRef { run, n: 2 };
             h.until("the retry's attempt runs", || cs::attempt(h.shared.lock().store.conn(), second).unwrap().is_some_and(|a| a.phase == AttemptPhase::Running)).await;
             let block2 = cs::binding_of(h.shared.lock().store.conn(), second).unwrap().and_then(|b| b.block).expect("the retry's pane");
+            // The hub's own sweep closes it, maybe before a look here would find it.
             turns_up(&h, &saved);
-            h.until("the mirror shows attempt 1's pane", || h.shared.lock().mirror.panes.contains_key(&block1)).await;
-            sweep_once(&h).await;
             let here = |b: &str| h.world.blocks(Some("mini")).iter().any(|x| x["block_id"] == b);
             h.until("attempt 1's canceled agent is closed", || !here(&block1)).await;
             assert!(here(&block2), "the retry's pane is untouched");
