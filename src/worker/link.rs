@@ -207,6 +207,7 @@ impl Worker {
                 disk_free_mb: capacity_disk_mb(disk_free_mb(&crate::paths::state_dir())),
                 draining: self.draining_for(control),
             },
+            subagents: self.cached_inventory_subagents(control),
         })
     }
 
@@ -233,7 +234,7 @@ impl Worker {
         let agent = |app| AgentCap { app, version: None, hooks: true, models: vec![] };
         Capabilities {
             protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: crate::execution::wire::PROTOCOL_MINOR },
-            features: ["activation.exec_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", super::checks::FEATURE, "lineages.v1", "finish.v1"]
+            features: ["activation.exec_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", super::checks::FEATURE, "lineages.v1", "finish.v1", "subagents.v1"]
                 .into_iter()
                 .map(String::from)
                 .collect(),

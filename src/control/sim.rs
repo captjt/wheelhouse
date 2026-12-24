@@ -478,6 +478,7 @@ impl SimWorker {
                 reservations: vec![],
                 launches: vec![],
                 capacity: CapacityNow { slots_total: self.slots, slots_free: self.slots, unmanaged_agents: 0, disk_free_mb: 32 * 1024, draining: false },
+                subagents: vec![],
             });
         }
         let (reservations, launches) = self.journal.read(|t| {
@@ -510,6 +511,7 @@ impl SimWorker {
             reservations,
             launches,
             capacity: CapacityNow { slots_total: self.slots, slots_free, unmanaged_agents: 0, disk_free_mb: 32 * 1024, draining: false },
+            subagents: vec![],
         })
     }
 
@@ -1735,6 +1737,7 @@ mod tests {
                         reservations: vec![],
                         launches: vec![],
                         capacity: CapacityNow { slots_total: 2, slots_free: 2, unmanaged_agents: 0, disk_free_mb: 32 * 1024, draining: false },
+                        subagents: vec![],
                     },
                     cursors: Cursors { commands_acked: 0, written: vec![] },
                 })

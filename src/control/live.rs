@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use super::store as cs;
 use crate::execution::ids::{AttemptRef, BindingId, RunId, WorkerId};
 use crate::execution::state::AttemptPhase;
-use crate::execution::wire::{Coverage, Inventory, PromptSeen};
+use crate::execution::wire::{AttemptSubagents, Coverage, Inventory, PromptSeen};
 use crate::hub::{Signer, Who};
 use crate::store::Tx;
 
@@ -45,6 +45,10 @@ pub struct Agent {
     /// The pane on the worker's Rex, as its worker named it.
     pub block: String,
     pub pane: String,
+    /// Display label (`role.label` if set, else `pane`).
+    pub label: String,
+    /// When the attempt started (RFC 3339).
+    pub began_at: String,
     /// The agent's own session, from its first `SessionStart`.
     pub session: Option<String>,
     pub phase: AttemptPhase,
@@ -97,6 +101,8 @@ pub fn agent(c: &Connection, binding: BindingId) -> Result<Option<Agent>> {
     }
     let (Some(run), Some(a), Some(w)) = (cs::run(c, b.run_id)?, cs::attempt(c, b.attempt_ref())?, cs::worker(c, b.worker_id)?) else { return Ok(None) };
     let spec = run.spec()?;
+    let pane = if b.label.is_empty() { run.docket.clone() } else { b.label.clone() };
+    let label = spec.role.label.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| pane.clone());
     Ok(Some(Agent {
         binding,
         generation: b.generation,
@@ -107,7 +113,9 @@ pub fn agent(c: &Connection, binding: BindingId) -> Result<Option<Agent>> {
         worker: b.worker_id,
         worker_label: w.label,
         block: b.block.clone().unwrap_or_default(),
-        pane: if b.label.is_empty() { run.docket.clone() } else { b.label.clone() },
+        pane,
+        label,
+        began_at: a.created_at,
         session: b.agent_session.clone(),
         phase: a.phase,
         prompt: spec.prompt.map(|p| p.text).filter(|p| !p.trim().is_empty()),
@@ -153,6 +161,39 @@ pub struct View {
     /// already noted on the record by A11, so not noted twice.
     #[serde(skip)]
     pending_prompt: Option<String>,
+    /// Normalized agent app (`claude`, `codex`, `agy`, `pi`).
+    #[serde(skip)]
+    pub app: Option<String>,
+    /// Display label for subagent merging (`role` or pane name).
+    #[serde(skip)]
+    pub label: Option<String>,
+    /// Review round, when known.
+    #[serde(skip)]
+    pub round: Option<i64>,
+    /// Attempt start time (RFC 3339).
+    #[serde(skip)]
+    pub began_at: Option<String>,
+    /// Live attempt reference for matching `Inventory.subagents`.
+    #[serde(skip)]
+    pub attempt: Option<AttemptRef>,
+    /// Latest live subagent snapshot reported by the remote worker (`subagents.v1`).
+    #[serde(skip)]
+    pub subagents: Option<AttemptSubagents>,
+}
+
+/// Live remote-worker subagents for one active agent on a docket, fed into `subagents::merge`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteAgentSubagents {
+    pub app: String,
+    pub label: String,
+    pub round: Option<i64>,
+    pub session: Option<String>,
+    pub cwd: Option<String>,
+    pub worker: String,
+    pub began_at: Option<String>,
+    pub tracking: Option<String>,
+    pub tracking_note: Option<String>,
+    pub subagents: Vec<Value>,
 }
 
 impl View {
@@ -233,17 +274,88 @@ impl Bindings {
         self.with(|m| m.remove(&b));
     }
 
-    /// Clear waiting prompts for every binding held by `worker` (e.g. on revoke),
-    /// returning the dockets whose prompt cleared.
+    /// Live remote-worker subagents currently cached for `docket`.
+    pub fn subagents_for_docket(&self, docket: &str) -> Vec<RemoteAgentSubagents> {
+        self.with(|m| {
+            m.values()
+                .filter(|v| v.docket == docket)
+                .filter_map(|v| {
+                    let s = v.subagents.as_ref()?;
+                    let app = crate::subagents::normalize_app(&s.app).or_else(|| v.app.as_deref().and_then(crate::subagents::normalize_app))?.to_string();
+                    let label = v.label.clone().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| app.clone());
+                    let session = s.session.clone().or_else(|| v.session.clone()).filter(|x| !x.is_empty());
+                    Some(RemoteAgentSubagents {
+                        app,
+                        label,
+                        round: v.round,
+                        session,
+                        cwd: s.cwd.clone(),
+                        worker: v.worker.clone(),
+                        began_at: v.began_at.clone(),
+                        tracking: s.tracking.clone(),
+                        tracking_note: s.tracking_note.clone(),
+                        subagents: s.subagents.clone(),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Merge newly admitted durable subagent summaries into the binding's live
+    /// view right away so open docket pages see them before the next inventory.
+    pub fn note_admitted_subagents(&self, a: &Agent, app: &str, session: &str, cwd: Option<&str>, admitted: &[Value]) {
+        if admitted.is_empty() {
+            return;
+        }
+        self.update(a, |v| {
+            if v.session.is_none() && !session.is_empty() {
+                v.session = Some(session.to_string());
+            }
+            let entry = v.subagents.get_or_insert_with(|| AttemptSubagents {
+                attempt: a.attempt,
+                app: app.to_string(),
+                session: Some(session.to_string()),
+                cwd: cwd.map(str::to_string),
+                tracking: None,
+                tracking_note: None,
+                subagents: Vec::new(),
+            });
+            if entry.session.is_none() && !session.is_empty() {
+                entry.session = Some(session.to_string());
+            }
+            if entry.cwd.is_none() && cwd.is_some() {
+                entry.cwd = cwd.map(str::to_string);
+            }
+            for item in admitted {
+                let id = item["id"].as_str().unwrap_or("");
+                if !id.is_empty()
+                    && let Some(pos) = entry.subagents.iter().position(|x| x["id"].as_str() == Some(id))
+                {
+                    entry.subagents[pos] = item.clone();
+                } else {
+                    entry.subagents.push(item.clone());
+                }
+            }
+            if !entry.subagents.is_empty() {
+                entry.tracking = None;
+                entry.tracking_note = None;
+            }
+        });
+    }
+
+    /// Clear waiting prompts and live subagent caches for every binding held by
+    /// `worker` (e.g. on revoke), returning the dockets whose live view changed.
     pub fn clear_worker(&self, worker: WorkerId) -> Vec<String> {
         let mut dockets = Vec::new();
         self.with(|m| {
             for v in m.values_mut() {
-                if v.worker_id == Some(worker) && v.prompt.take().is_some() {
-                    if v.state.as_deref() == Some("blocked") {
+                if v.worker_id == Some(worker) {
+                    let cleared_prompt = v.prompt.take().is_some();
+                    let cleared_subs = v.subagents.take().is_some();
+                    if cleared_prompt && v.state.as_deref() == Some("blocked") {
                         v.state = None;
                     }
-                    if !dockets.contains(&v.docket) {
+                    if (cleared_prompt || cleared_subs) && !dockets.contains(&v.docket) {
                         dockets.push(v.docket.clone());
                     }
                 }
@@ -252,8 +364,8 @@ impl Bindings {
         dockets
     }
 
-    /// Update views from `worker`'s inventory (`PaneSeen.state` and `PaneSeen.prompt`),
-    /// returning the dockets whose prompt appeared, changed or cleared.
+    /// Update views from `worker`'s inventory (`PaneSeen.state`, `PaneSeen.prompt`,
+    /// and `Inventory.subagents`), returning the dockets whose live state or prompt changed.
     pub fn apply_inventory(&self, c: &Connection, worker: WorkerId, inv: &Inventory) -> Result<InventoryLive> {
         use std::collections::HashSet;
         let mut out = InventoryLive::default();
@@ -271,19 +383,40 @@ impl Bindings {
                 updates.push((a, p.state.clone(), prompt));
             }
         }
+        let mut sub_updates: Vec<(Agent, AttemptSubagents)> = Vec::new();
+        let mut sub_bindings: HashSet<BindingId> = HashSet::new();
+        for s in &inv.subagents {
+            let Some(a) = agent_of(c, s.attempt)? else { continue };
+            if a.worker != worker || !a.live() {
+                continue;
+            }
+            sub_bindings.insert(a.binding);
+            sub_updates.push((a, s.clone()));
+        }
+        let subagents_feature = cs::principal_features(c, &cs::worker_principal(worker)).is_ok_and(|f| f.contains("subagents.v1"));
         let complete = !inv.runtimes.is_empty() && inv.runtimes.iter().all(|rt| matches!(rt.coverage, Coverage::Complete));
         self.with(|m| {
+            let init_view = |a: &Agent| View {
+                docket: a.docket.clone(),
+                block: a.block.clone(),
+                worker: a.worker_label.clone(),
+                worker_id: Some(a.worker),
+                session: a.session.clone(),
+                pending_prompt: if a.session.is_none() { a.prompt.clone() } else { None },
+                app: crate::subagents::normalize_app(&a.app).map(str::to_string),
+                label: Some(a.label.clone()),
+                round: None,
+                began_at: Some(a.began_at.clone()),
+                attempt: Some(a.attempt),
+                ..View::default()
+            };
             for (a, state, prompt) in updates {
-                let v = m.entry(a.binding).or_insert_with(|| View {
-                    docket: a.docket.clone(),
-                    block: a.block.clone(),
-                    worker: a.worker_label.clone(),
-                    worker_id: Some(a.worker),
-                    session: a.session.clone(),
-                    pending_prompt: if a.session.is_none() { a.prompt.clone() } else { None },
-                    ..View::default()
-                });
+                let v = m.entry(a.binding).or_insert_with(|| init_view(&a));
                 v.worker_id = Some(a.worker);
+                v.app = crate::subagents::normalize_app(&a.app).map(str::to_string);
+                v.label = Some(a.label.clone());
+                v.began_at = Some(a.began_at.clone());
+                v.attempt = Some(a.attempt);
                 let old_prompt = v.prompt.clone();
                 let old_state = v.state.clone();
                 v.prompt = prompt;
@@ -301,19 +434,44 @@ impl Bindings {
                     out.state_dockets.push(a.docket.clone());
                 }
             }
+            for (a, s) in sub_updates {
+                let v = m.entry(a.binding).or_insert_with(|| init_view(&a));
+                v.worker_id = Some(a.worker);
+                v.app = crate::subagents::normalize_app(&a.app).map(str::to_string);
+                v.label = Some(a.label.clone());
+                v.began_at = Some(a.began_at.clone());
+                v.attempt = Some(a.attempt);
+                if v.session.is_none() && s.session.is_some() {
+                    v.session = s.session.clone();
+                }
+                if v.subagents.as_ref() != Some(&s) {
+                    v.subagents = Some(s);
+                    if !out.state_dockets.contains(&a.docket) {
+                        out.state_dockets.push(a.docket.clone());
+                    }
+                }
+            }
+            if subagents_feature {
+                for (bid, v) in m.iter_mut() {
+                    if v.worker_id == Some(worker) && !sub_bindings.contains(bid) && v.subagents.take().is_some() && !out.state_dockets.contains(&v.docket) {
+                        out.state_dockets.push(v.docket.clone());
+                    }
+                }
+            }
             if complete {
                 for (bid, v) in m.iter_mut() {
                     if v.worker_id == Some(worker) && !seen.contains(bid) {
                         let had_prompt = v.prompt.take().is_some();
+                        let had_subs = !sub_bindings.contains(bid) && v.subagents.take().is_some();
                         let was_blocked = v.state.as_deref() == Some("blocked");
-                        if had_prompt || was_blocked {
+                        if had_prompt || had_subs || was_blocked {
                             if was_blocked {
                                 v.state = None;
                             }
                             if !out.state_dockets.contains(&v.docket) {
                                 out.state_dockets.push(v.docket.clone());
                             }
-                            if !out.prompt_dockets.contains(&v.docket) {
+                            if (had_prompt || was_blocked) && !out.prompt_dockets.contains(&v.docket) {
                                 out.prompt_dockets.push(v.docket.clone());
                             }
                         }
@@ -334,9 +492,18 @@ impl Bindings {
                 session: a.session.clone(),
                 // A fresh agent's first prompt is the run's.
                 pending_prompt: if a.session.is_none() { a.prompt.clone() } else { None },
+                app: crate::subagents::normalize_app(&a.app).map(str::to_string),
+                label: Some(a.label.clone()),
+                round: None,
+                began_at: Some(a.began_at.clone()),
+                attempt: Some(a.attempt),
                 ..View::default()
             });
             v.worker_id = Some(a.worker);
+            v.app = crate::subagents::normalize_app(&a.app).map(str::to_string);
+            v.label = Some(a.label.clone());
+            v.began_at = Some(a.began_at.clone());
+            v.attempt = Some(a.attempt);
             v.hook_at = Some(crate::time::now_ms());
             f(v)
         })

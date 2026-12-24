@@ -69,7 +69,8 @@ pub type Names = HashMap<String, (String, &'static str)>;
 pub fn recap(core: &mut Core, since: &str, until: &str, label: &str) -> Result<Value> {
     let (out, work, names) = gather(core, since, until)?;
     let (from, read_from, to) = bounds(core, since, until, OffsetDateTime::now_utc().unix_timestamp())?;
-    let live = read(&work, read_from).rows;
+    let local_worker = crate::subagents::local_worker_label(core.store.conn());
+    let live = read_for(&work, read_from, local_worker.as_deref()).rows;
     let kept = core.store.usage_between(from, to)?;
     Ok(finish(out, &names, &merge(kept, live), &crate::pricing::Prices::built_in(), label))
 }
@@ -412,8 +413,13 @@ pub struct Plan {
     spans: Vec<Span>,
 }
 
+#[allow(dead_code)]
 pub fn plan(work: &[Work]) -> Plan {
-    let mut finder = crate::subagents::Finder::new();
+    plan_for(work, None)
+}
+
+pub fn plan_for(work: &[Work], local_worker: Option<&str>) -> Plan {
+    let mut finder = crate::subagents::Finder::new().with_local_worker(local_worker.map(str::to_string));
     let mut found: Vec<(usize, crate::subagents::Transcript)> = work.iter().enumerate().flat_map(|(i, d)| finder.transcripts(&d.claims).into_iter().map(move |t| (i, t))).collect();
     // A session a claim names is that docket's before one found by its
     // folder (a claim left open can't take another docket's).
@@ -446,8 +452,13 @@ pub struct Read {
 /// Every call in the work's transcripts written since `from` (unix
 /// seconds), as rows, each counted for the first docket that held it.
 /// Reads files: call it off the hub's lock.
+#[allow(dead_code)]
 pub fn read(work: &[Work], from: i64) -> Read {
-    let p = plan(work);
+    read_for(work, from, None)
+}
+
+pub fn read_for(work: &[Work], from: i64, local_worker: Option<&str>) -> Read {
+    let p = plan_for(work, local_worker);
     let r = read_part(&p, 0, p.files.len(), from);
     crate::usage::forget_stale();
     r
@@ -566,10 +577,15 @@ pub fn shown(mut out: Value, label: &str) -> Value {
 pub fn part(shared: &crate::hub::Shared, since: &str, until: &str, named: Option<&dyn Fn(&str) -> bool>) -> Result<Value> {
     let (out, work, names) = gather_shared(shared, since, until)?;
     let now = OffsetDateTime::now_utc().unix_timestamp();
-    let (from, read_from, to) = bounds(&shared.lock(), since, until, now)?;
+    let (from, read_from, to, local_worker) = {
+        let core = shared.lock();
+        let (from, read_from, to) = bounds(&core, since, until, now)?;
+        let lw = crate::subagents::local_worker_label(core.store.conn());
+        (from, read_from, to, lw)
+    };
     // The tokens: what the store keeps (it outlasts the transcripts), with
     // what was written since the last snapshot read over it, off the lock.
-    let live = read(&work, read_from).rows;
+    let live = read_for(&work, read_from, local_worker.as_deref()).rows;
     let kept = shared.lock().store.usage_between(from, to);
     let rows = match kept {
         Ok(kept) => merge(kept, live),
@@ -809,7 +825,8 @@ const SNAPSHOT_PART: usize = 64;
 /// mark: `now`, or early enough that a transcript that couldn't be read is
 /// read again. Returns the rows kept and the transcripts that failed.
 fn snapshot(shared: &crate::hub::Shared, from: i64, now: i64) -> Result<(usize, usize)> {
-    let p = plan(&all_work(shared)?);
+    let local_worker = crate::subagents::local_worker_label(shared.lock().store.conn());
+    let p = plan_for(&all_work(shared)?, local_worker.as_deref());
     let (mut rows, mut failed, mut oldest) = (0, 0, None::<i64>);
     for lo in (0..p.files.len()).step_by(SNAPSHOT_PART) {
         let r = read_part(&p, lo, lo + SNAPSHOT_PART, from);

@@ -628,7 +628,29 @@ impl Worker {
             .or_else(|| data["conversationId"].as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if let Some(app) = crate::subagents::normalize_app(agent) {
+            let app_key = format!("hook.{}.agent", l.binding);
+            let _ = self.journal(|j| if j.meta(&app_key)?.is_none() { j.set_meta(&app_key, app) } else { Ok(()) });
+        }
+        if event != "SessionStart"
+            && let Some(s) = session.as_deref()
+        {
+            let key = format!("hook.{}.session", l.binding);
+            let _ = self.journal(|j| if j.meta(&key)?.is_none() { j.set_meta(&key, s) } else { Ok(()) });
+        }
         self.emit(l.control, l.attempt, Lane::Run, EventBody::Hook { event: event.to_string(), session: session.clone(), data })?;
+        if event == "Stop"
+            && self.is_remote(l.control)
+            && self.control_supports(l.control, "subagents.v1")
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let w = self.clone();
+            let control = l.control;
+            let attempt = l.attempt;
+            rt.spawn(async move {
+                w.emit_finished_subagents(control, attempt, true).await;
+            });
+        }
         if event == "SessionStart"
             && let Some(s) = session
         {

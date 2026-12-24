@@ -49,8 +49,29 @@ const TAIL: u64 = 512 * 1024;
 const MAX_LINE: usize = 16 << 20;
 /// Last words are clipped to this many characters.
 const LAST_CHARS: usize = 600;
+/// Maximum serialized JSON bytes for a single persisted `kind: "subagents"`
+/// entry `data` or wire `EventBody::Subagents` event (well under 64 KiB).
+pub const RECORD_ENTRY_MAX_BYTES: usize = 48 * 1024;
+/// Maximum serialized JSON bytes for `Inventory.subagents` on a worker exchange.
+pub const INVENTORY_SUBAGENTS_MAX_BYTES: usize = 128 * 1024;
 /// Capability note returned on Pi sessions with no extension-logged subagents.
 pub const PI_TRACKING_NOTE: &str = "Pi doesn't record subagents natively unless an extension logs them.";
+
+/// Canonical harness name used by subagent records and scanners.
+pub fn normalize_app(app: &str) -> Option<&'static str> {
+    match app {
+        "claude-code" | "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        "agy" | "antigravity" => Some("agy"),
+        "pi" => Some("pi"),
+        _ => None,
+    }
+}
+
+/// Label of this hub's embedded worker, when enrolled.
+pub fn local_worker_label(c: &rusqlite::Connection) -> Option<String> {
+    crate::control::store::embedded_worker(c).ok().flatten().and_then(|wid| crate::control::store::worker(c, wid).ok().flatten()).map(|w| w.label)
+}
 
 /// One agent on the docket, from its claims.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +134,9 @@ fn resolve_state(explicit_terminal: Option<&'static str>, harness_running: bool,
     if harness_running {
         return "running";
     }
+    if !background && parent.pane_idle {
+        return "idle";
+    }
     if last_activity.is_some_and(|l| now - l < ACTIVE_WINDOW) {
         return "running";
     }
@@ -142,13 +166,7 @@ pub fn claims(entries: &[Entry]) -> Vec<Claim> {
                 if !a.is_object() || (e.kind == "open" && d["session"].as_str().is_none_or(str::is_empty)) {
                     continue;
                 }
-                let app = match a["app"].as_str() {
-                    Some("claude-code" | "claude") => "claude",
-                    Some("codex") => "codex",
-                    Some("agy" | "antigravity") => "agy",
-                    Some("pi") => "pi",
-                    _ => continue,
-                };
+                let Some(app) = a["app"].as_str().and_then(normalize_app) else { continue };
                 let Some(cwd) = a["cwd"].as_str().filter(|c| !c.is_empty()) else { continue };
                 let Some(from) = epoch(&e.at) else { continue };
                 let label = d["role"].as_str().or(a["pane"].as_str()).unwrap_or(app).to_string();
@@ -1169,6 +1187,13 @@ impl Finder {
         }
     }
 
+    /// Name this hub's embedded worker so its claims stay local while other
+    /// workers' claims are skipped.
+    pub fn with_local_worker(mut self, label: Option<String>) -> Self {
+        self.local_worker = label;
+        self
+    }
+
     /// Every file a docket's local agents wrote their model calls to: each
     /// agent's own transcript and its subagents' (including cross-folder
     /// Antigravity children), with the span its claims held the session over.
@@ -1346,6 +1371,697 @@ fn of_with_roots(
     }
     agents.sort_by_key(|(k, _)| std::cmp::Reverse(*k));
     json!({ "agents": agents.into_iter().map(|(_, a)| a).collect::<Vec<_>>(), "running": running, "total": total, "tokens": tokens })
+}
+
+// ---- Record persistence, deduplication, chunking, remote scans, and merge ----
+
+/// Deduplication fingerprint for one finished subagent summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentFingerprint {
+    pub state: String,
+    pub words: Option<String>,
+    pub tokens: i64,
+    pub model: Option<String>,
+    pub task: Option<String>,
+    pub parent: Option<String>,
+    pub depth: i64,
+}
+
+/// Whether `state` is terminal and eligible for durable record persistence.
+pub fn is_terminal_state(state: Option<&str>) -> bool {
+    matches!(state, Some("done" | "stopped"))
+}
+
+/// Build the deduplication fingerprint for one subagent JSON object.
+pub fn fingerprint(sub: &Value) -> SubagentFingerprint {
+    SubagentFingerprint {
+        state: sub["state"].as_str().unwrap_or("").to_string(),
+        words: sub["words"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        tokens: sub["tokens"].as_i64().unwrap_or(0),
+        model: sub["model"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        task: sub["task"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        parent: sub["parent"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        depth: sub["depth"].as_i64().unwrap_or(1),
+    }
+}
+
+/// Whether `next` should be persisted given the latest recorded fingerprint `prev`.
+/// Only terminal states (`done` or `stopped`) are persisted, unchanged items are
+/// skipped, and a previously `done` item never regresses to `stopped`.
+pub fn should_record(prev: Option<&SubagentFingerprint>, next: &SubagentFingerprint) -> bool {
+    if !is_terminal_state(Some(&next.state)) {
+        return false;
+    }
+    let Some(prev) = prev else { return true };
+    if prev == next {
+        return false;
+    }
+    if prev.state == "done" && next.state == "stopped" {
+        return false;
+    }
+    true
+}
+
+/// Clip long text fields on a subagent summary before persisting or transmitting.
+pub fn compact_subagent(mut sub: Value) -> Value {
+    if let Some(obj) = sub.as_object_mut() {
+        if let Some(w) = obj.get("words").and_then(Value::as_str).map(clip) {
+            obj.insert("words".into(), json!(w));
+        }
+        if let Some(t) = obj.get("task").and_then(Value::as_str).map(clip) {
+            obj.insert("task".into(), json!(t));
+        }
+        if let Some(t) = obj.get("title").and_then(Value::as_str).map(clip) {
+            obj.insert("title".into(), json!(t));
+        }
+    }
+    sub
+}
+
+/// Latest recorded fingerprint per `(app, session, subagent_id)` across a
+/// sequence of `kind: "subagents"` entry `data` objects.
+pub fn recorded_fingerprints_from_data<'a>(items: impl IntoIterator<Item = &'a Value>) -> HashMap<(String, String, String), SubagentFingerprint> {
+    let mut map = HashMap::new();
+    for data in items {
+        let Some(app) = data["app"].as_str().and_then(normalize_app) else { continue };
+        let Some(session) = data["session"].as_str().filter(|s| !s.is_empty()) else { continue };
+        for sub in data["subagents"].as_array().into_iter().flatten() {
+            let Some(id) = sub["id"].as_str().filter(|s| !s.is_empty()) else { continue };
+            map.insert((app.to_string(), session.to_string(), id.to_string()), fingerprint(sub));
+        }
+    }
+    map
+}
+
+/// Latest recorded fingerprint per `(app, session, subagent_id)` across a docket's entries.
+pub fn recorded_fingerprints(entries: &[Entry]) -> HashMap<(String, String, String), SubagentFingerprint> {
+    recorded_fingerprints_from_data(entries.iter().filter(|e| e.kind == "subagents").map(|e| &e.data))
+}
+
+/// Plain English body line for a `kind: "subagents"` entry.
+pub fn finished_body(count: usize) -> String {
+    if count == 1 { "1 subagent finished".into() } else { format!("{count} subagents finished") }
+}
+
+fn shrink_subagent_to_fit(mut sub: Value, budget: usize) -> Value {
+    if serde_json::to_vec(&sub).map_or(0, |v| v.len()) <= budget {
+        return sub;
+    }
+    for cap in [240usize, 80, 0] {
+        if let Some(obj) = sub.as_object_mut() {
+            for field in ["words", "title", "task"] {
+                if let Some(s) = obj.get(field).and_then(Value::as_str) {
+                    if cap == 0 {
+                        obj.insert(field.into(), Value::Null);
+                    } else if s.chars().count() > cap {
+                        let mut cut: String = s.chars().take(cap).collect();
+                        cut.push('…');
+                        obj.insert(field.into(), json!(cut));
+                    }
+                }
+            }
+        }
+        if serde_json::to_vec(&sub).map_or(0, |v| v.len()) <= budget {
+            break;
+        }
+    }
+    sub
+}
+
+/// Pack `subs` into one or more complete `data` objects cloning `base`, keeping
+/// every serialized object at or under `max_bytes` bytes.
+pub fn chunk_subagents(base: &Value, subs: Vec<Value>, max_bytes: usize) -> Vec<Value> {
+    if subs.is_empty() {
+        return Vec::new();
+    }
+    let make = |items: &[Value]| {
+        let mut d = base.clone();
+        d["subagents"] = Value::Array(items.to_vec());
+        d
+    };
+    let empty_len = serde_json::to_vec(&make(&[])).map_or(256, |v| v.len());
+    let single_budget = max_bytes.saturating_sub(empty_len + 16);
+
+    let mut out = Vec::new();
+    let mut cur: Vec<Value> = Vec::new();
+    for raw in subs {
+        let item = shrink_subagent_to_fit(compact_subagent(raw), single_budget);
+        cur.push(item);
+        let size = serde_json::to_vec(&make(&cur)).map_or(usize::MAX, |v| v.len());
+        if size > max_bytes && cur.len() > 1 {
+            let last = cur.pop().expect("cur.len() > 1");
+            out.push(make(&cur));
+            cur.clear();
+            cur.push(last);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(make(&cur));
+    }
+    out
+}
+
+/// Pack `subs` into chunks so `base_overhead + serialized_array_len <= max_bytes`.
+pub fn chunk_subagent_items(base_overhead: usize, subs: Vec<Value>, max_bytes: usize) -> Vec<Vec<Value>> {
+    if subs.is_empty() {
+        return Vec::new();
+    }
+    let single_budget = max_bytes.saturating_sub(base_overhead + 16);
+    let mut out = Vec::new();
+    let mut cur: Vec<Value> = Vec::new();
+    for raw in subs {
+        let item = shrink_subagent_to_fit(compact_subagent(raw), single_budget);
+        cur.push(item);
+        let arr_len = serde_json::to_vec(&cur).map_or(usize::MAX, |v| v.len());
+        if base_overhead.saturating_add(arr_len) > max_bytes && cur.len() > 1 {
+            let last = cur.pop().expect("cur.len() > 1");
+            out.push(std::mem::take(&mut cur));
+            cur.push(last);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Bound `Inventory.subagents` to `max_bytes` serialized bytes by dropping oldest
+/// subagent items first while preserving attempt metadata.
+pub fn trim_inventory_subagents(mut items: Vec<crate::execution::wire::AttemptSubagents>, max_bytes: usize) -> Vec<crate::execution::wire::AttemptSubagents> {
+    for item in &mut items {
+        for s in &mut item.subagents {
+            *s = compact_subagent(s.clone());
+        }
+    }
+    while serde_json::to_vec(&items).map_or(usize::MAX, |v| v.len()) > max_bytes {
+        // Trim the largest attempt's oldest finished subagent first, else its oldest subagent.
+        let Some((idx, _)) = items.iter().enumerate().filter(|(_, a)| !a.subagents.is_empty()).max_by_key(|(_, a)| a.subagents.len()) else {
+            items.pop();
+            continue;
+        };
+        let pos = items[idx].subagents.iter().position(|s| is_terminal_state(s["state"].as_str())).unwrap_or(0);
+        items[idx].subagents.remove(pos);
+    }
+    items
+}
+
+/// Local scan result for one active or ending worker attempt (`subagents.v1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttemptScan {
+    pub app: String,
+    pub session: Option<String>,
+    pub cwd: String,
+    pub tracking: Option<String>,
+    pub tracking_note: Option<String>,
+    pub subagents: Vec<Value>,
+}
+
+/// Scan local harness files for one attempt on this Mac (Claude Code, Codex,
+/// Antigravity, or Pi).
+pub fn scan_attempt(app: &str, session: Option<&str>, cwd: &Path, started_at: i64, active: bool, pane_state: Option<&str>, now: i64) -> Option<AttemptScan> {
+    let conn = agentcli::codex_conn();
+    scan_attempt_with_roots(app, session, cwd, started_at, active, pane_state, now, &claude_projects_root(), conn.as_ref(), &agentcli::agy_home(), &agentcli::pi_sessions_root())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_attempt_with_roots(
+    app: &str,
+    session: Option<&str>,
+    cwd: &Path,
+    started_at: i64,
+    active: bool,
+    pane_state: Option<&str>,
+    now: i64,
+    claude_root: &Path,
+    conn: Option<&rusqlite::Connection>,
+    agy_root: &Path,
+    pi_root: &Path,
+) -> Option<AttemptScan> {
+    let app = normalize_app(app)?;
+    let mut listings = Listings::default();
+    let resolved_session = match session.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(s.to_string()),
+        None => match app {
+            "claude" => claude_sessions(&mut listings.claude, claude_root, cwd, started_at - SLACK).into_iter().max_by_key(|(_, t)| *t).map(|(id, _)| id),
+            "codex" => conn.and_then(|c| codex_threads(c, &mut listings.codex, cwd, started_at - SLACK).into_iter().max_by_key(|(_, t)| *t).map(|(id, _)| id)),
+            "agy" => agy_listing(&mut listings, agy_root, cwd, started_at - SLACK)
+                .into_iter()
+                .filter(|c| c.parent.is_none() && c.created >= started_at - SLACK)
+                .max_by_key(|c| c.created)
+                .map(|c| c.id),
+            "pi" => pi_listing(&agentcli::pi_project(pi_root, cwd)).into_iter().filter(|(_, t)| *t >= started_at - SLACK).max_by_key(|(_, t)| *t).map(|(id, _)| id),
+            _ => None,
+        },
+    };
+    let pane_idle = active && pane_state.is_some_and(|st| matches!(st, "idle" | "done" | "waiting"));
+    let parent = ParentLiveness { active, until: if active { None } else { Some(now) }, pane_idle };
+
+    let subs = match resolved_session.as_deref() {
+        Some(sid) => {
+            let raw = match app {
+                "claude" => claude_subagent_dir(claude_root, cwd, sid).map(|d| claude_subagents(&d, sid, now, parent)).unwrap_or_default(),
+                "codex" => {
+                    let mut v = Vec::new();
+                    if let Some(c) = conn {
+                        let mut seen = HashSet::new();
+                        codex_subagents(c, sid, now, parent, 1, &mut seen, &mut v);
+                    }
+                    v
+                }
+                "agy" => {
+                    let idx = agentcli::agy_children_index(agy_root);
+                    let mut v = Vec::new();
+                    let mut seen = HashSet::new();
+                    agy_subagents(agy_root, &idx, sid, now, parent, 1, &mut seen, &mut v);
+                    v
+                }
+                "pi" => agentcli::pi_transcript(pi_root, cwd, sid).map(|p| pi_subagents(&p, sid, now, parent)).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            order_tree(sid, raw).into_iter().map(compact_subagent).collect()
+        }
+        None => Vec::new(),
+    };
+    let (tracking, tracking_note) = if app == "pi" && subs.is_empty() { (Some("extension".into()), Some(PI_TRACKING_NOTE.into())) } else { (None, None) };
+    Some(AttemptScan { app: app.to_string(), session: resolved_session, cwd: crate::paths::tilde(&cwd.to_string_lossy()), tracking, tracking_note, subagents: subs })
+}
+
+/// Overlay `live` fields onto `base`, letting `live` win for state and every
+/// non-null / non-empty field while preserving persisted values when `live`
+/// lacks them.
+fn merge_sub_value(base: Option<Value>, live: Value) -> Value {
+    let Some(mut prev) = base else { return live };
+    let (Some(pobj), Some(lobj)) = (prev.as_object_mut(), live.as_object()) else { return live };
+    for (k, v) in lobj {
+        let missing_or_empty = v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+        if k == "state" || !missing_or_empty || !pobj.contains_key(k) {
+            pobj.insert(k.clone(), v.clone());
+        }
+    }
+    prev
+}
+
+/// Reconstruct persisted finished subagent groups from a docket's `kind: "subagents"` entries.
+pub fn persisted_from_entries(entries: &[Entry]) -> Value {
+    #[derive(Default)]
+    struct Bucket {
+        app: String,
+        label: String,
+        round: Option<i64>,
+        session: String,
+        cwd: String,
+        began_at: Option<String>,
+        worker: Option<String>,
+        subs: BTreeMap<String, Value>,
+    }
+    let mut buckets: BTreeMap<(String, String, Option<i64>), Bucket> = BTreeMap::new();
+    for e in entries.iter().filter(|e| e.kind == "subagents") {
+        let d = &e.data;
+        let Some(app) = d["app"].as_str().and_then(normalize_app) else { continue };
+        let Some(session) = d["session"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let round = d["round"].as_i64();
+        let worker = d["reported_by"]["label"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| d["host"].as_str().and_then(|h| h.strip_prefix("worker:")).filter(|s| !s.is_empty()))
+            .map(str::to_string);
+        let b = buckets.entry((app.to_string(), session.to_string(), round)).or_insert_with(|| Bucket {
+            app: app.to_string(),
+            label: d["label"].as_str().unwrap_or(app).to_string(),
+            round,
+            session: session.to_string(),
+            cwd: d["cwd"].as_str().unwrap_or("").to_string(),
+            began_at: d["began_at"].as_str().map(str::to_string).or_else(|| Some(e.at.clone())),
+            worker: worker.clone(),
+            subs: BTreeMap::new(),
+        });
+        if let Some(lbl) = d["label"].as_str().filter(|s| !s.trim().is_empty()) {
+            b.label = lbl.to_string();
+        }
+        if let Some(c) = d["cwd"].as_str().filter(|s| !s.trim().is_empty()) {
+            b.cwd = c.to_string();
+        }
+        if b.began_at.is_none()
+            && let Some(at) = d["began_at"].as_str()
+        {
+            b.began_at = Some(at.to_string());
+        }
+        if worker.is_some() {
+            b.worker = worker;
+        }
+        for sub in d["subagents"].as_array().into_iter().flatten() {
+            let Some(id) = sub["id"].as_str().filter(|s| !s.is_empty()) else { continue };
+            let prev = b.subs.remove(id);
+            b.subs.insert(id.to_string(), merge_sub_value(prev, sub.clone()));
+        }
+    }
+    let mut agents = Vec::new();
+    let (mut running, mut total, mut tokens) = (0usize, 0usize, 0i64);
+    for (_, b) in buckets {
+        let subs = order_tree(&b.session, b.subs.into_values().collect());
+        running += subs.iter().filter(|s| s["state"] == "running").count();
+        total += subs.len();
+        tokens += subs.iter().filter_map(|s| s["tokens"].as_i64()).sum::<i64>();
+        let first = subs.iter().filter_map(|x| x["started_at"].as_str().and_then(epoch)).min().or_else(|| b.began_at.as_deref().and_then(epoch)).unwrap_or(0);
+        let mut agent = json!({
+            "app": b.app,
+            "label": b.label,
+            "round": b.round,
+            "session": b.session,
+            "cwd": b.cwd,
+            "began_at": b.began_at.or_else(|| rfc3339(first)),
+            "subagents": subs,
+        });
+        if let Some(w) = b.worker {
+            agent["worker"] = json!(w);
+        }
+        agents.push(((b.round.unwrap_or(0), first), agent));
+    }
+    agents.sort_by_key(|(k, _)| std::cmp::Reverse(*k));
+    json!({ "agents": agents.into_iter().map(|(_, a)| a).collect::<Vec<_>>(), "running": running, "total": total, "tokens": tokens })
+}
+
+/// Merge persisted record subagents, live local scans, and live remote-worker
+/// subagents into the unified `GET /api/dockets/{id}/subagents` payload.
+pub fn merge(persisted: Value, live_local: Value, live_remote: &[crate::control::live::RemoteAgentSubagents]) -> Value {
+    struct Bucket {
+        app: String,
+        label: String,
+        round: Option<i64>,
+        session: Option<String>,
+        cwd: String,
+        began_at: Option<String>,
+        worker: Option<String>,
+        tracking: Option<String>,
+        tracking_note: Option<String>,
+        subs: BTreeMap<String, Value>,
+    }
+    let mut buckets: BTreeMap<(String, String, Option<i64>), Bucket> = BTreeMap::new();
+
+    let mut fold_agent_value = |a: &Value, is_live: bool| {
+        let Some(app) = a["app"].as_str().and_then(normalize_app) else { return };
+        let session = a["session"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        let round = a["round"].as_i64();
+        let worker = a["worker"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        let label = a["label"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(app).to_string();
+        let key_session = session.clone().unwrap_or_else(|| format!("_anon:{}:{label}", worker.as_deref().unwrap_or("local")));
+        let b = buckets.entry((app.to_string(), key_session, round)).or_insert_with(|| Bucket {
+            app: app.to_string(),
+            label: label.clone(),
+            round,
+            session: session.clone(),
+            cwd: a["cwd"].as_str().unwrap_or("").to_string(),
+            began_at: a["began_at"].as_str().map(str::to_string),
+            worker: worker.clone(),
+            tracking: a["tracking"].as_str().map(str::to_string),
+            tracking_note: a["tracking_note"].as_str().map(str::to_string),
+            subs: BTreeMap::new(),
+        });
+        if is_live {
+            if !label.is_empty() {
+                b.label = label;
+            }
+            if let Some(c) = a["cwd"].as_str().filter(|s| !s.is_empty()) {
+                b.cwd = c.to_string();
+            }
+            if let Some(t) = a["began_at"].as_str() {
+                b.began_at = Some(t.to_string());
+            }
+            if worker.is_some() {
+                b.worker = worker;
+            }
+            if let Some(tr) = a["tracking"].as_str() {
+                b.tracking = Some(tr.to_string());
+            }
+            if let Some(tn) = a["tracking_note"].as_str() {
+                b.tracking_note = Some(tn.to_string());
+            }
+        }
+        for sub in a["subagents"].as_array().into_iter().flatten() {
+            let Some(id) = sub["id"].as_str().filter(|s| !s.is_empty()) else { continue };
+            let prev = b.subs.remove(id);
+            b.subs.insert(id.to_string(), merge_sub_value(prev, sub.clone()));
+        }
+    };
+
+    for a in persisted["agents"].as_array().into_iter().flatten() {
+        fold_agent_value(a, false);
+    }
+    for a in live_local["agents"].as_array().into_iter().flatten() {
+        fold_agent_value(a, true);
+    }
+    for r in live_remote {
+        let Some(app) = normalize_app(&r.app) else { continue };
+        let key_session = r.session.clone().unwrap_or_else(|| format!("_remote:{}:{}", r.worker, r.label));
+        let b = buckets.entry((app.to_string(), key_session, r.round)).or_insert_with(|| Bucket {
+            app: app.to_string(),
+            label: r.label.clone(),
+            round: r.round,
+            session: r.session.clone(),
+            cwd: r.cwd.clone().unwrap_or_default(),
+            began_at: r.began_at.clone(),
+            worker: Some(r.worker.clone()),
+            tracking: r.tracking.clone(),
+            tracking_note: r.tracking_note.clone(),
+            subs: BTreeMap::new(),
+        });
+        b.worker = Some(r.worker.clone());
+        if !r.label.trim().is_empty() {
+            b.label = r.label.clone();
+        }
+        if let Some(c) = r.cwd.as_deref().filter(|s| !s.is_empty()) {
+            b.cwd = c.to_string();
+        }
+        if b.began_at.is_none() {
+            b.began_at = r.began_at.clone();
+        }
+        if r.tracking.is_some() {
+            b.tracking = r.tracking.clone();
+        }
+        if r.tracking_note.is_some() {
+            b.tracking_note = r.tracking_note.clone();
+        }
+        for sub in &r.subagents {
+            let Some(id) = sub["id"].as_str().filter(|s| !s.is_empty()) else { continue };
+            let prev = b.subs.remove(id);
+            b.subs.insert(id.to_string(), merge_sub_value(prev, sub.clone()));
+        }
+    }
+
+    let mut agents = Vec::new();
+    let (mut running, mut total, mut tokens) = (0usize, 0usize, 0i64);
+    for (_, b) in buckets {
+        let root_session = b.session.as_deref().unwrap_or("");
+        let subs = order_tree(root_session, b.subs.into_values().collect());
+        running += subs.iter().filter(|s| s["state"] == "running").count();
+        total += subs.len();
+        tokens += subs.iter().filter_map(|s| s["tokens"].as_i64()).sum::<i64>();
+        let first = subs.iter().filter_map(|x| x["started_at"].as_str().and_then(epoch)).min().or_else(|| b.began_at.as_deref().and_then(epoch)).unwrap_or(0);
+        let mut agent = json!({
+            "app": b.app,
+            "label": b.label,
+            "round": b.round,
+            "session": b.session,
+            "cwd": b.cwd,
+            "began_at": b.began_at.or_else(|| rfc3339(first)),
+            "subagents": subs,
+        });
+        if let Some(w) = b.worker {
+            agent["worker"] = json!(w);
+        }
+        if agent["subagents"].as_array().is_some_and(Vec::is_empty) {
+            if let Some(tr) = b.tracking {
+                agent["tracking"] = json!(tr);
+            } else if b.app == "pi" {
+                agent["tracking"] = json!("extension");
+            }
+            if let Some(tn) = b.tracking_note {
+                agent["tracking_note"] = json!(tn);
+            } else if b.app == "pi" {
+                agent["tracking_note"] = json!(PI_TRACKING_NOTE);
+            }
+        }
+        agents.push(((b.round.unwrap_or(0), first), agent));
+    }
+    agents.sort_by_key(|(k, _)| std::cmp::Reverse(*k));
+    json!({ "agents": agents.into_iter().map(|(_, a)| a).collect::<Vec<_>>(), "running": running, "total": total, "tokens": tokens })
+}
+
+struct PendingLocalRecord {
+    app: String,
+    session: String,
+    base: Value,
+    subs: Vec<Value>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_local_records(
+    entries: &[Entry],
+    block: Option<&str>,
+    local_worker: Option<&str>,
+    live_panes: &HashMap<String, String>,
+    now: i64,
+    claude_root: &Path,
+    conn: Option<&rusqlite::Connection>,
+    agy_root: &Path,
+    pi_root: &Path,
+) -> Vec<PendingLocalRecord> {
+    let all_claims = claims(entries);
+    let target_claims: Vec<Claim> = match block {
+        Some(b) => all_claims.iter().filter(|c| c.block.as_deref() == Some(b) && !is_remote_host(c.host.as_deref(), local_worker)).cloned().collect(),
+        None => all_claims.iter().filter(|c| !is_remote_host(c.host.as_deref(), local_worker)).cloned().collect(),
+    };
+    if target_claims.is_empty() {
+        return Vec::new();
+    }
+    let scanned = of_with_roots(&target_claims, local_worker, live_panes, now, claude_root, conn, agy_root, pi_root);
+    let mut recorded = recorded_fingerprints(entries);
+    let mut out = Vec::new();
+    for agent in scanned["agents"].as_array().into_iter().flatten() {
+        let Some(app) = agent["app"].as_str().and_then(normalize_app) else { continue };
+        let Some(session) = agent["session"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let mut fresh = Vec::new();
+        for sub in agent["subagents"].as_array().into_iter().flatten() {
+            let compact = compact_subagent(sub.clone());
+            let fp = fingerprint(&compact);
+            let Some(id) = compact["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string) else { continue };
+            let key = (app.to_string(), session.to_string(), id);
+            if should_record(recorded.get(&key), &fp) {
+                recorded.insert(key, fp);
+                fresh.push(compact);
+            }
+        }
+        if fresh.is_empty() {
+            continue;
+        }
+        let matching = target_claims.iter().rev().find(|c| c.app == app && c.session.as_deref() == Some(session)).or_else(|| target_claims.iter().rev().find(|c| c.app == app));
+        let mut base = json!({
+            "app": app,
+            "label": agent["label"],
+            "round": agent["round"],
+            "session": session,
+            "cwd": agent["cwd"],
+            "began_at": agent["began_at"],
+        });
+        if let Some(blk) = block.or_else(|| matching.and_then(|c| c.block.as_deref())) {
+            base["block"] = json!(blk);
+        }
+        if let Some(host) = matching.and_then(|c| c.host.as_deref()) {
+            base["host"] = json!(host);
+        } else {
+            base["host"] = json!("local");
+        }
+        out.push(PendingLocalRecord { app: app.to_string(), session: session.to_string(), base, subs: fresh });
+    }
+    out
+}
+
+fn append_local_records(core: &mut crate::hub::Core, docket: &str, pending: Vec<PendingLocalRecord>) -> usize {
+    if pending.is_empty() || !core.writable(docket) {
+        return 0;
+    }
+    // Re-check against the docket's latest entries under the lock to prevent
+    // duplicate entries when Stop hook and pane release race.
+    let existing: Vec<Entry> = match core.store.entries(docket) {
+        Ok(stored) => stored.iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "subagents").collect(),
+        Err(_) => return 0,
+    };
+    let mut recorded = recorded_fingerprints(&existing);
+    let mut appended = 0usize;
+    for rec in pending {
+        let mut still_fresh = Vec::new();
+        for sub in rec.subs {
+            let fp = fingerprint(&sub);
+            let Some(id) = sub["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string) else { continue };
+            let key = (rec.app.clone(), rec.session.clone(), id);
+            if should_record(recorded.get(&key), &fp) {
+                recorded.insert(key, fp);
+                still_fresh.push(sub);
+            }
+        }
+        if still_fresh.is_empty() {
+            continue;
+        }
+        for chunk in chunk_subagents(&rec.base, still_fresh, RECORD_ENTRY_MAX_BYTES) {
+            let count = chunk["subagents"].as_array().map_or(0, Vec::len);
+            if count == 0 {
+                continue;
+            }
+            match core.append(docket, "subagents", &crate::hub::Who::Hub, Some(finished_body(count)), chunk) {
+                Ok(_) => appended += 1,
+                Err(e) => say!("subagents: recording on {docket}: {e:#}"),
+            }
+        }
+    }
+    appended
+}
+
+/// Capture newly finished local subagents for `docket` (optionally scoped to
+/// `block`) off the hub lock and persist at most one compact entry per turn.
+pub async fn capture_local_async(shared: crate::hub::Shared, docket: String, block: Option<String>) {
+    let snapshot = {
+        let core = shared.lock();
+        if !core.writable(&docket) {
+            return;
+        }
+        let Ok(Some(st)) = core.store.state(&docket) else { return };
+        let Ok(stored) = core.store.entries(&docket) else { return };
+        let entries: Vec<Entry> = stored.iter().filter_map(|s| s.entry().ok()).filter(|e| matches!(e.kind.as_str(), "open" | "claim" | "release" | "subagents")).collect();
+        let local_worker = local_worker_label(core.store.conn());
+        let mut live_panes = HashMap::new();
+        for a in st.agents_on() {
+            if let Some(live) = crate::agents::live(&core, &a.agent.block) {
+                live_panes.insert(a.agent.block.clone(), live.state);
+            }
+        }
+        (entries, local_worker, live_panes)
+    };
+    let (entries, local_worker, live_panes) = snapshot;
+    let blk = block.clone();
+    let pending = tokio::task::spawn_blocking(move || {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let conn = agentcli::codex_conn();
+        prepare_local_records(
+            &entries,
+            blk.as_deref(),
+            local_worker.as_deref(),
+            &live_panes,
+            now,
+            &claude_projects_root(),
+            conn.as_ref(),
+            &agentcli::agy_home(),
+            &agentcli::pi_sessions_root(),
+        )
+    })
+    .await
+    .unwrap_or_default();
+    if pending.is_empty() {
+        return;
+    }
+    let mut core = shared.lock();
+    let _ = append_local_records(&mut core, &docket, pending);
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_local_with_roots(
+    core: &mut crate::hub::Core,
+    docket: &str,
+    block: Option<&str>,
+    now: i64,
+    claude_root: &Path,
+    conn: Option<&rusqlite::Connection>,
+    agy_root: &Path,
+    pi_root: &Path,
+) -> usize {
+    if !core.writable(docket) {
+        return 0;
+    }
+    let Ok(stored) = core.store.entries(docket) else { return 0 };
+    let entries: Vec<Entry> = stored.iter().filter_map(|s| s.entry().ok()).filter(|e| matches!(e.kind.as_str(), "open" | "claim" | "release" | "subagents")).collect();
+    let local_worker = local_worker_label(core.store.conn());
+    let pending = prepare_local_records(&entries, block, local_worker.as_deref(), &HashMap::new(), now, claude_root, conn, agy_root, pi_root);
+    append_local_records(core, docket, pending)
 }
 
 #[cfg(test)]
@@ -2163,6 +2879,7 @@ mod tests {
     #[test]
     fn resolve_state_honors_terminal_released_and_activity_windows() {
         let active = ParentLiveness { active: true, until: None, pane_idle: false };
+        let active_idle = ParentLiveness { active: true, until: None, pane_idle: true };
         let released = ParentLiveness { active: false, until: Some(1000), pane_idle: false };
         // Terminal always wins.
         assert_eq!(resolve_state(Some("done"), true, Some(1000), false, active, 1005), "done");
@@ -2171,9 +2888,247 @@ mod tests {
         assert_eq!(resolve_state(None, true, Some(1000), false, active, 2000), "running");
         assert_eq!(resolve_state(None, false, Some(1000), false, active, 1119), "running");
         assert_eq!(resolve_state(None, false, Some(1000), false, active, 1120), "idle");
+        // Active parent with pane confirmed idle: non-background without harness_running resolves to idle even within 120s.
+        assert_eq!(resolve_state(None, false, Some(1000), false, active_idle, 1005), "idle");
+        assert_eq!(resolve_state(None, false, Some(1000), true, active_idle, 1005), "running");
+        assert_eq!(resolve_state(None, true, Some(1000), false, active_idle, 1005), "running");
         // Released parent past SLACK (1000 + 120 = 1120): recent write (< 60s) -> running; quiet foreground -> stopped; quiet background -> idle.
         assert_eq!(resolve_state(None, true, Some(1190), false, released, 1200), "running");
         assert_eq!(resolve_state(None, true, Some(1100), false, released, 1200), "stopped");
         assert_eq!(resolve_state(None, false, Some(1100), true, released, 1200), "idle");
+    }
+
+    #[test]
+    fn finder_with_local_worker_keeps_embedded_and_skips_remote() {
+        let root = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-sub-finder-lw-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root.0);
+        let cwd = PathBuf::from("/w/acme");
+        let claude_root = root.0.join("claude");
+        let proj = claude_project_in(&claude_root, &cwd);
+        std::fs::create_dir_all(&proj).unwrap();
+        let emb_file = proj.join("s-emb.jsonl");
+        let rem_file = proj.join("s-rem.jsonl");
+        std::fs::write(&emb_file, "{}\n").unwrap();
+        std::fs::write(&rem_file, "{}\n").unwrap();
+
+        let cs = vec![
+            Claim {
+                app: "claude".into(),
+                label: "studio-run".into(),
+                cwd: cwd.clone(),
+                session: Some("s-emb".into()),
+                host: Some("worker:studio".into()),
+                block: Some("b1".into()),
+                round: None,
+                from: 100,
+                until: None,
+            },
+            Claim {
+                app: "claude".into(),
+                label: "mbp-run".into(),
+                cwd: cwd.clone(),
+                session: Some("s-rem".into()),
+                host: Some("worker:mbp".into()),
+                block: Some("b2".into()),
+                round: None,
+                from: 100,
+                until: None,
+            },
+        ];
+
+        let mut finder = Finder {
+            conn: None,
+            claude_root: claude_root.clone(),
+            agy_root: root.0.join("agy"),
+            pi_root: root.0.join("pi"),
+            listings: Listings::default(),
+            codex: None,
+            local_worker: None,
+        }
+        .with_local_worker(Some("studio".into()));
+        let paths: Vec<PathBuf> = finder.transcripts(&cs).into_iter().map(|t| t.path).collect();
+        assert_eq!(paths, vec![emb_file], "embedded worker claim kept while remote worker claim is skipped");
+
+        let mut finder_none =
+            Finder { conn: None, claude_root, agy_root: root.0.join("agy"), pi_root: root.0.join("pi"), listings: Listings::default(), codex: None, local_worker: None };
+        assert!(finder_none.transcripts(&cs).is_empty(), "without local_worker, worker:* claims are skipped");
+    }
+
+    #[test]
+    fn chunk_subagents_splits_over_48kib_and_shrinks_oversized_single() {
+        let base = json!({
+            "app": "claude",
+            "label": "lead",
+            "round": Value::Null,
+            "session": "sess-chunk",
+            "cwd": "~/acme",
+            "began_at": "2026-12-20T10:00:00Z",
+            "host": "local",
+        });
+        let long_words = "w".repeat(600);
+        let subs: Vec<Value> = (0..120)
+            .map(|i| {
+                json!({
+                    "id": format!("sub-{i:03}"),
+                    "name": "research",
+                    "task": format!("Inspect module {i}"),
+                    "model": "Opus 5.5",
+                    "state": "done",
+                    "tokens": 1000 + i,
+                    "started_at": "2026-12-20T10:00:00Z",
+                    "last_at": "2026-12-20T10:00:10Z",
+                    "words": long_words,
+                    "depth": 1,
+                    "parent": "sess-chunk",
+                })
+            })
+            .collect();
+        let chunks = chunk_subagents(&base, subs, RECORD_ENTRY_MAX_BYTES);
+        assert!(chunks.len() >= 2, "120 large subagents split into multiple chunks: got {}", chunks.len());
+        let mut seen = Vec::new();
+        for ch in &chunks {
+            let bytes = serde_json::to_vec(ch).unwrap().len();
+            assert!(bytes <= RECORD_ENTRY_MAX_BYTES, "chunk {bytes} exceeds 48 KiB");
+            for s in ch["subagents"].as_array().unwrap() {
+                seen.push(s["id"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(seen.len(), 120, "all 120 subagents preserved without loss or duplication");
+
+        // Tiny budget still shrinks a single item cleanly to fit.
+        let one = vec![json!({ "id": "big", "state": "done", "words": "x".repeat(500), "task": "y".repeat(500), "title": "z".repeat(500) })];
+        let tiny = chunk_subagents(&json!({ "app": "claude", "session": "s" }), one, 300);
+        assert_eq!(tiny.len(), 1);
+        assert!(serde_json::to_vec(&tiny[0]).unwrap().len() <= 300);
+    }
+
+    #[tokio::test]
+    async fn record_persistence_dedupes_survives_file_deletion_and_verifies() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let root = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-sub-persist-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root.0);
+        let cwd = PathBuf::from("/w/acme");
+        let claude_root = root.0.join("claude");
+        let sub_dir = claude_project_in(&claude_root, &cwd).join("sess-claude").join("subagents");
+        copy_dir_files(&fixture_dir("claude"), &sub_dir);
+
+        let mut core = crate::hub::test_core();
+        let d = core.open(&crate::hub::Who::Owner, "Test persistence", json!({ "protocol": "agent" })).unwrap();
+        core.append(
+            &d,
+            "claim",
+            &crate::hub::Who::Hub,
+            None,
+            json!({
+                "session": "sess-claude",
+                "source": "startup",
+                "role": "lead",
+                "agent": { "app": "claude-code", "host": "local", "block": "b1", "pane": "lead", "cwd": "/w/acme" }
+            }),
+        )
+        .unwrap();
+
+        // Turn 1 (10:02:00Z): root1 and nested2 are done; unfinished & bg are still running -> 1 entry with only the 2 finished items.
+        let t1 = epoch("2026-12-20T10:02:00Z").unwrap();
+        let n1 = capture_local_with_roots(&mut core, &d, Some("b1"), t1, &claude_root, None, &root.0.join("agy"), &root.0.join("pi"));
+        assert_eq!(n1, 1, "one compact subagents entry for turn 1");
+
+        let sub_entries: Vec<Entry> = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "subagents").collect();
+        assert_eq!(sub_entries.len(), 1);
+        assert_eq!(sub_entries[0].body.as_deref(), Some("2 subagents finished"));
+        assert_eq!(crate::record::mark(&sub_entries[0]), "witnessed");
+        let ids1: Vec<&str> = sub_entries[0].data["subagents"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+        assert_eq!(ids1, vec!["root1", "nested2"], "running subagents are not persisted");
+
+        // Repeated capture with no changes writes 0 entries (exact deduplication).
+        let n2 = capture_local_with_roots(&mut core, &d, Some("b1"), t1 + 5, &claude_root, None, &root.0.join("agy"), &root.0.join("pi"));
+        assert_eq!(n2, 0, "unchanged finished subagents are not duplicated");
+
+        // Mark unfinished as finished -> next capture writes 1 new entry with ONLY unfinished.
+        std::fs::write(
+            sub_dir.join("agent-unfinished.meta.json"),
+            r#"{"agentType":"general-purpose","description":"Run long check","model":"claude-haiku-4-5-20251001","finished":true,"requestShape":"foreground"}"#,
+        )
+        .unwrap();
+        let n3 = capture_local_with_roots(&mut core, &d, Some("b1"), t1 + 10, &claude_root, None, &root.0.join("agy"), &root.0.join("pi"));
+        assert_eq!(n3, 1);
+        let sub_entries: Vec<Entry> = core.store.entries(&d).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "subagents").collect();
+        assert_eq!(sub_entries.len(), 2);
+        assert_eq!(sub_entries[1].body.as_deref(), Some("1 subagent finished"));
+        let ids2: Vec<&str> = sub_entries[1].data["subagents"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+        assert_eq!(ids2, vec!["unfinished"]);
+
+        // `wh verify` passes on the docket containing `kind: "subagents"` entries.
+        let report = core.verify(&d).unwrap();
+        assert!(report.ok, "verify failed: {:?}", report.problems);
+
+        // Delete harness files on disk -> GET /api/dockets/{id}/subagents STILL returns all 3 finished subagents from the record.
+        std::fs::remove_dir_all(&claude_root).unwrap();
+        let shared = crate::hub::Shared::new(core);
+        let app = crate::server::router(shared);
+        let resp = app.oneshot(Request::builder().uri(format!("/api/dockets/{d}/subagents")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((v["running"].as_u64(), v["total"].as_u64()), (Some(0), Some(3)));
+        let subs = v["agents"][0]["subagents"].as_array().unwrap();
+        let ids: Vec<&str> = subs.iter().map(|s| s["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["root1", "nested2", "unfinished"], "persisted subagents retain tree order after file deletion");
+        assert_eq!(subs[0]["words"], json!("Auth middleware rejects expired tokens on every route."));
+        assert_eq!(subs[0]["model"], json!("Opus 5.5"));
+        assert_eq!(subs[1]["parent"], json!("root1"));
+        assert_eq!(subs[1]["depth"], json!(2));
+        assert_eq!(subs[2]["state"], json!("done"));
+    }
+
+    #[test]
+    fn merge_deduplicates_live_and_persisted_without_double_counting() {
+        let persisted = json!({
+            "agents": [{
+                "app": "claude",
+                "label": "lead",
+                "round": Value::Null,
+                "session": "s-1",
+                "cwd": "~/acme",
+                "began_at": "2026-12-20T10:00:00Z",
+                "worker": "mbp",
+                "subagents": [
+                    { "id": "a", "name": "research", "task": "Check A", "model": "Opus 5.5", "state": "done", "tokens": 500, "started_at": "2026-12-20T10:00:01Z", "words": "Persisted answer A", "depth": 1, "parent": "s-1" },
+                    { "id": "b", "name": "Explore", "task": "Check B", "model": "Sonnet 4.5", "state": "stopped", "tokens": 200, "started_at": "2026-12-20T10:00:02Z", "words": "Stopped B", "depth": 1, "parent": "s-1" }
+                ]
+            }],
+            "running": 0,
+            "total": 2,
+            "tokens": 700
+        });
+        let live_remote = vec![crate::control::live::RemoteAgentSubagents {
+            app: "claude".into(),
+            label: "lead".into(),
+            round: None,
+            session: Some("s-1".into()),
+            cwd: Some("~/acme".into()),
+            worker: "mbp".into(),
+            began_at: Some("2026-12-20T10:00:00Z".into()),
+            tracking: None,
+            tracking_note: None,
+            subagents: vec![
+                // Same `a` as persisted (live lacks words -> preserves persisted words; tokens updated).
+                json!({ "id": "a", "name": "research", "task": "Check A", "model": "Opus 5.5", "state": "done", "tokens": 500, "started_at": "2026-12-20T10:00:01Z", "words": Value::Null, "depth": 1, "parent": "s-1" }),
+                // New live running subagent `c`.
+                json!({ "id": "c", "name": "research", "task": "Check C", "model": "Opus 5.5", "state": "running", "tokens": 150, "started_at": "2026-12-20T10:00:05Z", "words": "Working...", "depth": 2, "parent": "a" }),
+            ],
+        }];
+        let merged = merge(persisted, json!({ "agents": [], "running": 0, "total": 0, "tokens": 0 }), &live_remote);
+        assert_eq!((merged["running"].as_u64(), merged["total"].as_u64(), merged["tokens"].as_i64()), (Some(1), Some(3), Some(850)));
+        assert_eq!(merged["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(merged["agents"][0]["worker"], json!("mbp"));
+        let subs = merged["agents"][0]["subagents"].as_array().unwrap();
+        let ids: Vec<&str> = subs.iter().map(|s| s["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["a", "c", "b"], "depth-first tree order with c nested under a");
+        assert_eq!(subs[0]["words"], json!("Persisted answer A"), "persisted words preserved when live omits them");
+        assert_eq!(subs[1]["state"], json!("running"));
     }
 }

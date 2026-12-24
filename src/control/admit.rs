@@ -1042,6 +1042,12 @@ fn refused(r: ReasonCode) -> Result<One> {
 }
 
 /// One event in its place: its checks, its edge, and what follows it.
+#[cfg(test)]
+pub(crate) fn admit_one_for_test(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, worker: WorkerId, ev: &WireEvent, at: &str) -> Result<One> {
+    admit_one(tx, s, live, worker, ev, at)
+}
+
+/// One event in its place: its checks, its edge, and what follows it.
 fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, worker: WorkerId, ev: &WireEvent, at: &str) -> Result<One> {
     if !ev.digest_matches() {
         return refused(ReasonCode::Other);
@@ -1094,6 +1100,10 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
                     return Ok((Disposition::Late, None, None));
                 }
                 return Ok((Disposition::Admitted, None, None));
+            }
+            if let EventBody::Subagents { app, session, cwd, subagents } = &body {
+                let Stream::Attempt { attempt } = ev.stream else { return refused(ReasonCode::NoEdge) };
+                return admit_subagents(tx, s, live, worker, attempt, app, session, cwd.as_deref(), subagents);
             }
             if let EventBody::ChecksReported { lineage, generation, head, dirty, reports, refused } = &body {
                 return super::checks::take(tx, s, worker, &ev.stream, lineage, *generation, head, *dirty, reports, *refused);
@@ -1519,6 +1529,119 @@ fn remote_started(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, b: Option<&
         tx.append_staged(&n)?;
     }
     Ok(())
+}
+
+/// Admit `EventBody::Subagents` (`subagents.v1`): verify worker ownership and
+/// current attempt, dedupe terminal subagents against existing and queued
+/// docket entries, append compact chunked `kind: "subagents"` entries with
+/// `reported_by` via `record_outbox::write`, and refresh `live`.
+#[allow(clippy::too_many_arguments)]
+fn admit_subagents(
+    tx: &mut Tx<'_>,
+    s: &mut Signer<'_>,
+    live: &super::live::Bindings,
+    worker: WorkerId,
+    attempt: AttemptRef,
+    app: &str,
+    session: &str,
+    cwd: Option<&str>,
+    incoming: &[Value],
+) -> Result<One> {
+    let c = tx.conn();
+    let (Some(run), Some(a)) = (cs::run(c, attempt.run)?, cs::attempt(c, attempt)?) else { return refused(ReasonCode::Other) };
+    if a.worker_id != Some(worker) {
+        return refused(ReasonCode::IdentityConflict);
+    }
+    if tr::is_late(a.n, run.current_n) {
+        return Ok((Disposition::Late, None, None));
+    }
+    let Some(app_norm) = crate::subagents::normalize_app(app) else { return refused(ReasonCode::Other) };
+    let session = session.trim();
+    if session.is_empty() || incoming.is_empty() {
+        return Ok((Disposition::Admitted, None, None));
+    }
+
+    // Dedupe against both committed docket entries and queued record-outbox entries.
+    let mut existing_data: Vec<Value> = {
+        let mut st = c.prepare("SELECT envelope FROM entries WHERE docket = ?1 ORDER BY seq")?;
+        let envs: Vec<String> = st.query_map([&run.docket], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
+        envs.into_iter()
+            .filter_map(|env| serde_json::from_str::<Envelope>(&env).ok())
+            .filter_map(|env| env.payload_bytes().ok())
+            .filter_map(|b| serde_json::from_slice::<crate::record::Entry>(&b).ok())
+            .filter(|e| e.kind == "subagents")
+            .map(|e| e.data)
+            .collect()
+    };
+    for q in record_outbox::queued(c, &run.docket)? {
+        if q.kind == "subagents" {
+            existing_data.push(q.data);
+        }
+    }
+    let mut recorded = crate::subagents::recorded_fingerprints_from_data(existing_data.iter());
+    let mut fresh: Vec<Value> = Vec::new();
+    for raw in incoming {
+        let sub = crate::subagents::compact_subagent(raw.clone());
+        let fp = crate::subagents::fingerprint(&sub);
+        let Some(id) = sub["id"].as_str().filter(|x| !x.is_empty()).map(str::to_string) else { continue };
+        let key = (app_norm.to_string(), session.to_string(), id);
+        if crate::subagents::should_record(recorded.get(&key), &fp) {
+            recorded.insert(key, fp);
+            fresh.push(sub);
+        }
+    }
+    if fresh.is_empty() {
+        return Ok((Disposition::Admitted, None, None));
+    }
+
+    let worker_label = cs::worker(c, worker)?.map(|w| w.label).unwrap_or_default();
+    let binding = cs::binding_of(c, attempt)?;
+    let spec = run.spec()?;
+    let policy = run.policy();
+    let shown_cwd = cwd.filter(|s| !s.trim().is_empty()).map(str::to_string).or_else(|| policy.shown.clone()).unwrap_or_else(|| match &spec.workspace {
+        crate::execution::spec::WorkspaceSpec::Folder { path } => crate::paths::tilde(path),
+        crate::execution::spec::WorkspaceSpec::Git { repo, .. } => repo.clone(),
+    });
+    let pane = binding.as_ref().map(|b| b.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| run.docket.clone());
+    let label = spec.role.label.clone().filter(|l| !l.trim().is_empty()).unwrap_or(pane);
+    let block = binding.as_ref().and_then(|b| b.block.clone());
+    let began_at = a.created_at.clone();
+
+    let mut base = json!({
+        "app": app_norm,
+        "label": label,
+        "round": Value::Null,
+        "session": session,
+        "cwd": shown_cwd,
+        "began_at": began_at,
+        "host": format!("worker:{worker_label}"),
+        "reported_by": { "worker": worker, "label": worker_label },
+    });
+    if let Some(blk) = block {
+        base["block"] = json!(blk);
+    }
+
+    let chunks = crate::subagents::chunk_subagents(&base, fresh.clone(), crate::subagents::RECORD_ENTRY_MAX_BYTES);
+    let mut first_id: Option<String> = None;
+    for chunk_data in chunks {
+        let count = chunk_data["subagents"].as_array().map_or(0, Vec::len);
+        if count == 0 {
+            continue;
+        }
+        let body = crate::subagents::finished_body(count);
+        let written =
+            record_outbox::write(tx, s, RunEntry { docket: &run.docket, kind: "subagents", body: Some(body), data: chunk_data, blobs: Vec::new(), run: run.run_id, n: Some(a.n) })?;
+        if first_id.is_none()
+            && let Written::Stored(st) = written
+        {
+            first_id = Some(st.id);
+        }
+    }
+
+    if let Ok(Some(agent)) = super::live::agent_of(tx.conn(), attempt) {
+        live.note_admitted_subagents(&agent, app_norm, session, Some(&shown_cwd), &fresh);
+    }
+    Ok((Disposition::Admitted, None, first_id))
 }
 
 /// A decline or a failed preparation: whether R4 may queue the run again,

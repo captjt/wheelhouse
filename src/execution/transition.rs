@@ -911,6 +911,7 @@ pub enum Beside {
     ResultReady,
     CheckpointReady,
     Refreshed,
+    Subagents,
     ChecksReported,
 }
 
@@ -931,6 +932,7 @@ pub const NOT_TRANSITIONS: &[(Beside, &str, &str)] = &[
     (Beside::ResultReady, "attempt", "control::results::admit: checks blobs and admits the result version into exec_results."),
     (Beside::CheckpointReady, "attempt", "control::checkpoints::take: records exec_checkpoints pending and schedules verification."),
     (Beside::Refreshed, "attempt", "Review's refresh handler: delivers the delta to the reviewer's binding."),
+    (Beside::Subagents, "attempt", "control::admit: persists deduplicated finished subagent summaries on the docket record with reported_by and refreshes live views."),
     (Beside::ChecksReported, "principal", "control::checks::take: writes observed check-report entries and triggers the repeat."),
 ];
 
@@ -981,6 +983,7 @@ pub fn classify(body: &EventBody) -> Classified {
         EventBody::ResultReady { .. } => B(Beside::ResultReady),
         EventBody::CheckpointReady { .. } => B(Beside::CheckpointReady),
         EventBody::Refreshed { .. } => B(Beside::Refreshed),
+        EventBody::Subagents { .. } => B(Beside::Subagents),
         EventBody::ChecksReported { .. } => B(Beside::ChecksReported),
     }
 }

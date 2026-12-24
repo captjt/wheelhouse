@@ -184,6 +184,7 @@ impl Worker {
             self.mem(|m| {
                 m.spaces.insert(o.offer, (o.workspace.clone(), None));
                 m.dockets.insert(o.offer, o.docket.clone());
+                m.attempt_apps.insert((control, o.attempt), crate::control::store::word(&o.agent.app));
             });
         }
         self.events.notify_waiters();
@@ -705,6 +706,7 @@ impl Worker {
             self.release_block(l.control, b);
         }
         self.results.forget(l.attempt);
+        self.forget_subagents(l.control, l.attempt);
         self.events.notify_waiters();
         Ok(())
     }
@@ -730,6 +732,7 @@ impl Worker {
             self.release_block(control, &b);
         }
         self.results.forget(s.attempt);
+        self.forget_subagents(control, s.attempt);
         // Settle journals no event: wake the look itself.
         self.release_soon();
         Ok(())
@@ -859,12 +862,13 @@ impl Worker {
         }
     }
 
-    /// Final result check and (for a writable lineage) checkpoint cut before an
-    /// attempt ends. Returns any checkpoint manifest digests to
-    /// include in the receipt's `outputs`.
+    /// Final result check, finished subagent emission, and (for a writable
+    /// lineage) checkpoint cut before an attempt ends. Returns any checkpoint
+    /// manifest digests to include in the receipt's `outputs`.
     pub(super) async fn before_attempt_end(&self, control: ControlId, attempt: AttemptRef) -> Vec<crate::execution::ids::Digest> {
         let _ = super::results::final_check(self, control, attempt, std::time::Duration::ZERO).await;
         let _ = super::results::forget_watch(self, control, attempt);
+        self.emit_finished_subagents(control, attempt, false).await;
         let mut outputs = Vec::new();
         if let Some(d) = self.cut_attempt_checkpoint(control, attempt).await {
             outputs.push(d);

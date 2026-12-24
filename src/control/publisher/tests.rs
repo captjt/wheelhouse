@@ -1415,6 +1415,7 @@ async fn r1_open1_register_requeues_superseded_when_features_grow() {
             reservations: Vec::new(),
             launches: Vec::new(),
             capacity: CapacityNow { slots_free: 2, slots_total: 2, unmanaged_agents: 0, disk_free_mb: 10_000, draining: false },
+            subagents: Vec::new(),
         },
         cursors: Cursors { commands_acked: 0, written: Vec::new() },
     };

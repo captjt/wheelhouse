@@ -22,8 +22,8 @@ use super::workspace::{CodeSource, ReturnBundle, WorkspaceKey};
 pub const PROTOCOL_MAJOR: u16 = 1;
 pub const PROTOCOL_MINOR: u16 = 1;
 
-/// Features added by protocol minor 1 (M4).
-pub const MINOR_1_FEATURES: [&str; 7] = ["inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1"];
+/// Features added by protocol minor 1 (M4+).
+pub const MINOR_1_FEATURES: [&str; 8] = ["inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1", "subagents.v1"];
 
 /// The protocol minor that introduces a feature: minor 0's are
 /// `activation.exec_gate` and `activation.delivery_gate`; minor 1's are M4's
@@ -661,6 +661,14 @@ pub enum EventBody {
     Refreshed {
         head: GitOid,
     },
+    /// Durable finished subagent summaries captured on a worker at turn or attempt end (`subagents.v1`).
+    Subagents {
+        app: String,
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        subagents: Vec<serde_json::Value>,
+    },
     // principal stream (a lineage outlives its attempts)
     ChecksReported {
         lineage: String,
@@ -682,6 +690,7 @@ impl EventBody {
             EventBody::CheckpointReady { .. } => Some("checkpoints.v1"),
             EventBody::Prepared { tree: Some(_), .. } => Some("checkpoints.v1"),
             EventBody::Refreshed { .. } => Some("refresh.v1"),
+            EventBody::Subagents { .. } => Some("subagents.v1"),
             EventBody::ChecksReported { .. } => Some("checks.v1"),
             _ => None,
         }
@@ -719,6 +728,23 @@ pub enum WorkspaceDisposition {
 
 // ---- Inventory --------------------------------------------------------------
 
+/// Live subagents snapshot for one active attempt on a worker (`subagents.v1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AttemptSubagents {
+    pub attempt: AttemptRef,
+    pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<serde_json::Value>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Inventory {
     pub revision: u64,
@@ -730,6 +756,8 @@ pub struct Inventory {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launches: Vec<JournalLaunch>,
     pub capacity: CapacityNow,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<AttemptSubagents>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

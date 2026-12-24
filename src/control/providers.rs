@@ -797,6 +797,7 @@ mod tests {
                 reservations: vec![],
                 launches: vec![],
                 capacity: CapacityNow { slots_total: 1, slots_free: 0, unmanaged_agents: 0, disk_free_mb: 0, draining: false },
+                subagents: vec![],
             },
             cursors: Cursors { commands_acked: 0, written: vec![] },
         };
@@ -890,6 +891,7 @@ mod tests {
             reservations: vec![],
             launches: vec![],
             capacity: wire::CapacityNow { slots_total: 1, slots_free: 1, unmanaged_agents: 0, disk_free_mb: 0, draining: false },
+            subagents: vec![],
         }
     }
 

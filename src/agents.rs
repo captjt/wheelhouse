@@ -231,6 +231,9 @@ pub struct Tracker {
     /// kept for one `GRACE` so a `block_closed` arriving right before
     /// `adopt` isn't dropped on the next tick.
     gone_seen: BTreeMap<String, Instant>,
+    /// Local `(docket, block)` pairs released by `release_why`, drained by
+    /// `tick_loop` to capture finished subagents off the hub lock.
+    released_subagents: Vec<(String, String)>,
 }
 
 /// Pick up the dockets agents held when the hub last stopped: open, with
@@ -564,7 +567,17 @@ pub async fn tick_loop(shared: crate::hub::Shared) {
     let mut t = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         t.tick().await;
-        tick(&mut shared.lock());
+        let released = {
+            let mut core = shared.lock();
+            tick(&mut core);
+            std::mem::take(&mut core.agents.released_subagents)
+        };
+        for (docket, block) in released {
+            let sh = shared.clone();
+            tokio::spawn(async move {
+                crate::subagents::capture_local_async(sh, docket, Some(block)).await;
+            });
+        }
     }
 }
 
@@ -1313,6 +1326,9 @@ fn release_why(core: &mut Core, block: &str, reason: &str, why: ReasonCode, stat
     core.mirror.gone.remove(block);
     core.agents.gone_seen.remove(block);
     let_go(core, &t.docket, block, reason, why, status, false)?;
+    if core.agents.released_subagents.len() < 64 {
+        core.agents.released_subagents.push((t.docket.clone(), block.to_string()));
+    }
     Ok(Some(t.docket))
 }
 
