@@ -401,7 +401,7 @@ pub fn routes(shared: Shared) -> Router<Shared> {
         .route("/agent/v1/share", post(share))
         .route("/agent/v1/share/{message}", get(share_state))
         .route("/agent/v1/share/{message}/down", post(share_down))
-        .route("/agent/v1/checks", post(checks))
+        .route("/agent/v1/checks", get(checks_list).post(checks))
         .route_layer(axum::middleware::from_fn_with_state(shared, auth))
         // Nothing else is here: no approve, deny, pick, Settings, pen,
         // start, cancel or publish, and never the web app's page.
@@ -600,8 +600,9 @@ fn check_blind_reply(c: &Connection, ctx: &Ctx, m: &crate::store::Message) -> st
     Ok(())
 }
 
-/// `GET /agent/v1/brief`: the brief for the token's docket, as its pane
-/// reads it (the other agents on it are the others).
+/// `GET /agent/v1/brief`: the brief for the token's docket, as its remote pane
+/// reads it (the other agents on it are the others, including active sibling
+/// remote bindings; images list `wh images` without leaking Studio local paths).
 async fn brief(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>) -> Response {
     if let Err(r) = grant(&ctx, AgentGrant::Brief) {
         return r;
@@ -610,7 +611,8 @@ async fn brief(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>) -> 
     if let Err(e) = check_blind_read(core.store.conn(), &ctx) {
         return error(e);
     }
-    match crate::brief::brief(&core, &ctx.agent.docket, Some(&ctx.agent.block)) {
+    let me = live::message_key(ctx.agent.binding);
+    match crate::brief::remote(&core, &ctx.agent.docket, Some(&me)) {
         Ok(t) => ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], t).into_response(),
         Err(e) => error(api_error(ErrorCode::NotFound, format!("{e:#}"))),
     }
@@ -1405,6 +1407,31 @@ async fn share_down(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>
         }
         Err(e) => failed(e),
     }
+}
+
+#[derive(Deserialize)]
+struct ChecksQ {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+/// `GET /agent/v1/checks`: Studio's configured check specs for the run's repo,
+/// so remote workers run Studio's checks without needing a local `build.lua`.
+async fn checks_list(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Query(q): Query<ChecksQ>) -> Response {
+    if let Err(r) = grant(&ctx, AgentGrant::Checks) {
+        return r;
+    }
+    let Some(repo) = run_repo(&shared, &ctx, q.repo.as_deref()) else {
+        return error(api_error(ErrorCode::InvalidState, "This run's folder isn't in one of Build's repos, so it has no checks."));
+    };
+    let cfg = match crate::build::config(&shared) {
+        Ok(c) => c,
+        Err(e) => return error(api_error(ErrorCode::InvalidState, format!("Studio's build settings don't read: {e:#}"))),
+    };
+    let Some(r) = cfg.repos.get(&repo) else {
+        return error(api_error(ErrorCode::InvalidState, format!("{repo} isn't in one of Build's repos, so it has no checks.")));
+    };
+    (StatusCode::OK, axum::Json(json!({ "repo": repo, "checks": r.checks }))).into_response()
 }
 
 /// One check the worker ran, as it reports it.

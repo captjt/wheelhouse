@@ -470,7 +470,7 @@ async fn collect_context_inputs(shared: &Shared, cfg: &Config, t: &Task) -> Resu
         let intent = st
             .as_ref()
             .and_then(|s| s.intent.as_ref())
-            .map(|i| crate::images::intent_for_agent(&core, &core.images_dir, &t.docket, &i.body, &crate::brief::intent_pins(&core, &t.docket, i.seq)))
+            .map(|i| crate::images::intent_for_remote(&core, &t.docket, &i.body, &crate::brief::intent_pins(&core, &t.docket, i.seq)))
             .unwrap_or_default();
         let issue = st
             .as_ref()
@@ -517,8 +517,8 @@ fn role_effort(cfg: &Config, t: &Task, role_kind: &str, reviewer: Option<&Role>)
     cfg.effort(role_kind, &view)
 }
 
-fn render_briefs(cfg: &Config, t: &Task, login: &str, names: &[&'static str]) -> Vec<(&'static str, &'static str, Vec<u8>)> {
-    let v = steps::vars(cfg, t, login);
+fn render_briefs(cfg: &Config, t: &Task, login: &str, names: &[&'static str], extra_briefs: &mut Vec<(String, Vec<u8>)>) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let v = steps::vars_v2(cfg, t, login, extra_briefs);
     names.iter().map(|n| ("brief", *n, crate::review::briefs::render(&steps::brief(n), &v).into_bytes())).collect()
 }
 
@@ -585,8 +585,12 @@ pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
 }
 
 async fn submit_plan_builder(shared: &Shared, cfg: &Config, t: &mut Task, login: &str, base_oid: &GitOid, note: Option<&str>) -> Result<RunId> {
-    let mut inputs = collect_context_inputs(shared, cfg, t).await?;
-    inputs.extend(render_briefs(cfg, t, login, &["ground-rules.md", "plan.md", "build.md", "check.md"]));
+    let mut extra_briefs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut inputs: Vec<(&str, &str, Vec<u8>)> = collect_context_inputs(shared, cfg, t).await?;
+    inputs.extend(render_briefs(cfg, t, login, &["ground-rules.md", "plan.md", "build.md", "check.md"], &mut extra_briefs));
+    for (name, bytes) in &extra_briefs {
+        inputs.push(("brief", name.as_str(), bytes.clone()));
+    }
     if let Some(n) = note.filter(|s| !s.trim().is_empty()) {
         inputs.push(("context", "feedback.md", n.as_bytes().to_vec()));
     }
@@ -624,8 +628,12 @@ async fn submit_build_builder(shared: &Shared, cfg: &Config, t: &mut Task, note:
     let base_oid = GitOid::parse(&base_head).map_err(|e| anyhow!("invalid base head {base_head:?}: {e}"))?;
     let head_oid = t.built_head.as_deref().and_then(|s| GitOid::parse(s).ok()).unwrap_or_else(|| base_oid.clone());
     let login = super::github_login(shared).await;
-    let mut inputs = collect_context_inputs(shared, cfg, t).await?;
-    inputs.extend(render_briefs(cfg, t, &login, &["ground-rules.md", "build.md"]));
+    let mut extra_briefs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut inputs: Vec<(&str, &str, Vec<u8>)> = collect_context_inputs(shared, cfg, t).await?;
+    inputs.extend(render_briefs(cfg, t, &login, &["ground-rules.md", "build.md"], &mut extra_briefs));
+    for (name, bytes) in &extra_briefs {
+        inputs.push(("brief", name.as_str(), bytes.clone()));
+    }
     if let Some(p) = &t.plan {
         inputs.push(("context", "plan.md", p.as_bytes().to_vec()));
     }
@@ -680,8 +688,12 @@ pub async fn start_check(shared: &Shared, cfg: &Config, t: &mut Task, rb: &Retur
     t.built_head = Some(head.as_str().to_string());
     let n = t.check_n;
 
-    let mut inputs = collect_context_inputs(shared, cfg, t).await?;
-    inputs.extend(render_briefs(cfg, t, &login, &["ground-rules.md", "check.md"]));
+    let mut extra_briefs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut inputs: Vec<(&str, &str, Vec<u8>)> = collect_context_inputs(shared, cfg, t).await?;
+    inputs.extend(render_briefs(cfg, t, &login, &["ground-rules.md", "check.md"], &mut extra_briefs));
+    for (name, bytes) in &extra_briefs {
+        inputs.push(("brief", name.as_str(), bytes.clone()));
+    }
     if let Some(p) = &t.plan {
         inputs.push(("context", "plan.md", p.as_bytes().to_vec()));
     }
@@ -1372,15 +1384,19 @@ async fn start_prereview(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<
     let ctx_inputs = collect_context_inputs(shared, cfg, t).await?;
     let mut run_map = serde_json::Map::new();
     for (i, name) in names.iter().enumerate() {
-        let mut v = steps::vars(cfg, t, &login);
+        let mut extra_briefs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut v = steps::vars_v2(cfg, t, &login, &mut extra_briefs);
         v.insert("PREREVIEW", n.to_string());
         v.insert("REVIEWER", name.clone());
         v.insert("OUT", format!(".tmp/prereview/{n}"));
         let brief_bytes = crate::review::briefs::render(&steps::brief("prereview.md"), &v).into_bytes();
         let gr_bytes = crate::review::briefs::render(&steps::brief("ground-rules.md"), &v).into_bytes();
-        let mut inputs = ctx_inputs.clone();
+        let mut inputs: Vec<(&str, &str, Vec<u8>)> = ctx_inputs.clone();
         inputs.push(("brief", "ground-rules.md", gr_bytes));
         inputs.push(("brief", "prereview.md", brief_bytes));
+        for (gname, gbytes) in &extra_briefs {
+            inputs.push(("brief", gname.as_str(), gbytes.clone()));
+        }
         if let Some(p) = &t.plan {
             inputs.push(("context", "plan.md", p.as_bytes().to_vec()));
         }
@@ -1752,7 +1768,8 @@ async fn submit_address_builder(shared: &Shared, cfg: &Config, t: &mut Task, rem
     let base_head = t.base_head.clone().unwrap_or_else(|| remote_oid.as_str().to_string());
     let base_oid = GitOid::parse(&base_head).unwrap_or_else(|_| remote_oid.clone());
     let login = super::github_login(shared).await;
-    let mut v = steps::vars(cfg, t, &login);
+    let mut extra_briefs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut v = steps::vars_v2(cfg, t, &login, &mut extra_briefs);
     v.insert("ROUND", n.to_string());
     v.insert("PR", t.pr_number.unwrap_or(0).to_string());
     v.insert("PR_URL", t.pr_url.clone().unwrap_or_default());
@@ -1762,6 +1779,9 @@ async fn submit_address_builder(shared: &Shared, cfg: &Config, t: &mut Task, rem
     let open_bytes = serde_json::to_vec_pretty(&o.json())?;
 
     let mut inputs: Vec<(&str, &str, Vec<u8>)> = vec![("brief", "ground-rules.md", gr_brief), ("brief", "address.md", address_brief), ("snapshot", "open.json", open_bytes)];
+    for (gname, gbytes) in &extra_briefs {
+        inputs.push(("brief", gname.as_str(), gbytes.clone()));
+    }
     let mut owned_logs: Vec<(String, Vec<u8>)> = Vec::new();
     if let Some(arr) = t.round.as_ref().and_then(|r| r["ci_logs"].as_array()) {
         for item in arr {

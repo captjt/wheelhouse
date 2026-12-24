@@ -502,6 +502,42 @@ async fn agent_v1_cli_parity_scoping_and_reported_by_attribution() {
 }
 
 #[tokio::test]
+async fn agent_v1_checks_returns_studios_configured_check_specs() {
+    let _env_guard = crate::settings::ENV_LOCK.lock().await;
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-t15-checks-{}", cs::new_id().hex())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let build_lua = dir.0.join("build.lua");
+    std::fs::write(
+        &build_lua,
+        format!(
+            r#"return {{ repos = {{ ["acme/api"] = {{ checkout = "{}", checks = {{ unit = {{ run = "cargo test", required = true, timeout = 300 }}, lint = {{ run = "cargo clippy", required = false }} }} }} }} }}"#,
+            dir.0.display()
+        ),
+    )
+    .unwrap();
+    let _env = crate::settings::EnvGuard::set(&[("WH_BUILD_CONFIG", Some(&build_lua))]);
+    let f = setup_fixture();
+
+    // Mac worker (folder workspace) passes ?repo=acme/api -> Studio returns configured CheckSpecs.
+    let (s, v) = call_worker(&f, Method::GET, "/agent/v1/checks?repo=acme/api", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["repo"], "acme/api");
+    let specs = v["checks"].as_array().unwrap();
+    assert!(specs.iter().any(|c| c["name"] == "unit" && c["run"] == "cargo test" && c["required"] == true && c["timeout"] == 300), "{v}");
+    assert!(specs.iter().any(|c| c["name"] == "lint" && c["run"] == "cargo clippy" && c["required"] == false), "{v}");
+
+    // Sandbox (git workspace for acme/api) gets Studio's checks without needing ?repo=.
+    let (s, v) = call_sandbox(&f, Method::GET, "/agent/v1/checks", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["repo"], "acme/api");
+    assert_eq!(v["checks"].as_array().unwrap().len(), 2);
+
+    // Unconfigured repo is refused cleanly.
+    let (s, _) = call_worker(&f, Method::GET, "/agent/v1/checks?repo=acme/unknown", None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "unconfigured repo must return InvalidState (409)");
+}
+
+#[tokio::test]
 async fn remote_pane_hook_memory_handouts_cli_parity_and_offline_degradation() {
     use super::tests::{Pane, bound, driver, git_repo, until};
     use crate::control::dispatch::tests::wh_bin;

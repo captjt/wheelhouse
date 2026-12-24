@@ -1325,7 +1325,15 @@ impl SimWorld {
         let mut core = self.shared.lock();
         let policy = cs::Policy {
             session_label: "wheelhouse".into(),
-            launch: Some(wire::Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: String::new(), then_deliver: None, token: false }),
+            launch: Some(wire::Launch {
+                argv: vec!["claude".into()],
+                env: BTreeMap::new(),
+                unset: vec![],
+                cwd: String::new(),
+                then_deliver: None,
+                token: false,
+                disable_codex_mcp: false,
+            }),
             ..cs::Policy::default()
         };
         let sub = accept::Submission {

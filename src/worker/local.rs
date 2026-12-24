@@ -268,6 +268,12 @@ impl Worker {
         // delivery after it is the worker's, not the wrapper's.
         let mut launch = act.launch.clone();
         launch.then_deliver = None;
+        if launch.disable_codex_mcp
+            && let Some(program) = launch.argv.first().cloned()
+        {
+            let extra = tokio::task::spawn_blocking(move || crate::review::agentcli::codex_mcp_off(&program)).await.unwrap_or_default();
+            apply_codex_mcp_off(&mut launch, extra);
+        }
         launch.env.insert("PATH".into(), self.path_env().await);
         // A remote run's agent reaches `wh` through this worker: its
         // socket, its run and binding, and its token's file. These are the
@@ -1000,6 +1006,22 @@ pub(crate) fn forward_agent_target(method: &str, segs: &[&str], query: Option<&s
         }
         ("GET", ["messages", n]) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<i64>().is_ok() => Some(format!("/agent/v1/messages/{n}")),
         ("POST", ["messages", n, "reply"]) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<i64>().is_ok() => Some(format!("/agent/v1/messages/{n}/reply")),
+        ("GET", ["checks"]) => {
+            let mut repo = None;
+            if let Some(q) = query {
+                for kv in q.split('&').filter(|s| !s.is_empty()) {
+                    let v = kv.strip_prefix("repo=")?;
+                    if !crate::memory::valid_repo(v) {
+                        return None;
+                    }
+                    repo = Some(v);
+                }
+            }
+            match repo {
+                Some(r) => Some(format!("/agent/v1/checks?repo={r}")),
+                None => Some("/agent/v1/checks".into()),
+            }
+        }
         ("POST", ["artifacts"]) => Some("/agent/v1/artifacts".into()),
         ("GET", ["images"]) => Some("/agent/v1/images".into()),
         ("GET", ["images", raw]) => {
@@ -1096,7 +1118,7 @@ impl Agents {
             }
             ("POST", ["share"]) => self.share(&l, &own, &bytes).await,
             ("POST", ["share", "stop"]) => self.share_stop(&l, &own, &bytes).await,
-            ("POST", ["checks"]) => self.checks(&l, &own),
+            ("POST", ["checks"]) => self.checks(&l, &own).await,
             ("GET", ["checks", run]) => {
                 // Only this run's own check runs.
                 if !run.starts_with(&format!("{}-", l.attempt)) {
@@ -1340,21 +1362,57 @@ impl Agents {
         (StatusCode::OK, Json(json!({ "stopped": mine.len() }))).into_response()
     }
 
-    /// `wh check` from a remote run's pane: its repo's checks, by this Mac's
-    /// settings, run here in the run's folder (the worker that holds the
-    /// checkout), each reported to the run's control plane as it finishes.
+    /// `wh check` from a remote run's pane: fetches the repo's check specs from
+    /// Studio (`GET /agent/v1/checks`), runs them here in the run's folder (the
+    /// worker that holds the checkout), and reports each result back to Studio.
     /// They're **reported**, never witnessed (M4 repeats them).
-    fn checks(&self, l: &super::journal::Launch, token: &str) -> Response {
+    async fn checks(&self, l: &super::journal::Launch, token: &str) -> Response {
         let Some(cwd) = l.activation.as_ref().and_then(|a| a.activate.as_ref()).map(|a| a.launch.cwd.clone()) else {
             return agent_error(ErrorCode::NotFound, "This run has no folder here.");
         };
-        let cfg = match crate::build::config::load() {
-            Ok(c) => c,
-            Err(e) => return agent_error(ErrorCode::InvalidState, &format!("This Mac's settings don't read: {e:#}")),
-        };
-        let t = match crate::checks::target_for_dir(&cfg, std::path::Path::new(&cwd)) {
-            Ok(t) => t,
-            Err(e) => return agent_error(ErrorCode::InvalidState, &format!("{e:#}")),
+        let local_path = crate::build::config::load().ok().map(|c| c.path_dirs).unwrap_or_default();
+        let cwd_path = std::path::PathBuf::from(&cwd);
+        let repo_hint = tokio::time::timeout(std::time::Duration::from_millis(500), tokio::task::spawn_blocking(move || crate::memory::repo_of_dir(&cwd_path)))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .filter(|r| crate::memory::valid_repo(r));
+        let pin = self.w.pins().ok().and_then(|p| p.into_iter().find(|p| p.control == l.control && p.stopped.is_none()));
+        let t = match &pin {
+            Some(pin) => {
+                let path = match &repo_hint {
+                    Some(r) => format!("/agent/v1/checks?repo={r}"),
+                    None => "/agent/v1/checks".into(),
+                };
+                match signed(&self.w, pin, "GET", &path, Vec::new(), Some(token), std::time::Duration::from_secs(15)).await {
+                    Ok((200, _, bytes)) => {
+                        #[derive(Deserialize)]
+                        struct SpecResp {
+                            repo: String,
+                            checks: Vec<crate::build::config::CheckSpec>,
+                        }
+                        match serde_json::from_slice::<SpecResp>(&bytes) {
+                            Ok(resp) => crate::checks::Target { repo: resp.repo, dir: std::path::PathBuf::from(&cwd), base: None, specs: resp.checks, path: local_path },
+                            Err(e) => return agent_error(ErrorCode::Unavailable, &format!("Studio's check specs didn't parse: {e}")),
+                        }
+                    }
+                    // Older control plane without `GET /agent/v1/checks`: fall back to local build.lua.
+                    Ok((404, _, _)) => match crate::build::config::load().and_then(|cfg| crate::checks::target_for_dir(&cfg, std::path::Path::new(&cwd))) {
+                        Ok(t) => t,
+                        Err(e) => return agent_error(ErrorCode::InvalidState, &format!("{e:#}")),
+                    },
+                    Ok((status, headers, bytes)) => {
+                        let mut res = (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), bytes).into_response();
+                        if let Some(ct) = headers.get(axum::http::header::CONTENT_TYPE) {
+                            res.headers_mut().insert(axum::http::header::CONTENT_TYPE, ct.clone());
+                        }
+                        return res;
+                    }
+                    Err(e) => return agent_error(ErrorCode::Unavailable, &format!("Couldn't fetch check specs from Studio: {e:#}")),
+                }
+            }
+            None => return agent_error(ErrorCode::Unavailable, "This run's control plane isn't linked here now."),
         };
         if t.specs.is_empty() {
             return agent_error(ErrorCode::InvalidState, &format!("{} has no checks yet: add them in Settings, under Repos, or in build.lua", t.repo));
@@ -1366,7 +1424,6 @@ impl Agents {
             return agent_error(ErrorCode::InvalidState, &format!("This run's checks are already running ({r})."));
         }
         check_runs(|m| m.insert(run.clone(), CheckRun { names: names.clone(), ..CheckRun::default() }));
-        let pin = self.w.pins().ok().and_then(|p| p.into_iter().find(|p| p.control == l.control));
         let (w, token, id) = (self.w.clone(), token.to_string(), run.clone());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::checks::Ran>();
         let ran_id = run.clone();
@@ -1405,6 +1462,15 @@ impl Agents {
             });
         });
         (StatusCode::OK, Json(json!({ "run": run, "checks": names }))).into_response()
+    }
+}
+
+/// Apply worker-resolved Codex MCP-disabling flags to an activated `Launch`
+/// and clear the flag so it isn't applied twice.
+pub(crate) fn apply_codex_mcp_off(launch: &mut crate::execution::wire::Launch, extra: Vec<String>) {
+    if launch.disable_codex_mcp {
+        launch.argv.extend(extra);
+        launch.disable_codex_mcp = false;
     }
 }
 

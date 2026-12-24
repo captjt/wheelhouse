@@ -301,6 +301,37 @@ pub(super) fn brief(name: &str) -> String {
 }
 
 pub(super) fn vars(cfg: &Config, t: &Task, login: &str) -> crate::review::briefs::Vars {
+    vars_with(cfg, t, login, None)
+}
+
+/// Like [`vars`], but for dispatched v2 runs: any `build.guides.*` entry that
+/// points to a local file on the control plane is read into `extra_briefs`
+/// (`guide-<slot>.md`) and referenced as `.tmp/inputs/brief/guide-<slot>.md`
+/// instead of leaking a Studio local path into remote briefs.
+pub(super) fn vars_v2(cfg: &Config, t: &Task, login: &str, extra_briefs: &mut Vec<(String, Vec<u8>)>) -> crate::review::briefs::Vars {
+    vars_with(cfg, t, login, Some(extra_briefs))
+}
+
+fn resolve_guide(cfg: &Config, slot: &str, extra_briefs: Option<&mut Vec<(String, Vec<u8>)>>) -> Option<String> {
+    use crate::review::config::GuideSource;
+    match cfg.guide_source(slot)? {
+        GuideSource::File(path) => {
+            if let Some(extra) = extra_briefs
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                let file = format!("guide-{slot}.md");
+                if !extra.iter().any(|(n, _)| n == &file) {
+                    extra.push((file.clone(), bytes));
+                }
+                return Some(format!("Read `.tmp/inputs/brief/{file}` and follow it."));
+            }
+            Some(format!("Read `{}` and follow it.", path.display()))
+        }
+        GuideSource::Inline(s) => Some(s),
+    }
+}
+
+fn vars_with(cfg: &Config, t: &Task, login: &str, mut extra_briefs: Option<&mut Vec<(String, Vec<u8>)>>) -> crate::review::briefs::Vars {
     let mut v = crate::review::briefs::Vars::new();
     let repo = cfg.repos.get(&t.repo);
     v.insert("KEY", t.key.clone());
@@ -314,8 +345,8 @@ pub(super) fn vars(cfg: &Config, t: &Task, login: &str) -> crate::review::briefs
     v.insert("PORT", t.port.unwrap_or(4310).to_string());
     v.insert("MAX_DECISIONS", cfg.max_decisions.to_string());
     v.insert("CLOSES", closes(t).unwrap_or_else(|| "the issue link".into()));
-    v.insert("PLAN_FORMAT", cfg.guide("plan_format").unwrap_or_else(|| crate::settings::guide_text("plan-format.md")));
-    v.insert("PR_STYLE", cfg.guide("pr_style").unwrap_or_else(|| crate::settings::guide_text("pr-style.md")));
+    v.insert("PLAN_FORMAT", resolve_guide(cfg, "plan_format", extra_briefs.as_deref_mut()).unwrap_or_else(|| crate::settings::guide_text("plan-format.md")));
+    v.insert("PR_STYLE", resolve_guide(cfg, "pr_style", extra_briefs.as_deref_mut()).unwrap_or_else(|| crate::settings::guide_text("pr-style.md")));
     let mode = repo.and_then(|r| r.plan.clone()).unwrap_or_else(|| "full".into());
     v.insert(
         "PLAN_MODE",
@@ -327,7 +358,7 @@ pub(super) fn vars(cfg: &Config, t: &Task, login: &str) -> crate::review::briefs
         .into(),
     );
     for (slot, var, title) in [("plan", "PLAN_GUIDE", "planning"), ("build", "BUILD_GUIDE", "building"), ("check", "CHECK_GUIDE", "checking")] {
-        v.insert(var, cfg.guide(slot).map(|g| format!("## More on {title}\n\n{g}\n")).unwrap_or_default());
+        v.insert(var, resolve_guide(cfg, slot, extra_briefs.as_deref_mut()).map(|g| format!("## More on {title}\n\n{g}\n")).unwrap_or_default());
     }
     v.insert(
         "REPO_NOTES",

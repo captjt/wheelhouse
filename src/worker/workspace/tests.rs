@@ -828,7 +828,8 @@ async fn an_activate_runs_its_agent_in_the_attempts_own_worktree() {
     use crate::execution::ids::{ActivationId, BindingId, CorrelationId};
     use crate::execution::wire::{Activate, Launch};
     let h = H::new("activate", |_, _| {});
-    let launch = |cwd: &str| Launch { argv: vec!["claude".into()], env: Default::default(), unset: vec![], cwd: cwd.into(), then_deliver: None, token: false };
+    let launch =
+        |cwd: &str| Launch { argv: vec!["claude".into()], env: Default::default(), unset: vec![], cwd: cwd.into(), then_deliver: None, token: false, disable_codex_mcp: false };
     let activate = |a: AttemptRef, binding, cwd: &str| {
         Command::Activate(Activate {
             attempt: a,

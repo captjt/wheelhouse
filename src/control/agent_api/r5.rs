@@ -47,6 +47,9 @@ fn r5_sa_agent_route_parser_rejects_traversal_and_rebuilds_known_routes() {
         ("GET", "/agent/v1/messages/42", None, Some("/agent/v1/messages/42")),
         ("POST", "/agent/v1/memory/forget", None, Some("/agent/v1/memory/forget")),
         ("POST", "/agent/v1/memory/context", None, Some("/agent/v1/memory/context")),
+        ("GET", "/agent/v1/checks", None, Some("/agent/v1/checks")),
+        ("GET", "/agent/v1/checks", Some("repo=acme/api"), Some("/agent/v1/checks?repo=acme/api")),
+        ("GET", "/agent/v1/checks", Some("repo=../bad"), None),
     ] {
         let segs = parse_agent_segments(path).unwrap();
         assert_eq!(forward_agent_target(method, &segs, q).as_deref(), want, "{method} {path} ?{q:?}");
@@ -508,7 +511,7 @@ async fn r5_n4_launch_of_checks_process_name_when_mirror_pid_is_none() {
         generation: 1,
         intent_revision: 1,
         ttl_ms: 60_000,
-        launch: Launch { argv: vec!["/bin/true".into()], env: Default::default(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: true },
+        launch: Launch { argv: vec!["/bin/true".into()], env: Default::default(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: true, disable_codex_mcp: false },
         results: vec![],
         docket: None,
         lineage_generation: None,

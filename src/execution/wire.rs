@@ -464,6 +464,11 @@ pub struct Launch {
     pub then_deliver: Option<Delivery>, // a prompt pasted once Ready (M2 onward; Review and Build from M4)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub token: bool, // claim a run token before exec
+    /// Append the worker's own Codex MCP-disabling flags (`codex_mcp_off`)
+    /// at activation time so the control plane never reads its own
+    /// `~/.codex/config.toml` for a remote worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_codex_mcp: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -889,7 +894,7 @@ mod tests {
         .unwrap();
         assert!(!r.snapshot_wanted);
         assert!(!serde_json::to_string(&r).unwrap().contains("snapshot_wanted"));
-        let l = Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/x".into(), then_deliver: None, token: false };
+        let l = Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/x".into(), then_deliver: None, token: false, disable_codex_mcp: false };
         assert_eq!(serde_json::to_string(&l).unwrap(), r#"{"argv":["claude"],"cwd":"/x"}"#);
     }
 

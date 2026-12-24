@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::review::config::AgentCfg;
+use crate::review::config::{AgentCfg, GuideSource};
 use crate::review::lua;
 
 #[derive(Clone, Debug)]
@@ -66,7 +66,7 @@ impl Repo {
 /// A check the hub runs in a worktree, at a commit (`checks` in a repo's
 /// table): `test = "cargo test"`, or `lint = { run = "…", required = false,
 /// timeout = 600 }`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CheckSpec {
     pub name: String,
     pub run: String,
@@ -368,13 +368,16 @@ impl Config {
     }
 
     /// A guide for the briefs: inline text, a file to read, or nothing.
-    pub fn guide(&self, slot: &str) -> Option<String> {
+    /// Resolve `guides.<slot>` into either a local file path on the control
+    /// plane or inline text so v2 dispatch can upload local files as input blobs
+    /// instead of leaking Studio paths into remote briefs.
+    pub fn guide_source(&self, slot: &str) -> Option<GuideSource> {
         let v = self.raw["guides"][slot].as_str()?;
         let p = crate::paths::expand(v);
         if p.is_absolute() && !v.contains('\n') && p.exists() {
-            return Some(format!("Read `{}` and follow it.", p.display()));
+            return Some(GuideSource::File(p));
         }
-        Some(v.to_string())
+        Some(GuideSource::Inline(v.to_string()))
     }
 }
 

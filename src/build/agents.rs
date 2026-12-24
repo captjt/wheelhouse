@@ -32,7 +32,11 @@ pub const DISPATCH_UNSET: [&str; 12] = [
 /// in by the worker at activation time.
 pub fn dispatched_launch(cfg: &Config, agent: &str, extra_args: &[String], effort: Option<&str>, title: &str) -> WireLaunch {
     let a = cfg.agent(agent);
-    let program = a.program.as_deref().map(|p| crate::paths::expand(p).display().to_string()).unwrap_or_else(|| agent.to_string());
+    // Keep bare program names (e.g. `claude-beta`), never Studio-expanded local paths.
+    let program = match a.program.as_deref() {
+        Some(p) if !p.is_empty() && !p.contains('/') && !p.starts_with('~') => p.to_string(),
+        _ => agent.to_string(),
+    };
     let mut args: Vec<String> = match (&a.args, agent) {
         (Some(x), _) => x.clone(),
         (None, "claude") => vec!["--permission-mode".into(), "auto".into()],
@@ -84,10 +88,8 @@ pub fn dispatched_launch(cfg: &Config, agent: &str, extra_args: &[String], effor
         argv.extend(["--name".into(), title.to_string()]);
     } else {
         argv.extend(args);
-        if !cfg.mcp {
-            argv.extend(agentcli::codex_mcp_off(&argv[0]));
-        }
     }
+    let disable_codex_mcp = !matches!(agent, "claude" | "agy" | "pi") && !cfg.mcp;
 
     let never = "wheelhouse-agents-never-push:///";
     let instead = format!("url.{never}.pushInsteadOf");
@@ -104,7 +106,7 @@ pub fn dispatched_launch(cfg: &Config, agent: &str, extra_args: &[String], effor
         env.insert(format!("GIT_CONFIG_VALUE_{i}"), (*v).to_string());
     }
 
-    WireLaunch { argv, env, unset: DISPATCH_UNSET.iter().map(|s| s.to_string()).collect(), cwd: String::new(), then_deliver: None, token: false }
+    WireLaunch { argv, env, unset: DISPATCH_UNSET.iter().map(|s| s.to_string()).collect(), cwd: String::new(), then_deliver: None, token: false, disable_codex_mcp }
 }
 
 /// The pane's program: `env` with the wall up (Review's and Build's are one).
@@ -317,5 +319,46 @@ mod tests {
         assert!(!a.contains("--no-mcp"), "{a}");
         // Pi's MCP is a built-in extension, which --no-extensions would take.
         assert!(a.contains("--no-extensions --no-approve -e builtin:mcp -e "), "{a}");
+    }
+
+    #[test]
+    fn dispatched_launch_strips_studio_paths_and_defers_codex_mcp_to_worker() {
+        let rc = crate::review::config::from_value(
+            "/x".into(),
+            json!({
+                "repos": { "o/api": { "checkout": "/src/api" } },
+                "agents": {
+                    "claude": { "program": "/Users/studio/.local/bin/claude" },
+                    "codex": { "program": "~/bin/codex" },
+                    "pi": { "program": "pi-beta" },
+                },
+            }),
+        )
+        .unwrap();
+        let cfg = super::super::config::from_value(None, json!({}), Some(&rc)).unwrap();
+
+        let cl = dispatched_launch(&cfg, "claude", &[], None, "t");
+        assert_eq!(cl.argv[0], "claude", "Studio absolute path must not leak into Launch.argv[0]");
+        assert!(!cl.disable_codex_mcp);
+        assert!(!serde_json::to_string(&cl).unwrap().contains("disable_codex_mcp"), "false flag omitted for wire compat");
+
+        let pi = dispatched_launch(&cfg, "pi", &[], None, "t");
+        assert_eq!(pi.argv[0], "pi-beta", "bare command name is preserved");
+        assert!(!pi.disable_codex_mcp);
+
+        let mut cx = dispatched_launch(&cfg, "codex", &[], None, "t");
+        assert_eq!(cx.argv[0], "codex", "Studio tilde path must not leak into Launch.argv[0]");
+        assert!(cx.disable_codex_mcp, "codex with wall mcp=false defers MCP disable to worker");
+        assert!(serde_json::to_string(&cx).unwrap().contains("\"disable_codex_mcp\":true"));
+        assert!(!cx.argv.iter().any(|a| a.contains("mcp_servers")), "control plane must not bake Studio MCP flags into argv");
+
+        // Worker-side activation applies its own resolved codex_mcp_off flags and clears the bit.
+        crate::worker::local::apply_codex_mcp_off(&mut cx, vec!["--disable".into(), "plugins".into(), "-c".into(), "mcp_servers.local_srv.enabled=false".into()]);
+        assert!(!cx.disable_codex_mcp);
+        assert!(cx.argv.contains(&"mcp_servers.local_srv.enabled=false".to_string()));
+
+        // wall = { mcp = true } leaves disable_codex_mcp false.
+        let open = super::super::config::from_value(None, json!({ "wall": { "mcp": true } }), Some(&rc)).unwrap();
+        assert!(!dispatched_launch(&open, "codex", &[], None, "t").disable_codex_mcp);
     }
 }

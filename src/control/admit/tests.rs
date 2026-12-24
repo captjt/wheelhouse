@@ -96,6 +96,7 @@ pub(crate) fn submission(spec: RunSpec, request: &str) -> Submission {
         cwd: "/Users/you/git/api".into(),
         then_deliver: None,
         token: false,
+        disable_codex_mcp: false,
     };
     Submission {
         principal: "owner".into(),

@@ -3527,12 +3527,14 @@ pub fn worker_settings_with(wrapper: std::path::PathBuf, socket: std::path::Path
     let (register_deadline, rex) = worker_settings_from(set);
     let mut settings = crate::worker::Settings::new(wrapper, socket);
     settings.register_deadline = register_deadline;
+    let exec = execution_settings_from(set);
     // M3: its slots (0, the default, is no limit: the
-    // worker's `u32::MAX`), and the repos Build and Review configure here.
-    settings.slots = match execution_settings_from(set).slots {
+    // worker's `u32::MAX`), minimum free disk, and the repos Build and Review configure here.
+    settings.slots = match exec.slots {
         0 => u32::MAX,
         n => n,
     };
+    settings.workspace.min_disk_mb = exec.min_disk_mb;
     settings.repos = Some(crate::worker::link::configured_repos);
     (settings, rex)
 }
@@ -3567,11 +3569,13 @@ mod tests {
         assert_eq!(l.starting_stall, std::time::Duration::from_secs(360), "a wrapper inside its deadline is never quarantined");
         let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 5 } }));
         assert_eq!((l.starting_stall, l.unknown_stall), (std::time::Duration::from_secs(600), std::time::Duration::from_secs(1800)), "out of bounds: the defaults");
-        let (s, rex) = worker_settings_with(wrapper.clone(), socket.clone(), &json!({ "execution": { "register_deadline": 90, "rex": "cli" } }));
+        let (s, rex) = worker_settings_with(wrapper.clone(), socket.clone(), &json!({ "execution": { "register_deadline": 90, "rex": "cli", "min_disk": 4096 } }));
         let plain = crate::worker::Settings::new(wrapper.clone(), socket.clone());
-        assert_eq!((s.register_deadline, rex), (std::time::Duration::from_secs(90), crate::worker::rex::RexSetting::Cli));
+        assert_eq!((s.register_deadline, rex, s.workspace.min_disk_mb), (std::time::Duration::from_secs(90), crate::worker::rex::RexSetting::Cli, 4096));
         assert_eq!((s.activate_hold, s.gone_grace, s.tick, &s.wrapper, &s.socket), (plain.activate_hold, plain.gone_grace, plain.tick, &wrapper, &socket));
-        assert_eq!(worker_settings_with(wrapper, socket, &json!({})).0.register_deadline, std::time::Duration::from_secs(60));
+        let default_ws = worker_settings_with(wrapper, socket, &json!({})).0;
+        assert_eq!(default_ws.register_deadline, std::time::Duration::from_secs(60));
+        assert_eq!(default_ws.workspace.min_disk_mb, 2048);
         use crate::worker::rex::RexSetting;
         use std::time::Duration;
         // `auto` is the default since the Api backend's qualification on
