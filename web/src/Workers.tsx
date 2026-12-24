@@ -1,15 +1,19 @@
 import { useEffect, useReducer, useRef, useState } from "react";
 import {
   canEditGrant,
+  canEditWorkerConfig,
   canRotateWorker,
   diskWords,
   elsewhereWords,
+  getWorkerConfig,
   grantAskFrom,
   grantProblem,
   inviteProblem,
   inviteStep,
   inviteWords,
   linkSummary,
+  patchWorkerConfig,
+  probedAgents,
   ROLES,
   rotateCommand,
   runtimeSummary,
@@ -22,6 +26,11 @@ import {
   workerActionView,
   workerAttemptItems,
   workerCommandReady,
+  workerConfigKeySource,
+  workerConfigPatchProblem,
+  workerConfigSourceLabel,
+  workerConfigSourceTone,
+  workerConfigSyncStatus,
   workerDoneWords,
   type Elsewhere,
   type GrantAsk,
@@ -29,12 +38,27 @@ import {
   type InviteEvent,
   type InviteStep,
   type WorkerAction,
+  type WorkerConfigPatch,
+  type WorkerConfigSent,
   type WorkerSent,
 } from "./enroll";
 import type { Change } from "./follow";
 import { ago, useClock, useData, useHub } from "./live";
 import { fetchV1, runBook, since, usePools, useWorkers } from "./book";
-import { attemptShort, kindWords, newCommandId, runHref, seenNote, slotsWords, workerRunsOn, workerSeen, workerTone, type WorkerView } from "./runs";
+import {
+  attemptShort,
+  kindWords,
+  newCommandId,
+  runHref,
+  seenNote,
+  slotsWords,
+  workerRunsOn,
+  workerSeen,
+  workerTone,
+  type WorkerConfigKey,
+  type WorkerConfigView,
+  type WorkerView,
+} from "./runs";
 import { useToast } from "./ui";
 
 // The workers runs go to: full WorkerView (pools, labels, slots, backend, link, attempts),
@@ -317,7 +341,8 @@ function WorkerRow({
 }) {
   const live = w.attempts.length;
   const pools = w.pools ?? w.grant?.pools ?? [];
-  const backend = w.runtimes?.[0]?.backend;
+  const backend = w.config_report?.rex_backend ?? w.runtimes?.[0]?.backend;
+  const sync = workerConfigSyncStatus({ desired: w.config, report: w.config_report });
   return (
     <li className={`worker-row${open ? " open" : ""}`}>
       <button className="worker-line" onClick={onToggle} aria-expanded={open}>
@@ -325,6 +350,7 @@ function WorkerRow({
           <span className="worker-label">{w.label}</span>
           <span className={`run-chip run-${workerTone(w)}`}>{w.state}</span>
           {backend && <span className="run-chip run-idle where-kind-chip">{backend}</span>}
+          {!sync.synced && <span className="run-chip run-warn where-kind-chip">pending sync</span>}
           {pools.map((p) => (
             <span key={p} className="run-chip run-progress where-kind-chip">
               {p}
@@ -343,7 +369,7 @@ function WorkerRow({
   );
 }
 
-type DetailPanel = null | { kind: "action"; action: WorkerAction } | { kind: "grant" } | { kind: "rotate" };
+type DetailPanel = null | { kind: "action"; action: WorkerAction } | { kind: "grant" } | { kind: "config" } | { kind: "rotate" };
 
 /** Full WorkerView: pools, labels, slots, backend, link, attempts, plus grant, rotate, drain, undrain, revoke. */
 function WorkerDetail({
@@ -373,6 +399,8 @@ function WorkerDetail({
 
   const caps = w.capabilities;
   const runsOn = workerRunsOn(caps);
+  const agents = probedAgents(caps);
+  const missingHooks = agents.filter((a) => !a.hooks);
   const pools = w.pools ?? w.grant?.pools ?? [];
   const labels = w.grant?.labels ?? [];
   const projects = w.grant?.projects ?? [];
@@ -382,8 +410,11 @@ function WorkerDetail({
   const runtimes = w.runtimes ?? [];
   const attempts = workerAttemptItems(w);
   const disk = diskWords(w.capacity?.disk_free_mb ?? caps?.limits?.disk_free_mb);
+  const report = w.config_report ?? null;
+  const sync = workerConfigSyncStatus({ desired: w.config, report });
   const acts = workerActions(w);
   const canGrant = canEditGrant(w);
+  const canConfig = canEditWorkerConfig(w);
   const canRotate = canRotateWorker(w);
 
   const done = () => {
@@ -400,6 +431,12 @@ function WorkerDetail({
           Quarantined: {w.quarantine_reason}
         </div>
       )}
+      {missingHooks.length > 0 && (
+        <div className="callout callout-blocked run-said" role="status">
+          Missing Wheelhouse hooks for {missingHooks.map((a) => a.app).join(", ")} on {w.label}. Run{" "}
+          <span className="mono-s">wh hooks install</span> on {w.label} so live turn status and prompts report cleanly.
+        </div>
+      )}
       <dl className="run-facts">
         <dt>kind</dt>
         <dd>
@@ -407,6 +444,23 @@ function WorkerDetail({
           {w.grant?.trust ? ` · trust ${w.grant.trust}` : ""}
           {w.enrollment && w.kind !== "embedded" ? ` · enrollment ${w.enrollment}` : ""}
           {w.revision != null ? ` · rev ${w.revision}` : ""}
+        </dd>
+        {report?.version && (
+          <>
+            <dt>version</dt>
+            <dd className="mono-s">{report.version}</dd>
+          </>
+        )}
+        <dt>config</dt>
+        <dd>
+          <span className="worker-chips">
+            <span className={`run-chip run-${sync.tone}`}>{sync.label}</span>
+            {sync.detail && <span className="muted small">{sync.detail}</span>}
+            {report?.slots_ceiling != null && <span className="run-chip run-warn">local slots ceiling {report.slots_ceiling}</span>}
+            {report?.locked_keys && report.locked_keys.length > 0 && (
+              <span className="run-chip run-warn">locked: {report.locked_keys.join(", ")}</span>
+            )}
+          </span>
         </dd>
         <dt>slots</dt>
         <dd>
@@ -453,10 +507,36 @@ function WorkerDetail({
             <dd>{runsOn}</dd>
           </>
         )}
+        {agents.length > 0 && (
+          <>
+            <dt>agents</dt>
+            <dd>
+              <span className="worker-chips">
+                {agents.map((a) => (
+                  <span key={a.app} className={`worker-agent-chip${a.hooks ? "" : " missing-hooks"}`}>
+                    <span>{a.app}</span>
+                    {a.version && <span className="mono-s muted">{a.version}</span>}
+                    <span className={`run-chip run-${a.hooks ? "working" : "warn"} where-kind-chip`}>
+                      {a.hooks ? "hooks ok" : "hooks missing"}
+                    </span>
+                  </span>
+                ))}
+              </span>
+            </dd>
+          </>
+        )}
         {tools.length > 0 && (
           <>
             <dt>tools</dt>
-            <dd>{tools.join(", ")}</dd>
+            <dd>
+              <span className="worker-chips">
+                {tools.map((t) => (
+                  <span key={t} className="run-chip run-idle">
+                    {t}
+                  </span>
+                ))}
+              </span>
+            </dd>
           </>
         )}
         {repos.length > 0 && (
@@ -465,10 +545,20 @@ function WorkerDetail({
             <dd>{repos.join(", ")}</dd>
           </>
         )}
-        {runtimes.length > 0 && (
+        {(report?.rex_backend || runtimes.length > 0) && (
           <>
-            <dt>backend</dt>
-            <dd>{runtimes.map(runtimeSummary).join("; ")}</dd>
+            <dt>rex</dt>
+            <dd>
+              {report?.rex_backend ? (
+                <>
+                  <span>{report.rex_backend}</span>
+                  {report.rex_reason && <span className="muted"> ({report.rex_reason})</span>}
+                  {runtimes.length > 0 && <span className="muted"> · {runtimes.map(runtimeSummary).join("; ")}</span>}
+                </>
+              ) : (
+                runtimes.map(runtimeSummary).join("; ")
+              )}
+            </dd>
           </>
         )}
         {w.link && (
@@ -510,13 +600,28 @@ function WorkerDetail({
 
       {panel?.kind === "action" ? (
         <WorkerCommandForm key={panel.action} w={w} action={panel.action} onBack={() => setPanel(null)} onDone={done} />
+      ) : panel?.kind === "config" ? (
+        <WorkerConfigPanel
+          w={w}
+          onBack={() => setPanel(null)}
+          onChanged={() => {
+            reload();
+            void runBook.pullChanges().catch(() => {});
+            onChanged();
+          }}
+        />
       ) : panel?.kind === "grant" ? (
         <WorkerGrantForm w={w} hostPools={hostPools} onBack={() => setPanel(null)} onDone={done} />
       ) : panel?.kind === "rotate" ? (
         <WorkerRotateFlow w={w} onBack={() => setPanel(null)} onDone={done} />
       ) : (
-        (canGrant || canRotate || acts.length > 0) && (
+        (canConfig || canGrant || canRotate || acts.length > 0) && (
           <div className="run-actions">
+            {canConfig && (
+              <button className="btn btn-small" onClick={() => setPanel({ kind: "config" })}>
+                Configure
+              </button>
+            )}
             {canGrant && (
               <button className="btn btn-small" onClick={() => setPanel({ kind: "grant" })}>
                 Edit grant
@@ -535,6 +640,524 @@ function WorkerDetail({
           </div>
         )
       )}
+    </div>
+  );
+}
+
+// ---- centralized per-worker configuration (`GET`/`PATCH /api/v1/workers/{id}/config`) ----
+
+type CheckoutRow = { repo: string; path: string };
+
+type ConfigDraft = {
+  slots: string;
+  min_disk_mb: string;
+  register_deadline_s: string;
+  rex: string;
+  power_keep_awake: boolean;
+  power_on_battery: boolean;
+  checkouts: CheckoutRow[];
+  allowed_folders: string[];
+  path_dirs: string[];
+};
+
+function draftFromConfigView(view: WorkerConfigView): ConfigDraft {
+  const eff = view.effective;
+  const desCheckouts = view.desired.checkouts ?? {};
+  const checkouts = Object.entries(desCheckouts)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([repo, path]) => ({ repo, path }));
+  return {
+    slots: String(eff.slots ?? 0),
+    min_disk_mb: String(eff.min_disk_mb ?? 2048),
+    register_deadline_s: String(eff.register_deadline_s ?? 60),
+    rex: eff.rex ?? "auto",
+    power_keep_awake: eff.power_keep_awake ?? true,
+    power_on_battery: eff.power_on_battery ?? false,
+    checkouts,
+    allowed_folders: [...(eff.allowed_folders ?? [])],
+    path_dirs: [...(eff.path_dirs ?? [])],
+  };
+}
+
+function buildConfigPatch(view: WorkerConfigView, draft: ConfigDraft): { patch: WorkerConfigPatch; problem: string | null } {
+  const base = draftFromConfigView(view);
+  const locked = new Set(view.locked_keys);
+  const patch: WorkerConfigPatch = {};
+
+  const parseIntField = (raw: string, label: string): { n?: number; err?: string } => {
+    const t = raw.trim();
+    if (!t || !/^\d+$/.test(t)) return { err: `${label} must be a whole number.` };
+    return { n: Number(t) };
+  };
+
+  if (!locked.has("slots") && draft.slots.trim() !== base.slots) {
+    const r = parseIntField(draft.slots, "Slots");
+    if (r.err) return { patch, problem: r.err };
+    patch.slots = r.n;
+  }
+  if (!locked.has("min_disk_mb") && draft.min_disk_mb.trim() !== base.min_disk_mb) {
+    const r = parseIntField(draft.min_disk_mb, "Min free disk");
+    if (r.err) return { patch, problem: r.err };
+    patch.min_disk_mb = r.n;
+  }
+  if (!locked.has("register_deadline_s") && draft.register_deadline_s.trim() !== base.register_deadline_s) {
+    const r = parseIntField(draft.register_deadline_s, "Register deadline");
+    if (r.err) return { patch, problem: r.err };
+    patch.register_deadline_s = r.n;
+  }
+  if (!locked.has("rex") && draft.rex !== base.rex) {
+    patch.rex = draft.rex;
+  }
+  if (!locked.has("power_keep_awake") && draft.power_keep_awake !== base.power_keep_awake) {
+    patch.power_keep_awake = draft.power_keep_awake;
+  }
+  if (!locked.has("power_on_battery") && draft.power_on_battery !== base.power_on_battery) {
+    patch.power_on_battery = draft.power_on_battery;
+  }
+  if (!locked.has("checkouts")) {
+    const cleanRows = draft.checkouts
+      .map((r) => ({ repo: r.repo.trim().toLowerCase(), path: r.path.trim() }))
+      .filter((r) => r.repo || r.path);
+    const baseClean = base.checkouts.map((r) => ({ repo: r.repo.trim().toLowerCase(), path: r.path.trim() }));
+    if (JSON.stringify(cleanRows) !== JSON.stringify(baseClean)) {
+      if (cleanRows.length === 0) {
+        patch.checkouts = null;
+      } else {
+        const map: Record<string, string> = {};
+        for (const r of cleanRows) map[r.repo] = r.path;
+        patch.checkouts = map;
+      }
+    }
+  }
+  if (!locked.has("allowed_folders")) {
+    const clean = draft.allowed_folders.map((s) => s.trim()).filter(Boolean);
+    const baseClean = base.allowed_folders.map((s) => s.trim()).filter(Boolean);
+    if (JSON.stringify(clean) !== JSON.stringify(baseClean)) {
+      patch.allowed_folders = clean;
+    }
+  }
+  if (!locked.has("path_dirs")) {
+    const clean = draft.path_dirs.map((s) => s.trim()).filter(Boolean);
+    const baseClean = base.path_dirs.map((s) => s.trim()).filter(Boolean);
+    if (JSON.stringify(clean) !== JSON.stringify(baseClean)) {
+      patch.path_dirs = clean;
+    }
+  }
+
+  return { patch, problem: workerConfigPatchProblem(patch) };
+}
+
+function WorkerConfigPanel({ w, onBack, onChanged }: { w: WorkerView; onBack: () => void; onChanged: () => void }) {
+  const toast = useToast();
+  const [view, setView] = useState<WorkerConfigView | null>(null);
+  const [draft, setDraft] = useState<ConfigDraft | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [said, setSaid] = useState<Exclude<WorkerConfigSent, { kind: "done" }> | null>(null);
+  const idRef = useRef<{ key: string; id: string } | null>(null);
+
+  const load = async (resetDraft: boolean) => {
+    setLoading((prev) => prev || !view);
+    const res = await getWorkerConfig(fetchV1, w.worker);
+    setLoading(false);
+    if (res.ok) {
+      setView(res.view);
+      setLoadErr(null);
+      if (resetDraft) setDraft(draftFromConfigView(res.view));
+    } else {
+      setLoadErr(res.message);
+    }
+  };
+
+  useEffect(() => {
+    void load(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [w.worker]);
+
+  // Keep sync status live when the worker reports applying a pushed revision.
+  const appliedRev = w.config_report?.applied_revision;
+  const desiredRev = w.config?.revision;
+  useEffect(() => {
+    if (!view || busy) return;
+    if (appliedRev != null && view.report?.applied_revision !== appliedRev) {
+      void load(false);
+    } else if (desiredRev != null && view.revision !== desiredRev) {
+      void load(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [appliedRev, desiredRev]);
+
+  if (loading && !view) {
+    return (
+      <div className="worker-cfg">
+        <p className="muted small">Reading configuration for {w.label}…</p>
+      </div>
+    );
+  }
+  if (loadErr && !view) {
+    return (
+      <div className="worker-cfg">
+        <div className="set-err">{loadErr}</div>
+        <div className="run-form-foot">
+          <button className="btn btn-small" onClick={onBack}>
+            Back
+          </button>
+          <button className="btn btn-small" onClick={() => void load(true)}>
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (!view || !draft) return null;
+
+  const sync = workerConfigSyncStatus({ desired: view.desired, report: view.report });
+  const { patch, problem } = buildConfigPatch(view, draft);
+  const dirtyKeys = Object.keys(patch) as WorkerConfigKey[];
+  const dirty = dirtyKeys.length > 0;
+  const localCheckouts = Object.entries(view.report?.local?.checkouts ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const ceiling = view.report?.slots_ceiling;
+
+  const sendPatch = async (sendBody: WorkerConfigPatch, toastWords: string) => {
+    if (busy) return;
+    const key = JSON.stringify([view.worker, view.revision, sendBody]);
+    if (idRef.current?.key !== key) idRef.current = { key, id: newCommandId() };
+    setBusy(true);
+    setSaid(null);
+    const out = await patchWorkerConfig(fetchV1, view.worker, view.revision, sendBody, idRef.current.id);
+    setBusy(false);
+    if (out.kind === "done") {
+      setView(out.view);
+      setDraft(draftFromConfigView(out.view));
+      toast(toastWords);
+      onChanged();
+      return;
+    }
+    if (out.kind === "stale" && out.view) {
+      setView(out.view);
+      setDraft(draftFromConfigView(out.view));
+    }
+    setSaid(out);
+  };
+
+  const resetKey = (key: WorkerConfigKey, label: string) =>
+    void sendPatch({ [key]: null }, `Reset ${label} on ${view.label} to worker local.`);
+
+  const saveAll = () => {
+    if (!dirty || problem || busy) return;
+    void sendPatch(patch, `Updated configuration for ${view.label} (rev ${view.revision + 1}).`);
+  };
+
+  const renderHead = (key: WorkerConfigKey, title: string, hint?: string) => {
+    const src = workerConfigKeySource(view, key);
+    return (
+      <div className="worker-cfg-item-head">
+        <span className="worker-cfg-title">{title}</span>
+        <span className={`run-chip run-${workerConfigSourceTone(src)} where-kind-chip`}>{workerConfigSourceLabel(src)}</span>
+        {hint && <span className="worker-cfg-meta">{hint}</span>}
+        {src === "control_plane" && (
+          <button
+            type="button"
+            className="btn btn-small worker-cfg-reset"
+            disabled={busy}
+            onClick={() => resetKey(key, title.toLowerCase())}
+          >
+            Reset to worker local
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const isLocked = (key: WorkerConfigKey) => view.locked_keys.includes(key);
+
+  return (
+    <div className="worker-cfg" role="group" aria-label={`Configuration for ${view.label}`}>
+      <div className="worker-cfg-head">
+        <strong>Configuration for {view.label}</strong>
+        <span className={`run-chip run-${sync.tone}`}>{sync.label}</span>
+        {sync.detail && <span className="muted small">{sync.detail}</span>}
+        <span className="spacer" />
+        <span className="mono-s muted">rev {view.revision}</span>
+      </div>
+      <p className="muted small" style={{ margin: 0 }}>
+        Control-plane changes apply live without restarting {view.label}. Locked keys stay pinned to the worker's local{" "}
+        <span className="mono-s">worker.json</span>.
+      </p>
+
+      {ceiling != null && (
+        <div className="callout callout-blocked" role="status" style={{ margin: 0 }}>
+          This worker enforces a local <span className="mono-s">slots_ceiling = {ceiling}</span>. Effective slots will never exceed {ceiling}.
+        </div>
+      )}
+
+      {said && (
+        <div className={said.kind === "stale" ? "callout callout-blocked run-said" : "set-err run-said"} role={said.kind === "stale" ? "status" : "alert"}>
+          {said.message}
+        </div>
+      )}
+
+      <div className="worker-cfg-list">
+        {/* Slots */}
+        <div className="worker-cfg-item">
+          {renderHead("slots", "Slots", "0 = unlimited")}
+          <div className="worker-cfg-inline">
+            <input
+              className="set-input run-input worker-cfg-num"
+              inputMode="numeric"
+              disabled={busy || isLocked("slots")}
+              value={draft.slots}
+              onChange={(e) => setDraft({ ...draft, slots: e.target.value })}
+            />
+            {ceiling != null && view.desired.slots != null && (view.desired.slots === 0 || view.desired.slots > ceiling) && (
+              <span className="worker-cfg-meta">
+                desired {view.desired.slots === 0 ? "unlimited" : view.desired.slots}, clamped to {view.effective.slots}
+              </span>
+            )}
+            {isLocked("slots") && <span className="worker-cfg-meta">Pinned locally in worker.json</span>}
+          </div>
+        </div>
+
+        {/* Min free disk */}
+        <div className="worker-cfg-item">
+          {renderHead("min_disk_mb", "Min free disk (MB)", "default 2048 MB")}
+          <div className="worker-cfg-inline">
+            <input
+              className="set-input run-input worker-cfg-num"
+              inputMode="numeric"
+              disabled={busy || isLocked("min_disk_mb")}
+              value={draft.min_disk_mb}
+              onChange={(e) => setDraft({ ...draft, min_disk_mb: e.target.value })}
+            />
+            {isLocked("min_disk_mb") && <span className="worker-cfg-meta">Pinned locally in worker.json</span>}
+          </div>
+        </div>
+
+        {/* Register deadline */}
+        <div className="worker-cfg-item">
+          {renderHead("register_deadline_s", "Register deadline (s)", "10–600 s, default 60 s")}
+          <div className="worker-cfg-inline">
+            <input
+              className="set-input run-input worker-cfg-num"
+              inputMode="numeric"
+              disabled={busy || isLocked("register_deadline_s")}
+              value={draft.register_deadline_s}
+              onChange={(e) => setDraft({ ...draft, register_deadline_s: e.target.value })}
+            />
+            {isLocked("register_deadline_s") && <span className="worker-cfg-meta">Pinned locally in worker.json</span>}
+          </div>
+        </div>
+
+        {/* Rex backend */}
+        <div className="worker-cfg-item">
+          {renderHead(
+            "rex",
+            "Rex backend",
+            view.report?.rex_backend ? `active: ${view.report.rex_backend}${view.report.rex_reason ? ` (${view.report.rex_reason})` : ""}` : undefined,
+          )}
+          <div className="worker-cfg-inline">
+            <select
+              className="set-input run-input worker-cfg-num"
+              disabled={busy || isLocked("rex")}
+              value={draft.rex}
+              onChange={(e) => setDraft({ ...draft, rex: e.target.value })}
+            >
+              <option value="auto">auto</option>
+              <option value="api">api</option>
+              <option value="cli">cli</option>
+            </select>
+            {isLocked("rex") && <span className="worker-cfg-meta">Pinned locally in worker.json</span>}
+          </div>
+        </div>
+
+        {/* Keep awake */}
+        <div className="worker-cfg-item">
+          {renderHead("power_keep_awake", "Keep Mac awake while running", "default on")}
+          <label className="run-check" style={{ margin: 0 }}>
+            <input
+              type="checkbox"
+              disabled={busy || isLocked("power_keep_awake")}
+              checked={draft.power_keep_awake}
+              onChange={(e) => setDraft({ ...draft, power_keep_awake: e.target.checked })}
+            />
+            <span className="small">{draft.power_keep_awake ? "Enabled" : "Disabled"}</span>
+          </label>
+        </div>
+
+        {/* Keep awake on battery */}
+        <div className="worker-cfg-item">
+          {renderHead("power_on_battery", "Keep awake on battery", "default off")}
+          <label className="run-check" style={{ margin: 0 }}>
+            <input
+              type="checkbox"
+              disabled={busy || isLocked("power_on_battery")}
+              checked={draft.power_on_battery}
+              onChange={(e) => setDraft({ ...draft, power_on_battery: e.target.checked })}
+            />
+            <span className="small">{draft.power_on_battery ? "Enabled" : "Disabled"}</span>
+          </label>
+        </div>
+
+        {/* Local repo checkouts */}
+        <div className="worker-cfg-item">
+          {renderHead("checkouts", "Local repo checkouts", "owner/name -> local path on worker")}
+          {localCheckouts.length > 0 && (
+            <div className="worker-cfg-meta">
+              Worker local checkouts:{" "}
+              {localCheckouts.map(([repo, p], i) => (
+                <span key={repo} className="mono-s">
+                  {i > 0 ? ", " : ""}
+                  {repo}={p}
+                </span>
+              ))}
+            </div>
+          )}
+          {draft.checkouts.map((row, idx) => (
+            <div key={idx} className="worker-cfg-kv-row">
+              <input
+                className="set-input run-input worker-cfg-kv-key mono-s"
+                placeholder="owner/name"
+                disabled={busy || isLocked("checkouts")}
+                value={row.repo}
+                onChange={(e) => {
+                  const next = [...draft.checkouts];
+                  next[idx] = { ...row, repo: e.target.value };
+                  setDraft({ ...draft, checkouts: next });
+                }}
+              />
+              <input
+                className="set-input run-input worker-cfg-kv-val mono-s"
+                placeholder="/Users/jordan/git/owner/name"
+                disabled={busy || isLocked("checkouts")}
+                value={row.path}
+                onChange={(e) => {
+                  const next = [...draft.checkouts];
+                  next[idx] = { ...row, path: e.target.value };
+                  setDraft({ ...draft, checkouts: next });
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-small"
+                disabled={busy || isLocked("checkouts")}
+                onClick={() => setDraft({ ...draft, checkouts: draft.checkouts.filter((_, i) => i !== idx) })}
+              >
+                Remove
+              </button>
+            </div>
+          ))}
+          {!isLocked("checkouts") && (
+            <div>
+              <button
+                type="button"
+                className="btn btn-small"
+                disabled={busy}
+                onClick={() => setDraft({ ...draft, checkouts: [...draft.checkouts, { repo: "", path: "" }] })}
+              >
+                + Add checkout override
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Allowed folders */}
+        <div className="worker-cfg-item">
+          {renderHead("allowed_folders", "Allowed folders", "empty = any owner folder")}
+          {draft.allowed_folders.map((folder, idx) => (
+            <div key={idx} className="worker-cfg-kv-row">
+              <input
+                className="set-input run-input worker-cfg-kv-val mono-s"
+                placeholder="/Users/jordan/git"
+                disabled={busy || isLocked("allowed_folders")}
+                value={folder}
+                onChange={(e) => {
+                  const next = [...draft.allowed_folders];
+                  next[idx] = e.target.value;
+                  setDraft({ ...draft, allowed_folders: next });
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-small"
+                disabled={busy || isLocked("allowed_folders")}
+                onClick={() => setDraft({ ...draft, allowed_folders: draft.allowed_folders.filter((_, i) => i !== idx) })}
+              >
+                Remove
+              </button>
+            </div>
+          ))}
+          {!isLocked("allowed_folders") && (
+            <div>
+              <button
+                type="button"
+                className="btn btn-small"
+                disabled={busy}
+                onClick={() => setDraft({ ...draft, allowed_folders: [...draft.allowed_folders, ""] })}
+              >
+                + Add allowed folder
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Extra PATH dirs */}
+        <div className="worker-cfg-item">
+          {renderHead("path_dirs", "Extra PATH dirs", "prepended to worker agent PATH")}
+          {draft.path_dirs.map((dir, idx) => (
+            <div key={idx} className="worker-cfg-kv-row">
+              <input
+                className="set-input run-input worker-cfg-kv-val mono-s"
+                placeholder="/opt/homebrew/bin"
+                disabled={busy || isLocked("path_dirs")}
+                value={dir}
+                onChange={(e) => {
+                  const next = [...draft.path_dirs];
+                  next[idx] = e.target.value;
+                  setDraft({ ...draft, path_dirs: next });
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-small"
+                disabled={busy || isLocked("path_dirs")}
+                onClick={() => setDraft({ ...draft, path_dirs: draft.path_dirs.filter((_, i) => i !== idx) })}
+              >
+                Remove
+              </button>
+            </div>
+          ))}
+          {!isLocked("path_dirs") && (
+            <div>
+              <button
+                type="button"
+                className="btn btn-small"
+                disabled={busy}
+                onClick={() => setDraft({ ...draft, path_dirs: [...draft.path_dirs, ""] })}
+              >
+                + Add PATH dir
+              </button>
+            </div>
+          )}
+          {isLocked("path_dirs") && <span className="worker-cfg-meta">Locked locally in worker.json — remote updates are ignored.</span>}
+        </div>
+      </div>
+
+      {problem && <p className="muted small run-why-not">{problem}</p>}
+
+      <div className="run-form-foot">
+        <button className="btn btn-small" disabled={busy} onClick={onBack}>
+          Close
+        </button>
+        {dirty && (
+          <button className="btn btn-small" disabled={busy} onClick={() => setDraft(draftFromConfigView(view))}>
+            Discard
+          </button>
+        )}
+        <button className="btn btn-small btn-primary" disabled={!dirty || !!problem || busy} onClick={saveAll}>
+          {busy ? "Saving…" : "Save changes"}
+        </button>
+      </div>
     </div>
   );
 }

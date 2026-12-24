@@ -5,13 +5,20 @@
 import { duration } from "./evidence.ts";
 import {
   errorOf,
+  type AgentCap,
   type AttemptBrief,
   type AttemptState,
+  type Capabilities,
   type Fetcher,
   type Got,
   type LinkView,
   type ProviderView,
   type RuntimeView,
+  type Tone,
+  type WorkerConfig,
+  type WorkerConfigKey,
+  type WorkerConfigReport,
+  type WorkerConfigView,
   type WorkerView,
 } from "./runs.ts";
 
@@ -785,4 +792,211 @@ export function providerSandboxes(
   return workers
     .filter((w) => w.kind === "sandbox" && w.state !== "revoked" && w.label.startsWith(prefix))
     .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
+}
+
+// ---- centralized per-worker config (`GET`/`PATCH /api/v1/workers/{worker}/config`) ----
+
+export const workerConfigPath = (id: string) => `${workerPath(id)}/config`;
+
+/** Provenance of one effective worker config key. */
+export type WorkerConfigSource = "locked" | "control_plane" | "worker_local" | "default";
+
+export function workerConfigSourceLabel(src: WorkerConfigSource): string {
+  switch (src) {
+    case "locked":
+      return "Locked by worker";
+    case "control_plane":
+      return "Control plane";
+    case "worker_local":
+      return "Worker local";
+    case "default":
+      return "Default";
+  }
+}
+
+export function workerConfigSourceTone(src: WorkerConfigSource): Tone {
+  switch (src) {
+    case "locked":
+      return "warn";
+    case "control_plane":
+      return "progress";
+    case "worker_local":
+      return "working";
+    case "default":
+      return "idle";
+  }
+}
+
+/** Whether a worker can take config updates (any non-revoked worker). */
+export function canEditWorkerConfig(w: Pick<WorkerView, "state">): boolean {
+  return w.state !== "revoked";
+}
+
+/** Resolve which layer owns a key in `WorkerConfigView`: locked > control_plane > worker_local > default. */
+export function workerConfigKeySource(
+  view: Pick<WorkerConfigView, "desired" | "report" | "locked_keys">,
+  key: WorkerConfigKey,
+): WorkerConfigSource {
+  if (view.locked_keys.includes(key)) return "locked";
+  const desiredVal = view.desired[key];
+  const localVal = view.report?.local?.[key];
+  if (key === "checkouts") {
+    if (desiredVal && typeof desiredVal === "object" && Object.keys(desiredVal as Record<string, string>).length > 0) {
+      return "control_plane";
+    }
+    if (localVal && typeof localVal === "object" && Object.keys(localVal as Record<string, string>).length > 0) {
+      return "worker_local";
+    }
+    return "default";
+  }
+  if (desiredVal !== undefined && desiredVal !== null) return "control_plane";
+  if (localVal !== undefined && localVal !== null) return "worker_local";
+  return "default";
+}
+
+/** Sync badge summary comparing control-plane desired revision to the worker's last applied revision. */
+export function workerConfigSyncStatus(input: {
+  desired?: Pick<WorkerConfig, "revision"> | null;
+  report?: Pick<WorkerConfigReport, "applied_revision"> | null;
+}): { synced: boolean; tone: Tone; label: string; detail?: string } {
+  const desiredRev = input.desired?.revision ?? 0;
+  if (!input.report) {
+    return desiredRev > 0
+      ? { synced: false, tone: "warn", label: "Pending sync…", detail: `desired rev ${desiredRev}, awaiting worker report` }
+      : { synced: true, tone: "idle", label: "Not reported yet" };
+  }
+  const applied = input.report.applied_revision;
+  if (applied >= desiredRev) {
+    return { synced: true, tone: "working", label: `Applied rev ${applied}` };
+  }
+  return {
+    synced: false,
+    tone: "warn",
+    label: "Pending sync…",
+    detail: `applied rev ${applied} · desired rev ${desiredRev}`,
+  };
+}
+
+/** Exact `owner/name` repo slug (no wildcard `*`), matching Rust `valid_repo`. */
+export function checkoutKeyOk(repo: string): boolean {
+  const s = repo.trim();
+  const i = s.indexOf("/");
+  if (i <= 0 || i !== s.lastIndexOf("/") || i === s.length - 1) return false;
+  const owner = s.slice(0, i);
+  const name = s.slice(i + 1);
+  const part = (x: string) => x !== "." && x !== ".." && /^[A-Za-z0-9._-]{1,100}$/.test(x);
+  return part(owner) && part(name);
+}
+
+/** Partial patch object accepted by `PATCH /api/v1/workers/{worker}/config` (`null` clears an override). */
+export type WorkerConfigPatch = Partial<Record<WorkerConfigKey, unknown>>;
+
+/** Client-side validation matching Rust `WorkerConfig::validate`. Returns a human message or null. */
+export function workerConfigPatchProblem(patch: WorkerConfigPatch): string | null {
+  if ("slots" in patch && patch.slots !== null && patch.slots !== undefined) {
+    const n = Number(patch.slots);
+    if (!Number.isInteger(n) || n < 0 || n > 10_000) {
+      return "Slots must be a whole number between 0 (unlimited) and 10,000.";
+    }
+  }
+  if ("min_disk_mb" in patch && patch.min_disk_mb !== null && patch.min_disk_mb !== undefined) {
+    const n = Number(patch.min_disk_mb);
+    if (!Number.isInteger(n) || n < 0 || n > 1_048_576) {
+      return "Min free disk must be a whole number between 0 and 1,048,576 MB.";
+    }
+  }
+  if ("register_deadline_s" in patch && patch.register_deadline_s !== null && patch.register_deadline_s !== undefined) {
+    const n = Number(patch.register_deadline_s);
+    if (!Number.isInteger(n) || n < 10 || n > 600) {
+      return "Register deadline must be a whole number between 10 and 600 seconds.";
+    }
+  }
+  if ("rex" in patch && patch.rex !== null && patch.rex !== undefined) {
+    const v = String(patch.rex).trim().toLowerCase();
+    if (v !== "auto" && v !== "api" && v !== "cli") {
+      return "Rex backend must be auto, api, or cli.";
+    }
+  }
+  if ("checkouts" in patch && patch.checkouts !== null && patch.checkouts !== undefined) {
+    if (typeof patch.checkouts !== "object" || Array.isArray(patch.checkouts)) {
+      return "Checkouts must map owner/name to a local path.";
+    }
+    for (const [repo, p] of Object.entries(patch.checkouts as Record<string, unknown>)) {
+      if (p === null) continue;
+      if (!checkoutKeyOk(repo)) {
+        return `"${repo}" isn't a valid owner/name repo slug.`;
+      }
+      if (typeof p !== "string" || !p.trim()) {
+        return `Checkout path for "${repo}" cannot be empty.`;
+      }
+    }
+  }
+  if ("allowed_folders" in patch && patch.allowed_folders !== null && patch.allowed_folders !== undefined) {
+    if (!Array.isArray(patch.allowed_folders)) return "Allowed folders must be a list of paths.";
+    for (const p of patch.allowed_folders) {
+      if (typeof p !== "string" || !p.trim()) return "Allowed folder paths cannot be empty.";
+    }
+  }
+  if ("path_dirs" in patch && patch.path_dirs !== null && patch.path_dirs !== undefined) {
+    if (!Array.isArray(patch.path_dirs)) return "Extra PATH dirs must be a list of paths.";
+    for (const p of patch.path_dirs) {
+      if (typeof p !== "string" || !p.trim()) return "PATH directory entries cannot be empty.";
+    }
+  }
+  return null;
+}
+
+export type WorkerConfigGot = { ok: true; view: WorkerConfigView } | { ok: false; message: string };
+
+/** Read `GET /api/v1/workers/{worker}/config`. */
+export async function getWorkerConfig(f: Fetcher, id: string): Promise<WorkerConfigGot> {
+  let g: Got;
+  try {
+    g = await f(workerConfigPath(id));
+  } catch (e) {
+    return { ok: false, message: (e as Error).message || "The hub didn't answer." };
+  }
+  if (g.status === 200 && g.body && typeof g.body === "object" && "desired" in g.body) {
+    return { ok: true, view: g.body as WorkerConfigView };
+  }
+  return { ok: false, message: errorOf(g).message };
+}
+
+export type WorkerConfigSent =
+  | { kind: "done"; view: WorkerConfigView }
+  | { kind: "stale"; message: string; view: WorkerConfigView | null }
+  | { kind: "refused"; code: string; message: string }
+  | { kind: "unknown"; message: string };
+
+/** Send `PATCH /api/v1/workers/{worker}/config` with CAS `expected_revision` and optional `command_id`; re-reads on `stale_revision`. */
+export async function patchWorkerConfig(
+  f: Fetcher,
+  id: string,
+  expectedRevision: number,
+  patch: WorkerConfigPatch,
+  commandId?: string,
+): Promise<WorkerConfigSent> {
+  const body: Record<string, unknown> = { expected_revision: expectedRevision, patch };
+  if (commandId) body.command_id = commandId;
+  let g: Got;
+  try {
+    g = await f(workerConfigPath(id), { method: "PATCH", body });
+  } catch (e) {
+    const err = e as Error;
+    const why = err.name === "TimeoutError" ? "The hub didn't answer in 30 s" : err.message || "The hub didn't answer";
+    return { kind: "unknown", message: `${why}. It may have gone through: reload and check the configuration.` };
+  }
+  if (g.status === 200 && g.body && typeof g.body === "object" && "desired" in g.body) {
+    return { kind: "done", view: g.body as WorkerConfigView };
+  }
+  const err = errorOf(g);
+  if (err.code !== "stale_revision") return { kind: "refused", code: err.code, message: err.message };
+  const fresh = await getWorkerConfig(f, id);
+  return { kind: "stale", message: err.message, view: fresh.ok ? fresh.view : null };
+}
+
+/** Normalize `Capabilities.agents` into structured `AgentCap` items for UI display & missing-hook detection. */
+export function probedAgents(caps?: Capabilities | null): AgentCap[] {
+  if (!caps?.agents) return [];
+  return caps.agents.map((a) => (typeof a === "string" ? { app: a, hooks: true } : a));
 }

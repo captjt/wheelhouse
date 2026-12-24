@@ -295,6 +295,59 @@ export type AttemptBrief = {
   held: boolean;
 };
 
+/** Configurable per-worker keys accepted by `PATCH /api/v1/workers/{worker}/config`. */
+export const WORKER_CONFIG_KEYS = [
+  "slots",
+  "min_disk_mb",
+  "register_deadline_s",
+  "rex",
+  "power_keep_awake",
+  "power_on_battery",
+  "checkouts",
+  "allowed_folders",
+  "path_dirs",
+] as const;
+
+export type WorkerConfigKey = (typeof WORKER_CONFIG_KEYS)[number];
+
+/** Versioned per-worker managed or local configuration (`src/execution/worker.rs`). */
+export type WorkerConfig = {
+  revision: number;
+  slots?: number | null;
+  min_disk_mb?: number | null;
+  register_deadline_s?: number | null;
+  rex?: "auto" | "api" | "cli" | string | null;
+  power_keep_awake?: boolean | null;
+  power_on_battery?: boolean | null;
+  checkouts?: Record<string, string> | null;
+  allowed_folders?: string[] | null;
+  path_dirs?: string[] | null;
+};
+
+/** Live config provenance & health report sent by a worker over `config.v1`. */
+export type WorkerConfigReport = {
+  applied_revision: number;
+  local: WorkerConfig;
+  effective: WorkerConfig;
+  locked_keys?: string[];
+  slots_ceiling?: number | null;
+  version?: string | null;
+  rex_backend?: string | null;
+  rex_reason?: string | null;
+};
+
+/** Response payload for `GET` and `PATCH /api/v1/workers/{worker}/config`. */
+export type WorkerConfigView = {
+  worker: string;
+  label: string;
+  revision: number;
+  desired: WorkerConfig;
+  report?: WorkerConfigReport | null;
+  effective: WorkerConfig;
+  locked_keys: string[];
+  capabilities?: Capabilities | null;
+};
+
 /** A worker as served by the owner API and change feed. */
 export type WorkerView = {
   worker: string;
@@ -319,6 +372,10 @@ export type WorkerView = {
   last_seen_at?: string | null;
   /** `GET /api/v1/workers/{worker}` only: its live attempts in full. */
   live?: AttemptState[];
+  /** Control-plane managed config overrides (Sprint 3 `config.v1`). */
+  config?: WorkerConfig | null;
+  /** Worker-reported applied revision, local overrides, locks, and runtime info. */
+  config_report?: WorkerConfigReport | null;
 };
 
 /** A sandbox provider as served by `/api/v1/providers*` and the `provider:` feed subject. */
@@ -744,7 +801,7 @@ export function newCommandId(): string {
 /** One HTTP answer: its status, ETag and body (JSON, or the text when it isn't). */
 export type Got = { status: number; etag: string | null; body: unknown };
 /** What reaches the hub. It throws only when nothing came back. */
-export type Fetcher = (path: string, init?: { method?: "GET" | "POST" | "PUT" | "DELETE"; body?: unknown; etag?: string | null }) => Promise<Got>;
+export type Fetcher = (path: string, init?: { method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"; body?: unknown; etag?: string | null }) => Promise<Got>;
 
 /** The API's error in an answer, or a plain one made from what came back. */
 export function errorOf(g: Got): ApiErrorBody {
