@@ -133,6 +133,7 @@ pub fn routes_with(d: Arc<dyn Dispatch>) -> Router<Shared> {
         .route("/api/v1/runs", get(runs_list).post(runs_submit))
         .route("/api/v1/runs/{run}", get(runs_one))
         .route("/api/v1/runs/{run}/commands", post(runs_command))
+        .route("/api/v1/runs/{run}/results/{digest}", get(runs_result_file))
         .route("/api/v1/workers", get(workers_list))
         .route("/api/v1/workers/{worker}", get(workers_one))
         .route("/api/v1/workers/{worker}/browse", get(workers_browse))
@@ -294,6 +295,102 @@ fn request(shared: &Shared, body: &[u8]) -> std::result::Result<RunRequest, ApiE
         return Err(api_error(ErrorCode::InvalidSpec, "A fleet runs agents in Rex only: start a Herdr agent with wh start."));
     }
     Ok(req)
+}
+
+#[derive(Deserialize)]
+struct ResultDownloadQuery {
+    #[serde(default)]
+    download: Option<String>,
+}
+
+/// `GET /api/v1/runs/{run}/results/{digest}`: verify `digest` belongs to an
+/// `exec_results` row of `run` (either in `files` or `bundle`), read the bytes
+/// from `blobs`, and serve with strict sandbox CSP + `X-Content-Type-Options: nosniff`.
+async fn runs_result_file(State(shared): State<Shared>, Path((run, raw_digest)): Path<(String, String)>, Query(q): Query<ResultDownloadQuery>) -> Response {
+    let normalized = if raw_digest.starts_with("sha256:") { raw_digest.clone() } else { format!("sha256:{raw_digest}") };
+    let want = match Digest::parse(&normalized) {
+        Ok(d) => d,
+        Err(_) => return error(api_error(ErrorCode::Malformed, format!("{raw_digest:?} isn't a sha256 digest."))),
+    };
+    enum Lookup {
+        RunMissing(ApiError),
+        FileMissing(ApiError),
+        Found { id: RunId, filename: String, bytes: Vec<u8>, is_bundle: bool },
+    }
+    let res = read(&shared, |c| -> Result<Lookup> {
+        let id = match find_run(c, &run) {
+            Ok(id) => id,
+            Err(e) => {
+                let api = as_api(e);
+                return if api.code == ErrorCode::NotFound { Ok(Lookup::RunMissing(api)) } else { Err(Refused(api).into()) };
+            }
+        };
+        let Some(run_row) = cs::run(c, id)? else {
+            return Ok(Lookup::RunMissing(api_error(ErrorCode::NotFound, format!("There's no run {run}."))));
+        };
+        let mut st = c.prepare("SELECT name, files, bundle FROM exec_results WHERE run_id = ?1 ORDER BY n DESC, version DESC")?;
+        let rows: Vec<(String, String, Option<String>)> = st.query_map([id.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut matched: Option<(String, bool)> = None;
+        for (res_name, files_json, bundle_json) in rows {
+            if let Ok(files) = serde_json::from_str::<Vec<crate::execution::wire::FileRef>>(&files_json)
+                && let Some(f) = files.into_iter().find(|f| f.digest == want)
+            {
+                matched = Some((crate::artifacts::clean_name(&f.path), false));
+                break;
+            }
+            if let Some(bj) = bundle_json
+                && let Ok(b) = serde_json::from_str::<crate::execution::workspace::ReturnBundle>(&bj)
+                && b.digest == want
+            {
+                let safe_alias = run_row.alias().replace('/', "-");
+                let safe_name = crate::artifacts::clean_name(&format!("{safe_alias}-{res_name}.bundle"));
+                matched = Some((safe_name, true));
+                break;
+            }
+        }
+        let Some((filename, is_bundle)) = matched else {
+            return Ok(Lookup::FileMissing(api_error(ErrorCode::NotFound, format!("Run {} has no result file with digest {}.", run_row.alias(), want))));
+        };
+        let bytes: Option<Vec<u8>> = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [want.hex()], |r| r.get(0)).optional()?;
+        let Some(bytes) = bytes else {
+            return Ok(Lookup::FileMissing(api_error(ErrorCode::NotFound, format!("Result blob {} is missing from storage.", want))));
+        };
+        Ok(Lookup::Found { id, filename, bytes, is_bundle })
+    });
+    let (id, filename, content, is_bundle) = match res {
+        Ok(Lookup::Found { id, filename, bytes, is_bundle }) => (id, filename, bytes, is_bundle),
+        Ok(Lookup::FileMissing(api)) => return error(api),
+        Ok(Lookup::RunMissing(api)) => {
+            if let Some(s) = super::forward::studio(&shared) {
+                let suffix = if q.download.is_some() { "?download=1" } else { "" };
+                let path = format!("/api/v1/runs/{}/results/{}{suffix}", crate::enc(&run), crate::enc(&raw_digest));
+                return super::forward::run_call(&s, reqwest::Method::GET, &path, None).await;
+            }
+            return error(api);
+        }
+        Err(e) => return error(as_api(e)),
+    };
+    if let Some(refused) = two_runs(&shared, &run, id).await {
+        return error(refused);
+    }
+    let mut ty = if is_bundle { "application/octet-stream".to_string() } else { crate::artifacts::media_type(&filename).to_string() };
+    if ty.starts_with("text/") || ty == "application/json" || ty == "image/svg+xml" {
+        ty.push_str("; charset=utf-8");
+    }
+    let force_download = q.download.is_some() || is_bundle || ty == "application/octet-stream";
+    let disposition = format!("{}; filename=\"{}\"", if force_download { "attachment" } else { "inline" }, filename.replace('"', ""));
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, ty),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox".into()),
+            (header::CACHE_CONTROL, "private, max-age=31536000, immutable".into()),
+        ],
+        content,
+    )
+        .into_response()
 }
 
 // ---- GET /api/v1/runs/{run} and the list ---------------------------------------------

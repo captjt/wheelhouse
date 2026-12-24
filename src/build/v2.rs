@@ -181,7 +181,7 @@ pub fn submit_role(
             role: role_spec,
             agent: RawAgent { app: agent_role.agent.clone(), model: None, effort: effort.clone() },
             prompt: Some(PromptSpec { text: prompt.to_string(), images: Vec::new() }),
-            workspace,
+            workspace: workspace.into(),
             placement: Some(placement),
             resources: None,
             priority: Some(Priority::Normal),

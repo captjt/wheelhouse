@@ -21,3 +21,254 @@ fn targets_json_is_the_snapshot_after_the_pass() {
     assert!(matches!(targets(&after, None, true).default, PlacementDefault::Worker { worker } if Some(worker) == after.embedded));
     assert!(matches!(targets(&after, None, false).default, PlacementDefault::Auto));
 }
+
+#[tokio::test]
+async fn s141_t23_refs_repos_and_git_ref_resolution() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+    let tmp = std::env::temp_dir().join(format!("wh-t23-refs-{}", crate::control::store::new_id().hex()));
+    let state_dir = tmp.join("state");
+    let cfg_dir = tmp.join("config");
+    let settings_path = tmp.join("settings.json");
+    let build_lua = cfg_dir.join("build.lua");
+    let repo_dir = tmp.join("repos/api");
+    let mirror_dir = state_dir.join("publisher/acme/mirror-only.git");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(mirror_dir.parent().unwrap()).unwrap();
+    std::fs::write(&settings_path, "{}").unwrap();
+
+    let git = |dir: &FsPath, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .envs(crate::paths::test_git_env())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git(&repo_dir, &["init", "-b", "main"]);
+    git(&repo_dir, &["config", "user.name", "Test"]);
+    git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    git(&repo_dir, &["add", "README.md"]);
+    git(&repo_dir, &["commit", "-m", "initial"]);
+    let sha_main = git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    git(&repo_dir, &["checkout", "-b", "feat/x"]);
+    std::fs::write(repo_dir.join("feature.txt"), "feature\n").unwrap();
+    git(&repo_dir, &["add", "feature.txt"]);
+    git(&repo_dir, &["commit", "-m", "feat"]);
+    let sha_feat = git(&repo_dir, &["rev-parse", "HEAD"]);
+    git(&repo_dir, &["checkout", "main"]);
+
+    // Clone a bare publisher mirror for `acme/mirror-only`.
+    let out = std::process::Command::new("git")
+        .args(["clone", "--bare", repo_dir.to_str().unwrap(), mirror_dir.to_str().unwrap()])
+        .envs(crate::paths::test_git_env())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("git clone --bare");
+    assert!(out.status.success(), "clone --bare: {}", String::from_utf8_lossy(&out.stderr));
+
+    std::fs::write(&build_lua, format!("return {{\n  repos = {{\n    [\"acme/api\"] = {{ checkout = {:?}, base = \"main\" }},\n  }},\n}}\n", repo_dir.to_str().unwrap())).unwrap();
+
+    let _env = crate::settings::EnvGuard::set(&[
+        ("WH_STATE", Some(state_dir.as_path())),
+        ("WH_CONFIG", Some(cfg_dir.as_path())),
+        ("WH_SETTINGS", Some(settings_path.as_path())),
+        ("WH_BUILD_CONFIG", Some(build_lua.as_path())),
+        ("WH_RUNTIME", Some(FsPath::new("rex"))),
+    ]);
+
+    let core = crate::hub::test_core();
+    let remote_w = crate::execution::ids::WorkerId(cs::new_id());
+    let caps = crate::execution::worker::Capabilities {
+        protocol: crate::execution::worker::ProtocolRange { major: 1, minor_min: 1, minor_max: 1 },
+        features: BTreeSet::new(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        runtimes: vec![crate::execution::worker::RuntimeCap {
+            kind: crate::execution::worker::RuntimeKind::Rex,
+            version: "1.0.0".into(),
+            instance: "rex-remote-1".into(),
+            boot: "boot-1".into(),
+            create_idempotency: crate::execution::worker::CreateIdempotency::ServerLifetime,
+            coverage: true,
+            input: crate::execution::worker::InputCaps { readiness: true, paste: true, keys: true, answers: vec![crate::execution::spec::AgentApp::ClaudeCode] },
+        }],
+        agents: vec![crate::execution::worker::AgentCap { app: crate::execution::spec::AgentApp::ClaudeCode, version: None, hooks: true, models: Vec::new() }],
+        tools: BTreeSet::new(),
+        workspace: crate::execution::worker::WorkspaceCaps {
+            folder: true,
+            modes: BTreeSet::from([crate::execution::spec::IsolationMode::Isolated]),
+            local_clone: true,
+            bundles: true,
+            repos: BTreeSet::from(["acme/api".into(), "acme/worker-only".into()]),
+        },
+        limits: crate::execution::worker::Limits { slots: 4, disk_free_mb: 10_000, max_bundle_mb: 50 },
+        ephemeral: false,
+    };
+    let grant = crate::execution::worker::Grant {
+        revision: 1,
+        projects: BTreeSet::from(["*/*".into()]),
+        roles: BTreeSet::from([crate::execution::spec::RoleKind::Agent]),
+        pools: BTreeSet::new(),
+        max_slots: 4,
+        trust: crate::execution::worker::TrustClass::Owner,
+        labels: BTreeSet::new(),
+    };
+    core.store
+        .conn()
+        .execute(
+            "INSERT INTO exec_workers (worker_id, kind, label, enrollment, state, grant_json, capabilities, created_at, updated_at) VALUES (?1, 'host', 'remote-mac', 1, 'active', ?2, ?3, '2026-12-20T00:00:00.000Z', '2026-12-20T00:00:00.000Z')",
+            params![remote_w.hex(), serde_json::to_string(&grant).unwrap(), serde_json::to_string(&caps).unwrap()],
+        )
+        .unwrap();
+
+    let shared = Shared::new(core);
+    let app = routes().merge(crate::control::api::routes()).with_state(shared.clone());
+
+    let get = |app: &Router, uri: &str| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        async move {
+            let res = app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+            let st = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+            (st, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+        }
+    };
+    let post = |app: &Router, uri: &str, body: serde_json::Value| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        async move {
+            let res = app.oneshot(Request::builder().method("POST").uri(uri).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+            let st = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+            (st, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+        }
+    };
+
+    // 1. GET /api/v1/placement/repos lists configured, mirror, and worker repos.
+    let (st, repos_v) = get(&app, "/api/v1/placement/repos").await;
+    assert_eq!(st, StatusCode::OK, "{repos_v}");
+    let repos = repos_v["repos"].as_array().unwrap();
+    let find_repo = |name: &str| repos.iter().find(|r| r["repo"] == name).unwrap_or_else(|| panic!("missing {name} in {repos_v}"));
+    let api_r = find_repo("acme/api");
+    assert_eq!(api_r["configured"], true);
+    assert_eq!(api_r["mirror"], false);
+    assert_eq!(api_r["workers"], json!(["remote-mac"]));
+    assert_eq!(api_r["default_branch"], "main");
+    let mir_r = find_repo("acme/mirror-only");
+    assert_eq!(mir_r["configured"], false);
+    assert_eq!(mir_r["mirror"], true);
+    assert_eq!(mir_r["workers"], json!([]));
+    assert_eq!(mir_r["default_branch"], "main");
+    let wrk_r = find_repo("acme/worker-only");
+    assert_eq!(wrk_r["configured"], false);
+    assert_eq!(wrk_r["mirror"], false);
+    assert_eq!(wrk_r["workers"], json!(["remote-mac"]));
+
+    // 2. GET /api/v1/placement/refs resolves configured checkout (default branch first) & publisher mirror.
+    let (st, refs_v) = get(&app, "/api/v1/placement/refs?repo=acme/api").await;
+    assert_eq!(st, StatusCode::OK, "{refs_v}");
+    assert_eq!(refs_v["repo"], "acme/api");
+    assert_eq!(refs_v["default_branch"], "main");
+    assert_eq!(refs_v["head"], sha_main);
+    let branches = refs_v["branches"].as_array().unwrap();
+    assert_eq!(branches.len(), 2, "{refs_v}");
+    assert_eq!(branches[0]["name"], "main");
+    assert_eq!(branches[0]["head"], sha_main);
+    assert_eq!(branches[1]["name"], "feat/x");
+    assert_eq!(branches[1]["head"], sha_feat);
+
+    let (st, mir_refs) = get(&app, "/api/v1/placement/refs?repo=acme/mirror-only").await;
+    assert_eq!(st, StatusCode::OK, "{mir_refs}");
+    assert_eq!(mir_refs["default_branch"], "main");
+    assert_eq!(mir_refs["head"], sha_main);
+    assert_eq!(mir_refs["branches"].as_array().unwrap().len(), 2);
+
+    // Missing repo -> 404, invalid slug -> 400.
+    let (st, _) = get(&app, "/api/v1/placement/refs?repo=acme/missing").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = get(&app, "/api/v1/placement/refs?repo=not-a-slug").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. POST /api/v1/placement/preview with `ref` (no `head`) succeeds!
+    let preview_body = json!({
+        "spec": {
+            "v": 1,
+            "target": { "kind": "new_docket" },
+            "role": { "kind": "agent" },
+            "agent": { "app": "claude" },
+            "workspace": { "kind": "git", "repo": "acme/api", "ref": "feat/x", "mode": "isolated" },
+            "placement": { "mode": "auto" }
+        }
+    });
+    let (st, pv) = post(&app, "/api/v1/placement/preview", preview_body).await;
+    assert_eq!(st, StatusCode::OK, "{pv}");
+
+    // 4. POST /api/v1/runs with `"ref": "feat/x"` (no `head`) resolves to `sha_feat`.
+    let run_req = |req_id: &str, ws: serde_json::Value| {
+        json!({
+            "v": 1,
+            "request_id": req_id,
+            "spec": {
+                "v": 1,
+                "target": { "kind": "new_docket" },
+                "role": { "kind": "agent" },
+                "agent": { "app": "claude" },
+                "workspace": ws,
+                "placement": { "mode": "pin", "worker": remote_w.hex() }
+            }
+        })
+    };
+    let (st, r1) = post(&app, "/api/v1/runs", run_req("a1000000000000000000000000000001", json!({ "kind": "git", "repo": "acme/api", "ref": "feat/x", "mode": "isolated" }))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{r1}");
+    let r1_id = RunId::parse(r1["run"]["run"].as_str().unwrap()).unwrap();
+    let r1_row = cs::run(shared.lock().store.conn(), r1_id).unwrap().unwrap();
+    let r1_spec: RunSpec = serde_json::from_str(&r1_row.spec).unwrap();
+    assert!(
+        matches!(&r1_spec.workspace, crate::execution::spec::WorkspaceSpec::Git { head, .. } if head.as_str() == sha_feat),
+        "expected resolved sha_feat {sha_feat}, got {:?}",
+        r1_spec.workspace
+    );
+
+    // 5. POST /api/v1/runs with empty `head: ""` and no `ref` resolves to default branch `main`.
+    let (st, r2) = post(&app, "/api/v1/runs", run_req("a1000000000000000000000000000002", json!({ "kind": "git", "repo": "acme/api", "head": "", "mode": "isolated" }))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{r2}");
+    let r2_id = RunId::parse(r2["run"]["run"].as_str().unwrap()).unwrap();
+    let r2_row = cs::run(shared.lock().store.conn(), r2_id).unwrap().unwrap();
+    let r2_spec: RunSpec = serde_json::from_str(&r2_row.spec).unwrap();
+    assert!(
+        matches!(&r2_spec.workspace, crate::execution::spec::WorkspaceSpec::Git { head, .. } if head.as_str() == sha_main),
+        "expected default main {sha_main}, got {:?}",
+        r2_spec.workspace
+    );
+
+    // 6. Unknown `ref` returns 422 `invalid_spec`.
+    let (st, err_v) =
+        post(&app, "/api/v1/runs", run_req("a1000000000000000000000000000003", json!({ "kind": "git", "repo": "acme/api", "ref": "does-not-exist", "mode": "isolated" }))).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{err_v}");
+    assert_eq!(err_v["error"]["code"], "invalid_spec");
+
+    // 7. Backwards compatibility: explicit `head` on a repo with no local clone/mirror still succeeds without touching git.
+    let (st, r3) =
+        post(&app, "/api/v1/runs", run_req("a1000000000000000000000000000004", json!({ "kind": "git", "repo": "acme/worker-only", "head": sha_main, "mode": "isolated" }))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{r3}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

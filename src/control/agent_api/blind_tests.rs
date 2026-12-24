@@ -90,7 +90,8 @@ fn spawn_with_token(
             role: RoleSpec { kind: role, instance: Some(instance.into()), label: Some(label.into()), round: Some(1) },
             agent: RawAgent { app: "claude".into(), model: None, effort: None },
             prompt: Some(PromptSpec { text: "Do review work.".into(), images: Vec::new() }),
-            workspace: WorkspaceSpec::Git { repo: "acme/api".into(), base: Some(GitOid::parse(BASE_OID).unwrap()), head: GitOid::parse(HEAD_OID).unwrap(), mode, lineage: None },
+            workspace: WorkspaceSpec::Git { repo: "acme/api".into(), base: Some(GitOid::parse(BASE_OID).unwrap()), head: GitOid::parse(HEAD_OID).unwrap(), mode, lineage: None }
+                .into(),
             placement: Some(RawPlacement::Pin { worker, requires: Vec::new() }),
             resources: Some(Resources { slots: 1 }),
             priority: Some(Priority::Normal),

@@ -31,7 +31,7 @@ pub struct RawRunSpec {
     pub agent: RawAgent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptSpec>,
-    pub workspace: WorkspaceSpec,
+    pub workspace: RawWorkspace,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<RawPlacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +158,36 @@ pub struct PromptSpec {
     /// Staged images by digest, in the order the prompt names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Digest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RawWorkspace {
+    /// A registered folder on one worker (today's `wh start -C`).
+    Folder { path: String },
+    /// A repo at an explicit commit `head` OR a branch/ref resolved server-side
+    /// (`"ref"`, or the repo's default branch when both `head` and `"ref"` are omitted).
+    Git {
+        repo: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<GitOid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        git_ref: Option<String>,
+        mode: IsolationMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lineage: Option<String>,
+    },
+}
+
+impl From<WorkspaceSpec> for RawWorkspace {
+    fn from(w: WorkspaceSpec) -> Self {
+        match w {
+            WorkspaceSpec::Folder { path } => RawWorkspace::Folder { path },
+            WorkspaceSpec::Git { repo, base, head, mode, lineage } => RawWorkspace::Git { repo, base, head: Some(head.as_str().to_string()), git_ref: None, mode, lineage },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

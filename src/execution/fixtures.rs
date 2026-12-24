@@ -21,7 +21,7 @@ use super::ids::{AttemptRef, BindingId, CommandId, ControlId, CorrelationId, Dig
 use super::journal::{ExecReport, JournalLaunch, ReservationState};
 use super::placement::{CandidateView, Explanation, PlacementDefault, PlacementTargets, Rank, Stage, TargetKind};
 use super::receipt::{RECEIPT_PAYLOAD_TYPE, Receipt, ReceiptClass};
-use super::spec::{AgentApp, Placement, Priority, RawRunSpec, ResultSpec, RoleKind, RoleSpec, RunRequest, RunSpec, Target, WorkspaceSpec};
+use super::spec::{AgentApp, Placement, Priority, RawRunSpec, RawWorkspace, ResultSpec, RoleKind, RoleSpec, RunRequest, RunSpec, Target, WorkspaceSpec};
 use super::state::{ActivationMode, AttemptEnd, AttemptPhase, AttemptState, Desired, Observation, PlacementNote, RunState, RunStatus};
 use super::transition::{
     Actor, Attempt, AttemptKind, Beside, Classified, Edge, Event, Evidence, MAX_REQUEUES, On, Run, RunEdge, RunEvent, Step, UNKNOWN_STALL_MS, begin, blocks_pen, classify, is_late,
@@ -1330,7 +1330,7 @@ fn m3_placement_follows_the_rows_the_rank_and_the_tie() {
     assert_eq!((p["request"]["method"].as_str(), p["request"]["path"].as_str()), (Some("POST"), Some("/api/v1/placement/preview")));
     let raw: RawRunSpec = round(&p["request"]["body"]["spec"], "RawRunSpec");
     let (_, d62) = demand_of.values().find(|(d, _)| d["docket"] == "D-62").expect("D-62/r1");
-    assert_eq!((&raw.role, &raw.workspace), (&d62.role, &d62.workspace), "D-62/r1's role and workspace, not yet normalized");
+    assert_eq!((&raw.role, &raw.workspace), (&d62.role, &RawWorkspace::from(d62.workspace.clone())), "D-62/r1's role and workspace, not yet normalized");
     assert_eq!(p["response"]["status"], 200);
     let pv: Explanation = round(&p["response"]["body"], "the preview's Explanation");
     assert!(pv.run.is_none() && pv.revision.is_none() && pv.status.is_none() && pv.queue.is_none(), "a run not made has none");

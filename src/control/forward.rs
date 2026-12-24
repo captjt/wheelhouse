@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use super::accept::api_error;
 use crate::execution::codes::{ApiError, ErrorCode};
 use crate::execution::ids::{ControlId, RequestId, WorkerId};
-use crate::execution::spec::{RawPlacement, RawTarget, RunRequest, WorkspaceSpec};
+use crate::execution::spec::{RawPlacement, RawTarget, RawWorkspace, RunRequest};
 use crate::hub::{Core, Shared};
 
 /// The Studio, as this Mac reaches it.
@@ -104,7 +104,7 @@ pub fn for_studio(mut req: RunRequest, s: &Studio) -> RunRequest {
             here
         }
     };
-    if let WorkspaceSpec::Folder { path } = &req.spec.workspace {
+    if let RawWorkspace::Folder { path } = &req.spec.workspace {
         let home = crate::paths::home().to_string_lossy().into_owned();
         let p = path.trim();
         let expanded = match p {
@@ -113,7 +113,7 @@ pub fn for_studio(mut req: RunRequest, s: &Studio) -> RunRequest {
             p => p.to_string(),
         };
         let path = if here { std::fs::canonicalize(&expanded).map(|p| p.to_string_lossy().into_owned()).unwrap_or(expanded) } else { expanded };
-        req.spec.workspace = WorkspaceSpec::Folder { path };
+        req.spec.workspace = RawWorkspace::Folder { path };
     }
     req
 }
@@ -248,7 +248,15 @@ fn gateway_only(status: u16, body: &[u8]) -> bool {
 async fn relay(s: &Studio, res: reqwest::Response) -> Response {
     let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut keep = Vec::new();
-    for h in [header::CONTENT_TYPE.as_str(), header::LOCATION.as_str(), "x-wh-replayed"] {
+    for h in [
+        header::CONTENT_TYPE.as_str(),
+        header::CONTENT_DISPOSITION.as_str(),
+        header::X_CONTENT_TYPE_OPTIONS.as_str(),
+        header::CONTENT_SECURITY_POLICY.as_str(),
+        header::CACHE_CONTROL.as_str(),
+        header::LOCATION.as_str(),
+        "x-wh-replayed",
+    ] {
         if let Some(v) = res.headers().get(h).and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()) {
             keep.push((h, v));
         }
@@ -514,7 +522,7 @@ mod tests {
         let home = crate::paths::home().to_string_lossy().into_owned();
         let r = for_studio(req(json!({ "mode": "this_device" }), "~/w"), &s);
         assert!(matches!(r.spec.placement, Some(RawPlacement::Pin { worker, .. }) if worker == s.worker));
-        assert!(matches!(&r.spec.workspace, WorkspaceSpec::Folder { path } if *path == format!("{home}/w")), "{:?}", r.spec.workspace);
+        assert!(matches!(&r.spec.workspace, RawWorkspace::Folder { path } if *path == format!("{home}/w")), "{:?}", r.spec.workspace);
         assert_eq!(r.request_id.hex(), "0123456789abcdef0123456789abcdef");
         let mut none = req(json!(null), "/tmp");
         none.spec.placement = None;
@@ -522,7 +530,7 @@ mod tests {
         assert!(matches!(r.spec.placement, Some(RawPlacement::Pin { worker, .. }) if worker == s.worker), "no placement: this Mac's worker");
         let r = for_studio(req(json!({ "mode": "auto" }), "/srv/x"), &s);
         assert!(matches!(r.spec.placement, Some(RawPlacement::Auto { .. })), "auto stays the Studio's to place");
-        assert!(matches!(&r.spec.workspace, WorkspaceSpec::Folder { path } if path == "/srv/x"));
+        assert!(matches!(&r.spec.workspace, RawWorkspace::Folder { path } if path == "/srv/x"));
         let other = WorkerId(random_id());
         let r = for_studio(req(json!({ "mode": "pin", "worker": other }), "/srv/x"), &s);
         assert!(matches!(r.spec.placement, Some(RawPlacement::Pin { worker, .. }) if worker == other), "a pin stays");

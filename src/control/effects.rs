@@ -1396,6 +1396,7 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/v1/effects", axum_get(list_route))
         .route("/api/v1/effects/{effect}", axum_get(one_route))
+        .route("/api/v1/effects/{effect}/payload", axum_get(payload_route))
         .route("/api/v1/effects/{effect}/commands", post(command_route))
 }
 
@@ -1558,6 +1559,69 @@ async fn one_route(State(shared): State<Shared>, Path(raw_id): Path<String>) -> 
         Ok(Ok(None)) => error_resp(api_error(ErrorCode::NotFound, format!("There is no effect {}.", id.short()))),
         Ok(Err(e)) => error_resp(as_api("reading effect", e)),
         Err(e) => error_resp(as_api("reading effect", anyhow!("{e}"))),
+    }
+}
+
+/// Maximum UTF-8 bytes inlined for a `PrCreate` body blob preview.
+const PR_BODY_PREVIEW_MAX: usize = 512 << 10;
+
+/// Load and decode an effect's payload blob into structured preview JSON
+/// (inlining the `PrCreate` body blob UTF-8 text when present).
+pub fn payload_preview(c: &Connection, id: EffectId) -> Result<Option<Value>> {
+    let Some(view) = views::effect_view(c, id)? else { return Ok(None) };
+    let bytes: Option<Vec<u8>> = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [view.payload.hex()], |r| r.get(0)).optional()?;
+    let Some(bytes) = bytes else {
+        return Err(refused(ErrorCode::NotFound, format!("Payload blob {} for effect {} is missing.", view.payload, id.short())));
+    };
+    let decoded: Payload = serde_json::from_slice(&bytes).context("decoding effect payload blob")?;
+    let mut payload_val = serde_json::to_value(&decoded)?;
+    if let Payload::PrCreate { body, .. } = &decoded {
+        let body_bytes: Option<Vec<u8>> = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [body.hex()], |r| r.get(0)).optional()?;
+        if let Some(o) = payload_val.as_object_mut() {
+            match body_bytes {
+                Some(b) => {
+                    let truncated = b.len() > PR_BODY_PREVIEW_MAX;
+                    let mut end = if truncated { PR_BODY_PREVIEW_MAX } else { b.len() };
+                    while truncated && end > 0 && (b[end] & 0b1100_0000) == 0b1000_0000 {
+                        end -= 1;
+                    }
+                    o.insert("body_text".into(), json!(String::from_utf8_lossy(&b[..end])));
+                    o.insert("body_missing".into(), json!(false));
+                    if truncated {
+                        o.insert("body_truncated".into(), json!(true));
+                    }
+                }
+                None => {
+                    o.insert("body_text".into(), Value::Null);
+                    o.insert("body_missing".into(), json!(true));
+                }
+            }
+        }
+    }
+    Ok(Some(json!({
+        "effect": view.effect,
+        "kind": view.kind,
+        "docket": view.docket,
+        "repo": view.repo,
+        "target": view.target,
+        "state": view.state,
+        "digest": view.payload,
+        "payload": payload_val,
+    })))
+}
+
+async fn payload_route(State(shared): State<Shared>, Path(raw_id): Path<String>) -> Response {
+    let id = match EffectId::parse(&raw_id) {
+        Ok(id) => id,
+        Err(_) => return error_resp(api_error(ErrorCode::Malformed, format!("{raw_id:?} isn't an effect ID."))),
+    };
+    let sh = shared.clone();
+    let res = tokio::task::spawn_blocking(move || read(&sh, |c| payload_preview(c, id))).await;
+    match res {
+        Ok(Ok(Some(v))) => axum::Json(v).into_response(),
+        Ok(Ok(None)) => error_resp(api_error(ErrorCode::NotFound, format!("There is no effect {}.", id.short()))),
+        Ok(Err(e)) => error_resp(as_api("reading effect payload", e)),
+        Err(e) => error_resp(as_api("reading effect payload", anyhow!("{e}"))),
     }
 }
 
@@ -2716,5 +2780,251 @@ mod tests {
         }
         assert!(!has_scoped_owner_command_override(ctl));
         assert!(owner_command_hook(ctl).is_none());
+    }
+
+    #[tokio::test]
+    async fn s141_t23_effect_payload_preview_route() {
+        let shared = Shared::new(test_core());
+        let at = "2026-12-20T12:00:00.000Z";
+        let sha1 = GitOid::parse(&"1".repeat(40)).unwrap();
+        let sha2 = GitOid::parse(&"2".repeat(40)).unwrap();
+        let bundle_d = Digest::of(b"fake-bundle");
+        let pr_body = "## Summary\n- Fix remote preview\n";
+        let pr_body_d = Digest::of(pr_body.as_bytes());
+        let missing_body_d = Digest::of(b"never-stored-body");
+
+        let ids = {
+            let mut core = shared.lock();
+            let docket = core.open(&Who::Owner, "Effect payload preview test", json!({})).unwrap();
+            let (ids, _) = core
+                .commit(&[Who::Hub], |tx, s| {
+                    tx.conn().execute(
+                        "INSERT OR IGNORE INTO blobs (digest, size, bytes, added_at) VALUES (?1, ?2, ?3, ?4)",
+                        params![pr_body_d.hex(), pr_body.len() as i64, pr_body.as_bytes(), at],
+                    )?;
+                    let e_push = propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: "build:acme/api:D-1:push:v1".into(),
+                            controller: "build",
+                            docket: docket.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api refs/heads/wh/D-1".into(),
+                            payload: Payload::Push {
+                                repo: "acme/api".into(),
+                                branch: "wh/D-1".into(),
+                                new: sha2.clone(),
+                                bundle: bundle_d.clone(),
+                                lease: Some(sha1.clone()),
+                                rewrite: true,
+                            },
+                            parent: None,
+                        },
+                        at,
+                    )?;
+                    let e_pr = propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: "build:acme/api:D-1:pr:v1".into(),
+                            controller: "build",
+                            docket: docket.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api wh/D-1 -> main".into(),
+                            payload: Payload::PrCreate {
+                                repo: "acme/api".into(),
+                                base: "main".into(),
+                                branch: "wh/D-1".into(),
+                                head: sha2.clone(),
+                                title: "feat: remote preview".into(),
+                                body: pr_body_d.clone(),
+                                draft: false,
+                            },
+                            parent: None,
+                        },
+                        at,
+                    )?;
+                    let e_pr_missing = propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: "build:acme/api:D-1:pr-missing:v1".into(),
+                            controller: "build",
+                            docket: docket.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api wh/D-1 -> main".into(),
+                            payload: Payload::PrCreate {
+                                repo: "acme/api".into(),
+                                base: "main".into(),
+                                branch: "wh/D-1".into(),
+                                head: sha2.clone(),
+                                title: "draft without body blob".into(),
+                                body: missing_body_d.clone(),
+                                draft: true,
+                            },
+                            parent: None,
+                        },
+                        at,
+                    )?;
+                    let e_review = propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: "review:acme/api#61:r1:post:v1".into(),
+                            controller: "review",
+                            docket: docket.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api#61".into(),
+                            payload: Payload::ReviewPost {
+                                repo: "acme/api".into(),
+                                pr: 61,
+                                head: sha2.clone(),
+                                marker: format!("round=1 head={} v=1", sha2.as_str()),
+                                review: json!({
+                                    "event": "COMMENT",
+                                    "body": format!("Looks good!\n\n{}", crate::execution::effect::review_marker(1, &sha2, 1)),
+                                    "comments": [],
+                                }),
+                            },
+                            parent: None,
+                        },
+                        at,
+                    )?;
+                    let e_reply = propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: "review:acme/api#61:r1:reply:9001:v1".into(),
+                            controller: "review",
+                            docket: docket.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api#61".into(),
+                            payload: Payload::CommentReply {
+                                repo: "acme/api".into(),
+                                pr: 61,
+                                reply_to: 9001,
+                                body: format!("Fixed in 2222222.\n\n{}", effect_marker("review:acme/api#61:r1:reply:9001:v1")),
+                            },
+                            parent: None,
+                        },
+                        at,
+                    )?;
+                    let e_comment = propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: "review:acme/api#61:r1:issue:v1".into(),
+                            controller: "review",
+                            docket: docket.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api#61".into(),
+                            payload: Payload::IssueComment {
+                                repo: "acme/api".into(),
+                                number: 61,
+                                body: format!("Ready for merge.\n\n{}", effect_marker("review:acme/api#61:r1:issue:v1")),
+                            },
+                            parent: None,
+                        },
+                        at,
+                    )?;
+                    let e_reviewers = propose_at(
+                        tx,
+                        s,
+                        &Proposal {
+                            op_key: "build:acme/api:D-1:reviewers:v1".into(),
+                            controller: "build",
+                            docket: docket.clone(),
+                            run: None,
+                            repo: "acme/api".into(),
+                            target: "acme/api reviewers".into(),
+                            payload: Payload::ReviewersRequest {
+                                repo: "acme/api".into(),
+                                pr: PrRef::Parent(ParentRef { from_parent: crate::execution::effect::ParentField::PrNumber }),
+                                reviewers: vec!["dana".into(), "alex".into()],
+                            },
+                            parent: Some(e_pr),
+                        },
+                        at,
+                    )?;
+                    Ok((e_push, e_pr, e_pr_missing, e_review, e_reply, e_comment, e_reviewers))
+                })
+                .unwrap();
+            ids
+        };
+        let (e_push, e_pr, e_pr_missing, e_review, e_reply, e_comment, e_reviewers) = ids;
+
+        let app = routes().with_state(shared.clone());
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(axum::http::Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+                let st = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (st, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        // 1. Push payload
+        let (st, v) = get(format!("/api/v1/effects/{}/payload", e_push.hex())).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["kind"], "push");
+        assert_eq!(v["payload"]["kind"], "push");
+        assert_eq!(v["payload"]["branch"], "wh/D-1");
+        assert_eq!(v["payload"]["new"], sha2.as_str());
+        assert_eq!(v["payload"]["lease"], sha1.as_str());
+        assert_eq!(v["payload"]["rewrite"], true);
+
+        // 2. PrCreate payload inlines body_text from blobs
+        let (st, v) = get(format!("/api/v1/effects/{}/payload", e_pr.hex())).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["kind"], "pr_create");
+        assert_eq!(v["payload"]["title"], "feat: remote preview");
+        assert_eq!(v["payload"]["base"], "main");
+        assert_eq!(v["payload"]["branch"], "wh/D-1");
+        assert_eq!(v["payload"]["draft"], false);
+        assert_eq!(v["payload"]["body_text"], pr_body);
+        assert_eq!(v["payload"]["body_missing"], false);
+
+        // 3. PrCreate with missing body blob reports body_missing: true
+        let (st, v) = get(format!("/api/v1/effects/{}/payload", e_pr_missing.hex())).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["payload"]["body_missing"], true);
+        assert!(v["payload"]["body_text"].is_null());
+
+        // 4. ReviewPost payload
+        let (st, v) = get(format!("/api/v1/effects/{}/payload", e_review.hex())).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["payload"]["pr"], 61);
+        assert_eq!(v["payload"]["review"]["event"], "COMMENT");
+        assert!(v["payload"]["review"]["body"].as_str().unwrap().starts_with("Looks good!"));
+
+        // 5. CommentReply, IssueComment, ReviewersRequest
+        let (st, v) = get(format!("/api/v1/effects/{}/payload", e_reply.hex())).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["payload"]["reply_to"], 9001);
+        assert!(v["payload"]["body"].as_str().unwrap().starts_with("Fixed in 2222222."));
+
+        let (st, v) = get(format!("/api/v1/effects/{}/payload", e_comment.hex())).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["payload"]["number"], 61);
+        assert!(v["payload"]["body"].as_str().unwrap().starts_with("Ready for merge."));
+
+        let (st, v) = get(format!("/api/v1/effects/{}/payload", e_reviewers.hex())).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["payload"]["pr"]["from_parent"], "pr_number");
+        assert_eq!(v["payload"]["reviewers"], json!(["dana", "alex"]));
+
+        // 6. Unknown effect -> 404, malformed -> 400
+        let (st, _) = get(format!("/api/v1/effects/{}/payload", EffectId(cs::new_id()).hex())).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = get("/api/v1/effects/not-an-id/payload".into()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
     }
 }

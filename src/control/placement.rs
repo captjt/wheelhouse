@@ -14,15 +14,17 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path as FsPath, PathBuf};
 
 use super::accept::api_error;
 use super::dispatch::{self, Facts, Settings};
 use super::normalize::{self, Ctx};
 use super::store as cs;
 use crate::execution::codes::{ApiError, ErrorCode, ReasonCode};
-use crate::execution::ids::{AttemptRef, Id128, RunId};
+use crate::execution::ids::{AttemptRef, GitOid, Id128, RunId};
 use crate::execution::placement::{Explanation, PlacementDefault, PlacementTarget, PlacementTargets, Stage, TargetKind};
 use crate::execution::spec::{Placement, RawRunSpec, RunSpec, Target};
 use crate::execution::state::{AttemptPhase, PlacementNote, RunStatus};
@@ -30,13 +32,16 @@ use crate::execution::worker::{WorkerKind, WorkerState};
 use crate::hub::Shared;
 use crate::scheduler::{self, Demand, Snapshot};
 
-/// `/api/v1/runs/{run}/placement`, `/api/v1/placement/preview` and
-/// `/api/v1/placement/targets`.
+/// `/api/v1/runs/{run}/placement`, `/api/v1/placement/preview`,
+/// `/api/v1/placement/targets`, `/api/v1/placement/refs`, and
+/// `/api/v1/placement/repos`.
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/v1/runs/{run}/placement", get(run_placement))
         .route("/api/v1/placement/preview", post(preview_route))
         .route("/api/v1/placement/targets", get(targets_route))
+        .route("/api/v1/placement/refs", get(refs_route))
+        .route("/api/v1/placement/repos", get(repos_route))
 }
 
 fn error(e: ApiError) -> Response {
@@ -246,9 +251,10 @@ async fn preview_route(State(shared): State<Shared>, body: Bytes) -> Response {
         Err(e) => return error(api_error(ErrorCode::Malformed, format!("The body isn't JSON: {e}."))),
     };
     let worker = shared.lock().runs.embedded();
-    let spec = match normalize::spec(raw, &Ctx::here(worker)) {
-        Ok(s) => s,
-        Err(e) => return error(e),
+    let spec = match tokio::task::spawn_blocking(move || normalize::spec(raw, &Ctx::here(worker)).map_err(Box::new)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return error(*e),
+        Err(e) => return error(api_error(ErrorCode::Unavailable, format!("normalizing preview stopped: {e}"))),
     };
     match with_facts(&shared, |c, f| preview_on(c, f, &Settings::now(), &spec)) {
         Ok(x) => Json(x).into_response(),
@@ -412,6 +418,336 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
         },
     };
     PlacementTargets { targets: out, default }
+}
+
+// ---- GET /api/v1/placement/refs & /api/v1/placement/repos ------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchRef {
+    pub name: String,
+    pub head: GitOid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoRefs {
+    pub repo: String,
+    #[serde(default)]
+    pub default_branch: Option<String>,
+    #[serde(default)]
+    pub head: Option<GitOid>,
+    pub branches: Vec<BranchRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoInfo {
+    pub repo: String,
+    pub configured: bool,
+    pub mirror: bool,
+    pub workers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+}
+
+/// Safe read-only git flags matching `crate::diffs`: never fetches or runs hooks.
+const SAFE_REF_CONFIG: [&str; 10] = ["-c", "protocol.allow=never", "-c", "credential.helper=", "-c", "core.sshCommand=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false"];
+
+fn valid_repo_slug(repo: &str) -> bool {
+    repo.contains('/') && crate::memory::valid_repo(repo)
+}
+
+fn git_read_stdout(dir: &FsPath, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .arg("--no-lazy-fetch")
+        .args(crate::review::rounds::SAFE_GIT)
+        .args(SAFE_REF_CONFIG)
+        .args(args)
+        .env("PATH", crate::review::github::command_path())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .envs(crate::paths::test_git_env())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Configured `(repo -> (checkout_path, configured_base))` from Build + Review configs.
+fn configured_repo_entries() -> BTreeMap<String, (PathBuf, Option<String>)> {
+    let mut out = BTreeMap::new();
+    if let Ok(c) = crate::build::config::load() {
+        for (slug, r) in c.repos {
+            if valid_repo_slug(&slug) {
+                out.insert(slug, (r.checkout, r.base));
+            }
+        }
+    }
+    if let Ok(c) = crate::review::config::load() {
+        for (slug, r) in c.repos {
+            if valid_repo_slug(&slug) {
+                out.entry(slug).or_insert((r.checkout, None));
+            }
+        }
+    }
+    out
+}
+
+/// Find Studio's local git directory for `repo`: configured checkout first,
+/// else the publisher's bare mirror `<WH_STATE>/publisher/<owner>/<name>.git`.
+/// Also returns any configured default base branch name.
+pub fn repo_git_dir(repo: &str) -> Option<(PathBuf, Option<String>)> {
+    if !valid_repo_slug(repo) {
+        return None;
+    }
+    let configured = configured_repo_entries();
+    let cfg_base = configured.get(repo).and_then(|(_, b)| b.clone());
+    if let Some((checkout, base)) = configured.get(repo)
+        && checkout.is_dir()
+    {
+        return Some((checkout.clone(), base.clone()));
+    }
+    let mirror = crate::paths::state_dir().join("publisher").join(format!("{repo}.git"));
+    if mirror.is_dir() {
+        return Some((mirror, cfg_base));
+    }
+    None
+}
+
+/// Read branches, default branch, and default HEAD commit from a local checkout
+/// or bare mirror at `dir` (blocking; call off async threads).
+pub fn git_refs_in(dir: &FsPath, repo: &str, configured_base: Option<&str>) -> Result<RepoRefs> {
+    let raw = git_read_stdout(dir, &["for-each-ref", "--format=%(refname)\t%(objectname)", "refs/heads", "refs/remotes/origin"]).unwrap_or_default();
+    let mut map: BTreeMap<String, GitOid> = BTreeMap::new();
+    // Insert origin/* first, then local refs/heads/* so local/bare branches take precedence.
+    let mut locals: Vec<(String, GitOid)> = Vec::new();
+    for line in raw.lines() {
+        let Some((refname, oid_s)) = line.split_once('\t') else { continue };
+        let Ok(oid) = GitOid::parse(oid_s.trim()) else { continue };
+        if let Some(name) = refname.strip_prefix("refs/remotes/origin/") {
+            if name != "HEAD" && !name.is_empty() {
+                map.insert(name.to_string(), oid);
+            }
+        } else if let Some(name) = refname.strip_prefix("refs/heads/")
+            && !name.is_empty()
+        {
+            locals.push((name.to_string(), oid));
+        }
+    }
+    for (name, oid) in locals {
+        map.insert(name, oid);
+    }
+
+    let origin_head = git_read_stdout(dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+        .map(|s| s.trim().to_string())
+        .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
+        .filter(|s| !s.is_empty());
+    let local_head = git_read_stdout(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+    let default_branch = origin_head
+        .or(local_head)
+        .or_else(|| configured_base.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+        .or_else(|| ["main", "master"].into_iter().find(|b| map.contains_key(*b)).map(str::to_string))
+        .or_else(|| map.keys().next().cloned());
+
+    let head = default_branch
+        .as_deref()
+        .and_then(|b| map.get(b).cloned())
+        .or_else(|| git_read_stdout(dir, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).and_then(|s| GitOid::parse(s.trim()).ok()));
+
+    let mut branches: Vec<BranchRef> = map.into_iter().map(|(name, head)| BranchRef { name, head }).collect();
+    if let Some(def) = &default_branch {
+        branches.sort_by(|a, b| (a.name != *def, &a.name).cmp(&(b.name != *def, &b.name)));
+    }
+    Ok(RepoRefs { repo: repo.to_string(), default_branch, head, branches })
+}
+
+fn valid_git_ref_name(r: &str) -> bool {
+    !r.is_empty() && r.len() <= 256 && !r.starts_with('-') && !r.contains("..") && !r.contains('\0') && !r.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Resolve a branch/ref name (or the repo's default branch when `git_ref` is
+/// omitted/empty) to a verified 40-char `GitOid` against Studio's local clone
+/// or publisher bare mirror.
+#[allow(clippy::result_large_err)]
+pub fn resolve_git_ref(repo: &str, git_ref: Option<&str>) -> std::result::Result<GitOid, ApiError> {
+    if !valid_repo_slug(repo) {
+        return Err(api_error(ErrorCode::InvalidSpec, format!("{repo:?} isn't a repo's owner/name.")));
+    }
+    let trimmed = git_ref.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(r) = trimmed
+        && !valid_git_ref_name(r)
+    {
+        return Err(api_error(ErrorCode::InvalidSpec, format!("Git ref {r:?} isn't a valid branch or ref name.")));
+    }
+    let Some((dir, cfg_base)) = repo_git_dir(repo) else {
+        return Err(api_error(ErrorCode::InvalidSpec, format!("Repo {repo} has no configured clone or publisher mirror on this hub: pass an explicit 40-char commit head.")));
+    };
+    if let Some(r) = trimmed {
+        let mut candidates = Vec::new();
+        if r.starts_with("refs/") || r == "HEAD" {
+            candidates.push(r.to_string());
+        } else {
+            candidates.push(format!("refs/heads/{r}"));
+            candidates.push(format!("refs/remotes/origin/{r}"));
+            candidates.push(format!("refs/tags/{r}"));
+            candidates.push(r.to_string());
+        }
+        for cand in candidates {
+            let arg = format!("{cand}^{{commit}}");
+            if let Some(out) = git_read_stdout(&dir, &["rev-parse", "--verify", "--quiet", "--end-of-options", &arg])
+                && let Ok(oid) = GitOid::parse(out.trim())
+            {
+                return Ok(oid);
+            }
+        }
+        return Err(api_error(ErrorCode::InvalidSpec, format!("Ref {r:?} wasn't found in {repo}.")));
+    }
+    let refs = git_refs_in(&dir, repo, cfg_base.as_deref()).map_err(|e| api_error(ErrorCode::Unavailable, format!("Couldn't read refs for {repo}: {e:#}")))?;
+    refs.head.ok_or_else(|| api_error(ErrorCode::InvalidSpec, format!("Couldn't determine a default branch commit for {repo}: pass ref or head.")))
+}
+
+#[derive(Deserialize)]
+struct RefsQuery {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+async fn refs_route(Query(q): Query<RefsQuery>) -> Response {
+    let repo = q.repo.as_deref().map(str::trim).unwrap_or_default().to_string();
+    if !valid_repo_slug(&repo) {
+        return error(api_error(ErrorCode::Malformed, "Pass ?repo=owner/name to list branches and refs."));
+    }
+    let res = tokio::task::spawn_blocking(move || -> std::result::Result<RepoRefs, Box<ApiError>> {
+        let Some((dir, cfg_base)) = repo_git_dir(&repo) else {
+            return Err(Box::new(api_error(ErrorCode::NotFound, format!("Repo {repo} has no configured clone or publisher mirror on this hub."))));
+        };
+        git_refs_in(&dir, &repo, cfg_base.as_deref()).map_err(|e| Box::new(api_error(ErrorCode::Unavailable, format!("Couldn't read refs for {repo}: {e:#}"))))
+    })
+    .await;
+    match res {
+        Ok(Ok(refs)) => Json(refs).into_response(),
+        Ok(Err(e)) => error(*e),
+        Err(e) => error(api_error(ErrorCode::Unavailable, format!("reading refs stopped: {e}"))),
+    }
+}
+
+/// Scan `<WH_STATE>/publisher/<owner>/<name>.git` bare mirrors (non-symlink directories only).
+fn publisher_mirror_repos() -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let root = crate::paths::state_dir().join("publisher");
+    let Ok(owners) = std::fs::read_dir(&root) else { return out };
+    for owner_entry in owners.flatten() {
+        let Ok(ft) = owner_entry.file_type() else { continue };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let owner = owner_entry.file_name().to_string_lossy().into_owned();
+        if owner == "gh" || owner.starts_with('.') {
+            continue;
+        }
+        let Ok(repos) = std::fs::read_dir(owner_entry.path()) else { continue };
+        for repo_entry in repos.flatten() {
+            let Ok(rft) = repo_entry.file_type() else { continue };
+            if rft.is_symlink() || !rft.is_dir() {
+                continue;
+            }
+            let file = repo_entry.file_name().to_string_lossy().into_owned();
+            let Some(name) = file.strip_suffix(".git") else { continue };
+            let slug = format!("{owner}/{name}");
+            if valid_repo_slug(&slug) {
+                out.insert(slug);
+            }
+        }
+    }
+    out
+}
+
+/// Read the default branch name from `.git/refs/remotes/origin/HEAD` or
+/// `HEAD` without spawning a git subprocess (works for checkouts, worktrees,
+/// and bare mirrors).
+fn head_branch_fast(dir: &FsPath) -> Option<String> {
+    let dot_git = dir.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let s = std::fs::read_to_string(&dot_git).ok()?;
+        let rel = s.trim().strip_prefix("gitdir:")?.trim();
+        let p = FsPath::new(rel);
+        if p.is_absolute() { p.to_path_buf() } else { dir.join(p) }
+    } else {
+        dir.to_path_buf()
+    };
+    if let Ok(s) = std::fs::read_to_string(git_dir.join("refs/remotes/origin/HEAD"))
+        && let Some(b) = s.trim().strip_prefix("ref: refs/remotes/origin/")
+        && !b.is_empty()
+    {
+        return Some(b.to_string());
+    }
+    let s = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    s.trim().strip_prefix("ref: refs/heads/").filter(|b| !b.is_empty()).map(str::to_string)
+}
+
+async fn repos_route(State(shared): State<Shared>) -> Response {
+    let worker_repos: Vec<(String, Vec<String>)> = {
+        let res = with_facts(&shared, |c, _| {
+            let mut st = c.prepare("SELECT label, capabilities FROM exec_workers WHERE state <> 'revoked' AND capabilities IS NOT NULL ORDER BY label")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut out = Vec::new();
+            for (label, raw) in rows {
+                if let Ok(caps) = serde_json::from_str::<crate::execution::worker::Capabilities>(&raw) {
+                    let repos: Vec<String> = caps.workspace.repos.into_iter().filter(|r| valid_repo_slug(r)).collect();
+                    if !repos.is_empty() {
+                        out.push((label, repos));
+                    }
+                }
+            }
+            Ok(out)
+        });
+        match res {
+            Ok(w) => w,
+            Err(e) => return error(as_api(e)),
+        }
+    };
+
+    let res = tokio::task::spawn_blocking(move || {
+        let mut by_repo: BTreeMap<String, RepoInfo> = BTreeMap::new();
+        for (slug, (checkout, base)) in configured_repo_entries() {
+            let exists = checkout.is_dir();
+            let entry = by_repo.entry(slug.clone()).or_insert_with(|| RepoInfo { repo: slug, configured: false, mirror: false, workers: Vec::new(), default_branch: None });
+            entry.configured = exists;
+            if entry.default_branch.is_none() {
+                entry.default_branch = base.or_else(|| exists.then(|| head_branch_fast(&checkout)).flatten());
+            }
+        }
+        let pub_root = crate::paths::state_dir().join("publisher");
+        for slug in publisher_mirror_repos() {
+            let entry = by_repo.entry(slug.clone()).or_insert_with(|| RepoInfo { repo: slug.clone(), configured: false, mirror: false, workers: Vec::new(), default_branch: None });
+            entry.mirror = true;
+            if entry.default_branch.is_none() {
+                entry.default_branch = head_branch_fast(&pub_root.join(format!("{slug}.git")));
+            }
+        }
+        for (label, repos) in worker_repos {
+            for slug in repos {
+                let entry = by_repo.entry(slug.clone()).or_insert_with(|| RepoInfo { repo: slug, configured: false, mirror: false, workers: Vec::new(), default_branch: None });
+                if !entry.workers.contains(&label) {
+                    entry.workers.push(label.clone());
+                }
+            }
+        }
+        let repos: Vec<RepoInfo> = by_repo.into_values().collect();
+        json!({ "repos": repos })
+    })
+    .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(api_error(ErrorCode::Unavailable, format!("listing repos stopped: {e}"))),
+    }
 }
 
 #[cfg(test)]
