@@ -360,48 +360,8 @@ fn shown(c: &Connection, facts: &super::dispatch::Facts, settings: &super::dispa
     let allocations: Vec<Value> = cs::allocations_of(c, id)?.into_iter().map(|a| json!({ "attempt": a.attempt, "class": a.class, "amount": a.amount, "state": a.state })).collect();
     v["allocations"] = json!(allocations);
     v["placement"] = serde_json::to_value(super::placement::explain_on(c, facts, settings, &id.hex())?)?;
-    enrich_run(c, live, &mut v)?;
+    super::views::enrich_run(c, live, &mut v)?;
     Ok(v)
-}
-
-/// Add a live remote binding's `live: {state, prompt, seen}` and
-/// any T11 `blocked_by: {delivery, state}` on the current attempt's binding.
-fn enrich_run(c: &Connection, live: &super::live::Bindings, v: &mut Value) -> Result<()> {
-    let current = v["current"].as_u64();
-    let Some(attempts) = v["attempts"].as_array_mut() else { return Ok(()) };
-    let Some(cur) = attempts.iter_mut().find(|a| a["attempt"]["n"].as_u64() == current) else { return Ok(()) };
-    let mut seen = cur.get("observation").cloned().unwrap_or(Value::Null);
-    let Some(binding) = cur.get_mut("binding").and_then(Value::as_object_mut) else { return Ok(()) };
-    if binding.get("state").and_then(Value::as_str) == Some("released") {
-        return Ok(());
-    }
-    let Some(bid) = binding.get("binding").and_then(Value::as_str).and_then(|s| crate::execution::ids::BindingId::parse(s).ok()) else {
-        return Ok(());
-    };
-    let generation = binding.get("generation").and_then(Value::as_u64).unwrap_or(1) as u32;
-    if let Some((delivery, state)) = super::bindings::blocking(c, bid, generation)? {
-        binding.insert("blocked_by".into(), json!({ "delivery": delivery, "state": state }));
-    }
-    if v["status"].as_str() != Some("ended")
-        && let Some(agent) = super::live::agent(c, bid)?
-        && agent.live()
-    {
-        if seen.get("quality").and_then(Value::as_str) != Some("unreachable")
-            && let Some((w_obs, last_seen)) = c
-                .query_row("SELECT obs_quality, last_seen_at FROM exec_workers WHERE worker_id = ?1", [agent.worker.hex()], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-                })
-                .optional()?
-            && w_obs == "unreachable"
-        {
-            seen = json!({ "quality": "unreachable", "since": last_seen.unwrap_or_default() });
-        }
-        v["live"] = match live.get(bid) {
-            Some(view) => view.live_json(seen),
-            None => json!({ "state": null, "prompt": null, "seen": seen }),
-        };
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -465,7 +425,7 @@ async fn runs_list(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Resp
         let mut out = Vec::with_capacity(runs.len());
         for r in runs {
             let mut v = serde_json::to_value(r)?;
-            enrich_run(c, &live, &mut v)?;
+            super::views::enrich_run(c, &live, &mut v)?;
             out.push(v);
         }
         Ok((out, next))

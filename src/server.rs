@@ -484,6 +484,12 @@ fn internal(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// A docket as the apps show it: its state, plus what its agents are doing
 /// now. `live` is its lead's (`agents::lead`); each of `agents` has its own.
 fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
+    let remotes: Vec<crate::control::live::ActiveRemote> =
+        crate::control::live::active_remotes(core.store.conn(), &core.live).unwrap_or_default().into_iter().filter(|r| r.docket == st.id).collect();
+    view_with(core, st, &remotes)
+}
+
+fn view_with(core: &crate::hub::Core, st: &DocketState, remotes: &[crate::control::live::ActiveRemote]) -> Value {
     // Another Mac's docket: its agents as its hub last said (`fleet::answer`).
     let peer = core.pen_away(&st.id).is_some();
     let live_of = |b: &str| if peer { crate::fleet::answer::live_of(core, &st.id, b) } else { agents::live(core, b) };
@@ -509,6 +515,9 @@ fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
     }
     v["live"] = json!(live);
     v["lead"] = json!(lead);
+    let remote_lead = remotes.iter().min_by_key(|r| r.lead_rank());
+    v["remote_live"] = json!(remote_lead.map(crate::control::live::ActiveRemote::docket_json));
+    v["remote_agents"] = json!(remotes.iter().map(crate::control::live::ActiveRemote::docket_json).collect::<Vec<_>>());
     v["agents"] = st
         .agents
         .iter()
@@ -519,6 +528,12 @@ fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
             x["runtime"] = json!(crate::runtime::of(&a.agent.block));
             x["live"] = json!(if here || (peer && a.on()) { live_of(&a.agent.block) } else { None });
             x["addr"] = json!(core.mirror.panes.get(&a.agent.block).filter(|_| here).map(|p| crate::messages::addr_of(core, p)));
+            if a.on()
+                && a.agent.host.starts_with("worker:")
+                && let Some(r) = remotes.iter().find(|r| r.host == a.agent.host && (r.block == a.agent.block || a.agent.block.is_empty()))
+            {
+                x["remote_live"] = r.docket_json();
+            }
             x
         })
         .collect();
@@ -536,8 +551,8 @@ fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
 /// A docket as the lists show it: `view`, with an intent's start, not its
 /// body, no Linear description, and only the agents on it now (a docket's
 /// own page has them whole).
-fn list_view(core: &crate::hub::Core, st: &DocketState) -> Value {
-    let mut v = view(core, st);
+fn list_view_with(core: &crate::hub::Core, st: &DocketState, remotes: &[crate::control::live::ActiveRemote]) -> Value {
+    let mut v = view_with(core, st, remotes);
     if let Some(b) = v["intent"]["body"].as_str()
         && b.chars().count() > 280
     {
@@ -570,10 +585,22 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     // Another Mac's dockets whose agents it said something new of: taken
     // once nothing here can fail before their rows are made again.
     let moved = std::mem::take(&mut core.link.agents_moved);
+    let remotes = crate::control::live::active_remotes(core.store.conn(), &core.live).map_err(internal)?;
+    let mut remotes_by_docket: std::collections::HashMap<&str, Vec<&crate::control::live::ActiveRemote>> = std::collections::HashMap::new();
+    for r in &remotes {
+        remotes_by_docket.entry(r.docket.as_str()).or_default().push(r);
+    }
     // Every client fetches this on every change: a docket's row is made
-    // again only when its state moved, it has agents on it, or another
-    // Mac's hub said what its agents do now.
-    listing.dockets(&revs, |st| st.agents_on().next().is_some() || moved.contains(&st.id), |st| list_view(&core, st));
+    // again only when its state moved, it has agents (local or remote) on it,
+    // or another Mac's hub said what its agents do now.
+    listing.dockets(
+        &revs,
+        |st| st.agents_on().next().is_some() || moved.contains(&st.id) || remotes_by_docket.contains_key(st.id.as_str()),
+        |st| {
+            let rs: Vec<crate::control::live::ActiveRemote> = remotes_by_docket.get(st.id.as_str()).into_iter().flat_map(|v| v.iter().map(|r| (*r).clone())).collect();
+            list_view_with(&core, st, &rs)
+        },
+    );
     let by_id: std::collections::HashMap<&str, &DocketState> = revs.iter().map(|r| (r.st.id.as_str(), &*r.st)).collect();
 
     // What needs you: a blocked or failed agent. One that finished its turn
@@ -599,11 +626,43 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             "stale": l.stale,
         }));
     }
+    // Fleet v2 remote bindings that are blocked on a prompt or failed.
+    for r in &remotes {
+        let what = match r.state.as_str() {
+            "blocked" => "blocked",
+            "error" => "failed",
+            _ => continue,
+        };
+        let title = by_id.get(r.docket.as_str()).map(|s| s.title.as_str());
+        asks.push(json!({
+            "docket": r.docket,
+            "block": r.block,
+            "title": title,
+            "what": what,
+            "kind": r.kind,
+            "msg": r.msg,
+            "since": r.since,
+            "app": r.app,
+            "stale": r.unreachable,
+            "remote": true,
+            "host": r.host,
+            "worker": r.worker,
+            "binding": r.binding.hex(),
+            "run": r.run.hex(),
+            "alias": r.alias,
+            "generation": r.generation,
+            "record": r.record,
+            "updated_at": r.updated_at,
+            "prompt_digest": r.prompt_digest,
+            "unreachable": r.unreachable,
+            "blocked_by": r.blocked_by,
+        }));
+    }
     // Another Mac's agents that need you, on the dockets it serves this one.
     asks.extend(crate::fleet::answer::asks(&core));
     asks.sort_by_key(|a| a["what"] != "blocked");
 
-    let agents_now: Vec<Value> = core
+    let mut agents_now: Vec<Value> = core
         .mirror
         .panes
         .values()
@@ -617,7 +676,12 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             Some(v)
         })
         .collect();
+    for r in &remotes {
+        let title = by_id.get(r.docket.as_str()).map(|s| s.title.as_str());
+        agents_now.push(r.state_agent_json(title));
+    }
 
+    drop(remotes_by_docket);
     drop(by_id);
     drop(core);
     let review = crate::review::watch::status(&shared);
@@ -6145,5 +6209,146 @@ mod tests {
         assert!(!Compressible.should_compress(&make(StatusCode::OK, Some("application/json"), &[("content-encoding", "br")], 4096)), "existing content-encoding");
         assert!(!Compressible.should_compress(&make(StatusCode::OK, Some("application/json"), &[("x-wh-control-sig", "abc")], 4096)), "x-wh-control-sig");
         assert!(!Compressible.should_compress(&make(StatusCode::OK, Some("application/json"), &[("x-wh-pair", "abc")], 4096)), "x-wh-pair");
+    }
+
+    #[tokio::test]
+    async fn api_state_and_snapshot_project_remote_fleet_v2_live_state() {
+        use crate::execution::ids::{BindingId, CorrelationId, DeliveryId, Digest, OfferId, RunId, WorkerId};
+        use crate::execution::spec::{AgentApp, AgentProfile, Placement, Priority, Resources, RoleKind, RoleSpec, RunSpec, SPEC_VERSION, Target, WorkspaceSpec};
+        use crate::execution::wire::{CapacityNow, Coverage, Inventory, PaneSeen, PromptSeen, RuntimeInventory};
+        use rusqlite::params;
+        use std::collections::BTreeSet;
+
+        let mut core = crate::hub::test_core();
+        let docket = core.open(&Who::Owner, "Remote Fleet UI", json!({})).unwrap();
+        let now = crate::time::now_ms();
+        let worker = WorkerId(crate::control::store::new_id());
+        let run = RunId(crate::control::store::new_id());
+        let binding = BindingId(crate::control::store::new_id());
+        let del = DeliveryId(crate::control::store::new_id());
+        let spec = RunSpec {
+            v: SPEC_VERSION,
+            target: Target::Docket { docket: docket.clone() },
+            role: RoleSpec { kind: RoleKind::Builder, instance: None, label: Some("builder".into()), round: None },
+            agent: AgentProfile { app: AgentApp::ClaudeCode, model: None, effort: None },
+            prompt: None,
+            workspace: WorkspaceSpec::Folder { path: "/Users/laptop/git/api".into() },
+            placement: Placement::Pin { worker, requires: BTreeSet::new() },
+            resources: Resources { slots: 1 },
+            priority: Priority::Normal,
+            title: None,
+        };
+        let spec_s = serde_json::to_string(&spec).unwrap();
+        {
+            let conn = core.store.conn_for_tests();
+            conn.execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, obs_quality, created_at, updated_at)
+                 VALUES (?1, 'host', 'laptop', 'k1', 1, 'active', '{}', 'current', ?2, ?2)",
+                params![worker.hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, desired, status, revision, current_n, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'builder', ?3, ?4, '{}', 'owner', 'api', 'run', 'running', 1, 1, ?5, ?5)",
+                params![run.hex(), docket, spec_s, Digest::of(spec_s.as_bytes()).as_str(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_attempts (run_id, n, worker_id, enrollment, phase, revision, activation, kind, offer_id, workspace_key, created_at, updated_at)
+                 VALUES (?1, 1, ?2, 1, 'running', 1, 'required', 'remote', ?3, 'folder:/Users/laptop/git/api', ?4, ?4)",
+                params![run.hex(), worker.hex(), OfferId(crate::control::store::new_id()).hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_bindings (binding_id, run_id, n, generation, worker_id, runtime, instance, session, label, activation, correlation, state, block, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 1, ?3, 'rex', 'inst-1', 'wheelhouse', ?4, 'required', ?5, 'live', 'block:42', ?6, ?6)",
+                params![binding.hex(), run.hex(), worker.hex(), docket, CorrelationId(crate::control::store::new_id()).hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_deliveries (delivery_id, binding_id, generation, kind, text_digest, state, text, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'prompt', ?3, 'uncertain', 'check it', ?4, ?4)",
+                params![del.hex(), binding.hex(), Digest::of(b"check it").as_str(), now],
+            )
+            .unwrap();
+        }
+        // Populate live prompt state via worker inventory.
+        let words = "Allow running cargo test?".to_string();
+        let whash = crate::approve::prompt_sha256(&words);
+        let p_digest = crate::approve::prompt_digest("rec-1", &now, Some(&whash));
+        let inv = Inventory {
+            revision: 1,
+            base: None,
+            runtimes: vec![RuntimeInventory {
+                instance: "inst-1".into(),
+                boot: "b1".into(),
+                coverage: Coverage::Complete,
+                panes: vec![PaneSeen {
+                    block: "block:42".into(),
+                    session: "wheelhouse".into(),
+                    label: docket.clone(),
+                    binding: Some((binding, 1)),
+                    correlation: None,
+                    state: Some("blocked".into()),
+                    input: None,
+                    prompt: Some(PromptSeen { kind: "permission".into(), record: "rec-1".into(), updated_at: now.clone(), words: Some(words.clone()), digest: p_digest.clone() }),
+                }],
+                unmanaged: 0,
+            }],
+            reservations: Vec::new(),
+            launches: Vec::new(),
+            subagents: Vec::new(),
+            capacity: CapacityNow { slots_total: 4, slots_free: 3, unmanaged_agents: 0, disk_free_mb: 10000, draining: false },
+        };
+        core.live.apply_inventory(core.store.conn(), worker, &inv).unwrap();
+
+        let shared = Shared::new(core);
+        let app = router(shared.clone());
+
+        // 1. `/api/state` projects remote binding into top-level `agents`, `asks`, and docket `remote_agents`/`remote_live`.
+        let (st, state_v) = get_json(&app, "/api/state").await;
+        assert_eq!(st, StatusCode::OK, "{state_v}");
+        let agents = state_v["agents"].as_array().unwrap();
+        let ag = agents.iter().find(|a| a["binding"] == binding.hex()).expect("remote binding must appear in /api/state agents");
+        assert_eq!(ag["docket"], docket);
+        assert_eq!(ag["title"], "Remote Fleet UI");
+        assert_eq!(ag["block"], "block:42");
+        assert_eq!(ag["app"], "claude-code");
+        assert_eq!(ag["state"], "blocked");
+        assert_eq!(ag["host"], "worker:laptop");
+        assert_eq!(ag["worker"], "laptop");
+        assert_eq!(ag["run"], run.hex());
+        assert_eq!(ag["alias"], format!("{docket}/r1"));
+        assert_eq!(ag["generation"], 1);
+        assert_eq!(ag["remote"], true);
+        assert_eq!(ag["unreachable"], false);
+        assert_eq!(ag["prompt_digest"], p_digest.as_str());
+        assert_eq!(ag["blocked_by"]["delivery"], del.hex());
+        assert_eq!(ag["blocked_by"]["state"], "uncertain");
+        assert_eq!(ag["short"], true);
+        assert_eq!(ag["plain"], true);
+
+        let asks = state_v["asks"].as_array().unwrap();
+        assert!(asks.iter().any(|a| a["binding"] == binding.hex() && a["what"] == "blocked" && a["remote"] == true), "asks: {asks:?}");
+
+        let d_row = state_v["dockets"].as_array().unwrap().iter().find(|x| x["id"] == docket).unwrap();
+        assert_eq!(d_row["remote_live"]["binding"], binding.hex());
+        assert_eq!(d_row["remote_live"]["state"], "blocked");
+        assert_eq!(d_row["remote_agents"].as_array().unwrap().len(), 1);
+
+        // 2. `/api/v1/snapshot` run object includes `live` (`state`, `state_since`, `prompt`, `seen`) and `blocked_by`.
+        let (st, snap) = get_json(&app, "/api/v1/snapshot?kinds=run").await;
+        assert_eq!(st, StatusCode::OK, "{snap}");
+        let run_item = snap["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["subject"]["kind"] == "run" && i["subject"]["run"] == run.hex())
+            .unwrap_or_else(|| panic!("run in snapshot: {snap}"));
+        let run_obj = &run_item["object"];
+        assert_eq!(run_obj["live"]["state"], "blocked", "{run_obj}");
+        assert!(run_obj["live"]["state_since"].is_string(), "{run_obj}");
+        assert_eq!(run_obj["live"]["prompt"]["digest"], p_digest.as_str(), "{run_obj}");
+        assert_eq!(run_obj["attempts"][0]["binding"]["blocked_by"]["delivery"], del.hex(), "{run_obj}");
     }
 }

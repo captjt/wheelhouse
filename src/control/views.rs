@@ -32,6 +32,10 @@ pub trait LinkSource {
     fn provider_link(&self, _p: ProviderId) -> Option<LinkView> {
         None
     }
+    /// Live remote bindings state (`Core::live`) so change-feed run views include `live`.
+    fn live_bindings(&self) -> Option<crate::control::live::Bindings> {
+        None
+    }
 }
 
 /// One runtime as a worker's link last saw it: its `RuntimeCap`
@@ -80,6 +84,48 @@ pub fn run_object(c: &Connection, id: RunId) -> Result<Option<RunObject>> {
     let states = attempts.iter().map(|a| cs::attempt_state(c, &r, a)).collect::<Result<Vec<_>>>()?;
     let results = cs::admitted_results(c, id)?;
     Ok(Some(RunObject { run: r.state_with(states, results), permitted }))
+}
+
+/// Add a live remote binding's `live: {state, state_since, prompt, seen}` and
+/// any T11 `blocked_by: {delivery, state}` on the current attempt's binding.
+/// Shared between `GET /api/v1/runs*` and the `/api/v1/snapshot` + `/api/v1/changes` feed.
+pub fn enrich_run(c: &Connection, live: &super::live::Bindings, v: &mut serde_json::Value) -> Result<()> {
+    use serde_json::{Value, json};
+    let current = v["current"].as_u64();
+    let Some(attempts) = v["attempts"].as_array_mut() else { return Ok(()) };
+    let Some(cur) = attempts.iter_mut().find(|a| a["attempt"]["n"].as_u64() == current) else { return Ok(()) };
+    let mut seen = cur.get("observation").cloned().unwrap_or(Value::Null);
+    let Some(binding) = cur.get_mut("binding").and_then(Value::as_object_mut) else { return Ok(()) };
+    if binding.get("state").and_then(Value::as_str) == Some("released") {
+        return Ok(());
+    }
+    let Some(bid) = binding.get("binding").and_then(Value::as_str).and_then(|s| crate::execution::ids::BindingId::parse(s).ok()) else {
+        return Ok(());
+    };
+    let generation = binding.get("generation").and_then(Value::as_u64).unwrap_or(1) as u32;
+    if let Some((delivery, state)) = super::bindings::blocking(c, bid, generation)? {
+        binding.insert("blocked_by".into(), json!({ "delivery": delivery, "state": state }));
+    }
+    if v["status"].as_str() != Some("ended")
+        && let Some(agent) = super::live::agent(c, bid)?
+        && agent.live()
+    {
+        if seen.get("quality").and_then(Value::as_str) != Some("unreachable")
+            && let Some((w_obs, last_seen)) = c
+                .query_row("SELECT obs_quality, last_seen_at FROM exec_workers WHERE worker_id = ?1", [agent.worker.hex()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+            && w_obs == "unreachable"
+        {
+            seen = json!({ "quality": "unreachable", "since": last_seen.unwrap_or_default() });
+        }
+        v["live"] = match live.get(bid) {
+            Some(view) => view.live_json(seen),
+            None => json!({ "state": null, "state_since": null, "prompt": null, "seen": seen }),
+        };
+    }
+    Ok(())
 }
 
 /// What a command may do to a run now (`permitted`), in its order.

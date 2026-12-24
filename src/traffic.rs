@@ -57,11 +57,15 @@ fn excerpt(body: &str) -> String {
     out
 }
 
-/// The app a pane runs, as the apps name it, while the hub can see the pane.
+/// The app a pane or Fleet v2 binding runs, as the apps name it.
 /// The app's id (`claude-code`, `codex`, `agy`, `pi`), as `/api/state`'s agents give it.
 fn app_of(core: &Core, block: Option<&str>) -> Option<String> {
     let b = block?;
-    core.mirror.panes.get(b).and_then(|p| p.app()).map(str::to_string)
+    if let Some(app) = core.mirror.panes.get(b).and_then(|p| p.app()) {
+        return Some(app.to_string());
+    }
+    let bid = crate::control::live::binding_of_key(b)?;
+    crate::control::live::binding_app(core.store.conn(), bid).ok().flatten()
 }
 
 fn message(core: &Core, m: &Message) -> Value {
@@ -104,21 +108,146 @@ fn prompt(core: &Core, p: &TrafficPrompt) -> Value {
     })
 }
 
+fn delivery_status(state: &str) -> &str {
+    match state {
+        "delivered" => "sent",
+        "sent" => "sending",
+        "queued" => "queued",
+        "refused" | "stale" | "uncertain" => "failed",
+        other => other,
+    }
+}
+
+struct DeliveryRow {
+    rowid: i64,
+    delivery_id: String,
+    binding_id: String,
+    docket: String,
+    worker: String,
+    pane: String,
+    kind: String,
+    state: String,
+    disposition: Option<String>,
+    text: String,
+    created_at: String,
+    updated_at: String,
+}
+
+fn delivery_prompt_json(core: &Core, d: &DeliveryRow, full_body: bool) -> Value {
+    let to_block = format!("binding:{}", d.binding_id);
+    let to_app = app_of(core, Some(&to_block));
+    let sent_at = (d.state == "delivered").then(|| d.updated_at.clone());
+    let mut v = json!({
+        "id": -d.rowid,
+        "docket": d.docket,
+        "to": format!("{}/{}", d.worker, d.pane),
+        "to_block": to_block,
+        "to_app": to_app,
+        "excerpt": excerpt(&d.text),
+        "size": d.text.chars().count(),
+        "status": delivery_status(&d.state),
+        "state": d.state,
+        "kind": d.kind,
+        "disposition": d.disposition,
+        "delivery": d.delivery_id,
+        "binding": d.binding_id,
+        "worker": d.worker,
+        "remote": true,
+        "created_at": d.created_at,
+        "sent_at": sent_at,
+    });
+    if full_body {
+        v["body"] = json!(d.text);
+    }
+    v
+}
+
+fn deliveries_traffic(core: &Core, since: &str, after: Option<&str>, limit: usize) -> Result<Vec<DeliveryRow>> {
+    use rusqlite::params;
+    let mut st = core.store.conn().prepare(
+        "SELECT d.rowid, d.delivery_id, d.binding_id, r.docket, COALESCE(w.label, ''),
+                CASE WHEN b.label <> '' THEN b.label ELSE r.docket END,
+                d.kind, d.state, d.disposition, COALESCE(d.text, ''), d.created_at, d.updated_at
+         FROM exec_deliveries d
+         JOIN exec_bindings b ON b.binding_id = d.binding_id
+         JOIN exec_runs r ON r.run_id = b.run_id
+         LEFT JOIN exec_workers w ON w.worker_id = b.worker_id
+         WHERE d.kind NOT IN ('approve', 'deny')
+           AND (d.created_at >= ?1 OR d.state IN ('queued', 'sent', 'uncertain') OR (?3 IS NOT NULL AND d.updated_at >= ?3))
+         ORDER BY d.rowid DESC LIMIT ?2",
+    )?;
+    let rows = st.query_map(params![since, limit as i64, after], |r| {
+        Ok(DeliveryRow {
+            rowid: r.get(0)?,
+            delivery_id: r.get(1)?,
+            binding_id: r.get(2)?,
+            docket: r.get(3)?,
+            worker: r.get(4)?,
+            pane: r.get(5)?,
+            kind: r.get(6)?,
+            state: r.get(7)?,
+            disposition: r.get(8)?,
+            text: r.get(9)?,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn delivery_by_rowid(core: &Core, rowid: i64) -> Result<Option<DeliveryRow>> {
+    use rusqlite::{OptionalExtension, params};
+    Ok(core
+        .store
+        .conn()
+        .query_row(
+            "SELECT d.rowid, d.delivery_id, d.binding_id, r.docket, COALESCE(w.label, ''),
+                    CASE WHEN b.label <> '' THEN b.label ELSE r.docket END,
+                    d.kind, d.state, d.disposition, COALESCE(d.text, ''), d.created_at, d.updated_at
+             FROM exec_deliveries d
+             JOIN exec_bindings b ON b.binding_id = d.binding_id
+             JOIN exec_runs r ON r.run_id = b.run_id
+             LEFT JOIN exec_workers w ON w.worker_id = b.worker_id
+             WHERE d.rowid = ?1 AND d.kind NOT IN ('approve', 'deny')",
+            params![rowid],
+            |r| {
+                Ok(DeliveryRow {
+                    rowid: r.get(0)?,
+                    delivery_id: r.get(1)?,
+                    binding_id: r.get(2)?,
+                    docket: r.get(3)?,
+                    worker: r.get(4)?,
+                    pane: r.get(5)?,
+                    kind: r.get(6)?,
+                    state: r.get(7)?,
+                    disposition: r.get(8)?,
+                    text: r.get(9)?,
+                    created_at: r.get(10)?,
+                    updated_at: r.get(11)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// The traffic in a window (`window` seconds back), or what changed since
 /// `after` (a cursor, already checked with [`cursor`]).
 pub fn traffic(core: &Core, window_secs: u64, after: Option<&str>) -> Result<Value> {
     let since = crate::time::ms_ago(window(Some(window_secs)) as i64);
     let msgs = core.store.messages_traffic(&since, after, MAX_ROWS)?;
     let prompts = core.store.prompts_traffic(&since, after, MAX_ROWS)?;
+    let deliveries = deliveries_traffic(core, &since, after, MAX_ROWS)?;
     // The next ask starts from the latest change seen: in what came back,
     // or anywhere when nothing did (so a quiet window's cursor still moves).
-    let latest = msgs.iter().map(|m| m.updated_at.as_str()).max().map(str::to_string);
+    let latest = msgs.iter().map(|m| m.updated_at.as_str()).chain(deliveries.iter().map(|d| d.updated_at.as_str())).max().map(str::to_string);
     let cursor = match (latest, after) {
         (Some(l), Some(a)) if a > l.as_str() => a.to_string(),
         (Some(l), _) => l,
         (None, Some(a)) => a.to_string(),
         (None, None) => core.store.messages_changed_last()?.unwrap_or_else(crate::time::now_ms),
     };
+    let mut prompt_rows: Vec<Value> = prompts.iter().map(|p| prompt(core, p)).collect();
+    prompt_rows.extend(deliveries.iter().map(|d| delivery_prompt_json(core, d, false)));
     Ok(json!({
         "now": crate::time::now_ms(),
         "since": since,
@@ -126,7 +255,7 @@ pub fn traffic(core: &Core, window_secs: u64, after: Option<&str>) -> Result<Val
         "whole": after.is_none(),
         "more": msgs.len() >= MAX_ROWS,
         "messages": msgs.iter().map(|m| message(core, m)).collect::<Vec<_>>(),
-        "prompts": prompts.iter().map(|p| prompt(core, p)).collect::<Vec<_>>(),
+        "prompts": prompt_rows,
     }))
 }
 
@@ -138,6 +267,7 @@ pub fn one(core: &Core, kind: &str, id: i64) -> Result<Option<Value>> {
             v["body"] = json!(m.body);
             v
         })),
+        "prompts" if id < 0 => Ok(delivery_by_rowid(core, -id)?.map(|d| delivery_prompt_json(core, &d, true))),
         "prompts" => Ok(core.store.prompt(id)?.map(|p| {
             let mut v = prompt(core, &p);
             v["body"] = json!(p.body);
@@ -320,5 +450,112 @@ mod tests {
         let v = traffic(&core, 3600, None).unwrap();
         assert_eq!(v["messages"][0]["from_member"], "sam");
         assert!(v["messages"][0]["to_member"].is_null());
+    }
+
+    #[test]
+    fn remote_bindings_resolve_app_and_deliveries_appear_in_traffic() {
+        use crate::execution::ids::{BindingId, CorrelationId, DeliveryId, Digest, OfferId, RunId, WorkerId};
+        use crate::execution::spec::{AgentApp, AgentProfile, Placement, Priority, Resources, RoleKind, RoleSpec, RunSpec, SPEC_VERSION, Target, WorkspaceSpec};
+        use rusqlite::params;
+        use std::collections::BTreeSet;
+
+        let mut core = test_core();
+        let d = core.open(&Who::Owner, "Remote work", json!({})).unwrap();
+        let now = crate::time::now_ms();
+        let worker = WorkerId(crate::control::store::new_id());
+        let run = RunId(crate::control::store::new_id());
+        let binding = BindingId(crate::control::store::new_id());
+        let del = DeliveryId(crate::control::store::new_id());
+        let ans = DeliveryId(crate::control::store::new_id());
+        let spec = RunSpec {
+            v: SPEC_VERSION,
+            target: Target::Docket { docket: d.clone() },
+            role: RoleSpec { kind: RoleKind::Agent, instance: None, label: None, round: None },
+            agent: AgentProfile { app: AgentApp::Codex, model: None, effort: None },
+            prompt: None,
+            workspace: WorkspaceSpec::Folder { path: "/tmp/api".into() },
+            placement: Placement::Pin { worker, requires: BTreeSet::new() },
+            resources: Resources { slots: 1 },
+            priority: Priority::Normal,
+            title: None,
+        };
+        let spec_s = serde_json::to_string(&spec).unwrap();
+        {
+            let conn = core.store.conn_for_tests();
+            conn.execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at)
+                 VALUES (?1, 'host', 'laptop', 'k1', 1, 'active', '{}', ?2, ?2)",
+                params![worker.hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, desired, status, revision, current_n, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'agent', ?3, ?4, '{}', 'owner', 'api', 'run', 'running', 1, 1, ?5, ?5)",
+                params![run.hex(), d, spec_s, Digest::of(spec_s.as_bytes()).as_str(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_attempts (run_id, n, worker_id, enrollment, phase, revision, activation, kind, offer_id, workspace_key, created_at, updated_at)
+                 VALUES (?1, 1, ?2, 1, 'running', 1, 'required', 'remote', ?3, 'folder:/tmp/api', ?4, ?4)",
+                params![run.hex(), worker.hex(), OfferId(crate::control::store::new_id()).hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_bindings (binding_id, run_id, n, generation, worker_id, runtime, instance, label, activation, correlation, state, block, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 1, ?3, 'rex', 'inst-1', ?4, 'required', ?5, 'live', 'block:10', ?6, ?6)",
+                params![binding.hex(), run.hex(), worker.hex(), d, CorrelationId(crate::control::store::new_id()).hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_deliveries (delivery_id, binding_id, generation, kind, text_digest, state, text, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'prompt', ?3, 'delivered', 'Please rebase onto main', ?4, ?4)",
+                params![del.hex(), binding.hex(), Digest::of(b"Please rebase onto main").as_str(), now],
+            )
+            .unwrap();
+            // Approval answers must NOT show up as prompts in Traffic.
+            conn.execute(
+                "INSERT INTO exec_deliveries (delivery_id, binding_id, generation, kind, text_digest, state, text, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'approve', ?3, 'delivered', '', ?4, ?4)",
+                params![ans.hex(), binding.hex(), Digest::of(b"").as_str(), now],
+            )
+            .unwrap();
+        }
+        let bkey = crate::control::live::message_key(binding);
+        let mid = core
+            .store
+            .insert_message(&Message {
+                docket: Some(d.clone()),
+                from_addr: format!("laptop/{d}"),
+                from_block: Some(bkey.clone()),
+                to_addr: "me".into(),
+                body: "Ready for review".into(),
+                status: "open".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let v = traffic(&core, 3600, None).unwrap();
+        let m = v["messages"].as_array().unwrap().iter().find(|x| x["id"] == mid).unwrap();
+        assert_eq!(m["from_app"], "codex", "binding:<hex> must resolve from_app from exec_runs: {m}");
+
+        let prompts = v["prompts"].as_array().unwrap();
+        assert_eq!(prompts.len(), 1, "only non-answer deliveries appear in prompts: {prompts:?}");
+        let p = &prompts[0];
+        let pid = p["id"].as_i64().unwrap();
+        assert!(pid < 0, "remote delivery uses negative integer rowid id: {p}");
+        assert_eq!(p["docket"], d);
+        assert_eq!(p["to_block"], bkey);
+        assert_eq!(p["to_app"], "codex");
+        assert_eq!(p["worker"], "laptop");
+        assert_eq!(p["delivery"], del.hex());
+        assert_eq!(p["remote"], true);
+        assert_eq!(p["status"], "sent");
+        assert!(p["sent_at"].is_string());
+        assert_eq!(p["excerpt"], "Please rebase onto main");
+
+        let full = one(&core, "prompts", pid).unwrap().unwrap();
+        assert_eq!(full["body"], "Please rebase onto main");
     }
 }

@@ -130,6 +130,199 @@ pub fn agent_of(c: &Connection, a: AttemptRef) -> Result<Option<Agent>> {
     }
 }
 
+/// The app id (`claude-code`, `codex`, `agy`, `pi`) for any binding, live or ended.
+pub fn binding_app(c: &Connection, binding: BindingId) -> Result<Option<String>> {
+    let Some(b) = cs::binding(c, binding)? else { return Ok(None) };
+    let Some(run) = cs::run(c, b.run_id)? else { return Ok(None) };
+    let spec = run.spec()?;
+    Ok(Some(cs::word(&spec.agent.app)))
+}
+
+/// Active Fleet v2 remote binding projected for `/api/state` and docket views.
+#[derive(Clone, Debug)]
+pub struct ActiveRemote {
+    pub docket: String,
+    pub block: String,
+    pub app: String,
+    pub role: Option<String>,
+    pub state: String,
+    pub since: Option<String>,
+    pub msg: Option<String>,
+    pub kind: Option<String>,
+    pub record: Option<String>,
+    pub updated_at: Option<String>,
+    pub host: String,
+    pub worker: String,
+    pub binding: BindingId,
+    pub run: RunId,
+    pub alias: String,
+    pub generation: u32,
+    pub unreachable: bool,
+    pub blocked_by: Option<Value>,
+    pub prompt: Option<PromptSeen>,
+    pub prompt_digest: Option<String>,
+    pub short: bool,
+    pub plain: bool,
+    pub last_turn: Option<String>,
+    pub turn_at: Option<String>,
+}
+
+impl ActiveRemote {
+    /// Priority for picking the lead remote agent on a docket:
+    /// `blocked` > `error` > `working` > `idle` > other.
+    pub fn lead_rank(&self) -> u8 {
+        match self.state.as_str() {
+            "blocked" => 0,
+            "error" => 1,
+            "working" => 2,
+            "idle" => 3,
+            _ => 4,
+        }
+    }
+
+    /// JSON shape for `/api/state`'s top-level unified `agents` array.
+    pub fn state_agent_json(&self, title: Option<&str>) -> Value {
+        json!({
+            "docket": self.docket,
+            "title": title,
+            "block": self.block,
+            "app": self.app,
+            "role": self.role,
+            "state": self.state,
+            "since": self.since,
+            "msg": self.msg,
+            "kind": self.kind,
+            "record": self.record,
+            "updated_at": self.updated_at,
+            "host": self.host,
+            "worker": self.worker,
+            "binding": self.binding.hex(),
+            "run": self.run.hex(),
+            "alias": self.alias,
+            "generation": self.generation,
+            "remote": true,
+            "unreachable": self.unreachable,
+            "blocked_by": self.blocked_by,
+            "prompt_digest": self.prompt_digest,
+            "short": self.short,
+            "plain": self.plain,
+        })
+    }
+
+    /// JSON shape for docket `remote_agents` and `remote_live`.
+    pub fn docket_json(&self) -> Value {
+        json!({
+            "docket": self.docket,
+            "block": self.block,
+            "app": self.app,
+            "role": self.role,
+            "state": self.state,
+            "state_since": self.since,
+            "since": self.since,
+            "msg": self.msg,
+            "worker": self.worker,
+            "host": self.host,
+            "binding": self.binding.hex(),
+            "run": self.run.hex(),
+            "alias": self.alias,
+            "generation": self.generation,
+            "remote": true,
+            "unreachable": self.unreachable,
+            "prompt": self.prompt,
+            "prompt_digest": self.prompt_digest,
+            "blocked_by": self.blocked_by,
+            "last_turn": self.last_turn,
+            "turn_at": self.turn_at,
+        })
+    }
+}
+
+/// Every active Fleet v2 remote binding across non-ended remote attempts on
+/// active/draining workers (excluding the embedded worker).
+pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemote>> {
+    let embedded = cs::embedded_worker(c)?.map(|w| w.hex());
+    let mut st = c.prepare(
+        "SELECT b.binding_id, b.run_id, b.generation, b.block, b.created_at,
+                r.docket, r.ordinal, r.spec,
+                w.worker_id, w.label, w.obs_quality
+         FROM exec_bindings b
+         JOIN exec_attempts a ON a.run_id = b.run_id AND a.n = b.n
+         JOIN exec_runs r ON r.run_id = b.run_id
+         JOIN exec_workers w ON w.worker_id = b.worker_id
+         WHERE a.phase <> 'ended'
+           AND a.kind = 'remote'
+           AND b.state <> 'released'
+           AND w.state IN ('active', 'draining')
+         ORDER BY b.created_at",
+    )?;
+    type Row = (String, String, u32, Option<String>, String, String, u32, String, String, String, String);
+    let rows: Vec<Row> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (bid_s, run_s, generation, block, created_at, docket, ordinal, spec_s, worker_s, worker_label, obs_quality) in rows {
+        if embedded.as_deref() == Some(worker_s.as_str()) {
+            continue;
+        }
+        let (Ok(binding), Ok(run)) = (BindingId::parse(&bid_s), RunId::parse(&run_s)) else { continue };
+        let Ok(spec) = serde_json::from_str::<crate::execution::spec::RunSpec>(&spec_s) else { continue };
+        let app = cs::word(&spec.agent.app);
+        let role = match spec.role.label {
+            Some(l) if !l.is_empty() => Some(l),
+            _ => match spec.role.kind {
+                crate::execution::spec::RoleKind::Agent => None,
+                k => Some(cs::word(&k)),
+            },
+        };
+        let view = live.get(binding);
+        let prompt = view.as_ref().and_then(|v| v.prompt.clone());
+        let state = if prompt.is_some() { "blocked".to_string() } else { view.as_ref().and_then(|v| v.state.clone()).unwrap_or_else(|| "running".into()) };
+        let since = view
+            .as_ref()
+            .and_then(|v| v.state_since.clone())
+            .or_else(|| prompt.as_ref().map(|p| p.updated_at.clone()))
+            .or_else(|| view.as_ref().and_then(|v| v.hook_at.clone()))
+            .or(Some(created_at));
+        let msg =
+            prompt.as_ref().and_then(|p| p.words.clone().or_else(|| (!p.record.is_empty()).then(|| p.record.clone()))).or_else(|| view.as_ref().and_then(|v| v.last_turn.clone()));
+        let kind = prompt.as_ref().map(|p| p.kind.clone());
+        let record = prompt.as_ref().map(|p| p.record.clone());
+        let updated_at = prompt.as_ref().map(|p| p.updated_at.clone());
+        let prompt_digest = prompt.as_ref().map(|p| p.digest.as_str().to_string());
+        let short = prompt.as_ref().is_some_and(|p| p.words.as_deref().is_some_and(|w| w.lines().count() <= 4));
+        let plain = prompt.as_ref().is_some_and(|p| p.words.is_some());
+        let blocked_by = super::bindings::blocking(c, binding, generation)?.map(|(delivery, st)| json!({ "delivery": delivery, "state": st }));
+        let unreachable = obs_quality == "unreachable";
+        out.push(ActiveRemote {
+            alias: format!("{docket}/r{ordinal}"),
+            docket,
+            block: block.unwrap_or_default(),
+            app,
+            role,
+            state,
+            since,
+            msg,
+            kind,
+            record,
+            updated_at,
+            host: format!("worker:{worker_label}"),
+            worker: worker_label,
+            binding,
+            run,
+            generation,
+            unreachable,
+            blocked_by,
+            prompt,
+            prompt_digest,
+            short,
+            plain,
+            last_turn: view.as_ref().and_then(|v| v.last_turn.clone()),
+            turn_at: view.as_ref().and_then(|v| v.turn_at.clone()),
+        });
+    }
+    Ok(out)
+}
+
 // ---- what the worker's events said lately --------------------------------------------
 
 /// One remote binding as its worker's events left it.
@@ -204,9 +397,9 @@ pub struct RemoteAgentSubagents {
 }
 
 impl View {
-    /// `GET /api/v1/runs/{run}`'s `live: {state, prompt, seen}` object.
+    /// `GET /api/v1/runs/{run}` and change-feed `run:<id>`'s `live` object.
     pub fn live_json(&self, seen: Value) -> Value {
-        json!({ "state": self.state, "prompt": self.prompt, "seen": seen })
+        json!({ "state": self.state, "state_since": self.state_since, "prompt": self.prompt, "seen": seen })
     }
 }
 
