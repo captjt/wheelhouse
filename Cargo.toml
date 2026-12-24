@@ -20,6 +20,7 @@ path = "src/main.rs"
 faults = ["dep:tower"]
 
 [dev-dependencies]
+flate2 = "1.1"
 # MockServer, for the Rex adapter's tests.
 rex-rs = { version = "=0.1.1", features = ["testing"] }
 tower = { version = "0.5", features = ["util"] }
@@ -49,4 +50,5 @@ time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tower = { version = "0.5", features = ["util"], optional = true }
+tower-http = { version = "0.6.11", features = ["compression-gzip"] }
 web-push-native = "0.5.0"

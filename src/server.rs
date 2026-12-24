@@ -35,8 +35,64 @@ pub fn http_addr() -> Option<std::net::SocketAddr> {
     if v == "off" { None } else { v.parse().ok() }
 }
 
+/// Responses eligible for gzip compression on browser and owner API routes.
+#[derive(Clone, Copy, Default)]
+struct Compressible;
+
+impl tower_http::compression::Predicate for Compressible {
+    fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool
+    where
+        B: axum::body::HttpBody,
+    {
+        let status = response.status();
+        if !status.is_success() || matches!(status, StatusCode::NO_CONTENT | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED) {
+            return false;
+        }
+        let h = response.headers();
+        if h.contains_key(header::CONTENT_ENCODING) || h.contains_key("x-wh-control-sig") || h.contains_key("x-wh-pair") {
+            return false;
+        }
+        if response.body().size_hint().exact().is_some_and(|n| n < 1024) {
+            return false;
+        }
+        let Some(ct) = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        let mime = ct.split(';').next().unwrap_or("").trim();
+        let Some((kind, sub)) = mime.split_once('/') else {
+            return false;
+        };
+        let (kind, sub) = (kind.trim(), sub.trim());
+        if kind.eq_ignore_ascii_case("text") {
+            return !sub.eq_ignore_ascii_case("event-stream");
+        }
+        if kind.eq_ignore_ascii_case("audio") || kind.eq_ignore_ascii_case("video") {
+            return false;
+        }
+        if kind.eq_ignore_ascii_case("image") {
+            return sub.eq_ignore_ascii_case("svg+xml");
+        }
+        if kind.eq_ignore_ascii_case("application") {
+            return sub.eq_ignore_ascii_case("json")
+                || sub.eq_ignore_ascii_case("x-ndjson")
+                || sub.eq_ignore_ascii_case("manifest+json")
+                || sub.eq_ignore_ascii_case("javascript")
+                || sub.eq_ignore_ascii_case("xml");
+        }
+        false
+    }
+}
+
+fn compression_layer() -> tower_http::compression::CompressionLayer<Compressible> {
+    tower_http::compression::CompressionLayer::new().gzip(true).quality(tower_http::compression::CompressionLevel::Default).compress_when(Compressible)
+}
+
 pub fn router(shared: Shared) -> Router {
-    Router::new()
+    router_inner(shared, false)
+}
+
+fn router_inner(shared: Shared, compress: bool) -> Router {
+    let mut app_routes = Router::new()
         .route("/api/state", get(state))
         .route("/api/status", get(status))
         .route("/api/fleet", get(fleet))
@@ -140,9 +196,8 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/memory/given", get(memory_given))
         .route("/api/memory/preview", post(memory_preview))
         .route("/api/memory/map", get(memory_map))
-        .route("/api/events", get(events))
         .merge(crate::team::api::routes())
-        .merge(crate::fleet::api::routes())
+        .merge(crate::fleet::api::app_routes())
         .merge(crate::control::api::routes())
         .merge(crate::control::changes::routes())
         .merge(crate::control::pools::routes())
@@ -153,12 +208,23 @@ pub fn router(shared: Shared) -> Router {
         .merge(crate::control::health::routes())
         .merge(crate::control::bindings::routes())
         .merge(crate::control::enroll::routes())
-        .merge(crate::control::worker_api::routes(shared.clone()))
-        .merge(crate::control::agent_api::routes(shared.clone()))
         .merge(crate::worker::remote::routes())
         .merge(crate::worker::status::routes())
         .fallback(asset)
-        .layer(middleware::from_fn(etag))
+        .layer(middleware::from_fn(etag));
+    if compress {
+        app_routes = app_routes.layer(compression_layer());
+    }
+
+    // Streaming and signed peer/worker/agent routes bypass etag and compression.
+    let raw_routes = Router::new()
+        .route("/api/events", get(events))
+        .merge(crate::fleet::api::peer_routes())
+        .merge(crate::control::worker_api::routes(shared.clone()))
+        .merge(crate::control::agent_api::routes(shared.clone()));
+
+    app_routes
+        .merge(raw_routes)
         // An agent never answers its own permission prompt (crate::peer).
         .layer(middleware::from_fn_with_state(shared.clone(), crate::peer::no_agent_answers))
         .layer(middleware::from_fn_with_state(shared.clone(), guard))
@@ -245,12 +311,16 @@ pub async fn serve(shared: Shared) -> Result<()> {
     Ok(())
 }
 
+/// Build the router served on the tailnet listener (`owner_only` outside gzip-enabled routes).
+pub(crate) fn tailnet_router(shared: Shared) -> Router {
+    router_inner(shared.clone(), true).layer(middleware::from_fn_with_state(shared, owner_only))
+}
+
 /// Serve the tailnet listener (`127.0.0.1:7501`, behind `tailscale serve`)
 /// through [`crate::peer::serve_http`] so loopback connections from local agent
 /// processes forging `tailscale-user-login` are refused.
 pub(crate) async fn serve_tailnet(tcp: tokio::net::TcpListener, shared: Shared) -> std::io::Result<()> {
-    let tailnet_app = router(shared.clone()).layer(middleware::from_fn_with_state(shared, owner_only));
-    crate::peer::serve_http(tcp, tailnet_app).await
+    crate::peer::serve_http(tcp, tailnet_router(shared)).await
 }
 
 /// The tailnet listener answers only the Mac's own Tailscale user, as
@@ -5565,5 +5635,434 @@ mod tests {
         assert_eq!(st, StatusCode::CONFLICT, "a race on history restore must be refused 409: {err}");
         assert!(err["error"].as_str().unwrap_or("").contains("D-88"), "{err}");
         assert!(crate::settings::load().unwrap().pointer("/execution/control").is_none(), "settings.json must stay unchanged after refused restore");
+    }
+
+    fn gunzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).expect("valid gzip stream");
+        out
+    }
+
+    fn has_vary(headers: &HeaderMap, token: &str) -> bool {
+        headers.get_all(header::VARY).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case(token))
+    }
+
+    fn seed_compressible_docket(shared: &Shared) -> String {
+        let mut core = shared.lock();
+        let id = core.open(&Who::Owner, "Compression test docket", json!({})).unwrap();
+        for i in 0..8 {
+            core.append(&id, "note", &Who::Owner, Some(format!("Entry {i}: repeated docket payload text for gzip compression checks. ").repeat(6)), json!({})).unwrap();
+        }
+        for i in 0..5 {
+            core.open(&Who::Owner, &format!("Other docket {i} with enough title text to push state over one kilobyte"), json!({})).unwrap();
+        }
+        id
+    }
+
+    fn embedded_index_assets() -> (String, String) {
+        let assets = WEB.get_dir("assets").expect("built web assets dir");
+        let js = assets
+            .files()
+            .find_map(|f| {
+                let name = f.path().file_name()?.to_str()?;
+                (name.starts_with("index-") && name.ends_with(".js")).then(|| format!("/assets/{name}"))
+            })
+            .expect("index-*.js asset");
+        let css = assets
+            .files()
+            .find_map(|f| {
+                let name = f.path().file_name()?.to_str()?;
+                (name.starts_with("index-") && name.ends_with(".css")).then(|| format!("/assets/{name}"))
+            })
+            .expect("index-*.css asset");
+        (js, css)
+    }
+
+    fn tailnet_shared() -> Shared {
+        let mut core = crate::hub::test_core();
+        core.tailnet_owner = Some("you@example.com".into());
+        Shared::new(core)
+    }
+
+    async fn tailnet_get_with(tailnet: &Router, uri: &str, headers: &[(&str, &str)]) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = HttpRequest::builder().uri(uri).header("host", "studio.tail1.ts.net:7500").header("tailscale-user-login", "you@example.com");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let res = tailnet.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        (status, headers, axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap().to_vec())
+    }
+
+    #[tokio::test]
+    async fn api_and_static_assets_compress_with_gzip_on_tailnet_and_preserve_vary() {
+        let shared = tailnet_shared();
+        let id = seed_compressible_docket(&shared);
+        let tailnet = tailnet_router(shared);
+        let (js_path, css_path) = embedded_index_assets();
+        let docket_path = format!("/api/dockets/{id}");
+
+        for (path, is_api) in [("/api/state", true), (docket_path.as_str(), true), ("/", false), ("/d/D-1", false), (js_path.as_str(), false), (css_path.as_str(), false)] {
+            let (st_plain, h_plain, plain) = tailnet_get_with(&tailnet, path, &[]).await;
+            assert_eq!(st_plain, StatusCode::OK, "{path}");
+            assert!(h_plain.get(header::CONTENT_ENCODING).is_none(), "{path} uncompressed without Accept-Encoding");
+            assert!(plain.len() >= 1024, "{path} should exceed 1 KiB threshold ({} bytes)", plain.len());
+
+            let (st_gz, h_gz, gz) = tailnet_get_with(&tailnet, path, &[("accept-encoding", "gzip")]).await;
+            assert_eq!(st_gz, StatusCode::OK, "{path}");
+            assert_eq!(h_gz.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()), Some("gzip"), "{path}");
+            assert!(has_vary(&h_gz, "accept-encoding"), "{path} must vary on accept-encoding: {:?}", h_gz.get_all(header::VARY));
+            if is_api {
+                assert!(has_vary(&h_gz, "Origin"), "{path} must preserve Vary: Origin: {:?}", h_gz.get_all(header::VARY));
+            }
+            assert_eq!(gunzip(&gz), plain, "{path} must decompress to exact original bytes");
+            assert!(gz.len() * 10 < plain.len() * 6, "{path} should shrink substantially ({} -> {} bytes)", plain.len(), gz.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_router_stays_uncompressed_even_with_accept_encoding_gzip() {
+        let shared = Shared::new(crate::hub::test_core());
+        let id = seed_compressible_docket(&shared);
+        let app = router(shared);
+        let (js_path, css_path) = embedded_index_assets();
+        let docket_path = format!("/api/dockets/{id}");
+
+        for (path, is_api) in [("/api/state", true), (docket_path.as_str(), true), ("/", false), ("/d/D-1", false), (js_path.as_str(), false), (css_path.as_str(), false)] {
+            let (st_plain, h_plain, plain) = get_with(&app, path, &[]).await;
+            assert_eq!(st_plain, StatusCode::OK, "{path}");
+            assert!(h_plain.get(header::CONTENT_ENCODING).is_none(), "{path}");
+            assert!(plain.len() >= 1024, "{path} should exceed 1 KiB threshold ({} bytes)", plain.len());
+
+            let (st_gz, h_gz, body_gz) = get_with(&app, path, &[("accept-encoding", "gzip")]).await;
+            assert_eq!(st_gz, StatusCode::OK, "{path}");
+            assert!(h_gz.get(header::CONTENT_ENCODING).is_none(), "{path} loopback must stay uncompressed");
+            assert!(!has_vary(&h_gz, "accept-encoding"), "{path} loopback does not negotiate gzip");
+            if is_api {
+                assert!(has_vary(&h_gz, "Origin"), "{path} must preserve Vary: Origin");
+            }
+            assert_eq!(body_gz, plain, "{path} loopback bytes must match uncompressed bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn etag_and_if_none_match_return_304_uncompressed_with_gzip() {
+        let shared = tailnet_shared();
+        let id = seed_compressible_docket(&shared);
+        let tailnet = tailnet_router(shared);
+
+        for path in ["/api/state".to_string(), format!("/api/dockets/{id}")] {
+            let (_, _, plain) = tailnet_get_with(&tailnet, &path, &[]).await;
+            let (st1, h1, gz1) = tailnet_get_with(&tailnet, &path, &[("accept-encoding", "gzip")]).await;
+            assert_eq!(st1, StatusCode::OK, "{path}");
+            let tag = h1.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("ETag present").to_string();
+            assert_eq!(h1.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()), Some("gzip"), "{path}");
+            assert_eq!(gunzip(&gz1), plain, "{path}");
+
+            let (st2, h2, body2) = tailnet_get_with(&tailnet, &path, &[("if-none-match", &tag), ("accept-encoding", "gzip")]).await;
+            assert_eq!(st2, StatusCode::NOT_MODIFIED, "{path}");
+            assert!(body2.is_empty(), "{path} 304 must have empty body");
+            assert!(h2.get(header::CONTENT_ENCODING).is_none(), "{path} 304 must not carry Content-Encoding");
+            assert_eq!(h2.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(tag.as_str()), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_events_stay_uncompressed_and_flush_immediately_with_gzip() {
+        let shared = tailnet_shared();
+        let tailnet = tailnet_router(shared.clone());
+        let req = HttpRequest::builder()
+            .uri("/api/events")
+            .header("host", "studio.tail1.ts.net:7500")
+            .header("tailscale-user-login", "you@example.com")
+            .header("accept-encoding", "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(5), tailnet.oneshot(req)).await.expect("SSE answers immediately").unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::CONTENT_ENCODING).is_none(), "SSE must never be gzipped");
+        assert!(!res.headers().contains_key(header::ETAG));
+
+        let mut body = res.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(5), body.next()).await.expect("hello frame arrives without closing stream").unwrap().unwrap();
+        let first_text = String::from_utf8_lossy(&first);
+        assert!(first_text.contains("event: hello"), "expected hello event, got: {first_text:?}");
+
+        let _ = shared.lock().events.send(json!({ "type": "docket", "docket": "D-1" }));
+        let second = tokio::time::timeout(Duration::from_secs(5), body.next()).await.expect("live event arrives immediately").unwrap().unwrap();
+        let second_text = String::from_utf8_lossy(&second);
+        assert!(second_text.contains("\"docket\":\"D-1\""), "expected live event, got: {second_text:?}");
+    }
+
+    #[tokio::test]
+    async fn signed_worker_and_fleet_pair_endpoints_bypass_compression_even_with_accept_encoding_gzip() {
+        use crate::control::worker_api::tests::{Caller, exchange_body, laptop_key, pinned, register_http};
+        use crate::control::{enroll, store as cs};
+        use crate::execution::ids::{BootId, CommandId, Digest};
+        use crate::execution::wire::{self, Command, Drain, ExchangeResponse, InputRef, Lane, Prepare, Welcome};
+        use crate::fleet::roster::tests::Log;
+        use crate::fleet::{store as fs, words};
+        use crate::record::Key;
+
+        let shared = tailnet_shared();
+        let tailnet = tailnet_router(shared.clone());
+        let c = Caller::new(&shared, "mbp", laptop_key());
+        let control_key_id = enroll::control_key(&mut shared.lock()).unwrap().keyid();
+
+        // Worker routes enter tailnet_router with a tailnet Host and no Tailscale login.
+        let send_worker = |mut req: HttpRequest<Body>, gzip: bool| {
+            req.headers_mut().insert(header::HOST, header::HeaderValue::from_static("studio.tail1.ts.net:7500"));
+            if gzip {
+                req.headers_mut().insert(header::ACCEPT_ENCODING, header::HeaderValue::from_static("gzip"));
+            }
+            let app = tailnet.clone();
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let h = res.headers().clone();
+                let body = axum::body::to_bytes(res.into_body(), 8 << 20).await.unwrap().to_vec();
+                (st, h, body)
+            }
+        };
+
+        // 1. /worker/v1/register (200 OK) on tailnet_router: exact uncompressed bytes and valid x-wh-control-sig.
+        let reg_body = serde_json::to_vec(&c.register_body(BootId(cs::new_id()), "host-mbp")).unwrap();
+        let (st, h, bytes) = send_worker(c.request("POST", "/worker/v1/register", &reg_body), true).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        assert!(h.get(header::CONTENT_ENCODING).is_none(), "register must not compress");
+        let welcome: Welcome = serde_json::from_slice(&bytes).expect("uncompressed Welcome JSON");
+        let sig = h.get("x-wh-control-sig").expect("register reply signed").to_str().unwrap();
+        assert!(enroll::verify_lines(&control_key_id, &wire::register_reply_lines(c.control, welcome.header.session, &bytes), sig));
+
+        // 2. /worker/v1/exchange (200 OK with > 2 KiB compressible JSON) on tailnet_router: uncompressed and valid x-wh-control-sig.
+        let me = pinned(&shared, c.worker);
+        {
+            let core = shared.lock();
+            let big = Command::Drain(Drain { reason: "repeated drain text for exchange compression bypass check ".repeat(48) });
+            cs::outbox_push(core.store.conn(), &cs::worker_principal(c.worker), Lane::Control, Some(me), None, big, &crate::time::now_ms()).unwrap();
+        }
+        let ex_body = exchange_body(&welcome.header, 0, vec![], 0);
+        let (st, h, bytes) = send_worker(c.request("POST", "/worker/v1/exchange", &ex_body), true).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        assert!(bytes.len() > 2048, "exchange response must exceed 1 KiB threshold ({} bytes)", bytes.len());
+        assert!(h.get(header::CONTENT_ENCODING).is_none(), "exchange must not compress");
+        let sig = h.get("x-wh-control-sig").expect("exchange reply signed").to_str().unwrap();
+        assert!(enroll::verify_lines(&control_key_id, &wire::exchange_reply_lines(c.control, welcome.header.session, &bytes), sig));
+        let ex: ExchangeResponse = serde_json::from_slice(&bytes).expect("uncompressed ExchangeResponse JSON");
+        assert!(!ex.commands.is_empty());
+
+        // 3. /worker/v1/blobs/{digest} (200 OK and 206 Partial Content) on tailnet_router: exact uncompressed bytes.
+        let blob_bytes = "compressible worker blob bytes for bypass test ".repeat(96).into_bytes();
+        let digest = Digest::of(&blob_bytes);
+        let blob_q = format!("/worker/v1/blobs/{}?attempt={}.{}", digest.as_str(), me.run, me.n);
+        let (st, _, _) = send_worker(c.request("PUT", &format!("{blob_q}&purpose=artifact"), &blob_bytes), false).await;
+        assert_eq!(st, StatusCode::CREATED);
+        {
+            let core = shared.lock();
+            let input = InputRef { digest: digest.clone(), bytes: blob_bytes.len() as u64, name: "payload.txt".into(), purpose: "file".into() };
+            let offer = cs::attempt(core.store.conn(), me).unwrap().unwrap().offer_id.unwrap();
+            let prep = Command::Prepare(Prepare { offer, attempt: me, source: None, inputs: vec![input], lease_ms: 1000, checkpoint: None, lineage_generation: None });
+            cs::outbox_push(core.store.conn(), &cs::worker_principal(c.worker), Lane::Run, Some(me), None, prep, &crate::time::now_ms()).unwrap();
+        }
+        let (st, h, got) = send_worker(c.request("GET", &blob_q, b""), true).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(h.get(header::CONTENT_ENCODING).is_none(), "worker blob 200 must not compress");
+        assert_eq!(got, blob_bytes);
+
+        let mut range_req = c.request("GET", &blob_q, b"");
+        range_req.headers_mut().insert(header::RANGE, header::HeaderValue::from_static("bytes=0-2047"));
+        let (st, h, partial) = send_worker(range_req, true).await;
+        assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+        assert!(h.get(header::CONTENT_ENCODING).is_none(), "worker blob 206 must not compress");
+        assert_eq!(partial, &blob_bytes[..2048]);
+
+        // 4. Signed refusals on /worker/v1/register and /worker/v1/exchange on tailnet_router after revoke.
+        let c2 = Caller::new(&shared, "mini", Key::from_seed("worker", &[0x55u8; 32]).unwrap());
+        let w2 = register_http(&shared, &c2, BootId(cs::new_id()), "host-mini").await;
+        let revoke: enroll::WorkerCommand =
+            serde_json::from_value(json!({ "command_id": CommandId(cs::new_id()), "action": "revoke", "expected_enrollment": 1, "reason": "test" })).unwrap();
+        enroll::command(&shared, &c2.worker.hex(), &revoke).unwrap();
+
+        let reg2_body = serde_json::to_vec(&c2.register_body(BootId(cs::new_id()), "host-mini")).unwrap();
+        let req = c2.request("POST", "/worker/v1/register", &reg2_body);
+        let req_sig = req.headers().get("x-wh-sig").unwrap().to_str().unwrap().to_string();
+        let (st, h, bytes) = send_worker(req, true).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert!(h.get(header::CONTENT_ENCODING).is_none(), "register refusal must not compress");
+        let sig = h.get("x-wh-control-sig").expect("register refusal signed").to_str().unwrap();
+        assert!(enroll::verify_lines(&control_key_id, &wire::refusal_lines(c2.control, &c2.worker.hex(), 1, st.as_u16(), &bytes, req_sig.as_bytes()), sig));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["refusal"], "revoked");
+
+        let ex2_body = exchange_body(&w2.header, 0, vec![], 0);
+        let req = c2.request("POST", "/worker/v1/exchange", &ex2_body);
+        let req_sig = req.headers().get("x-wh-sig").unwrap().to_str().unwrap().to_string();
+        let (st, h, bytes) = send_worker(req, true).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert!(h.get(header::CONTENT_ENCODING).is_none(), "exchange refusal must not compress");
+        let sig = h.get("x-wh-control-sig").expect("exchange refusal signed").to_str().unwrap();
+        assert!(enroll::verify_lines(&control_key_id, &wire::refusal_lines(c2.control, &c2.worker.hex(), 1, st.as_u16(), &bytes, req_sig.as_bytes()), sig));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["refusal"], "revoked");
+
+        // 5. /fleet/v1/pair/keys and /fleet/v1/pair/log on tailnet_router: uncompressed and valid x-wh-pair MAC.
+        let mut join_core = crate::hub::test_core();
+        join_core.tailnet_owner = Some("you@example.com".into());
+        let me_cfg = crate::fleet::Settings { node: Some("studio".into()), prefix: Some("S".into()), ..Default::default() };
+        join_core.fleet = crate::fleet::resolve(&me_cfg, &crate::fleet::Recorded::default()).unwrap();
+        let joined = crate::fleet::link::join(&mut join_core, "https://studio.tail1.ts.net:7500").unwrap();
+        let (secret, _) = words::parse_code(joined["code"].as_str().unwrap()).unwrap();
+        let (mut log, _root) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
+        let fleet_id = log.roster.id.clone();
+        let join_tailnet = tailnet_router(Shared::new(join_core));
+
+        let pair_mac = |what: &str, path: &str, body: &[u8]| {
+            let mut msg = format!("wh-fleet-pair/v1\n{what}\n{path}\n").into_bytes();
+            msg.extend_from_slice(body);
+            record::hex::encode(&words::hmac(&secret, &msg))
+        };
+
+        let keys_req_body = json!({ "fleet": fleet_id, "node": "studio", "prefix": "S" }).to_string().into_bytes();
+        let keys_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/fleet/v1/pair/keys")
+            .header("host", "studio.tail1.ts.net:7500")
+            .header("tailscale-user-login", "you@example.com")
+            .header("content-type", "application/json")
+            .header("accept-encoding", "gzip")
+            .header("x-wh-pair", pair_mac("ask", "/fleet/v1/pair/keys", &keys_req_body))
+            .body(Body::from(keys_req_body))
+            .unwrap();
+        let res = join_tailnet.clone().oneshot(keys_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::CONTENT_ENCODING).is_none(), "pair/keys must not compress");
+        let got_mac = res.headers().get("x-wh-pair").expect("pair/keys carries x-wh-pair").to_str().unwrap().to_string();
+        let raw_keys = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(got_mac, pair_mac("answer", "/fleet/v1/pair/keys", &raw_keys), "x-wh-pair must match uncompressed bytes");
+        let keys_val: Value = serde_json::from_slice(&raw_keys).expect("uncompressed pair/keys JSON");
+        assert_eq!(keys_val["node"], "studio");
+
+        log.push("node", json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
+        for k in keys_val["keys"].as_array().unwrap() {
+            log.push("key", k.clone()).unwrap();
+        }
+        let wires: Vec<fs::Wire> = log
+            .entries
+            .iter()
+            .map(|s| fs::Wire { journal: 0, docket: s.docket.clone(), node: s.node.clone(), seq: s.seq, chain: s.chain.clone(), envelope: s.envelope.clone() })
+            .collect();
+        let log_req_body = json!({ "log": wires, "from": { "node": "mbp", "url": "https://mbp.tail1.ts.net:7500" } }).to_string().into_bytes();
+        let log_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/fleet/v1/pair/log")
+            .header("host", "studio.tail1.ts.net:7500")
+            .header("tailscale-user-login", "you@example.com")
+            .header("content-type", "application/json")
+            .header("accept-encoding", "gzip")
+            .header("x-wh-pair", pair_mac("ask", "/fleet/v1/pair/log", &log_req_body))
+            .body(Body::from(log_req_body))
+            .unwrap();
+        let res = join_tailnet.oneshot(log_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::CONTENT_ENCODING).is_none(), "pair/log must not compress");
+        let got_mac = res.headers().get("x-wh-pair").expect("pair/log carries x-wh-pair").to_str().unwrap().to_string();
+        let raw_log = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(got_mac, pair_mac("answer", "/fleet/v1/pair/log", &raw_log), "x-wh-pair must match uncompressed bytes");
+        let log_val: Value = serde_json::from_slice(&raw_log).expect("uncompressed pair/log JSON");
+        assert_eq!((log_val["ok"].as_bool(), log_val["node"].as_str()), (Some(true), Some("studio")));
+    }
+
+    #[tokio::test]
+    async fn non_compressible_and_small_responses_are_not_gzipped() {
+        use tower_http::compression::Predicate;
+
+        let shared = tailnet_shared();
+        let mut big_png = png(800, 600);
+        big_png.resize(4096, 0x42);
+        let png_hex = record::hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&big_png));
+        shared.lock().store.put_blob(&png_hex, &big_png, "2026-12-24T00:00:00.000Z").unwrap();
+
+        let big_md = "# Release notes\nRepeated markdown text for blob compression test.\n".repeat(80).into_bytes();
+        let md_hex = record::hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&big_md));
+        shared.lock().store.put_blob(&md_hex, &big_md, "2026-12-24T00:00:00.000Z").unwrap();
+
+        let tailnet = tailnet_router(shared);
+
+        // PNG blob (> 4 KiB): never gzipped.
+        let (st, h, body) = tailnet_get_with(&tailnet, &format!("/api/blobs/{png_hex}?name=shot.png"), &[("accept-encoding", "gzip")]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
+        assert!(h.get(header::CONTENT_ENCODING).is_none(), "PNG must not be gzipped");
+        assert_eq!(body, big_png);
+
+        // Markdown blob (> 4 KiB): gzipped.
+        let (st, h, gz) = tailnet_get_with(&tailnet, &format!("/api/blobs/{md_hex}?name=notes.md"), &[("accept-encoding", "gzip")]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(h.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()), Some("gzip"));
+        assert_eq!(gunzip(&gz), big_md);
+
+        // Small JSON (< 1 KiB): never gzipped.
+        let (st, h, body) = tailnet_get_with(&tailnet, "/api/fleet", &[("accept-encoding", "gzip")]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.len() < 1024, "/api/fleet should stay under 1 KiB ({} bytes)", body.len());
+        assert!(h.get(header::CONTENT_ENCODING).is_none(), "small JSON must not be gzipped");
+        assert!(serde_json::from_slice::<Value>(&body).is_ok());
+
+        // Predicate unit checks for defense-in-depth rules.
+        let make = |status: StatusCode, ct: Option<&str>, extra: &[(&str, &str)], len: usize| {
+            let mut b = Response::builder().status(status);
+            if let Some(ct) = ct {
+                b = b.header(header::CONTENT_TYPE, ct);
+            }
+            for (k, v) in extra {
+                b = b.header(*k, *v);
+            }
+            b.body(Body::from(vec![b'a'; len])).unwrap()
+        };
+
+        for ct in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "application/x-ndjson",
+            "application/manifest+json",
+            "text/html; charset=utf-8",
+            "text/javascript; charset=utf-8",
+            "text/css; charset=utf-8",
+            "text/plain",
+            "image/svg+xml",
+            "application/javascript",
+            "application/xml",
+        ] {
+            assert!(Compressible.should_compress(&make(StatusCode::OK, Some(ct), &[], 1024)), "should compress {ct}");
+        }
+
+        for ct in [
+            "text/event-stream",
+            "text/event-stream; charset=utf-8",
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif",
+            "font/woff",
+            "font/woff2",
+            "application/pdf",
+            "application/gzip",
+            "application/zip",
+            "application/zstd",
+            "application/octet-stream",
+            "audio/mpeg",
+            "video/mp4",
+        ] {
+            assert!(!Compressible.should_compress(&make(StatusCode::OK, Some(ct), &[], 4096)), "must not compress {ct}");
+        }
+
+        assert!(!Compressible.should_compress(&make(StatusCode::OK, None, &[], 4096)), "missing Content-Type");
+        assert!(!Compressible.should_compress(&make(StatusCode::OK, Some("application/json"), &[], 1023)), "under 1024 bytes");
+        assert!(!Compressible.should_compress(&make(StatusCode::NO_CONTENT, Some("application/json"), &[], 4096)), "204");
+        assert!(!Compressible.should_compress(&make(StatusCode::PARTIAL_CONTENT, Some("application/json"), &[], 4096)), "206");
+        assert!(!Compressible.should_compress(&make(StatusCode::NOT_MODIFIED, Some("application/json"), &[], 0)), "304");
+        assert!(!Compressible.should_compress(&make(StatusCode::NOT_FOUND, Some("application/json"), &[], 4096)), "404");
+        assert!(!Compressible.should_compress(&make(StatusCode::OK, Some("application/json"), &[("content-encoding", "br")], 4096)), "existing content-encoding");
+        assert!(!Compressible.should_compress(&make(StatusCode::OK, Some("application/json"), &[("x-wh-control-sig", "abc")], 4096)), "x-wh-control-sig");
+        assert!(!Compressible.should_compress(&make(StatusCode::OK, Some("application/json"), &[("x-wh-pair", "abc")], 4096)), "x-wh-pair");
     }
 }
