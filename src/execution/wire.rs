@@ -25,6 +25,12 @@ pub const PROTOCOL_MINOR: u16 = 1;
 /// Features added by protocol minor 1 (M4+).
 pub const MINOR_1_FEATURES: [&str; 8] = ["inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1", "subagents.v1"];
 
+/// Optional minor-1 feature for worker transcript/token usage telemetry over `Lane::Telemetry`.
+pub const TELEMETRY_FEATURE: &str = "telemetry.v1";
+
+/// Maximum usage rows carried in a single `UsageReported` telemetry event.
+pub const MAX_USAGE_ROWS: usize = 256;
+
 /// The protocol minor that introduces a feature: minor 0's are
 /// `activation.exec_gate` and `activation.delivery_gate`; minor 1's are M4's
 /// seven features.
@@ -684,6 +690,10 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<ReasonCode>,
     },
+    // telemetry (optional feature `telemetry.v1`, emitted on `Lane::Telemetry`)
+    UsageReported {
+        rows: Vec<UsageRow>,
+    },
 }
 
 impl EventBody {
@@ -697,9 +707,28 @@ impl EventBody {
             EventBody::Refreshed { .. } => Some("refresh.v1"),
             EventBody::Subagents { .. } => Some("subagents.v1"),
             EventBody::ChecksReported { .. } => Some("checks.v1"),
+            EventBody::UsageReported { .. } => Some(TELEMETRY_FEATURE),
             _ => None,
         }
     }
+}
+
+fn is_zero_i64(n: &i64) -> bool {
+    *n == 0
+}
+
+/// One minute of one transcript's model calls, reported by a worker to the
+/// control plane (`EventBody::UsageReported`) so Studio's Recap includes
+/// remote worker token spend without reading remote disks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRow {
+    pub file: String,
+    pub minute: i64,
+    pub provider: String,
+    pub model: String,
+    pub tokens: [i64; 4],
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub write_1h: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

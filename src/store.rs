@@ -356,6 +356,7 @@ CREATE TABLE IF NOT EXISTS usage (  -- derived: each transcript's model calls by
   cache_write INTEGER NOT NULL,
   output INTEGER NOT NULL,
   write_1h INTEGER NOT NULL DEFAULT 0,  -- of cache_write, what went to Anthropic's 1-hour cache
+  worker TEXT NOT NULL DEFAULT '',      -- worker label for remote telemetry rows, '' for local disk
   PRIMARY KEY (file, minute, provider, model)
 );
 CREATE INDEX IF NOT EXISTS usage_minute ON usage(minute);
@@ -687,6 +688,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     // minutes, costed at the 5-minute cache's price.
     if !has("usage", "write_1h")? {
         conn.execute_batch("BEGIN; ALTER TABLE usage ADD COLUMN write_1h INTEGER NOT NULL DEFAULT 0; DELETE FROM meta WHERE k = 'usage.snapshot'; COMMIT;")?;
+    }
+    if !has("usage", "worker")? {
+        conn.execute_batch("ALTER TABLE usage ADD COLUMN worker TEXT NOT NULL DEFAULT '';")?;
     }
     if !has("messages", "entry")? {
         conn.execute_batch("ALTER TABLE messages ADD COLUMN entry TEXT; CREATE INDEX IF NOT EXISTS messages_entry ON messages(entry)")?;
@@ -1978,6 +1982,30 @@ impl Store {
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+/// Upsert worker-reported usage rows inside an existing SQLite transaction
+/// (used by `control::admit` for `EventBody::UsageReported`). Unlike
+/// `Store::put_usage`, uses `ON CONFLICT DO UPDATE` without pre-deleting the
+/// whole `(file, minute)` so chunked telemetry batches never drop sibling rows.
+pub(crate) fn upsert_usage_rows(conn: &Connection, rows: &[crate::usage::Row], worker: &str) -> Result<()> {
+    let mut put = conn.prepare(
+        "INSERT INTO usage (file, minute, provider, model, docket, input, cache_read, cache_write, output, write_1h, worker)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT (file, minute, provider, model) DO UPDATE SET
+           docket = excluded.docket,
+           input = excluded.input,
+           cache_read = excluded.cache_read,
+           cache_write = excluded.cache_write,
+           output = excluded.output,
+           write_1h = excluded.write_1h,
+           worker = excluded.worker",
+    )?;
+    for r in rows {
+        let [i, cr, cw, o] = r.tokens;
+        put.execute(params![r.file, r.minute, r.provider, r.model, r.docket, i, cr, cw, o, r.write_1h, worker])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

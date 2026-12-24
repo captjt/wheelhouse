@@ -647,14 +647,16 @@ impl Worker {
         self.emit(l.control, l.attempt, Lane::Run, EventBody::Hook { event: event.to_string(), session: session.clone(), data })?;
         if event == "Stop"
             && self.is_remote(l.control)
-            && self.control_supports(l.control, "subagents.v1")
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
             let w = self.clone();
-            let control = l.control;
-            let attempt = l.attempt;
+            let (control, attempt) = (l.control, l.attempt);
+            let subagents = self.control_supports(control, "subagents.v1");
             rt.spawn(async move {
-                w.emit_finished_subagents(control, attempt, true).await;
+                if subagents {
+                    w.emit_finished_subagents(control, attempt, true).await;
+                }
+                super::telemetry::flush_attempt(&w, control, attempt).await;
             });
         }
         if event == "SessionStart"
@@ -675,8 +677,20 @@ impl Worker {
                                 say!("worker: ending {} on its new session: {e:#}", l_owned.attempt);
                             }
                         });
-                    } else if let Err(e) = self.end_remote_as(l, ReasonCode::NewSession) {
-                        say!("worker: ending {} on its new session: {e:#}", l.attempt);
+                    } else {
+                        if let Err(e) = self.end_remote_as(l, ReasonCode::NewSession) {
+                            say!("worker: ending {} on its new session: {e:#}", l.attempt);
+                        }
+                        if self.is_remote(l.control)
+                            && let Ok(rt) = tokio::runtime::Handle::try_current()
+                        {
+                            let w = self.clone();
+                            let (control, attempt) = (l.control, l.attempt);
+                            rt.spawn(async move {
+                                super::telemetry::flush_attempt(&w, control, attempt).await;
+                                super::telemetry::forget(&w, control, attempt);
+                            });
+                        }
                     }
                 }
             }

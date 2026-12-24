@@ -251,6 +251,7 @@ impl Worker {
         let mut booted = false;
         let mut last_check: Option<Instant> = None;
         let mut last_tick = Instant::now();
+        let mut last_telemetry = Instant::now();
         // The instance_id last read, whatever `connected` showed since.
         let mut seen: Option<String> = None;
         loop {
@@ -290,6 +291,10 @@ impl Worker {
                 self.retry_unproven().await;
                 // A run that ended or stopped keeps no token file.
                 self.prune_run_tokens();
+            }
+            if booted && last_telemetry.elapsed() >= super::telemetry::SWEEP_EVERY {
+                last_telemetry = Instant::now();
+                super::telemetry::sweep(self).await;
             }
             tokio::time::sleep(SAMPLE.min(self.settings.tick)).await;
         }

@@ -1130,6 +1130,48 @@ fn admit_one(
             if let EventBody::ChecksReported { lineage, generation, head, dirty, reports, refused } = &body {
                 return super::checks::take(tx, s, worker, &ev.stream, lineage, *generation, head, *dirty, reports, *refused);
             }
+            if let (EventBody::UsageReported { rows }, Stream::Attempt { attempt }) = (&body, &ev.stream) {
+                let c = tx.conn();
+                let (Some(run), Some(a)) = (cs::run(c, attempt.run)?, cs::attempt(c, *attempt)?) else {
+                    return refused(ReasonCode::Other);
+                };
+                if a.worker_id != Some(worker) {
+                    return refused(ReasonCode::IdentityConflict);
+                }
+                if rows.len() > wire::MAX_USAGE_ROWS {
+                    return refused(ReasonCode::Other);
+                }
+                let worker_label = cs::worker(c, worker)?.map(|w| w.label).unwrap_or_default();
+                let mut valid = Vec::with_capacity(rows.len());
+                for r in rows {
+                    if r.file.is_empty()
+                        || r.file.len() > 256
+                        || r.provider.is_empty()
+                        || r.provider.len() > 64
+                        || r.model.is_empty()
+                        || r.model.len() > 128
+                        || r.minute <= 0
+                        || r.write_1h < 0
+                        || r.tokens.iter().any(|&t| !(0..=crate::usage::MAX_REPORTED_TOKENS).contains(&t))
+                        || r.write_1h > r.tokens[2]
+                    {
+                        return refused(ReasonCode::Other);
+                    }
+                    valid.push(crate::usage::Row {
+                        file: r.file.clone(),
+                        minute: r.minute,
+                        provider: r.provider.clone(),
+                        model: r.model.clone(),
+                        docket: run.docket.clone(),
+                        tokens: r.tokens,
+                        write_1h: r.write_1h,
+                    });
+                }
+                if !valid.is_empty() {
+                    crate::store::upsert_usage_rows(c, &valid, &worker_label)?;
+                }
+                return Ok((Disposition::Admitted, None, None));
+            }
             return Ok((Disposition::Admitted, None, None));
         }
     };

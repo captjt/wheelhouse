@@ -68,8 +68,19 @@ pub const MAX_REGISTERS: usize = 8;
 /// Events held past a hole, per stream.
 pub const HOLD_MAX: usize = 64;
 /// What this control plane says it can do, for the Register's negotiation.
-pub const FEATURES: [&str; 10] =
-    ["activation.exec_gate", "activation.delivery_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1", "subagents.v1"];
+pub const FEATURES: [&str; 11] = [
+    "activation.exec_gate",
+    "activation.delivery_gate",
+    "inputs.v1",
+    "results.v1",
+    "checkpoints.v1",
+    "refresh.v1",
+    "checks.v1",
+    "lineages.v1",
+    "finish.v1",
+    "subagents.v1",
+    wire::TELEMETRY_FEATURE,
+];
 
 // ---- signed requests -------------------------------------------------------------------
 

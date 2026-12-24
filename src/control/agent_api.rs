@@ -1505,4 +1505,4 @@ mod r6;
 #[cfg(test)]
 mod s141_t14;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

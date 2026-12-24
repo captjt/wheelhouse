@@ -41,6 +41,7 @@ pub mod safe_fs;
 pub mod signer;
 pub mod status;
 pub mod subagents;
+pub mod telemetry;
 #[cfg(test)]
 mod tests;
 pub mod workspace;
@@ -220,6 +221,9 @@ struct Memory {
     subagents_at: HashMap<ControlId, Instant>,
     /// Fingerprints already emitted via `EventBody::Subagents` for `(control, attempt, session, id)`.
     subagents_emitted: HashMap<(ControlId, AttemptRef, String, String), crate::subagents::SubagentFingerprint>,
+    /// Last emitted usage telemetry rows per remote attempt, so steady state
+    /// journals nothing when transcripts haven't changed.
+    usage_sent: HashMap<(ControlId, AttemptRef), HashMap<telemetry::RowKey, telemetry::RowVal>>,
     draining: bool,
     revoked: bool,
 }

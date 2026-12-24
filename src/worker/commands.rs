@@ -869,6 +869,10 @@ impl Worker {
         let _ = super::results::final_check(self, control, attempt, std::time::Duration::ZERO).await;
         let _ = super::results::forget_watch(self, control, attempt);
         self.emit_finished_subagents(control, attempt, false).await;
+        if self.is_remote(control) {
+            super::telemetry::flush_attempt(self, control, attempt).await;
+            super::telemetry::forget(self, control, attempt);
+        }
         let mut outputs = Vec::new();
         if let Some(d) = self.cut_attempt_checkpoint(control, attempt).await {
             outputs.push(d);
