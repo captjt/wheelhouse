@@ -2629,8 +2629,9 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
 
 /// Feed `worker`'s inventory (`PaneSeen.state` and `PaneSeen.prompt`) into
 /// `control::live`, and notify clients: a `docket` event whenever a prompt
-/// appears, changes or clears, and `live_changed` for any state move.
-fn apply_inventory_live(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inventory) {
+/// appears, changes or clears, `needs` for newly arrived or changed prompts
+/// and errors (deduplicated), and `live_changed` for any state move.
+pub(crate) fn apply_inventory_live(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inventory) {
     match core.live.apply_inventory(core.store.conn(), worker, inv) {
         Ok(moved) => {
             let mut live_dockets = moved.state_dockets;
@@ -2644,6 +2645,9 @@ fn apply_inventory_live(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inv
             }
             for d in moved.prompt_dockets {
                 let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+            }
+            for n in moved.needs {
+                let _ = core.events.send(n.to_json());
             }
         }
         Err(e) => say!("workers: applying live pane inventory for {}: {e:#}", worker.short()),

@@ -46,15 +46,17 @@ pub async fn run(shared: Shared) {
         if kind != "needs" && kind != "review" && kind != "build" && kind != "turn" && !(kind == "message" && ev["to"] == "me") {
             continue;
         }
-        // rex-inbox says this Mac's own prompts; it can't see another Mac's.
-        let peer = kind == "needs" && ev["node"].is_string();
-        if kind == "needs" && !peer && rex_inbox_running() {
+        // rex-inbox says this Mac's own prompts; it can't see another Mac's
+        // or a Fleet v2 remote worker's.
+        let remote = kind == "needs" && (ev["node"].is_string() || ev["binding"].is_string());
+        if kind == "needs" && !remote && rex_inbox_running() {
             continue;
         }
         let shared = shared.clone();
-        // Another Mac's have their own budget: they never crowd out this Mac's.
-        // Each peer's own: one can't crowd out another either.
-        let recent = if peer { recent_peers.entry(ev["node"].as_str().unwrap_or_default().to_string()).or_default() } else { &mut recent };
+        // Another Mac's or worker's have their own budget: they never crowd out
+        // this Mac's, and one can't crowd out another either.
+        let bucket = ev["node"].as_str().or_else(|| ev["worker"].as_str()).unwrap_or_default();
+        let recent = if remote { recent_peers.entry(bucket.to_string()).or_default() } else { &mut recent };
         while recent.front().is_some_and(|t| t.elapsed() > WINDOW) {
             recent.pop_front();
         }
@@ -126,6 +128,97 @@ pub fn still_due(shared: &Shared, ev: &Value) -> Option<Note> {
     let core = shared.lock();
     let base = "";
     match ev["type"].as_str()? {
+        // A Fleet v2 remote worker's agent (`control::live`), identified by its binding.
+        "needs" if ev["binding"].is_string() => {
+            use crate::execution::binding::BindingState;
+            use crate::execution::state::AttemptPhase;
+            use rusqlite::OptionalExtension;
+            let binding = crate::execution::ids::BindingId::parse(ev["binding"].as_str()?).ok()?;
+            let c = core.store.conn();
+            let agent = crate::control::live::agent(c, binding).ok()??;
+            if !matches!(agent.phase, AttemptPhase::Running | AttemptPhase::Waiting) {
+                return None;
+            }
+            let run = crate::control::store::run(c, agent.run).ok()??;
+            if run.current_n != Some(agent.attempt.n) {
+                return None;
+            }
+            let row = crate::control::store::binding(c, binding).ok()??;
+            if row.state == BindingState::Released {
+                return None;
+            }
+            let w = crate::control::store::worker(c, agent.worker).ok()??;
+            if !matches!(w.state.as_str(), "active" | "draining") {
+                return None;
+            }
+            let docket = ev["docket"].as_str()?;
+            if docket != agent.docket {
+                return None;
+            }
+            let view = core.live.get(binding)?;
+            let want_what = ev["what"].as_str()?;
+            let want_at = ev["updated_at"].as_str();
+            let strip_hidden = |s: &str| -> String { s.chars().filter(|ch| !crate::approve::hidden(*ch)).collect() };
+            let (what, body, sound, seen) = if want_what == "error" {
+                if view.state.as_deref() != Some("error") || view.state_since.as_deref() != want_at {
+                    return None;
+                }
+                ("failed".to_string(), String::new(), "task.error", Value::Null)
+            } else if want_what == "blocked" {
+                if let Some(p) = view.prompt.as_ref().filter(|_| crate::approve::answers(&agent.app)) {
+                    if Some(p.updated_at.as_str()) != want_at {
+                        return None;
+                    }
+                    let what = if p.kind.is_empty() { "waits on you".to_string() } else { format!("waits on you ({})", p.kind) };
+                    let body = p.words.as_deref().map(strip_hidden).unwrap_or_default();
+                    let w_obs: Option<String> =
+                        c.query_row("SELECT obs_quality FROM exec_workers WHERE worker_id = ?1", [agent.worker.hex()], |r| r.get(0)).optional().ok().flatten();
+                    let a_obs: Option<String> = c
+                        .query_row("SELECT obs_quality FROM exec_attempts WHERE run_id = ?1 AND n = ?2", rusqlite::params![agent.run.hex(), agent.attempt.n], |r| r.get(0))
+                        .optional()
+                        .ok()
+                        .flatten();
+                    let reachable = w_obs.as_deref() != Some("unreachable") && a_obs.as_deref() != Some("unreachable");
+                    let short = reachable && crate::approve::plain(p.words.as_deref()) && crate::approve::short(p.words.as_deref());
+                    let seen = if short {
+                        serde_json::json!({
+                            "record": p.record,
+                            "updated_at": p.updated_at,
+                            "msg": p.words.as_deref().map(strip_hidden),
+                            "digest": p.digest.as_str(),
+                            "binding": binding.hex(),
+                            "generation": agent.generation,
+                        })
+                    } else {
+                        Value::Null
+                    };
+                    (what, body, "input.required", seen)
+                } else {
+                    if view.state.as_deref() != Some("blocked") || view.state_since.as_deref() != want_at {
+                        return None;
+                    }
+                    ("waits on you".to_string(), String::new(), "input.required", Value::Null)
+                }
+            } else {
+                return None;
+            };
+            let title = core.store.state(docket).ok()??.title;
+            let app = crate::mirror::app_name(&agent.app).to_string();
+            let worker = ev["worker"].as_str().filter(|s| !s.is_empty()).unwrap_or(&agent.worker_label);
+            Some(Note {
+                title: format!("{app} on {worker} {what}"),
+                subtitle: format!("{docket} · {title}"),
+                body,
+                path: format!("{base}/#/d/{docket}"),
+                group: format!("wh-{docket}"),
+                kind: "needs",
+                docket: Some(docket.to_string()),
+                message: None,
+                key: None,
+                sound,
+                seen,
+            })
+        }
         // Another Mac's agent, as its hub said (`fleet::answer`).
         "needs" if ev["node"].is_string() => {
             let docket = ev["docket"].as_str()?.to_string();
@@ -185,18 +278,44 @@ pub fn still_due(shared: &Shared, ev: &Value) -> Option<Note> {
                 },
             })
         }
-        // An agent answered what you sent it from the app.
+        // An agent answered what you sent it from the app (or a remote worker turn finished).
         "turn" => {
             let docket = ev["docket"].as_str()?.to_string();
             let st = core.store.state(&docket).ok()??;
-            // The agent that answered: the docket may have several.
+            // The agent that answered: prefer explicit remote `app` / binding,
+            // falling back to local `st.agents` by block.
             let block = ev["block"].as_str();
-            let a = st.agents.iter().rev().find(|a| Some(a.agent.block.as_str()) == block).map(|a| &a.agent).or(st.agent.as_ref());
-            let app = a.map(|a| crate::mirror::app_name(&a.app).to_string()).unwrap_or_else(|| "The agent".into());
+            let remote_app = ev["app"].as_str().filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
+                ev["binding"]
+                    .as_str()
+                    .and_then(|h| crate::execution::ids::BindingId::parse(h).ok())
+                    .and_then(|b| crate::control::live::agent(core.store.conn(), b).ok().flatten())
+                    .map(|a| a.app)
+            });
+            let app = remote_app
+                .as_deref()
+                .map(|a| crate::mirror::app_name(a).to_string())
+                .or_else(|| {
+                    st.agents
+                        .iter()
+                        .rev()
+                        .find(|a| Some(a.agent.block.as_str()) == block)
+                        .map(|a| &a.agent)
+                        .or(st.agent.as_ref())
+                        .map(|a| crate::mirror::app_name(&a.app).to_string())
+                })
+                .unwrap_or_else(|| "The agent".into());
+            let worker = ev["worker"].as_str().filter(|s| !s.is_empty());
+            let title = match worker {
+                Some(w) => format!("{app} on {w} replied"),
+                None => format!("{app} replied"),
+            };
+            let raw_text = ev["text"].as_str().unwrap_or_default();
+            let body = if ev["binding"].is_string() { raw_text.chars().filter(|ch| !crate::approve::hidden(*ch)).collect() } else { raw_text.to_string() };
             Some(Note {
-                title: format!("{app} replied"),
+                title,
                 subtitle: format!("{docket} · {}", st.title),
-                body: ev["text"].as_str().unwrap_or_default().to_string(),
+                body,
                 path: format!("{base}/#/d/{docket}"),
                 group: format!("wh-{docket}"),
                 kind: "turn",
@@ -291,7 +410,10 @@ pub fn still_due(shared: &Shared, ev: &Value) -> Option<Note> {
                 seen: crate::review::all(&core)
                     .ok()
                     .and_then(|prs| prs.into_iter().find(|p| p.key() == key))
-                    .map(|p| serde_json::json!({ "digest": crate::review::watch::draft_summary(&p)["digest"] }))
+                    .map(|p| {
+                        let draft = if p.is_v2() { crate::review::v2::draft_summary(&core, &p) } else { crate::review::watch::draft_summary(&p) };
+                        serde_json::json!({ "digest": draft["digest"] })
+                    })
                     .unwrap_or(Value::Null),
             })
         }
@@ -374,5 +496,265 @@ mod tests {
         for k in ["stalled", "start-failed", "pane-closed", "anything-new"] {
             assert_eq!(sound(k), "task.error", "{k}");
         }
+    }
+
+    #[test]
+    fn still_due_matches_remote_v2_prompt_and_withdraws_when_resolved() {
+        use crate::execution::wire::{CapacityNow, Coverage, Inventory, PaneSeen, RuntimeInventory};
+
+        let (mut c, docket, me, worker, binding) = crate::control::live::tests::remote_binding_fixture("b2000000000000000000000000000001");
+        let mut rx = c.events.subscribe();
+        let prompt = crate::control::live::tests::valid_test_prompt("perm-99", "2026-12-24T13:00:00.000Z", "Bash: cargo test");
+        let make_inv = |rev: u64, state: &str, p: Option<crate::execution::wire::PromptSeen>| Inventory {
+            revision: rev,
+            base: None,
+            runtimes: vec![RuntimeInventory {
+                instance: "rex".into(),
+                boot: "b1".into(),
+                coverage: Coverage::Complete,
+                panes: vec![PaneSeen {
+                    block: "block:77".into(),
+                    session: "wheelhouse".into(),
+                    label: docket.clone(),
+                    binding: Some((binding, 1)),
+                    correlation: None,
+                    state: Some(state.into()),
+                    input: None,
+                    prompt: p,
+                }],
+                unmanaged: 0,
+            }],
+            reservations: Vec::new(),
+            launches: Vec::new(),
+            capacity: CapacityNow { slots_free: 1, slots_total: 2, unmanaged_agents: 0, disk_free_mb: 1000, draining: false },
+        };
+
+        crate::control::worker_api::apply_inventory_live(&mut c, worker, &make_inv(1, "blocked", Some(prompt.clone())));
+        let needs_ev = loop {
+            let ev = rx.try_recv().unwrap();
+            if ev["type"] == "needs" {
+                break ev;
+            }
+        };
+        let shared = Shared::new(c);
+
+        // 1. Live prompt matches -> Note populated with worker label, body, and `seen`.
+        let note = still_due(&shared, &needs_ev).expect("active remote prompt must be due");
+        assert_eq!(note.kind, "needs");
+        assert_eq!(note.title, "Claude Code on laptop waits on you (permission)");
+        assert_eq!(note.body, "Bash: cargo test");
+        assert_eq!(note.sound, "input.required");
+        assert_eq!(note.seen["record"], "perm-99");
+        assert_eq!(note.seen["updated_at"], "2026-12-24T13:00:00.000Z");
+        assert_eq!(note.seen["digest"], prompt.digest.as_str());
+        assert_eq!(note.seen["binding"], binding.hex());
+        assert_eq!(note.seen["generation"], 1);
+
+        // 2. Stale `updated_at` -> withdrawn (`None`).
+        let mut stale_ev = needs_ev.clone();
+        stale_ev["updated_at"] = serde_json::json!("2026-12-24T12:59:00.000Z");
+        assert!(still_due(&shared, &stale_ev).is_none(), "stale prompt timestamp must withdraw");
+
+        // 3. Unreachable worker -> still shown, but `seen` is null (no banner approve/deny).
+        shared.lock().store.conn().execute("UPDATE exec_workers SET obs_quality = 'unreachable' WHERE worker_id = ?1", [worker.hex()]).unwrap();
+        let unreach_note = still_due(&shared, &needs_ev).expect("unreachable prompt still produces note");
+        assert!(unreach_note.seen.is_null(), "unreachable worker prompt must not expose banner seen: {}", unreach_note.seen);
+        shared.lock().store.conn().execute("UPDATE exec_workers SET obs_quality = 'current' WHERE worker_id = ?1", [worker.hex()]).unwrap();
+
+        // 4. Prompt resolved (pane back to `working`) -> withdrawn (`None`).
+        crate::control::worker_api::apply_inventory_live(&mut shared.lock(), worker, &make_inv(2, "working", None));
+        assert!(still_due(&shared, &needs_ev).is_none(), "resolved prompt must be withdrawn");
+
+        // 5. Remote `turn` event formats worker label and strips hidden characters.
+        let turn_ev = serde_json::json!({
+            "type": "turn",
+            "docket": docket,
+            "binding": binding.hex(),
+            "block": "block:77",
+            "worker": "laptop",
+            "app": "claude-code",
+            "text": "Done!\u{202E}hidden",
+        });
+        let turn_note = still_due(&shared, &turn_ev).expect("remote turn must produce note");
+        assert_eq!(turn_note.kind, "turn");
+        assert_eq!(turn_note.title, "Claude Code on laptop replied");
+        assert_eq!(turn_note.body, "Done!hidden");
+        assert_eq!(turn_note.sound, "task.complete");
+        let _ = me;
+    }
+
+    #[test]
+    fn still_due_review_v2_uses_blob_backed_draft_summary_digest() {
+        use crate::execution::ids::{Digest, EffectId, GitOid, RunId};
+        use crate::execution::spec::{AgentApp, AgentProfile, IsolationMode, Placement, Priority, Resources, RoleKind, RoleSpec, RunSpec, SPEC_VERSION, Target, WorkspaceSpec};
+        use crate::execution::wire::FileRef;
+        use std::collections::BTreeSet;
+
+        let mut core = crate::hub::test_core();
+        let docket = core.open(&crate::hub::Who::Owner, "Review acme/api#77", serde_json::json!({})).unwrap();
+        let head = "3333333333333333333333333333333333333333";
+        let run_id = RunId(crate::control::store::new_id());
+        let effect_id = EffectId(crate::control::store::new_id());
+        let at = "2026-12-24T13:00:00.000Z";
+
+        // Store the verified draft JSON in `blobs` (no disk worktree at all).
+        let verified_json = serde_json::json!({
+            "event": "APPROVE",
+            "verdict": "Looks good to ship",
+            "findings": [],
+        })
+        .to_string();
+        let verified_digest = Digest::of(verified_json.as_bytes());
+        core.store.put_blob(verified_digest.hex(), verified_json.as_bytes(), at).unwrap();
+
+        let effect_payload_digest = Digest::of(b"rendered-review-post-payload");
+        let spec = RunSpec {
+            v: SPEC_VERSION,
+            target: Target::Docket { docket: docket.clone() },
+            role: RoleSpec { kind: RoleKind::Checker, instance: None, label: None, round: Some(1) },
+            agent: AgentProfile { app: AgentApp::ClaudeCode, model: None, effort: None },
+            prompt: None,
+            workspace: WorkspaceSpec::Git { repo: "acme/api".into(), base: None, head: GitOid::parse(head).unwrap(), mode: IsolationMode::Isolated, lineage: None },
+            placement: Placement::Auto { requires: BTreeSet::new() },
+            resources: Resources { slots: 1 },
+            priority: Priority::Normal,
+            title: None,
+        };
+        let spec_s = serde_json::to_string(&spec).unwrap();
+        let files_json =
+            serde_json::to_string(&vec![FileRef { path: ".tmp/rounds/1/review.verified.json".into(), digest: verified_digest, bytes: verified_json.len() as u64 }]).unwrap();
+
+        {
+            let c = core.store.conn_for_tests();
+            c.execute(
+                "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, desired, status, revision, current_n, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'checker', ?3, ?4, '{}', 'controller:review', 'review', 'run', 'ended', 1, 1, ?5, ?5)",
+                rusqlite::params![run_id.hex(), docket, spec_s, Digest::of(spec_s.as_bytes()).as_str(), at],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO exec_results (run_id, n, name, version, marker, files, disposition, at)
+                 VALUES (?1, 1, 'verified', 1, 'AWAITING_APPROVAL', ?2, 'admitted', ?3)",
+                rusqlite::params![run_id.hex(), files_json, at],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO exec_effects (effect_id, op_key, controller, kind, docket, repo, target, payload, state, revision, created_at, updated_at)
+                 VALUES (?1, 'review:acme/api#77:r1:post:v1', 'review', 'review_post', ?2, 'acme/api', 'acme/api#77', ?3, 'proposed', 1, ?4, ?4)",
+                rusqlite::params![effect_id.hex(), docket, effect_payload_digest.as_str(), at],
+            )
+            .unwrap();
+        }
+
+        let mut pr = crate::review::pr::Pr::new("acme/api", 77);
+        pr.engine = Some("v2".into());
+        pr.state = "reviewing".into();
+        pr.phase = Some("awaiting".into());
+        pr.round = 1;
+        pr.round_head = Some(head.into());
+        pr.worktree = None;
+        pr.checker_run = Some(run_id.hex());
+        pr.review_effect = Some(effect_id.hex());
+        let key = pr.key();
+        core.store.put_review_pr(&key, &pr.repo, pr.pr, Some(&docket), &serde_json::to_string(&pr).unwrap()).unwrap();
+        core.review.attention.insert(key.clone(), crate::review::Attention { kind: "ready".into(), text: "the checked review is ready to post".into(), round: 1 });
+
+        let shared = Shared::new(core);
+        let ev = serde_json::json!({ "type": "review", "key": key, "docket": docket, "kind": "ready" });
+        let note = still_due(&shared, &ev).expect("v2 review notification must be due");
+        assert_eq!(note.kind, "review");
+        assert_eq!(note.seen["digest"], effect_payload_digest.as_str(), "v2 review notification must populate seen.digest from blob-backed draft_summary");
+    }
+
+    #[tokio::test]
+    async fn web_push_delivers_remote_v2_worker_prompt_and_turn_without_fleet_v1() {
+        use crate::execution::wire::{CapacityNow, Coverage, Inventory, PaneSeen, RuntimeInventory};
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+
+        let _env_guard = crate::settings::ENV_LOCK.lock().await;
+        let sink_path = std::env::temp_dir().join(format!("wh-push-v2-test-{}.jsonl", crate::control::store::new_id().short()));
+        let _ = std::fs::remove_file(&sink_path);
+        struct SinkGuard {
+            prev: Option<std::ffi::OsString>,
+            path: std::path::PathBuf,
+        }
+        impl Drop for SinkGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev {
+                        Some(v) => std::env::set_var("WH_PUSH_SINK", v),
+                        None => std::env::remove_var("WH_PUSH_SINK"),
+                    }
+                }
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        let prev = std::env::var_os("WH_PUSH_SINK");
+        unsafe { std::env::set_var("WH_PUSH_SINK", &sink_path) };
+        let _guard = SinkGuard { prev, path: sink_path.clone() };
+
+        let (mut c, docket, _me, worker, binding) = crate::control::live::tests::remote_binding_fixture("b3000000000000000000000000000001");
+        assert!(c.link.phone_origin.is_none(), "pure Fleet v2 control plane has no Fleet v1 phone_origin");
+        c.store.push_subscribe("https://push.example/phone1", &B64.encode([4u8; 65]), &B64.encode([1u8; 16]), Some("test")).unwrap();
+
+        let mut rx = c.events.subscribe();
+        let prompt = crate::control::live::tests::valid_test_prompt("perm-push-1", "2026-12-24T13:10:00.000Z", "Bash: npm test");
+        let inv = Inventory {
+            revision: 1,
+            base: None,
+            runtimes: vec![RuntimeInventory {
+                instance: "rex".into(),
+                boot: "b1".into(),
+                coverage: Coverage::Complete,
+                panes: vec![PaneSeen {
+                    block: "block:77".into(),
+                    session: "wheelhouse".into(),
+                    label: docket.clone(),
+                    binding: Some((binding, 1)),
+                    correlation: None,
+                    state: Some("blocked".into()),
+                    input: None,
+                    prompt: Some(prompt),
+                }],
+                unmanaged: 0,
+            }],
+            reservations: Vec::new(),
+            launches: Vec::new(),
+            capacity: CapacityNow { slots_free: 1, slots_total: 2, unmanaged_agents: 0, disk_free_mb: 1000, draining: false },
+        };
+        crate::control::worker_api::apply_inventory_live(&mut c, worker, &inv);
+        let needs_ev = loop {
+            let ev = rx.try_recv().unwrap();
+            if ev["type"] == "needs" {
+                break ev;
+            }
+        };
+        let turn_ev = serde_json::json!({
+            "type": "turn",
+            "docket": docket,
+            "binding": binding.hex(),
+            "block": "block:77",
+            "worker": "laptop",
+            "app": "claude-code",
+            "text": "All tests pass.",
+        });
+
+        // Fleet v2 remote `needs` and `turn` are accepted even when `rex-inbox` is running locally.
+        assert!(crate::push::accepts(&needs_ev, true), "remote Fleet v2 needs must not be suppressed by local rex-inbox");
+        assert!(crate::push::accepts(&turn_ev, true), "remote Fleet v2 turn must be accepted for push");
+        assert!(!crate::push::accepts(&serde_json::json!({ "type": "needs", "docket": docket, "block": "b1" }), true), "local needs defers to rex-inbox");
+
+        let shared = Shared::new(c);
+        assert!(crate::push::deliver_event(&shared, &needs_ev).await);
+        assert!(crate::push::deliver_event(&shared, &turn_ev).await);
+
+        let lines: Vec<Value> = std::fs::read_to_string(&sink_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2, "expected 2 delivered Web Push lines: {lines:?}");
+        assert_eq!(lines[0]["note"]["title"], "Claude Code on laptop waits on you (permission)");
+        assert!(lines[0]["note"]["body"].as_str().unwrap().contains("Bash: npm test"));
+        assert_eq!(lines[0]["note"]["url"], format!("/#/d/{docket}"));
+        assert_eq!(lines[1]["note"]["title"], "Claude Code on laptop replied");
+        assert!(lines[1]["note"]["body"].as_str().unwrap().contains("All tests pass."));
     }
 }

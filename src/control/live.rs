@@ -182,6 +182,10 @@ pub struct View {
     /// Latest live subagent snapshot reported by the remote worker (`subagents.v1`).
     #[serde(skip)]
     pub subagents: Option<AttemptSubagents>,
+    /// Last emitted `"needs"` signature `(what, updated_at, prompt_digest)` so
+    /// steady-state inventory polls never spam duplicate notifications.
+    #[serde(skip)]
+    last_needs: Option<(String, Option<String>, Option<crate::execution::ids::Digest>)>,
 }
 
 /// Live remote-worker subagents for one active agent on a docket, fed into `subagents::merge`.
@@ -243,13 +247,74 @@ fn valid_prompt(mut p: PromptSeen) -> Option<PromptSeen> {
     Some(p)
 }
 
+/// A remote binding that newly needs the owner (permission prompt arrived or
+/// changed, or pane entered `blocked` / `error`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NeedsEvent {
+    pub docket: String,
+    pub binding: BindingId,
+    pub worker: String,
+    pub what: String,
+    pub updated_at: Option<String>,
+}
+
+impl NeedsEvent {
+    /// Event broadcast on `Core::events` (`{"type": "needs", ...}`).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "type": "needs",
+            "docket": self.docket,
+            "binding": self.binding.hex(),
+            "worker": self.worker,
+            "what": self.what,
+            "updated_at": self.updated_at,
+        })
+    }
+}
+
+/// A remote agent turn written to the record, broadcast on `Core::events`
+/// (`{"type": "turn", ...}`) after the commit succeeds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnEvent {
+    pub docket: String,
+    pub binding: BindingId,
+    pub block: String,
+    pub worker: String,
+    pub app: String,
+    pub text: String,
+}
+
+impl TurnEvent {
+    /// Event broadcast on `Core::events` (`{"type": "turn", ...}`).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "type": "turn",
+            "docket": self.docket,
+            "binding": self.binding.hex(),
+            "block": self.block,
+            "worker": self.worker,
+            "app": self.app,
+            "text": self.text,
+        })
+    }
+}
+
+/// Result of [`hook`]: any record entry written plus any committed turn to broadcast.
+#[derive(Clone, Debug, Default)]
+pub struct HookOutcome {
+    pub entry: Option<String>,
+    pub turn: Option<TurnEvent>,
+}
+
 /// What changed when a worker's inventory updated [`Bindings`].
 #[derive(Clone, Debug, Default)]
 pub struct InventoryLive {
-    /// Dockets whose waiting permission prompt (or blocked state) appeared, changed or cleared.
+    /// Dockets whose waiting permission prompt (or blocked/error state) appeared, changed or cleared.
     pub prompt_dockets: Vec<String>,
     /// Dockets whose live state changed (for a docket-scoped `live` event).
     pub state_dockets: Vec<String>,
+    /// Newly arrived or changed waiting prompts / errors on remote bindings (deduplicated).
+    pub needs: Vec<NeedsEvent>,
 }
 
 /// `control::live::Bindings`: one [`View`] per remote binding, for this
@@ -363,14 +428,18 @@ impl Bindings {
         self.with(|m| {
             for v in m.values_mut() {
                 if v.worker_id == Some(worker) {
-                    let cleared_prompt = v.prompt.take().is_some();
+                    let had_prompt = v.prompt.take().is_some();
                     let cleared_subs = v.subagents.take().is_some();
-                    if cleared_prompt && v.state.as_deref() == Some("blocked") {
-                        v.state = None;
-                        v.state_since = None;
-                    }
-                    if (cleared_prompt || cleared_subs) && !dockets.contains(&v.docket) {
-                        dockets.push(v.docket.clone());
+                    let was_needing = matches!(v.state.as_deref(), Some("blocked" | "error"));
+                    if had_prompt || cleared_subs || was_needing {
+                        if was_needing {
+                            v.state = None;
+                            v.state_since = None;
+                        }
+                        v.last_needs = None;
+                        if !dockets.contains(&v.docket) {
+                            dockets.push(v.docket.clone());
+                        }
                     }
                 }
             }
@@ -428,6 +497,7 @@ impl Bindings {
             for (a, state, prompt) in updates {
                 let v = m.entry(a.binding).or_insert_with(|| init_view(&a));
                 v.worker_id = Some(a.worker);
+                v.worker = a.worker_label.clone();
                 v.app = crate::subagents::normalize_app(&a.app).map(str::to_string);
                 v.label = Some(a.label.clone());
                 v.began_at = Some(a.began_at.clone());
@@ -443,13 +513,29 @@ impl Bindings {
                 if v.state != old_state {
                     v.state_since = v.state.as_ref().map(|_| now.clone());
                 }
-                let was_blocked = old_state.as_deref() == Some("blocked");
-                let now_blocked = v.state.as_deref() == Some("blocked");
-                if (v.prompt != old_prompt || was_blocked != now_blocked) && !out.prompt_dockets.contains(&a.docket) {
+                let was_needing = matches!(old_state.as_deref(), Some("blocked" | "error"));
+                let now_needing = matches!(v.state.as_deref(), Some("blocked" | "error"));
+                if (v.prompt != old_prompt || was_needing != now_needing) && !out.prompt_dockets.contains(&a.docket) {
                     out.prompt_dockets.push(a.docket.clone());
                 }
                 if v.state != old_state && !out.state_dockets.contains(&a.docket) {
                     out.state_dockets.push(a.docket.clone());
+                }
+                let needs_now = if let Some(p) = &v.prompt {
+                    Some(("blocked".to_string(), Some(p.updated_at.clone()), Some(p.digest.clone())))
+                } else if now_needing {
+                    let what = v.state.clone().unwrap_or_else(|| "blocked".into());
+                    Some((what, v.state_since.clone(), None))
+                } else {
+                    None
+                };
+                if let Some(key) = needs_now {
+                    if v.last_needs.as_ref() != Some(&key) {
+                        out.needs.push(NeedsEvent { docket: a.docket.clone(), binding: a.binding, worker: a.worker_label.clone(), what: key.0.clone(), updated_at: key.1.clone() });
+                        v.last_needs = Some(key);
+                    }
+                } else {
+                    v.last_needs = None;
                 }
             }
             for (a, s) in sub_updates {
@@ -481,16 +567,16 @@ impl Bindings {
                     if v.worker_id == Some(worker) && !seen.contains(bid) {
                         let had_prompt = v.prompt.take().is_some();
                         let had_subs = !sub_bindings.contains(bid) && v.subagents.take().is_some();
-                        let was_blocked = v.state.as_deref() == Some("blocked");
-                        if had_prompt || had_subs || was_blocked {
-                            if was_blocked {
+                        let was_needing = matches!(v.state.as_deref(), Some("blocked" | "error"));
+                        if had_prompt || had_subs || was_needing {
+                            if was_needing {
                                 v.state = None;
                                 v.state_since = None;
                             }
                             if !out.state_dockets.contains(&v.docket) {
                                 out.state_dockets.push(v.docket.clone());
                             }
-                            if (had_prompt || was_blocked) && !out.prompt_dockets.contains(&v.docket) {
+                            if (had_prompt || was_needing) && !out.prompt_dockets.contains(&v.docket) {
                                 out.prompt_dockets.push(v.docket.clone());
                             }
                         }
@@ -543,16 +629,16 @@ pub const HOOK_TEXT_MAX: usize = 16 * 1024;
 /// record already, A11); `Stop` writes the turn. Nothing for an attempt
 /// that ended, or a docket this hub can't write now. Returns the entry it
 /// wrote, for `exec_events.entry`.
-pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef, event: &str, session: Option<&str>, p: &Value) -> Result<Option<String>> {
+pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef, event: &str, session: Option<&str>, p: &Value) -> Result<HookOutcome> {
     // Either shape a worker sends: the payload's fields beside `agent`
     // (`worker::local::hook_data`), or the whole payload under `payload`.
     let p = if p["payload"].is_object() { &p["payload"] } else { p };
-    let Some(mut agent) = agent_of(tx.conn(), a)? else { return Ok(None) };
+    let Some(mut agent) = agent_of(tx.conn(), a)? else { return Ok(HookOutcome::default()) };
     if !agent.live() {
-        return Ok(None);
+        return Ok(HookOutcome::default());
     }
     if s.writable(tx, &agent.docket).is_err() {
-        return Ok(None);
+        return Ok(HookOutcome::default());
     }
     if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
         return Ok(None);
@@ -568,7 +654,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
     live.update(&agent, |_| ());
     match event {
         "SessionStart" => {
-            let Some(sess) = session else { return Ok(None) };
+            let Some(sess) = session else { return Ok(HookOutcome::default()) };
             if agent.session.is_some() {
                 // The same session again, or another one (`/clear`, a
                 // resume): the latter ends the attempt through its worker.
@@ -576,7 +662,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
                     v.state = None;
                     v.state_since = None;
                 });
-                return Ok(None);
+                return Ok(HookOutcome::default());
             }
             let source = p["source"].as_str().unwrap_or("startup");
             let id = claim(tx, s, &mut agent, sess, source)?;
@@ -585,15 +671,15 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
                 v.state = None;
                 v.state_since = None;
             });
-            Ok(Some(id))
+            Ok(HookOutcome { entry: Some(id), turn: None })
         }
         "UserPromptSubmit" | "PreInvocation" => {
             if event == "PreInvocation" && p["invocationNum"].as_i64().is_some_and(|n| n > 0) {
-                return Ok(None);
+                return Ok(HookOutcome::default());
             }
             let prompt = p["prompt"].as_str().or_else(|| p["lastUserInput"].as_str()).unwrap_or_default().trim();
             if prompt.is_empty() || crate::agents::from_the_harness(prompt) {
-                return Ok(None);
+                return Ok(HookOutcome::default());
             }
             let mut first = None;
             if let Some(sess) = session
@@ -612,7 +698,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             });
             // The run's own prompt, on the record already from A11.
             if started {
-                return Ok(first);
+                return Ok(HookOutcome { entry: first, turn: None });
             }
             let block = agent.block.clone();
             let entry = if prompt.starts_with("[rex-inbox]") || prompt.starts_with("[wheelhouse]") {
@@ -620,7 +706,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             } else {
                 let matched = match_delivery(tx.conn(), agent.binding, agent.generation, prompt)?;
                 if matched == DeliveryMatch::AlreadyNoted {
-                    return Ok(first);
+                    return Ok(HookOutcome { entry: first, turn: None });
                 }
                 let from = if matched == DeliveryMatch::NoteAsWheelhouse { json!("wheelhouse") } else { Value::Null };
                 let n = put(tx, s, &agent, "note", &Who::Owner, Some(prompt.to_string()), json!({ "via": "prompt", "session": session, "block": block, "from": from }))?;
@@ -630,19 +716,19 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
                 }
                 n
             };
-            Ok(Some(entry))
+            Ok(HookOutcome { entry: Some(entry), turn: None })
         }
         "Stop" => {
             if p["stop_hook_active"].as_bool() == Some(true) || p["continuationActive"].as_bool() == Some(true) {
-                return Ok(None);
+                return Ok(HookOutcome::default());
             }
             if matches!(p["terminationReason"].as_str(), Some("USER_CANCELED" | "ERROR")) {
-                return Ok(None);
+                return Ok(HookOutcome::default());
             }
             // Only the pane's own session's: a `claude -p` the agent runs
             // inherits its pane, and fires these hooks mid-turn.
             if session.is_none() || agent.session.as_deref() != session {
-                return Ok(None);
+                return Ok(HookOutcome::default());
             }
             let msg = p["last_assistant_message"].as_str().or_else(|| p["last-assistant-message"].as_str()).map(str::to_string).filter(|m| !m.trim().is_empty());
             let summary = msg.as_deref().and_then(crate::agents::summarize);
@@ -655,11 +741,17 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
                     v.last_turn = summary.clone();
                 }
             });
-            let Some(msg) = msg else { return Ok(None) };
+            let Some(msg) = msg else { return Ok(HookOutcome::default()) };
+            let text = summary.clone().unwrap_or_else(|| msg.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(200).collect());
             let block = agent.block.clone();
-            Ok(Some(put(tx, s, &agent, "turn", &Who::Hub, Some(msg), json!({ "state": "done", "summary": summary, "block": block }))?))
+            let entry = put(tx, s, &agent, "turn", &Who::Hub, Some(msg.clone()), json!({ "state": "done", "summary": summary, "block": block }))?;
+            if let Err(e) = crate::artifacts::keep_links_in(tx, s, &agent.docket, &msg) {
+                say!("{}: keeping the turn's links: {e:#}", agent.docket);
+            }
+            let turn = TurnEvent { docket: agent.docket, binding: agent.binding, block, worker: agent.worker_label, app: agent.app, text };
+            Ok(HookOutcome { entry: Some(entry), turn: Some(turn) })
         }
-        _ => Ok(None),
+        _ => Ok(HookOutcome::default()),
     }
 }
 
@@ -732,4 +824,4 @@ fn put(tx: &mut Tx<'_>, s: &mut Signer<'_>, agent: &Agent, kind: &str, who: &Who
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

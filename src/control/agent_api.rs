@@ -927,7 +927,10 @@ async fn hook(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
         .map(str::to_string);
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| live::hook(tx, s, &live, ctx.agent.attempt, &r.event, session.as_deref(), &r.payload));
     match res {
-        Ok(_) => {
+        Ok((outcome, _)) => {
+            if let Some(turn) = outcome.turn {
+                let _ = core.events.send(turn.to_json());
+            }
             core.live_changed();
             (StatusCode::OK, axum::Json(json!({ "docket": ctx.agent.docket }))).into_response()
         }
