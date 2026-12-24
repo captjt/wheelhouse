@@ -116,16 +116,7 @@ test("SIDEBAR_VIEWS order has Memory before Recap and matches Mac Nav.swift Plac
   assert.ok(goOnly, "Place.goOnly not found in mac/Sources/Wheelhouse/Nav.swift");
   const macGoOnly = [...goOnly[1].matchAll(/\(\.(\w+),\s*"(\w)"\)/g)].map((m) => ({ id: m[1], goKey: m[2] }));
   const webGoOnly = SIDEBAR_VIEWS.filter((v) => v.inMainNav && !v.teamOnly && !v.cmdKey).map((v) => ({ id: v.id, goKey: v.goKey }));
-  assert.deepEqual(webGoOnly, [
-    { id: "traffic", goKey: "f" },
-    { id: "effects", goKey: "e" },
-  ]);
-  for (const m of macGoOnly) {
-    assert.ok(
-      webGoOnly.some((w) => w.id === m.id && w.goKey === m.goKey),
-      `Mac Place.goOnly entry ${m.id} (${m.goKey}) must appear in Web SIDEBAR_VIEWS`,
-    );
-  }
+  assert.deepEqual(macGoOnly, webGoOnly, "Mac Place.goOnly must match Web main sidebar views without a ⌘ number");
 });
 
 test("GO_MAP includes all views including r, b, e, p, t, m, s", () => {

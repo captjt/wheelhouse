@@ -19,9 +19,9 @@ pub const LIST_LAYOUTS: &[&str] = &["list", "board"];
 pub const GROUP_BYS: &[&str] = &["attention", "status", "session", "repo", "none"];
 pub const ORDER_BYS: &[&str] = &["updated", "created", "priority", "title"];
 pub const ROW_FIELDS: &[&str] = &["id", "status", "session", "agent", "turns", "age", "repo", "path", "note"];
-pub const SIDEBAR_VIEWS: &[&str] = &["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "team", "memory", "recap"];
+pub const SIDEBAR_VIEWS: &[&str] = &["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "effects", "team", "memory", "recap"];
 pub const DOCKET_TABS: &[&str] = &["activity", "intent", "calls", "decisions", "verify", "artifacts"];
-pub const PHONE_TABS: &[&str] = &["inbox", "active", "reviews", "builds", "agents", "traffic", "memory", "recap"];
+pub const PHONE_TABS: &[&str] = &["inbox", "active", "reviews", "builds", "agents", "traffic", "effects", "memory", "recap"];
 
 pub const FILTER_RUNTIMES: &[&str] = &["rex", "herdr"];
 pub const FILTER_PROTOCOLS: &[&str] = &["agent", "build", "review", "call", "none"];
@@ -34,6 +34,8 @@ pub const MAX_CUSTOM_VIEWS: usize = 50;
 pub struct SavedViewFilters {
     pub repo: Option<String>,
     pub session: Option<String>,
+    #[serde(default)]
+    pub worker: Option<String>,
     pub runtime: Option<String>,
     pub protocol: Option<String>,
     pub status: Option<Vec<String>>,
@@ -156,7 +158,7 @@ fn validate_one_saved_view(key: &str, idx: usize, item: &Value, seen: &mut BTree
         let Some(fobj) = filters.as_object() else {
             return Err(err(format!("{key}[{idx}].filters must be an object")));
         };
-        const FILTER_KEYS: &[&str] = &["repo", "session", "runtime", "protocol", "status", "needs_me", "stalled"];
+        const FILTER_KEYS: &[&str] = &["repo", "session", "worker", "runtime", "protocol", "status", "needs_me", "stalled"];
         for (fk, fv) in fobj {
             if !FILTER_KEYS.contains(&fk.as_str()) {
                 return Err(err(format!("{key}[{idx}].filters.{fk} isn't a filter field")));
@@ -165,7 +167,7 @@ fn validate_one_saved_view(key: &str, idx: usize, item: &Value, seen: &mut BTree
                 continue;
             }
             match fk.as_str() {
-                "repo" | "session" => {
+                "repo" | "session" | "worker" => {
                     let Some(s) = fv.as_str() else {
                         return Err(err(format!("{key}[{idx}].filters.{fk} must be text")));
                     };
@@ -261,6 +263,7 @@ fn normalize_custom_view(item: &Value) -> Option<SavedView> {
     let filters = SavedViewFilters {
         repo: opt_str("repo"),
         session: opt_str("session"),
+        worker: opt_str("worker"),
         runtime: opt_str("runtime"),
         protocol: opt_str("protocol"),
         status,
@@ -562,5 +565,54 @@ mod tests {
         assert_eq!(after_reset["desktop"]["list_layout"], json!("list"));
         assert_eq!(after_reset["phone"]["tabs"], json!(["inbox", "builds", "agents"]));
         assert_eq!(after_reset["views"].as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn effects_nav_and_saved_view_worker_filter_round_trip() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let (_dir, shared, _env) = test_env("effects-worker");
+
+        // Validation accepts worker text or null, rejects non-string / multiline / overly long values.
+        assert!(validate_saved_views("ui.views", &json!([{ "id": "on-mbp", "name": "On mbp", "filters": { "worker": "mbp" } }])).is_ok());
+        assert!(validate_saved_views("ui.views", &json!([{ "id": "any-w", "name": "Any", "filters": { "worker": null } }])).is_ok());
+        for bad in [
+            json!([{ "id": "w-int", "name": "Bad", "filters": { "worker": 42 } }]),
+            json!([{ "id": "w-nl", "name": "Bad", "filters": { "worker": "a\nb" } }]),
+            json!([{ "id": "w-long", "name": "Bad", "filters": { "worker": "w".repeat(121) } }]),
+        ] {
+            let err = validate_saved_views("ui.views", &bad).expect_err(&format!("must reject {bad}"));
+            assert!(matches!(err, SettingsError::Bad { ref key, .. } if key.as_deref() == Some("ui.views")), "{err:?}");
+        }
+
+        // Persist "effects" in sidebar_order, sidebar_hidden, and phone.tabs + saved view with worker filter.
+        apply_change(
+            &shared,
+            &json!({
+                "ui": {
+                    "desktop": {
+                        "sidebar_order": ["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "effects", "team", "memory", "recap"],
+                        "sidebar_hidden": ["effects"]
+                    },
+                    "phone": {
+                        "tabs": ["inbox", "active", "effects", "builds"]
+                    },
+                    "views": [
+                        {
+                            "id": "mbp-work",
+                            "name": "On mbp",
+                            "filters": { "worker": " mbp ", "needs_me": true }
+                        }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+
+        let resp = api_response(&shared);
+        assert_eq!(resp["desktop"]["sidebar_hidden"], json!(["effects"]));
+        assert_eq!(resp["phone"]["tabs"], json!(["inbox", "active", "effects", "builds"]));
+        let views = resp["views"].as_array().unwrap();
+        assert_eq!(views[5]["id"], json!("mbp-work"));
+        assert_eq!(views[5]["filters"]["worker"], json!("mbp"));
     }
 }

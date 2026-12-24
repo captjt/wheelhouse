@@ -369,7 +369,7 @@ its trust boundary (docs/security.md).
 | `ui.desktop.group_by` | `attention` \| `status` \| `session` \| `repo` \| `none` | `"attention"` | none | Default grouping for docket lists on Web desktop and Mac. |
 | `ui.desktop.order_by` | `updated` \| `created` \| `priority` \| `title` | `"updated"` | none | Default ordering within docket groups on Web desktop and Mac. |
 | `ui.desktop.row_fields` | list of text | `["id","status","session","agent","turns","age","note"]` | none | Visible fields in desktop docket rows (id, status, session, agent, turns, age, repo, path, note). |
-| `ui.desktop.sidebar_order` | list of text | `["inbox","reviews","builds","active","all","done","agents","team","memory","recap"]` | none | Order of primary navigation items in the desktop sidebar. |
+| `ui.desktop.sidebar_order` | list of text | `["inbox","reviews","builds","active","all","done","agents","traffic","effects","team","memory","recap"]` | none | Order of primary navigation items in the desktop sidebar. |
 | `ui.desktop.sidebar_hidden` | list of text | `[]` | none | Primary navigation item IDs hidden from the desktop sidebar. |
 | `ui.desktop.pinned_views` | list of text | `["waiting-on-me","building","reviewing","stalled","by-repo"]` | none | Saved view IDs pinned in the desktop sidebar. |
 | `ui.desktop.pinned_sessions` | list of text | `[]` | none | Session names pinned to the top of Sessions in the sidebar. |
@@ -383,7 +383,7 @@ its trust boundary (docs/security.md).
 | `ui.phone.group_by` | `attention` \| `status` \| `session` \| `repo` \| `none` | `"attention"` | none | Default grouping for docket lists on phone. |
 | `ui.phone.order_by` | `updated` \| `created` \| `priority` \| `title` | `"updated"` | none | Default ordering within docket groups on phone. |
 | `ui.phone.row_fields` | list of text | `["id","status","session","agent","age","note"]` | none | Visible fields in phone docket rows. |
-| `ui.phone.tabs` | list of text | `["inbox","active","reviews","builds"]` | none | 2 to 4 primary phone tabs (inbox, active, reviews, builds, agents, memory, recap); More is always last. |
+| `ui.phone.tabs` | list of text | `["inbox","active","reviews","builds"]` | none | 2 to 4 primary phone tabs (inbox, active, reviews, builds, agents, traffic, effects, memory, recap); More is always last. |
 | `ui.views` | list of saved views | `[]` | none | Custom filtered docket views synced across desktop, Mac, and phone. |
 
 ### Hub
