@@ -46,11 +46,18 @@
   border-radius: 50%;
   background: var(--muted);
 }
-.where-dot.k-rex {
+.where-dot.k-rex,
+.where-dot.k-worker {
   background: var(--working);
 }
 .where-dot.k-herdr {
   background: var(--focus);
+}
+.where-select {
+  appearance: auto;
+}
+.where-ref-note {
+  padding: 0 0 6px 82px;
 }
 .where-field {
   flex: 1;

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchV1, runBook, since, useDocketRuns, useEffects, useRun } from "./book";
-import type { Docket } from "./api";
+import { agentsOn, type Docket } from "./api";
 import { EffectChip, EffectDetail } from "./EffectViews";
 import { effectKindLabel } from "./effects";
 import { docketFrom } from "./hubs";
+import { IconEye } from "./icons";
 import { ago, go, useClock, useHub, useRoute } from "./live";
+import { usePane } from "./Pane";
 import {
   actionsFor,
   actionView,
@@ -16,6 +18,8 @@ import {
   endWords,
   formatBytes,
   groupRunsForDocket,
+  resultFileName,
+  runResultFilePath,
   runRoleLabel,
   runTone,
   seenNote,
@@ -195,16 +199,43 @@ export function RunsPanel({ d }: { d: Docket }) {
 }
 
 /** One attempt, as `wh run show` lists it. */
-function AttemptRow({ a, current, liveState }: { a: AttemptState; current: boolean; liveState?: string | null }) {
+function AttemptRow({
+  a,
+  current,
+  liveState,
+  paneTarget,
+  onViewPane,
+}: {
+  a: AttemptState;
+  current: boolean;
+  liveState?: string | null;
+  paneTarget?: string | null;
+  onViewPane?: (target: string) => void;
+}) {
   const why = whyWords(a);
   const seen = seenWords(a);
   const end = endWords(a);
+  const canViewPane =
+    Boolean(paneTarget && onViewPane) &&
+    a.phase !== "ended" &&
+    a.binding?.state !== "released";
   return (
     <li className={`run-attempt${current ? " current" : ""}`}>
       <div className="run-attempt-top">
         <span className="run-alias">{a.alias}</span>
         <span className={`run-phase run-phase-${a.phase}`}>{a.phase.replace(/_/g, " ")}</span>
         {a.worker_label && <span className="run-worker">on {a.worker_label}</span>}
+        <span className="spacer" />
+        {canViewPane && (
+          <button
+            type="button"
+            className="btn btn-small btn-ghost"
+            onClick={() => onViewPane!(paneTarget!)}
+            title={`View ${a.alias}'s live pane`}
+          >
+            <IconEye size={13} /> View pane
+          </button>
+        )}
       </div>
       <dl className="run-facts">
         {a.binding?.block && (
@@ -266,9 +297,12 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
   const [explanation, setExplanation] = useState<Explanation | null>(null);
   const [whyOpen, setWhyOpen] = useState(false);
   const hub = useHub();
+  const pane = usePane();
   // Its agent on another Mac, waiting on a permission prompt or blocked without actions.
   const { asks: prompts, notices: promptNotices } = runDetailPrompts(r, hub.state?.attention ?? []);
   const producedEffects = (docketEffects ?? []).filter((e) => e.run === id);
+  const docketObj = r ? hub.byId.get(r.docket) : undefined;
+  const localBlocks = new Set(agentsOn(docketObj).map((x) => x.block));
 
   if (openEffect) {
     return <EffectDetail key={openEffect} id={openEffect} onClose={() => setOpenEffect(null)} />;
@@ -338,11 +372,30 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
             <ul className="run-attempts">
               {(r.attempts ?? []).map((a) => {
                 const isCur = a.attempt.n === r.current && r.status !== "ended";
-                return <AttemptRow key={a.alias} a={a} current={isCur} liveState={isCur ? r.live?.state : null} />;
+                const workerObj = a.worker ? runBook.worker(a.worker) : undefined;
+                const isEmbedded = workerObj?.kind === "embedded" || (!!a.binding?.block && localBlocks.has(a.binding.block));
+                const paneTarget = a.binding
+                  ? isEmbedded
+                    ? (a.binding.block ?? a.binding.binding ?? null)
+                    : (a.binding.binding ?? a.binding.block ?? null)
+                  : null;
+                return (
+                  <AttemptRow
+                    key={a.alias}
+                    a={a}
+                    current={isCur}
+                    liveState={isCur ? r.live?.state : null}
+                    paneTarget={paneTarget}
+                    onViewPane={(target) => {
+                      onClose();
+                      pane.view(r.docket, target);
+                    }}
+                  />
+                );
               })}
               {(r.attempts ?? []).length === 0 && <li className="muted small">No attempt yet.</li>}
             </ul>
-            {(r.results ?? []).length > 0 && <RunResultsBlock results={r.results!} />}
+            {(r.results ?? []).length > 0 && <RunResultsBlock runId={r.run} results={r.results!} />}
             {producedEffects.length > 0 && (
               <div className="run-results">
                 <div className="artifacts-head">
@@ -378,8 +431,8 @@ export function RunDetail({ id, action, onClose }: { id: string; action?: Action
   );
 }
 
-/** Admitted role results (`RunState.results`). */
-function RunResultsBlock({ results }: { results: ResultView[] }) {
+/** Admitted role results (`RunState.results`) with inline preview and download links. */
+function RunResultsBlock({ runId, results }: { runId: string; results: ResultView[] }) {
   return (
     <div className="run-results" aria-label="Admitted results">
       <div className="artifacts-head">
@@ -402,12 +455,25 @@ function RunResultsBlock({ results }: { results: ResultView[] }) {
               <ul className="run-result-files">
                 {res.files.map((f) => (
                   <li key={`${f.path}:${f.digest}`} className="run-result-file">
-                    <span className="mono-s">{f.path}</span>
+                    <a
+                      className="run-result-link mono-s"
+                      href={runResultFilePath(runId, f.digest)}
+                      target="_blank"
+                      rel="noreferrer"
+                      title={`Open ${f.path} (${f.digest})`}
+                    >
+                      {f.path}
+                    </a>
                     <span className="spacer" />
                     <span className="muted small">{formatBytes(f.bytes)}</span>
-                    <span className="mono-s muted small" title={f.digest}>
-                      {f.digest.slice(0, 15)}…
-                    </span>
+                    <a
+                      className="btn btn-small btn-ghost run-result-dl"
+                      href={runResultFilePath(runId, f.digest, true)}
+                      download={resultFileName(f.path)}
+                      title={`Download ${resultFileName(f.path)}`}
+                    >
+                      Download
+                    </a>
                   </li>
                 ))}
               </ul>

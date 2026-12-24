@@ -840,8 +840,8 @@ export function StartAgent({
       <div className="nd-foot">
         <span className="muted small nd-hint">
           {whereVal.workspace === "git"
-            ? `Isolated Git worktree on ${whereVal.repo.trim() || "the repo"}.`
-            : `${where(hub.state, whereVal.host)}, named ${id}. The agent works on this docket and reads its intent.`}
+            ? gitWhereHint(whereVal)
+            : `${where(hub.state, whereVal.host, workers)}, named ${id}. The agent works on this docket and reads its intent.`}
         </span>
         <span className="spacer" />
         <button
@@ -856,11 +856,27 @@ export function StartAgent({
   );
 }
 
+function gitWhereHint(w: WhereValue): string {
+  const repo = w.repo.trim() || "the repo";
+  const sha = w.head.trim();
+  const ref = w.gitRef?.trim();
+  const suffix = sha ? ` @ ${sha.slice(0, 7)}` : ref ? ` (${ref})` : "";
+  return `Isolated Git worktree on ${repo}${suffix}.`;
+}
+
 /** Where a new agent's pane opens, in words, for the line beside Start. */
-function where(s: Parameters<typeof spawnRuntime>[0], host: string): string {
+function where(
+  s: Parameters<typeof spawnRuntime>[0],
+  host: string,
+  workers?: { worker: string; label: string }[] | null,
+): string {
   const [kind, name] = host.includes(":")
     ? host.split(/:(.*)/s)
     : ["local", ""];
+  if (kind === "worker") {
+    const label = workers?.find((w) => w.worker === name || w.label === name)?.label ?? name;
+    return `A new tab on ${label}'s wheelhouse session`;
+  }
   if (kind === "herdr")
     return `A new terminal on ${name}, in Herdr's wheelhouse space`;
   if (kind === "rex")
@@ -1070,8 +1086,8 @@ export function NewDocket({
         <div className="nd-foot">
           <span className="muted small nd-hint">
             {whereVal.workspace === "git"
-              ? `Isolated Git worktree on ${whereVal.repo.trim() || "the repo"}.`
-              : `${where(hub.state, whereVal.host)}, named after the docket.`}
+              ? gitWhereHint(whereVal)
+              : `${where(hub.state, whereVal.host, workers)}, named after the docket.`}
           </span>
           <span className="spacer" />
           <button

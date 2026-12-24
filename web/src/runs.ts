@@ -1825,6 +1825,19 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
 }
 
+/** URL to view or download a run's admitted result file (`GET /api/v1/runs/{run}/results/{digest}`). */
+export function runResultFilePath(runId: string, digest: string, download = false): string {
+  const base = `${runPath(runId)}/results/${encodeURIComponent(digest)}`;
+  return download ? `${base}?download=1` : base;
+}
+
+/** Basename of a result file path for `download` attribute. */
+export function resultFileName(path: string): string {
+  const trimmed = path.trim().replace(/\/+$/, "");
+  const slash = trimmed.lastIndexOf("/");
+  return slash >= 0 ? trimmed.slice(slash + 1) || "result" : trimmed || "result";
+}
+
 /** Display label for a run's role: label if set, else kind (`claude reviewer`, `checker`, `builder`). */
 export function runRoleLabel(r: Pick<RunState, "role">): string {
   if (r.role.label?.trim()) return r.role.label.trim();

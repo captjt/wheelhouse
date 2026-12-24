@@ -13,19 +13,23 @@ import {
   effectPermittedActions,
   effectStateLabel,
   effectTone,
+  fetchEffectPayload,
   MAX_EFFECT_SENDS,
   orderEffects,
   receiptSummary,
+  reviewEventLabel,
+  reviewersPrLabel,
   sendEffectCommand,
   type EffectCommandDraft,
   type EffectCommandSent,
   type EffectFilter,
+  type EffectPayload,
 } from "./effects";
 import { docketFrom } from "./hubs";
 import { ago, go, useClock, useHub } from "./live";
 import { LargeTitle } from "./mobile";
 import { newCommandId, runHref, type EffectAction, type EffectView } from "./runs";
-import { Modal, useToast } from "./ui";
+import { Modal, Prose, useToast } from "./ui";
 
 // Outward effects ledger views:
 // standalone Effects list, per-docket Effects panel, and EffectDetail modal
@@ -201,10 +205,29 @@ export function EffectDetail({
   const { effect: e, lookups, resyncing, error, reload } = useEffectDetail(id);
   const [asking, setAsking] = useState<EffectAction | null>(initialAction ?? null);
   const [nestedId, setNestedId] = useState<string | null>(null);
+  const [payloadState, setPayloadState] = useState<{
+    status: "loading" | "ok" | "error";
+    payload?: EffectPayload;
+    message?: string;
+  }>({ status: "loading" });
+  const [previewOpen, setPreviewOpen] = useState(true);
 
   useEffect(() => {
     setAsking(initialAction ?? null);
   }, [id, initialAction]);
+
+  useEffect(() => {
+    let live = true;
+    setPayloadState({ status: "loading" });
+    void fetchEffectPayload(fetchV1, id).then((res) => {
+      if (!live) return;
+      if (res.ok) setPayloadState({ status: "ok", payload: res.data.payload });
+      else setPayloadState({ status: "error", message: res.message });
+    });
+    return () => {
+      live = false;
+    };
+  }, [id, e?.payload]);
 
   if (nestedId) {
     return <EffectDetail key={nestedId} id={nestedId} onClose={() => setNestedId(null)} />;
@@ -358,6 +381,12 @@ export function EffectDetail({
                 </ul>
               </div>
             )}
+
+            <EffectPayloadPreview
+              state={payloadState}
+              open={previewOpen}
+              onToggle={() => setPreviewOpen((v) => !v)}
+            />
 
             {asking ? (
               <EffectCommandForm
@@ -557,4 +586,167 @@ function EffectCommandForm({
       </div>
     </div>
   );
+}
+
+/** Expandable preview of the exact decoded outward write (`GET /api/v1/effects/{id}/payload`). */
+function EffectPayloadPreview({
+  state,
+  open,
+  onToggle,
+}: {
+  state: { status: "loading" | "ok" | "error"; payload?: EffectPayload; message?: string };
+  open: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <section className="effect-preview" aria-label="Outward write preview">
+      <div className="effect-preview-head">
+        <span className="artifacts-label">What will be sent</span>
+        <span className="spacer" />
+        <button type="button" className="btn btn-small btn-ghost" aria-expanded={open} onClick={onToggle}>
+          {open ? "Hide preview" : "Show preview"}
+        </button>
+      </div>
+      {open && (
+        <div className="effect-preview-body">
+          {state.status === "loading" && <p className="muted small effect-preview-note">Loading payload preview…</p>}
+          {state.status === "error" && (
+            <p className="muted small effect-preview-note">Preview unavailable: {state.message}</p>
+          )}
+          {state.status === "ok" && state.payload && <EffectPayloadContent p={state.payload} />}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function EffectPayloadContent({ p }: { p: EffectPayload }) {
+  switch (p.kind) {
+    case "pr_create":
+      return (
+        <div className="effect-preview-stack">
+          <div className="effect-preview-title">
+            <strong>{p.title}</strong>
+            {p.draft && <span className="run-chip run-idle">draft</span>}
+          </div>
+          <div className="effect-preview-meta mono-s muted small">
+            {p.repo} · {p.branch} → {p.base} · {p.head.slice(0, 7)}
+          </div>
+          {p.body_missing ? (
+            <p className="muted small effect-preview-note">PR body blob ({p.body.slice(0, 19)}…) is missing from local storage.</p>
+          ) : p.body_text ? (
+            <div className="effect-preview-prose">
+              <Prose text={p.body_text} images={false} />
+              {p.body_truncated && <p className="muted small effect-preview-note">Preview truncated to 512 KB.</p>}
+            </div>
+          ) : (
+            <p className="muted small effect-preview-note">Empty PR description.</p>
+          )}
+        </div>
+      );
+
+    case "push":
+      return (
+        <dl className="run-facts effect-preview-facts">
+          <dt>repo</dt>
+          <dd className="mono-s">{p.repo}</dd>
+          <dt>branch</dt>
+          <dd className="mono-s">{p.branch}</dd>
+          <dt>commit</dt>
+          <dd className="mono-s">{p.new}</dd>
+          {p.lease && (
+            <>
+              <dt>lease</dt>
+              <dd className="mono-s">{p.lease}</dd>
+            </>
+          )}
+          {p.rewrite && (
+            <>
+              <dt>mode</dt>
+              <dd>
+                <span className="run-chip run-warn">force-with-lease rewrite</span>
+              </dd>
+            </>
+          )}
+        </dl>
+      );
+
+    case "review_post": {
+      const verdict = reviewEventLabel(p.review?.event);
+      const comments = Array.isArray(p.review?.comments) ? p.review.comments : [];
+      return (
+        <div className="effect-preview-stack">
+          <div className="effect-preview-title">
+            <span className={`run-chip run-${verdict.tone}`}>{verdict.label}</span>
+            <span className="mono-s muted small">
+              {p.repo}#{p.pr} · {p.head.slice(0, 7)}
+            </span>
+          </div>
+          {p.review?.body?.trim() && (
+            <div className="effect-preview-prose">
+              <Prose text={p.review.body} images={false} />
+            </div>
+          )}
+          {comments.length > 0 && (
+            <div className="effect-preview-comments">
+              <div className="muted small">
+                {comments.length} inline comment{comments.length === 1 ? "" : "s"}
+              </div>
+              <ul className="effect-preview-comment-list">
+                {comments.map((c, idx) => (
+                  <li key={`${c.path ?? "c"}-${c.line ?? idx}-${idx}`} className="effect-preview-comment">
+                    <div className="mono-s small muted">
+                      {c.path || "(file)"}
+                      {c.line ? `:${c.line}` : ""}
+                    </div>
+                    {c.body && <Prose text={c.body} images={false} />}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    case "comment_reply":
+      return (
+        <div className="effect-preview-stack">
+          <div className="effect-preview-meta mono-s muted small">
+            {p.repo}#{p.pr} · reply to comment #{p.reply_to}
+          </div>
+          <div className="effect-preview-prose">
+            <Prose text={p.body} images={false} />
+          </div>
+        </div>
+      );
+
+    case "issue_comment":
+      return (
+        <div className="effect-preview-stack">
+          <div className="effect-preview-meta mono-s muted small">
+            {p.repo}#{p.number}
+          </div>
+          <div className="effect-preview-prose">
+            <Prose text={p.body} images={false} />
+          </div>
+        </div>
+      );
+
+    case "reviewers_request":
+      return (
+        <div className="effect-preview-stack">
+          <div className="effect-preview-meta mono-s muted small">
+            {p.repo} · {reviewersPrLabel(p.pr)}
+          </div>
+          <div className="worker-chips">
+            {p.reviewers.map((login) => (
+              <span key={login} className="run-chip run-progress">
+                @{login}
+              </span>
+            ))}
+          </div>
+        </div>
+      );
+  }
 }

@@ -13,8 +13,22 @@ import {
   remoteSendBody,
 } from "../src/bindings.ts";
 import { sourceLabel } from "../src/diffview.ts";
+import { effectPayloadPath, fetchEffectPayload, reviewEventLabel, reviewersPrLabel } from "../src/effects.ts";
+import { browsePath, hostKind, isWorkerHost, workerBrowsePath, workerIdFromHost } from "../src/hosts.ts";
 import { GO_MAP, SIDEBAR_VIEWS, hasUrgent, inboxEntries, needsYouCount, remotePromptKey } from "../src/keymap.ts";
-import { FEED_KINDS, RunBook, type Fetcher, type ProviderView } from "../src/runs.ts";
+import {
+  buildRawPlacement,
+  buildRawRunSpec,
+  emptyWhere,
+  fetchPlacementRefs,
+  fetchPlacementRepos,
+  isValidGitRef,
+  mergeKnownRepos,
+  ownerFolderHosts,
+  parseAgentWhere,
+  whereProblem,
+} from "../src/placement.ts";
+import { FEED_KINDS, RunBook, resultFileName, runResultFilePath, type Fetcher, type ProviderView, type WorkerView } from "../src/runs.ts";
 import { fromPrompt, nameOf } from "../src/traffic-data.ts";
 import { ALL_PHONE_TABS, attentionGroupKey, docketNeedsYou, docketWorkers, matchesSavedView, sortDocketsByOrder, type SavedView } from "../src/uiPrefs.ts";
 
@@ -268,5 +282,187 @@ test("Task 2B.1: remote steering, interactive binding URLs, Traffic remote deliv
   assert.ok(SIDEBAR_VIEWS.some((v) => v.id === "effects" && v.goKey === "e"));
   assert.equal(GO_MAP.e, "/effects");
   assert.ok(ALL_PHONE_TABS.some((t) => t.id === "effects"));
-  void WORKER_ID;
+});
+
+test("Task 2B.2: Start Agent Git repo/branch resolution without requiring SHA, plus optional SHA override", async () => {
+  // Default branch (neither gitRef nor head set) is valid and omits both so server resolves default branch.
+  const defaultWhere = { ...emptyWhere(), workspace: "git" as const, repo: "acme/api", target: { mode: "auto" as const } };
+  assert.equal(whereProblem(defaultWhere), null);
+  assert.deepEqual(buildRawRunSpec({ docket: "S-141", app: "claude-code", where: defaultWhere })?.workspace, {
+    kind: "git",
+    repo: "acme/api",
+    mode: "isolated",
+  });
+
+  // Explicit branch sends `ref` (not `head`).
+  const branchWhere = { ...defaultWhere, gitRef: "feat/fleet-v2" };
+  assert.equal(whereProblem(branchWhere), null);
+  assert.deepEqual(buildRawRunSpec({ docket: "S-141", app: "claude-code", where: branchWhere })?.workspace, {
+    kind: "git",
+    repo: "acme/api",
+    ref: "feat/fleet-v2",
+    mode: "isolated",
+  });
+
+  // Explicit commit SHA overrides branch and sends `head`.
+  const sha = "a".repeat(40);
+  const shaWhere = { ...branchWhere, head: sha.toUpperCase() };
+  assert.equal(whereProblem(shaWhere), null);
+  assert.deepEqual(buildRawRunSpec({ docket: "S-141", app: "claude-code", where: shaWhere })?.workspace, {
+    kind: "git",
+    repo: "acme/api",
+    head: sha,
+    mode: "isolated",
+  });
+
+  // Invalid git ref is rejected cleanly when no SHA override is set.
+  assert.equal(isValidGitRef("main"), true);
+  assert.equal(isValidGitRef("bad..ref"), false);
+  assert.equal(isValidGitRef("-flag"), false);
+  assert.match(whereProblem({ ...defaultWhere, gitRef: "bad ref" }) ?? "", /invalid characters/i);
+
+  // Placement repos & refs helpers + repo merging.
+  const f: Fetcher = async (path) => {
+    if (path === "/api/v1/placement/repos") {
+      return {
+        status: 200,
+        etag: null,
+        body: {
+          repos: [{ repo: "acme/api", configured: true, mirror: false, workers: ["mbp"], default_branch: "main" }],
+        },
+      };
+    }
+    if (path === "/api/v1/placement/refs?repo=acme%2Fapi") {
+      return {
+        status: 200,
+        etag: null,
+        body: {
+          repo: "acme/api",
+          default_branch: "main",
+          head: sha,
+          branches: [
+            { name: "main", head: sha },
+            { name: "feat/v2", head: "b".repeat(40) },
+          ],
+        },
+      };
+    }
+    return { status: 404, etag: null, body: { error: { code: "not_found", message: "No mirror" } } };
+  };
+  const repos = await fetchPlacementRepos(f);
+  assert.equal(repos.length, 1);
+  const merged = mergeKnownRepos(repos, ["acme/api", "acme/web", "invalid-slug"]);
+  assert.deepEqual(
+    merged.map((r) => r.repo),
+    ["acme/api", "acme/web"],
+  );
+  const refs = await fetchPlacementRefs(f, "acme/api");
+  assert.equal(refs.ok, true);
+  if (refs.ok) {
+    assert.equal(refs.refs.default_branch, "main");
+    assert.equal(refs.refs.branches.length, 2);
+  }
+  const missing = await fetchPlacementRefs(f, "acme/missing");
+  assert.equal(missing.ok, false);
+  if (!missing.ok) assert.equal(missing.code, "not_found");
+});
+
+test("Task 2B.2: Start Agent enrolled Owner worker folder browse and pinned placement", () => {
+  const mkWorker = (overrides: Partial<WorkerView>): WorkerView => ({
+    worker: WORKER_ID,
+    label: "mbp",
+    kind: "host",
+    state: "active",
+    enrollment: 1,
+    revision: 1,
+    observation: { quality: "current", age_ms: 100 },
+    capacity: null,
+    attempts: [],
+    grant: { trust: "owner", roles: ["agent"] },
+    capabilities: { workspace: { folder: true, modes: ["isolated"], local_clone: true, bundles: true } },
+    ...overrides,
+  });
+
+  const hosts = ownerFolderHosts([
+    mkWorker({ worker: "a".repeat(32), label: "studio", kind: "embedded" }), // excluded: embedded uses This Mac
+    mkWorker({ worker: WORKER_ID, label: "mbp", kind: "host", state: "active" }), // included, ready
+    mkWorker({ worker: "b".repeat(32), label: "sandbox-1", kind: "host", grant: { trust: "sandbox" } }), // excluded: not owner trust
+    mkWorker({ worker: "c".repeat(32), label: "mini", kind: "host", state: "draining" }), // included, not ready
+    mkWorker({ worker: "d".repeat(32), label: "old", kind: "host", state: "revoked" }), // excluded: revoked
+  ]);
+  assert.deepEqual(
+    hosts.map((h) => ({ id: h.id, name: h.name, kind: h.kind, ready: h.ready, note: h.note })),
+    [
+      { id: `worker:${WORKER_ID}`, name: "mbp", kind: "worker", ready: true, note: null },
+      { id: `worker:${"c".repeat(32)}`, name: "mini", kind: "worker", ready: false, note: "draining" },
+    ],
+  );
+  assert.equal(hostKind(hosts[0]), "enrolled worker");
+  assert.equal(isWorkerHost(hosts[0].id), true);
+  assert.equal(workerIdFromHost(hosts[0].id), WORKER_ID);
+  assert.equal(workerBrowsePath(WORKER_ID, "~/git"), `/api/v1/workers/${WORKER_ID}/browse?path=%7E%2Fgit`);
+  assert.equal(browsePath(`worker:${WORKER_ID}`, "/Users/jordan/git"), `/api/v1/workers/${WORKER_ID}/browse?path=%2FUsers%2Fjordan%2Fgit`);
+  assert.deepEqual(parseAgentWhere("worker:mbp:/Users/jordan/repo", null), { host: "worker:mbp", cwd: "/Users/jordan/repo" });
+
+  // Folder on enrolled worker pins placement to that WorkerId.
+  const workerWhere = { ...emptyWhere("~/git/app", `worker:${WORKER_ID}`), requires: "rust" };
+  assert.equal(whereProblem(workerWhere), null);
+  assert.deepEqual(buildRawPlacement(workerWhere), { mode: "pin", worker: WORKER_ID, requires: ["rust"] });
+  const spec = buildRawRunSpec({ docket: "S-141", app: "claude-code", where: workerWhere });
+  assert.deepEqual(spec?.workspace, { kind: "folder", path: "~/git/app" });
+  assert.deepEqual(spec?.placement, { mode: "pin", worker: WORKER_ID, requires: ["rust"] });
+});
+
+test("Task 2B.2: Effect payload preview fetch/formatting and Run result download URLs", async () => {
+  const effId = "5".repeat(32);
+  assert.equal(effectPayloadPath(effId), `/api/v1/effects/${effId}/payload`);
+
+  const f: Fetcher = async (path) => {
+    if (path === `/api/v1/effects/${effId}/payload`) {
+      return {
+        status: 200,
+        etag: null,
+        body: {
+          effect: effId,
+          kind: "pr_create",
+          docket: "S-141",
+          repo: "acme/api",
+          target: "acme/api wh/S-141 -> main",
+          state: "proposed",
+          digest: DIGEST,
+          payload: {
+            kind: "pr_create",
+            repo: "acme/api",
+            base: "main",
+            branch: "wh/S-141",
+            head: "1".repeat(40),
+            title: "feat: Fleet v2 parity",
+            body: DIGEST,
+            draft: false,
+            body_text: "## Summary\n- Ready",
+            body_missing: false,
+          },
+        },
+      };
+    }
+    return { status: 404, etag: null, body: { error: { code: "not_found", message: "missing" } } };
+  };
+  const res = await fetchEffectPayload(f, effId);
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.data.payload.kind, "pr_create");
+    if (res.data.payload.kind === "pr_create") {
+      assert.equal(res.data.payload.title, "feat: Fleet v2 parity");
+      assert.equal(res.data.payload.body_text, "## Summary\n- Ready");
+    }
+  }
+  assert.equal(reviewersPrLabel(42), "#42");
+  assert.equal(reviewersPrLabel({ from_parent: "pr_number" }), "PR opened by parent effect");
+  assert.deepEqual(reviewEventLabel("REQUEST_CHANGES"), { label: "Request changes", tone: "warn" });
+  assert.deepEqual(reviewEventLabel("APPROVE"), { label: "Approve", tone: "working" });
+
+  assert.equal(runResultFilePath(RUN, DIGEST), `/api/v1/runs/${RUN}/results/${encodeURIComponent(DIGEST)}`);
+  assert.equal(runResultFilePath(RUN, DIGEST, true), `/api/v1/runs/${RUN}/results/${encodeURIComponent(DIGEST)}?download=1`);
+  assert.equal(resultFileName("reports/review.md"), "review.md");
+  assert.equal(resultFileName("summary.json"), "summary.json");
 });
