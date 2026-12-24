@@ -568,6 +568,7 @@ impl Bindings {
                         let had_prompt = v.prompt.take().is_some();
                         let had_subs = !sub_bindings.contains(bid) && v.subagents.take().is_some();
                         let was_needing = matches!(v.state.as_deref(), Some("blocked" | "error"));
+                        v.last_needs = None;
                         if had_prompt || had_subs || was_needing {
                             if was_needing {
                                 v.state = None;

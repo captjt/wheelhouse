@@ -117,6 +117,22 @@ fn remote_inventory_emits_deduplicated_needs_events() {
     assert!(err_evs[0]["updated_at"].is_string());
     crate::control::worker_api::apply_inventory_live(&mut c, worker, &inv_with(6, binding, Some("error"), None));
     assert!(drain_needs(&mut rx).is_empty(), "repeated error poll must not spam needs");
+
+    // 5. Binding disappears in a complete inventory -> clears prompt/state & last_needs, emits docket event,
+    //    and re-appearing with a prompt re-notifies cleanly.
+    let mut empty_inv = inv_with(7, binding, None, None);
+    empty_inv.runtimes[0].panes.clear();
+    crate::control::worker_api::apply_inventory_live(&mut c, worker, &empty_inv);
+    let mut saw_docket_clear = false;
+    while let Ok(ev) = rx.try_recv() {
+        if ev["type"] == "docket" && ev["docket"] == docket {
+            saw_docket_clear = true;
+        }
+    }
+    assert!(saw_docket_clear, "complete inventory dropping a needing pane emits docket event");
+    let p3 = valid_test_prompt("perm-3", "2026-12-24T12:00:10.000Z", "Bash: ls");
+    crate::control::worker_api::apply_inventory_live(&mut c, worker, &inv_with(8, binding, Some("blocked"), Some(p3)));
+    assert_eq!(drain_needs(&mut rx).len(), 1, "returning pane re-notifies cleanly after complete-inventory clear");
 }
 
 #[test]

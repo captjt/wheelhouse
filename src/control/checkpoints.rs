@@ -601,8 +601,18 @@ pub fn pinned_blobs(c: &Connection) -> Result<BTreeSet<String>> {
         }
     }
 
-    // 6. Staged input blobs, policy source bundles, and prompt images of non-ended runs.
-    let mut st = c.prepare("SELECT policy, spec FROM exec_runs WHERE status <> 'ended'")?;
+    // 6. Staged input blobs, policy source bundles, and prompt images of non-ended runs,
+    //    plus ended retriable runs while their docket is still open (so `wh run retry` works >24h later).
+    let mut st = c.prepare(
+        "SELECT r.policy, r.spec
+         FROM exec_runs r
+         LEFT JOIN dockets d ON d.id = r.docket
+         WHERE r.status <> 'ended'
+            OR (
+                r.outcome IN ('failed', 'lost', 'not_started', 'superseded')
+                AND (d.id IS NULL OR CASE WHEN json_valid(d.state) THEN COALESCE(json_extract(d.state, '$.status'), '') ELSE '' END NOT IN ('done', 'dropped'))
+            )",
+    )?;
     let run_rows: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     for (policy_json, spec_json) in run_rows {
         if let Ok(policy) = serde_json::from_str::<cs::Policy>(&policy_json) {
@@ -961,10 +971,14 @@ mod tests {
         let live_input = put_blob(&mut store, b"queued run brief input", OLD_AT);
         let live_source_bundle = put_blob(&mut store, b"queued run policy source bundle", OLD_AT);
         let live_prompt_img = put_blob(&mut store, b"queued run prompt image", OLD_AT);
+        let retriable_open_input = put_blob(&mut store, b"failed retriable run on open docket", OLD_AT);
+        let retriable_closed_input = put_blob(&mut store, b"failed retriable run on closed docket", OLD_AT);
         let ended_input = put_blob(&mut store, b"ended run stale input", OLD_AT);
         let junk_old = put_blob(&mut store, b"orphan old blob", OLD_AT);
 
         let live_run = RunId(cs::new_id());
+        let retriable_open_run = RunId(cs::new_id());
+        let retriable_closed_run = RunId(cs::new_id());
         let ended_run = RunId(cs::new_id());
         let live_spec = dummy_spec(vec![live_prompt_img.clone()]);
         let ended_spec = dummy_spec(Vec::new());
@@ -977,13 +991,16 @@ mod tests {
             .rest
             .insert("source".into(), serde_json::to_value(CodeSource::Bundle { digest: live_source_bundle.clone(), bytes: 31, refs: BTreeMap::new(), base: None }).unwrap());
 
-        let mut ended_policy = cs::Policy::default();
-        ended_policy
-            .rest
-            .insert("inputs".into(), serde_json::to_value(vec![InputRef { digest: ended_input.clone(), bytes: 21, name: "old.md".into(), purpose: "brief".into() }]).unwrap());
+        let make_input_policy = |digest: &Digest| {
+            let mut p = cs::Policy::default();
+            p.rest.insert("inputs".into(), serde_json::to_value(vec![InputRef { digest: digest.clone(), bytes: 21, name: "brief.md".into(), purpose: "brief".into() }]).unwrap());
+            serde_json::to_string(&p).unwrap()
+        };
 
         {
             let c = store.conn_for_tests();
+            c.execute("INSERT INTO dockets (id, n, state) VALUES ('S-1', 1, '{\"id\":\"S-1\",\"status\":\"open\"}')", []).unwrap();
+            c.execute("INSERT INTO dockets (id, n, state) VALUES ('S-2', 2, '{\"id\":\"S-2\",\"status\":\"done\"}')", []).unwrap();
             let live_spec_s = serde_json::to_string(&live_spec).unwrap();
             let ended_spec_s = serde_json::to_string(&ended_spec).unwrap();
             c.execute(
@@ -993,19 +1010,33 @@ mod tests {
             )
             .unwrap();
             c.execute(
-                "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, desired, status, revision, created_at, updated_at)
-                 VALUES (?1, 'S-1', 2, 'reviewer', ?2, ?3, ?4, 'controller:review', 'review', 'run', 'ended', 2, ?5, ?5)",
-                params![ended_run.hex(), ended_spec_s, Digest::of(ended_spec_s.as_bytes()).as_str(), serde_json::to_string(&ended_policy).unwrap(), OLD_AT],
+                "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, desired, status, outcome, revision, created_at, updated_at)
+                 VALUES (?1, 'S-1', 2, 'reviewer', ?2, ?3, ?4, 'controller:review', 'review', 'run', 'ended', 'completed', 2, ?5, ?5)",
+                params![ended_run.hex(), ended_spec_s, Digest::of(ended_spec_s.as_bytes()).as_str(), make_input_policy(&ended_input), OLD_AT],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, desired, status, outcome, revision, created_at, updated_at)
+                 VALUES (?1, 'S-1', 3, 'reviewer', ?2, ?3, ?4, 'controller:review', 'review', 'run', 'ended', 'failed', 2, ?5, ?5)",
+                params![retriable_open_run.hex(), ended_spec_s, Digest::of(ended_spec_s.as_bytes()).as_str(), make_input_policy(&retriable_open_input), OLD_AT],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, desired, status, outcome, revision, created_at, updated_at)
+                 VALUES (?1, 'S-2', 1, 'reviewer', ?2, ?3, ?4, 'controller:review', 'review', 'run', 'ended', 'failed', 2, ?5, ?5)",
+                params![retriable_closed_run.hex(), ended_spec_s, Digest::of(ended_spec_s.as_bytes()).as_str(), make_input_policy(&retriable_closed_input), OLD_AT],
             )
             .unwrap();
         }
 
         let removed = gc_blobs(store.conn(), CUTOFF).unwrap();
-        assert_eq!(removed, 2, "ended run input and orphan junk should be collected");
+        assert_eq!(removed, 3, "completed ended run, closed-docket retriable run, and orphan junk should be collected");
         assert!(store.has_blob(live_input.hex()).unwrap(), "queued run input preserved");
         assert!(store.has_blob(live_source_bundle.hex()).unwrap(), "queued run source bundle preserved");
         assert!(store.has_blob(live_prompt_img.hex()).unwrap(), "queued run prompt image preserved");
-        assert!(!store.has_blob(ended_input.hex()).unwrap(), "ended run input collected");
+        assert!(store.has_blob(retriable_open_input.hex()).unwrap(), "retriable failed run on open docket preserved");
+        assert!(!store.has_blob(retriable_closed_input.hex()).unwrap(), "retriable failed run on closed docket collected");
+        assert!(!store.has_blob(ended_input.hex()).unwrap(), "completed ended run input collected");
         assert!(!store.has_blob(junk_old.hex()).unwrap(), "orphan junk collected");
     }
 
