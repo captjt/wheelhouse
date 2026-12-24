@@ -11,6 +11,7 @@ import {
   type PeerPresence,
 } from "./fleet.ts";
 import { routed } from "./hubs.ts";
+import { patientText } from "./patience.ts";
 
 /** A terminal multiplexer Wheelhouse's agents run in. See docs/runtimes.md. */
 export type RuntimeName = "rex" | "herdr";
@@ -991,11 +992,23 @@ function opts(url: string, init: RequestInit): RequestInit {
   return { ...init, credentials: "omit", mode: "cors", signal: AbortSignal.timeout(10_000) };
 }
 
-/** A GET's body as text, so a caller can tell an unchanged answer cheaply. */
-export async function getText(path: string): Promise<string> {
+/**
+ * A GET's body as text, so a caller can tell an unchanged answer cheaply.
+ * With `quiet`, a hub that says nothing for that long is given up on
+ * (patience.ts), and `signal` drops the read at once.
+ */
+export async function getText(path: string, patience: { quiet?: number; signal?: AbortSignal; onHeard?: () => void } = {}): Promise<string> {
   const url = routed(path);
-  const res = await fetch(url, opts(url, { headers: { Accept: "application/json" } }));
-  const text = await res.text();
+  const headers = { Accept: "application/json" };
+  let res: Response;
+  let text: string;
+  if (patience.quiet !== undefined) {
+    const init: RequestInit = /^https?:\/\//.test(url) ? { headers, credentials: "omit", mode: "cors" } : { headers };
+    ({ res, text } = await patientText(url, init, patience.quiet, patience.signal, patience.onHeard));
+  } else {
+    res = await fetch(url, opts(url, { headers }));
+    text = await res.text();
+  }
   if (!res.ok) {
     let msg = text;
     try {

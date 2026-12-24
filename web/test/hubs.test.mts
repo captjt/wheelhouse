@@ -1,7 +1,7 @@
 // One app on the phone (src/hubs.ts, fleet phase 8): several hubs' state as one, each docket from one hub.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { awayWords, mergeStates, phoneApp, readable, routed, setRoutes, webOk, type PeerRead } from "../src/hubs.ts";
+import { awayWords, elsewhereWords, mergeStates, phoneApp, readable, routed, setRoutes, webOk, type PeerRead } from "../src/hubs.ts";
 import type { HubState } from "../src/api.ts";
 
 const MBP = "https://mbp.tail1.ts.net:7500";
@@ -127,4 +127,26 @@ test("another Mac's word is checked: only its own dockets, or one whose pen it h
   const penned = state({ ...studio, dockets: [{ ...d("S-1", false), writer: "mbp" }, d("D-2", false, "served copy")] } as never);
   const m2 = mergeStates(penned, [{ node: "mbp", base: MBP, state: liar, live: true }]);
   assert.equal(m2.dockets.get("S-1"), MBP);
+});
+
+test("a docket kept on another Mac says so, and where to read it", () => {
+  const app = { ...studio, fleet: { ...studio.fleet, phone_app: STUDIO } } as unknown as HubState;
+  const away = (why: "asleep" | "unreachable") => [{ node: "mbp", name: "MacBook Pro", why }];
+  setRoutes(new Map(), new Map());
+  assert.deepEqual(elsewhereWords("D-9", app, away("asleep"), false, STUDIO), { text: "D-9 is kept on MacBook Pro, which is asleep. It opens here when that Mac wakes.", app: null });
+  assert.match(elsewhereWords("D-9", app, away("unreachable"), false, STUDIO)?.text ?? "", /isn't answering/);
+  assert.equal(elsewhereWords("D-9", app, [], false, STUDIO)?.text, "Asking MacBook Pro for D-9…", "its first read is on its way");
+  // Read from that Mac, and it went quiet: it's named before it's known to be away.
+  setRoutes(new Map([["D-9", MBP]]), new Map());
+  assert.match(elsewhereWords("D-9", app, [], true, STUDIO)?.text ?? "", /MacBook Pro, which isn't answering/);
+  assert.equal(elsewhereWords("D-9", app, [], false, STUDIO), null, "any other error is its own to say");
+  // That Mac's list is in, and the docket isn't on it: what was said stands.
+  setRoutes(new Map([["D-2", MBP]]), new Map());
+  assert.equal(elsewhereWords("D-9", app, [], false, STUDIO), null);
+  setRoutes(new Map(), new Map());
+  // This Mac's own address reads one hub only: it names the app that reads them all.
+  assert.deepEqual(elsewhereWords("D-9", app, [], false, "http://127.0.0.1:7500"), { text: "D-9 is kept on MacBook Pro, and this app reads only its own Mac.", app: `${STUDIO}/#/d/D-9` });
+  assert.equal(elsewhereWords("D-9", studio, [], false, "http://127.0.0.1:7500")?.app, null, "none to name");
+  assert.equal(elsewhereWords("S-404", app, away("asleep"), false, STUDIO), null, "this hub's own");
+  assert.equal(elsewhereWords("ACME-4", app, away("asleep"), false, STUDIO), null, "a team's");
 });

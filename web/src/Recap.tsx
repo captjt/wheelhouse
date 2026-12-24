@@ -416,7 +416,7 @@ export function RecapView() {
   const b = bounds(period);
   const path = `/api/recap?${new URLSearchParams({ since: b.since.toISOString(), until: b.until.toISOString(), label: meta.words })}`;
   // Only the latest ask's answer shows: a slow read for one period doesn't land under another's.
-  const { data, error } = useData<RecapData>(path, "none", { every: RECAP_EVERY });
+  const { data, error } = useData<RecapData>(path, "none", { every: RECAP_EVERY, quiet: 60_000 }); // Reads transcripts, and asks each other Mac for its part.
   useEffect(() => {
     try {
       localStorage.setItem("wh:recap", period);

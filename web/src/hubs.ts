@@ -321,3 +321,28 @@ export function awayWords(m: AwayMac): string {
   const count = n ? `: ${n} docket${n === 1 ? "" : "s"} not shown` : "";
   return `${what}${count}`;
 }
+
+/**
+ * What to say of a docket this app can't read because it's kept on another
+ * Mac: which Mac, and what would bring it. `null`: it isn't another Mac's,
+ * or that Mac answered, so what the hub said stands. `app`: where one app
+ * shows every Mac's dockets, when this isn't it. `silent`: the read of it
+ * was given up on, before that Mac is known to be away.
+ */
+export function elsewhereWords(id: string, s: HubState | null | undefined, away: readonly AwayMac[], silent = false, here?: string): { text: string; app: string | null } | null {
+  const prefix = parseDocketId(id)?.prefix;
+  if (!s || !prefix || prefix === (s.fleet?.prefix ?? "D")) return null;
+  const mac = peerMacs(s).find((m) => m.prefix === prefix);
+  if (!mac) return null;
+  const name = (typeof mac.name === "string" && mac.name) || mac.node;
+  const on = `${id} is kept on ${name}`;
+  if (!phoneApp(s, here)) {
+    const app = (s.fleet as { phone_app?: unknown } | undefined)?.phone_app;
+    return { text: `${on}, and this app reads only its own Mac.`, app: webOk(app) ? `${app}/#/d/${encodeURIComponent(id)}` : null };
+  }
+  const gone = away.find((m) => m.node === mac.node);
+  if (gone?.why === "asleep") return { text: `${on}, which is asleep. It opens here when that Mac wakes.`, app: null };
+  if (gone || (silent && docketFrom(id))) return { text: `${on}, which isn't answering. It opens here when that Mac does.`, app: null };
+  // That Mac has been read: what was said of the docket stands.
+  return [...docketBase.values()].includes(mac.web ?? "") ? null : { text: `Asking ${name} for ${id}…`, app: null };
+}
