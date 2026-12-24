@@ -3,6 +3,7 @@ import { getText, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, type A
 import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, merge, share, stateDeps, type Change, type Cursored, type Deps, type Paged } from "./follow";
 import { setFleet, type FleetMessage } from "./fleet";
 import { mergeStates, onPeers, peers, phoneApp, readable, routed, setPeers, setRoutes, type AwayMac, type PeerRead } from "./hubs";
+import { QUIET, QUIET_PAGE, quietFor, retryAfter, Stalled, unanswered } from "./patience";
 import { useToast } from "./ui";
 
 // One stream of the hub's events for the whole app. Each burst of events
@@ -19,6 +20,26 @@ const GAP = 1000;
 /** Out of sight longer than this, the app may have slept through events: it fetches everything when it's back. */
 const ASLEEP = 60_000;
 
+/** A read on a clock this quick is asked again by it soon enough. */
+const SOON = 10_000;
+
+/**
+ * A read that has heard nothing for this long is given up on for a new one
+ * when the app comes back, its stream opens again, or you pull to refresh:
+ * its connection may have died while the app slept. One still arriving,
+ * however slowly, is left to finish.
+ */
+const SILENT = 3000;
+
+/**
+ * How long a tab out of sight keeps its event streams. A browser opens only
+ * six connections to a hub over plain http (this Mac's own address), and a
+ * stream holds one for as long as it's open: seven tabs, and the seventh
+ * never loads. Nothing is fetched out of sight anyway, and a tab seen again
+ * reads everything as its stream opens.
+ */
+const LINGER = typeof location !== "undefined" && location.protocol === "http:" ? 2000 : ASLEEP;
+
 export function LiveProvider({ children }: { children: ReactNode }) {
   const [listeners] = useState(() => new Set<Listener>());
   const [clock, setClock] = useState(0);
@@ -26,6 +47,9 @@ export function LiveProvider({ children }: { children: ReactNode }) {
     let timer: number | undefined;
     let es: EventSource | null = null;
     let retry: number | undefined;
+    let linger: number | undefined;
+    // Out of sight, past LINGER: no stream is open, and none is tried.
+    let dark = false;
     // Events come in bursts: fetch 150 ms after the last, or at most a
     // second after the first, so a steady stream can't starve the app.
     // While the app is hidden nothing fetches; what changed meanwhile is
@@ -49,16 +73,35 @@ export function LiveProvider({ children }: { children: ReactNode }) {
     };
     const tick = () => setClock((n) => n + 1);
     const seen = () => {
+      window.clearTimeout(linger);
       if (document.hidden) {
         hiddenAt = performance.now();
+        linger = window.setTimeout(darken, LINGER);
         return;
       }
       if (hiddenAt && performance.now() - hiddenAt > ASLEEP) merge(pending, { ...emptyChange(hiddenAt), all: true });
       hiddenAt = 0;
+      if (dark) {
+        dark = false;
+        connect();
+        for (const o of others.values()) o.open();
+      }
       tick();
       fire();
     };
     document.addEventListener("visibilitychange", seen);
+    const darken = () => {
+      dark = true;
+      es?.close();
+      es = null;
+      window.clearTimeout(retry);
+      for (const o of others.values()) {
+        o.es?.close();
+        o.es = null;
+        o.up = false;
+        window.clearTimeout(o.retry);
+      }
+    };
     const connect = () => {
       es = new EventSource("/api/events");
       es.onmessage = (m: MessageEvent<string>) => {
@@ -75,10 +118,12 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         retry = window.setTimeout(connect, 2000);
       };
     };
-    connect();
     // Each other Mac's hub the app reads (fleet phase 8): its events too,
     // on the one stream. One that drops is tried again, slower.
-    const others = new Map<string, { es: EventSource | null; retry?: number; up?: boolean }>();
+    const others = new Map<string, { es: EventSource | null; retry?: number; up?: boolean; open: () => void }>();
+    // A tab opened out of sight waits to be seen.
+    if (document.hidden) dark = true;
+    else connect();
     const follow = () => {
       const want = new Map(peers().map((p) => [`${p.node}=${p.base}`, p.base]));
       for (const [k, o] of others)
@@ -89,10 +134,10 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         }
       for (const [k, base] of want) {
         if (others.has(k)) continue;
-        const o: { es: EventSource | null; retry?: number; up?: boolean } = { es: null };
+        const o: { es: EventSource | null; retry?: number; up?: boolean; open: () => void } = { es: null, open: () => open() };
         others.set(k, o);
         const open = () => {
-          if (others.get(k) !== o) return;
+          if (others.get(k) !== o || dark) return;
           const es = new EventSource(`${base}/api/events`);
           o.es = es;
           es.onmessage = (m: MessageEvent<string>) => {
@@ -141,6 +186,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
       }
       window.clearTimeout(timer);
       window.clearTimeout(retry);
+      window.clearTimeout(linger);
       window.clearInterval(ages);
     };
   }, [listeners]);
@@ -179,11 +225,14 @@ export function useChanges(on: (c: Change) => void) {
  * the last it holds (`?after=`, see `foldPage`); a reconnect or a pull to
  * refresh reads it whole again. `delta`: the hub's state, which after its
  * first read asks only for what changed since (`?since=`, see `foldState`).
+ * A read whose hub says nothing is given up on and asked again by itself
+ * (patience.ts), so a connection that died can't leave a page blank.
+ * `quiet`: how long this one may say nothing, when it isn't the usual.
  */
 export function useData<T>(
   asked: string | null,
   on: Deps = "any",
-  opts: { every?: number; gap?: number; paged?: boolean; delta?: boolean } = {},
+  opts: { every?: number; gap?: number; paged?: boolean; delta?: boolean; quiet?: number } = {},
 ): { data: T | null; error: string | null; reload: () => void } {
   // At the hub it's read from (hubs.ts): a docket's page moves to this
   // hub's copy when its own Mac is away, and back, read whole each time.
@@ -195,7 +244,7 @@ export function useData<T>(
   // A fetch that's in flight when another is asked for still lands, and
   // the one asked for runs after it, as the newest ask (`f.run`): neither
   // is dropped because the effect re-ran.
-  const flight = useRef<{ busy: boolean; again: boolean; text: string | null; data: T | null; path: string | null; run: (() => void) | null; mounted: boolean; started: number; whole: boolean }>({
+  const flight = useRef<{ busy: boolean; again: boolean; text: string | null; data: T | null; path: string | null; run: (() => void) | null; mounted: boolean; started: number; whole: boolean; stop: AbortController | null; failed: number; stalls: number; retry?: number; heard: number }>({
     whole: true,
     busy: false,
     again: false,
@@ -205,16 +254,24 @@ export function useData<T>(
     run: null,
     mounted: true,
     started: -Infinity,
+    stop: null,
+    failed: 0,
+    stalls: 0,
+    heard: 0,
   });
   const deps = useRef(on);
   deps.current = on;
   const paged = !!opts.paged;
   const delta = !!opts.delta;
+  const every = opts.every;
+  const quiet = opts.quiet ?? QUIET;
   useEffect(() => {
     const f = flight.current;
     f.mounted = true;
     return () => {
       f.mounted = false;
+      window.clearTimeout(f.retry);
+      f.stop?.abort();
     };
   }, []);
   useEffect(() => {
@@ -225,11 +282,18 @@ export function useData<T>(
       f.text = null;
       f.data = null;
       f.started = -Infinity;
+      f.failed = 0;
+      f.stalls = 0;
+      // What's still on its way is for the path before: nothing waits for it.
+      f.stop?.abort();
     }
     const run = () => {
+      window.clearTimeout(f.retry);
+      const stop = new AbortController();
+      f.stop = stop;
       f.busy = true;
       f.again = false;
-      f.started = performance.now();
+      f.started = f.heard = performance.now();
       // A page held asks only for what's past it, the state only for what
       // changed since, unless it's to be read whole.
       const asked = paged && !f.whole && f.data ? lastSeq(f.data as unknown as Paged) : null;
@@ -237,8 +301,10 @@ export function useData<T>(
       f.whole = false;
       const join = path.includes("?") ? "&" : "?";
       const url = asked !== null ? `${path}${join}after=${asked}` : since !== null ? `${path}${join}since=${encodeURIComponent(since)}` : path;
-      getText(url)
+      getText(url, { quiet: quietFor(f.stalls, quiet), signal: stop.signal, onHeard: () => (f.heard = performance.now()) })
         .then((text) => {
+          f.failed = 0;
+          f.stalls = 0;
           // The same answer to the same ask: nothing to do.
           const said = `${url}\n${text}`;
           if (f.mounted && f.path === path && said !== f.text) {
@@ -264,7 +330,14 @@ export function useData<T>(
         .catch((e: Error) => {
           // After a failure, the next read is whole.
           f.whole = true;
-          if (f.mounted && f.path === path) setError(e.message);
+          // Dropped here, for a newer read: nothing failed.
+          if (stop.signal.aborted) return;
+          f.failed++;
+          f.stalls = e instanceof Stalled ? f.stalls + 1 : 0;
+          if (!f.mounted || f.path !== path) return;
+          setError(e.message);
+          // No answer at all: ask again, unless its own clock is about to.
+          if (unanswered(e) && !(every && every <= SOON)) f.retry = window.setTimeout(() => f.mounted && !f.busy && f.path === path && f.run?.(), retryAfter(f.failed));
         })
         .finally(() => {
           f.busy = false;
@@ -286,7 +359,14 @@ export function useData<T>(
     if (!path || !affects(deps.current, c)) return;
     const f = flight.current;
     // Reconnected, or asked to: read it whole, so a page always recovers.
-    if (c.all || c.refresh) f.whole = true;
+    if (c.all || c.refresh) {
+      f.whole = true;
+      if (f.busy && performance.now() - f.heard > SILENT) {
+        f.again = true;
+        f.stop?.abort();
+        return;
+      }
+    }
     if (c.refresh) return reload();
     if (f.started >= c.at || later.current !== undefined) return;
     const wait = f.started + gap - performance.now();
@@ -297,7 +377,6 @@ export function useData<T>(
     }, wait);
   });
   // On its own, while it's seen: every so often, and when it's back after longer than that.
-  const every = opts.every;
   useEffect(() => {
     if (!path || !every) return;
     const due = () => !document.hidden && performance.now() - flight.current.started >= every;
@@ -353,7 +432,7 @@ const HubCtx = createContext<Hub | null>(null);
 
 /** Another Mac's hub's state, read at its address while the app shows (fleet phase 8). */
 function PeerState({ node, base, onRead }: { node: string; base: string; onRead: (r: PeerRead) => void }) {
-  const { data, error } = useData<HubState>(`${base}/api/state`, "any", { delta: true, every: 10_000 });
+  const { data, error } = useData<HubState>(`${base}/api/state`, "any", { delta: true, every: 10_000, quiet: 2 * QUIET_PAGE });
   // Said once it's been tried: until then it's neither shown nor named away.
   useEffect(() => {
     if (data || error) onRead({ node, base, state: data, live: !!data && !error });
@@ -365,7 +444,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
   // Every event, and the runs' revisions that change it (follow.ts's stateDeps).
   const held = useRef<HubState | null>(null);
   const follows = useMemo(() => stateDeps(() => held.current), []);
-  const { data: own, error, reload } = useData<HubState>("/api/state", follows, { delta: true });
+  const { data: own, error, reload } = useData<HubState>("/api/state", follows, { delta: true, quiet: QUIET_PAGE });
   held.current = own;
   // Before anything renders a docket id from this state: which are this hub's own.
   setFleet(own?.fleet);

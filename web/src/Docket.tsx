@@ -85,6 +85,8 @@ import { BuildIt, BuildPanel } from "./Builds";
 import { IconExternal } from "./icons";
 import { LinearChip, LinearModal } from "./Linear";
 import { get, post } from "./api";
+import { elsewhereWords } from "./hubs";
+import { QUIET_PAGE, STALLED } from "./patience";
 import { composeMode as sendMode, handTo, macName, penAway, penBanner, penSaid, waitsWords } from "./fleet";
 import { useHandPen } from "./Pen";
 import { IconIssue, IconPR } from "./icons";
@@ -268,7 +270,7 @@ export function DocketScreen({
   const { data, error, reload } = useData<DocketPage>(
     `/api/dockets/${id}`,
     { docket: id, live: false },
-    { paged: true },
+    { paged: true, quiet: QUIET_PAGE },
   );
   const remote = useRemoteAgents({ id });
   const primaryRemote = mostUrgentRemoteAgent(remote);
@@ -441,8 +443,22 @@ export function DocketScreen({
     !embedded,
   );
 
-  if (error && !data) return <div className="view-empty">{error}</div>;
-  if (!data || !d) return <div className="view" />;
+  if (error && !data) {
+    const there = elsewhereWords(id, hub.state, hub.away, error === STALLED);
+    return (
+      <div className="view-empty">
+        {there?.text ?? error}
+        {there?.app && (
+          <>
+            {" "}
+            <a href={there.app}>Open it in the app for every Mac</a>
+          </>
+        )}
+      </div>
+    );
+  }
+  // Said only when it takes a moment, so a quick one doesn't flash.
+  if (!data || !d) return <div className="view-empty late">Opening {id}…</div>;
   const { entries, verify } = data;
   const ev = data.evidence;
   const open = d.status === "todo" || d.status === "in_progress";

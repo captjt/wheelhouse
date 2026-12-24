@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ago, useChanges } from "./live";
+import { patientText, QUIET } from "./patience";
 import {
   COMMAND_TIMEOUT_MS,
   RunBook,
@@ -27,14 +28,22 @@ export const fetchV1: Fetcher = async (path, init = {}) => {
     headers["Content-Type"] = "application/json";
     headers["X-Wheelhouse"] = "web";
   }
-  const res = await fetch(path, {
-    method,
-    headers,
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-    // A command that doesn't come back in time has an unknown outcome (sendCommand says so).
-    signal: isWrite ? AbortSignal.timeout(COMMAND_TIMEOUT_MS) : undefined,
-  });
-  const text = res.status === 304 ? "" : await res.text();
+  let res: Response;
+  let text: string;
+  if (isWrite) {
+    res = await fetch(path, {
+      method,
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      // A command that doesn't come back in time has an unknown outcome (sendCommand says so).
+      signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS),
+    });
+    text = await res.text();
+  } else {
+    // A read whose hub says nothing is given up on, so the next change can ask again.
+    ({ res, text } = await patientText(path, { headers }, QUIET));
+  }
+  if (res.status === 304) text = "";
   let body: unknown = text;
   try {
     body = text ? JSON.parse(text) : null;
