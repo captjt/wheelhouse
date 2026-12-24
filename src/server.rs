@@ -199,6 +199,7 @@ fn router_inner(shared: Shared, compress: bool) -> Router {
         .merge(crate::team::api::routes())
         .merge(crate::fleet::api::app_routes())
         .merge(crate::control::api::routes())
+        .merge(crate::control::auth::routes())
         .merge(crate::control::changes::routes())
         .merge(crate::control::pools::routes())
         .merge(crate::control::providers::routes())
@@ -323,8 +324,25 @@ pub(crate) async fn serve_tailnet(tcp: tokio::net::TcpListener, shared: Shared) 
     crate::peer::serve_http(tcp, tailnet_router(shared)).await
 }
 
-/// The tailnet listener answers only the Mac's own Tailscale user, as
-/// `tailscale serve` reports them. Nothing else is trusted there.
+/// Whether a request looks like a browser UI session (as opposed to a CLI or
+/// non-browser API client). Used only when `hub.require_owner_token` is enabled.
+fn is_browser_request(h: &HeaderMap) -> bool {
+    if h.get("x-wheelhouse").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("cli")) {
+        return false;
+    }
+    if h.contains_key("sec-fetch-site") || h.contains_key("sec-fetch-mode") {
+        return true;
+    }
+    if h.get("x-wheelhouse").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("web")) {
+        return true;
+    }
+    h.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.to_ascii_lowercase().contains("text/html"))
+}
+
+/// The tailnet listener answers only the Mac's own Tailscale user (or a
+/// cryptographic `whown1_` owner token). When `hub.require_owner_token` is
+/// enabled, non-browser API/CLI calls must authenticate with a valid `whown1_`
+/// owner token instead of ambient `tailscale-user-login` alone.
 pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
     // A worker's routes are signed by its enrolled key on every request:
     // a tagged node or a sandbox carries no
@@ -334,6 +352,23 @@ pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, n
     if is_worker_route(req.uri().path()) || crate::control::agent_api::is_route(req.uri().path()) {
         req.extensions_mut().insert(TailnetWorker);
         return next.run(req).await;
+    }
+    if let Some(tok) = crate::control::auth::parse_bearer(req.headers()).map(str::to_string) {
+        if tok.starts_with(crate::control::auth::OWNER_TOKEN_PREFIX) {
+            return match crate::control::auth::verify(&shared, &tok) {
+                Some(owner_tok) => {
+                    req.extensions_mut().insert(owner_tok);
+                    req.extensions_mut().insert(ViaTailnet);
+                    next.run(req).await
+                }
+                None => (StatusCode::UNAUTHORIZED, "Invalid or revoked Wheelhouse owner token").into_response(),
+            };
+        }
+        return (StatusCode::FORBIDDEN, "That token can't access owner routes").into_response();
+    }
+    let auth_cfg = shared.auth_cfg();
+    if auth_cfg.require_owner_token && !is_browser_request(req.headers()) {
+        return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for API/CLI access on this hub").into_response();
     }
     let login = req.headers().get("tailscale-user-login").and_then(|v| v.to_str().ok()).map(str::to_string);
     let owner = shared.lock().tailnet_owner.clone();
@@ -351,10 +386,10 @@ pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, n
 
 /// Our own host names only (DNS rebinding), and no cross-site writes but
 /// another fleet member's app's (`fleet::web`), on the routes it needs.
-async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Response {
+async fn guard(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
     let via_tailnet = req.extensions().get::<ViaTailnet>().is_some() || req.extensions().get::<TailnetWorker>().is_some();
-    let h = req.headers();
-    if !host_ok(h, via_tailnet) {
+    let auth_cfg = shared.auth_cfg();
+    if !host_ok(req.headers(), via_tailnet, &auth_cfg.allowed_hosts) {
         return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
     }
     // A peer's call is signed by its hub key, checked on every route
@@ -362,6 +397,21 @@ async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Respon
     // `control::worker_api`): never a browser's, so neither carries a site
     // to check.
     let peer = req.uri().path().starts_with("/fleet/v1/") || is_worker_route(req.uri().path()) || crate::control::agent_api::is_route(req.uri().path());
+    // Also verify `whown1_` owner tokens on the HTTP listener (for reverse-proxy
+    // deployments matching `hub.allowed_hosts`); `peer::no_agent_answers` still
+    // enforces local loopback anti-agent checks downstream.
+    if !peer
+        && req.extensions().get::<crate::control::auth::OwnerToken>().is_none()
+        && let Some(tok) = crate::control::auth::parse_bearer(req.headers()).map(str::to_string)
+        && tok.starts_with(crate::control::auth::OWNER_TOKEN_PREFIX)
+    {
+        match crate::control::auth::verify(&shared, &tok) {
+            Some(owner_tok) => {
+                req.extensions_mut().insert(owner_tok);
+            }
+            None => return (StatusCode::UNAUTHORIZED, "Invalid or revoked Wheelhouse owner token").into_response(),
+        }
+    }
     // The phone's one app, at another Mac's address (fleet phase 8): that
     // exact address, as a live member's hello names it, and only on what a
     // docket's page and the Inbox call. Anything else is as it always was.
@@ -373,7 +423,8 @@ async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Respon
         return preflight(origin);
     }
     let h = req.headers();
-    let writes_ok = same_site(h) || (cross.is_some() && h.get("x-wheelhouse").is_some());
+    let has_owner_token = req.extensions().get::<crate::control::auth::OwnerToken>().is_some();
+    let writes_ok = same_site(h) || has_owner_token || (cross.is_some() && h.get("x-wheelhouse").is_some());
     if req.method() != Method::GET && req.method() != Method::HEAD && !peer && !writes_ok {
         return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
     }
@@ -441,15 +492,17 @@ fn is_worker_route(path: &str) -> bool {
     crate::control::worker_api::is_route(path)
 }
 
-/// Loopback names always; a tailnet name only through the tailnet listener,
-/// which has already checked the caller is the owner (`owner_only`).
-fn host_ok(h: &HeaderMap, via_tailnet: bool) -> bool {
+/// Loopback names always; a tailnet name through the tailnet listener;
+/// or any hostname matching `hub.allowed_hosts` (exact or `*.domain`).
+fn host_ok(h: &HeaderMap, via_tailnet: bool, allowed_hosts: &[String]) -> bool {
     let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let name = match host.rsplit_once(':') {
         Some((n, port)) if port.chars().all(|c| c.is_ascii_digit()) => n,
         _ => host,
     };
-    matches!(name, "127.0.0.1" | "localhost" | "[::1]") || (via_tailnet && name.ends_with(".ts.net"))
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+        || (via_tailnet && name.ends_with(".ts.net"))
+        || allowed_hosts.iter().any(|pat| crate::control::auth::host_pattern_matches(name, pat))
 }
 
 /// A write must carry our header (which forces a CORS preflight that's never
@@ -3183,6 +3236,9 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     let v = tokio::task::spawn_blocking(move || {
         let ui_only = patch.as_object().is_some_and(|o| o.contains_key("ui") && o.keys().all(|k| k == "ui" || k == "expect"));
         let outcome = crate::settings::apply_change(&shared, &patch)?;
+        if !ui_only && let Ok(loaded) = crate::settings::load() {
+            shared.reload_auth_cfg(&loaded);
+        }
         if ui_only {
             return Ok(json!({
                 "ok": true,

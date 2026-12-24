@@ -1,10 +1,75 @@
-//! The CLI's side of the hub's socket: plain HTTP/1.1 over a unix socket.
+//! The CLI's side of the hub: plain HTTP/1.1 over the local unix socket, OR
+//! direct HTTP/HTTPS to a remote control plane when `WH_CONTROL` is set or
+//! when this Mac runs a thin worker daemon (`wh worker serve`) / has no local
+//! hub socket running.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+static FORCE_LOCAL: AtomicBool = AtomicBool::new(false);
+
+/// Force this CLI invocation to talk only to the local Unix socket (`--local`).
+pub fn force_local(on: bool) {
+    FORCE_LOCAL.store(on, Ordering::Relaxed);
+}
+
+fn is_forced_local() -> bool {
+    if FORCE_LOCAL.load(Ordering::Relaxed) {
+        return true;
+    }
+    std::env::var("WH_LOCAL").ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Paths that always target this Mac's local Unix socket (wrapper, managed
+/// agent proxy, worker admin, and local daemon stop).
+fn is_local_only_path(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    p.starts_with("/worker/local/v1/") || p.starts_with("/agent/v1/") || p == "/api/v1/worker" || p.starts_with("/api/v1/worker/") || p == "/api/hub/stop"
+}
+
+fn normalize_base_url(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with("http://") || s.starts_with("https://") { Some(s.to_string()) } else { None }
+}
+
+/// Resolve the remote control-plane URL when running in remote-first CLI mode:
+/// - `WH_CONTROL` env var always wins (unless `--local` / `WH_LOCAL=1`).
+/// - Otherwise, if the local socket answers `GET /api/v1/worker/mode` with
+///   `{"mode": "worker", ...}` (thin worker daemon), return its active control
+///   plane URL (or `execution.control` from settings).
+/// - If the local socket is absent, fall back to `execution.control` from
+///   `settings.json` (if pointing at a remote control plane).
+pub fn remote_control_url() -> Option<String> {
+    if run_token().is_some() || is_forced_local() {
+        return None;
+    }
+    if let Ok(raw) = std::env::var("WH_CONTROL")
+        && let Some(u) = normalize_base_url(&raw)
+    {
+        return Some(u);
+    }
+    let sock = crate::paths::socket();
+    if UnixStream::connect(&sock).is_ok() {
+        if let Ok((200, bytes)) = call_local("GET", "/api/v1/worker/mode", &[], None, Duration::from_secs(2))
+            && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+            && v["mode"].as_str() == Some("worker")
+        {
+            if let Some(u) = v["control"].as_str().and_then(normalize_base_url) {
+                return Some(u);
+            }
+            return crate::settings::load().ok().and_then(|s| crate::settings::registry::control_from(&s));
+        }
+        return None;
+    }
+    crate::settings::load().ok().and_then(|s| crate::settings::registry::control_from(&s))
+}
 
 /// One request. `timeout` bounds connecting, writing and reading.
 pub fn call(method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<(u16, Vec<u8>)> {
@@ -24,10 +89,21 @@ impl std::fmt::Display for AfterSend {
 
 impl std::error::Error for AfterSend {}
 
-/// `call`, with headers of the caller's (`x-wh-request-id`).
+/// `call`, with headers of the caller's (`x-wh-request-id`). Routes directly
+/// to a remote control plane over HTTP/HTTPS when remote-first mode applies.
 pub fn call_with(method: &str, path: &str, headers: &[(&str, &str)], body: Option<&Value>, timeout: Duration) -> Result<(u16, Vec<u8>)> {
+    if !is_local_only_path(path)
+        && let Some(base) = remote_control_url()
+    {
+        return call_http(&base, method, path, headers, body, timeout);
+    }
+    call_local(method, path, headers, body, timeout)
+}
+
+/// Call the local Unix socket directly (never routed to a remote control plane).
+pub fn call_local(method: &str, path: &str, headers: &[(&str, &str)], body: Option<&Value>, timeout: Duration) -> Result<(u16, Vec<u8>)> {
     let sock = crate::paths::socket();
-    let mut s = UnixStream::connect(&sock).with_context(|| format!("the hub isn't running ({}): start it with `wh serve`", sock.display()))?;
+    let mut s = UnixStream::connect(&sock).with_context(|| format!("the hub isn't running ({}): start it with `wh serve` (or `wh worker serve`)", sock.display()))?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;
     let body = body.map(Value::to_string).unwrap_or_default();
@@ -40,6 +116,44 @@ pub fn call_with(method: &str, path: &str, headers: &[(&str, &str)], body: Optio
     let mut resp = Vec::new();
     s.read_to_end(&mut resp).map_err(|e| AfterSend(e.to_string()))?;
     parse(&resp).map_err(|e| AfterSend(e.to_string()).into())
+}
+
+/// Direct HTTP/HTTPS call to a remote Wheelhouse control plane, attaching
+/// `X-Wheelhouse: cli` and `Authorization: Bearer <whown1_...>` when an owner
+/// token is available via `WH_OWNER_TOKEN` or `~/.config/wheelhouse/owner.token`.
+pub fn call_http(base: &str, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&Value>, timeout: Duration) -> Result<(u16, Vec<u8>)> {
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let method_owned = method.to_string();
+    let headers_owned: Vec<(String, String)> = headers.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+    let body_bytes = body.map(|v| serde_json::to_vec(v).unwrap_or_default());
+    let has_auth = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+    let owner_token = if has_auth { None } else { crate::control::auth::load_saved_token() };
+
+    let run = move || -> Result<(u16, Vec<u8>)> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().context("starting HTTP client runtime")?;
+        rt.block_on(async move {
+            let connect_timeout = timeout.min(Duration::from_secs(10));
+            let http = reqwest::Client::builder().connect_timeout(connect_timeout).timeout(timeout).build().context("building HTTP client")?;
+            let m = reqwest::Method::from_bytes(method_owned.as_bytes()).with_context(|| format!("invalid HTTP method {method_owned:?}"))?;
+            let mut req = http.request(m, &url).header("X-Wheelhouse", "cli").header("Accept", "application/json");
+            if let Some(tok) = owner_token {
+                req = req.header("Authorization", format!("Bearer {tok}"));
+            }
+            for (k, v) in headers_owned {
+                req = req.header(k, v);
+            }
+            if let Some(bytes) = body_bytes {
+                req = req.header("Content-Type", "application/json").body(bytes);
+            }
+            let resp = req.send().await.map_err(|e| if e.is_connect() { anyhow!("couldn't reach control plane {url}: {e}") } else { AfterSend(e.to_string()).into() })?;
+            let status = resp.status().as_u16();
+            let bytes = resp.bytes().await.map_err(|e| AfterSend(e.to_string()))?.to_vec();
+            Ok((status, bytes))
+        })
+    };
+
+    // Never nest a Tokio runtime inside an async test thread.
+    if tokio::runtime::Handle::try_current().is_ok() { std::thread::spawn(run).join().map_err(|_| anyhow!("remote HTTP client thread panicked"))? } else { run() }
 }
 
 fn parse(resp: &[u8]) -> Result<(u16, Vec<u8>)> {

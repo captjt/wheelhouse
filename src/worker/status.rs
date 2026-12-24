@@ -234,9 +234,13 @@ pub fn rotation_stopped_since(w: &Worker, now: &str) -> Option<(String, String)>
     }
 }
 
-/// `GET /api/v1/worker/status`: this hub's worker's status.
+/// `GET /api/v1/worker/status` and `GET /api/v1/worker/mode`: this hub's worker status & mode.
 pub fn routes() -> Router<crate::hub::Shared> {
-    Router::new().route("/api/v1/worker/status", get(status_route))
+    Router::new().route("/api/v1/worker/status", get(status_route)).route("/api/v1/worker/mode", get(mode_route))
+}
+
+async fn mode_route() -> Response {
+    axum::Json(json!({ "mode": "hub" })).into_response()
 }
 
 async fn status_route(State(shared): State<crate::hub::Shared>) -> Response {

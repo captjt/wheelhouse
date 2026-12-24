@@ -95,6 +95,9 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "wh", version, about = "Wheelhouse: every piece of agent work as a docket, on a record you can check")]
 struct Cli {
+    /// Talk directly to this Mac's local Unix socket instead of routing to a remote control plane.
+    #[arg(long, global = true)]
+    local: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -353,10 +356,15 @@ enum Cmd {
         #[command(subcommand)]
         cmd: runs_cli::ProvidersCmd,
     },
-    /// This Mac's worker, as another control plane's: enroll, status, rotate, leave.
+    /// This Mac's worker, as another control plane's: serve, enroll, status, rotate, leave.
     Worker {
         #[command(subcommand)]
         cmd: runs_cli::WorkerCmd,
+    },
+    /// Cryptographic owner client tokens (`wh auth token create|ls|revoke`).
+    Auth {
+        #[command(subcommand)]
+        cmd: runs_cli::AuthCmd,
     },
     /// The hub's store, with the hub stopped: restore a backup, or rotate
     /// after restoring the whole state folder.
@@ -754,6 +762,9 @@ fn main() {
     }
     complete::answer(Cli::command);
     let cli = Cli::parse();
+    if cli.local {
+        client::force_local(true);
+    }
     let result = match cli.cmd {
         Some(Cmd::Serve { workspace: false }) => serve(),
         Some(Cmd::Serve { workspace: true }) => team::workspace::serve(),
@@ -822,6 +833,7 @@ fn main() {
         Some(Cmd::Pools { cmd }) => runs_cli::pools(cmd),
         Some(Cmd::Providers { cmd }) => runs_cli::providers(cmd),
         Some(Cmd::Worker { cmd }) => runs_cli::worker(cmd),
+        Some(Cmd::Auth { cmd }) => runs_cli::auth(cmd),
         Some(Cmd::Store { cmd }) => store_cli::run(cmd),
         Some(Cmd::Effect { cmd }) => runs_cli::effect(cmd),
         Some(Cmd::Lineage { cmd }) => runs_cli::lineage(cmd),

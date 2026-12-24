@@ -53,6 +53,7 @@ pub mod admit;
 pub mod agent_api;
 pub mod agent_tx;
 pub mod api;
+pub mod auth;
 pub mod bindings;
 pub mod bundles;
 pub mod changes;

@@ -1030,12 +1030,15 @@ async fn r3_5_fleet_v2_owner_routes_refuse_agents_and_allow_owner() {
     let wcmd_body = json!({ "command_id": crate::control::store::new_id().hex(), "action": "drain", "expected_enrollment": 1 }).to_string();
     let res_body = "{}".to_string();
     let dlv_body = json!({ "command_id": crate::control::store::new_id().hex(), "kind": "message", "text": "push it" }).to_string();
+    let tok_body = json!({ "label": "agent-attempt" }).to_string();
 
     let routes = [
         ("PUT", "/api/v1/pools/gpu".to_string(), put_body.clone()),
         ("DELETE", "/api/v1/pools/gpu".to_string(), del_body.clone()),
         ("POST", "/api/v1/workers/invites".to_string(), inv_body.clone()),
         ("POST", format!("/api/v1/workers/{wid}/commands"), wcmd_body.clone()),
+        ("POST", "/api/v1/auth/tokens".to_string(), tok_body.clone()),
+        ("GET", "/api/v1/auth/tokens".to_string(), String::new()),
         ("POST", format!("/api/v1/bindings/{bid}/deliveries/{did}/resolve"), res_body.clone()),
         // Typing into a remote agent's pane is the fleet's /send.
         ("POST", format!("/api/v1/bindings/{bid}/deliveries"), dlv_body.clone()),

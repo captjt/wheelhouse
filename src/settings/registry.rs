@@ -1858,6 +1858,31 @@ pub const REGISTRY: &[Setting] = &[
         restart: false,
         env: None,
     },
+    // ---- Hub access & owner authentication ----
+    Setting {
+        key: "hub.allowed_hosts",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Allowed hostnames",
+        help: "Extra hostnames or *.domain patterns (for example wh.example.com or *.internal.net) accepted by the HTTP and tailnet Host guard alongside loopback and *.ts.net.",
+        section: "Hub",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_ALLOWED_HOSTS"),
+    },
+    Setting {
+        key: "hub.require_owner_token",
+        store: Store::Settings,
+        kind: Kind::Bool,
+        default: Some("false"),
+        label: "Require owner token for API/CLI",
+        help: "When enabled, non-browser API and CLI requests on the tailnet listener must present a valid Authorization: Bearer whown1_... token created by wh auth token create instead of relying on tailscale-user-login alone.",
+        section: "Hub",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_REQUIRE_OWNER_TOKEN"),
+    },
     // ---- Hub read-only environment settings (decision 5) ----
     Setting {
         key: "hub.http",
@@ -3342,6 +3367,26 @@ pub fn control_url(u: &str) -> Option<String> {
 
 /// `execution.control` from what Settings set: the Studio's URL, when one is
 /// set and reads as one.
+/// Read `hub.allowed_hosts` from parsed `settings.json` (with `WH_ALLOWED_HOSTS` env override).
+pub fn allowed_hosts_from(s: &Value) -> Vec<String> {
+    if let Ok(raw) = std::env::var("WH_ALLOWED_HOSTS") {
+        return crate::control::auth::parse_allowed_hosts_csv(&raw);
+    }
+    s.get("hub")
+        .and_then(|h| h.get("allowed_hosts"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect())
+        .unwrap_or_default()
+}
+
+/// Read `hub.require_owner_token` from parsed `settings.json` (with `WH_REQUIRE_OWNER_TOKEN` env override).
+pub fn require_owner_token_from(s: &Value) -> bool {
+    if let Ok(raw) = std::env::var("WH_REQUIRE_OWNER_TOKEN") {
+        return matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    }
+    s.get("hub").and_then(|h| h.get("require_owner_token")).and_then(Value::as_bool).unwrap_or(false)
+}
+
 pub fn control_from(set: &Value) -> Option<String> {
     set.get("execution").and_then(|e| e.get("control")).and_then(Value::as_str).and_then(control_url)
 }

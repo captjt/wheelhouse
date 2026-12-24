@@ -164,15 +164,24 @@ fn read<R>(shared: &Shared, mut f: impl FnMut(&Connection) -> Result<R>) -> Resu
     }
 }
 
-/// Every page rechecks its caller. In M3 the feed is the owner's
-/// alone, on the owner's listeners; a run's token, a sandbox's
-/// credential or any other bearer is refused: none has a route here.
+/// Every page rechecks its caller. The feed is the owner's alone, on the
+/// owner's listeners: no Authorization header (local/Tailscale owner) or a
+/// verified `whown1_` owner token passes; a run token (`whrun1_`/`whrt1_`),
+/// sandbox credential, or invalid bearer is refused with 403.
 #[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
-fn owner(h: &HeaderMap) -> std::result::Result<(), ApiError> {
-    match h.get(header::AUTHORIZATION) {
-        None => Ok(()),
-        Some(_) => Err(api_error(ErrorCode::Forbidden, "The change feed is the owner's: a token can't read it.")),
+fn owner(shared: &Shared, h: &HeaderMap, verified: Option<&crate::control::auth::OwnerToken>) -> std::result::Result<(), ApiError> {
+    if h.get(header::AUTHORIZATION).is_none() {
+        return Ok(());
     }
+    if verified.is_some() {
+        return Ok(());
+    }
+    if let Some(tok) = crate::control::auth::parse_bearer(h)
+        && crate::control::auth::verify(shared, tok).is_some()
+    {
+        return Ok(());
+    }
+    Err(api_error(ErrorCode::Forbidden, "The change feed is the owner's: a token can't read it."))
 }
 
 // ---- where the feed stands -------------------------------------------------------------
@@ -500,8 +509,14 @@ fn ids(c: &Connection, kind: &str, f: &Filter, after: Option<&str>, n: usize, no
     }
 }
 
-async fn snapshot(State(shared): State<Shared>, Extension(links): Extension<Links>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if let Err(e) = owner(&headers) {
+async fn snapshot(
+    State(shared): State<Shared>,
+    Extension(links): Extension<Links>,
+    verified: Option<Extension<crate::control::auth::OwnerToken>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(e) = owner(&shared, &headers, verified.as_ref().map(|e| &e.0)) {
         return error(e);
     }
     let f = Filter::of(&q);
@@ -585,8 +600,14 @@ pub async fn follow(changed: &Notify, deadline: Instant, from: u64, mut read: im
     }
 }
 
-async fn changes(State(shared): State<Shared>, Extension(links): Extension<Links>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if let Err(e) = owner(&headers) {
+async fn changes(
+    State(shared): State<Shared>,
+    Extension(links): Extension<Links>,
+    verified: Option<Extension<crate::control::auth::OwnerToken>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(e) = owner(&shared, &headers, verified.as_ref().map(|e| &e.0)) {
         return error(e);
     }
     let Some(cursor) = q.get("cursor").map(|c| Cursor(c.trim().to_string())) else {

@@ -139,6 +139,15 @@ CREATE TABLE IF NOT EXISTS exec_owner_commands (  -- command-ID idempotency for 
   PRIMARY KEY (principal, command_id)
 );
 
+CREATE TABLE IF NOT EXISTS exec_owner_tokens (  -- cryptographic owner client tokens (SHA-256 hash only)
+  token_id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT,
+  revoked_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS exec_attempts (
   run_id TEXT NOT NULL REFERENCES exec_runs(run_id),
   n INTEGER NOT NULL,
@@ -886,8 +895,16 @@ pub const M5_COLUMNS: &[(&str, &str)] = &[
     ("exec_workers", "config_report_json TEXT"),
 ];
 
-/// M5's indexes for the closed-docket sandbox sweep.
+/// M5's indexes and additive tables (closed-docket sandbox sweep + owner tokens).
 pub const M5_INDEXES: &str = r"
+CREATE TABLE IF NOT EXISTS exec_owner_tokens (
+  token_id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT,
+  revoked_at TEXT
+);
 CREATE INDEX IF NOT EXISTS exec_workers_unreleased_sandbox
   ON exec_workers(worker_id)
   WHERE kind = 'sandbox' AND state <> 'revoked' AND volume_released_at IS NULL;

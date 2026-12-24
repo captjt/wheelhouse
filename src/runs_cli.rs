@@ -423,6 +423,10 @@ pub enum ProvidersCmd {
 /// `wh worker`: this Mac's worker, as another control plane's.
 #[derive(Subcommand)]
 pub enum WorkerCmd {
+    /// Run a thin worker-only daemon (no local wheelhouse.db, no Web UI,
+    /// no local control plane). Connects to enrolled remote control planes
+    /// and serves local Rex wrappers & `/agent/v1/*` on the Unix socket.
+    Serve,
     /// Enroll this Mac's worker with a control plane, with a code from
     /// `wh workers invite` there: it asks for the code, which never goes
     /// on the command line; `--code -` reads it from stdin.
@@ -469,6 +473,42 @@ pub enum WorkerCmd {
         /// still pinned, or this hub's runs are live here.
         #[arg(long)]
         new_key: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// `wh auth`: cryptographic owner client tokens for remote CLI / API access.
+#[derive(Subcommand)]
+pub enum AuthCmd {
+    /// Manage `whown1_` owner tokens (`create`, `ls`, `revoke`).
+    Token {
+        #[command(subcommand)]
+        cmd: AuthTokenCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AuthTokenCmd {
+    /// Mint a new `whown1_` owner token (shown once; stored only as a SHA-256 hash).
+    Create {
+        /// Human label for this client (e.g. `mbp-cli`).
+        #[arg(long, default_value = "cli")]
+        label: String,
+        /// Write the token to `~/.config/wheelhouse/owner.token` (mode 0600).
+        #[arg(long)]
+        save: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active and revoked owner tokens (metadata only).
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an owner token immediately by ID or unique hex prefix.
+    Revoke {
+        id: String,
         #[arg(long)]
         json: bool,
     },
@@ -1697,9 +1737,82 @@ pub(crate) fn worker_command_done_text(action: &str, body: &Value) -> String {
     }
 }
 
-/// `wh worker enroll|status|leave`: this hub's worker.
+/// `wh auth token create|ls|revoke`: owner client tokens.
+pub fn auth(cmd: AuthCmd) -> Result<()> {
+    match cmd {
+        AuthCmd::Token { cmd } => match cmd {
+            AuthTokenCmd::Create { label, save, json: json_out } => {
+                let body = json!({ "label": label });
+                let a = ask("POST", "/api/v1/auth/tokens", &[], Some(&body), json_out, "wh auth token ls")?;
+                if !a.ok() {
+                    return Err(refused(&a, json_out));
+                }
+                let raw = a.body["token"].as_str().unwrap_or_default();
+                let saved_path = if save && !raw.is_empty() { Some(crate::control::auth::save_token(raw)?) } else { None };
+                if json_out {
+                    let mut out = a.body.clone();
+                    if let Some(p) = &saved_path {
+                        out["saved_to"] = json!(p.to_string_lossy());
+                    }
+                    println!("{out}");
+                } else {
+                    let id = a.body["token_id"].as_str().unwrap_or("?");
+                    let lbl = a.body["label"].as_str().unwrap_or(&label);
+                    println!("Created owner token {lbl} ({}):", &id[..8.min(id.len())]);
+                    println!("  {raw}");
+                    println!("It won't be shown again: Wheelhouse stores only its SHA-256 hash.");
+                    if let Some(p) = saved_path {
+                        println!("Saved with mode 0600 to {}", crate::paths::tilde(&p.to_string_lossy()));
+                    }
+                }
+                Ok(())
+            }
+            AuthTokenCmd::Ls { json: json_out } => {
+                let a = ask("GET", "/api/v1/auth/tokens", &[], None, json_out, "")?;
+                if !a.ok() {
+                    return Err(refused(&a, json_out));
+                }
+                if json_out {
+                    println!("{}", a.body);
+                } else {
+                    let rows = a.body["tokens"].as_array().cloned().unwrap_or_default();
+                    if rows.is_empty() {
+                        println!("No owner tokens yet. Mint one with: wh auth token create --label mbp --save");
+                    } else {
+                        for r in rows {
+                            let id = r["token_id"].as_str().unwrap_or("?");
+                            let lbl = r["label"].as_str().unwrap_or("?");
+                            let state = if r["revoked_at"].is_string() { "revoked" } else { "active" };
+                            let used = r["last_used_at"].as_str().map(|s| format!("last used {s}")).unwrap_or_else(|| "never used".into());
+                            println!("{}  {lbl:<16}  {state:<7}  {used}", &id[..8.min(id.len())]);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            AuthTokenCmd::Revoke { id, json: json_out } => {
+                let path = format!("/api/v1/auth/tokens/{}", crate::enc(&id));
+                let a = ask("DELETE", &path, &[], None, json_out, "wh auth token ls")?;
+                if !a.ok() {
+                    return Err(refused(&a, json_out));
+                }
+                if json_out {
+                    println!("{}", a.body);
+                } else {
+                    let tid = a.body["token_id"].as_str().unwrap_or(&id);
+                    let lbl = a.body["label"].as_str().unwrap_or("?");
+                    println!("Revoked owner token {lbl} ({}).", &tid[..8.min(tid.len())]);
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+/// `wh worker serve|enroll|status|rotate|leave`: this Mac's worker.
 pub fn worker(cmd: WorkerCmd) -> Result<()> {
     match cmd {
+        WorkerCmd::Serve => crate::worker::serve::run_cli(),
         WorkerCmd::Enroll { server, code, name, json: json_out } => {
             // The code never goes in argv, where `ps` shows it.
             let code = match code.as_deref() {

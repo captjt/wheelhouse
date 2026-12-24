@@ -217,14 +217,16 @@ pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
                 | ["", "api", "v1", "workers", "invites"]
                 | ["", "api", "v1", "workers", _, "commands"]
                 | ["", "api", "v1", "providers", _, "commands"]
+                | ["", "api", "v1", "auth", "tokens"]
                 | ["", "api", "v1", "bindings", _, "deliveries"]
                 | ["", "api", "v1", "bindings", _, "deliveries", _, "resolve"]
                 | ["", "api", "v1", "bindings", _, "focus"]
                 | ["", "api", "review", "retry"]
         ),
-        Method::GET => matches!(parts.as_slice(), ["", "api", "v1", "workers", _, "browse"]),
+        Method::GET => matches!(parts.as_slice(), ["", "api", "v1", "workers", _, "browse"] | ["", "api", "v1", "auth", "tokens"]),
         Method::PATCH => matches!(parts.as_slice(), ["", "api", "v1", "workers", _, "config"]),
-        Method::PUT | Method::DELETE => matches!(parts.as_slice(), ["", "api", "v1", "pools", _]),
+        Method::PUT => matches!(parts.as_slice(), ["", "api", "v1", "pools", _]),
+        Method::DELETE => matches!(parts.as_slice(), ["", "api", "v1", "pools", _] | ["", "api", "v1", "auth", "tokens", _]),
         _ => false,
     }
 }

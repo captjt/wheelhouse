@@ -41,6 +41,7 @@ pub mod rex;
 pub mod rotate;
 pub mod rpc;
 pub mod safe_fs;
+pub mod serve;
 pub mod signer;
 pub mod status;
 pub mod subagents;
@@ -495,6 +496,12 @@ impl Worker {
     pub fn effective_path_dirs(&self) -> Vec<String> {
         let raw = self.live_config.read().unwrap_or_else(|e| e.into_inner()).effective.path_dirs.clone().unwrap_or_default();
         raw.into_iter().map(|p| config::expand_tilde(&p).to_string_lossy().into_owned()).filter(|p| !p.is_empty()).collect()
+    }
+
+    /// Effective macOS keep-awake flags `(keep_awake, on_battery)`.
+    pub fn effective_power(&self) -> (bool, bool) {
+        let g = self.live_config.read().unwrap_or_else(|e| e.into_inner());
+        (g.effective.power_keep_awake.unwrap_or(true), g.effective.power_on_battery.unwrap_or(false))
     }
 
     /// Build the worker's `WorkerConfigReport` for `control`.

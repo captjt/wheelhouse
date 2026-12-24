@@ -719,6 +719,263 @@ impl Src {
 // ---------------------------------------------------------------------------
 // Following Rex
 
+/// Follow the local Rex server directly into a standalone `Mirror` (used by
+/// the thin `wh worker serve` daemon — no `hub::Core`, `wheelhouse.db`, or
+/// local docket tracker).
+pub async fn follow_mirror(mirror: Arc<std::sync::Mutex<Mirror>>, worker: Option<crate::worker::Worker>) {
+    let adapter = worker.as_ref().map(|w| &w.rex);
+    let rex = Rex::on(None);
+    let mut backoff = Duration::from_secs(1);
+    let mut said_missing = false;
+    loop {
+        let switches = adapter.map(|a| a.switch_count());
+        let api = match adapter {
+            Some(a) => a.api_client().await,
+            None => Ok(None),
+        };
+        let started = std::time::Instant::now();
+        let err = match api {
+            Ok(Some(client)) => {
+                said_missing = false;
+                let run = follow_mirror_api_once(&mirror, client);
+                match (adapter, switches) {
+                    (Some(a), Some(seen)) => a.until_switched_from(seen, run).await,
+                    _ => run.await,
+                }
+                .err()
+                .map(|e| format!("{e:#}"))
+            }
+            Err(e) => Some(format!("{e:#}")),
+            Ok(None) => {
+                if !installed() {
+                    {
+                        let mut m = mirror.lock().unwrap_or_else(|e| e.into_inner());
+                        if m.link(Kind::Rex).connected || !said_missing {
+                            m.replace_on(Kind::Rex, None, Mirror::default());
+                            m.set_link(Kind::Rex, false, None, false);
+                        }
+                    }
+                    said_missing = true;
+                    match adapter {
+                        Some(a) => {
+                            a.try_api_again().await;
+                            if matches!(a.backend(), crate::worker::rex::RexBackend::Api(_)) {
+                                continue;
+                            }
+                            let _ = a
+                                .until_switched_from(switches.unwrap_or_default(), async {
+                                    sleep(Duration::from_secs(60)).await;
+                                    Ok(())
+                                })
+                                .await;
+                        }
+                        None => sleep(Duration::from_secs(60)).await,
+                    }
+                    continue;
+                }
+                said_missing = false;
+                match (adapter, switches) {
+                    (Some(a), Some(seen)) => a.until_switched_from(seen, follow_mirror_cli_once(&mirror, &rex)).await,
+                    _ => follow_mirror_cli_once(&mirror, &rex).await,
+                }
+                .err()
+                .map(|e| format!("{e:#}"))
+            }
+        };
+        let plain = super::plain_link_error(Kind::Rex, err.as_deref());
+        let on_api = adapter.is_some_and(|a| matches!(a.backend(), crate::worker::rex::RexBackend::Api(_)));
+        mirror.lock().unwrap_or_else(|e| e.into_inner()).set_link(Kind::Rex, false, Some(plain), on_api || installed());
+        say!("worker: lost Rex: {}", err.as_deref().unwrap_or("event stream ended"));
+        if adapter.map(|a| a.switch_count()) != switches {
+            backoff = Duration::from_secs(1);
+            continue;
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            backoff = Duration::from_secs(1);
+        }
+        sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+fn install_mirror_at(m: &mut Mirror, snap: Snapshot, read_gen: Option<u64>) -> Coverage {
+    m.set_link(Kind::Rex, true, None, true);
+    let read: BTreeSet<String> = snap.statuses.iter().map(|s| s.block.clone()).collect();
+    apply_snapshot(m, snap, None);
+    for p in m.panes.values_mut() {
+        if p.runtime == Kind::Rex && p.host.is_none() && p.creator == TERMINAL && !read.contains(&p.block_id) {
+            p.coverage = Coverage::Failed;
+        }
+    }
+    let coverage = m.settle_coverage(Kind::Rex, None, true);
+    if let Some(g) = read_gen
+        && m.layout_read_on(Kind::Rex, None)
+    {
+        m.finish_full_read(Kind::Rex, None, g);
+    }
+    coverage
+}
+
+async fn follow_mirror_cli_once(mirror: &Arc<std::sync::Mutex<Mirror>>, rex: &Rex) -> Result<()> {
+    let mut child = rex.events()?;
+    let stdout = child.stdout.take().context("events stdout")?;
+    let (stderr_task, stderr_last) = match child.stderr.take() {
+        Some(err) => {
+            let (t, l) = super::drain_stderr("Rex".into(), err);
+            (Some(t), Some(l))
+        }
+        None => (None, None),
+    };
+    let lines = BufReader::new(stdout).lines();
+    let read_gen = mirror.lock().unwrap_or_else(|e| e.into_inner()).begin_full_read(Kind::Rex, None);
+    let snap = match snapshot(rex, None).await {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            return Err(e);
+        }
+    };
+    let coverage = install_mirror_at(&mut mirror.lock().unwrap_or_else(|e| e.into_inner()), snap, Some(read_gen));
+    say!("worker: following Rex");
+    let res = follow_mirror_feed(mirror, &Src::Cli(rex.clone()), Feed::Cli(lines), coverage).await;
+    if let Some(task) = stderr_task {
+        let _ = tokio::time::timeout(Duration::from_millis(50), task).await;
+    }
+    let tail = stderr_last.and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    match (res, tail) {
+        (Err(e), Some(t)) if e.to_string() == "event stream ended" => bail!("event stream ended: {t}"),
+        (r, _) => r,
+    }
+}
+
+async fn follow_mirror_api_once(mirror: &Arc<std::sync::Mutex<Mirror>>, client: ::rex::Client) -> Result<()> {
+    let events = client.events();
+    let floor = attach_all(&client).await?;
+    let src = Src::Api(client);
+    let read_gen = mirror.lock().unwrap_or_else(|e| e.into_inner()).begin_full_read(Kind::Rex, None);
+    let snap = snapshot(&src, None).await?;
+    let coverage = install_mirror_at(&mut mirror.lock().unwrap_or_else(|e| e.into_inner()), snap, Some(read_gen));
+    say!("worker: following Rex (its API)");
+    follow_mirror_feed(mirror, &src, Feed::Api { events, floor }, coverage).await
+}
+
+async fn follow_mirror_feed(mirror: &Arc<std::sync::Mutex<Mirror>>, src: &Src, mut feed: Feed, coverage: Coverage) -> Result<()> {
+    let mut pending: BTreeSet<String> = BTreeSet::new();
+    let mut pending_all = false;
+    let mut deadline: Option<Instant> = None;
+    let mut retry = Retry::default();
+    retry.after(coverage);
+    let wake = resync_notify(None);
+    loop {
+        tokio::select! {
+            got = feed.next() => {
+                let ev = match got {
+                    Got::Event(ev) => ev,
+                    Got::End(e) => return Err(e),
+                    Got::Lost(n) => {
+                        say!("worker: Rex's events fell behind ({n} missed): reading it all again");
+                        {
+                            let mut m = mirror.lock().unwrap_or_else(|e| e.into_inner());
+                            for p in m.panes.values_mut().filter(|p| p.runtime == Kind::Rex && p.host.is_none()) {
+                                if p.coverage == Coverage::Complete {
+                                    p.coverage = Coverage::Partial;
+                                }
+                            }
+                            let sessions: Vec<String> = m.sessions.values().filter(|s| s.runtime == Kind::Rex && s.host.is_none()).map(|s| s.session_id.clone()).collect();
+                            for sid in sessions {
+                                m.unread_session(Kind::Rex, None, &sid);
+                            }
+                            if let Some(l) = m.links.get_mut(&Kind::Rex).filter(|l| l.connected) {
+                                l.coverage = Coverage::Partial;
+                                l.events_lost = true;
+                            }
+                        }
+                        let (Src::Api(c), Feed::Api { floor, .. }) = (src, &mut feed) else { continue };
+                        *floor = attach_all(c).await?;
+                        let read_gen = mirror.lock().unwrap_or_else(|e| e.into_inner()).begin_full_read(Kind::Rex, None);
+                        let snap = snapshot(src, None).await?;
+                        let cov = install_mirror_at(&mut mirror.lock().unwrap_or_else(|e| e.into_inner()), snap, Some(read_gen));
+                        (pending, pending_all, deadline) = (BTreeSet::new(), false, None);
+                        retry.after(cov);
+                        continue;
+                    }
+                };
+                let changes = apply_event_on(&mut mirror.lock().unwrap_or_else(|e| e.into_inner()), &ev, None);
+                if !changes.resync.is_empty() || changes.resync_all {
+                    pending.extend(changes.resync);
+                    pending_all |= changes.resync_all;
+                    deadline.get_or_insert(Instant::now() + Duration::from_millis(300));
+                }
+            }
+            _ = wake.notified() => {
+                pending_all = true;
+                deadline.get_or_insert(Instant::now() + Duration::from_millis(300));
+            }
+            _ = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                deadline = None;
+                let what = if std::mem::take(&mut pending_all) { Fetch::All } else { Fetch::Sessions(std::mem::take(&mut pending)) };
+                pending.clear();
+                if let Err(e) = resync_mirror(mirror, src, what).await {
+                    say!("worker: resync: {e:#}");
+                }
+                retry.after(mirror.lock().unwrap_or_else(|e| e.into_inner()).coverage_on(Kind::Rex, None));
+            }
+            _ = async { sleep_until(retry.at.unwrap()).await }, if retry.at.is_some() => {
+                retry.at = None;
+                if let Err(e) = resync_mirror(mirror, src, Fetch::Missing).await {
+                    say!("worker: reading Rex again: {e:#}");
+                }
+                retry.again(mirror.lock().unwrap_or_else(|e| e.into_inner()).coverage_on(Kind::Rex, None));
+            }
+        }
+    }
+}
+
+async fn resync_mirror(mirror: &Arc<std::sync::Mutex<Mirror>>, src: &Src, what: Fetch) -> Result<()> {
+    let (known, read_gen) = {
+        let mut m = mirror.lock().unwrap_or_else(|e| e.into_inner());
+        let known: BTreeSet<String> =
+            m.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.is_none() && p.coverage == Coverage::Complete).map(|p| p.block_id.clone()).collect();
+        let read_gen = matches!(what, Fetch::All | Fetch::Missing).then(|| m.begin_full_read(Kind::Rex, None));
+        (known, read_gen)
+    };
+    let (sessions, listed) = match what {
+        Fetch::Sessions(s) => (s, false),
+        Fetch::All | Fetch::Missing => {
+            let list = match src.session_list().await {
+                Ok(l) => l,
+                Err(e) => {
+                    mirror.lock().unwrap_or_else(|e| e.into_inner()).settle_coverage(Kind::Rex, None, false);
+                    return Err(e);
+                }
+            };
+            let ids = session_ids(&list);
+            let mut m = mirror.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = m.retain_sessions_on(Kind::Rex, None, &ids);
+            let missed = |sid: &String| {
+                m.sessions.get(sid).is_none_or(|s| s.coverage != Coverage::Complete) || m.panes.values().any(|p| &p.session_id == sid && p.coverage == Coverage::Failed)
+            };
+            let ids = if matches!(what, Fetch::Missing) { ids.into_iter().filter(missed).collect() } else { ids };
+            (ids, true)
+        }
+    };
+    let snap = snapshot(src, Some((sessions, known))).await?;
+    let mut m = mirror.lock().unwrap_or_else(|e| e.into_inner());
+    let before = m.coverage_on(Kind::Rex, None);
+    let _ = apply_snapshot(&mut m, snap, None);
+    let fresh_list = listed;
+    let listed = listed || before != Coverage::Failed;
+    let _ = m.settle_coverage_list(Kind::Rex, None, listed, fresh_list);
+    if let Some(g) = read_gen
+        && m.layout_read_on(Kind::Rex, None)
+    {
+        m.finish_full_read(Kind::Rex, None, g);
+    }
+    Ok(())
+}
+
 /// Follow the local Rex server for as long as the hub runs: a snapshot,
 /// then its event stream, with the agent dockets reconciled on every
 /// change. Lost, it's followed again, backing off to 30s.

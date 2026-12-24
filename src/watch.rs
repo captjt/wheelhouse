@@ -358,6 +358,9 @@ pub fn poll_once(shared: &Shared) -> Vec<String> {
     if worker_config_changed && let Some(w) = crate::worker::installed() {
         w.reload_local_config();
     }
+    if changed.iter().any(|k| k == "file:settings.json" || k.starts_with("hub.")) {
+        shared.reload_auth_cfg(&st.settings_parsed);
+    }
 
     if !changed.is_empty() {
         // Lock order: `settings_lock` is already held; take `Core` briefly (< 1 ms).

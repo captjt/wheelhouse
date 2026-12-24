@@ -896,3 +896,136 @@ async fn sprint3_live_config_push_locks_allowed_folders_and_decoupled_checkouts(
     .run;
     until_phase(&b, &a, git_run, 1, AttemptPhase::Running).await;
 }
+
+/// Sprint 4 Task 4.1: thin worker daemon (`wh worker serve`) boots with ZERO
+/// `wheelhouse.db`, serves `/api/v1/worker/mode` (`"worker"`), `/api/v1/worker/status`,
+/// `/worker/local/v1/*`, and `/agent/v1/*` proxy to Studio, runs a real pinned run
+/// end-to-end, receives live `config.v1` pushes, and leaves zero `wheelhouse.db`.
+#[tokio::test]
+async fn sprint4_thin_worker_serve_zero_db_agent_proxy_and_config_sync() {
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-s4-thin-{}", cs::new_id().short())));
+    let cp_dir = dir.0.join("cp");
+    let worker_state = dir.0.join("worker-state");
+    let bin = dir.0.join("bin");
+    let work = dir.0.join("work");
+    std::fs::create_dir_all(&cp_dir).unwrap();
+    std::fs::create_dir_all(&worker_state).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    let a = Plane::start(&cp_dir).await;
+
+    // Stand-in agent that runs `wh whoami` inside its own pane (proving peer-PID + `/agent/v1/*` proxy to Studio) & sleeps.
+    let sleep_bin = bin.join("sleep");
+    std::os::unix::fs::symlink("/bin/sleep", &sleep_bin).unwrap();
+    let agent = bin.join("claude");
+    let who_out = dir.0.join("whoami_out");
+    std::fs::write(&agent, format!("#!/bin/sh\n'{}' whoami > '{}' 2>&1\nexec '{}' 600\n", wh_bin().display(), who_out.display(), sleep_bin.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let world_path = dir.0.join("world.json");
+    std::fs::write(&world_path, json!({ "sessions": [], "exec_argv": true, "host_id": "host-thin", "instance_id": "rex-thin-1", "home": dir.0 }).to_string()).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let sock = worker_state.join("worker.sock");
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path)), ("WH_RUNTIME", Some(Path::new("rex"))), ("WH_SOCKET", Some(&sock))]);
+
+    let mut settings = super::super::Settings::new(wh_bin(), sock.clone());
+    settings.path = Some(format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()));
+    settings.gone_grace = Duration::from_millis(600);
+    settings.tick = Duration::from_millis(200);
+    let running =
+        super::super::serve::start(super::super::serve::Options { state_dir: worker_state.clone(), socket: sock.clone(), settings, rex: super::super::rex::RexSetting::Cli })
+            .await
+            .unwrap();
+
+    // Wait for standalone Rex mirror coverage to settle.
+    for _ in 0..200 {
+        if running.worker.observe.coverage() == crate::mirror::Coverage::Complete {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(running.worker.observe.coverage(), crate::mirror::Coverage::Complete);
+
+    // Enroll through the thin daemon's Unix socket (`/api/v1/worker/enroll`).
+    let code = a.invite("thin-mbp");
+    let enroll_body = json!({ "server": a.url(), "code": code, "name": "thin-mbp" });
+    let (st, bytes) =
+        tokio::task::spawn_blocking(move || crate::client::call_local("POST", "/api/v1/worker/enroll", &[], Some(&enroll_body), Duration::from_secs(10))).await.unwrap().unwrap();
+    assert_eq!(st, 200, "enroll failed: {}", String::from_utf8_lossy(&bytes));
+    let enrolled: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(enrolled["control_set"], json!(true));
+    let worker_id: WorkerId = serde_json::from_value(enrolled["pin"]["worker"].clone()).unwrap();
+
+    // Wait for registration with Studio.
+    for _ in 0..200 {
+        if a.worker_row(worker_id).2.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(a.worker_row(worker_id).2.is_some(), "thin worker registered with Studio");
+
+    // Verify /api/v1/worker/mode reports mode=worker and the enrolled Studio URL, and /api/v1/worker/status works.
+    let (st, mode_bytes) = tokio::task::spawn_blocking(|| crate::client::call_local("GET", "/api/v1/worker/mode", &[], None, Duration::from_secs(5))).await.unwrap().unwrap();
+    assert_eq!(st, 200);
+    let mode: Value = serde_json::from_slice(&mode_bytes).unwrap();
+    assert_eq!(mode["mode"], json!("worker"));
+    assert_eq!(mode["control"], json!(a.url()));
+
+    // Remote-first `client::call_with` automatically detects the thin worker daemon and routes to Studio!
+    let (st, state_bytes) = tokio::task::spawn_blocking(|| crate::client::call_with("GET", "/api/v1/workers", &[], None, Duration::from_secs(5))).await.unwrap().unwrap();
+    assert_eq!(st, 200, "remote-first call_with failed: {}", String::from_utf8_lossy(&state_bytes));
+    let workers_json: Value = serde_json::from_slice(&state_bytes).unwrap();
+    assert!(workers_json["workers"].as_array().unwrap().iter().any(|w| w["label"] == "thin-mbp"));
+
+    let (st, status_bytes) = tokio::task::spawn_blocking(|| crate::client::call_local("GET", "/api/v1/worker/status", &[], None, Duration::from_secs(5))).await.unwrap().unwrap();
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&status_bytes));
+    let wst: Value = serde_json::from_slice(&status_bytes).unwrap();
+    assert_eq!(wst["links"].as_array().unwrap().len(), 1);
+
+    // Push config.v1 live from Studio to thin worker without restart.
+    let patch_req: crate::control::enroll::PatchWorkerConfig =
+        serde_json::from_value(json!({ "expected_revision": 0, "command_id": cs::new_id(), "patch": { "slots": 3, "min_disk_mb": 256 } })).unwrap();
+    crate::control::enroll::patch_config(&a.shared, "thin-mbp", &patch_req).unwrap();
+    for _ in 0..200 {
+        if running.worker.effective_slots() == 3 && running.worker.effective_min_disk_mb() == 256 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(running.worker.effective_slots(), 3);
+    assert_eq!(running.worker.effective_min_disk_mb(), 256);
+
+    // Run a pinned run on the thin worker and verify `/agent/v1/whoami` proxies cleanly to Studio.
+    let run = a.submit(worker_id, &work, "hello thin worker");
+    for _ in 0..400 {
+        if cs::attempt(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().is_some_and(|x| x.phase == AttemptPhase::Running) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(cs::attempt(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Running);
+
+    for _ in 0..200 {
+        if who_out.is_file() && !std::fs::read_to_string(&who_out).unwrap_or_default().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let who_text = std::fs::read_to_string(&who_out).unwrap();
+    assert!(who_text.contains("thin-mbp") || who_text.contains("D-") || who_text.contains("S-"), "agent `wh whoami` via thin worker proxy failed: {who_text:?}");
+
+    // Confirm ZERO wheelhouse.db was created anywhere in worker_state!
+    assert!(!worker_state.join("wheelhouse.db").exists(), "thin worker must NOT create wheelhouse.db");
+
+    // Clean up stand-in child processes before dropping.
+    let world = World(world_path);
+    for blk in world.blocks(None) {
+        if let Some(pid) = blk["pid"].as_u64() {
+            crate::control::dispatch::tests::kill_pane_pid(pid, &dir.0);
+        }
+    }
+    running.stop();
+}
