@@ -1,0 +1,3 @@
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"Inspecting migration 154."}}
+{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Migration 154 preserves all foreign keys."}}

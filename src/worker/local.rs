@@ -618,7 +618,16 @@ impl Worker {
     /// its `Ended` follows, and the pane is this Mac's own again.
     pub fn hook_event(&self, l: &super::journal::Launch, event: &str, agent: &str, payload: &Value) -> anyhow::Result<()> {
         let data = hook_data(agent, payload);
-        let session = data["session_id"].as_str().or_else(|| data["conversationId"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        if data["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+            return Ok(());
+        }
+        let session = data["session_id"]
+            .as_str()
+            .or_else(|| data["thread_id"].as_str())
+            .or_else(|| data["thread-id"].as_str())
+            .or_else(|| data["conversationId"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         self.emit(l.control, l.attempt, Lane::Run, EventBody::Hook { event: event.to_string(), session: session.clone(), data })?;
         if event == "SessionStart"
             && let Some(s) = session
@@ -879,9 +888,9 @@ fn agent_error(code: ErrorCode, message: &str) -> Response {
 /// `HOOK_TEXT_MAX`: what `control::live::hook` reads, and an event fits
 /// an event's 64 KiB.
 pub fn hook_data(agent: &str, p: &Value) -> Value {
-    const KEEP: [&str; 12] = [
-        "session_id", "conversationId", "source", "prompt", "lastUserInput", "invocationNum", "last_assistant_message", "stop_hook_active", "continuationActive",
-        "terminationReason", "cwd", "hook_event_name",
+    const KEEP: [&str; 16] = [
+        "session_id", "thread_id", "thread-id", "conversationId", "source", "prompt", "lastUserInput", "invocationNum", "last_assistant_message", "last-assistant-message",
+        "stop_hook_active", "continuationActive", "terminationReason", "cwd", "hook_event_name", "agent_id",
     ];
     let max = crate::control::live::HOOK_TEXT_MAX;
     let mut out = serde_json::Map::new();

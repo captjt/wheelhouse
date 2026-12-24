@@ -704,13 +704,28 @@ async fn docket(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
 
 /// What the docket's agents spawned, read live from their own files.
 async fn docket_subagents(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
-    let entries: Vec<record::Entry> = {
+    let (entries, local_worker, live_panes): (Vec<record::Entry>, Option<String>, std::collections::HashMap<String, String>) = {
         let core = shared.lock();
-        core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
-        core.store.entries(&id).map_err(internal)?.iter().filter_map(|s| s.entry().ok()).filter(|e| matches!(e.kind.as_str(), "open" | "claim" | "release")).collect()
+        let st = core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
+        let entries =
+            core.store.entries(&id).map_err(internal)?.iter().filter_map(|s| s.entry().ok()).filter(|e| matches!(e.kind.as_str(), "open" | "claim" | "release")).collect();
+        let local_worker = crate::control::store::embedded_worker(core.store.conn())
+            .ok()
+            .flatten()
+            .and_then(|wid| crate::control::store::worker(core.store.conn(), wid).ok().flatten())
+            .map(|w| w.label);
+        let mut live_panes = std::collections::HashMap::new();
+        for a in st.agents_on() {
+            if let Some(live) = agents::live(&core, &a.agent.block) {
+                live_panes.insert(a.agent.block.clone(), live.state);
+            }
+        }
+        (entries, local_worker, live_panes)
     };
     let claims = crate::subagents::claims(&entries);
-    let v = tokio::task::spawn_blocking(move || crate::subagents::of(&claims)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    let v = tokio::task::spawn_blocking(move || crate::subagents::of_with(&claims, local_worker.as_deref(), &live_panes))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
     Ok(Json(v))
 }
 

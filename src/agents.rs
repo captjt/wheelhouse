@@ -1948,7 +1948,11 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
     if let Some(h) = served_elsewhere(core, block) {
         return Ok(json!({ "worker": true, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n }));
     }
-    let session = p["session_id"].as_str().or_else(|| p["conversationId"].as_str()).filter(|s| !s.is_empty());
+    if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        return Ok(json!({}));
+    }
+    let session =
+        p["session_id"].as_str().or_else(|| p["thread_id"].as_str()).or_else(|| p["thread-id"].as_str()).or_else(|| p["conversationId"].as_str()).filter(|s| !s.is_empty());
     let cwd = p["cwd"].as_str();
     // Antigravity doesn't say it resumed (`agy --conversation`, `-c`): a
     // conversation another docket has, seen in this pane for the first
@@ -2108,7 +2112,12 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             {
                 t.turn_ended = Some(crate::time::now_ms());
             }
-            let msg = p["last_assistant_message"].as_str().map(str::to_string).filter(|s| !s.trim().is_empty()).or_else(|| p["transcriptPath"].as_str().and_then(agy_last_message));
+            let msg = p["last_assistant_message"]
+                .as_str()
+                .or_else(|| p["last-assistant-message"].as_str())
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| p["transcriptPath"].as_str().and_then(agy_last_message));
             if let Some(msg) = msg {
                 turn_message(core, block, &msg)?;
             }

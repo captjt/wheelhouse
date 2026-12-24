@@ -4,9 +4,8 @@
 //! Code adds a SessionStart or UserPromptSubmit hook's output to the agent's
 //! context) and always exits 0, so it never holds up or changes the agent.
 //!
-//! `wh hooks install` adds the three to `~/.claude/settings.json`, beside
-//! whatever hooks are there. Codex comes once its hook events are checked
-//! against a live Codex.
+//! `wh hooks install` adds the three to `~/.claude/settings.json` and
+//! `~/.codex/hooks.json`, beside whatever hooks are already there.
 //!
 //! Pi has no hooks file: it loads TypeScript extensions. Ours
 //! (`src/pi-extension.ts`) goes in `~/.pi/agent/extensions/wheelhouse.ts`
@@ -189,7 +188,9 @@ fn context_in(bytes: &[u8]) -> Option<String> {
 fn output(agent: &str, event: &str, context: Option<&str>) -> Option<String> {
     match (agent, event, context) {
         ("agy", _, _) => Some("{}".into()),
-        ("claude-code", "SessionStart" | "UserPromptSubmit", Some(c)) => Some(json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": c } }).to_string()),
+        ("claude-code" | "codex", "SessionStart" | "UserPromptSubmit", Some(c)) => {
+            Some(json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": c } }).to_string())
+        }
         _ => None,
     }
 }
@@ -207,6 +208,11 @@ fn log(line: &str) {
 fn claude_settings() -> PathBuf {
     let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".claude"));
     dir.join("settings.json")
+}
+
+fn codex_hooks_file() -> PathBuf {
+    let dir = std::env::var_os("CODEX_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".codex"));
+    dir.join("hooks.json")
 }
 
 fn agy_hooks_file() -> PathBuf {
@@ -259,8 +265,13 @@ fn command(agent: &str, event: &str) -> Result<String> {
     Ok(format!("{exe} hook --agent {agent} {event}"))
 }
 
+fn is_ours_for(hook: &Value, agent: &str) -> bool {
+    let needle = format!(" hook --agent {agent} ");
+    hook["command"].as_str().is_some_and(|c| c.contains(&needle) && EVENTS.iter().chain(AGY_EVENTS.iter()).any(|ev| c.trim_end().ends_with(ev)))
+}
+
 fn is_ours(hook: &Value) -> bool {
-    hook["command"].as_str().is_some_and(|c| c.contains(" hook --agent ") && EVENTS.iter().chain(AGY_EVENTS.iter()).any(|ev| c.trim_end().ends_with(ev)))
+    ["claude-code", "codex", "agy"].iter().any(|agent| is_ours_for(hook, agent))
 }
 
 fn read(file: &Path) -> Result<Value> {
@@ -272,12 +283,22 @@ fn read(file: &Path) -> Result<Value> {
     }
 }
 
-/// Which of our events a Claude Code config has.
-fn installed(config: &Value) -> Vec<&'static str> {
+/// Which of our events a Claude-style hooks config has for `agent`.
+fn installed_events_for(config: &Value, agent: &str) -> Vec<&'static str> {
     EVENTS
         .into_iter()
-        .filter(|ev| config["hooks"][ev].as_array().is_some_and(|groups| groups.iter().any(|g| g["hooks"].as_array().is_some_and(|hs| hs.iter().any(is_ours)))))
+        .filter(|ev| config["hooks"][ev].as_array().is_some_and(|groups| groups.iter().any(|g| g["hooks"].as_array().is_some_and(|hs| hs.iter().any(|h| is_ours_for(h, agent))))))
         .collect()
+}
+
+/// Which of our events a Claude Code config has.
+fn installed(config: &Value) -> Vec<&'static str> {
+    installed_events_for(config, "claude-code")
+}
+
+/// Which of our events a Codex `hooks.json` has.
+fn codex_installed_events(config: &Value) -> Vec<&'static str> {
+    installed_events_for(config, "codex")
 }
 
 /// Which of our events an Antigravity `hooks.json` has.
@@ -290,15 +311,21 @@ pub fn claude_installed() -> bool {
     read(&claude_settings()).is_ok_and(|c| installed(&c).len() == EVENTS.len())
 }
 
+/// Whether Codex runs all of our hooks on this machine.
+pub fn codex_installed() -> bool {
+    read(&codex_hooks_file()).is_ok_and(|c| codex_installed_events(&c).len() == EVENTS.len())
+}
+
 /// Whether Antigravity CLI runs all of our hooks on this machine.
 pub fn agy_installed() -> bool {
     read(&agy_hooks_file()).is_ok_and(|c| agy_installed_events(&c).len() == AGY_EVENTS.len())
 }
 
-/// Whether hooks are installed for `app` (`claude-code` or `agy`).
+/// Whether hooks are installed for `app` (`claude-code`, `codex`, `agy`, or `pi`).
 pub fn installed_for(app: &str) -> bool {
     match app {
         "claude-code" => claude_installed(),
+        "codex" => codex_installed(),
         "agy" => agy_installed(),
         "pi" => pi_installed(),
         _ => false,
@@ -307,12 +334,12 @@ pub fn installed_for(app: &str) -> bool {
 
 /// Whether any supported agent has our hooks installed.
 pub fn any_installed() -> bool {
-    claude_installed() || agy_installed() || pi_installed()
+    claude_installed() || codex_installed() || agy_installed() || pi_installed()
 }
 
-/// Add ours (or point them at this `wh`), leaving every other hook as it
-/// was. Our group goes last in each event's list.
-fn install_into(config: &mut Value) -> Result<()> {
+/// Add ours for `agent` (or point them at this `wh`), leaving every other hook
+/// as it was. Our group goes last in each event's list.
+fn install_agent_into(config: &mut Value, agent: &str) -> Result<()> {
     remove_from(config);
     let root = config.as_object_mut().ok_or_else(|| anyhow!("settings isn't a JSON object"))?;
     let hooks = root.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or_else(|| anyhow!("hooks isn't an object"))?;
@@ -320,9 +347,19 @@ fn install_into(config: &mut Value) -> Result<()> {
         let list = hooks.entry(ev).or_insert_with(|| json!([]));
         list.as_array_mut()
             .ok_or_else(|| anyhow!("hooks.{ev} isn't a list"))?
-            .push(json!({ "hooks": [{ "type": "command", "command": command("claude-code", ev)?, "timeout": HOOK_TIMEOUT }] }));
+            .push(json!({ "hooks": [{ "type": "command", "command": command(agent, ev)?, "timeout": HOOK_TIMEOUT }] }));
     }
     Ok(())
+}
+
+/// Add ours to Claude Code's settings, leaving other hooks untouched.
+fn install_into(config: &mut Value) -> Result<()> {
+    install_agent_into(config, "claude-code")
+}
+
+/// Add ours to Codex's `hooks.json`, leaving other hooks untouched.
+fn install_codex_into(config: &mut Value) -> Result<()> {
+    install_agent_into(config, "codex")
 }
 
 /// Add Wheelhouse's named hook block to Antigravity's `hooks.json`, keeping
@@ -413,16 +450,19 @@ fn remove_pi(dir: &Path) -> Result<bool> {
 /// Programmatic hooks status for `GET /api/setup`.
 pub fn status() -> Value {
     let claude = claude_installed();
+    let codex = codex_installed();
     let agy = agy_installed();
     let pi = pi_installed();
     let pi_present = pi_agent_dir().is_dir();
     json!({
-        "installed": claude || agy || pi,
+        "installed": claude || codex || agy || pi,
         "claude": claude,
+        "codex": codex,
         "agy": agy,
         "pi": pi,
         "pi_present": pi_present,
         "claude_path": crate::paths::tilde(&claude_settings().to_string_lossy()),
+        "codex_path": crate::paths::tilde(&codex_hooks_file().to_string_lossy()),
         "agy_path": crate::paths::tilde(&agy_hooks_file().to_string_lossy()),
         "pi_path": crate::paths::tilde(&pi_extension_path().to_string_lossy()),
     })
@@ -449,12 +489,17 @@ pub fn remove_claude_only() -> Result<Value> {
     Ok(status())
 }
 
-/// Programmatically install Wheelhouse hooks into Claude Code, Antigravity, and Pi (if present).
+/// Programmatically install Wheelhouse hooks into Claude Code, Codex, Antigravity, and Pi (if present).
 pub fn install_all() -> Result<Value> {
     let file = claude_settings();
     let mut config = read(&file)?;
     install_into(&mut config)?;
     write(&file, &config)?;
+
+    let codex_file = codex_hooks_file();
+    let mut codex_config = read(&codex_file)?;
+    install_codex_into(&mut codex_config)?;
+    write(&codex_file, &codex_config)?;
 
     let agy_file = agy_hooks_file();
     let mut agy_config = read(&agy_file)?;
@@ -465,13 +510,19 @@ pub fn install_all() -> Result<Value> {
     Ok(status())
 }
 
-/// Programmatically remove Wheelhouse hooks from Claude Code, Antigravity, and Pi.
+/// Programmatically remove Wheelhouse hooks from Claude Code, Codex, Antigravity, and Pi.
 pub fn remove_all() -> Result<Value> {
     let file = claude_settings();
     if file.exists() {
         let mut config = read(&file)?;
         remove_from(&mut config);
         write(&file, &config)?;
+    }
+    let codex_file = codex_hooks_file();
+    if codex_file.exists() {
+        let mut codex_config = read(&codex_file)?;
+        remove_from(&mut codex_config);
+        write(&codex_file, &codex_config)?;
     }
     let agy_file = agy_hooks_file();
     if agy_file.exists() {
@@ -488,6 +539,9 @@ pub fn cli(action: Option<&str>) -> Result<()> {
     let file = claude_settings();
     let shown = crate::paths::tilde(&file.to_string_lossy());
     let mut config = read(&file)?;
+    let codex_file = codex_hooks_file();
+    let codex_shown = crate::paths::tilde(&codex_file.to_string_lossy());
+    let mut codex_config = read(&codex_file)?;
     let agy_file = agy_hooks_file();
     let agy_shown = crate::paths::tilde(&agy_file.to_string_lossy());
     let mut agy_config = read(&agy_file)?;
@@ -517,12 +571,22 @@ pub fn cli(action: Option<&str>) -> Result<()> {
             } else {
                 println!("Pi           not installed");
             }
-            println!("Codex        tracked by pane only, for now");
+            let codex_have = codex_installed_events(&codex_config);
+            if codex_have.len() == EVENTS.len() {
+                println!("Codex        tracked: SessionStart, UserPromptSubmit and Stop hooks in {codex_shown}");
+            } else if codex_have.is_empty() {
+                println!("Codex        no hooks: agents are tracked by pane only. Run `wh hooks install`.");
+            } else {
+                println!("Codex        some hooks ({}): run `wh hooks install`", codex_have.join(", "));
+            }
         }
         "install" => {
             install_into(&mut config)?;
             write(&file, &config)?;
             println!("Claude Code  added SessionStart, UserPromptSubmit and Stop hooks to {shown}");
+            install_codex_into(&mut codex_config)?;
+            write(&codex_file, &codex_config)?;
+            println!("Codex        added SessionStart, UserPromptSubmit and Stop hooks to {codex_shown}");
             install_agy_into(&mut agy_config)?;
             write(&agy_file, &agy_config)?;
             println!("Antigravity  added SessionStart, PreInvocation and Stop hooks to {agy_shown}");
@@ -530,12 +594,18 @@ pub fn cli(action: Option<&str>) -> Result<()> {
                 Some(f) => println!("Pi           added the extension {}", crate::paths::tilde(&f.to_string_lossy())),
                 None => println!("Pi           not installed: skipped"),
             }
+            println!("             Codex asks to trust new hooks once via /hooks.");
             println!("             Agents already running pick them up when they next start.");
         }
         "remove" => {
             remove_from(&mut config);
             write(&file, &config)?;
             println!("Claude Code  removed Wheelhouse's hooks from {shown}");
+            if codex_file.exists() {
+                remove_from(&mut codex_config);
+                write(&codex_file, &codex_config)?;
+                println!("Codex        removed Wheelhouse's hooks from {codex_shown}");
+            }
             if agy_file.exists() {
                 remove_agy_from(&mut agy_config);
                 write(&agy_file, &agy_config)?;
@@ -694,5 +764,107 @@ mod tests {
         remove_agy_from(&mut config);
         assert!(agy_installed_events(&config).is_empty());
         assert!(config.get("lint-checker").is_some());
+    }
+
+    #[test]
+    fn codex_hooks_install_and_remove_preserve_rex_session_start() {
+        let mut config = json!({
+            "hooks": {
+                "SessionStart": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": "/bin/sh -c 'rex __internal session-start --agent codex --feature-session-naming=false 2>/dev/null || true'",
+                        "timeout": 5,
+                        "statusMessage": "Loading Rex terminal context"
+                    }]
+                }]
+            }
+        });
+        install_codex_into(&mut config).unwrap();
+        install_codex_into(&mut config).unwrap();
+        assert_eq!(codex_installed_events(&config), EVENTS.to_vec());
+        assert!(installed(&config).is_empty(), "codex hooks do not count as claude-code hooks");
+        let start = config["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(start.len(), 2, "Rex hook preserved first, Wheelhouse second");
+        assert!(start[0]["hooks"][0]["command"].as_str().unwrap().contains("rex __internal session-start"));
+        assert!(start[1]["hooks"][0]["command"].as_str().unwrap().contains(" hook --agent codex SessionStart"));
+
+        remove_from(&mut config);
+        assert!(codex_installed_events(&config).is_empty());
+        let start = config["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(start.len(), 1, "Rex hook stays after removal");
+        assert!(start[0]["hooks"][0]["command"].as_str().unwrap().contains("rex __internal session-start"));
+        assert!(config["hooks"].get("UserPromptSubmit").is_none());
+        assert!(config["hooks"].get("Stop").is_none());
+    }
+
+    #[test]
+    fn codex_hook_payloads_track_session_prompts_and_turns() {
+        use crate::mirror::Record;
+
+        let mut core = crate::hub::test_core();
+        let fg = json!({ "foreground": { "name": "codex", "cwd": "/Users/you/git/api" } });
+        let codex = |state: &str| vec![Record { state: state.into(), app: Some("codex".into()), ..Default::default() }];
+        core.mirror.apply_pane_status("s1", "c1", codex("idle"), Some(&fg), None);
+        crate::agents::reconcile(&mut core, ["c1".to_string()]);
+        let d = crate::agents::docket_of(&core, "c1").unwrap();
+
+        // Standard Codex 0.180.0 payloads (`session_id`, `prompt`, `last_assistant_message`).
+        crate::agents::hook(
+            &mut core,
+            "SessionStart",
+            "codex",
+            "c1",
+            &json!({ "session_id": "019c0000-0000-7000-8000-000000000001", "cwd": "/Users/you/git/api", "source": "startup", "hook_event_name": "SessionStart" }),
+        )
+        .unwrap();
+        crate::agents::hook(
+            &mut core,
+            "UserPromptSubmit",
+            "codex",
+            "c1",
+            &json!({ "session_id": "019c0000-0000-7000-8000-000000000001", "cwd": "/Users/you/git/api", "prompt": "Audit the retry loop", "turn_id": "t1" }),
+        )
+        .unwrap();
+        // Subagent hook with agent_id is ignored so it does not overwrite parent prompt.
+        crate::agents::hook(
+            &mut core,
+            "UserPromptSubmit",
+            "codex",
+            "c1",
+            &json!({ "session_id": "019c0000-0000-7000-8000-000000000001", "agent_id": "sub-1", "prompt": "Subagent internal prompt" }),
+        )
+        .unwrap();
+        let st = core.store.state(&d).unwrap().unwrap();
+        assert_eq!((st.title.as_str(), st.session.as_deref(), st.prompts), ("Audit the retry loop", Some("019c0000-0000-7000-8000-000000000001"), 1));
+
+        core.mirror.apply_pane_status("s1", "c1", codex("working"), Some(&fg), None);
+        crate::agents::reconcile(&mut core, ["c1".to_string()]);
+        crate::agents::hook(
+            &mut core,
+            "Stop",
+            "codex",
+            "c1",
+            &json!({ "session_id": "019c0000-0000-7000-8000-000000000001", "stop_hook_active": false, "last_assistant_message": "Retry cap fixed." }),
+        )
+        .unwrap();
+        core.mirror.apply_pane_status("s1", "c1", codex("done"), Some(&fg), None);
+        crate::agents::reconcile(&mut core, ["c1".to_string()]);
+        let st = core.store.state(&d).unwrap().unwrap();
+        assert_eq!((st.turns, st.last_turn.as_deref()), (1, Some("Retry cap fixed.")));
+
+        // Legacy/alternate field spellings (`thread_id`, `last-assistant-message`).
+        core.mirror.apply_pane_status("s1", "c2", codex("idle"), Some(&fg), None);
+        crate::agents::reconcile(&mut core, ["c2".to_string()]);
+        let d2 = crate::agents::docket_of(&core, "c2").unwrap();
+        crate::agents::hook(&mut core, "SessionStart", "codex", "c2", &json!({ "thread_id": "019c0000-0000-7000-8000-000000000002", "cwd": "/Users/you/git/api" })).unwrap();
+        core.mirror.apply_pane_status("s1", "c2", codex("working"), Some(&fg), None);
+        crate::agents::reconcile(&mut core, ["c2".to_string()]);
+        crate::agents::hook(&mut core, "Stop", "codex", "c2", &json!({ "thread_id": "019c0000-0000-7000-8000-000000000002", "last-assistant-message": "All checks green." }))
+            .unwrap();
+        core.mirror.apply_pane_status("s1", "c2", codex("done"), Some(&fg), None);
+        crate::agents::reconcile(&mut core, ["c2".to_string()]);
+        let st2 = core.store.state(&d2).unwrap().unwrap();
+        assert_eq!((st2.session.as_deref(), st2.last_turn.as_deref()), (Some("019c0000-0000-7000-8000-000000000002"), Some("All checks green.")));
     }
 }

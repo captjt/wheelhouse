@@ -368,7 +368,15 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
     if s.writable(tx, &agent.docket).is_err() {
         return Ok(None);
     }
-    let session = session.or_else(|| p["session_id"].as_str()).or_else(|| p["conversationId"].as_str()).filter(|s| !s.is_empty());
+    if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        return Ok(None);
+    }
+    let session = session
+        .or_else(|| p["session_id"].as_str())
+        .or_else(|| p["thread_id"].as_str())
+        .or_else(|| p["thread-id"].as_str())
+        .or_else(|| p["conversationId"].as_str())
+        .filter(|s| !s.is_empty());
     // Its view, as it is before this hook (a fresh agent's holds the run's
     // prompt, which its first prompt shows).
     live.update(&agent, |_| ());
@@ -445,7 +453,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             if session.is_none() || agent.session.as_deref() != session {
                 return Ok(None);
             }
-            let msg = p["last_assistant_message"].as_str().map(str::to_string).filter(|m| !m.trim().is_empty());
+            let msg = p["last_assistant_message"].as_str().or_else(|| p["last-assistant-message"].as_str()).map(str::to_string).filter(|m| !m.trim().is_empty());
             let summary = msg.as_deref().and_then(crate::agents::summarize);
             let at = crate::time::now_ms();
             live.update(&agent, |v| {

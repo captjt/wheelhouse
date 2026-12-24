@@ -1,0 +1,2 @@
+{"type":"user","timestamp":"2026-12-20T10:01:00Z","message":{"role":"user","content":"Run long check"}}
+{"type":"assistant","timestamp":"2026-12-20T10:01:10Z","message":{"id":"msg-u1","model":"claude-haiku-4-5-20251001","content":[{"type":"text","text":"Halfway through check."}],"usage":{"input_tokens":10,"output_tokens":5}}}
