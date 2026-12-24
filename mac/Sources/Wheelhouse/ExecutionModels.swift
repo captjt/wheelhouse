@@ -942,9 +942,43 @@ struct RunCommandResponse: Hashable, Sendable, Codable {
     let run: RunState
 }
 
+/// One run another control plane placed on this Mac, from its worker's journal (`GET /api/v1/runs`'s `elsewhere`).
+struct ElsewhereRun: Hashable, Sendable, Codable, Identifiable {
+    let control: String
+    let name: String
+    var endpoint: String?
+    let run: String
+    let attempt: Int
+    var pane: String?
+    var block: String?
+    let state: String
+    var since: String?
+
+    var id: String { "\(control):\(run):\(attempt)" }
+    var shortId: String { "\(run.prefix(8)).\(attempt)" }
+    var onLabel: String { "on \(name.isEmpty ? "another control plane" : name)" }
+    var paneLabel: String? { pane.map { "pane \($0)" } }
+}
+
 struct RunsListResponse: Hashable, Sendable, Codable {
     let runs: [RunState]
     var next: String?
+    var elsewhere: [ElsewhereRun]
+
+    enum CodingKeys: String, CodingKey { case runs, next, elsewhere }
+
+    init(runs: [RunState], next: String? = nil, elsewhere: [ElsewhereRun] = []) {
+        self.runs = runs
+        self.next = next
+        self.elsewhere = elsewhere
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        runs = try c.decodeIfPresent([RunState].self, forKey: .runs) ?? []
+        next = try c.decodeIfPresent(String.self, forKey: .next)
+        elsewhere = try c.decodeIfPresent([ElsewhereRun].self, forKey: .elsewhere) ?? []
+    }
 }
 
 // MARK: - Placement & Explanation models
@@ -1223,6 +1257,79 @@ enum PlacementDefault: Hashable, Sendable, Codable {
 struct PlacementTargets: Hashable, Sendable, Codable {
     let targets: [PlacementTarget]
     let `default`: PlacementDefault
+}
+
+/// One repo returned by `GET /api/v1/placement/repos`.
+struct PlacementRepoInfo: Hashable, Sendable, Codable, Identifiable {
+    let repo: String
+    let configured: Bool
+    let mirror: Bool
+    var workers: [String]
+    var defaultBranch: String?
+
+    var id: String { repo }
+
+    enum CodingKeys: String, CodingKey {
+        case repo, configured, mirror, workers
+        case defaultBranch = "default_branch"
+    }
+
+    init(repo: String, configured: Bool = false, mirror: Bool = false, workers: [String] = [], defaultBranch: String? = nil) {
+        self.repo = repo
+        self.configured = configured
+        self.mirror = mirror
+        self.workers = workers
+        self.defaultBranch = defaultBranch
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try c.decode(String.self, forKey: .repo)
+        configured = try c.decodeIfPresent(Bool.self, forKey: .configured) ?? false
+        mirror = try c.decodeIfPresent(Bool.self, forKey: .mirror) ?? false
+        workers = try c.decodeIfPresent([String].self, forKey: .workers) ?? []
+        defaultBranch = try c.decodeIfPresent(String.self, forKey: .defaultBranch)
+    }
+}
+
+struct PlacementReposResponse: Hashable, Sendable, Codable {
+    let repos: [PlacementRepoInfo]
+}
+
+/// One branch returned by `GET /api/v1/placement/refs?repo=owner/name`.
+struct PlacementBranchRef: Hashable, Sendable, Codable, Identifiable {
+    let name: String
+    let head: String
+
+    var id: String { name }
+}
+
+/// Response of `GET /api/v1/placement/refs?repo=owner/name`.
+struct PlacementRepoRefs: Hashable, Sendable, Codable {
+    let repo: String
+    var defaultBranch: String?
+    var head: String?
+    var branches: [PlacementBranchRef]
+
+    enum CodingKeys: String, CodingKey {
+        case repo, head, branches
+        case defaultBranch = "default_branch"
+    }
+
+    init(repo: String, defaultBranch: String? = nil, head: String? = nil, branches: [PlacementBranchRef] = []) {
+        self.repo = repo
+        self.defaultBranch = defaultBranch
+        self.head = head
+        self.branches = branches
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try c.decode(String.self, forKey: .repo)
+        defaultBranch = try c.decodeIfPresent(String.self, forKey: .defaultBranch)
+        head = try c.decodeIfPresent(String.self, forKey: .head)
+        branches = try c.decodeIfPresent([PlacementBranchRef].self, forKey: .branches) ?? []
+    }
 }
 
 // MARK: - Worker, Capabilities, Pool models

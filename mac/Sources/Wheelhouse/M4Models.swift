@@ -611,6 +611,186 @@ struct EffectsListResponse: Hashable, Sendable, Decodable {
     var next: String?
 }
 
+// MARK: - Effect payload preview (`GET /api/v1/effects/{effect}/payload`)
+
+struct ReviewInlineComment: Hashable, Sendable, Codable, Identifiable {
+    var path: String?
+    var line: Int?
+    var startLine: Int?
+    var side: String?
+    var body: String?
+
+    var id: String { "\(path ?? ""):\(startLine ?? 0):\(line ?? 0):\(body ?? "")" }
+
+    enum CodingKeys: String, CodingKey {
+        case path, line, side, body
+        case startLine = "start_line"
+    }
+}
+
+struct EffectReviewBody: Hashable, Sendable, Codable {
+    var event: String?
+    var body: String?
+    var commitId: String?
+    var comments: [ReviewInlineComment]
+
+    enum CodingKeys: String, CodingKey {
+        case event, body, comments
+        case commitId = "commit_id"
+    }
+
+    init(event: String? = nil, body: String? = nil, commitId: String? = nil, comments: [ReviewInlineComment] = []) {
+        self.event = event
+        self.body = body
+        self.commitId = commitId
+        self.comments = comments
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        event = try c.decodeIfPresent(String.self, forKey: .event)
+        body = try c.decodeIfPresent(String.self, forKey: .body)
+        commitId = try c.decodeIfPresent(String.self, forKey: .commitId)
+        comments = try c.decodeIfPresent([ReviewInlineComment].self, forKey: .comments) ?? []
+    }
+
+    var eventLabel: (label: String, tone: ExecutionTone) {
+        switch (event ?? "").uppercased() {
+        case "APPROVE": ("Approve", .working)
+        case "REQUEST_CHANGES": ("Request changes", .warn)
+        case "COMMENT": ("Comment", .progress)
+        default: ((event?.isEmpty == false ? event! : "Review"), .idle)
+        }
+    }
+}
+
+enum EffectReviewersPr: Hashable, Sendable, Decodable {
+    case number(UInt64)
+    case fromParent(String)
+    case unknown
+
+    enum CodingKeys: String, CodingKey {
+        case number
+        case fromParent = "from_parent"
+    }
+
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(), let n = try? single.decode(UInt64.self) {
+            self = .number(n)
+            return
+        }
+        if let c = try? decoder.container(keyedBy: CodingKeys.self) {
+            if let n = try? c.decodeIfPresent(UInt64.self, forKey: .number) {
+                self = .number(n)
+                return
+            }
+            if let p = try? c.decodeIfPresent(String.self, forKey: .fromParent), !p.isEmpty {
+                self = .fromParent(p)
+                return
+            }
+        }
+        self = .unknown
+    }
+
+    var displayLabel: String {
+        switch self {
+        case let .number(n): "#\(n)"
+        case .fromParent: "PR opened by parent effect"
+        case .unknown: "PR"
+        }
+    }
+}
+
+enum EffectPayload: Hashable, Sendable, Decodable {
+    case push(repo: String, branch: String, newSha: String, bundle: String, lease: String?, rewrite: Bool)
+    case prCreate(repo: String, base: String, branch: String, head: String, title: String, bodyDigest: String, draft: Bool, bodyText: String?, bodyMissing: Bool, bodyTruncated: Bool)
+    case reviewPost(repo: String, pr: UInt64, head: String, marker: String, review: EffectReviewBody)
+    case commentReply(repo: String, pr: UInt64, replyTo: UInt64, body: String)
+    case issueComment(repo: String, number: UInt64, body: String)
+    case reviewersRequest(repo: String, pr: EffectReviewersPr, reviewers: [String])
+    case other(kind: String)
+
+    enum CodingKeys: String, CodingKey {
+        case kind, repo, branch, new, bundle, lease, rewrite
+        case base, head, title, body, draft
+        case bodyText = "body_text"
+        case bodyMissing = "body_missing"
+        case bodyTruncated = "body_truncated"
+        case pr, marker, review
+        case replyTo = "reply_to"
+        case number, reviewers
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .kind)
+        switch kind {
+        case "push":
+            self = .push(
+                repo: try c.decode(String.self, forKey: .repo),
+                branch: try c.decode(String.self, forKey: .branch),
+                newSha: try c.decode(String.self, forKey: .new),
+                bundle: try c.decodeIfPresent(String.self, forKey: .bundle) ?? "",
+                lease: try c.decodeIfPresent(String.self, forKey: .lease),
+                rewrite: try c.decodeIfPresent(Bool.self, forKey: .rewrite) ?? false
+            )
+        case "pr_create":
+            self = .prCreate(
+                repo: try c.decode(String.self, forKey: .repo),
+                base: try c.decode(String.self, forKey: .base),
+                branch: try c.decode(String.self, forKey: .branch),
+                head: try c.decode(String.self, forKey: .head),
+                title: try c.decode(String.self, forKey: .title),
+                bodyDigest: try c.decodeIfPresent(String.self, forKey: .body) ?? "",
+                draft: try c.decodeIfPresent(Bool.self, forKey: .draft) ?? false,
+                bodyText: try c.decodeIfPresent(String.self, forKey: .bodyText),
+                bodyMissing: try c.decodeIfPresent(Bool.self, forKey: .bodyMissing) ?? false,
+                bodyTruncated: try c.decodeIfPresent(Bool.self, forKey: .bodyTruncated) ?? false
+            )
+        case "review_post":
+            self = .reviewPost(
+                repo: try c.decode(String.self, forKey: .repo),
+                pr: try c.decode(UInt64.self, forKey: .pr),
+                head: try c.decodeIfPresent(String.self, forKey: .head) ?? "",
+                marker: try c.decodeIfPresent(String.self, forKey: .marker) ?? "",
+                review: try c.decodeIfPresent(EffectReviewBody.self, forKey: .review) ?? EffectReviewBody()
+            )
+        case "comment_reply":
+            self = .commentReply(
+                repo: try c.decode(String.self, forKey: .repo),
+                pr: try c.decode(UInt64.self, forKey: .pr),
+                replyTo: try c.decode(UInt64.self, forKey: .replyTo),
+                body: try c.decodeIfPresent(String.self, forKey: .body) ?? ""
+            )
+        case "issue_comment":
+            self = .issueComment(
+                repo: try c.decode(String.self, forKey: .repo),
+                number: try c.decode(UInt64.self, forKey: .number),
+                body: try c.decodeIfPresent(String.self, forKey: .body) ?? ""
+            )
+        case "reviewers_request":
+            self = .reviewersRequest(
+                repo: try c.decode(String.self, forKey: .repo),
+                pr: try c.decode(EffectReviewersPr.self, forKey: .pr),
+                reviewers: try c.decodeIfPresent([String].self, forKey: .reviewers) ?? []
+            )
+        default:
+            self = .other(kind: kind)
+        }
+    }
+}
+
+struct EffectPayloadResponse: Hashable, Sendable, Decodable {
+    let effect: String
+    let kind: EffectKind
+    let docket: String
+    let repo: String
+    let target: String
+    let state: EffectState
+    let digest: String
+    let payload: EffectPayload
+}
+
 enum EffectResolveAs: String, Hashable, Sendable, CaseIterable, Identifiable {
     case confirmed, failed
     var id: String { rawValue }
@@ -1131,6 +1311,90 @@ struct GrantDraft: Hashable, Sendable {
             body["reason"] = trimmedReason
         }
         return body
+    }
+}
+
+/// Validation and normalization for sandbox provider grants and invites
+/// (pools are `<label>:<template>` or bare `<template>` normalized to `<label>:<template>`).
+struct ProviderGrantDraft: Hashable, Sendable {
+    var projects = ""
+    var roles: Set<String> = ["agent"]
+    var pools = ""
+    var labels = ""
+    var maxSlots = ""
+    var reason = ""
+
+    static func from(_ grant: WorkerGrant) -> ProviderGrantDraft {
+        let slotsStr = (grant.maxSlots == 0 || grant.maxSlots >= 4_294_967_295) ? "0" : "\(grant.maxSlots)"
+        return ProviderGrantDraft(
+            projects: grant.projects.joined(separator: ", "),
+            roles: Set(grant.roles.isEmpty ? ["agent"] : grant.roles),
+            pools: grant.pools.joined(separator: ", "),
+            labels: grant.labels.joined(separator: ", "),
+            maxSlots: slotsStr,
+            reason: ""
+        )
+    }
+
+    /// Check one provider pool token (`<label>:<template>` or bare `<template>`).
+    static func parsePoolToken(providerLabel: String, raw: String) -> Result<String, PoolTokenError> {
+        let lbl = providerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tok = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tok.isEmpty else { return .failure(PoolTokenError("Pool name cannot be empty.")) }
+        if let colon = tok.firstIndex(of: ":") {
+            let prov = String(tok[..<colon])
+            let tpl = String(tok[tok.index(after: colon)...])
+            if lbl.isEmpty || prov != lbl || !PoolDraft.poolNameOk(tpl) {
+                let shown = lbl.isEmpty ? "<name>" : lbl
+                return .failure(PoolTokenError("\"\(tok)\" is not a pool of provider \(shown): use \(shown):<template>."))
+            }
+            return .success("\(prov):\(tpl)")
+        }
+        guard PoolDraft.poolNameOk(tok) else {
+            return .failure(PoolTokenError("\"\(tok)\" is not a pool template: 1 to 32 lowercase letters, digits, and dashes."))
+        }
+        return .success(lbl.isEmpty ? tok : "\(lbl):\(tok)")
+    }
+
+    struct PoolTokenError: Error, Equatable, Sendable {
+        let message: String
+        init(_ message: String) { self.message = message }
+    }
+
+    static func normalizePools(providerLabel: String, raw: String) -> [String] {
+        var out: [String] = []
+        for tok in GrantDraft.splitList(raw) {
+            if case let .success(pool) = parsePoolToken(providerLabel: providerLabel, raw: tok),
+               !out.contains(pool)
+            {
+                out.append(pool)
+            }
+        }
+        return out
+    }
+
+    func problem(providerLabel: String) -> String? {
+        if roles.isEmpty {
+            return "Pick at least one role this provider may run."
+        }
+        if let badProj = GrantDraft.splitList(projects).first(where: { !PoolDraft.projectPatternOk($0) }) {
+            return "\"\(badProj)\" is not a project pattern: use *, owner/*, or owner/name."
+        }
+        for tok in GrantDraft.splitList(pools) {
+            if case let .failure(err) = Self.parsePoolToken(providerLabel: providerLabel, raw: tok) {
+                return err.message
+            }
+        }
+        if let badLabel = GrantDraft.splitList(labels).first(where: { !PoolDraft.poolNameOk($0) }) {
+            return "\"\(badLabel)\" is not a label: 1 to 32 lowercase letters, digits, and dashes."
+        }
+        let trimmed = maxSlots.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            guard let n = Int(trimmed), n >= 0 else {
+                return "Slots must be 0 (unlimited) or a positive whole number."
+            }
+        }
+        return nil
     }
 }
 

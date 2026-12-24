@@ -216,6 +216,7 @@ struct SettingsView: View {
             OrdersSettings().tabItem { Label("Standing Orders", systemImage: "list.bullet.clipboard") }.tag("orders")
             AgentsSettings().tabItem { Label("Agents", systemImage: "person.2") }.tag("agents")
             WorkersSettings().tabItem { Label("Workers", systemImage: "server.rack") }.tag("workers")
+            ProvidersSettings().tabItem { Label("Providers", systemImage: "shippingbox") }.tag("providers")
             PoolsSettings().tabItem { Label("Pools", systemImage: "square.grid.2x2") }.tag("pools")
             ReposSettings().tabItem { Label("Repos", systemImage: "folder") }.tag("repos")
             GuidesSettings().tabItem { Label("Guides & Briefs", systemImage: "text.book.closed") }.tag("guides")
@@ -240,36 +241,57 @@ struct SettingsView: View {
 }
 
 private struct GeneralSettings: View {
+    @Environment(SettingsModel.self) private var model
     @AppStorage("theme") private var theme = "system"
     @AppStorage("menuBar") private var menuBar = true
     @AppStorage("quickPanel") private var quickPanel = true
     @State private var login = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
+    @State private var showDisplayDefaults = false
 
     var body: some View {
+        let displayEntries = model.schemaEntries(section: "Display")
         Form {
-            Picker("Appearance", selection: $theme) {
-                Text("System").tag("system")
-                Text("Light").tag("light")
-                Text("Dark").tag("dark")
-            }
-            .pickerStyle(.segmented)
-            Toggle("Show Wheelhouse in the menu bar", isOn: $menuBar)
-            Toggle("Open \(Flavor.name) from any app with \(Flavor.chord)", isOn: $quickPanel)
-                .onChange(of: quickPanel) { QuickPanel.apply() }
-            Toggle("Open at login", isOn: Binding(get: { login }, set: { on in
-                do {
-                    if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-                    login = on
-                    loginError = nil
-                } catch {
-                    loginError = error.localizedDescription
+            Section("App") {
+                Picker("Appearance", selection: $theme) {
+                    Text("System").tag("system")
+                    Text("Light").tag("light")
+                    Text("Dark").tag("dark")
                 }
-            }))
-            if let loginError { Text(loginError).font(.caption).foregroundStyle(K.error) }
+                .pickerStyle(.segmented)
+                Toggle("Show Wheelhouse in the menu bar", isOn: $menuBar)
+                Toggle("Open \(Flavor.name) from any app with \(Flavor.chord)", isOn: $quickPanel)
+                    .onChange(of: quickPanel) { QuickPanel.apply() }
+                Toggle("Open at login", isOn: Binding(get: { login }, set: { on in
+                    do {
+                        if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                        login = on
+                        loginError = nil
+                    } catch {
+                        loginError = error.localizedDescription
+                    }
+                }))
+                if let loginError { Text(loginError).font(.caption).foregroundStyle(K.error) }
+            }
+
+            if !displayEntries.isEmpty {
+                Section {
+                    DisclosureGroup("Synced display defaults (\(displayEntries.count))", isExpanded: $showDisplayDefaults) {
+                        ForEach(displayEntries, id: \.["key"].str) { entry in
+                            RegistryEntryRow(entry: entry)
+                        }
+                    }
+                } header: {
+                    Text("Display")
+                } footer: {
+                    Text("Desktop, Mac, and phone layout defaults synced through settings.json. Most are also adjustable directly from the Display popover.")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped)
-        .frame(width: 640, height: 260)
+        .frame(width: 640, height: showDisplayDefaults ? 560 : 340)
+        .task { await model.load() }
     }
 }
 

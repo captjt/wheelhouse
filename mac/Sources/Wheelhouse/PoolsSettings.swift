@@ -227,9 +227,16 @@ private struct ProviderPoolRow: View {
                     .foregroundStyle(K.text)
                 Chip(text: "provider", color: K.accent)
                 if let provider = pool.provider {
-                    Text(provider)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(K.text2)
+                    Button {
+                        ProvidersNav.shared.selectedProviderId = provider
+                        UserDefaults.standard.set("providers", forKey: "settingsTab")
+                    } label: {
+                        Text(provider)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(K.link)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open \(provider) in Settings › Providers")
                 }
                 Spacer(minLength: 4)
                 Text("rev \(pool.revision)")

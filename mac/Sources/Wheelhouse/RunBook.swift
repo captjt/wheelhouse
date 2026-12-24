@@ -881,8 +881,10 @@ final class RunBook {
     func browseWorker(worker: String, path dir: String? = nil) async throws -> JSON {
         var path = "/api/v1/workers/\(Self.pathEncode(worker))/browse"
         if let dir, !dir.isEmpty {
-            let encoded = dir.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? dir
-            path += "?path=\(encoded)"
+            var comps = URLComponents()
+            comps.queryItems = [URLQueryItem(name: "path", value: dir)]
+            let q = (comps.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
+            path += "?\(q)"
         }
         let res = try await transport.get(path, longPoll: false)
         guard (200 ..< 300).contains(res.status) else {
@@ -962,6 +964,63 @@ final class RunBook {
             mergeRun(detail.run, fromCommand: false)
         }
         return detail
+    }
+
+    /// Fetch one worker's full detail (`GET /api/v1/workers/{worker}`), including `live` attempts,
+    /// `link`, and `capacity`, and merge into the book.
+    func fetchWorkerDetail(_ id: String) async -> WorkerView? {
+        let gen = generation
+        let path = "/api/v1/workers/\(Self.pathEncode(id))"
+        guard let res = try? await transport.get(path, longPoll: false),
+              gen == generation,
+              (200 ..< 300).contains(res.status),
+              let detail = try? await Self.decodeOffMain(WorkerView.self, from: res.data),
+              gen == generation
+        else { return nil }
+        if let existing = workers[detail.worker] {
+            var merged = existing
+            if detail.revision >= existing.revision {
+                merged = detail
+            } else {
+                merged.live = detail.live
+                merged.link = detail.link ?? existing.link
+                merged.capacity = detail.capacity ?? existing.capacity
+            }
+            if merged != existing {
+                workers[detail.worker] = merged
+                bumpVersion()
+            }
+        } else if detail.state != .revoked {
+            workers[detail.worker] = detail
+            bumpVersion()
+        }
+        return detail
+    }
+
+    /// Fetch runs placed on this Mac by another control plane (`GET /api/v1/runs?status=live&limit=1`'s `elsewhere`).
+    func fetchElsewhereRuns() async -> [ElsewhereRun] {
+        guard let res = try? await transport.get("/api/v1/runs?status=live&limit=1", longPoll: false),
+              (200 ..< 300).contains(res.status),
+              let list = try? await Self.decodeOffMain(RunsListResponse.self, from: res.data)
+        else { return [] }
+        return list.elsewhere
+    }
+
+    /// Fetch the decoded outward write payload for an effect (`GET /api/v1/effects/{id}/payload`).
+    func fetchEffectPayload(_ id: String) async -> Result<EffectPayloadResponse, FeedSyncError> {
+        let path = "/api/v1/effects/\(Self.pathEncode(id))/payload"
+        do {
+            let res = try await transport.get(path, longPoll: false)
+            if (200 ..< 300).contains(res.status),
+               let payload = try? await Self.decodeOffMain(EffectPayloadResponse.self, from: res.data)
+            {
+                return .success(payload)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
     }
 
     /// Refresh workers via `GET /api/v1/workers` so `capacity`, `link` and
@@ -1462,6 +1521,7 @@ final class RunBook {
         pools: [String],
         labels: [String],
         maxSlots: UInt32?,
+        reason: String = "",
         commandId: String
     ) async -> ProviderCommandOutcome {
         let path = "/api/v1/providers/\(Self.pathEncode(provider.provider))/commands"
@@ -1472,12 +1532,14 @@ final class RunBook {
             "labels": labels,
         ]
         if let maxSlots { grant["max_slots"] = maxSlots }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "command_id": commandId,
             "action": "grant",
             "expected_revision": provider.revision,
             "grant": grant,
         ]
+        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedReason.isEmpty { body["reason"] = trimmedReason }
         return await postProviderCommand(provider: provider, path: path, body: body)
     }
 
@@ -1565,6 +1627,23 @@ final class RunBook {
               let targets = try? await Self.decodeOffMain(PlacementTargets.self, from: res.data)
         else { return nil }
         return targets
+    }
+
+    func fetchPlacementRepos() async -> [PlacementRepoInfo] {
+        guard let res = try? await transport.get("/api/v1/placement/repos", longPoll: false),
+              (200 ..< 300).contains(res.status),
+              let list = try? await Self.decodeOffMain(PlacementReposResponse.self, from: res.data)
+        else { return [] }
+        return list.repos
+    }
+
+    func fetchPlacementRefs(repo: String) async -> PlacementRepoRefs? {
+        let path = "/api/v1/placement/refs?repo=\(Self.queryEncode(repo))"
+        guard let res = try? await transport.get(path, longPoll: false),
+              (200 ..< 300).contains(res.status),
+              let refs = try? await Self.decodeOffMain(PlacementRepoRefs.self, from: res.data)
+        else { return nil }
+        return refs
     }
 
     func previewPlacement(spec: [String: Any]) async -> Result<Explanation, FeedSyncError> {

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 // Docket runs panel, run detail view with read-only M3 placement explanation,
@@ -238,6 +239,7 @@ struct RunDetailView: View {
     @State private var detail: RunDetailResponse?
     @State private var loadError: String?
     @State private var loading = false
+    @State private var busyFileKey: String?
     @State private var asking: RunAction?
 
     init(
@@ -308,7 +310,7 @@ struct RunDetailView: View {
                         }
 
                         if !run.results.isEmpty {
-                            resultsSection(run.results)
+                            resultsSection(run.results, runId: run.run)
                         }
 
                         let producedEffects = store.runBook.effects(for: run.docket).filter { $0.run == run.run }
@@ -386,7 +388,7 @@ struct RunDetailView: View {
     }
 
     @ViewBuilder
-    private func resultsSection(_ results: [ResultView]) -> some View {
+    private func resultsSection(_ results: [ResultView], runId: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Admitted results").sectionLabel()
             VStack(alignment: .leading, spacing: 8) {
@@ -405,15 +407,28 @@ struct RunDetailView: View {
                                 .help(stamp(res.at))
                         }
                         if !res.files.isEmpty {
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 ForEach(res.files) { file in
+                                    let fileKey = "\(runId):\(file.id)"
+                                    let isBusy = busyFileKey == fileKey
                                     HStack(spacing: 8) {
-                                        Text(file.path)
-                                            .font(.system(size: 11.5, design: .monospaced))
-                                            .foregroundStyle(K.text2)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .textSelection(.enabled)
+                                        Button {
+                                            Task { await openResultFile(runId: runId, file: file, key: fileKey) }
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: "doc.text")
+                                                    .font(.system(size: 11))
+                                                    .foregroundStyle(K.accent)
+                                                Text(file.path)
+                                                    .font(.system(size: 11.5, design: .monospaced))
+                                                    .foregroundStyle(K.link)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(isBusy)
+                                        .help("Open \(file.path)")
                                         Spacer(minLength: 6)
                                         Text(file.formattedBytes)
                                             .font(.system(size: 11).monospacedDigit())
@@ -422,6 +437,18 @@ struct RunDetailView: View {
                                             .font(.system(size: 10.5, design: .monospaced))
                                             .foregroundStyle(.tertiary)
                                             .help(file.digest)
+                                        if isBusy {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Button("Open") {
+                                                Task { await openResultFile(runId: runId, file: file, key: fileKey) }
+                                            }
+                                            .controlSize(.mini)
+                                            Button("Save…") {
+                                                Task { await saveResultFile(runId: runId, file: file, key: fileKey) }
+                                            }
+                                            .controlSize(.mini)
+                                        }
                                     }
                                 }
                             }
@@ -434,6 +461,55 @@ struct RunDetailView: View {
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(K.line))
                 }
             }
+        }
+    }
+
+    private static func resultFilePath(runId: String, digest: String, download: Bool) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        let encRun = runId.addingPercentEncoding(withAllowedCharacters: allowed) ?? runId
+        let encDigest = digest.addingPercentEncoding(withAllowedCharacters: allowed) ?? digest
+        return "/api/v1/runs/\(encRun)/results/\(encDigest)" + (download ? "?download=1" : "")
+    }
+
+    private static func safeFileName(for path: String) -> String {
+        let base = (path as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.isEmpty || base == "." || base == ".." { return "result.txt" }
+        return base.replacingOccurrences(of: "/", with: "_")
+    }
+
+    private func openResultFile(runId: String, file: FileRef, key: String) async {
+        guard busyFileKey == nil else { return }
+        busyFileKey = key
+        defer { busyFileKey = nil }
+        do {
+            let bytes = try await store.hub.data(Self.resultFilePath(runId: runId, digest: file.digest, download: false))
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("wheelhouse-results", isDirectory: true)
+                .appendingPathComponent(String(file.digest.filter(\.isHexDigit).prefix(16)), isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent(Self.safeFileName(for: file.path))
+            try bytes.write(to: dest, options: .atomic)
+            NSWorkspace.shared.open(dest)
+        } catch {
+            store.toast("Could not open \(file.path): \(Store.words(error))", error: true)
+        }
+    }
+
+    private func saveResultFile(runId: String, file: FileRef, key: String) async {
+        guard busyFileKey == nil else { return }
+        let name = Self.safeFileName(for: file.path)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = name
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        busyFileKey = key
+        defer { busyFileKey = nil }
+        do {
+            let bytes = try await store.hub.data(Self.resultFilePath(runId: runId, digest: file.digest, download: true))
+            try bytes.write(to: dest, options: .atomic)
+            store.toast("Saved \(name)")
+        } catch {
+            store.toast("Could not save \(name): \(Store.words(error))", error: true)
         }
     }
 
@@ -489,7 +565,11 @@ struct RunDetailView: View {
                     ForEach(run.attempts) { attempt in
                         AttemptDetailCard(
                             attempt: attempt,
-                            isCurrent: attempt.attempt.n == run.current && run.status != .ended
+                            isCurrent: attempt.attempt.n == run.current && run.status != .ended,
+                            onPeek: { binding in
+                                onClose?()
+                                nav.peek(run.docket, block: binding)
+                            }
                         )
                     }
                 }
@@ -716,6 +796,7 @@ private struct CandidateRow: View {
 private struct AttemptDetailCard: View {
     let attempt: AttemptState
     let isCurrent: Bool
+    var onPeek: ((String) -> Void)? = nil
 
     private var phaseColor: Color {
         switch attempt.phase {
@@ -725,6 +806,14 @@ private struct AttemptDetailCard: View {
         case .ended, .suspended: K.muted
         default: K.progress
         }
+    }
+
+    private var liveBindingId: String? {
+        guard let b = attempt.binding,
+              b.state == .live,
+              attempt.phase == .running || attempt.phase == .waiting
+        else { return nil }
+        return b.binding
     }
 
     var body: some View {
@@ -743,6 +832,10 @@ private struct AttemptDetailCard: View {
                     Chip(text: "current", color: K.accent)
                 }
                 Spacer(minLength: 0)
+                if let binding = liveBindingId, let onPeek {
+                    Button("View pane") { onPeek(binding) }
+                        .controlSize(.small)
+                }
             }
 
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {

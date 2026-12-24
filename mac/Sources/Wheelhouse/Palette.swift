@@ -190,6 +190,7 @@ struct PaletteOverlay: View {
             Command(id: "settings", group: "Settings", label: "Standing orders and gates", symbol: "list.bullet.clipboard", hint: "⌘,", keywords: "settings preferences gates ask auto pause post") { openSettingsTab("orders") },
             Command(id: "settings-agents", group: "Settings", label: "Runtimes & Agents: Rex, Herdr, builder, checker", symbol: "person.2", keywords: "settings runtime rex herdr claude codex agy antigravity fix rounds pre-review") { openSettingsTab("agents") },
             Command(id: "settings-workers", group: "Settings", label: "Workers: enrolled Macs, drain, undrain, revoke", symbol: "server.rack", keywords: "settings workers fleet drain undrain revoke slots pools link grant invite rotate") { openSettingsTab("workers") },
+            Command(id: "settings-providers", group: "Settings", label: "Providers: elastic sandbox providers, grants, invites", symbol: "shippingbox", keywords: "settings providers sandbox elastic pools drain undrain revoke grant invite") { openSettingsTab("providers") },
             Command(id: "settings-pools", group: "Settings", label: "Pools: host pools and provider offers", symbol: "square.grid.2x2", keywords: "settings pools host provider members offers") { openSettingsTab("pools") },
             Command(id: "settings-repos", group: "Settings", label: "Repos: notes, checks, review guide", symbol: "folder", keywords: "settings checks base branch plan notes rules") { openSettingsTab("repos") },
             Command(id: "settings-guides", group: "Settings", label: "Guides and briefs", symbol: "text.book.closed", keywords: "settings guide brief prompt markdown pr style plan format") { openSettingsTab("guides") },
@@ -455,21 +456,19 @@ struct NewDocketSheet: View {
         guard placement.problem == nil, !busy else { return }
         submitError = nil
         busy = true
-        if placement.workspace == .folder {
-            let dir = placement.cwd.trimmingCharacters(in: .whitespaces)
-            Task {
-                if let id = await store.startAgent(app: app, cwd: dir, prompt: note, title: title.isEmpty ? nil : title, host: placement.host) { done(id) } else { busy = false }
-            }
-        } else {
-            guard let spec = placement.buildRawRunSpec(docket: nil, app: app, prompt: note, title: title) else {
-                busy = false
-                return
-            }
+        let dir = placement.cwd.trimmingCharacters(in: .whitespaces)
+        // Route managed local/Rex/enrolled-worker folder starts AND Git starts to POST /api/v1/runs
+        // so priority, requires, request_id, and Owner worker pinning are preserved; fall back to
+        // legacy /api/agents/start only for Herdr hosts (where buildRawRunSpec returns nil).
+        if let spec = placement.buildRawRunSpec(docket: nil, app: app, prompt: note, title: title) {
             let reqId = requestIds.id(for: "\(placement.previewKey(docket: nil, app: app))|\(note)|\(title)")
             Task {
                 let res = await store.runBook.submitRun(spec: spec, requestId: reqId)
                 switch res {
                 case let .success(run):
+                    if placement.workspace == .folder, !dir.isEmpty {
+                        Where.remember(host: placement.host, folder: dir)
+                    }
                     store.toast("Queued \(run.alias)")
                     done(run.docket)
                 case let .failure(err):
@@ -480,6 +479,10 @@ struct NewDocketSheet: View {
                     }
                     busy = false
                 }
+            }
+        } else {
+            Task {
+                if let id = await store.startAgent(app: app, cwd: dir, prompt: note, title: title.isEmpty ? nil : title, host: placement.host) { done(id) } else { busy = false }
             }
         }
     }
@@ -585,28 +588,20 @@ struct StartAgentSheet: View {
         submitError = nil
         busy = true
         let trimmedPrompt = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        if placement.workspace == .folder {
-            let dir = placement.cwd.trimmingCharacters(in: .whitespaces)
-            Task {
-                if await store.startAgent(app: app, cwd: dir, prompt: trimmedPrompt, title: nil, docket: id, host: placement.host) != nil {
-                    store.reload()
-                    // The composer's /task that asked for it is done with.
-                    if prompt != nil { NotificationCenter.default.post(name: .taskStarted, object: id) }
-                    dismiss()
-                } else {
-                    busy = false
-                }
-            }
-        } else {
-            guard let spec = placement.buildRawRunSpec(docket: id, app: app, prompt: trimmedPrompt, title: nil) else {
-                busy = false
-                return
-            }
+        let dir = placement.cwd.trimmingCharacters(in: .whitespaces)
+        let d = store.docket(id)
+        let isSharedTeam = d?.sharedFrom != nil || !(d?.owners.isEmpty ?? true)
+        // Route non-shared local/Rex/enrolled-worker folder starts AND Git starts to POST /api/v1/runs;
+        // fall back to legacy /api/agents/start only for Herdr hosts or shared Team dockets.
+        if !isSharedTeam, let spec = placement.buildRawRunSpec(docket: id, app: app, prompt: trimmedPrompt, title: nil) {
             let reqId = requestIds.id(for: "\(placement.previewKey(docket: id, app: app))|\(trimmedPrompt)")
             Task {
                 let res = await store.runBook.submitRun(spec: spec, requestId: reqId)
                 switch res {
                 case let .success(run):
+                    if placement.workspace == .folder, !dir.isEmpty {
+                        Where.remember(host: placement.host, folder: dir)
+                    }
                     store.reload()
                     store.toast("Queued \(run.alias) on \(id)")
                     if prompt != nil { NotificationCenter.default.post(name: .taskStarted, object: id) }
@@ -617,6 +612,17 @@ struct StartAgentSheet: View {
                     } else {
                         submitError = "Could not start the run."
                     }
+                    busy = false
+                }
+            }
+        } else {
+            Task {
+                if await store.startAgent(app: app, cwd: dir, prompt: trimmedPrompt, title: nil, docket: id, host: placement.host) != nil {
+                    store.reload()
+                    // The composer's /task that asked for it is done with.
+                    if prompt != nil { NotificationCenter.default.post(name: .taskStarted, object: id) }
+                    dismiss()
+                } else {
                     busy = false
                 }
             }

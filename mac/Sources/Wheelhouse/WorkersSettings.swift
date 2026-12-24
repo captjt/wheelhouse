@@ -18,6 +18,7 @@ struct WorkersSettings: View {
     @State private var inspectingRun: RunInspectTarget?
     @State private var inviting = false
     @State private var shownInvite: (label: String, response: WorkerInviteResponse)?
+    @State private var elsewhere: [ElsewhereRun] = []
 
     var body: some View {
         let workers = store.runBook.orderedWorkers
@@ -104,6 +105,47 @@ struct WorkersSettings: View {
                     }
                 }
             }
+
+            if !elsewhere.isEmpty {
+                Section {
+                    ForEach(elsewhere) { item in
+                        HStack(spacing: 8) {
+                            Text(item.shortId)
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .foregroundStyle(K.text)
+                            Chip(text: item.state, color: item.state == "running" ? K.working : K.progress)
+                            Text(item.onLabel)
+                                .font(.system(size: 12))
+                                .foregroundStyle(K.text2)
+                            if let pane = item.paneLabel {
+                                Text(pane)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(K.muted)
+                            }
+                            Spacer(minLength: 4)
+                            if let since = item.since {
+                                Text(ago(since))
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(K.muted)
+                                    .help(stamp(since))
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    HStack {
+                        Text("Elsewhere on this Mac")
+                        Spacer()
+                        Text("\(elsewhere.count)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(K.muted)
+                    }
+                } footer: {
+                    Text("Runs placed on this Mac by another control plane, read from its worker journal.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped)
         .frame(width: 680, height: 580)
@@ -124,6 +166,12 @@ struct WorkersSettings: View {
             while !Task.isCancelled {
                 await store.runBook.refreshWorkers()
                 try? await Task.sleep(for: .seconds(10))
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                elsewhere = await store.runBook.fetchElsewhereRuns()
+                try? await Task.sleep(for: .seconds(30))
             }
         }
         .sheet(item: $inspectingRun) { target in
@@ -456,6 +504,10 @@ private struct WorkerCard: View {
                 }
                 .padding(.leading, 20)
                 .padding(.top, 2)
+                .task(id: "\(worker.worker):\(isExpanded)") {
+                    guard isExpanded else { return }
+                    _ = await store.runBook.fetchWorkerDetail(worker.worker)
+                }
             }
         }
         .padding(.vertical, 4)
@@ -557,13 +609,20 @@ private struct WorkerCard: View {
                     .foregroundStyle(K.muted)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
+                    let liveByAlias = Dictionary((worker.live ?? []).map { ($0.alias, $0) }, uniquingKeysWith: { a, _ in a })
                     ForEach(worker.attempts) { a in
+                        let liveBlock = liveByAlias[a.alias]?.binding?.block
                         Button { onOpenRun(a.attempt.run) } label: {
                             HStack(spacing: 8) {
                                 Text(a.alias)
                                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                                     .foregroundStyle(K.link)
                                 Chip(text: a.phase.rawValue.replacingOccurrences(of: "_", with: " "), color: phaseColor(a.phase))
+                                if let liveBlock, !liveBlock.isEmpty {
+                                    Text(liveBlock)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(K.muted)
+                                }
                                 if a.held {
                                     Chip(text: "held", color: K.blocked)
                                 }

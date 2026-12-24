@@ -427,9 +427,8 @@ enum SettingsLive {
 
     // ---- registry-driven renderer helpers ----
 
-    /// All 22 schema `Kind`s rendered by `RegistryEntryRow`. Fleet v2's
-    /// `accounts`, `aging` and `admission` show
-    /// read-only until their editors land; `wh settings` edits them.
+    /// All 22 schema `Kind`s rendered interactively by `RegistryEntryRow`,
+    /// including Fleet v2's structured `accounts`, `aging`, and `admission` editors.
     static let supportedSchemaKinds: Set<String> = [
         "bool", "int", "float", "choice", "text", "list",
         "agent", "agent_cfg", "path", "duration",
@@ -588,6 +587,240 @@ enum SettingsLive {
             return nil
         }
         return reason
+    }
+
+    // ---- Conditional handled-keys & Hub split helpers ----
+
+    static func handledReviewKeys(reviewExists: Bool) -> Set<String> {
+        guard reviewExists else { return [] }
+        return ["review.enabled", "review.paused", "review.post_override", "review.post", "review.max_rounds"]
+    }
+
+    static func handledBuildKeys(buildExists: Bool) -> Set<String> {
+        guard buildExists else { return [] }
+        return [
+            "build.paused", "build.gates",
+            "build.prereview.loops", "build.fix_loops", "build.max_tasks",
+            "build.pr.draft", "build.update",
+        ]
+    }
+
+    static func handledAgentKeys(buildExists: Bool, reviewExists: Bool) -> Set<String> {
+        var keys: Set<String> = ["runtime"]
+        if buildExists {
+            keys.formUnion(["build.builder", "build.checker", "build.prereview.reviewers"])
+        }
+        if reviewExists {
+            keys.formUnion(["review.reviewers", "review.checker"])
+        }
+        return keys
+    }
+
+    /// Separate `Hub` section entries into editable settings (e.g. `fleet.*`) and read-only startup env vars.
+    static func splitHubEntries(_ entries: [JSON]) -> (editable: [JSON], readOnly: [JSON]) {
+        var editable: [JSON] = []
+        var readOnly: [JSON] = []
+        for entry in entries {
+            if entry["access"].str == "edit" {
+                editable.append(entry)
+            } else {
+                readOnly.append(entry)
+            }
+        }
+        return (editable, readOnly)
+    }
+
+    // ---- Fleet v2 structured execution editors (`accounts`, `aging`, `admission`) ----
+
+    static let execAgentApps: [(key: String, label: String)] = [
+        ("claude-code", "Claude Code"),
+        ("codex", "Codex"),
+        ("agy", "Antigravity"),
+        ("pi", "Pi"),
+    ]
+
+    private static let execAgentAppSet: Set<String> = Set(execAgentApps.map(\.key))
+
+    struct ExecAccountRow: Equatable, Hashable, Identifiable, Sendable {
+        let name: String
+        let apps: [String]
+        let workers: [String]
+        let max: Int
+
+        var id: String { name }
+
+        var jsonValue: [String: Any] {
+            ["name": name, "apps": apps, "workers": workers, "max": max]
+        }
+    }
+
+    struct ExecAccountDraft: Equatable, Sendable {
+        var name: String = ""
+        var apps: Set<String> = ["claude-code"]
+        var workersText: String = "*"
+        var maxText: String = "4"
+
+        static func from(_ row: ExecAccountRow?) -> ExecAccountDraft {
+            guard let row else { return ExecAccountDraft() }
+            return ExecAccountDraft(
+                name: row.name,
+                apps: Set(row.apps),
+                workersText: row.workers.joined(separator: ", "),
+                maxText: String(row.max)
+            )
+        }
+    }
+
+    /// Account slug rule matching Rust `registry::name_ok`: `^[a-z0-9][a-z0-9-]{0,31}$`.
+    static func accountNameOk(_ name: String) -> Bool {
+        let s = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, s.count <= 32, let first = s.unicodeScalars.first else { return false }
+        let firstOk = (first.value >= 97 && first.value <= 122) || (first.value >= 48 && first.value <= 57)
+        guard firstOk else { return false }
+        return s.unicodeScalars.allSatisfy {
+            ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57) || $0 == "-"
+        }
+    }
+
+    static func parseAccountRows(_ value: JSON) -> [ExecAccountRow] {
+        value.array.compactMap { item in
+            guard let name = item["name"].str, !name.isEmpty else { return nil }
+            let apps = item["apps"].strings.filter { execAgentAppSet.contains($0) }
+            let workers = item["workers"].strings.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            let maxVal = max(1, item["max"].int ?? 1)
+            return ExecAccountRow(name: name, apps: apps, workers: workers, max: maxVal)
+        }
+    }
+
+    static func validateAccountDraft(
+        _ draft: ExecAccountDraft,
+        existingNames: [String],
+        editingName: String? = nil
+    ) -> (value: ExecAccountRow?, error: String?) {
+        let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard accountNameOk(name) else {
+            return (nil, "Account name must be 1–32 lowercase letters, digits, or dashes.")
+        }
+        if name != editingName, existingNames.contains(name) {
+            return (nil, "An account named \"\(name)\" already exists.")
+        }
+        let orderedApps = execAgentApps.map(\.key).filter { draft.apps.contains($0) }
+        guard !orderedApps.isEmpty else {
+            return (nil, "Pick at least one agent app for this account.")
+        }
+        var workers: [String] = []
+        for raw in draft.workersText.split(whereSeparator: { $0 == "," || $0.isWhitespace }) {
+            let t = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty, !workers.contains(t) { workers.append(t) }
+        }
+        guard !workers.isEmpty else {
+            return (nil, "Enter * for all workers, or one or more worker labels.")
+        }
+        let maxStr = draft.maxText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !maxStr.isEmpty, maxStr.allSatisfy(\.isNumber), let maxVal = Int(maxStr), maxVal >= 1 else {
+            return (nil, "Max concurrent agents must be a whole number of at least 1.")
+        }
+        return (ExecAccountRow(name: name, apps: orderedApps, workers: workers, max: maxVal), nil)
+    }
+
+    /// Parse a duration string (`90s`, `10m`, `2h`, `7d`) or whole seconds, matching Rust `duration_secs`.
+    static func parseDurationSeconds(_ raw: String) -> Int? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if s.allSatisfy(\.isNumber) {
+            guard let n = Int(s), n > 0 else { return nil }
+            return n
+        }
+        guard let unit = s.last, let numPart = Int(s.dropLast()), numPart > 0, s.dropLast().allSatisfy(\.isNumber) else {
+            return nil
+        }
+        let mult: Int
+        switch unit {
+        case "s": mult = 1
+        case "m": mult = 60
+        case "h": mult = 3600
+        case "d": mult = 86_400
+        default: return nil
+        }
+        let (prod, overflow) = numPart.multipliedReportingOverflow(by: mult)
+        return overflow ? nil : prod
+    }
+
+    static func formatDurationToken(_ v: JSON, fallback: String) -> String {
+        if let s = v.str?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            return s
+        }
+        if let n = v.int, n > 0 {
+            if n % 86_400 == 0 { return "\(n / 86_400)d" }
+            if n % 3600 == 0 { return "\(n / 3600)h" }
+            if n % 60 == 0 { return "\(n / 60)m" }
+            return "\(n)s"
+        }
+        return fallback
+    }
+
+    struct ExecAgingDraft: Equatable, Sendable {
+        var normal: String
+        var background: String
+
+        static func from(value: JSON, fallback: JSON) -> ExecAgingDraft {
+            ExecAgingDraft(
+                normal: SettingsLive.formatDurationToken(value["normal"], fallback: SettingsLive.formatDurationToken(fallback["normal"], fallback: "10m")),
+                background: SettingsLive.formatDurationToken(value["background"], fallback: SettingsLive.formatDurationToken(fallback["background"], fallback: "30m"))
+            )
+        }
+    }
+
+    static func validateAgingDraft(_ draft: ExecAgingDraft) -> (value: [String: String]?, error: String?) {
+        let normRaw = draft.normal.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bgRaw = draft.background.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard parseDurationSeconds(normRaw) != nil else {
+            return (nil, "Normal aging \"\(normRaw)\" must be a positive duration such as 10m or 2h.")
+        }
+        guard parseDurationSeconds(bgRaw) != nil else {
+            return (nil, "Background aging \"\(bgRaw)\" must be a positive duration such as 30m or 2h.")
+        }
+        let normalize: (String) -> String = { $0.allSatisfy(\.isNumber) ? "\($0)s" : $0 }
+        return (["normal": normalize(normRaw), "background": normalize(bgRaw)], nil)
+    }
+
+    struct ExecAdmissionDraft: Equatable, Sendable {
+        var submitPerS: String
+        var submitBurst: String
+        var queuedMax: String
+        var queuedPerProject: String
+
+        static func from(value: JSON, fallback: JSON) -> ExecAdmissionDraft {
+            func pick(_ k: String) -> String {
+                if let n = value[k].int { return String(n) }
+                if let n = fallback[k].int { return String(n) }
+                return "0"
+            }
+            return ExecAdmissionDraft(
+                submitPerS: pick("submit_per_s"),
+                submitBurst: pick("submit_burst"),
+                queuedMax: pick("queued_max"),
+                queuedPerProject: pick("queued_per_project")
+            )
+        }
+    }
+
+    static func validateAdmissionDraft(_ draft: ExecAdmissionDraft) -> (value: [String: Int]?, error: String?) {
+        let fields: [(key: String, label: String, raw: String)] = [
+            ("submit_per_s", "Submits / sec", draft.submitPerS),
+            ("submit_burst", "Submit burst", draft.submitBurst),
+            ("queued_max", "Max queued (total)", draft.queuedMax),
+            ("queued_per_project", "Max queued / project", draft.queuedPerProject),
+        ]
+        var out: [String: Int] = [:]
+        for f in fields {
+            let trimmed = f.raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.allSatisfy(\.isNumber), let n = Int(trimmed), n >= 0 else {
+                return (nil, "\(f.label) must be a whole number (0 turns the limit off).")
+            }
+            out[f.key] = n
+        }
+        return (out, nil)
     }
 }
 
