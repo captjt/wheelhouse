@@ -144,6 +144,9 @@ pub struct View {
     /// `working` from a prompt to its turn's end, then `idle`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// When `state` last transitioned to its current value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_since: Option<String>,
     /// The last turn's summary, and when it ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_turn: Option<String>,
@@ -343,6 +346,16 @@ impl Bindings {
         });
     }
 
+    /// Test helper: override `state_since` on an existing view to simulate age.
+    #[cfg(test)]
+    pub fn set_state_since(&self, b: BindingId, at: Option<String>) {
+        self.with(|m| {
+            if let Some(v) = m.get_mut(&b) {
+                v.state_since = at;
+            }
+        });
+    }
+
     /// Clear waiting prompts and live subagent caches for every binding held by
     /// `worker` (e.g. on revoke), returning the dockets whose live view changed.
     pub fn clear_worker(&self, worker: WorkerId) -> Vec<String> {
@@ -354,6 +367,7 @@ impl Bindings {
                     let cleared_subs = v.subagents.take().is_some();
                     if cleared_prompt && v.state.as_deref() == Some("blocked") {
                         v.state = None;
+                        v.state_since = None;
                     }
                     if (cleared_prompt || cleared_subs) && !dockets.contains(&v.docket) {
                         dockets.push(v.docket.clone());
@@ -395,6 +409,7 @@ impl Bindings {
         }
         let subagents_feature = cs::principal_features(c, &cs::worker_principal(worker)).is_ok_and(|f| f.contains("subagents.v1"));
         let complete = !inv.runtimes.is_empty() && inv.runtimes.iter().all(|rt| matches!(rt.coverage, Coverage::Complete));
+        let now = crate::time::now_ms();
         self.with(|m| {
             let init_view = |a: &Agent| View {
                 docket: a.docket.clone(),
@@ -424,6 +439,9 @@ impl Bindings {
                     v.state = Some(st);
                 } else if v.state.as_deref() == Some("blocked") && v.prompt.is_none() {
                     v.state = None;
+                }
+                if v.state != old_state {
+                    v.state_since = v.state.as_ref().map(|_| now.clone());
                 }
                 let was_blocked = old_state.as_deref() == Some("blocked");
                 let now_blocked = v.state.as_deref() == Some("blocked");
@@ -467,6 +485,7 @@ impl Bindings {
                         if had_prompt || had_subs || was_blocked {
                             if was_blocked {
                                 v.state = None;
+                                v.state_since = None;
                             }
                             if !out.state_dockets.contains(&v.docket) {
                                 out.state_dockets.push(v.docket.clone());
@@ -553,7 +572,10 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             if agent.session.is_some() {
                 // The same session again, or another one (`/clear`, a
                 // resume): the latter ends the attempt through its worker.
-                live.update(&agent, |v| v.state = None);
+                live.update(&agent, |v| {
+                    v.state = None;
+                    v.state_since = None;
+                });
                 return Ok(None);
             }
             let source = p["source"].as_str().unwrap_or("startup");
@@ -561,6 +583,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             live.update(&agent, |v| {
                 v.session = Some(sess.to_string());
                 v.state = None;
+                v.state_since = None;
             });
             Ok(Some(id))
         }
@@ -580,6 +603,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             }
             let started = live.update(&agent, |v| {
                 v.state = Some("working".into());
+                v.state_since = v.hook_at.clone();
                 if session.is_some() {
                     v.session = agent.session.clone();
                 }
@@ -625,6 +649,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             let at = crate::time::now_ms();
             live.update(&agent, |v| {
                 v.state = Some("idle".into());
+                v.state_since = Some(at.clone());
                 v.turn_at = Some(at.clone());
                 if summary.is_some() {
                     v.last_turn = summary.clone();

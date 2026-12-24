@@ -61,19 +61,49 @@ pub fn of(st: &DocketState, entries: &[(i64, Entry)]) -> Vec<Value> {
     out
 }
 
+/// Whether a record entry is a check run (either hub-witnessed `check` or
+/// worker-reported `observed` `check-report`).
+fn is_check_entry(e: &Entry) -> bool {
+    e.kind == "check" || (e.kind == "observed" && e.data["what"] == "check-report")
+}
+
 /// The docket page's Verify: its checks, its verdicts, and what its done
 /// rests on.
 pub fn view(core: &Core, st: &DocketState, entries: &[(i64, Entry)]) -> Value {
+    let task = crate::build::get(core, &st.id).ok().flatten();
+    let (repo, specs) = match &task {
+        Some(t) => (Some(t.repo.clone()), core.build.specs(&t.repo).unwrap_or_default()),
+        None => st.home_cwd().and_then(|c| core.build.repo_of(&crate::paths::expand(c))).map(|(r, s)| (Some(r), s)).unwrap_or_default(),
+    };
     let checks: Vec<Value> = {
         let mut last: std::collections::BTreeMap<String, Value> = Default::default();
-        for (seq, e) in entries.iter().filter(|(_, e)| e.kind == "check") {
+        for (seq, e) in entries.iter().filter(|(_, e)| is_check_entry(e)) {
             let mut d = e.data.clone();
+            let mark = crate::record::mark(e);
             d["seq"] = json!(seq);
             d["at"] = json!(e.at);
             // Witnessed, or said: a remote run's worker reported it.
-            d["mark"] = json!(crate::record::mark(e));
-            if let Some(n) = d["name"].as_str() {
-                last.insert(n.to_string(), d);
+            d["mark"] = json!(mark);
+            if d["output_missing"] == true {
+                d["output"] = Value::Null;
+            }
+            let Some(name) = d["name"].as_str().map(str::to_string) else { continue };
+            let spec = specs.iter().find(|s| s.name == name);
+            if d.get("command").is_none_or(Value::is_null)
+                && let Some(spec) = spec
+            {
+                d["command"] = json!(spec.run);
+            }
+            if d.get("required").is_none_or(Value::is_null) {
+                d["required"] = json!(spec.is_none_or(|s| s.required));
+            }
+            // Don't let a worker-reported (`said`) check overwrite a hub-witnessed
+            // check for the exact same commit and cleanliness state.
+            let keep_witnessed = last.get(&name).is_some_and(|prev| {
+                prev["mark"] == "witnessed" && mark == "said" && prev["head"] == d["head"] && prev["dirty"].as_bool().unwrap_or(false) == d["dirty"].as_bool().unwrap_or(false)
+            });
+            if !keep_witnessed {
+                last.insert(name, d);
             }
         }
         last.into_values().collect()
@@ -89,11 +119,6 @@ pub fn view(core: &Core, st: &DocketState, entries: &[(i64, Entry)]) -> Value {
             })
         })
         .collect();
-    let task = crate::build::get(core, &st.id).ok().flatten();
-    let (repo, specs) = match &task {
-        Some(t) => (Some(t.repo.clone()), core.build.specs(&t.repo).unwrap_or_default()),
-        None => st.home_cwd().and_then(|c| core.build.repo_of(&crate::paths::expand(c))).map(|(r, s)| (Some(r), s)).unwrap_or_default(),
-    };
     json!({
         "needs": needs(st),
         "evidence": of(st, entries),
@@ -107,10 +132,59 @@ pub fn view(core: &Core, st: &DocketState, entries: &[(i64, Entry)]) -> Value {
     })
 }
 
+/// Active Fleet v2 remote bindings grouped by docket: whether any non-ended
+/// remote binding is live on an active/draining worker, plus the oldest
+/// `working` start timestamp (`(worker_label, since)`) seen in `core.live`.
+struct RemoteActivity {
+    /// Dockets with at least one active remote binding.
+    active: std::collections::HashSet<String>,
+    /// Longest-working remote binding per docket: `(worker_label, working_since)`.
+    working: std::collections::HashMap<String, (String, String)>,
+}
+
+fn remote_activity(core: &Core) -> RemoteActivity {
+    let mut out = RemoteActivity { active: Default::default(), working: Default::default() };
+    let c = core.store.conn();
+    let Ok(mut st) = c.prepare(
+        "SELECT b.binding_id, r.docket, a.phase, w.label
+         FROM exec_bindings b
+         JOIN exec_runs r ON r.run_id = b.run_id
+         JOIN exec_attempts a ON a.run_id = b.run_id AND a.n = b.n
+         JOIN exec_workers w ON w.worker_id = b.worker_id
+         WHERE r.current_n = b.n
+           AND b.state <> 'released'
+           AND a.kind = 'remote'
+           AND a.phase <> 'ended'
+           AND w.state IN ('active', 'draining')",
+    ) else {
+        return out;
+    };
+    let rows: Vec<(String, String, String, String)> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok().map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default();
+    for (bid_hex, docket, phase, worker_label) in rows {
+        out.active.insert(docket.clone());
+        if !matches!(phase.as_str(), "running" | "waiting") {
+            continue;
+        }
+        let Ok(bid) = crate::execution::ids::BindingId::parse(&bid_hex) else { continue };
+        let Some(view) = core.live.get(bid) else { continue };
+        if view.state.as_deref() != Some("working") {
+            continue;
+        }
+        let Some(since) = view.state_since.as_deref().or(view.hook_at.as_deref()) else { continue };
+        let replace = out.working.get(&docket).is_none_or(|(_, cur)| since < cur.as_str());
+        if replace {
+            out.working.insert(docket, (worker_label, since.to_string()));
+        }
+    }
+    out
+}
+
 /// What needs your attention beyond your asks, worst first.
 pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Value> {
     let now = time::OffsetDateTime::now_utc();
     let age = |at: &str| crate::time::parse(at).map(|t| (now - t).whole_seconds()).unwrap_or(0);
+    let remote = remote_activity(core);
     let mut out: Vec<(u8, Value)> = Vec::new();
     for st in states {
         let mut push = |rank: u8, kind: &str, text: String| out.push((rank, json!({ "docket": st.id, "title": st.title, "kind": kind, "text": text, "at": st.updated_at })));
@@ -127,13 +201,28 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
                 push(1, "failing", format!("Failing: {}", failing.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")));
             }
             let live = crate::agents::lead(core, st).and_then(|b| crate::agents::live(core, &b));
+            let has_remote = remote.active.contains(&st.id);
+            let mut long_emitted = false;
             if let Some(l) = &live
                 && l.state == "working"
                 && l.since.as_deref().is_some_and(|s| age(s) > 3600)
             {
                 push(3, "long", format!("Working for {}h without finishing a turn", age(l.since.as_deref().unwrap_or("")) / 3600));
+                long_emitted = true;
             }
-            if live.is_none() && st.hold.is_none() && age(&st.updated_at) > 7 * 86400 {
+            if !long_emitted
+                && let Some((worker_label, since)) = remote.working.get(&st.id)
+                && age(since) > 3600
+            {
+                let hrs = age(since) / 3600;
+                let text = if worker_label.is_empty() {
+                    format!("Working for {hrs}h without finishing a turn")
+                } else {
+                    format!("Working on {worker_label} for {hrs}h without finishing a turn")
+                };
+                push(3, "long", text);
+            }
+            if live.is_none() && !has_remote && st.hold.is_none() && age(&st.updated_at) > 7 * 86400 {
                 push(4, "quiet", format!("Nothing for {} days, and no agent on it", age(&st.updated_at) / 86400));
             }
         }
@@ -1334,5 +1423,228 @@ mod tests {
         let rows = effect_attention_rows(core.store.conn(), &states).unwrap();
         let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(ids, ["a0000000000000000000000000000001", "a0000000000000000000000000000004"], "outer query must skip closed-docket failed/invalidated rows, got: {ids:?}");
+    }
+
+    #[test]
+    fn verify_view_includes_remote_check_reports_with_mark_and_ordering() {
+        let core = crate::hub::test_core();
+        let st = DocketState { id: "S-1".into(), status: "open".into(), ..Default::default() };
+        let head1 = "1111111111111111111111111111111111111111";
+        let head2 = "2222222222222222222222222222222222222222";
+        let out_digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        let report_1 = e(
+            "observed",
+            json!({
+                "what": "check-report",
+                "name": "test",
+                "head": head1,
+                "dirty": false,
+                "ok": true,
+                "exit": 0,
+                "ms": 420,
+                "output": out_digest,
+                "reported_by": { "worker": "11".repeat(16), "label": "mbp" },
+            }),
+        );
+        let missing_out_report = e(
+            "observed",
+            json!({
+                "what": "check-report",
+                "name": "lint",
+                "head": head1,
+                "dirty": false,
+                "ok": false,
+                "exit": 1,
+                "ms": 150,
+                "output": out_digest,
+                "output_missing": true,
+                "reported_by": { "worker": "11".repeat(16), "label": "mbp" },
+            }),
+        );
+        let witnessed_1 = e(
+            "check",
+            json!({
+                "name": "test",
+                "command": "cargo test",
+                "required": true,
+                "head": head1,
+                "dirty": false,
+                "ok": true,
+                "exit": 0,
+                "ms": 500,
+                "output": out_digest,
+            }),
+        );
+        let report_1_late = e(
+            "observed",
+            json!({
+                "what": "check-report",
+                "name": "test",
+                "head": head1,
+                "dirty": false,
+                "ok": true,
+                "exit": 0,
+                "ms": 430,
+                "output": out_digest,
+                "reported_by": { "worker": "11".repeat(16), "label": "mbp" },
+            }),
+        );
+        let report_2 = e(
+            "observed",
+            json!({
+                "what": "check-report",
+                "name": "test",
+                "head": head2,
+                "dirty": false,
+                "ok": false,
+                "exit": 101,
+                "ms": 300,
+                "output": out_digest,
+                "reported_by": { "worker": "11".repeat(16), "label": "mbp" },
+            }),
+        );
+
+        // 1. Worker-reported checks appear in `view()["checks"]` with mark="said".
+        let v1 = view(&core, &st, &[(1, report_1.clone()), (2, missing_out_report.clone())]);
+        let checks1 = v1["checks"].as_array().unwrap();
+        assert_eq!(checks1.len(), 2);
+        let lint = checks1.iter().find(|c| c["name"] == "lint").unwrap();
+        assert_eq!(lint["mark"], "said");
+        assert_eq!(lint["ok"], false);
+        assert_eq!(lint["seq"], 2);
+        assert!(lint["output"].is_null(), "output_missing clears dead output digest");
+        let test1 = checks1.iter().find(|c| c["name"] == "test").unwrap();
+        assert_eq!(test1["mark"], "said");
+        assert_eq!(test1["ok"], true);
+        assert_eq!(test1["head"], head1);
+        assert_eq!(test1["required"], true);
+        assert_eq!(test1["seq"], 1);
+
+        // 2. Witnessed check at the same head upgrades `test` to mark="witnessed",
+        //    and a later worker report at the exact same head/cleanliness does NOT downgrade it.
+        let v2 = view(&core, &st, &[(1, report_1.clone()), (3, witnessed_1.clone()), (4, report_1_late)]);
+        let test2 = v2["checks"].as_array().unwrap().iter().find(|c| c["name"] == "test").unwrap();
+        assert_eq!(test2["mark"], "witnessed");
+        assert_eq!(test2["seq"], 3);
+
+        // 3. A newer worker report at a newer commit (`head2`) supersedes the older witnessed check.
+        let v3 = view(&core, &st, &[(1, report_1), (3, witnessed_1), (5, report_2)]);
+        let test3 = v3["checks"].as_array().unwrap().iter().find(|c| c["name"] == "test").unwrap();
+        assert_eq!(test3["mark"], "said");
+        assert_eq!(test3["head"], head2);
+        assert_eq!(test3["ok"], false);
+        assert_eq!(test3["seq"], 5);
+    }
+
+    #[test]
+    fn attention_accounts_for_remote_bindings_for_quiet_and_long() {
+        use crate::control::admit::tests::{core, registered};
+        use crate::execution::wire::{CapacityNow, Coverage, Inventory, PaneSeen, RuntimeInventory};
+
+        let mut c = core();
+        let (acc, me, bind, _act) = registered(&mut c, "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", "block:42");
+        let binding = bind.binding;
+        let docket = acc.docket.clone();
+
+        // Enroll a distinct remote host worker (`laptop`, separate from the embedded worker)
+        // and place the active attempt + binding on it.
+        let worker = crate::execution::ids::WorkerId(crate::control::store::new_id());
+        let now_str = crate::time::now_ms();
+        c.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at)
+                 VALUES (?1, 'host', 'laptop', 'ed25519:remote1', 1, 'active', '{}', ?2, ?2)",
+                rusqlite::params![worker.hex(), now_str],
+            )
+            .unwrap();
+        c.store
+            .conn()
+            .execute(
+                "UPDATE exec_attempts SET phase = 'running', kind = 'remote', worker_id = ?3 WHERE run_id = ?1 AND n = ?2",
+                rusqlite::params![me.run.hex(), me.n, worker.hex()],
+            )
+            .unwrap();
+        c.store.conn().execute("UPDATE exec_bindings SET worker_id = ?2 WHERE binding_id = ?1", rusqlite::params![binding.hex(), worker.hex()]).unwrap();
+
+        // Age the docket's `updated_at` past 7 days to test `quiet`.
+        let now = time::OffsetDateTime::now_utc();
+        let ten_days_ago = crate::time::from_unix_ms((now.unix_timestamp_nanos() / 1_000_000) as i64 - 10 * 86_400 * 1000).unwrap();
+        let two_hours_ago = crate::time::from_unix_ms((now.unix_timestamp_nanos() / 1_000_000) as i64 - 2 * 3600 * 1000).unwrap();
+
+        let make_old_states = |c: &Core| -> Vec<std::sync::Arc<DocketState>> {
+            c.store
+                .states()
+                .unwrap()
+                .into_iter()
+                .map(|s| {
+                    if s.id == docket {
+                        let mut st = (*s).clone();
+                        st.updated_at = ten_days_ago.clone();
+                        std::sync::Arc::new(st)
+                    } else {
+                        s
+                    }
+                })
+                .collect()
+        };
+
+        // 1. Active remote binding suppresses `quiet` even when docket hasn't had a record write in 10 days.
+        let states = make_old_states(&c);
+        let items = attention(&c, &states);
+        assert!(!items.iter().any(|i| i["docket"] == docket && i["kind"] == "quiet"), "active remote binding must suppress quiet: {items:?}");
+        assert!(!items.iter().any(|i| i["docket"] == docket && i["kind"] == "long"), "non-working remote binding must not trigger long");
+
+        // 2. Remote binding enters `working` via inventory; once working >1h, triggers `long`.
+        let inv = Inventory {
+            revision: 1,
+            base: None,
+            runtimes: vec![RuntimeInventory {
+                instance: "rex".into(),
+                boot: "b1".into(),
+                coverage: Coverage::Complete,
+                panes: vec![PaneSeen {
+                    block: "block:42".into(),
+                    session: "wheelhouse".into(),
+                    label: docket.clone(),
+                    binding: Some((binding, 1)),
+                    correlation: None,
+                    state: Some("working".into()),
+                    input: None,
+                    prompt: None,
+                }],
+                unmanaged: 0,
+            }],
+            reservations: Vec::new(),
+            launches: Vec::new(),
+            capacity: CapacityNow { slots_free: 1, slots_total: 2, unmanaged_agents: 0, disk_free_mb: 1000, draining: false },
+        };
+        c.live.apply_inventory(c.store.conn(), worker, &inv).unwrap();
+        // Just started working: not `long` yet.
+        let items = attention(&c, &states);
+        assert!(!items.iter().any(|i| i["docket"] == docket && i["kind"] == "long"));
+
+        // Rewind `state_since` to 2 hours ago; another steady-state `working` poll must preserve it.
+        c.live.set_state_since(binding, Some(two_hours_ago.clone()));
+        c.live.apply_inventory(c.store.conn(), worker, &inv).unwrap();
+        let items = attention(&c, &states);
+        let long_item = items.iter().find(|i| i["docket"] == docket && i["kind"] == "long").expect("stuck remote binding must trigger long");
+        assert!(long_item["text"].as_str().unwrap().contains("laptop"), "long item should name worker label: {long_item}");
+        assert!(long_item["text"].as_str().unwrap().contains("2h"), "long item should report duration: {long_item}");
+
+        // 3. When the remote binding goes `idle`, `long` clears while `quiet` stays suppressed.
+        let mut inv_idle = inv;
+        inv_idle.revision = 2;
+        inv_idle.runtimes[0].panes[0].state = Some("idle".into());
+        c.live.apply_inventory(c.store.conn(), worker, &inv_idle).unwrap();
+        let items = attention(&c, &states);
+        assert!(!items.iter().any(|i| i["docket"] == docket && i["kind"] == "long"), "idle remote binding must clear long");
+        assert!(!items.iter().any(|i| i["docket"] == docket && i["kind"] == "quiet"), "idle active remote binding still suppresses quiet");
+
+        // 4. Once the attempt ends, `quiet` fires as expected for a 10-day-old docket with no agent.
+        c.store.conn().execute("UPDATE exec_attempts SET phase = 'ended' WHERE run_id = ?1 AND n = ?2", rusqlite::params![me.run.hex(), me.n]).unwrap();
+        let items = attention(&c, &states);
+        assert!(items.iter().any(|i| i["docket"] == docket && i["kind"] == "quiet"), "ended remote binding should no longer suppress quiet: {items:?}");
     }
 }
