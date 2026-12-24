@@ -459,7 +459,9 @@ On a phone it's laid out natively: 44 pt touch targets, a solid bottom tab
 bar with 2 to 4 customizable tabs (`More → Customize phone`), Search in
 every header, a single-line Inbox toolbar with filters in one sheet, swipe
 or long-press to act or snooze, and a docket that slides onto its list
-(swipe right to go back). The theme follows your system, or pin Light or
+(swipe right to go back). A long docket's Activity is short rows by day,
+newest first: step between days, go to the top or the start in one tap,
+and narrow it to an agent, a kind, or some words. The theme follows your system, or pin Light or
 Dark at the bottom of the sidebar.
 
 **The record, readable.** Click **Verified** on any docket to read its

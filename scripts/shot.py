@@ -36,6 +36,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -296,6 +297,61 @@ async def settle(page, cap_ms: int, quiet_ms: int = SETTLE_QUIET_MS) -> None:
             raise
 
 
+LONG_DOCKET = Path(__file__).resolve().parent / "screens" / "long-docket.json"
+
+
+def long_docket(page: dict, now_ms: int) -> dict:
+    """A docket's page with the long record of screens/long-docket.json in
+    place of its own: ten days and a dozen agents would take the made-up world
+    as long to play, and would show in every other shot."""
+    plan = json.loads(LONG_DOCKET.read_text(encoding="utf-8"))
+    now = dt.datetime.fromtimestamp(now_ms / 1000).astimezone()
+    iso = lambda t: t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ref = lambda a: {"app": a["app"], "host": "local", "block": f"block:{a['role']}", "rex_session": "storefront", "pane": a["role"], "cwd": "~/code/storefront", "role": a["role"]}
+    by_role = {a["role"]: a for a in plan["agents"]}
+
+    agents = []
+    for a in plan["agents"]:
+        last = now - dt.timedelta(days=a.get("left", 0), minutes=5)
+        one = {**ref(a), "node": "local", "runtime": "rex", "joined_at": iso(last - dt.timedelta(days=1)), "active_at": iso(last), "on": bool(a.get("on"))}
+        if a.get("on"):
+            one["live"] = {"block": one["block"], "runtime": "rex", "app": a["app"], "state": a["state"], "kind": None, "msg": None, "since": iso(last), "record": "", "rex_session": "storefront", "pane": a["role"]}
+        else:
+            one |= {"left_at": iso(last), "left": "ended"}
+        agents.append(one)
+
+    rows = []  # (when, who, kind, words, whom a prompt was for)
+    for minutes, who, kind, words, *to in plan["today"]:
+        rows.append((now - dt.timedelta(minutes=minutes), who, kind, words, to[0] if to else None))
+    for back, count in plan["days"]:
+        # Whoever hadn't left by then, through a working day.
+        here = [a["role"] for a in plan["agents"] if a.get("left", 0) <= back] or ["planner"]
+        nine = (now - dt.timedelta(days=back)).replace(hour=9, minute=5, second=0, microsecond=0)
+        for i in range(count):
+            kind, words = plan["lines"][(i + back) % len(plan["lines"])]
+            agent = here[(i * 5 + back) % len(here)]
+            who, to = ("you", agent) if kind == "prompt" else (agent, None)
+            rows.append((nine + dt.timedelta(minutes=i * 540 // count), who, kind, words, to))
+    rows.sort(key=lambda r: r[0])
+
+    entries = []
+    for seq, (at, who, kind, words, to) in enumerate(rows, 1):
+        a = by_role.get(who)
+        actor = {"type": "agent", "id": f"{a['app']}@local", "block": f"block:{who}"} if a else {"type": "person", "id": "you"}
+        data: dict = {"block": f"block:{to or who}"}
+        if kind == "turn":
+            actor = {"type": "hub", "id": "hub@local"}
+        elif kind == "prompt":
+            data |= {"via": "prompt", "from": None}
+        elif kind == "artifact":
+            data |= {"name": "notes.md", "source": "agent", "digest": "sha256:0", "size": 900, "media_type": "text/markdown"}
+        entries.append({"seq": seq, "id": f"sha256:{seq:064x}", "at": iso(at), "actor": actor, "mark": "witnessed" if kind == "turn" else "said", "kind": "note" if kind == "prompt" else kind, "body": words, "data": data})
+
+    docket = {k: v for k, v in page["docket"].items() if k not in ("agent", "live", "session", "lead", "checks")}
+    docket |= {"title": plan["title"], "title_source": "person", "protocol": "none", "agents": agents, "entries": len(entries), "updated_at": entries[-1]["at"]}
+    return {**page, "docket": docket, "entries": entries, "head": len(entries), "calls": [], "decisions": [], "queued": [], "verify": {**page["verify"], "entries": len(entries)}}
+
+
 async def take_one(browser, item: dict, now_ms: int | None) -> None:
     url = item["url"]
     out = Path(item["out"])
@@ -317,6 +373,8 @@ async def take_one(browser, item: dict, now_ms: int | None) -> None:
         is_mobile=mobile,
         has_touch=mobile,
         reduced_motion="reduce",
+        # The app's service worker would read past the stand-in below.
+        service_workers="block" if item.get("long") else "allow",
     )
     try:
         page = await ctx.new_page()
@@ -325,6 +383,14 @@ async def take_one(browser, item: dict, now_ms: int | None) -> None:
         await page.add_init_script(inject_css_js())
         if not fixed:
             await page.add_init_script(SETTLE_JS)
+        if item.get("long"):
+
+            async def longer(route) -> None:
+                # Whole each time, also when asked only for what's new (?after=): the app takes either.
+                res = await route.fetch(url=route.request.url.partition("?")[0])
+                await route.fulfill(response=res, json=long_docket(await res.json(), now_ms or int(dt.datetime.now().timestamp() * 1000)))
+
+            await page.route(re.compile(rf"/api/dockets/{re.escape(item['long'])}(\?|$)"), longer)
         await page.goto(url, wait_until="load", timeout=30_000)
         try:
             await page.add_style_tag(content=DETERMINISTIC_CSS)
@@ -494,10 +560,27 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None, ids: dict 
   [...document.querySelectorAll(".art-card")].find(c => c.textContent.includes("The hero as built"))?.click();
   await new Promise(r => setTimeout(r, 1500));
 }})()"""
+    # The newest first, so the images just shared are in sight.
     phone_images_js = f"""(async () => {{
   {switch_docket}
-  [...document.querySelectorAll('.act-image')].pop()?.scrollIntoView({{ block: 'center' }});
-  await new Promise(r => setTimeout(r, 400));
+  for (let i = 0; i < 50 && document.querySelectorAll('.fd-pic').length < 2; i++) await new Promise(r => setTimeout(r, 100));
+  if (document.querySelectorAll('.fd-pic').length < 2) throw new Error("the shared images aren't in the activity");
+}})()"""
+    # A long record on a phone: part way down yesterday, and its two lists.
+    drawn = """for (let i = 0; i < 100 && !document.querySelector('.fd-item'); i++) await new Promise(r => setTimeout(r, 100));"""
+    phone_activity_js = f"""(async () => {{
+  {drawn}
+  const body = document.querySelector('.docket-body');
+  body.scrollTop = 900;
+  await new Promise(r => setTimeout(r, 300));
+  // Up a little: the sections and filters come back.
+  body.scrollTop -= 60;
+  await new Promise(r => setTimeout(r, 1800));
+}})()"""
+    phone_open_js = lambda sel: f"""(async () => {{
+  {drawn}
+  document.querySelector({sel!r}).click();
+  await new Promise(r => setTimeout(r, 500));
 }})()"""
     phone_artifact_js = f"""(async () => {{
   {switch_docket}
@@ -579,6 +662,9 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None, ids: dict 
             {"url": f"{base}/#/inbox", "out": str(out_dir / f"phone-customize-{look}.png"), "scheme": look, "size": "phone", "script": phone_customize_js},
             {"url": f"{base}/#/view/active", "out": str(out_dir / f"phone-active-{look}.png"), "scheme": look, "size": "phone"},
             {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"phone-artifact-{look}.png"), "scheme": look, "size": "phone", "script": phone_artifact_js},
+            {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"phone-activity-{look}.png"), "scheme": look, "size": "phone", "script": phone_activity_js, "long": w_id},
+            {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"phone-days-{look}.png"), "scheme": look, "size": "phone", "script": phone_open_js(".fd-day-name"), "long": w_id},
+            {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"phone-agents-{look}.png"), "scheme": look, "size": "phone", "script": phone_open_js(".fd-pill-agent"), "long": w_id},
         ])
     for it in items:
         it["require_css"] = True

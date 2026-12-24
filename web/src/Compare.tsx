@@ -106,6 +106,19 @@ export function ImageView({ e, entries, onOpen }: { e: EntryView; entries: Entry
 }
 
 /** A row of thumbnails: an entry's images, or one image artifact. */
+/** The picture at the end of a phone's row (the row opens it): the first, with how many there are, or its pins. */
+export function RowPic({ items }: { items: EntryView[] }) {
+  const [x] = items;
+  if (!x) return null;
+  const n = items.length > 1 ? items.length : Array.isArray(x.data?.pins) ? x.data.pins.length : 0;
+  return (
+    <span className="fd-pic">
+      <img src={src(x)} alt="" loading="lazy" decoding="async" />
+      {n > 0 && <span className={items.length > 1 ? "fd-pic-n" : "img-badge"}>{n}</span>}
+    </span>
+  );
+}
+
 export function Thumbs({ items, onOpen }: { items: EntryView[]; onOpen: (e: EntryView) => void }) {
   if (!items.length) return null;
   return (

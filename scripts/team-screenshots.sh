@@ -274,7 +274,7 @@ for look in light dark; do
   shot "$base/#/d/$S" "$images/team-activity-$look.png" "$look" desktop "$activity_js"
   shot "$base/#/inbox" "$images/team-inbox-$look.png" "$look" desktop
   shot "$base/#/team" "$images/phone-team-$look.png" "$look" phone
-  shot "$base/#/d/$W" "$images/phone-team-docket-$look.png" "$look" phone "$activity_js"
+  shot "$base/#/d/$W" "$images/phone-team-docket-$look.png" "$look" phone "$docket_js"
 done
 if [ "$(jq length "$manifest")" -gt 0 ]; then
   HOME="${REAL_HOME:-$HOME}" uv run -q --with playwright --with pillow python -I "$here/shot.py" --batch "$manifest" | sed "s|$root/||"
