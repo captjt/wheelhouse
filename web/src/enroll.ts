@@ -3,7 +3,17 @@
 // web asks for them; and the runs other control planes placed on this Mac
 // (`elsewhere`), as `wh run ls` lists them. Pure: no React, no fetch.
 import { duration } from "./evidence.ts";
-import { errorOf, type AttemptBrief, type AttemptState, type Fetcher, type Got, type LinkView, type RuntimeView, type WorkerView } from "./runs.ts";
+import {
+  errorOf,
+  type AttemptBrief,
+  type AttemptState,
+  type Fetcher,
+  type Got,
+  type LinkView,
+  type ProviderView,
+  type RuntimeView,
+  type WorkerView,
+} from "./runs.ts";
 
 // ---- shared validation rules ----
 
@@ -465,4 +475,314 @@ export type Elsewhere = {
 /** As `wh run ls` lists one: `6f8a0c2e.1`, its state, `on studio`, its pane. */
 export function elsewhereWords(e: Elsewhere): { id: string; state: string; on: string; pane: string | null } {
   return { id: `${e.run.slice(0, 8)}.${e.attempt}`, state: e.state, on: `on ${e.name || "another control plane"}`, pane: e.pane ? `pane ${e.pane}` : null };
+}
+
+// ---- sandbox providers (invite, grant, drain, undrain, revoke) ----
+
+export const providerPath = (id: string) => `/api/v1/providers/${encodeURIComponent(id)}`;
+
+/** Check a provider pool token (`<label>:<template>` or bare `<template>`). */
+export function parseProviderPoolToken(label: string, raw: string): { pool: string } | { error: string } {
+  const lbl = label.trim();
+  const tok = raw.trim();
+  if (!tok) return { error: "Pool name cannot be empty." };
+  if (tok.includes(":")) {
+    const idx = tok.indexOf(":");
+    const prov = tok.slice(0, idx);
+    const tpl = tok.slice(idx + 1);
+    if (!lbl || prov !== lbl || !poolNameOk(tpl)) {
+      return { error: `"${tok}" isn't a pool of provider ${lbl || "<name>"}: use ${lbl || "<name>"}:<template>.` };
+    }
+    return { pool: `${prov}:${tpl}` };
+  }
+  if (!poolNameOk(tok)) {
+    return { error: `"${tok}" isn't a pool template: 1 to 32 lowercase letters, digits and dashes.` };
+  }
+  return { pool: lbl ? `${lbl}:${tok}` : tok };
+}
+
+/** Normalize space/comma-separated provider pool inputs into canonical `<label>:<template>` names. */
+export function normalizeProviderPools(label: string, raw: string): string[] {
+  const out: string[] = [];
+  for (const tok of tokensOf(raw)) {
+    const res = parseProviderPoolToken(label, tok);
+    if ("pool" in res && !out.includes(res.pool)) out.push(res.pool);
+  }
+  return out;
+}
+
+export type ProviderInviteAsk = {
+  label: string;
+  pools: string;
+  projects: string;
+  roles: Role[];
+  labels: string;
+  max_slots: string;
+  ttl_s: number;
+};
+
+export const emptyProviderInvite = (): ProviderInviteAsk => ({
+  label: "",
+  pools: "",
+  projects: "",
+  roles: ["agent"],
+  labels: "",
+  max_slots: "",
+  ttl_s: TTLS[0].s,
+});
+
+/** Validate a provider invite (`POST /api/v1/workers/invites` with `kind: "provider"`). */
+export function providerInviteProblem(a: ProviderInviteAsk): string | null {
+  if (!a.label.trim()) return "Name the provider (for example, yard).";
+  if (!labelOk(a.label)) return "A provider's name is 1 to 40 letters, digits, dashes, dots or underscores.";
+  if (a.roles.length === 0) return "Pick at least one role this provider may run.";
+  const badProj = projectsOf(a.projects).find((p) => !patternOk(p));
+  if (badProj) return `"${badProj}" isn't a project pattern: use *, owner/* or owner/name.`;
+  for (const tok of tokensOf(a.pools)) {
+    const res = parseProviderPoolToken(a.label, tok);
+    if ("error" in res) return res.error;
+  }
+  const badLabel = tokensOf(a.labels).find((l) => !poolNameOk(l));
+  if (badLabel) return `"${badLabel}" isn't a label: 1 to 32 lowercase letters, digits and dashes.`;
+  if (a.max_slots.trim() !== "") {
+    const n = Number(a.max_slots.trim());
+    if (!Number.isInteger(n) || n < 0) return "Slots must be 0 (unlimited) or a positive whole number.";
+  }
+  return null;
+}
+
+/** Request body for `POST /api/v1/workers/invites` with `kind: "provider"`. */
+export function providerInviteBody(a: ProviderInviteAsk): {
+  label: string;
+  kind: "provider";
+  grant: { projects?: string[]; roles?: Role[]; pools?: string[]; labels?: string[]; max_slots?: number };
+  ttl_s: number;
+} {
+  const grant: { projects?: string[]; roles?: Role[]; pools?: string[]; labels?: string[]; max_slots?: number } = {};
+  const projects = projectsOf(a.projects);
+  if (projects.length) grant.projects = projects;
+  if (a.roles.length) grant.roles = [...a.roles];
+  const pools = normalizeProviderPools(a.label, a.pools);
+  if (pools.length) grant.pools = pools;
+  const labels = tokensOf(a.labels);
+  if (labels.length) grant.labels = labels;
+  if (a.max_slots.trim() !== "") grant.max_slots = Number(a.max_slots.trim());
+  return { label: a.label.trim(), kind: "provider", grant, ttl_s: a.ttl_s };
+}
+
+/** Issue a one-time invite code for a sandbox provider (`kind: "provider"`). */
+export async function sendProviderInvite(
+  f: Fetcher,
+  a: ProviderInviteAsk,
+): Promise<{ ok: true; invited: Invited } | { ok: false; message: string }> {
+  let g: Got;
+  try {
+    g = await f("/api/v1/workers/invites", { method: "POST", body: providerInviteBody(a) });
+  } catch (e) {
+    return { ok: false, message: `${(e as Error).message || "The hub didn't answer"}. No code came back: make the invite again.` };
+  }
+  const b = g.body as Partial<Invited> | null;
+  if (g.status === 201 && b && typeof b.code === "string") return { ok: true, invited: b as Invited };
+  return { ok: false, message: errorOf(g).message };
+}
+
+export type ProviderGrantAsk = {
+  pools: string;
+  labels: string;
+  projects: string;
+  roles: Role[];
+  max_slots: string;
+  reason: string;
+};
+
+export function canEditProviderGrant(p: Pick<ProviderView, "state">): boolean {
+  return p.state !== "revoked";
+}
+
+export function providerGrantAskFrom(p: Pick<ProviderView, "grant">): ProviderGrantAsk {
+  const g = p.grant;
+  const max = g?.max_slots;
+  const slotsStr = max === undefined || max === 0 || max >= 4294967295 ? "0" : String(max);
+  const roles = (g?.roles ?? ["agent"]).filter((r): r is Role => (ROLES as readonly string[]).includes(r));
+  return {
+    pools: (g?.pools ?? []).join(", "),
+    labels: (g?.labels ?? []).join(", "),
+    projects: (g?.projects ?? []).join(", "),
+    roles: roles.length ? roles : ["agent"],
+    max_slots: slotsStr,
+    reason: "",
+  };
+}
+
+export function providerGrantProblem(label: string, a: ProviderGrantAsk): string | null {
+  if (a.roles.length === 0) return "Pick at least one role this provider may run.";
+  const badProj = projectsOf(a.projects).find((p) => !patternOk(p));
+  if (badProj) return `"${badProj}" isn't a project pattern: use *, owner/* or owner/name.`;
+  for (const tok of tokensOf(a.pools)) {
+    const res = parseProviderPoolToken(label, tok);
+    if ("error" in res) return res.error;
+  }
+  const badLabel = tokensOf(a.labels).find((l) => !poolNameOk(l));
+  if (badLabel) return `"${badLabel}" isn't a label: 1 to 32 lowercase letters, digits and dashes.`;
+  const n = Number(a.max_slots.trim() || "0");
+  if (!Number.isInteger(n) || n < 0) return "Slots must be 0 (no limit) or a positive whole number.";
+  return null;
+}
+
+/** `POST /api/v1/providers/{provider}/commands` body for `action: "grant"`. */
+export function providerGrantCommandBody(
+  p: Pick<ProviderView, "label" | "revision">,
+  a: ProviderGrantAsk,
+  commandId: string,
+) {
+  return {
+    command_id: commandId,
+    action: "grant" as const,
+    expected_revision: p.revision,
+    grant: {
+      pools: normalizeProviderPools(p.label, a.pools),
+      labels: tokensOf(a.labels),
+      projects: projectsOf(a.projects),
+      roles: [...a.roles],
+      max_slots: Number(a.max_slots.trim() || "0"),
+    },
+    reason: a.reason.trim() || null,
+  };
+}
+
+export function providerActions(p: Pick<ProviderView, "state">): WorkerAction[] {
+  if (p.state === "revoked") return [];
+  if (p.state === "quarantined") return ["revoke"];
+  return p.state === "draining" ? ["undrain", "revoke"] : ["drain", "revoke"];
+}
+
+export function providerActionView(p: Pick<ProviderView, "label" | "attempts">, action: WorkerAction): WorkerActionView {
+  const live = p.attempts?.length ?? 0;
+  switch (action) {
+    case "drain":
+      return {
+        action,
+        label: "Drain",
+        ask: `Drain provider ${p.label}?`,
+        detail: `No new runs are offered to ${p.label}'s pools. ${live ? `Its ${live} live run${live === 1 ? "" : "s"} keep running.` : "Nothing runs on it now."}`,
+        needsReason: false,
+      };
+    case "undrain":
+      return {
+        action,
+        label: "Undrain",
+        ask: `Let provider ${p.label} take runs again?`,
+        detail: `New runs can be placed on ${p.label}'s offered pools again.`,
+        needsReason: false,
+      };
+    case "revoke":
+      return {
+        action,
+        label: "Revoke",
+        ask: `Revoke provider ${p.label}?`,
+        detail: `Its key stops working at once, all of its sandboxes are revoked and released, and it needs a new invite to rejoin. ${runsWords(live)}`,
+        needsReason: true,
+      };
+  }
+}
+
+export function providerCommandBody(
+  p: Pick<ProviderView, "revision">,
+  action: WorkerAction,
+  reason: string,
+  commandId: string,
+) {
+  return {
+    command_id: commandId,
+    action,
+    expected_revision: p.revision,
+    reason: reason.trim() || null,
+  };
+}
+
+export function providerDoneWords(label: string, action: WorkerAction): string {
+  if (action === "drain") return `Provider ${label} is draining: no new runs will be offered to it.`;
+  if (action === "undrain") return `Provider ${label} takes runs again.`;
+  return `Provider ${label} is revoked: its key and sandboxes have been revoked.`;
+}
+
+export type ProviderSent =
+  | { kind: "done"; provider: ProviderView }
+  | { kind: "stale"; message: string; provider: ProviderView | null }
+  | { kind: "refused"; code: string; message: string }
+  | { kind: "unknown"; message: string };
+
+/** Send `drain`, `undrain`, or `revoke` to `POST /api/v1/providers/{provider}/commands`. */
+export async function sendProviderCommand(
+  f: Fetcher,
+  p: ProviderView,
+  action: WorkerAction,
+  reason: string,
+  commandId: string,
+): Promise<ProviderSent> {
+  let g: Got;
+  try {
+    g = await f(`${providerPath(p.provider)}/commands`, {
+      method: "POST",
+      body: providerCommandBody(p, action, reason, commandId),
+    });
+  } catch (e) {
+    const err = e as Error;
+    const why = err.name === "TimeoutError" ? "The hub didn't answer in 30 s" : err.message || "The hub didn't answer";
+    return { kind: "unknown", message: `${why}. It may have gone through: look at ${p.label} again.` };
+  }
+  if (g.status === 200 && g.body && typeof g.body === "object" && "provider" in g.body) {
+    return { kind: "done", provider: g.body as ProviderView };
+  }
+  const err = errorOf(g);
+  if (err.code !== "stale_revision") return { kind: "refused", code: err.code, message: err.message };
+  try {
+    const again = await f(providerPath(p.provider));
+    return { kind: "stale", message: err.message, provider: again.status === 200 ? (again.body as ProviderView) : null };
+  } catch {
+    return { kind: "stale", message: err.message, provider: null };
+  }
+}
+
+/** Send `grant` update to `POST /api/v1/providers/{provider}/commands`. */
+export async function sendProviderGrantCommand(
+  f: Fetcher,
+  p: ProviderView,
+  a: ProviderGrantAsk,
+  commandId: string,
+): Promise<ProviderSent> {
+  let g: Got;
+  try {
+    g = await f(`${providerPath(p.provider)}/commands`, {
+      method: "POST",
+      body: providerGrantCommandBody(p, a, commandId),
+    });
+  } catch (e) {
+    const err = e as Error;
+    const why = err.name === "TimeoutError" ? "The hub didn't answer in 30 s" : err.message || "The hub didn't answer";
+    return { kind: "unknown", message: `${why}. It may have gone through: look at ${p.label} again.` };
+  }
+  if (g.status === 200 && g.body && typeof g.body === "object" && "provider" in g.body) {
+    return { kind: "done", provider: g.body as ProviderView };
+  }
+  const err = errorOf(g);
+  if (err.code !== "stale_revision") return { kind: "refused", code: err.code, message: err.message };
+  try {
+    const again = await f(providerPath(p.provider));
+    return { kind: "stale", message: err.message, provider: again.status === 200 ? (again.body as ProviderView) : null };
+  } catch {
+    return { kind: "stale", message: err.message, provider: null };
+  }
+}
+
+/** Active/non-revoked sandbox workers derived from a given provider (`<label>:<sandbox>`). */
+export function providerSandboxes(
+  provider: Pick<ProviderView, "label">,
+  workers: readonly WorkerView[] | null | undefined,
+): WorkerView[] {
+  if (!workers || workers.length === 0) return [];
+  const prefix = `${provider.label}:`;
+  return workers
+    .filter((w) => w.kind === "sandbox" && w.state !== "revoked" && w.label.startsWith(prefix))
+    .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
 }

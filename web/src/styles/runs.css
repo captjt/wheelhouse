@@ -1076,6 +1076,10 @@
 }
 
 /* Effect payload preview (EffectViews.tsx) */
+.provider-subblock {
+  margin-top: 12px;
+}
+
 .effect-preview {
   margin-top: 14px;
   border: 1px solid var(--line);

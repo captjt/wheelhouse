@@ -14,6 +14,22 @@ import {
 } from "../src/bindings.ts";
 import { sourceLabel } from "../src/diffview.ts";
 import { effectPayloadPath, fetchEffectPayload, reviewEventLabel, reviewersPrLabel } from "../src/effects.ts";
+import {
+  canEditProviderGrant,
+  emptyProviderInvite,
+  normalizeProviderPools,
+  providerActions,
+  providerCommandBody,
+  providerGrantAskFrom,
+  providerGrantCommandBody,
+  providerGrantProblem,
+  providerInviteBody,
+  providerInviteProblem,
+  providerSandboxes,
+  sendProviderCommand,
+  sendProviderGrantCommand,
+  sendProviderInvite,
+} from "../src/enroll.ts";
 import { browsePath, hostKind, isWorkerHost, workerBrowsePath, workerIdFromHost } from "../src/hosts.ts";
 import { GO_MAP, SIDEBAR_VIEWS, hasUrgent, inboxEntries, needsYouCount, remotePromptKey } from "../src/keymap.ts";
 import {
@@ -29,6 +45,19 @@ import {
   whereProblem,
 } from "../src/placement.ts";
 import { FEED_KINDS, RunBook, resultFileName, runResultFilePath, type Fetcher, type ProviderView, type WorkerView } from "../src/runs.ts";
+import {
+  accountDraftFrom,
+  accountNameOk,
+  admissionDraftFrom,
+  agingDraftFrom,
+  parseAccountRows,
+  parseDurationText,
+  splitHubEntries,
+  validateAccountDraft,
+  validateAdmissionDraft,
+  validateAgingDraft,
+  type SchemaEntry,
+} from "../src/settings/api.ts";
 import { fromPrompt, nameOf } from "../src/traffic-data.ts";
 import { ALL_PHONE_TABS, attentionGroupKey, docketNeedsYou, docketWorkers, matchesSavedView, sortDocketsByOrder, type SavedView } from "../src/uiPrefs.ts";
 
@@ -465,4 +494,209 @@ test("Task 2B.2: Effect payload preview fetch/formatting and Run result download
   assert.equal(runResultFilePath(RUN, DIGEST, true), `/api/v1/runs/${RUN}/results/${encodeURIComponent(DIGEST)}?download=1`);
   assert.equal(resultFileName("reports/review.md"), "review.md");
   assert.equal(resultFileName("summary.json"), "summary.json");
+});
+
+test("Task 2B.3: Providers invite, grant, drain/undrain/revoke commands, and sandbox grouping", async () => {
+  const pv: ProviderView = {
+    provider: PROVIDER_ID,
+    label: "yard",
+    kind: "sandbox",
+    state: "active",
+    enrollment: 1,
+    revision: 4,
+    observation: { quality: "current", age_ms: 50 },
+    grant: {
+      revision: 2,
+      projects: ["acme/*"],
+      roles: ["agent", "builder"],
+      pools: ["yard:rex-claude"],
+      labels: ["linux"],
+      max_slots: 6,
+      trust: "sandbox",
+    },
+    pools: [],
+    link: null,
+    attempts: [],
+  };
+
+  // Invite validation + body (bare templates auto-prefixed with `<label>:`).
+  const inv = {
+    ...emptyProviderInvite(),
+    label: "yard",
+    pools: "rex-claude, yard:codex-linux",
+    projects: "acme/*",
+    roles: ["agent" as const, "builder" as const],
+    labels: "linux, cloud",
+    max_slots: "8",
+  };
+  assert.equal(providerInviteProblem(inv), null);
+  assert.deepEqual(normalizeProviderPools("yard", inv.pools), ["yard:rex-claude", "yard:codex-linux"]);
+  assert.deepEqual(providerInviteBody(inv), {
+    label: "yard",
+    kind: "provider",
+    grant: {
+      projects: ["acme/*"],
+      roles: ["agent", "builder"],
+      pools: ["yard:rex-claude", "yard:codex-linux"],
+      labels: ["linux", "cloud"],
+      max_slots: 8,
+    },
+    ttl_s: 900,
+  });
+  assert.match(providerInviteProblem({ ...inv, pools: "other:bad" }) ?? "", /isn't a pool of provider yard/);
+
+  // Provider grant & lifecycle commands use expected_revision (not expected_enrollment).
+  assert.equal(canEditProviderGrant(pv), true);
+  assert.deepEqual(providerActions(pv), ["drain", "revoke"]);
+  assert.deepEqual(providerActions({ state: "draining" }), ["undrain", "revoke"]);
+  assert.deepEqual(providerActions({ state: "revoked" }), []);
+
+  const grantAsk = providerGrantAskFrom(pv);
+  assert.equal(grantAsk.pools, "yard:rex-claude");
+  assert.equal(providerGrantProblem("yard", grantAsk), null);
+  assert.match(providerGrantProblem("yard", { ...grantAsk, pools: "other:pool" }) ?? "", /isn't a pool of provider yard/);
+  const grantBody = providerGrantCommandBody(pv, { ...grantAsk, pools: "rex-claude, codex", reason: "add codex" }, "aa".repeat(16));
+  assert.equal(grantBody.expected_revision, 4);
+  assert.deepEqual(grantBody.grant.pools, ["yard:rex-claude", "yard:codex"]);
+
+  const cmdBody = providerCommandBody(pv, "drain", "maintenance", "bb".repeat(16));
+  assert.deepEqual(cmdBody, {
+    command_id: "bb".repeat(16),
+    action: "drain",
+    expected_revision: 4,
+    reason: "maintenance",
+  });
+
+  // HTTP round trips including stale_revision re-read.
+  let callCount = 0;
+  const f: Fetcher = async (path, init) => {
+    callCount++;
+    if (path === "/api/v1/workers/invites" && init?.method === "POST") {
+      return {
+        status: 201,
+        etag: null,
+        body: {
+          invite: "11".repeat(16),
+          code: "whinv1_provider_code",
+          expires_at: "2026-12-25T00:00:00.000Z",
+          control: { id: "c0".repeat(16), fingerprint: "fp123", endpoint: "https://studio:7500" },
+        },
+      };
+    }
+    if (path === `/api/v1/providers/${PROVIDER_ID}/commands`) {
+      const b = init?.body as { action?: string; expected_revision?: number };
+      if (b.expected_revision === 4 && b.action === "drain") {
+        return { status: 409, etag: null, body: { error: { code: "stale_revision", message: "yard changed" } } };
+      }
+      return { status: 200, etag: null, body: { ...pv, state: b.action === "drain" ? "draining" : pv.state, revision: 5 } };
+    }
+    if (path === `/api/v1/providers/${PROVIDER_ID}`) {
+      return { status: 200, etag: null, body: { ...pv, revision: 5 } };
+    }
+    return { status: 404, etag: null, body: null };
+  };
+  const invRes = await sendProviderInvite(f, inv);
+  assert.equal(invRes.ok, true);
+  const staleRes = await sendProviderCommand(f, pv, "drain", "", "cc".repeat(16));
+  assert.equal(staleRes.kind, "stale");
+  if (staleRes.kind === "stale") assert.equal(staleRes.provider?.revision, 5);
+  const grantRes = await sendProviderGrantCommand(f, { ...pv, revision: 5 }, grantAsk, "dd".repeat(16));
+  assert.equal(grantRes.kind, "done");
+  assert.ok(callCount >= 4);
+
+  // Active sandbox grouping matches `<provider.label>:` non-revoked sandbox workers only.
+  const mkW = (label: string, kind: string, state = "active"): WorkerView => ({
+    worker: label.padEnd(32, "0").slice(0, 32),
+    label,
+    kind,
+    state,
+    enrollment: 1,
+    revision: 1,
+    observation: { quality: "current" },
+    capacity: null,
+    attempts: [],
+  });
+  const sbx = providerSandboxes(pv, [
+    mkW("yard:sbx-1", "sandbox", "active"),
+    mkW("yard:sbx-old", "sandbox", "revoked"),
+    mkW("other:sbx-2", "sandbox", "active"),
+    mkW("yard:host-mac", "host", "active"),
+  ]);
+  assert.deepEqual(
+    sbx.map((w) => w.label),
+    ["yard:sbx-1"],
+  );
+});
+
+test("Task 2B.3: Structured execution editors (accounts, aging, admission) and Hub editable/env split", () => {
+  // execution.accounts
+  assert.equal(accountNameOk("claude-main"), true);
+  assert.equal(accountNameOk("Claude"), false);
+  const parsed = parseAccountRows([
+    { name: "claude", apps: ["claude-code"], workers: ["*"], max: 6 },
+    { name: "codex-pro", apps: ["codex", "pi"], workers: ["studio", "mbp"], max: 3 },
+  ]);
+  assert.equal(parsed.length, 2);
+  const d = accountDraftFrom(parsed[0]);
+  assert.equal(d.workersText, "*");
+  assert.equal(d.maxText, "6");
+
+  assert.deepEqual(
+    validateAccountDraft({ name: "claude-team", apps: ["claude-code", "codex"], workersText: "studio, mbp", maxText: "5" }, ["claude"]),
+    { value: { name: "claude-team", apps: ["claude-code", "codex"], workers: ["studio", "mbp"], max: 5 } },
+  );
+  assert.ok("error" in validateAccountDraft({ name: "claude", apps: ["claude-code"], workersText: "*", maxText: "4" }, ["claude"]));
+  // Editing existing name is allowed.
+  assert.ok("value" in validateAccountDraft({ name: "claude", apps: ["claude-code"], workersText: "*", maxText: "8" }, ["claude"], "claude"));
+  assert.ok("error" in validateAccountDraft({ name: "x", apps: [], workersText: "*", maxText: "2" }, []));
+  assert.ok("error" in validateAccountDraft({ name: "x", apps: ["claude-code"], workersText: "   ", maxText: "2" }, []));
+  assert.ok("error" in validateAccountDraft({ name: "x", apps: ["claude-code"], workersText: "*", maxText: "0" }, []));
+
+  // execution.aging
+  assert.equal(parseDurationText("10m"), 600);
+  assert.equal(parseDurationText("2h"), 7200);
+  assert.equal(parseDurationText("90s"), 90);
+  assert.equal(parseDurationText("0m"), null);
+  assert.equal(parseDurationText("soon"), null);
+  assert.deepEqual(agingDraftFrom({ normal: 600, background: "2h" }), { normal: "10m", background: "2h" });
+  assert.deepEqual(validateAgingDraft({ normal: "15m", background: "1h" }), { value: { normal: "15m", background: "1h" } });
+  assert.deepEqual(validateAgingDraft({ normal: "300", background: "45m" }), { value: { normal: "300s", background: "45m" } });
+  assert.ok("error" in validateAgingDraft({ normal: "0m", background: "30m" }));
+  assert.ok("error" in validateAgingDraft({ normal: "10m", background: "bad" }));
+
+  // execution.admission
+  const adm = admissionDraftFrom({ submit_per_s: 10, submit_burst: 25, queued_max: 100, queued_per_project: 0 });
+  assert.deepEqual(adm, { submit_per_s: "10", submit_burst: "25", queued_max: "100", queued_per_project: "0" });
+  assert.deepEqual(validateAdmissionDraft(adm), {
+    value: { submit_per_s: 10, submit_burst: 25, queued_max: 100, queued_per_project: 0 },
+  });
+  assert.ok("error" in validateAdmissionDraft({ ...adm, submit_per_s: "-1" }));
+  assert.ok("error" in validateAdmissionDraft({ ...adm, queued_max: "2.5" }));
+
+  // HubSection splits editable settings.json entries from read-only env entries.
+  const mkHub = (key: string, access: "edit" | "read_only"): SchemaEntry => ({
+    key,
+    section: "Hub",
+    label: key,
+    help: "",
+    type: { kind: "text" },
+    default: null,
+    access,
+    restart: false,
+    value: null,
+    source: "default",
+  });
+  const split = splitHubEntries([
+    mkHub("fleet.node", "edit"),
+    mkHub("fleet.serve", "edit"),
+    mkHub("hub.http", "read_only"),
+  ]);
+  assert.deepEqual(
+    split.editable.map((e) => e.key),
+    ["fleet.node", "fleet.serve"],
+  );
+  assert.deepEqual(
+    split.readOnly.map((e) => e.key),
+    ["hub.http"],
+  );
 });

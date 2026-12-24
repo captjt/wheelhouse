@@ -78,13 +78,14 @@ import {
 } from "./settings/SetupSection";
 import "./settings/settings.css";
 import { PoolsSection } from "./PoolViews";
+import { ProvidersSection } from "./Providers";
 import { WorkersSection } from "./Workers";
 import { InlineMd, Kbd, Modal, useToast } from "./ui";
 
 /**
- * Settings: standing orders, gates, runtimes, agents, repos, Build and Review
- * configuration, guides and briefs, memory, notifications, costs, setup, Lua
- * editor and migration, and read-only hub settings.
+ * Settings: standing orders, gates, runtimes, workers, providers, pools,
+ * execution, agents, repos, Build and Review configuration, guides and briefs,
+ * memory, notifications, costs, setup, Lua editor and migration, and hub settings.
  */
 
 const STATIC_SECTIONS: [string, string][] = [
@@ -92,7 +93,9 @@ const STATIC_SECTIONS: [string, string][] = [
   ["gates", "Gates"],
   ["runtimes", "Runtimes"],
   ["workers", "Workers"],
+  ["providers", "Providers"],
   ["pools", "Pools"],
+  ["execution", "Execution"],
   ["agents", "Agents"],
   ["repos", "Repos"],
   ["build", "Build"],
@@ -453,7 +456,15 @@ export function SettingsView({ section, target }: { section?: string; target?: s
 
   const buildEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Build"), [schema, handledKeys]);
   const reviewEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Review"), [schema, handledKeys]);
-  const agentExtraEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Agents"), [schema, handledKeys]);
+  const allAgentExtraEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Agents"), [schema, handledKeys]);
+  const executionEntries = useMemo(
+    () => allAgentExtraEntries.filter((e) => e.key.startsWith("execution.")),
+    [allAgentExtraEntries],
+  );
+  const agentExtraEntries = useMemo(
+    () => allAgentExtraEntries.filter((e) => !e.key.startsWith("execution.")),
+    [allAgentExtraEntries],
+  );
   const guideExtraEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Guides"), [schema, handledKeys]);
   const memoryEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Memory"), [schema, handledKeys]);
   const notifyEntries = useMemo(() => unhandledSchemaEntries(schema, handledKeys, "Notifications"), [schema, handledKeys]);
@@ -495,7 +506,16 @@ export function SettingsView({ section, target }: { section?: string; target?: s
               <Gates c={ctl!} />
               <Runtimes c={ctl!} />
               <WorkersSection initialWorker={normalizedSection === "workers" ? target : undefined} />
+              <ProvidersSection initialProvider={normalizedSection === "providers" ? target : undefined} />
               <PoolsSection />
+              <RegistrySection
+                id="execution"
+                title="Execution & fleet"
+                lead="Worker capacity, agent accounts, priority aging, admission limits, stall timeouts, and publisher settings."
+                c={ctl!}
+                entries={executionEntries}
+                lockReason={ctl!.sectionLock("execution")}
+              />
               <Agents c={ctl!} extraEntries={agentExtraEntries} />
               <Repos c={ctl!} />
               <RegistrySection
@@ -520,7 +540,7 @@ export function SettingsView({ section, target }: { section?: string; target?: s
               <CostsSection c={ctl!} entries={costEntries} lockReason={ctl!.sectionLock("costs")} />
               <SetupSection c={ctl!} entries={setupEntries} lockReason={ctl!.sectionLock("setup")} />
               <LuaAndFilesSection c={ctl!} entries={luaEntries} lockReason={ctl!.sectionLock("lua")} />
-              <HubSection entries={hubEntries} />
+              <HubSection c={ctl!} entries={hubEntries} lockReason={ctl!.sectionLock("hub")} />
               {extraSections.map((sec) => {
                 const id = `extra-${sec.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
                 const entries = unhandledSchemaEntries(schema, handledKeys, sec);

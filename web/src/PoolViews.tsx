@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchV1, runBook, usePools } from "./book";
+import { fetchV1, runBook, usePools, useProviders } from "./book";
 import { ROLES, type Role } from "./enroll";
 import { useData } from "./live";
 import {
@@ -23,6 +23,7 @@ const EVERY = 30_000;
 
 export function PoolsSection() {
   const { pools: feedPools, resyncing, error: feedError, reload: reloadFeed } = usePools();
+  const { providers } = useProviders();
   // `/api/v1/pools` is read beside the feed, which carries both kinds of pool:
   // refresh on the 30 s timer or when a pool feed subject changes, never on unrelated events.
   const { data: apiData, error: apiError, reload: reloadApi } = useData<{ pools: PoolView[] }>("/api/v1/pools", "none", { every: EVERY });
@@ -192,16 +193,38 @@ export function PoolsSection() {
               <ul className="pool-list" aria-label="Provider pools">
                 {providerPools.map((p) => {
                   const offerLine = providerOfferWords(p.offer);
+                  const owner = p.provider ? providers?.find((pr) => pr.provider === p.provider) : undefined;
+                  const providerLabel = owner?.label ?? (p.name.includes(":") ? p.name.split(":")[0] : null);
                   return (
                     <li key={p.name} className="pool-row">
                       <div className="pool-head">
                         <span className="pool-name">{p.name}</span>
-                        <span className="run-chip run-done">provider</span>
+                        {p.provider ? (
+                          <a
+                            className="run-chip run-done pool-member-link"
+                            href={`#/settings/providers/${encodeURIComponent(p.provider)}`}
+                            title={`Open provider ${providerLabel ?? p.provider.slice(0, 8)}`}
+                          >
+                            {providerLabel ? `provider: ${providerLabel}` : "provider"}
+                          </a>
+                        ) : (
+                          <span className="run-chip run-done">provider</span>
+                        )}
                         <span className="spacer" />
                         <span className="muted small">rev {p.revision}</span>
                       </div>
                       {p.description && <p className="pool-desc muted small">{p.description}</p>}
                       <dl className="run-facts">
+                        {p.provider && (
+                          <>
+                            <dt>provider</dt>
+                            <dd>
+                              <a href={`#/settings/providers/${encodeURIComponent(p.provider)}`}>
+                                {providerLabel ?? p.provider.slice(0, 8)}
+                              </a>
+                            </dd>
+                          </>
+                        )}
                         <dt>projects</dt>
                         <dd>{p.projects.length > 0 ? p.projects.join(", ") : <span className="muted">any project</span>}</dd>
                         <dt>roles</dt>

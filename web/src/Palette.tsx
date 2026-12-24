@@ -550,6 +550,14 @@ export function Palette({
         run: () => go("/settings/providers"),
       },
       {
+        id: "set-execution",
+        group: "Settings",
+        label: "Settings › Execution & fleet",
+        icon: <IconSettings size={15} />,
+        keywords: "settings execution accounts aging admission slots publisher fleet",
+        run: () => go("/settings/execution"),
+      },
+      {
         id: "verify",
         group: "Record",
         label: "Verify every docket's record",
