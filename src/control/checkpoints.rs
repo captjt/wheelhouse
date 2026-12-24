@@ -103,8 +103,15 @@ pub async fn verify(shared: &Shared, digest: &Digest) -> Result<VerifyOutcome> {
 /// `verify` with explicit clone [`Settings`]. Large blob reads and SHA-256
 /// hashes run off the hub lock via [`Store::readers`].
 pub async fn verify_with(shared: &Shared, settings: &Settings, digest: &Digest) -> Result<VerifyOutcome> {
+    type MemBlobs = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+    enum Precheck {
+        Skip,
+        Refuse(ReasonCode),
+        Ready(std::sync::Arc<crate::store::Readers>, (String, String, u32, AttemptRef), Option<MemBlobs>),
+    }
     // Step 1a: quick metadata check under the lock (no large reads or hashes).
-    let (readers, lin_meta, mem_fallback) = {
+    // Never call `mark_refused` while holding `shared.lock()`!
+    let pre = {
         let core = shared.lock();
         let c = core.store.conn();
         type Row = (String, String, u32, String, u32);
@@ -113,50 +120,51 @@ pub async fn verify_with(shared: &Shared, settings: &Settings, digest: &Digest) 
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
             .optional()?;
-        let Some((state, row_lin, row_gen, run_s, n)) = row else {
-            return Ok(VerifyOutcome::Skipped);
-        };
-        if state != "pending" {
-            return Ok(VerifyOutcome::Skipped);
-        }
-        let Ok(run_id) = RunId::parse(&run_s) else {
-            return mark_refused(shared, digest, ReasonCode::IdentityConflict);
-        };
-        let creator = AttemptRef { run: run_id, n };
-        let lin_row: Option<(String, u32)> = c.query_row("SELECT repo, generation FROM exec_lineages WHERE lineage = ?1", [&row_lin], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        let Some((lin_repo, lin_gen)) = lin_row else {
-            return mark_refused(shared, digest, ReasonCode::IdentityConflict);
-        };
-        if row_gen != lin_gen || !attempt_matches_lineage(c, creator, &lin_repo, &row_lin)? {
-            return mark_refused(shared, digest, ReasonCode::IdentityConflict);
-        }
-        let readers = core.store.readers();
-        // In-memory test stores have no file for `Readers` to open; read the
-        // raw blob bytes without hashing so hashing still runs off-lock.
-        let mem = if readers.read(|_| Ok(())).ok().flatten().is_none() {
-            let Some(cp_bytes) = core.store.blob(digest.hex())? else {
-                return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
-            };
-            let Ok(cp) = serde_json::from_slice::<Checkpoint>(&cp_bytes) else {
-                return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
-            };
-            let Some(bundle_bytes) = core.store.blob(cp.bundle.digest.hex())? else {
-                return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
-            };
-            let tar_bytes = match &cp.files {
-                Some(fd) => {
-                    let Some(b) = core.store.blob(fd.hex())? else {
-                        return mark_refused(shared, digest, ReasonCode::CheckpointIncomplete);
-                    };
-                    Some(b)
+        match row {
+            None => Precheck::Skip,
+            Some((state, ..)) if state != "pending" => Precheck::Skip,
+            Some((_, row_lin, row_gen, run_s, n)) => {
+                let Ok(run_id) = RunId::parse(&run_s) else {
+                    drop(core);
+                    return mark_refused(shared, digest, ReasonCode::IdentityConflict);
+                };
+                let creator = AttemptRef { run: run_id, n };
+                let lin_row: Option<(String, u32)> =
+                    c.query_row("SELECT repo, generation FROM exec_lineages WHERE lineage = ?1", [&row_lin], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                match lin_row {
+                    None => Precheck::Refuse(ReasonCode::IdentityConflict),
+                    Some((lin_repo, lin_gen)) if row_gen != lin_gen || !attempt_matches_lineage(c, creator, &lin_repo, &row_lin)? => Precheck::Refuse(ReasonCode::IdentityConflict),
+                    Some((lin_repo, lin_gen)) => {
+                        let readers = core.store.readers();
+                        // In-memory test stores have no file for `Readers` to open; read the
+                        // raw blob bytes without hashing so hashing still runs off-lock.
+                        if readers.read(|_| Ok(())).ok().flatten().is_none() {
+                            let loaded = (|| -> Option<MemBlobs> {
+                                let cp_bytes = core.store.blob(digest.hex()).ok()??;
+                                let cp = serde_json::from_slice::<Checkpoint>(&cp_bytes).ok()?;
+                                let bundle_bytes = core.store.blob(cp.bundle.digest.hex()).ok()??;
+                                let tar_bytes = match &cp.files {
+                                    Some(fd) => Some(core.store.blob(fd.hex()).ok()??),
+                                    None => None,
+                                };
+                                Some((cp_bytes, bundle_bytes, tar_bytes))
+                            })();
+                            match loaded {
+                                Some(mem) => Precheck::Ready(readers, (row_lin, lin_repo, lin_gen, creator), Some(mem)),
+                                None => Precheck::Refuse(ReasonCode::CheckpointIncomplete),
+                            }
+                        } else {
+                            Precheck::Ready(readers, (row_lin, lin_repo, lin_gen, creator), None)
+                        }
+                    }
                 }
-                None => None,
-            };
-            Some((cp_bytes, bundle_bytes, tar_bytes))
-        } else {
-            None
-        };
-        (readers, (row_lin, lin_repo, lin_gen, creator), mem)
+            }
+        }
+    };
+    let (readers, lin_meta, mem_fallback) = match pre {
+        Precheck::Skip => return Ok(VerifyOutcome::Skipped),
+        Precheck::Refuse(reason) => return mark_refused(shared, digest, reason),
+        Precheck::Ready(r, l, m) => (r, l, m),
     };
 
     let settings = settings.clone();

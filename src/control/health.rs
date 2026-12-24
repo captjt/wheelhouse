@@ -109,6 +109,9 @@ pub struct Facts {
     pub unreadable: Vec<String>,
     pub below_floor: u64,
     pub publisher_alerts: Vec<crate::control::publisher::PublisherAlert>,
+    pub hub_require_owner_token: bool,
+    pub control_repos: BTreeMap<String, std::path::PathBuf>,
+    pub state_dir: std::path::PathBuf,
 }
 
 impl Facts {
@@ -120,17 +123,30 @@ impl Facts {
     pub(crate) fn of_with(shared: &Shared, load: impl FnOnce() -> Value) -> Facts {
         let raw = load();
         let settings = crate::settings::registry::execution_settings_from(&raw);
+        let hub_require_owner_token = crate::control::auth::HubAuthConfig::from_settings(&raw).effective().require_owner_token;
         let unknown_stall = crate::settings::registry::liveness_settings_from(&raw).unknown_stall;
         let wh_rex = std::env::var_os("WH_REX").is_some();
         let skew = skew_lately();
         let unreadable = crate::control::changes::unreadable_lately();
         let below_floor = crate::control::compact::below_floor_seen();
+        let state_dir = crate::paths::state_dir();
+        let mut control_repos = BTreeMap::new();
+        if let Ok(c) = crate::review::config::load() {
+            for (slug, r) in c.repos {
+                control_repos.insert(slug, r.checkout);
+            }
+        }
+        if let Ok(c) = crate::build::config::load() {
+            for (slug, r) in c.repos {
+                control_repos.insert(slug, r.checkout);
+            }
+        }
         let (now, links, linked, worker, control_id) = {
             let core = shared.lock();
             (core.clock.wall(), core.workers.clone(), core.runs.linked(), core.runs.worker.clone(), cs::control_id(core.store.conn()).ok())
         };
         let publisher_alerts = control_id.map(crate::control::publisher::attention_for).unwrap_or_default();
-        Facts { now, links, worker, linked, settings, unknown_stall, wh_rex, skew, unreadable, below_floor, publisher_alerts }
+        Facts { now, links, worker, linked, settings, unknown_stall, wh_rex, skew, unreadable, below_floor, publisher_alerts, hub_require_owner_token, control_repos, state_dir }
     }
 }
 
@@ -218,6 +234,8 @@ pub fn checks(c: &Connection, f: &Facts) -> Result<Vec<Check>> {
     feed(c, f, &mut out)?;
     event_store(c, &mut out)?;
     disk(&ws, f, &mut out);
+    auth(c, f, &mut out)?;
+    control_repos(f, &mut out);
     invites(c, f, &mut out)?;
     effects(c, f, &mut out)?;
     lineages(c, f, &mut out)?;
@@ -698,6 +716,45 @@ fn disk(ws: &[WorkerRow], f: &Facts, out: &mut Vec<Check>) {
     }
 }
 
+/// Owner client auth: reports active `whown1_` owner tokens and whether
+/// `hub.require_owner_token` is enabled.
+fn auth(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
+    let active: i64 = c.query_row("SELECT COUNT(*) FROM exec_owner_tokens WHERE revoked_at IS NULL", [], |r| r.get(0)).unwrap_or(0);
+    let plural = if active == 1 { "" } else { "s" };
+    match (f.hub_require_owner_token, active) {
+        (true, 0) => out.push(Check::new("auth", Level::Bad, "hub.require_owner_token is on, but no active owner tokens exist", Some("wh auth token create --name laptop".into()))),
+        (true, n) => out.push(Check::new("auth", Level::Ok, format!("{n} active owner token{plural}; remote owner API requires bearer auth"), None)),
+        (false, 0) => out.push(Check::new("auth", Level::Note, "no owner tokens issued yet (hub.require_owner_token is off)", Some("wh auth token create --name laptop".into()))),
+        (false, n) => out.push(Check::new("auth", Level::Ok, format!("{n} active owner token{plural} (hub.require_owner_token is off)"), None)),
+    }
+    Ok(())
+}
+
+/// Control-plane repos: warns if any configured Review/Build repo has neither
+/// a local checkout nor a publisher bare mirror on this control plane yet.
+fn control_repos(f: &Facts, out: &mut Vec<Check>) {
+    if f.control_repos.is_empty() {
+        return;
+    }
+    let mut missing = 0usize;
+    for (repo, checkout) in &f.control_repos {
+        let ready = crate::control::bundles::resolve_repo_dir(repo, Some(checkout.as_path()), &f.state_dir).is_some();
+        if !ready {
+            missing += 1;
+            out.push(Check::new(
+                "control_repos",
+                Level::Warn,
+                format!("{repo} has no local checkout or publisher bare mirror on this control plane yet"),
+                Some(format!("configure a checkout or let the control plane mirror {repo} on first Review/Build/publish")),
+            ));
+        }
+    }
+    if missing == 0 {
+        let n = f.control_repos.len();
+        out.push(Check::new("control_repos", Level::Ok, format!("{n} control-plane repo{} ready", if n == 1 { "" } else { "s" }), None));
+    }
+}
+
 /// Invites: unused ones past their expiry are a `note`.
 fn invites(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
     let mut st = c.prepare("SELECT label FROM exec_invites WHERE used_at IS NULL AND expires_at < ?1 ORDER BY expires_at")?;
@@ -861,6 +918,9 @@ pub fn attention(core: &crate::hub::Core) -> Vec<Value> {
         unreadable: Vec::new(),
         below_floor: 0,
         publisher_alerts: Vec::new(),
+        hub_require_owner_token: false,
+        control_repos: BTreeMap::new(),
+        state_dir: std::path::PathBuf::new(),
     };
     let c = core.store.conn();
     let read = || -> Result<Vec<Check>> {

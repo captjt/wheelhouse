@@ -904,6 +904,7 @@ async fn sprint3_live_config_push_locks_allowed_folders_and_decoupled_checkouts(
 /// end-to-end, receives live `config.v1` pushes, and leaves zero `wheelhouse.db`.
 #[tokio::test]
 async fn sprint4_thin_worker_serve_zero_db_agent_proxy_and_config_sync() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
     let dir = TestDir(std::env::temp_dir().join(format!("wh-s4-thin-{}", cs::new_id().short())));
     let cp_dir = dir.0.join("cp");
     let worker_state = dir.0.join("worker-state");
@@ -1043,6 +1044,7 @@ async fn sprint4_thin_worker_serve_zero_db_agent_proxy_and_config_sync() {
 /// 5. Setting `report_unmanaged: false` via `config.v1` suppresses new unmanaged pane reporting.
 #[tokio::test]
 async fn sprint4_unmanaged_pane_auto_adopt_prompt_answer_rpc_restart_and_opt_out() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
     let dir = TestDir(std::env::temp_dir().join(format!("wh-s4-unmanaged-{}", cs::new_id().short())));
     let cp_dir = dir.0.join("cp");
     std::fs::create_dir_all(&cp_dir).unwrap();

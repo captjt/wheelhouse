@@ -578,6 +578,7 @@ async fn listen_now(shared: &Shared, id: &str, call: i64) -> Result<()> {
     }
     let tokens = &out["usage"];
     let session = out["session_id"].as_str().map(str::to_string);
+    let usage_rows = listener_usage_rows(id, call, &out, time::OffsetDateTime::now_utc().unix_timestamp());
     let mut core = shared.lock();
     // Numbered now, under the lock that appends them: another call on this
     // docket may have been read meanwhile, and numbers are the docket's.
@@ -605,7 +606,55 @@ async fn listen_now(shared: &Shared, id: &str, call: i64) -> Result<()> {
             "input": tokens["input_tokens"], "cache_read": tokens["cache_read_input_tokens"], "cache_write": tokens["cache_creation_input_tokens"], "output": tokens["output_tokens"],
         }, "cost_usd": out["total_cost_usd"] }),
     )?;
+    if !usage_rows.is_empty()
+        && let Err(e) = crate::store::upsert_usage_rows(core.store.conn(), &usage_rows, "local")
+    {
+        say!("calls: recording Listener usage for {id} call {call}: {e:#}");
+    }
     Ok(())
+}
+
+/// Extract Recap [`crate::usage::Row`]s from a completed Claude Listener JSON payload
+/// (`modelUsage` per-model breakdown if present, otherwise top-level `usage`), keyed
+/// by stable file id `listener:<docket>:<call>` so Listener spend shows up in Recap.
+pub(crate) fn listener_usage_rows(docket: &str, call: i64, out: &Value, unix_secs: i64) -> Vec<crate::usage::Row> {
+    let file = format!("listener:{docket}:{call}");
+    let minute = (unix_secs.max(0) / 60) * 60;
+    let clamp = |v: &Value| v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok())).unwrap_or(0).clamp(0, crate::usage::MAX_REPORTED_TOKENS);
+    let norm_model = |raw: &str| crate::review::agentcli::claude_model_name(raw).unwrap_or_else(|| raw.to_string());
+
+    if let Some(mu) = out["modelUsage"].as_object()
+        && !mu.is_empty()
+    {
+        let mut rows = Vec::new();
+        for (raw_model, m) in mu {
+            let input = clamp(&m["inputTokens"]).max(clamp(&m["input_tokens"]));
+            let cache_read = clamp(&m["cacheReadInputTokens"]).max(clamp(&m["cache_read_input_tokens"]));
+            let cache_write = clamp(&m["cacheCreationInputTokens"]).max(clamp(&m["cache_creation_input_tokens"]));
+            let output = clamp(&m["outputTokens"]).max(clamp(&m["output_tokens"]));
+            let tokens = [input, cache_read, cache_write, output];
+            if tokens.iter().all(|&t| t == 0) {
+                continue;
+            }
+            let write_1h = clamp(&m["cacheCreation"]["ephemeral_1h_input_tokens"]).max(clamp(&m["cache_creation"]["ephemeral_1h_input_tokens"])).min(cache_write);
+            rows.push(crate::usage::Row { file: file.clone(), minute, provider: "anthropic".into(), model: norm_model(raw_model), docket: docket.to_string(), tokens, write_1h });
+        }
+        if !rows.is_empty() {
+            return rows;
+        }
+    }
+
+    let u = &out["usage"];
+    if !u.is_object() {
+        return Vec::new();
+    }
+    let tokens = [clamp(&u["input_tokens"]), clamp(&u["cache_read_input_tokens"]), clamp(&u["cache_creation_input_tokens"]), clamp(&u["output_tokens"])];
+    if tokens.iter().all(|&t| t == 0) {
+        return Vec::new();
+    }
+    let write_1h = clamp(&u["cache_creation"]["ephemeral_1h_input_tokens"]).min(tokens[2]);
+    let raw_model = out["model"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("claude-sonnet-4-6");
+    vec![crate::usage::Row { file, minute, provider: "anthropic".into(), model: norm_model(raw_model), docket: docket.to_string(), tokens, write_1h }]
 }
 
 /// A stand-in Listener, for tests.
@@ -949,5 +998,53 @@ mod tests {
         // Your answers to proposals aren't decisions in force.
         assert!(crate::decisions::of_stored(&core.store.entries(&d).unwrap()).is_empty());
         assert!(core.verify(&d).unwrap().ok);
+    }
+
+    #[test]
+    fn listener_usage_rows_records_tokens_for_recap() {
+        let mut core = crate::hub::test_core();
+        let d = core.open(&Who::Owner, "Call spend", json!({ "protocol": "none" })).unwrap();
+
+        // 1. modelUsage breakdown (preferred Claude CLI JSON shape).
+        let out_mu = json!({
+            "modelUsage": {
+                "claude-sonnet-4-6": {
+                    "inputTokens": 1200,
+                    "cacheReadInputTokens": 4500,
+                    "cacheCreationInputTokens": 300,
+                    "outputTokens": 250
+                }
+            },
+            "total_cost_usd": 0.015
+        });
+        let rows = listener_usage_rows(&d, 4, &out_mu, 1_766_600_030);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].file, format!("listener:{d}:4"));
+        assert_eq!(rows[0].provider, "anthropic");
+        assert_eq!(rows[0].docket, d);
+        assert_eq!(rows[0].tokens, [1200, 4500, 300, 250]);
+        crate::store::upsert_usage_rows(core.store.conn(), &rows, "local").unwrap();
+
+        // 2. Top-level usage fallback.
+        let out_fb = json!({
+            "model": "claude-opus-4-6",
+            "usage": {
+                "input_tokens": 500,
+                "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 200,
+                "output_tokens": 80,
+                "cache_creation": { "ephemeral_1h_input_tokens": 50 }
+            }
+        });
+        let rows_fb = listener_usage_rows(&d, 5, &out_fb, 1_766_600_090);
+        assert_eq!(rows_fb.len(), 1);
+        assert_eq!(rows_fb[0].file, format!("listener:{d}:5"));
+        assert_eq!(rows_fb[0].tokens, [500, 100, 200, 80]);
+        assert_eq!(rows_fb[0].write_1h, 50);
+        crate::store::upsert_usage_rows(core.store.conn(), &rows_fb, "local").unwrap();
+
+        let total_rows: i64 =
+            core.store.conn().query_row("SELECT COUNT(*) FROM usage WHERE docket = ?1 AND worker = 'local' AND file LIKE 'listener:%'", [&d], |r| r.get(0)).unwrap();
+        assert_eq!(total_rows, 2);
     }
 }

@@ -55,9 +55,55 @@ impl Settings {
     pub fn resolve_clone(&self, repo: &str) -> Option<PathBuf> {
         match &self.clones {
             Some(m) => m.get(repo).cloned(),
-            None => crate::worker::workspace::configured_clones().remove(repo),
+            None => resolve_repo_dir(repo, crate::worker::workspace::configured_clones().get(repo).map(PathBuf::as_path), &crate::paths::state_dir()),
         }
     }
+}
+
+/// Resolve a control-plane git directory for `repo`: prefers an existing
+/// configured local checkout, falling back to the publisher's bare mirror at
+/// `<state_dir>/publisher/<owner>/<name>.git` when that bare mirror exists.
+pub fn resolve_repo_dir(repo: &str, configured: Option<&Path>, state_dir: &Path) -> Option<PathBuf> {
+    if let Some(p) = configured
+        && !p.as_os_str().is_empty()
+        && p.is_dir()
+    {
+        return Some(p.to_path_buf());
+    }
+    if let Ok(bare) = super::publisher::push::bare_clone_path(state_dir, repo)
+        && bare.join("HEAD").is_file()
+    {
+        return Some(bare);
+    }
+    None
+}
+
+/// Return a configured local checkout for `repo` if one exists on this host,
+/// otherwise ensure the publisher's bare mirror at `<state_dir>/publisher/<owner>/<name>.git`
+/// exists (cloning bare from origin if needed) so a completely headless control
+/// plane requires zero local user working checkouts.
+pub async fn ensure_control_repo(state_dir: &Path, repo: &str, env: &super::publisher::push::GitEnv) -> Result<PathBuf> {
+    if let Some(p) = current_settings().clones.as_ref().and_then(|m| m.get(repo)).filter(|p| p.is_dir()).cloned() {
+        return Ok(p);
+    }
+    if let Some(p) = resolve_repo_dir(repo, crate::worker::workspace::configured_clones().get(repo).map(PathBuf::as_path), state_dir) {
+        return Ok(p);
+    }
+    super::publisher::push::ensure_bare_mirror(state_dir, repo, env).await
+}
+
+/// Resolve an existing checkout or bare mirror for `repo` (preferring an explicit
+/// `configured` path if present and on disk), or lazily mirror it into
+/// `<state_dir>/publisher/<owner>/<name>.git` for headless control-plane use.
+pub async fn resolve_or_ensure_repo_dir(repo: &str, configured: Option<&Path>, state_dir: &Path) -> Result<PathBuf> {
+    if let Some(p) = resolve_repo_dir(repo, configured, state_dir) {
+        return Ok(p);
+    }
+    if let Some(p) = current_settings().resolve_clone(repo).filter(|p| p.is_dir()) {
+        return Ok(p);
+    }
+    let env = super::publisher::push::GitEnv { gh_config_dir: Some(super::publisher::push::gh_config_dir(state_dir)), ..Default::default() };
+    super::publisher::push::ensure_bare_mirror(state_dir, repo, &env).await
 }
 
 /// Process-wide test/runtime override for control-plane clone settings.
@@ -347,4 +393,152 @@ pub fn fail_a3b(core: &mut Core, me: AttemptRef, why: &str) -> Result<bool> {
         core.runs.wake();
     }
     Ok(ended)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::ids::{RunId, WorkerId};
+
+    fn git_sync(dir: &Path, args: &[&str]) -> String {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(dir).args(args);
+        cmd.env("GIT_AUTHOR_NAME", "test").env("GIT_AUTHOR_EMAIL", "test@test").env("GIT_COMMITTER_NAME", "test").env("GIT_COMMITTER_EMAIL", "test@test");
+        for (k, v) in crate::paths::test_git_env() {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Sprint 4 Task 4.3: a completely headless control plane (ZERO local user
+    /// working checkout!) mirrors a repo via `ensure_control_repo` into
+    /// `<WH_STATE>/publisher/<owner>/<name>.git`, and successfully runs:
+    /// 1. `bundles::cut_bundle` (thin & full)
+    /// 2. `checkpoints::make_branch_checkpoint` + `checkpoints::verify_with`
+    /// 3. `checks::repeat_with` (cloning a shared scratch repo from the bare mirror)
+    #[tokio::test]
+    async fn headless_bare_mirror_supports_bundles_checkpoints_and_repeat_checks() {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-s4-headless-{}", cs::new_id().short())));
+        let origin_bare = dir.0.join("origin/acme/headless.git");
+        let seed_wt = dir.0.join("seed-wt");
+        let state_dir = dir.0.join("state");
+        std::fs::create_dir_all(&origin_bare).unwrap();
+        std::fs::create_dir_all(&seed_wt).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Seed a bare origin with 2 commits and a passing check script, then DELETE seed_wt so ZERO user checkout exists!
+        git_sync(&origin_bare, &["init", "--bare", "-b", "main"]);
+        git_sync(&seed_wt, &["init", "-b", "main"]);
+        std::fs::write(seed_wt.join("README.md"), "v1\n").unwrap();
+        git_sync(&seed_wt, &["add", "."]);
+        git_sync(&seed_wt, &["commit", "-m", "initial"]);
+        let base_sha = git_sync(&seed_wt, &["rev-parse", "HEAD"]);
+        std::fs::write(seed_wt.join("README.md"), "v2\n").unwrap();
+        std::fs::write(seed_wt.join("check.txt"), "ok\n").unwrap();
+        git_sync(&seed_wt, &["add", "."]);
+        git_sync(&seed_wt, &["commit", "-m", "second"]);
+        let head_sha = git_sync(&seed_wt, &["rev-parse", "HEAD"]);
+        git_sync(&seed_wt, &["remote", "add", "origin", origin_bare.to_str().unwrap()]);
+        git_sync(&seed_wt, &["push", "origin", "main"]);
+        std::fs::remove_dir_all(&seed_wt).unwrap();
+        assert!(!seed_wt.exists(), "zero user working checkout must exist");
+
+        let base_oid = GitOid::parse(&base_sha).unwrap();
+        let head_oid = GitOid::parse(&head_sha).unwrap();
+
+        // Point GitEnv at our temp bare origin and a fake executable gh helper.
+        let fake_gh = dir.0.join("fake-gh");
+        std::fs::write(&fake_gh, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let git_env = crate::control::publisher::push::GitEnv {
+            gh_bin: Some(fake_gh),
+            gh_config_dir: Some(crate::control::publisher::push::gh_config_dir(&state_dir)),
+            extra_env: vec![("WH_GIT_BASE".into(), dir.0.join("origin").to_string_lossy().into_owned())],
+        };
+
+        // 1. ensure_control_repo mirrors into <state_dir>/publisher/acme/headless.git (bare).
+        let bare = ensure_control_repo(&state_dir, "acme/headless", &git_env).await.unwrap();
+        assert_eq!(bare, crate::control::publisher::push::bare_clone_path(&state_dir, "acme/headless").unwrap());
+        assert!(bare.join("HEAD").is_file());
+        assert_eq!(resolve_repo_dir("acme/headless", Some(&dir.0.join("no-such-checkout")), &state_dir), Some(bare.clone()));
+
+        let settings = Settings {
+            clones: Some(BTreeMap::from([("acme/headless".into(), bare.clone())])),
+            git: PathBuf::from("git"),
+            env: crate::paths::test_git_env().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            network_timeout: DEFAULT_NETWORK_TIMEOUT,
+        };
+
+        // 2. bundles::cut_bundle (thin & full) directly from bare mirror.
+        let (thin_bytes, thin_refs, eff_base) = cut_bundle(&bare, &settings.git, &settings.env, Some(&base_oid), &head_oid, false, "refs/wh/head").unwrap();
+        assert!(!thin_bytes.is_empty());
+        assert_eq!(eff_base, Some(base_oid.clone()));
+        assert_eq!(thin_refs.values().next(), Some(&head_oid));
+
+        // 3. checkpoints::make_branch_checkpoint + verify_with directly against bare mirror.
+        let shared = Shared::new(crate::hub::test_core());
+        let docket = shared.lock().open(&Who::Owner, "headless test", serde_json::json!({})).unwrap();
+        let lineage = format!("build:{docket}");
+        let attempt = AttemptRef { run: RunId(cs::new_id()), n: 1 };
+        let worker = WorkerId(cs::new_id());
+        let now = crate::time::now_ms();
+
+        let (cp, cp_manifest_bytes, cp_bundle_bytes) =
+            crate::control::checkpoints::make_branch_checkpoint(&settings, &lineage, 1, "acme/headless", &base_oid, &head_oid, "refs/wh/head", attempt, worker, &now).unwrap();
+        let cp_digest = Digest::of(&cp_manifest_bytes);
+        let cp_bundle_digest = cp.bundle.digest.clone();
+        {
+            let mut core = shared.lock();
+            core.store.put_blob(cp_bundle_digest.hex(), &cp_bundle_bytes, &now).unwrap();
+            core.store.put_blob(cp_digest.hex(), &cp_manifest_bytes, &now).unwrap();
+            let ws_key = format!("git:acme/headless:writable:{lineage}");
+            cs::enroll_embedded(core.store.conn(), worker, "mbp", "ed25519:test", &now).unwrap();
+            core.store
+                .conn()
+                .execute(
+                    "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, desired, status, revision, created_at, updated_at)
+                     VALUES (?1, ?2, 1, 'builder', '{}', 'sha256:0', '{}', 'owner', 'api', 'run', 'running', 1, ?3, ?3)",
+                    rusqlite::params![attempt.run.hex(), docket, now],
+                )
+                .unwrap();
+            core.store
+                .conn()
+                .execute(
+                    "INSERT INTO exec_attempts (run_id, n, worker_id, phase, revision, activation, kind, offer_id, workspace_key, created_at, updated_at)
+                     VALUES (?1, 1, ?2, 'running', 1, 'required', 'remote', ?3, ?4, ?5, ?5)",
+                    rusqlite::params![attempt.run.hex(), worker.hex(), cs::new_id().hex(), ws_key, now],
+                )
+                .unwrap();
+            core.store
+                .conn()
+                .execute(
+                    "INSERT INTO exec_lineages (lineage, repo, docket, generation, state, created_at, updated_at)
+                     VALUES (?1, 'acme/headless', ?2, 1, 'live', ?3, ?3)",
+                    rusqlite::params![lineage, docket, now],
+                )
+                .unwrap();
+            core.store
+                .conn()
+                .execute(
+                    "INSERT INTO exec_checkpoints (digest, lineage, generation, run_id, n, worker_id, tip, tree, state, at)
+                     VALUES (?1, ?2, 1, ?3, 1, ?4, ?5, ?6, 'pending', ?7)",
+                    rusqlite::params![cp_digest.as_str(), lineage, attempt.run.hex(), worker.hex(), head_oid.as_str(), cp.tree.as_str(), now],
+                )
+                .unwrap();
+        }
+        let outcome = crate::control::checkpoints::verify_with(&shared, &settings, &cp_digest).await.unwrap();
+        assert!(matches!(outcome, crate::control::checkpoints::VerifyOutcome::Verified { .. }), "verify_with failed: {outcome:?}");
+
+        // 4. checks::repeat_with runs against a shared scratch clone of the bare mirror!
+        let specs = vec![crate::build::config::CheckSpec { name: "has-file".into(), run: "test -f check.txt".into(), required: true, timeout: 30 }];
+        let results = crate::checks::repeat_with(&shared, &docket, &lineage, &head_oid, &bare, &specs, &[], &state_dir).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["ok"], serde_json::json!(true), "repeat check failed: {results:?}");
+    }
 }

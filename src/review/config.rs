@@ -183,7 +183,10 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
         if slug.split('/').count() != 2 {
             bail!("repos: {slug} isn't owner/name");
         }
-        let checkout = r["checkout"].as_str().ok_or_else(|| anyhow!("repos[\"{slug}\"].checkout is required"))?;
+        let checkout = match r["checkout"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => crate::paths::expand(p),
+            None => crate::control::publisher::push::bare_clone_path(&crate::paths::state_dir(), slug).unwrap_or_default(),
+        };
         let post = posting::parse(&r["post"], &format!("repos[\"{slug}\"].post"))?;
         let placement = match r["placement"].as_str() {
             Some(p) if !p.trim().is_empty() => {
@@ -197,7 +200,7 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
             _ => bail!("repos[\"{slug}\"].placement must be a string (auto, pool:<name>, or pin:<label>)"),
         };
         let requires = strings(&r["requires"]);
-        repos.insert(slug.clone(), Repo { checkout: crate::paths::expand(checkout), notes: r["notes"].as_str().unwrap_or("").to_string(), post, placement, requires });
+        repos.insert(slug.clone(), Repo { checkout, notes: r["notes"].as_str().unwrap_or("").to_string(), post, placement, requires });
     }
     if repos.is_empty() {
         bail!("the config lists no repos");

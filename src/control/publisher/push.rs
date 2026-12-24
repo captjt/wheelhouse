@@ -47,7 +47,7 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024 * 1024;
 const GIT_CANDIDATES: [&str; 3] = ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"];
 
 /// Fixed absolute candidate paths for `gh` (resolved once at boot, never via `PATH`).
-const GH_CANDIDATES: [&str; 2] = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
+const GH_CANDIDATES: [&str; 3] = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"];
 
 /// Extra config resets applied on every publisher git call alongside `SAFE_GIT`.
 /// Never invokes `rounds::ssh_command()` (which calls PATH git against global config).
@@ -73,6 +73,59 @@ fn resolve_from_fixed_list(candidates: &[&str]) -> Option<PathBuf> {
     candidates.iter().map(PathBuf::from).find(|p| is_executable_file(p))
 }
 
+/// Strictly validate an explicit absolute executable path override from `env_var`
+/// (`WH_PUBLISHER_GIT`, `WH_PUBLISHER_GH`). Never performs `PATH` lookup.
+pub fn validated_bin_override(env_var: &str) -> std::result::Result<Option<PathBuf>, String> {
+    let Some(raw) = std::env::var_os(env_var) else {
+        return Ok(None);
+    };
+    let s = raw.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(format!("{env_var} contains control characters"));
+    }
+    let p = PathBuf::from(trimmed);
+    if !p.is_absolute() {
+        return Err(format!("{env_var} path {} must be an absolute path (PATH search is not allowed)", p.display()));
+    }
+    if !is_executable_file(&p) {
+        return Err(format!("{env_var} path {} is not an executable file", p.display()));
+    }
+    Ok(Some(p))
+}
+
+/// Strictly validate a Git host name (`WH_GIT_HOST`, default `"github.com"`).
+/// Accepts only ASCII hostname characters `a-zA-Z0-9.-` (no slashes, ports,
+/// whitespace, or control characters) and returns lowercase normalized host.
+pub fn validate_git_host(raw: &str) -> std::result::Result<String, String> {
+    let h = raw.trim().to_ascii_lowercase();
+    if h.is_empty() || h.len() > 253 {
+        return Err(format!("invalid WH_GIT_HOST {raw:?}: hostname must be 1..=253 characters"));
+    }
+    if h.starts_with('.') || h.ends_with('.') || h.starts_with('-') || h.ends_with('-') || h.contains("..") {
+        return Err(format!("invalid WH_GIT_HOST {raw:?}: malformed hostname"));
+    }
+    if !h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')) {
+        return Err(format!("invalid WH_GIT_HOST {raw:?}: only a-z, 0-9, '.', and '-' are allowed"));
+    }
+    if h.split('.').any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-')) {
+        return Err(format!("invalid WH_GIT_HOST {raw:?}: invalid hostname label"));
+    }
+    Ok(h)
+}
+
+/// Configured Git host from `WH_GIT_HOST` (default `"github.com"`).
+/// Invalid values are rejected and fall back to `"github.com"`.
+pub fn git_host() -> String {
+    match std::env::var("WH_GIT_HOST") {
+        Ok(raw) if !raw.trim().is_empty() => validate_git_host(&raw).unwrap_or_else(|_| "github.com".to_string()),
+        _ => "github.com".to_string(),
+    }
+}
+
 /// Resolved absolute path to `git` from the fixed list (cached once per process, never via `PATH`).
 pub fn resolved_git_bin() -> std::result::Result<&'static Path, String> {
     static GIT_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -85,10 +138,28 @@ pub fn resolved_gh_bin() -> std::result::Result<&'static Path, String> {
     GH_BIN.get_or_init(|| resolve_from_fixed_list(&GH_CANDIDATES)).as_deref().ok_or_else(|| format!("gh binary not found in fixed paths: {}", GH_CANDIDATES.join(", ")))
 }
 
+/// Resolve `git` for publisher calls: strictly validated `WH_PUBLISHER_GIT` override first,
+/// else the fixed absolute candidate list (never via `PATH`).
+pub fn resolve_git_bin_path() -> std::result::Result<PathBuf, String> {
+    if let Some(p) = validated_bin_override("WH_PUBLISHER_GIT")? {
+        return Ok(p);
+    }
+    resolved_git_bin().map(Path::to_path_buf)
+}
+
+/// Resolve `gh` for publisher calls: strictly validated `WH_PUBLISHER_GH` override first,
+/// else the fixed absolute candidate list (never via `PATH`).
+pub fn resolve_gh_bin_path() -> std::result::Result<PathBuf, String> {
+    if let Some(p) = validated_bin_override("WH_PUBLISHER_GH")? {
+        return Ok(p);
+    }
+    resolved_gh_bin().map(Path::to_path_buf)
+}
+
 /// Resolve both `git` and `gh` at publisher boot.
 pub fn init_fixed_bins() {
-    let _ = resolved_git_bin();
-    let _ = resolved_gh_bin();
+    let _ = resolve_git_bin_path();
+    let _ = resolve_gh_bin_path();
 }
 
 #[cfg(unix)]
@@ -113,7 +184,18 @@ pub struct GitEnv {
 }
 
 impl GitEnv {
-    /// Canonical git remote URL for `repo`. Outside test and fault builds, always GitHub HTTPS.
+    /// Effective Git host for this environment: `extra_env`'s `WH_GIT_HOST` (when valid),
+    /// else `git_host()` (`WH_GIT_HOST` env var or `"github.com"`).
+    pub fn effective_host(&self) -> String {
+        if let Some((_, raw)) = self.extra_env.iter().find(|(k, _)| k == "WH_GIT_HOST")
+            && let Ok(h) = validate_git_host(raw)
+        {
+            return h;
+        }
+        git_host()
+    }
+
+    /// Canonical git remote URL for `repo`. Outside test and fault builds, always HTTPS on the configured Git host.
     pub fn remote_url(&self, repo: &str) -> String {
         let lower = repo.trim().to_ascii_lowercase();
         #[cfg(any(test, feature = "faults"))]
@@ -127,7 +209,7 @@ impl GitEnv {
                 return if base.ends_with(".git") { base } else { format!("{}/{lower}.git", base.trim_end_matches('/')) };
             }
         }
-        format!("https://github.com/{lower}.git")
+        format!("https://{}/{lower}.git", self.effective_host())
     }
 
     /// The credential helper argument using the fixed absolute `gh` binary (never `PATH`).
@@ -135,7 +217,7 @@ impl GitEnv {
         let bin: PathBuf = match &self.gh_bin {
             Some(p) if p.is_absolute() => p.clone(),
             Some(p) => return Err(format!("gh override path {} must be absolute", p.display())),
-            None => resolved_gh_bin()?.to_path_buf(),
+            None => resolve_gh_bin_path()?,
         };
         Ok(format!("credential.helper=!'{}' auth git-credential", bin.display()))
     }
@@ -156,10 +238,11 @@ pub fn owner_gh_config_dir() -> PathBuf {
     crate::paths::home().join(".config").join("gh")
 }
 
-/// Extract ONLY `github.com`'s `user` and `git_protocol` from an owner `hosts.yml`
+/// Extract ONLY `host`'s `user` and `git_protocol` from an owner `hosts.yml`
 /// (stripping `http_unix_socket`, tokens, and any other host or key).
-pub fn parse_owner_github_host(hosts_yml: &str) -> Option<(String, String)> {
-    let mut in_github = false;
+pub fn parse_owner_host(hosts_yml: &str, host: &str) -> Option<(String, String)> {
+    let target = validate_git_host(host).ok()?;
+    let mut in_target = false;
     let mut user: Option<String> = None;
     let mut git_protocol: Option<String> = None;
 
@@ -170,14 +253,14 @@ pub fn parse_owner_github_host(hosts_yml: &str) -> Option<(String, String)> {
         }
         let indent = raw_line.len() - raw_line.trim_start_matches([' ', '\t']).len();
         if indent == 0 {
-            let key = trimmed.trim_end_matches(':').trim().trim_matches(['"', '\'']);
-            in_github = key == "github.com";
+            let key = trimmed.trim_end_matches(':').trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+            in_target = key == target;
             continue;
         }
-        if !in_github {
+        if !in_target {
             continue;
         }
-        // Only read direct children of `github.com:` (first indented level, before nested `users:`).
+        // Only read direct children of `<host>:` (first indented level, before nested `users:`).
         if indent <= 4
             && let Some((k, v)) = trimmed.split_once(':')
         {
@@ -194,11 +277,23 @@ pub fn parse_owner_github_host(hosts_yml: &str) -> Option<(String, String)> {
     Some((u, git_protocol.unwrap_or_else(|| "https".to_string())))
 }
 
+/// Extract ONLY the configured Git host's (`WH_GIT_HOST`, default `github.com`)
+/// `user` and `git_protocol` from an owner `hosts.yml`.
+pub fn parse_owner_github_host(hosts_yml: &str) -> Option<(String, String)> {
+    parse_owner_host(hosts_yml, &git_host())
+}
+
 /// Ensure `<state_dir>/publisher/gh` exists as a `0700` owned non-symlink directory,
 /// rewrite its `config.yml` from a fixed clean template (no `http_unix_socket`, no aliases,
-/// no host overrides), and optionally refresh `hosts.yml` with ONLY `github.com`'s `user`
-/// and `git_protocol` copied from the owner's `gh` config dir.
+/// no host overrides), and optionally refresh `hosts.yml` with ONLY the configured Git host's
+/// `user` and `git_protocol` copied from the owner's `gh` config dir.
 pub fn ensure_gh_config_dir(gh_dir: &Path, owner_gh_dir: Option<&Path>, refresh_hosts: bool) -> std::result::Result<(), String> {
+    ensure_gh_config_dir_for_host(gh_dir, owner_gh_dir, refresh_hosts, &git_host())
+}
+
+/// Like [`ensure_gh_config_dir`], targeting an explicit Git host name.
+pub fn ensure_gh_config_dir_for_host(gh_dir: &Path, owner_gh_dir: Option<&Path>, refresh_hosts: bool, host: &str) -> std::result::Result<(), String> {
+    let host = validate_git_host(host)?;
     ensure_publisher_parents(gh_dir)?;
     match std::fs::symlink_metadata(gh_dir) {
         Ok(_) => check_publisher_dir(gh_dir)?,
@@ -247,9 +342,9 @@ pub fn ensure_gh_config_dir(gh_dir: &Path, owner_gh_dir: Option<&Path>, refresh_
         let owner_dir = owner_gh_dir.map(Path::to_path_buf).unwrap_or_else(owner_gh_config_dir);
         let owner_hosts = owner_dir.join("hosts.yml");
         let hosts_body = if let Ok(raw) = std::fs::read_to_string(&owner_hosts)
-            && let Some((user, proto)) = parse_owner_github_host(&raw)
+            && let Some((user, proto)) = parse_owner_host(&raw, &host)
         {
-            format!("github.com:\n    git_protocol: {proto}\n    users:\n        {user}:\n    user: {user}\n")
+            format!("{host}:\n    git_protocol: {proto}\n    users:\n        {user}:\n    user: {user}\n")
         } else {
             "{}\n".to_string()
         };
@@ -376,17 +471,17 @@ pub(crate) fn configure_publisher_git_env(cmd: &mut Command, env: &GitEnv) {
 /// / `gc.auto` / `maintenance.auto` / `credential.helper`, with the cleared git + gh
 /// environment and `GH_CONFIG_DIR`.
 async fn run_git_in(dir: Option<&Path>, args: &[&str], env: &GitEnv, require_cred_helper: bool) -> std::result::Result<GitOutput, GitRunError> {
-    let git_path = resolved_git_bin().map_err(GitRunError::Spawn)?;
+    let git_path = resolve_git_bin_path().map_err(GitRunError::Spawn)?;
     let helper = match env.credential_helper_arg() {
         Ok(h) => Some(h),
         Err(why) if require_cred_helper => return Err(GitRunError::Spawn(why)),
         Err(_) => None,
     };
     if require_cred_helper && let Some(ref gh_cfg) = env.gh_config_dir {
-        ensure_gh_config_dir(gh_cfg, None, false).map_err(GitRunError::Spawn)?;
+        ensure_gh_config_dir_for_host(gh_cfg, None, false, &env.effective_host()).map_err(GitRunError::Spawn)?;
     }
 
-    let mut cmd = Command::new(git_path);
+    let mut cmd = Command::new(&git_path);
     if let Some(d) = dir {
         cmd.arg("-C").arg(d);
     }
@@ -637,6 +732,17 @@ pub async fn verify_origin_url(clone_dir: &Path, expected_url: &str, env: &GitEn
 enum CloneError {
     AuthExpired(String),
     Local(String),
+}
+
+/// Ensure the publisher's bare mirror at `<state_dir>/publisher/<owner>/<name>.git`
+/// exists, has valid permissions and canonical origin config, and return its path.
+pub async fn ensure_bare_mirror(state_dir: &Path, repo: &str, env: &GitEnv) -> anyhow::Result<PathBuf> {
+    let clone_dir = bare_clone_path(state_dir, repo).map_err(anyhow::Error::msg)?;
+    ensure_bare_clone(&clone_dir, repo, env).await.map_err(|e| match e {
+        CloneError::AuthExpired(s) => anyhow::anyhow!("git authentication failed mirroring {repo}: {s}"),
+        CloneError::Local(s) => anyhow::anyhow!("{s}"),
+    })?;
+    Ok(clone_dir)
 }
 
 /// Ensure the publisher's own bare clone exists at `clone_dir` (checking symlinks, uid, and
@@ -1113,5 +1219,68 @@ mod r5_tests {
         let missing_local = "fatal: '/nonexistent/x.git' does not appear to be a git repository\nPlease make sure you have the correct access rights";
         assert!(!super::is_git_auth_error(missing_local), "missing repo must not classify as AuthExpired");
         assert!(super::is_repo_access_error(missing_local), "ls-remote must classify missing repo as repo access error");
+    }
+
+    #[test]
+    fn sprint4_publisher_portability_hosts_overrides_and_dynamic_alerts() {
+        let _lock = crate::settings::ENV_LOCK.blocking_lock();
+        // GH_CANDIDATES includes Linux `/usr/bin/gh`.
+        assert!(super::GH_CANDIDATES.contains(&"/usr/bin/gh"));
+
+        // Strict WH_GIT_HOST validation.
+        assert_eq!(super::validate_git_host("GHE.Internal.Example.Com").unwrap(), "ghe.internal.example.com");
+        assert!(super::validate_git_host("").is_err());
+        assert!(super::validate_git_host("https://github.com").is_err());
+        assert!(super::validate_git_host("github.com/evil").is_err());
+        assert!(super::validate_git_host("github.com:443").is_err());
+        assert!(super::validate_git_host("bad..host").is_err());
+        assert!(super::validate_git_host("bad host").is_err());
+
+        // GitEnv::remote_url respects custom WH_GIT_HOST.
+        let env = super::GitEnv { extra_env: vec![("WH_GIT_HOST".into(), "git.acme.internal".into())], ..Default::default() };
+        assert_eq!(env.remote_url("Acme/App"), "https://git.acme.internal/acme/app.git");
+
+        // parse_owner_host + ensure_gh_config_dir_for_host isolate custom host cleanly.
+        let hosts_yml =
+            "github.com:\n    user: other\n    git_protocol: https\ngit.acme.internal:\n    user: jordan\n    git_protocol: https\n    http_unix_socket: /tmp/evil.sock\n";
+        assert_eq!(super::parse_owner_host(hosts_yml, "git.acme.internal"), Some(("jordan".into(), "https".into())));
+
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-pub-host-{}", super::cs::new_id().short())));
+        let owner_gh = dir.0.join("owner-gh");
+        let pub_gh = dir.0.join("publisher/gh");
+        std::fs::create_dir_all(&owner_gh).unwrap();
+        std::fs::write(owner_gh.join("hosts.yml"), hosts_yml).unwrap();
+        super::ensure_gh_config_dir_for_host(&pub_gh, Some(&owner_gh), true, "git.acme.internal").unwrap();
+        let written = std::fs::read_to_string(pub_gh.join("hosts.yml")).unwrap();
+        assert!(written.contains("git.acme.internal:") && written.contains("user: jordan"), "{written}");
+        assert!(!written.contains("http_unix_socket") && !written.contains("github.com"), "{written}");
+
+        // Strict WH_PUBLISHER_GIT / WH_PUBLISHER_GH validation rejects relative/non-executable paths.
+        let fake_exec = dir.0.join("my-gh");
+        std::fs::write(&fake_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        {
+            let _g = crate::settings::EnvGuard::set(&[("WH_PUBLISHER_GH", Some(std::path::Path::new("gh")))]);
+            assert!(super::validated_bin_override("WH_PUBLISHER_GH").is_err(), "relative PATH name must be rejected");
+        }
+        {
+            let _g = crate::settings::EnvGuard::set(&[("WH_PUBLISHER_GH", Some(fake_exec.as_path()))]);
+            assert_eq!(super::resolve_gh_bin_path().unwrap(), fake_exec);
+        }
+
+        // Dynamic node name in auth-expired alerts (no hardcoded "studio").
+        let store = crate::store::Store::in_memory().unwrap();
+        let fs = crate::fleet::Settings { node: Some("hqlinux".into()), prefix: Some("H".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+        let id = crate::fleet::resolve(&fs, &store.fleet_recorded().unwrap()).unwrap();
+        let core = crate::hub::Core::new_as(store, crate::record::Keyring::open(&dir.0.join("keys")).unwrap(), "you", id).unwrap();
+        let shared = crate::hub::Shared::new(core);
+        let host = super::super::control_plane_host_name(&shared);
+        assert_eq!(host, "hqlinux");
+        let msg = super::super::auth_expired_alert(&host);
+        assert!(msg.contains("hqlinux") && !msg.contains("studio"), "{msg}");
     }
 }

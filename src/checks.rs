@@ -74,7 +74,7 @@ pub fn target(shared: &Shared, docket: &str) -> Result<Target> {
     }
     let cwd = state.as_ref().and_then(|s| s.home_cwd()).map(crate::paths::expand).ok_or_else(|| anyhow!("{docket} has no worktree or folder to check"))?;
     for (repo, r) in &cfg.repos {
-        if cwd.starts_with(&r.checkout) {
+        if !r.checkout.as_os_str().is_empty() && cwd.starts_with(&r.checkout) {
             return Ok(Target { repo: repo.clone(), dir: cwd, base: None, specs: r.checks.clone(), path: cfg.path_dirs.clone() });
         }
     }
@@ -88,7 +88,7 @@ pub fn target_for_dir(cfg: &crate::build::config::Config, cwd: &Path) -> Result<
     // The same folder by any name it has here (`/var` is `/private/var`).
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     for (repo, r) in &cfg.repos {
-        if cwd.starts_with(&r.checkout) || real(cwd).starts_with(real(&r.checkout)) {
+        if !r.checkout.as_os_str().is_empty() && (cwd.starts_with(&r.checkout) || real(cwd).starts_with(real(&r.checkout))) {
             return Ok(Target { repo: repo.clone(), dir: cwd.to_path_buf(), base: None, specs: r.checks.clone(), path: cfg.path_dirs.clone() });
         }
     }
@@ -666,7 +666,9 @@ async fn repeat_with_optional_run(shared: &Shared, docket: &str, lineage: &str, 
             .ok_or_else(|| anyhow!("no lineage {lineage}"))?
     };
     let r = cfg.repos.get(&repo).ok_or_else(|| anyhow!("{repo} isn't configured in build.lua"))?;
-    repeat_with_run(shared, docket, lineage, &head, &r.checkout, &r.checks, &cfg.path_dirs, &crate::paths::state_dir(), run_id).await
+    let state_dir = crate::paths::state_dir();
+    let clone = crate::control::bundles::resolve_or_ensure_repo_dir(&repo, Some(&r.checkout), &state_dir).await?;
+    repeat_with_run(shared, docket, lineage, &head, &clone, &r.checks, &cfg.path_dirs, &state_dir, run_id).await
 }
 
 /// Testable core of [`repeat`], taking the control plane's clone, check specs,

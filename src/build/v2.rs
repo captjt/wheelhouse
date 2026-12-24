@@ -395,7 +395,8 @@ fn parked_attention(shared: &Shared, t: &Task) -> Option<Attention> {
 /// Fetch a verified `ReturnBundle` into the control plane's clone off the hub
 /// lock and inspect commit count, `.tmp/` files, commit log, and reply SHAs.
 pub async fn verify_and_inspect_bundle(shared: &Shared, cfg: &Config, t: &Task, rb: &ReturnBundle, from_sha: &str, reply_shas: &[String]) -> Result<BundleCheck> {
-    let checkout = cfg.repos.get(&t.repo).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?.checkout.clone();
+    let configured = cfg.repos.get(&t.repo).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?.checkout.clone();
+    let checkout = crate::control::bundles::resolve_or_ensure_repo_dir(&t.repo, Some(&configured), &crate::paths::state_dir()).await?;
     let bytes = shared.lock().store.blob(rb.digest.hex())?.ok_or_else(|| anyhow!("return bundle blob {} is missing", rb.digest))?;
     if Digest::of(&bytes) != rb.digest {
         bail!("return bundle digest mismatch for {}", rb.digest);
@@ -449,7 +450,7 @@ pub async fn verify_and_inspect_bundle(shared: &Shared, cfg: &Config, t: &Task, 
 /// Remove the temporary control-plane ref `refs/wh/build/<docket>` when a Build ends.
 pub async fn cleanup_control_ref(shared: &Shared, t: &Task) {
     let Ok(cfg) = super::config(shared) else { return };
-    let Some(checkout) = cfg.repos.get(&t.repo).map(|r| r.checkout.clone()) else { return };
+    let Some(checkout) = crate::control::bundles::resolve_repo_dir(&t.repo, cfg.repos.get(&t.repo).map(|r| r.checkout.as_path()), &crate::paths::state_dir()) else { return };
     let docket = t.docket.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let lock = crate::control::bundles::clone_lock(&checkout);
@@ -529,14 +530,14 @@ fn render_briefs(cfg: &Config, t: &Task, login: &str, names: &[&'static str], ex
 pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     steps::refuse_if_not_intake(shared)?;
     let repo = cfg.repos.get(&t.repo).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?.clone();
-    let checkout = repo.checkout.clone();
+    let checkout = crate::control::bundles::resolve_or_ensure_repo_dir(&t.repo, Some(&repo.checkout), &crate::paths::state_dir()).await?;
     let base = t.base.clone().or(repo.base.clone()).unwrap_or_else(|| "main".into());
     fetch(&checkout, &t.repo, &[format!("+refs/heads/{base}:refs/remotes/origin/{base}")]).await?;
     let branch = t.branch.clone().unwrap_or_else(|| {
         let k = if t.source == "github" { t.key.rsplit('#').next().unwrap_or(&t.key).to_string() } else { t.key.to_lowercase() };
         format!("{}{}-{}", cfg.branch_prefix, k, steps::slug(&t.title, 40)).trim_end_matches('-').to_string()
     });
-    let url = format!("{}/{}.git", std::env::var("WH_GIT_BASE").unwrap_or_else(|_| "https://github.com".into()), t.repo);
+    let url = format!("{}/{}.git", std::env::var("WH_GIT_BASE").unwrap_or_else(|_| format!("https://{}", crate::control::publisher::push::git_host())), t.repo);
     let remote = git(
         &checkout,
         &["-c", "credential.helper=", "-c", &format!("credential.helper=!'{}' auth git-credential", github::gh_bin().display()), "ls-remote", "--heads", &url, &branch],
@@ -1688,7 +1689,8 @@ async fn answer(shared: &Shared, cfg: &Config, t: &mut Task, what: &str, r: Repl
 /// Start a v2 address round on the writable lineage.
 pub async fn address_start(shared: &Shared, cfg: &Config, t: &mut Task, o: Open) -> Result<()> {
     steps::refuse_if_not_intake(shared)?;
-    let checkout = cfg.repos.get(&t.repo).map(|r| r.checkout.clone()).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?;
+    let configured = cfg.repos.get(&t.repo).map(|r| r.checkout.clone()).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?;
+    let checkout = crate::control::bundles::resolve_or_ensure_repo_dir(&t.repo, Some(&configured), &crate::paths::state_dir()).await?;
     let (branch, base) = (t.branch.clone().unwrap_or_default(), t.base.clone().unwrap_or_else(|| o.base.clone()));
     fetch(&checkout, &t.repo, &[format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"), format!("+refs/heads/{base}:refs/remotes/origin/{base}")]).await?;
     let remote = git(&checkout, &["rev-parse", &format!("origin/{branch}")]).await?.trim().to_string();
