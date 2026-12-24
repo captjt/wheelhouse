@@ -897,7 +897,7 @@ struct PaneSheet: View {
                     }
                     .disabled(remote.unreachable)
                     .help(remote.unreachable ? remote.words : "Bring \(remote.alias)'s pane to the front on \(remote.worker)")
-                } else if away == nil {
+                } else if away == nil, store.hub.isLocalHub {
                     Button("Open in \(runtime)", systemImage: "terminal") { store.openInRex(id, block: act) }
                         .disabled(staleWhy != nil)
                         .help(staleWhy ?? "Bring the pane to the front in \(runtime)")

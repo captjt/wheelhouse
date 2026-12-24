@@ -298,8 +298,8 @@ struct DocketView: View {
             }
             if let l = d.live {
                 let reason = store.state?.staleReason(for: l)
-                // Another Mac's docket: its panes are that Mac's; Peek shows their screen here.
-                if d.penAway == nil {
+                // Another Mac's docket or remote hub: its panes aren't on this Mac; Peek shows their screen here.
+                if d.penAway == nil, store.hub.isLocalHub {
                     Button("Open in \(d.runtime)", systemImage: "terminal") { store.openInRex(d.id) }
                         .controlSize(.small)
                         .disabled(reason != nil)
@@ -347,7 +347,7 @@ struct DocketView: View {
                 if l.stale {
                     StaleChip(live: l, reason: reason)
                 }
-                if d.penAway == nil {
+                if d.penAway == nil, store.hub.isLocalHub {
                     Button { store.openInRex(d.id) } label: { Label("Open in \(d.runtime)", systemImage: "terminal") }
                         .disabled(reason != nil)
                         .help(reason ?? "Bring the agent's pane to the front in \(d.runtime) (O)")
@@ -552,10 +552,14 @@ struct DocketBody: View {
                             AnswerButtons(d: d, block: block, live: l)
                         } else if let on = l.answerOn, !l.away {
                             Text("Answer it on \(macName(on))").font(.system(size: 12)).foregroundStyle(K.muted)
-                        } else {
+                        } else if store.hub.isLocalHub {
                             Button("Answer in \(runtime)") { store.openInRex(d.id, block: block) }
                                 .disabled(reason != nil)
                                 .help(reason ?? "Answer in \(runtime)")
+                        } else {
+                            Button("Peek pane") { nav.peek(d.id, block: block) }
+                                .disabled(reason != nil)
+                                .help(reason ?? "Peek at the pane here")
                         }
                     }
                 } else if l.state == .error {
@@ -1266,8 +1270,8 @@ struct Properties: View {
                         } else {
                             Button {
                                 if let l = a.live, !l.stale {
-                                    // Another Mac's docket: its screen, here; its pane is that Mac's.
-                                    if d.penAway == nil { store.openInRex(d.id, block: d.blockFor(a)) } else { nav.peek(d.id, block: d.blockFor(a)) }
+                                    // Another Mac's docket or remote hub: its screen, here; its pane is that Mac's.
+                                    if d.penAway == nil, store.hub.isLocalHub { store.openInRex(d.id, block: d.blockFor(a)) } else { nav.peek(d.id, block: d.blockFor(a)) }
                                 }
                             } label: {
                                 HStack(spacing: 6) {
@@ -1281,14 +1285,20 @@ struct Properties: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(a.live == nil || reason != nil)
-                            .help(reason ?? (a.live == nil ? "" : "Open the pane in \(a.runtime)"))
+                            .help(reason ?? (a.live == nil ? "" : (store.hub.isLocalHub ? "Open the pane in \(a.runtime)" : "Peek at the pane")))
                         }
                     }
                     if let cwd = a.cwd {
                         prop("Folder") {
-                            Button(shortPath(cwd)) { NSWorkspace.shared.open(URL(fileURLWithPath: cwd)) }
-                                .buttonStyle(.plain).help("\(cwd)\nClick to open it in Finder")
-                                .contextMenu { Button("Copy Path") { copy(cwd) } }
+                            if store.hub.isLocalHub && remote == nil {
+                                Button(shortPath(cwd)) { NSWorkspace.shared.open(URL(fileURLWithPath: cwd)) }
+                                    .buttonStyle(.plain).help("\(cwd)\nClick to open it in Finder")
+                                    .contextMenu { Button("Copy Path") { copy(cwd) } }
+                            } else {
+                                Button(shortPath(cwd)) { copy(cwd) }
+                                    .buttonStyle(.plain).help("\(cwd)\nRemote path — click to copy")
+                                    .contextMenu { Button("Copy Path") { copy(cwd) } }
+                            }
                         }
                     }
                     if let s = a.session ?? d.session {
@@ -1571,7 +1581,7 @@ struct AgentLine: View {
             Spacer(minLength: 8)
             if l != nil, a.on {
                 HStack(spacing: 6) {
-                    if d.penAway == nil {
+                    if d.penAway == nil, store.hub.isLocalHub {
                         Button("Open in \(a.runtime)", systemImage: "terminal") { store.openInRex(d.id, block: block) }
                             .labelStyle(.iconOnly)
                             .disabled(reason != nil)

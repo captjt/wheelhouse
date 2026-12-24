@@ -296,7 +296,11 @@ struct InboxScreen: View {
             } else if let l = item?.live, l.remote, let b = l.binding, !l.stale {
                 store.focusRemote(binding: b, worker: l.worker ?? "worker")
             } else if let d, let l = item?.live ?? d.live, !l.stale {
-                store.openInRex(d.id, block: d.blockFor(item?.agent))
+                if store.hub.isLocalHub && d.penAway == nil {
+                    store.openInRex(d.id, block: d.blockFor(item?.agent))
+                } else {
+                    nav.peek(d.id, block: d.blockFor(item?.agent))
+                }
             }
         case "a":
             if let rp = item?.remotePrompt {

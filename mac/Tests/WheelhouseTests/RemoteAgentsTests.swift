@@ -354,3 +354,41 @@ private func object(_ x: some Encodable) throws -> Any { try JSONSerialization.j
     #expect(book.orderedProviders.count == 1)
     #expect(book.provider("p1")?.label == "docker-eu")
 }
+
+@Test func hubClientDetectsLoopbackAndGatesClientMacOnRemoteHub() throws {
+    #expect(HubClient.isLocal(url: try #require(URL(string: "http://127.0.0.1:7500"))))
+    #expect(HubClient.isLocal(url: try #require(URL(string: "http://localhost:7500"))))
+    #expect(HubClient.isLocal(url: try #require(URL(string: "http://LOCALHOST:7500"))))
+    #expect(HubClient.isLocal(url: try #require(URL(string: "http://[::1]:7500"))))
+    #expect(!HubClient.isLocal(url: try #require(URL(string: "https://studio.tailnet.ts.net"))))
+    #expect(!HubClient.isLocal(url: try #require(URL(string: "http://100.64.0.12:7500"))))
+
+    // Only local loopback hubs receive `?client=mac` so remote Mac clients never suppress Studio's notifications.
+    #expect(HubClient.eventsPath(notifies: true, isLocalHub: true) == "/api/events?client=mac")
+    #expect(HubClient.eventsPath(notifies: false, isLocalHub: true) == "/api/events")
+    #expect(HubClient.eventsPath(notifies: true, isLocalHub: false) == "/api/events")
+    #expect(HubClient.eventsPath(notifies: false, isLocalHub: false) == "/api/events")
+}
+
+@Test @MainActor func storeResetForHubSwitchClearsCachedStateAndResetsRunBook() throws {
+    let store = Store()
+    let nav = Nav.main
+    nav.select("D-99", in: .active)
+    nav.current = "D-99"
+    let epochBefore = store.epoch
+    let trafficBefore = store.trafficResets
+
+    store.resetForHubSwitch(clearNav: true)
+
+    #expect(store.state == nil)
+    #expect(!store.hasState)
+    #expect(store.inbox.isEmpty)
+    #expect(store.concerns.isEmpty)
+    #expect(store.urgent == 0)
+    #expect(store.epoch == epochBefore + 1)
+    #expect(store.trafficResets == trafficBefore + 1)
+    #expect(nav.selected(.active) == nil)
+    #expect(nav.current == nil)
+    #expect(store.runBook.cursor == nil)
+    #expect(store.runBook.resnapshotting == true)
+}

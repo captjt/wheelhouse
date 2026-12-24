@@ -3712,9 +3712,11 @@ struct AddRepoSheet: View {
                 TextField("GitHub repo", text: $slug, prompt: Text("owner/name"))
                     .font(.system(size: 12.5, design: .monospaced))
                 HStack(spacing: 6) {
-                    TextField("Local checkout", text: $checkout, prompt: Text("~/code/repo"))
+                    TextField(Store.shared.hub.isLocalHub ? "Local checkout" : "Checkout on hub", text: $checkout, prompt: Text("~/code/repo"))
                         .font(.system(size: 12.5, design: .monospaced))
-                    Button("Choose…") { pickFolder() }.controlSize(.small)
+                    if Store.shared.hub.isLocalHub {
+                        Button("Choose…") { pickFolder() }.controlSize(.small)
+                    }
                 }
                 Toggle("Enable for Build", isOn: $forBuild)
                 Toggle("Enable for Review", isOn: $forReview)
@@ -3725,7 +3727,7 @@ struct AddRepoSheet: View {
             }
             .formStyle(.grouped)
             .scrollDisabled(true)
-            Text("The checkout must be an existing git repository on this Mac.")
+            Text(Store.shared.hub.isLocalHub ? "The checkout must be an existing git repository on this Mac." : "Enter the path to an existing git checkout on the remote hub.")
                 .font(.system(size: 11.5)).foregroundStyle(.secondary).padding(.horizontal, 20)
             HStack {
                 Spacer()
@@ -3809,9 +3811,10 @@ struct LuaEditorSheet: View {
                         .textSelection(.enabled)
                 }
                 Spacer()
-                Button("Open in your editor") { openLocally() }
+                Button(Store.shared.hub.isLocalHub ? "Open in your editor" : "Copy path") { openLocally() }
                     .controlSize(.small)
                     .disabled(loaded?["exists"].bool == false)
+                    .help(Store.shared.hub.isLocalHub ? "Open \(file) in your default editor" : "Remote hub path — copy path to clipboard")
                 Button("History…") { showingHistory = true }.controlSize(.small)
                 Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -3876,6 +3879,12 @@ struct LuaEditorSheet: View {
     }
 
     private func openLocally() {
+        guard Store.shared.hub.isLocalHub else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(rawPath, forType: .string)
+            Store.shared.toast("Copied remote path \(rawPath)")
+            return
+        }
         let expanded = (rawPath as NSString).expandingTildeInPath
         NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
     }

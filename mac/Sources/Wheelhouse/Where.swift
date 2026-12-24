@@ -248,10 +248,10 @@ struct WherePicker: View {
                     TextField(current.isLocal ? "~/git/project" : "A folder on \(current.name)", text: $cwd)
                         .textFieldStyle(.roundedBorder)
                         .accessibilityLabel("Folder")
-                    if !offered.isEmpty || current.isLocal {
+                    if !offered.isEmpty || (current.isLocal && store.hub.isLocalHub) {
                         Menu {
                             ForEach(offered, id: \.self) { f in Button(f) { cwd = f } }
-                            if current.isLocal {
+                            if current.isLocal && store.hub.isLocalHub {
                                 if !offered.isEmpty { Divider() }
                                 Button("Choose in Finder…") { choose() }
                             }

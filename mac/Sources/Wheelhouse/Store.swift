@@ -220,6 +220,8 @@ final class Store {
     }
 
     private var stream: Task<Void, Never>?
+    private var retrySleep: Task<Void, Never>?
+    @ObservationIgnored private var reconnectImmediately = false
     /// The current stream told the hub the app posts notifications: only
     /// then does it post them (the hub posts none of its own).
     private(set) var notifying = false
@@ -230,16 +232,75 @@ final class Store {
         if await Notifier.shared.canPost() != notifying { reconnect() }
     }
 
-    /// Follow again from the top: the hub address changed, or whether the
-    /// app posts notifications did.
-    func reconnect() {
+    /// Follow again from the top: the hub address changed (`resetState: true`), or whether the
+    /// app posts notifications did (`resetState: false`).
+    func reconnect(resetState: Bool = false) {
+        reconnectImmediately = true
+        if resetState {
+            resetForHubSwitch(clearNav: true)
+        } else {
+            runBook.resetAndResnapshot()
+        }
         stream?.cancel()
+        retrySleep?.cancel()
+        if resetState {
+            let hub = self.hub
+            Task { await runRefresh(now: true) }
+            Task { await UiPrefs.shared.load(hub: hub) }
+        }
+    }
+
+    /// Switch to a different hub URL: drop all cached state from the previous hub
+    /// (ETag, bytes, memo, dockets, inbox, concerns, selection, RunBook) and reconnect immediately.
+    func switchHub() {
+        reconnect(resetState: true)
+    }
+
+    /// Pure state reset executed when switching hubs so zero cross-hub ETag or state leaks survive.
+    func resetForHubSwitch(clearNav: Bool = true) {
+        // Advance Overtaking so any in-flight refresh from the old hub cannot land.
+        _ = order.begin()
+        stateBytes = nil
+        stateTag = nil
+        stateMemo = [:]
+        current = nil
+        state = nil
+        hasState = false
+        messages = []
+        owner = "you"
+        tasks = []
+        prs = []
+        reviewOn = false
+        reviewPaused = false
+        reviewPost = nil
+        spawnRuntime = "Rex"
+        buildRepos = []
+        me = nil
+        inbox = []
+        concerns = []
+        urgent = 0
+        error = nil
+        live = false
+        wasLive = false
+        named = []
+        everyone = true
+        wholeNext = true
+        epoch += 1
+        refreshes += 1
+        memoryChanges += 1
+        trafficResets += 1
+        if clearNav {
+            Nav.main.selection.removeAll()
+            Nav.main.current = nil
+        }
+        Badge.update(0)
         runBook.resetAndResnapshot()
     }
 
     private func follow() async {
         var wait = 1.0
         while true {
+            reconnectImmediately = false
             let notifies = await Notifier.shared.canPost()
             notifying = notifies
             let task = Task { @MainActor in
@@ -256,8 +317,18 @@ final class Store {
             stream = task
             await task.value
             live = false
-            try? await Task.sleep(for: .seconds(wait))
-            wait = min(wait * 2, 10)
+            if reconnectImmediately {
+                wait = 1.0
+                continue
+            }
+            let sleepDuration = wait
+            let sleeper = Task {
+                _ = try? await Task.sleep(for: .seconds(sleepDuration))
+            }
+            retrySleep = sleeper
+            await sleeper.value
+            retrySleep = nil
+            wait = reconnectImmediately ? 1.0 : min(wait * 2, 10)
         }
     }
 
@@ -559,9 +630,9 @@ final class Store {
     /// reads it, and needn't draw again for each change in the state.)
     var hubDown: Bool { !hasState && error == "The hub isn't running" }
 
-    /// Start the hub at login and now: `wh up`, as in a terminal.
+    /// Start the hub at login and now: `wh up`, as in a terminal. Local hub only.
     func startHub() {
-        guard !startingHub else { return }
+        guard hub.isLocalHub, !startingHub else { return }
         startingHub = true
         Task.detached {
             let result = Shell.run(Shell.wh, ["up"])

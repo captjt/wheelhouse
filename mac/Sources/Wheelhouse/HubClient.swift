@@ -14,10 +14,42 @@ final class HubClient: @unchecked Sendable {
     /// :7500, or the dev hub's for Wheelhouse Dev (Flavor).
     static let defaultAddress = Flavor.defaultHub
 
+    /// Non-empty `WH_APP_HUB` override from process environment, if set.
+    var envOverrideAddress: String? {
+        guard let raw = ProcessInfo.processInfo.environment["WH_APP_HUB"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else { return nil }
+        return raw
+    }
+
+    /// True when `WH_APP_HUB` is set in the environment and overrides `@AppStorage("hubAddress")`.
+    var isEnvOverride: Bool { envOverrideAddress != nil }
+
     /// Where the hub answers: Settings › Hub, or `WH_APP_HUB` (for a second hub).
     var base: URL {
-        let s = ProcessInfo.processInfo.environment["WH_APP_HUB"] ?? UserDefaults.standard.string(forKey: "hubAddress") ?? Self.defaultAddress
+        let s = envOverrideAddress ?? UserDefaults.standard.string(forKey: "hubAddress") ?? Self.defaultAddress
         return URL(string: s.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))) ?? URL(string: Self.defaultAddress)!
+    }
+
+    /// True iff `url`'s host is loopback (`127.0.0.1`, `localhost`, or `::1`).
+    static func isLocal(url: URL) -> Bool {
+        guard let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")) else {
+            return false
+        }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
+    /// True when connected to a hub running on this Mac (loopback), false for a remote control plane.
+    var isLocalHub: Bool { Self.isLocal(url: base) }
+
+    /// SSE endpoint path: only sends `?client=mac` when connected to a local loopback hub
+    /// so a remote MacBook client never suppresses the remote control plane's own notifications.
+    static func eventsPath(notifies: Bool, isLocalHub: Bool) -> String {
+        (notifies && isLocalHub) ? "/api/events?client=mac" : "/api/events"
+    }
+
+    func eventsPath(notifies: Bool) -> String {
+        Self.eventsPath(notifies: notifies, isLocalHub: isLocalHub)
     }
 
     private let session: URLSession = {
@@ -178,10 +210,11 @@ final class HubClient: @unchecked Sendable {
     /// value each. `notifies`: the app posts the Mac's notifications (macOS
     /// lets it, and they're on), so the hub posts none of its own.
     func events(notifies: Bool) -> AsyncThrowingStream<JSON, Error> {
-        AsyncThrowingStream { cont in
+        let path = eventsPath(notifies: notifies)
+        return AsyncThrowingStream { cont in
             let task = Task {
                 do {
-                    var req = URLRequest(url: url(notifies ? "/api/events?client=mac" : "/api/events"))
+                    var req = URLRequest(url: url(path))
                     req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     let (bytes, res) = try await streaming.bytes(for: req)
                     if let h = res as? HTTPURLResponse, h.statusCode != 200 {

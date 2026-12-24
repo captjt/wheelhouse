@@ -91,7 +91,7 @@ struct PaletteOverlay: View {
                 for (a, l) in d.lives where !l.stale {
                     guard let a else { continue }
                     let b = d.blockFor(a)
-                    if d.penAway == nil {
+                    if d.penAway == nil, store.hub.isLocalHub {
                         out.append(Command(id: "rex-\(a.block)", group: d.id, label: "Open \(a.label) in \(a.runtime)", symbol: "terminal", keywords: "\(appName(a.app)) \(a.pane)") { store.openInRex(d.id, block: b) })
                     }
                     out.append(Command(id: "peek-\(a.block)", group: d.id, label: "Peek at \(a.label)'s pane", symbol: "eye", keywords: "screen terminal message send \(appName(a.app)) \(a.pane)") { reveal(); nav.peek(d.id, block: b) })
@@ -102,7 +102,7 @@ struct PaletteOverlay: View {
                 }
             } else {
                 if let l = d.live, !l.stale {
-                    if d.penAway == nil {
+                    if d.penAway == nil, store.hub.isLocalHub {
                         out.append(Command(id: "rex", group: d.id, label: "Open in \(d.runtime)", symbol: "terminal", hint: "O") { store.openInRex(d.id) })
                     }
                     out.append(Command(id: "peek", group: d.id, label: "Peek at pane", symbol: "eye", keywords: "screen terminal message send") { reveal(); nav.peek(d.id) })

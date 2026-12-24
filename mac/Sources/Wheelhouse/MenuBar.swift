@@ -81,8 +81,13 @@ struct MenuBarPanel: View {
             Divider()
             if store.hubDown {
                 VStack(spacing: 10) {
-                    Text("The hub isn't running.").font(.system(size: 12.5))
-                    Button(store.startingHub ? "Starting…" : "Start the hub") { store.startHub() }.buttonStyle(.borderedProminent).controlSize(.small)
+                    if store.hub.isLocalHub {
+                        Text("The hub isn't running.").font(.system(size: 12.5))
+                        Button(store.startingHub ? "Starting…" : "Start the hub") { store.startHub() }.buttonStyle(.borderedProminent).controlSize(.small)
+                    } else {
+                        Text("Can't reach \(store.hub.base.host ?? store.hub.base.absoluteString).").font(.system(size: 12.5))
+                        Button("Retry") { store.switchHub() }.buttonStyle(.borderedProminent).controlSize(.small)
+                    }
                 }
                 .frame(maxWidth: .infinity).padding(20)
             } else if items.isEmpty {
@@ -112,9 +117,15 @@ struct MenuBarPanel: View {
             Divider()
             HStack(spacing: 4) {
                 let connOk = store.state?.connection.ok == true && store.live
-                let connText = store.state?.connection.text ?? "Hub unreachable"
+                let connText: String = {
+                    if !store.hub.isLocalHub {
+                        let host = store.hub.base.host ?? store.hub.base.absoluteString
+                        return store.state != nil && store.live ? "Remote · \(host)" : "Can't reach \(host)"
+                    }
+                    return store.state?.connection.text ?? "Hub unreachable"
+                }()
                 Button {
-                    UserDefaults.standard.set("agents", forKey: "settingsTab")
+                    UserDefaults.standard.set(store.hub.isLocalHub ? "agents" : "hub", forKey: "settingsTab")
                     NSApp.activate()
                     openSettings()
                 } label: {
@@ -310,28 +321,106 @@ private struct HubSettings: View {
     @Environment(SettingsModel.self) private var model
     @AppStorage("hubAddress") private var address = HubClient.defaultAddress
 
+    private var controlPlaneURL: String? {
+        let candidate = model.schemaEntry("execution.control")?["value"].text
+            ?? model.setup?["execution"]["control"].text
+        guard let candidate = candidate?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")),
+              !candidate.isEmpty,
+              let url = URL(string: candidate),
+              !HubClient.isLocal(url: url)
+        else { return nil }
+        return candidate
+    }
+
     var body: some View {
+        let isLocal = store.hub.isLocalHub
+        let envOverride = store.hub.envOverrideAddress
+        let currentBase = store.hub.base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+
         Form {
             ConfigProblems()
             Section("Hub") {
-                TextField("Address", text: $address, prompt: Text(HubClient.defaultAddress))
-                    .onSubmit {
-                        store.reconnect()
-                        store.reload()
-                        Task { await model.load() }
+                HStack(spacing: 8) {
+                    Chip(
+                        text: isLocal ? "This Mac (local)" : "Remote control plane",
+                        color: isLocal ? K.working : K.accent
+                    )
+                    if let envOverride {
+                        HStack(spacing: 4) {
+                            Image(systemName: "lock.fill").font(.system(size: 9.5))
+                            Text("Set by WH_APP_HUB").font(.system(size: 10.5, weight: .medium))
+                        }
+                        .foregroundStyle(K.blocked)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(K.recessed, in: Capsule())
+                        .overlay(Capsule().strokeBorder(K.line2))
+                        .help("WH_APP_HUB=\(envOverride) overrides the saved hub address.")
                     }
-                Text("The hub on this Mac answers at \(HubClient.defaultAddress). Another address is for a second hub you run by hand (WH_HTTP).")
+                    Spacer()
+                }
+
+                if let envOverride {
+                    Text("Connected to \(envOverride) via the WH_APP_HUB environment variable. Unset WH_APP_HUB to edit the address here.")
+                        .font(.caption)
+                        .foregroundStyle(K.blocked)
+                        .textSelection(.enabled)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Address", text: $address, prompt: Text(HubClient.defaultAddress))
+                        .disabled(envOverride != nil)
+                        .onSubmit { applyAddress(address) }
+                    if envOverride == nil {
+                        Button("Connect") { applyAddress(address) }
+                            .controlSize(.small)
+                            .disabled(address.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) == currentBase)
+                    }
+                }
+
+                Text(isLocal
+                    ? "Connected to the hub on this Mac (\(HubClient.defaultAddress)). Enter a Tailscale HTTPS URL (e.g. https://studio.tailnet.ts.net) to drive a remote control plane."
+                    : "Connected to a remote control plane at \(currentBase). Local-Mac actions (Start the Hub, Finder paths, local Rex focus) are disabled automatically.")
                     .font(.caption).foregroundStyle(.secondary)
+
+                if envOverride == nil {
+                    HStack(spacing: 8) {
+                        if !isLocal {
+                            Button("Use This Mac (\(HubClient.defaultAddress))") {
+                                applyAddress(HubClient.defaultAddress)
+                            }
+                            .controlSize(.small)
+                        }
+                        if let controlURL = controlPlaneURL, controlURL != currentBase {
+                            Button("Connect to Control Plane (\(controlURL))") {
+                                applyAddress(controlURL)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(K.accent)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
                 LabeledContent("Status") {
                     if let s = store.state {
-                        Text("Running · \(s.connection.text.hasPrefix("Following") ? "f" + s.connection.text.dropFirst() : s.connection.text)").foregroundStyle(s.connection.ok ? K.working : K.blocked)
+                        let summary = s.connection.text.hasPrefix("Following") ? "f" + s.connection.text.dropFirst() : s.connection.text
+                        Text(isLocal ? "Running · \(summary)" : "Connected · \(summary)")
+                            .foregroundStyle(s.connection.ok ? K.working : K.blocked)
                     } else {
-                        Text(store.error ?? "Connecting…").foregroundStyle(K.error)
+                        Text(isLocal ? (store.error ?? "Connecting…") : "Can't reach \(store.hub.base.host ?? currentBase)")
+                            .foregroundStyle(K.error)
                     }
                 }
                 HStack {
-                    Button(store.startingHub ? "Starting…" : "Start the Hub") { store.startHub() }.disabled(store.startingHub || store.state != nil)
-                    Button("Show the Log") { NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/wheelhouse.log")) }
+                    if isLocal {
+                        Button(store.startingHub ? "Starting…" : "Start the Hub") { store.startHub() }.disabled(store.startingHub || store.state != nil)
+                        Button("Show the Log") { NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/wheelhouse.log")) }
+                    } else {
+                        Button("Retry Connection") {
+                            store.switchHub()
+                            Task { await model.load() }
+                        }
+                    }
                     Button("Verify Every Record") { store.verifyAll() }
                 }
             }
@@ -340,5 +429,14 @@ private struct HubSettings: View {
         .formStyle(.grouped)
         .frame(width: 680, height: 680)
         .task { await model.load() }
+    }
+
+    private func applyAddress(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let next = trimmed.isEmpty ? HubClient.defaultAddress : trimmed
+        address = next
+        UserDefaults.standard.set(next, forKey: "hubAddress")
+        store.switchHub()
+        Task { await model.load() }
     }
 }
