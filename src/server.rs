@@ -324,25 +324,13 @@ pub(crate) async fn serve_tailnet(tcp: tokio::net::TcpListener, shared: Shared) 
     crate::peer::serve_http(tcp, tailnet_router(shared)).await
 }
 
-/// Whether a request looks like a browser UI session (as opposed to a CLI or
-/// non-browser API client). Used only when `hub.require_owner_token` is enabled.
-fn is_browser_request(h: &HeaderMap) -> bool {
-    if h.get("x-wheelhouse").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("cli")) {
-        return false;
-    }
-    if h.contains_key("sec-fetch-site") || h.contains_key("sec-fetch-mode") {
-        return true;
-    }
-    if h.get("x-wheelhouse").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("web")) {
-        return true;
-    }
-    h.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.to_ascii_lowercase().contains("text/html"))
-}
-
 /// The tailnet listener answers only the Mac's own Tailscale user (or a
 /// cryptographic `whown1_` owner token). When `hub.require_owner_token` is
-/// enabled, non-browser API/CLI calls must authenticate with a valid `whown1_`
-/// owner token instead of ambient `tailscale-user-login` alone.
+/// enabled, ALL `/api/*` requests (and any non-GET/HEAD request) MUST
+/// authenticate with a valid `whown1_` owner token — spoofable browser headers
+/// (`Sec-Fetch-Site`, `X-Wheelhouse: web`, `Accept: text/html`) never bypass
+/// token enforcement. Ambient `tailscale-user-login` fallback is permitted
+/// only for non-`/api/` `GET`/`HEAD` static UI asset requests.
 pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
     // A worker's routes are signed by its enrolled key on every request:
     // a tagged node or a sandbox carries no
@@ -367,7 +355,10 @@ pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, n
         return (StatusCode::FORBIDDEN, "That token can't access owner routes").into_response();
     }
     let auth_cfg = shared.auth_cfg();
-    if auth_cfg.require_owner_token && !is_browser_request(req.headers()) {
+    let path = req.uri().path();
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let is_static_ui = !is_api && matches!(*req.method(), Method::GET | Method::HEAD);
+    if auth_cfg.require_owner_token && !is_static_ui {
         return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for API/CLI access on this hub").into_response();
     }
     let login = req.headers().get("tailscale-user-login").and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -423,12 +414,18 @@ async fn guard(State(shared): State<Shared>, mut req: Request, next: Next) -> Re
         return preflight(origin);
     }
     let h = req.headers();
+    let api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
     let has_owner_token = req.extensions().get::<crate::control::auth::OwnerToken>().is_some();
+    // Non-tailnet requests admitted solely via `hub.allowed_hosts` (non-loopback
+    // Host) must carry a verified `whown1_` owner token for ALL `/api/*` requests
+    // (including GET/HEAD), never relying on Host allowlisting alone.
+    if api && !peer && !via_tailnet && !is_loopback_host(h) && !has_owner_token {
+        return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for remote host API access").into_response();
+    }
     let writes_ok = same_site(h) || has_owner_token || (cross.is_some() && h.get("x-wheelhouse").is_some());
     if req.method() != Method::GET && req.method() != Method::HEAD && !peer && !writes_ok {
         return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
     }
-    let api = req.uri().path().starts_with("/api/");
     let mut res = next.run(req).await;
     let rh = res.headers_mut();
     if api {
@@ -492,14 +489,22 @@ fn is_worker_route(path: &str) -> bool {
     crate::control::worker_api::is_route(path)
 }
 
+fn host_name(h: &HeaderMap) -> &str {
+    let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    match host.rsplit_once(':') {
+        Some((n, port)) if port.chars().all(|c| c.is_ascii_digit()) => n,
+        _ => host,
+    }
+}
+
+fn is_loopback_host(h: &HeaderMap) -> bool {
+    matches!(host_name(h), "127.0.0.1" | "localhost" | "[::1]")
+}
+
 /// Loopback names always; a tailnet name through the tailnet listener;
 /// or any hostname matching `hub.allowed_hosts` (exact or `*.domain`).
 fn host_ok(h: &HeaderMap, via_tailnet: bool, allowed_hosts: &[String]) -> bool {
-    let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let name = match host.rsplit_once(':') {
-        Some((n, port)) if port.chars().all(|c| c.is_ascii_digit()) => n,
-        _ => host,
-    };
+    let name = host_name(h);
     matches!(name, "127.0.0.1" | "localhost" | "[::1]")
         || (via_tailnet && name.ends_with(".ts.net"))
         || allowed_hosts.iter().any(|pat| crate::control::auth::host_pattern_matches(name, pat))

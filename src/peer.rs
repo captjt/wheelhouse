@@ -196,6 +196,7 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
 /// - `PUT` / `DELETE /api/v1/pools/{name}`
 /// - `POST /api/v1/workers/invites`
 /// - `POST /api/v1/workers/{worker}/commands`
+/// - `POST /api/v1/workers/{worker}/adopt`
 /// - `PATCH /api/v1/workers/{worker}/config`
 /// - `POST /api/v1/bindings/{binding}/deliveries` (typing into a remote
 ///   agent's pane, the fleet's `/send`),
@@ -216,6 +217,7 @@ pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
                 | ["", "api", "v1", "lineages", _, "commands"]
                 | ["", "api", "v1", "workers", "invites"]
                 | ["", "api", "v1", "workers", _, "commands"]
+                | ["", "api", "v1", "workers", _, "adopt"]
                 | ["", "api", "v1", "providers", _, "commands"]
                 | ["", "api", "v1", "auth", "tokens"]
                 | ["", "api", "v1", "bindings", _, "deliveries"]

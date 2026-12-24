@@ -442,7 +442,8 @@ mod tests {
         let res = tailnet_app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-        // 2. Browser request with tailscale-user-login still passes.
+        // 2. Spoofable browser headers (`Sec-Fetch-Site`, `Sec-Fetch-Mode`, `X-Wheelhouse: web`, `Accept: text/html`)
+        //    MUST NEVER bypass `hub.require_owner_token = true` on `/api/*` requests.
         let req = Request::builder()
             .uri("/api/v1/snapshot")
             .header("host", "studio.tailnet.ts.net")
@@ -451,7 +452,57 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let res = tailnet_app.clone().oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let req = Request::builder()
+            .uri("/api/v1/snapshot")
+            .header("host", "studio.tailnet.ts.net")
+            .header("tailscale-user-login", "jordan@example.com")
+            .header("sec-fetch-mode", "cors")
+            .header("x-wheelhouse", "web")
+            .header("accept", "text/html")
+            .body(Body::empty())
+            .unwrap();
+        let res = tailnet_app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 2b. Non-`/api/` GET/HEAD static UI requests still allow `tailscale-user-login` fallback,
+        //     while non-GET/HEAD non-`/api/` requests still require a token.
+        let req =
+            Request::builder().method("GET").uri("/").header("host", "studio.tailnet.ts.net").header("tailscale-user-login", "jordan@example.com").body(Body::empty()).unwrap();
+        let res = tailnet_app.clone().oneshot(req).await.unwrap();
+        assert_ne!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_ne!(res.status(), StatusCode::FORBIDDEN);
+
+        let req =
+            Request::builder().method("POST").uri("/").header("host", "studio.tailnet.ts.net").header("tailscale-user-login", "jordan@example.com").body(Body::empty()).unwrap();
+        let res = tailnet_app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 2c. Non-tailnet HTTP requests admitted solely via `hub.allowed_hosts` (non-loopback Host)
+        //     MUST require a valid `whown1_` owner token even on GET/HEAD `/api/*` requests.
+        let http_app = crate::server::router(shared.clone());
+        let req = Request::builder().method("GET").uri("/api/v1/snapshot").header("host", "wh.example.com").body(Body::empty()).unwrap();
+        let res = http_app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "non-loopback allowed_hosts GET /api/ must refuse without owner token");
+
+        let req = Request::builder().method("HEAD").uri("/api/v1/snapshot").header("host", "wh.example.com").body(Body::empty()).unwrap();
+        let res = http_app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "non-loopback allowed_hosts HEAD /api/ must refuse without owner token");
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/snapshot")
+            .header("host", "wh.example.com")
+            .header("authorization", format!("Bearer {}", created.token))
+            .body(Body::empty())
+            .unwrap();
+        let res = http_app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "non-loopback allowed_hosts GET /api/ must pass with whown1_ owner token");
+
+        let req = Request::builder().method("GET").uri("/api/v1/snapshot").header("host", "127.0.0.1:7500").body(Body::empty()).unwrap();
+        let res = http_app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "loopback HTTP GET /api/ remains open");
 
         // 3. Valid whown1_ owner token passes on /api/v1/snapshot & /api/v1/changes (even without tailscale-user-login).
         let req =
