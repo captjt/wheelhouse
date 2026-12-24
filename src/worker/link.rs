@@ -245,6 +245,7 @@ impl Worker {
                 "finish.v1",
                 "subagents.v1",
                 crate::execution::wire::TELEMETRY_FEATURE,
+                crate::execution::wire::INTERACTIVE_FEATURE,
             ]
             .into_iter()
             .map(String::from)
@@ -380,6 +381,7 @@ impl Worker {
             // before the journal is read, so an event another task journals
             // in between wakes it, rather than waiting out the exchange.
             let (notified, events) = self.unacked_and_listening(control)?;
+            let rpc_replies = self.take_rpc_replies(control);
             // A minor-1 event isn't journaled unless `control_supports`
             // holds, but one already journaled before a control-plane rollback
             // is sent as-is (never held, so no stream blocks); log once per stream.
@@ -387,10 +389,10 @@ impl Worker {
             let ack_commands = self.journal(|j| j.commands_acked(control))?;
             let (events, inventory, wait_ms) =
                 if link.remote() { self.outgoing(control, events, &welcome.tuning, &mut out).await? } else { (events, None, welcome.tuning.max_wait_ms) };
-            let idle = events.is_empty() && inventory.is_none();
+            let idle = events.is_empty() && inventory.is_none() && rpc_replies.is_empty();
             let sent = events.len();
             let first = events.first().map(|e| e.stream.clone());
-            let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory, wait_ms: if idle { wait_ms } else { 0 } };
+            let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory, wait_ms: if idle { wait_ms } else { 0 }, rpc_replies };
             let reply = tokio::select! {
                 r = link.exchange(req) => Some(r),
                 _ = notified, if idle => None,
@@ -421,6 +423,13 @@ impl Worker {
                 if let Err(e) = self.apply(control, c).await {
                     self.reject(control, c, &e)?;
                 }
+            }
+            for rpc in reply.rpcs {
+                let w = self.clone();
+                tokio::spawn(async move {
+                    let rep = super::rpc::execute(&w, control, rpc).await;
+                    w.push_rpc_reply(control, rep);
+                });
             }
         }
     }
@@ -764,7 +773,7 @@ mod caps_tests {
         assert_eq!(st, axum::http::StatusCode::OK);
         let w: Welcome = serde_json::from_slice(&b).unwrap();
         let wire_events = vec![mk_raw(1, r#"{"type":"unknown_minor_event","x":1}"#.into()), mk(2, &drained), mk(3, &rej)];
-        let ex = ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: wire_events, inventory: None, wait_ms: 0 };
+        let ex = ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: wire_events, inventory: None, wait_ms: 0, rpc_replies: vec![] };
         let (st, _, b) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex).unwrap())).await;
         assert_eq!(st, axum::http::StatusCode::OK);
         let resp: ExchangeResponse = serde_json::from_slice(&b).unwrap();

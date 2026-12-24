@@ -135,6 +135,7 @@ pub fn routes_with(d: Arc<dyn Dispatch>) -> Router<Shared> {
         .route("/api/v1/runs/{run}/commands", post(runs_command))
         .route("/api/v1/workers", get(workers_list))
         .route("/api/v1/workers/{worker}", get(workers_one))
+        .route("/api/v1/workers/{worker}/browse", get(workers_browse))
         .layer(Extension(d))
 }
 
@@ -1041,6 +1042,82 @@ async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -
                 _ => error(e),
             }
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerBrowseQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// `GET /api/v1/workers/{worker}/browse?path=...`: list folders on an
+/// owner-trust host worker (or local filesystem for the embedded worker).
+async fn workers_browse(State(shared): State<Shared>, Path(worker): Path<String>, Query(q): Query<WorkerBrowseQuery>) -> Response {
+    let checked = match crate::hosts::check_path(q.path.as_deref().unwrap_or("")) {
+        Ok(p) => p.to_string(),
+        Err(e) => return error(api_error(ErrorCode::Malformed, format!("{e:#}"))),
+    };
+    let found: std::result::Result<(WorkerId, String, String, String, String), ApiError> = read(&shared, |c| {
+        let missing = || refused(ErrorCode::NotFound, format!("There's no worker {}.", worker.trim()));
+        let w = crate::control::enroll::worker_named(c, &worker)?.ok_or_else(missing)?;
+        let row: Option<(String, String, String, String)> = c
+            .query_row("SELECT kind, label, state, grant_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .optional()?;
+        let Some((kind, label, state, grant_json)) = row else { return Err(missing()) };
+        Ok((w, kind, label, state, grant_json))
+    })
+    .map_err(as_api);
+    let (wid, kind, label, state, grant_json) = match found {
+        Ok(x) => x,
+        Err(e) => {
+            if e.code == ErrorCode::NotFound
+                && let Some(s) = super::forward::studio(&shared)
+            {
+                let mut url = format!("/api/v1/workers/{}/browse", crate::enc(&worker));
+                if !checked.is_empty() {
+                    url.push_str(&format!("?path={}", crate::enc(&checked)));
+                }
+                return super::forward::run_call(&s, reqwest::Method::GET, &url, None).await;
+            }
+            return error(e);
+        }
+    };
+    if kind == "embedded" {
+        let p = checked.clone();
+        let host = format!("worker:{label}");
+        return match tokio::task::spawn_blocking(move || crate::hosts::list_local(&p)).await {
+            Ok(Ok(listing)) => {
+                let mut v = listing.json(&host);
+                v["worker"] = json!(label);
+                v["worker_id"] = json!(wid);
+                Json(v).into_response()
+            }
+            Ok(Err(e)) => error(api_error(ErrorCode::NotFound, format!("{e:#}"))),
+            Err(e) => error(api_error(ErrorCode::Unavailable, format!("listing folders stopped: {e}"))),
+        };
+    }
+    if kind != "host" {
+        return error(api_error(ErrorCode::Forbidden, format!("{label} is a {kind} worker and doesn't expose host folder browsing.")));
+    }
+    if !matches!(state.as_str(), "active" | "draining") {
+        return error(api_error(ErrorCode::Unavailable, format!("{label} is {state} right now.")));
+    }
+    let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant_json).ok();
+    if !grant.is_some_and(|g| g.trust == crate::execution::worker::TrustClass::Owner) {
+        return error(api_error(ErrorCode::Forbidden, format!("{label} doesn't have owner trust, so its folders aren't browsable.")));
+    }
+    let req = crate::execution::wire::RpcRequest::BrowseFolders { path: (!checked.is_empty()).then_some(checked) };
+    match super::rpc::call(&shared, wid, req, super::rpc::DEFAULT_TIMEOUT).await {
+        Ok(mut v) => {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("host".into(), json!(format!("worker:{label}")));
+                o.insert("worker".into(), json!(label));
+                o.insert("worker_id".into(), json!(wid));
+            }
+            Json(v).into_response()
+        }
+        Err(e) => error(e),
     }
 }
 

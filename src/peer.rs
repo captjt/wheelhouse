@@ -162,13 +162,13 @@ impl Guarded {
 }
 
 /// Whether a request answers a permission prompt: `POST` to a docket's
-/// approve, deny or pick, or to an answer by binding.
+/// approve, deny or pick, or to an answer or pick by binding.
 pub fn answers_a_prompt(method: &Method, path: &str) -> bool {
     if method != Method::POST {
         return false;
     }
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    matches!(parts.as_slice(), ["", "api", "dockets", _, "approve" | "deny" | "pick"] | ["", "api", "v1", "bindings", _, "answer"])
+    matches!(parts.as_slice(), ["", "api", "dockets", _, "approve" | "deny" | "pick"] | ["", "api", "v1", "bindings", _, "answer" | "pick"])
 }
 
 /// Whether a request writes Settings: `POST` to `/api/settings*` writes,
@@ -197,8 +197,10 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
 /// - `POST /api/v1/workers/invites`
 /// - `POST /api/v1/workers/{worker}/commands`
 /// - `POST /api/v1/bindings/{binding}/deliveries` (typing into a remote
-///   agent's pane, the fleet's `/send`) and
-///   `POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve`
+///   agent's pane, the fleet's `/send`),
+///   `POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve`, and
+///   `POST /api/v1/bindings/{binding}/focus`
+/// - `GET /api/v1/workers/{worker}/browse`
 /// - `POST /api/review/retry`
 ///
 /// `/api/review/post` is handled in `review_native_post` via caller classification
@@ -216,8 +218,10 @@ pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
                 | ["", "api", "v1", "providers", _, "commands"]
                 | ["", "api", "v1", "bindings", _, "deliveries"]
                 | ["", "api", "v1", "bindings", _, "deliveries", _, "resolve"]
+                | ["", "api", "v1", "bindings", _, "focus"]
                 | ["", "api", "review", "retry"]
         ),
+        Method::GET => matches!(parts.as_slice(), ["", "api", "v1", "workers", _, "browse"]),
         Method::PUT | Method::DELETE => matches!(parts.as_slice(), ["", "api", "v1", "pools", _]),
         _ => false,
     }

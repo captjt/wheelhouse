@@ -117,7 +117,7 @@ pub(crate) async fn register_http(shared: &Shared, c: &Caller, boot: BootId, ins
 }
 
 pub(crate) fn exchange_body(header: &Header, ack: u64, events: Vec<WireEvent>, wait_ms: u32) -> Vec<u8> {
-    serde_json::to_vec(&ExchangeRequest { header: header.clone(), ack_commands: ack, events, inventory: None, wait_ms }).unwrap()
+    serde_json::to_vec(&ExchangeRequest { header: header.clone(), ack_commands: ack, events, inventory: None, wait_ms, rpc_replies: vec![] }).unwrap()
 }
 
 /// An event on the worker's principal stream: admitted beside the table.
@@ -264,7 +264,7 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
     }
 
     // Exchange on minor 0: Inspect (seq 1) arrives and is acked on the next exchange.
-    let ex0 = ExchangeRequest { header: w0.header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 };
+    let ex0 = ExchangeRequest { header: w0.header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] };
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex0).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
     let resp0: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
@@ -400,7 +400,7 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
     }
 
     // Exchange on minor 0 delivers both seq 2 (ReleaseOffer no-op) and seq 3 (Inspect) with no hole.
-    let ex_back = ExchangeRequest { header: w_back.header.clone(), ack_commands: 1, events: vec![], inventory: None, wait_ms: 0 };
+    let ex_back = ExchangeRequest { header: w_back.header.clone(), ack_commands: 1, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] };
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_back).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
     let resp_back: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
@@ -422,7 +422,7 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
     assert_eq!(j.commands_acked(w_back.header.control).unwrap(), 3, "worker acks past rewritten row and later commands");
 
     // Exchange with ack_commands = 3 clears exec_outbox pending rows.
-    let ex_ack = ExchangeRequest { header: w_back.header.clone(), ack_commands: 3, events: vec![], inventory: None, wait_ms: 0 };
+    let ex_ack = ExchangeRequest { header: w_back.header.clone(), ack_commands: 3, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] };
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_ack).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
     let resp_ack: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
@@ -701,7 +701,8 @@ async fn an_inventory_delta_on_another_base_asks_for_a_snapshot() {
     let c = Caller::new(&shared, "mbp", laptop_key());
     let w = register_http(&shared, &c, BootId(cs::new_id()), "host-mbp").await;
     let ex = |inv: Inventory| {
-        let body = serde_json::to_vec(&ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: vec![], inventory: Some(inv), wait_ms: 0 }).unwrap();
+        let body =
+            serde_json::to_vec(&ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: vec![], inventory: Some(inv), wait_ms: 0, rpc_replies: vec![] }).unwrap();
         let (shared, req) = (shared.clone(), c.request("POST", "/worker/v1/exchange", &body));
         async move { serde_json::from_slice::<ExchangeResponse>(&send(&shared, req).await.2).unwrap() }
     };
@@ -849,7 +850,7 @@ async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_req
         digest: Digest::of(reserved_bytes.as_bytes()),
         bytes: reserved_bytes,
     };
-    let ex_res = ExchangeRequest { header: w1.header.clone(), ack_commands: offer_seq, events: vec![reserved_ev], inventory: None, wait_ms: 0 };
+    let ex_res = ExchangeRequest { header: w1.header.clone(), ack_commands: offer_seq, events: vec![reserved_ev], inventory: None, wait_ms: 0, rpc_replies: vec![] };
     let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_res).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Reserved);
@@ -903,7 +904,7 @@ async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_req
     let w0: Welcome = serde_json::from_slice(&bytes).unwrap();
 
     // Fetch the rewritten commands via exchange.
-    let ex0 = ExchangeRequest { header: w0.header.clone(), ack_commands: prep_seq - 1, events: vec![], inventory: None, wait_ms: 0 };
+    let ex0 = ExchangeRequest { header: w0.header.clone(), ack_commands: prep_seq - 1, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] };
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex0).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
     let resp: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
@@ -928,7 +929,7 @@ async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_req
     declined[0].seq = 2;
 
     // Send Declined to the control plane: A3 ends the attempt NotStarted and R4 requeues the run.
-    let ex_dec = ExchangeRequest { header: w0.header.clone(), ack_commands: rel_seq, events: declined, inventory: None, wait_ms: 0 };
+    let ex_dec = ExchangeRequest { header: w0.header.clone(), ack_commands: rel_seq, events: declined, inventory: None, wait_ms: 0, rpc_replies: vec![] };
     let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_dec).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
     let core = shared.lock();

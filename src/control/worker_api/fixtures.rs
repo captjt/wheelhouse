@@ -284,7 +284,7 @@ pub(super) fn event(v: &Value) -> WireEvent {
 
 async fn send(shared: &Shared, events: Vec<WireEvent>) -> ExchangeResponse {
     let header: Header = serde_json::from_value(fixture("wire/exchange.json")["exchanges"][0]["request"]["header"].clone()).unwrap();
-    let req = ExchangeRequest { header, ack_commands: 13, events, inventory: None, wait_ms: 0 };
+    let req = ExchangeRequest { header, ack_commands: 13, events, inventory: None, wait_ms: 0, rpc_replies: vec![] };
     let (_, _, _, bytes) = exchange(shared, &who(), req).await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }

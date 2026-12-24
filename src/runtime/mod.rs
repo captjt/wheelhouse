@@ -744,7 +744,7 @@ pub fn steers(app: &str) -> bool {
 }
 
 /// Whether a pane's root record is Antigravity's.
-fn is_agy(records: &[Record]) -> bool {
+pub(crate) fn is_agy(records: &[Record]) -> bool {
     records.iter().find(|r| r.is_root()).and_then(|r| r.effective_app.as_deref().or(r.app.as_deref())).is_some_and(|a| crate::mirror::canonical_app(a) == "agy")
 }
 
@@ -752,7 +752,7 @@ fn is_agy(records: &[Record]) -> bool {
 /// waiting for Alt+M: the hint ends the line right over the input box's
 /// rule, and the message (wrapped or not) starts with `▸` over it. The
 /// same words printed anywhere else on the screen don't count.
-fn agy_queued(screen: &str) -> bool {
+pub(crate) fn agy_queued(screen: &str) -> bool {
     let rule = |l: &str| {
         let t = l.trim();
         t.chars().count() >= 8 && t.chars().all(|c| c == '─')

@@ -1336,7 +1336,7 @@ pub async fn send_deltas(shared: &Shared, key: &str) -> Result<()> {
                  update .tmp/rounds/{round}/review.json and .tmp/rounds/{round}/report.md for {h7}, \
                  and write `READY_TO_POST {h7}` to .tmp/status.txt."
             );
-            let req = DeliveryRequest { delivery_id: DeliveryId(cs::new_id()), generation, kind: DeliveryKind::Message, text, wait_ms: 5_000 };
+            let req = DeliveryRequest { delivery_id: DeliveryId(cs::new_id()), generation, kind: DeliveryKind::Message, text, wait_ms: 5_000, steer: false };
             match bindings::deliver(shared, binding_id, &req) {
                 Ok(_) => {
                     r.head = Some(head.clone());

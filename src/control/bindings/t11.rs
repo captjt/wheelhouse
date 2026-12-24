@@ -181,6 +181,7 @@ async fn t11_typing_by_binding_through_the_worker() {
         text: "Not yours".into(),
         wait_ms: 0,
         dismiss_safe_dialogs: false,
+        steer: false,
     };
     assert!(matches!(b.w.deliver(other, &d).await, DeliveryDisposition::Stale));
     let a2 = Answer {
@@ -427,7 +428,7 @@ async fn m2_finish_line3_delivered_remote_message_is_noted_on_record() {
     let d2 = DeliveryId(cs::new_id());
     {
         let mut core = a.shared.lock();
-        let req = DeliveryRequest { delivery_id: d2, generation: bound.generation, kind: DeliveryKind::Message, text: msg2.into(), wait_ms: 0 };
+        let req = DeliveryRequest { delivery_id: d2, generation: bound.generation, kind: DeliveryKind::Message, text: msg2.into(), wait_ms: 0, steer: false };
         deliver_in(&mut core, bound.binding_id, &req).unwrap();
         let live_b = core.live.clone();
         core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
@@ -636,7 +637,7 @@ async fn r1_n1_n2_delivery_text_survives_rollback_and_matches_trimmed_within_win
     let d1 = DeliveryId(cs::new_id());
     {
         let mut core = a.shared.lock();
-        let req = DeliveryRequest { delivery_id: d1, generation: bound.generation, kind: DeliveryKind::Message, text: "  Run unit tests  ".into(), wait_ms: 0 };
+        let req = DeliveryRequest { delivery_id: d1, generation: bound.generation, kind: DeliveryKind::Message, text: "  Run unit tests  ".into(), wait_ms: 0, steer: false };
         deliver_in(&mut core, bound.binding_id, &req).unwrap();
         let live_b = core.live.clone();
         let rolled = core.commit::<()>(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
@@ -666,7 +667,7 @@ async fn r1_n1_n2_delivery_text_survives_rollback_and_matches_trimmed_within_win
     let d2 = DeliveryId(cs::new_id());
     {
         let mut core = a.shared.lock();
-        let req = DeliveryRequest { delivery_id: d2, generation: bound.generation, kind: DeliveryKind::Message, text: "  Build release  ".into(), wait_ms: 0 };
+        let req = DeliveryRequest { delivery_id: d2, generation: bound.generation, kind: DeliveryKind::Message, text: "  Build release  ".into(), wait_ms: 0, steer: false };
         deliver_in(&mut core, bound.binding_id, &req).unwrap();
         let live_b = core.live.clone();
         core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
@@ -683,7 +684,7 @@ async fn r1_n1_n2_delivery_text_survives_rollback_and_matches_trimmed_within_win
     let d3 = DeliveryId(cs::new_id());
     {
         let mut core = a.shared.lock();
-        let req = DeliveryRequest { delivery_id: d3, generation: bound.generation, kind: DeliveryKind::Message, text: "status".into(), wait_ms: 0 };
+        let req = DeliveryRequest { delivery_id: d3, generation: bound.generation, kind: DeliveryKind::Message, text: "status".into(), wait_ms: 0, steer: false };
         deliver_in(&mut core, bound.binding_id, &req).unwrap();
         let live_b = core.live.clone();
         core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| delivered(tx, s, &live_b, pin.worker, d3, &DeliveryDisposition::Delivered { started: true })).unwrap();
@@ -735,4 +736,246 @@ async fn t11_claude_trust_dialog_through_the_worker() {
     assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{v}");
     assert_eq!(keys(&b, &block).len(), 1, "{v}");
     assert_eq!(keys(&b, &block)[0]["keys"], json!(["down", "enter"]));
+}
+
+/// Sprint 2 Task 2.2 end-to-end over the real two-hub signed exchange channel:
+/// CaptureScreen (ANSI/bidi sanitized), ReadPicker + Pick (with stale guard and
+/// approval record entry), FocusPane, mid-turn Steer (allowed while working,
+/// refused while blocked), BrowseFolders (owner-only trust enforced on both
+/// control plane and worker), live remote GitDiff (uncommitted + committed),
+/// and remote `POST /api/dockets/{id}/check` dispatching `Command::RunChecks`.
+#[tokio::test]
+async fn s141_t22_interactive_rpc_and_remote_steer_diff_browse_checks() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("s141-t22").await;
+
+    // Initialize a real git repo in b.work BEFORE starting the remote run so
+    // GitDiff and remote check HEAD resolution operate on a real checkout.
+    let git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@acme.test")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@acme.test")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&b.work, &["init", "-q", "-b", "main"]);
+    std::fs::write(b.work.join("hello.txt"), "base line\n").unwrap();
+    git(&b.work, &["add", "hello.txt"]);
+    git(&b.work, &["commit", "-q", "-m", "base"]);
+    let base_sha = git(&b.work, &["rev-parse", "HEAD"]);
+    // Create a fake origin/main ref at base_sha so MergeBase(["origin/main"]) resolves cleanly.
+    git(&b.work, &["update-ref", "refs/remotes/origin/main", &base_sha]);
+    std::fs::write(b.work.join("hello.txt"), "base line\ncommitted line\n").unwrap();
+    git(&b.work, &["add", "hello.txt"]);
+    git(&b.work, &["commit", "-q", "-m", "change"]);
+    let head_sha = git(&b.work, &["rev-parse", "HEAD"]);
+    std::fs::write(b.work.join("hello.txt"), "base line\ncommitted line\nuncommitted line\n").unwrap();
+    // Create a nested subfolder & git repo for BrowseFolders.
+    let sub_repo = b.work.join("subproj");
+    std::fs::create_dir_all(sub_repo.join(".git")).unwrap();
+    std::fs::create_dir_all(b.work.join("notes")).unwrap();
+
+    let (docket, bound, block) = live(&a, &b, pin.worker).await;
+
+    // 1. CaptureScreen via both binding route and docket route, sanitizing ANSI and bidi overrides.
+    let dirty_screen = "\u{1b}[31mERROR\u{1b}[0m line\nhello \u{202E}hidden world\n";
+    pane(&b, &block, json!([{ "id": "", "state": "working", "app": "claude-code", "updated_at": "2099-12-13T12:00:00Z" }]), Some(dirty_screen)).await;
+    let (s, v) = owner(&a.shared, "GET", &format!("/api/v1/bindings/{}/screen?lines=100", bound.binding_id), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = v["text"].as_str().unwrap();
+    assert!(text.contains("ERROR line"), "text kept: {text:?}");
+    assert!(!text.contains('\u{1b}'), "ANSI stripped: {text:?}");
+    assert!(!text.contains('\u{202E}'), "bidi override stripped: {text:?}");
+    assert_eq!(v["binding"], bound.binding_id.hex());
+    let (s, v2) = owner(&a.shared, "GET", &format!("/api/dockets/{docket}/screen"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v2}");
+    assert_eq!(v2["text"], v["text"]);
+
+    // 2. ReadPicker & Pick via binding and docket routes.
+    let picker_screen = "\
+⏺ Ready to ship.
+────────────────────────────────────────────────
+ ☐ Go
+
+Ship it now?
+
+❯ 1. Yes, ship
+     Push and open the PR
+  2. Not yet
+     Wait a bit
+  3. Type something.
+────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel
+";
+    pane(
+        &b,
+        &block,
+        json!([{ "id": "q-1", "state": "blocked", "kind": "question", "app": "claude-code", "msg": "Ship it now?", "updated_at": "2099-12-13T12:00:05Z" }]),
+        Some(picker_screen),
+    )
+    .await;
+    let (s, pv) = owner(&a.shared, "GET", &format!("/api/dockets/{docket}/picker"), None).await;
+    assert_eq!(s, StatusCode::OK, "{pv}");
+    assert_eq!(pv["picker"]["question"], "Ship it now?", "{pv}");
+    assert_eq!(pv["since"], "2099-12-13T12:00:05Z");
+    assert_eq!(pv["typed"], true);
+
+    // Stale since is refused without pressing keys.
+    let stale_act = json!({
+        "since": "2099-12-13T11:59:59Z",
+        "question": "Ship it now?",
+        "review": false,
+        "action": "pick",
+        "n": 1,
+        "label": "Yes, ship",
+    });
+    let (s, sv) = owner(&a.shared, "POST", &format!("/api/dockets/{docket}/pick"), Some(stale_act)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{sv}");
+    assert!(keys(&b, &block).is_empty(), "stale pick pressed nothing");
+
+    // Valid pick presses key 1, clears the prompt, and records an approval entry.
+    let good_act = json!({
+        "since": "2099-12-13T12:00:05Z",
+        "question": "Ship it now?",
+        "review": false,
+        "action": "pick",
+        "n": 1,
+        "label": "Yes, ship",
+    });
+    let (s, res) = owner(&a.shared, "POST", &format!("/api/v1/bindings/{}/pick", bound.binding_id), Some(good_act)).await;
+    assert_eq!(s, StatusCode::OK, "{res}");
+    assert_eq!(res["cleared"], true, "{res}");
+    assert_eq!(res["recorded"], true, "{res}");
+    assert_eq!(keys(&b, &block).len(), 1);
+    assert_eq!(keys(&b, &block)[0]["keys"], json!(["1"]));
+    let approvals: Vec<_> = crate::control::admit::tests::entries(&a.shared.lock(), &docket).into_iter().filter(|e| e.kind == "approval").collect();
+    assert_eq!(approvals.len(), 1, "remote pick writes an approval entry");
+    assert_eq!(approvals[0].data["kind"], "question");
+    assert_eq!(approvals[0].data["choice"], "Yes, ship");
+    assert_eq!(approvals[0].data["worker"], "mbp");
+
+    // 3. FocusPane via binding route and docket `/open`.
+    let (s, fv) = owner(&a.shared, "POST", &format!("/api/v1/bindings/{}/focus", bound.binding_id), Some(json!({}))).await;
+    assert_eq!((s, fv["ok"].as_bool()), (StatusCode::OK, Some(true)), "{fv}");
+    let (s, fv2) = owner(&a.shared, "POST", &format!("/api/dockets/{docket}/open"), Some(json!({}))).await;
+    assert_eq!((s, fv2["ok"].as_bool()), (StatusCode::OK, Some(true)), "{fv2}");
+    let focused = b.world.read()["focused"].as_array().cloned().unwrap_or_default();
+    assert!(focused.iter().filter(|x| x.as_str() == Some(block.as_str())).count() >= 2, "both focus calls reached mbp's Rex: {focused:?}");
+
+    // 4. Mid-turn Steer: succeeds while working, refused when blocked.
+    pane(&b, &block, json!([{ "id": "", "state": "working", "app": "claude-code", "updated_at": "2099-12-13T12:00:10Z" }]), Some(READY)).await;
+    let (s, stv) = owner(&a.shared, "POST", &format!("/api/dockets/{docket}/send"), Some(json!({ "text": "Also add unit tests", "steer": true }))).await;
+    assert_eq!((s, stv["ok"].as_bool(), stv["steered"].as_bool()), (StatusCode::OK, Some(true), Some(true)), "{stv}");
+    assert_eq!(pasted(&b, &block), ["Also add unit tests"]);
+
+    // While blocked on a prompt, steering is refused and pastes nothing.
+    pane(&b, &block, blocked("perm-s", "2099-12-13T12:00:11Z", "Bash: ls", "claude-code"), Some(READY)).await;
+    let (s, stv_bad) = owner(&a.shared, "POST", &format!("/api/dockets/{docket}/send"), Some(json!({ "text": "Should not steer", "steer": true }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{stv_bad}");
+    assert_eq!(pasted(&b, &block), ["Also add unit tests"], "blocked pane refused steer");
+
+    // 5. GitDiff via GET /api/dockets/{id}/diff returns live remote changes (committed + uncommitted).
+    let (s, dv) = owner(&a.shared, "GET", &format!("/api/dockets/{docket}/diff"), None).await;
+    assert_eq!(s, StatusCode::OK, "{dv}");
+    assert_eq!(dv["remote"], true, "{dv}");
+    assert_eq!(dv["worker"], "mbp", "{dv}");
+    assert_eq!(dv["head"], head_sha, "{dv}");
+    assert_eq!(dv["base"], base_sha, "{dv}");
+    assert!(dv["patch"].as_str().unwrap_or("").contains("+committed line"), "{dv}");
+    assert!(dv["patch"].as_str().unwrap_or("").contains("+uncommitted line"), "{dv}");
+    assert!(dv["comments"].is_array(), "comments attached on remote diff: {dv}");
+
+    // 6. BrowseFolders: Owner trust succeeds, Workspace trust refused 403 on control plane & worker.
+    let path_q = crate::enc(&b.work.to_string_lossy());
+    let (s, bv) = owner(&a.shared, "GET", &format!("/api/v1/workers/mbp/browse?path={path_q}"), None).await;
+    assert_eq!(s, StatusCode::OK, "{bv}");
+    assert_eq!(bv["worker"], "mbp");
+    let dirs = bv["dirs"].as_array().unwrap();
+    assert!(dirs.iter().any(|d| d["name"] == "subproj" && d["repo"] == true), "{bv}");
+    assert!(dirs.iter().any(|d| d["name"] == "notes" && d["repo"] == false), "{bv}");
+
+    // Downgrade mbp's grant to Workspace trust: control plane refuses 403, and worker RPC also refuses Forbidden.
+    let ws_grant = crate::execution::worker::Grant {
+        revision: 2,
+        projects: ["*".to_string()].into(),
+        roles: [crate::execution::spec::RoleKind::Agent].into(),
+        pools: Default::default(),
+        max_slots: 4,
+        trust: crate::execution::worker::TrustClass::Sandbox,
+        labels: Default::default(),
+    };
+    a.shared
+        .lock()
+        .store
+        .conn()
+        .execute("UPDATE exec_workers SET grant_json = ?2 WHERE worker_id = ?1", params![pin.worker.hex(), serde_json::to_string(&ws_grant).unwrap()])
+        .unwrap();
+    let (s, bv_deny) = owner(&a.shared, "GET", &format!("/api/v1/workers/mbp/browse?path={path_q}"), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{bv_deny}");
+    b.w.set_grant(pin.control, pin.enrollment, ws_grant);
+    let direct_rep = crate::worker::rpc::execute(
+        &b.w,
+        pin.control,
+        crate::execution::wire::RpcCommand {
+            rpc_id: crate::execution::ids::CommandId(cs::new_id()),
+            expires_ms: crate::fleet::link::now_ms() + 10_000,
+            req: crate::execution::wire::RpcRequest::BrowseFolders { path: Some(b.work.to_string_lossy().into_owned()) },
+        },
+    )
+    .await;
+    assert!(!direct_rep.ok, "worker-side BrowseFolders refuses non-Owner trust");
+    assert_eq!(direct_rep.code, Some(ErrorCode::Forbidden));
+
+    // 7. Remote POST /api/dockets/{id}/check dispatches Command::RunChecks on a live remote lineage.
+    let build_lua = b.work.parent().unwrap().join("t22-build.lua");
+    let settings_json = b.work.parent().unwrap().join("t22-settings.json");
+    std::fs::write(
+        &build_lua,
+        "return { repos = { [\"acme/api\"] = { checkout = \"/nonexistent/on/studio\", checks = { test = { run = \"echo ok\", required = true, timeout = 60 } } } } }\n",
+    )
+    .unwrap();
+    let _env = crate::settings::EnvGuard::set(&[("WH_BUILD_CONFIG", Some(&build_lua)), ("WH_SETTINGS", Some(&settings_json))]);
+    a.shared.lock().build.config = None;
+    let lineage_name = format!("build:{docket}");
+    {
+        let core = a.shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "INSERT INTO exec_lineages (lineage, repo, docket, worker_id, generation, state, revision, last_writer_run, last_writer_n, created_at, updated_at)
+                 VALUES (?1, 'acme/api', ?2, ?3, 1, 'live', 1, ?4, 1, ?5, ?5)",
+                params![lineage_name, docket, pin.worker.hex(), bound.run_id.hex(), crate::time::now_ms()],
+            )
+            .unwrap();
+    }
+    let (s, cv) = owner(&a.shared, "POST", &format!("/api/dockets/{docket}/check"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{cv}");
+    assert_eq!(cv["remote"], true, "{cv}");
+    assert_eq!(cv["worker"], "mbp", "{cv}");
+    assert_eq!(cv["lineage"], lineage_name, "{cv}");
+    assert_eq!(cv["head"], head_sha, "remote check resolved live HEAD from remote worker: {cv}");
+    assert_eq!(cv["checks"], json!(["test"]), "{cv}");
+    let outbox_has_checks: bool = a
+        .shared
+        .lock()
+        .store
+        .conn()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM exec_outbox WHERE principal = ?1 AND json_extract(body, '$.body.type') = 'run_checks' AND json_extract(body, '$.body.body.lineage') = ?2)",
+            params![cs::worker_principal(pin.worker), lineage_name],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(outbox_has_checks, "Command::RunChecks queued on mbp's outbox");
 }

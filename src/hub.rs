@@ -56,6 +56,8 @@ pub struct Core {
     /// waiting exchanges, events held past a hole, when each worker last
     /// exchanged. Cloned out and used off the hub lock.
     pub workers: crate::control::worker_api::Links,
+    /// Transient in-memory broker for `"interactive.v1"` worker RPCs.
+    pub rpc: crate::control::rpc::RpcHub,
     /// Remote bindings' views, fed by their workers' events
     /// (`control::live`); a remote block never enters `agents.by_block`.
     pub live: crate::control::live::Bindings,
@@ -250,6 +252,7 @@ impl Core {
             starting: Default::default(),
             runs: Default::default(),
             workers: crate::control::worker_api::Links::with_clock(clock.clone()),
+            rpc: Default::default(),
             live: Default::default(),
             clock,
             previews: Default::default(),

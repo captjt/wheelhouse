@@ -346,7 +346,7 @@ impl Worker {
     /// checked again as Prepare checks it (still a folder on this Mac).
     /// Never a held one's (the new boot declines it, A3), nor another
     /// worker's key.
-    fn launched_folder(&self, r: &Reservation) -> Option<String> {
+    pub(super) fn launched_folder(&self, r: &Reservation) -> Option<String> {
         if r.state != ReservationState::Launched {
             return None;
         }

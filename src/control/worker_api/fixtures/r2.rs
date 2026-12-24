@@ -22,7 +22,7 @@ async fn r2_proto_s3_a_started_never_issued_is_a_conflict_not_a_start() {
     let body = EventBody::Started { activation: crate::execution::ids::ActivationId(cs::new_id()), binding: binding.binding, generation: binding.generation };
     let bytes = serde_json::to_string(&body).unwrap();
     let started = WireEvent { stream: bound.stream.clone(), seq: 4, event: EventId(cs::new_id()), lane: Lane::Control, digest: Digest::of(bytes.as_bytes()), bytes };
-    let req = ExchangeRequest { header: ex3.header.clone(), ack_commands: ex3.ack_commands, events: vec![bound, started], inventory: None, wait_ms: 0 };
+    let req = ExchangeRequest { header: ex3.header.clone(), ack_commands: ex3.ack_commands, events: vec![bound, started], inventory: None, wait_ms: 0, rpc_replies: vec![] };
     exchange(&shared, &who(), req).await.unwrap();
     let a = attempt(&shared);
     assert_eq!((a.phase, a.reason), (AttemptPhase::Quarantined, Some(ReasonCode::StreamConflict)));

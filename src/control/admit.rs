@@ -1897,6 +1897,7 @@ pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &At
             text: pr.text,
             wait_ms: 0,
             dismiss_safe_dialogs: false,
+            steer: false,
         });
     }
     let id = ActivationId(cs::new_id());

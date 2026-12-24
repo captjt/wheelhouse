@@ -502,10 +502,12 @@ async fn a_create_key_is_the_bindings_and_spawns_on_the_api_only() {
 fn the_wrappers_correlation_and_the_keys_events() {
     assert_eq!(correlation_of(&argv()), Some(WRAPPER_CORRELATION));
     assert_eq!(correlation_of(&["claude".to_string()]), None);
-    assert_eq!(key_event("enter"), Some(KeyEvent { key: "enter", text: "\r", codepoint: 13 }));
-    assert_eq!(key_event("escape"), Some(KeyEvent { key: "escape", text: "", codepoint: 27 }));
-    assert_eq!(key_event("7"), Some(KeyEvent { key: "digit_7", text: "7", codepoint: 55 }));
-    assert_eq!(key_event("up"), Some(KeyEvent { key: "arrow_up", text: "", codepoint: 0 }));
+    assert_eq!(key_event("enter"), Some(KeyEvent { key: "enter", mods: "", text: "\r", codepoint: 13 }));
+    assert_eq!(key_event("escape"), Some(KeyEvent { key: "escape", mods: "", text: "", codepoint: 27 }));
+    assert_eq!(key_event("7"), Some(KeyEvent { key: "digit_7", mods: "", text: "7", codepoint: 55 }));
+    assert_eq!(key_event("up"), Some(KeyEvent { key: "arrow_up", mods: "", text: "", codepoint: 0 }));
+    assert_eq!(key_event("ctrl+e"), Some(KeyEvent { key: "key_e", mods: "ctrl", text: "", codepoint: u32::from(b'e') }));
+    assert_eq!(key_event("alt+m"), Some(KeyEvent { key: "key_m", mods: "alt", text: "", codepoint: u32::from(b'm') }));
     assert_eq!(key_event("f13"), None);
 }
 

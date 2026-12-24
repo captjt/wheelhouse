@@ -28,6 +28,11 @@ pub const MINOR_1_FEATURES: [&str; 8] = ["inputs.v1", "results.v1", "checkpoints
 /// Optional minor-1 feature for worker transcript/token usage telemetry over `Lane::Telemetry`.
 pub const TELEMETRY_FEATURE: &str = "telemetry.v1";
 
+/// Optional minor-1 feature for transient interactive worker RPCs (screen capture,
+/// question picker read/pick, pane focus, owner folder browse, live git diff)
+/// and mid-turn steering deliveries.
+pub const INTERACTIVE_FEATURE: &str = "interactive.v1";
+
 /// Maximum usage rows carried in a single `UsageReported` telemetry event.
 pub const MAX_USAGE_ROWS: usize = 256;
 
@@ -219,6 +224,9 @@ pub struct ExchangeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<Inventory>, // a delta (base set) or a snapshot
     pub wait_ms: u32, // ≤ tuning.max_wait_ms; 0 answers at once
+    /// Replies to transient `RpcCommand`s received in a prior `ExchangeResponse`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rpc_replies: Vec<RpcReply>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -235,6 +243,64 @@ pub struct ExchangeResponse {
     /// (M3) The worker's grant, from the first reply after it changed until its next Register.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Grant>,
+    /// Transient interactive RPCs to execute off-lock and answer via `ExchangeRequest.rpc_replies`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rpcs: Vec<RpcCommand>,
+}
+
+/// An ephemeral interactive RPC dispatched to a worker over `/worker/v1/exchange`
+/// when `"interactive.v1"` was negotiated. Never stored in `exec_outbox`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcCommand {
+    pub rpc_id: CommandId,
+    /// Unix epoch milliseconds after which the worker should skip execution.
+    pub expires_ms: i64,
+    pub req: RpcRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RpcRequest {
+    CaptureScreen {
+        binding: BindingId,
+        lines: usize,
+    },
+    ReadPicker {
+        binding: BindingId,
+    },
+    Pick {
+        binding: BindingId,
+        act: serde_json::Value,
+    },
+    FocusPane {
+        binding: BindingId,
+    },
+    BrowseFolders {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    GitDiff {
+        attempt: AttemptRef,
+        #[serde(default)]
+        docket: String,
+        #[serde(default)]
+        live: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        ask: crate::diffs::Ask,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcReply {
+    pub rpc_id: CommandId,
+    pub ok: bool,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<super::codes::ErrorCode>,
 }
 
 /// Served in this order.
@@ -327,6 +393,7 @@ impl Command {
             Command::Activate(a) if !a.results.is_empty() => Some("results.v1"),
             Command::Activate(a) if a.lineage_generation.is_some() => Some("lineages.v1"),
             Command::Activate(a) if a.docket.is_some() => Some("checkpoints.v1"),
+            Command::Deliver(d) if d.steer => Some(INTERACTIVE_FEATURE),
             _ => None,
         }
     }

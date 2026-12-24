@@ -1286,7 +1286,7 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
                 if !sent_events && pending.is_empty() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                Ok(ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None })
+                Ok(ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None, rpcs: vec![] })
             })
         }
     }
@@ -1378,6 +1378,7 @@ async fn deliveries_follow_deckhands_rules() {
         text: "Run the tests again".into(),
         wait_ms,
         dismiss_safe_dialogs: true,
+        steer: false,
     };
     let stale = h.w.deliver(h.control, &d(2, 0)).await;
     assert!(matches!(stale, DeliveryDisposition::Stale));
@@ -1744,7 +1745,7 @@ impl super::link::ControlLink for R2Link {
             if idle {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Ok(crate::execution::wire::ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None })
+            Ok(crate::execution::wire::ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None, rpcs: vec![] })
         })
     }
 }

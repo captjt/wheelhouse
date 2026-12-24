@@ -665,7 +665,7 @@ impl SimProvider {
             let _ = self.register().await;
         }
         let Some(header) = self.header.clone() else { return Ok(None) };
-        let req = ExchangeRequest { header, ack_commands: self.cmd_acked, events: self.pending_events.clone(), inventory: None, wait_ms: 0 };
+        let req = ExchangeRequest { header, ack_commands: self.cmd_acked, events: self.pending_events.clone(), inventory: None, wait_ms: 0, rpc_replies: vec![] };
         let (status, bytes) = self.post_provider_signed("/worker/v1/exchange", serde_json::to_vec(&req)?).await?;
         if status == StatusCode::UNAUTHORIZED {
             self.header = None;
@@ -945,7 +945,7 @@ impl SimProvider {
             let sbx = self.sandboxes.get_mut(name).unwrap();
             let Some(header) = sbx.header.clone() else { return Ok(()) };
             let inv = if !sbx.attempts.is_empty() { Some(sbx.inventory(&instance)) } else { None };
-            ExchangeRequest { header, ack_commands: sbx.cmd_acked, events: sbx.pending_events.clone(), inventory: inv, wait_ms: 0 }
+            ExchangeRequest { header, ack_commands: sbx.cmd_acked, events: sbx.pending_events.clone(), inventory: inv, wait_ms: 0, rpc_replies: vec![] }
         };
         let (status, bytes) = post_raw(self.shared.clone(), "/worker/v1/exchange", auth_hdr.clone(), serde_json::to_vec(&req)?).await?;
         self.sandboxes.get_mut(name).unwrap().last_status = Some(status);
@@ -1166,7 +1166,14 @@ mod tests {
         let queued = bindings::deliver(
             &world.shared,
             binding.binding_id,
-            &bindings::DeliveryRequest { delivery_id: del_id, generation: binding.generation, kind: DeliveryKind::Message, text: "hello woken sandbox".into(), wait_ms: 5_000 },
+            &bindings::DeliveryRequest {
+                delivery_id: del_id,
+                generation: binding.generation,
+                kind: DeliveryKind::Message,
+                text: "hello woken sandbox".into(),
+                wait_ms: 5_000,
+                steer: false,
+            },
         )
         .unwrap();
         assert_eq!(queued.state, "queued");
@@ -1303,8 +1310,15 @@ mod tests {
         let pkey = world.providers[pidx].key.clone();
         let control = world.control;
         let now = crate::fleet::link::now_ms();
-        let body =
-            serde_json::to_vec(&ExchangeRequest { header: world.providers[pidx].header.clone().unwrap(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+        let body = serde_json::to_vec(&ExchangeRequest {
+            header: world.providers[pidx].header.clone().unwrap(),
+            ack_commands: 0,
+            events: vec![],
+            inventory: None,
+            wait_ms: 0,
+            rpc_replies: vec![],
+        })
+        .unwrap();
 
         let to_vec = |h: [(&str, String); 4]| -> Vec<(String, String)> { h.into_iter().map(|(k, v)| (k.to_string(), v)).collect() };
         // 1. Valid signed exchange succeeds once; exact replay is refused 401!
@@ -1396,6 +1410,7 @@ mod tests {
                 kind: DeliveryKind::Message,
                 text: "wake wiped sandbox".into(),
                 wait_ms: 5_000,
+                steer: false,
             },
         )
         .unwrap();
@@ -1855,7 +1870,14 @@ mod tests {
         bindings::deliver(
             &world.shared,
             b.binding_id,
-            &bindings::DeliveryRequest { delivery_id: DeliveryId(random_id()), generation: b.generation, kind: DeliveryKind::Message, text: "wake".into(), wait_ms: 5_000 },
+            &bindings::DeliveryRequest {
+                delivery_id: DeliveryId(random_id()),
+                generation: b.generation,
+                kind: DeliveryKind::Message,
+                text: "wake".into(),
+                wait_ms: 5_000,
+                steer: false,
+            },
         )
         .unwrap();
         world.run_until(5_000, 250, |w| w.phase(run1) == Some(AttemptPhase::Running)).await.unwrap();
@@ -2776,7 +2798,7 @@ mod tests {
                 connection: 1,
                 boot,
             };
-            let ex_body = serde_json::to_vec(&ExchangeRequest { header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+            let ex_body = serde_json::to_vec(&ExchangeRequest { header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] }).unwrap();
             let (st_ex, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", auth.clone(), ex_body).await.unwrap();
             assert_eq!(st_ex, StatusCode::UNAUTHORIZED);
 
@@ -2876,7 +2898,7 @@ mod tests {
 
         // Stale credential also refused final 401 not_enrolled on exchange and blobs.
         let new_header = world.providers[pidx].sandboxes[&name].header.clone().unwrap();
-        let ex_body = serde_json::to_vec(&ExchangeRequest { header: new_header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+        let ex_body = serde_json::to_vec(&ExchangeRequest { header: new_header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] }).unwrap();
         let (st_ex, body_ex) = post_raw(world.shared.clone(), "/worker/v1/exchange", auth_old.clone(), ex_body).await.unwrap();
         let v_ex: serde_json::Value = serde_json::from_slice(&body_ex).unwrap_or_default();
         assert_eq!(st_ex, StatusCode::UNAUTHORIZED, "stale rk on exchange must be 401");

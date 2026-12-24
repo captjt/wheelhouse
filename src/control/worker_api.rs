@@ -80,6 +80,7 @@ pub const FEATURES: [&str; 11] = [
     "finish.v1",
     "subagents.v1",
     wire::TELEMETRY_FEATURE,
+    wire::INTERACTIVE_FEATURE,
 ];
 
 // ---- signed requests -------------------------------------------------------------------
@@ -2507,9 +2508,9 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     }
     let principal = who.principal_tag();
     let peer = who.peer_key();
-    let (key, links) = {
+    let (key, links, rpc) = {
         let mut core = shared.lock();
-        (enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?, core.workers.clone())
+        (enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?, core.workers.clone(), core.rpc.clone())
     };
     // If this provider is already revoked and still has
     // pending ReleaseSandbox / Revoke commands (e.g. it was between polls when revoked),
@@ -2536,8 +2537,15 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             }
         };
         if let Some(revoke_cmds) = drain_cmds {
-            let reply =
-                ExchangeResponse { header: req.header.clone(), acks: Vec::new(), commands: fill(revoke_cmds, &tuning), need: Vec::new(), snapshot_wanted: false, grant: None };
+            let reply = ExchangeResponse {
+                header: req.header.clone(),
+                acks: Vec::new(),
+                commands: fill(revoke_cmds, &tuning),
+                need: Vec::new(),
+                snapshot_wanted: false,
+                grant: None,
+                rpcs: Vec::new(),
+            };
             let bytes = serde_json::to_vec(&reply).map_err(|e| Deny::from(unavailable("an exchange's reply", &e.into())))?;
             return Ok((key, who.control, h.session, bytes));
         }
@@ -2548,6 +2556,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     let (ticket, notify) = links.begin(&principal, h.session);
     links.seen_now_peer(peer);
     let had_events = !req.events.is_empty();
+    let rpc_replies = req.rpc_replies.clone();
     // The session's check, under the same lock as its admission.
     let (acks, need, snapshot_wanted) = match take(shared, &links, who, &principal, &req) {
         Ok(Some(x)) => x,
@@ -2555,10 +2564,15 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         Ok(None) => return Err(unauthenticated("This session is over: register again.").into()),
         Err(e) => return Err(unavailable("an exchange", &e).into()),
     };
+    if !who.is_provider() && !rpc_replies.is_empty() {
+        rpc.deliver_replies(who.worker, rpc_replies);
+    }
     let wait = Duration::from_millis(u64::from(req.wait_ms.min(tuning.max_wait_ms)));
     let deadline = tokio::time::Instant::now() + wait;
     let outbox = shared.lock().runs.outbox.clone();
     let mut grant: Option<crate::execution::worker::Grant>;
+    let mut was_superseded = false;
+    let mut was_revoked = false;
     let commands = loop {
         let woken = outbox.notified();
         let poked = notify.notified();
@@ -2605,6 +2619,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
                     Ok(())
                 });
             }
+            was_revoked = true;
             break revoke;
         }
         // Woken for a session that's over: 401, with no command.
@@ -2615,8 +2630,10 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         // A grant no reply carried yet answers now: the peer judges its
         // next Offer by it.
         let granted = grant.as_ref().is_some_and(|g| links.grant_unsent_peer(peer, g.revision));
-        if !commands.is_empty() || had_events || superseded || granted || tokio::time::Instant::now() >= deadline {
+        let has_rpcs = !who.is_provider() && rpc.has_pending(who.worker);
+        if !commands.is_empty() || had_events || superseded || granted || has_rpcs || tokio::time::Instant::now() >= deadline {
             // A superseded exchange is answered empty but for acks.
+            was_superseded = superseded;
             break if superseded { Vec::new() } else { commands };
         }
         tokio::select! {
@@ -2633,7 +2650,8 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     if let Some(g) = &grant {
         links.grant_went_peer(peer, g.revision, false);
     }
-    let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted, grant };
+    let rpcs = if !who.is_provider() && !was_superseded && !was_revoked { rpc.take_for(who.worker) } else { Vec::new() };
+    let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted, grant, rpcs };
     let bytes = serde_json::to_vec(&reply).map_err(|e| Deny::from(unavailable("an exchange's reply", &e.into())))?;
     Ok((key, who.control, h.session, bytes))
 }

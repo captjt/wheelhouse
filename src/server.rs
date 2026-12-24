@@ -477,6 +477,11 @@ fn fail(status: StatusCode, msg: impl std::fmt::Display) -> (StatusCode, Json<Va
     (status, Json(json!({ "error": msg.to_string() })))
 }
 
+fn api_err(e: crate::execution::codes::ApiError) -> (StatusCode, Json<Value>) {
+    let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::CONFLICT);
+    (status, Json(json!({ "error": e.message })))
+}
+
 fn internal(e: anyhow::Error) -> (StatusCode, Json<Value>) {
     fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
 }
@@ -1261,8 +1266,133 @@ fn make_standing_with_hook(shared: &Shared, id: &str, key: &str, before_apply: O
     Ok(Json(json!({ "seq": s.seq, "repo": repo, "rule": rule })))
 }
 
+struct RemoteLineageTarget {
+    lineage: String,
+    repo: String,
+    worker_id: crate::execution::ids::WorkerId,
+    worker_label: String,
+    active_attempt: Option<crate::execution::ids::AttemptRef>,
+    fallback_head: Option<String>,
+}
+
 /// Run a docket's witnessed checks now; the entries say how they went.
+/// When the docket has a live remote Build lineage on another worker, dispatches
+/// `Command::RunChecks` to that worker instead of failing on Studio's local disk.
 async fn run_checks(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
+    let remote_lineage: Option<RemoteLineageTarget> = {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let embedded = crate::control::store::embedded_worker(c).ok().flatten();
+        let row = c
+            .query_row(
+                "SELECT lineage, repo, worker_id, checkpoint, last_writer_run, last_writer_n
+                 FROM exec_lineages
+                 WHERE docket = ?1 AND state = 'live' AND worker_id IS NOT NULL
+                 ORDER BY updated_at DESC LIMIT 1",
+                [&id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<u32>>(5)?,
+                    ))
+                },
+            )
+            .ok();
+        row.and_then(|(lineage, repo, wid_hex, checkpoint, last_run, last_n)| {
+            let wid = crate::execution::ids::WorkerId::parse(&wid_hex).ok()?;
+            if embedded == Some(wid) {
+                return None;
+            }
+            let label: String = c.query_row("SELECT label FROM exec_workers WHERE worker_id = ?1", [&wid_hex], |r| r.get(0)).unwrap_or_else(|_| wid.short());
+            let active_attempt = c
+                .query_row(
+                    "SELECT a.run_id, a.n FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id
+                     WHERE r.docket = ?1 AND r.current_n = a.n AND a.worker_id = ?2 AND a.phase <> 'ended'
+                     ORDER BY a.created_at DESC LIMIT 1",
+                    rusqlite::params![&id, &wid_hex],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
+                )
+                .ok()
+                .and_then(|(rh, n)| Some(crate::execution::ids::AttemptRef { run: crate::execution::ids::RunId::parse(&rh).ok()?, n }))
+                .or_else(|| Some(crate::execution::ids::AttemptRef { run: crate::execution::ids::RunId::parse(last_run.as_deref()?).ok()?, n: last_n? }));
+            let fallback_head: Option<String> = crate::build::get(&core, &id)
+                .ok()
+                .flatten()
+                .and_then(|t| t.built_head.or(t.checked_head).or(t.pushed_head))
+                .or_else(|| checkpoint.as_deref().and_then(|cp| c.query_row("SELECT tip FROM exec_checkpoints WHERE digest = ?1", [cp], |r| r.get::<_, String>(0)).ok()))
+                .or_else(|| {
+                    active_attempt.and_then(|a| {
+                        crate::control::store::run(c, a.run).ok().flatten().and_then(|r| {
+                            r.spec().ok().and_then(|s| match s.workspace {
+                                crate::execution::spec::WorkspaceSpec::Git { head, .. } => Some(head.as_str().to_string()),
+                                _ => None,
+                            })
+                        })
+                    })
+                });
+            Some(RemoteLineageTarget { lineage, repo, worker_id: wid, worker_label: label, active_attempt, fallback_head })
+        })
+    };
+
+    if let Some(RemoteLineageTarget { lineage, repo, worker_id, worker_label, active_attempt, fallback_head }) = remote_lineage {
+        let cfg = crate::build::config(&shared).map_err(bad)?;
+        let specs = cfg.repos.get(&repo).map(|r| r.checks.clone()).unwrap_or_default();
+        if specs.is_empty() {
+            return Err(fail(StatusCode::CONFLICT, format!("{repo} has no checks yet: add them in Settings, under Repos, or in build.lua")));
+        }
+        // Prefer the live HEAD straight off the remote worker's worktree when reachable.
+        let live_head = if let Some(attempt) = active_attempt {
+            let ask = crate::diffs::Ask { stat: true, ..Default::default() };
+            crate::control::rpc::call(
+                &shared,
+                worker_id,
+                crate::execution::wire::RpcRequest::GitDiff { attempt, docket: id.clone(), live: Some(true), base: None, ask },
+                crate::control::rpc::DEFAULT_TIMEOUT,
+            )
+            .await
+            .ok()
+            .and_then(|v| v["head"].as_str().map(str::to_string))
+        } else {
+            None
+        };
+        let head_str = live_head.or(fallback_head).ok_or_else(|| fail(StatusCode::CONFLICT, format!("Wheelhouse can't determine {id}'s current commit on {worker_label}.")))?;
+        let head_oid = crate::execution::ids::GitOid::parse(&head_str).map_err(|e| fail(StatusCode::CONFLICT, format!("invalid commit {head_str}: {e}")))?;
+        let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+        let req = {
+            let mut core = shared.lock();
+            let at = crate::time::now_ms();
+            let res =
+                core.store.write(|tx| crate::control::checks::request(tx.conn(), &lineage, &head_oid, &specs, &at)).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+            if let crate::control::checks::Requested::Queued { worker, .. } = &res {
+                core.runs.outbox.notify_waiters();
+                core.workers.poke(&crate::control::store::worker_principal(*worker));
+            }
+            res
+        };
+        match req {
+            crate::control::checks::Requested::Queued { generation, cmd_seq, command, .. } => {
+                return Ok(Json(json!({
+                    "remote": true,
+                    "worker": worker_label,
+                    "lineage": lineage,
+                    "generation": generation,
+                    "head": head_oid,
+                    "command": command,
+                    "cmd_seq": cmd_seq,
+                    "checks": names,
+                })));
+            }
+            crate::control::checks::Requested::UnsupportedFeature { feature, .. } => {
+                return Err(fail(StatusCode::CONFLICT, format!("{worker_label} doesn't support {feature} yet: update Wheelhouse on {worker_label}.")));
+            }
+            crate::control::checks::Requested::Embedded { .. } => {}
+        }
+    }
+
     let t = crate::checks::target(&shared, &id).map_err(bad)?;
     if t.specs.is_empty() {
         return Err(fail(StatusCode::CONFLICT, format!("{} has no checks yet: add them in Settings, under Repos, or in build.lua", t.repo)));
@@ -1275,8 +1405,13 @@ async fn run_checks(State(shared): State<Shared>, Path(id): Path<String>) -> Api
     Ok(Json(json!({ "run": run, "checks": names })))
 }
 
-/// Show the docket's pane in its runtime's app (Rex.app, the Herdr app).
+/// Show the docket's pane in its runtime's app (Rex.app, the Herdr app), or
+/// focus its active Fleet v2 remote binding on the worker's Rex.
 async fn open_in_rex(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<PaneQuery>) -> ApiResult {
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, q.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        return crate::control::bindings::focus(&shared, b.binding_id).await.map(Json).map_err(api_err);
+    }
     let (session, block, window) = {
         let core = shared.lock();
         let (_, b) = pane_of(&core, &id, q.block.as_deref())?;
@@ -1308,8 +1443,12 @@ async fn screen(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
 }
 
 /// A docket's pane's screen now: for this Mac's apps, or a peer's hub that
-/// may answer it.
+/// may answer it. Falls back to the active Fleet v2 remote binding via RPC.
 pub(crate) async fn screen_of(shared: &Shared, id: &str, want: Option<&str>) -> ApiResult {
+    let remote = crate::control::bindings::remote_on(&shared.lock(), id, want).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        return crate::control::bindings::screen(shared, b.binding_id, 400).await.map(Json).map_err(api_err);
+    }
     let (session, block, live) = {
         let core = shared.lock();
         let (s, b) = pane_of(&core, id, want)?;
@@ -1333,15 +1472,110 @@ struct DiffQuery {
     stat: Option<String>,
 }
 
+/// Locate a docket's remote Fleet v2 attempt whose worker can answer `GitDiff`.
+/// When `active_only` is true, only non-ended current attempts are returned;
+/// otherwise falls back to the latest remote attempt (e.g. a retained worktree).
+fn remote_diff_target(
+    core: &crate::hub::Core,
+    docket: &str,
+    active_only: bool,
+) -> Option<(crate::execution::ids::AttemptRef, crate::execution::ids::WorkerId, String, bool, Option<String>)> {
+    let c = core.store.conn();
+    let sql = if active_only {
+        "SELECT a.run_id, a.n, a.worker_id, w.label, r.role_kind
+         FROM exec_attempts a
+         JOIN exec_runs r ON r.run_id = a.run_id
+         JOIN exec_workers w ON w.worker_id = a.worker_id
+         WHERE r.docket = ?1 AND r.current_n = a.n AND a.kind = 'remote' AND a.phase <> 'ended'
+           AND w.state IN ('active', 'draining')
+         ORDER BY a.created_at DESC LIMIT 1"
+    } else {
+        "SELECT a.run_id, a.n, a.worker_id, w.label, r.role_kind
+         FROM exec_attempts a
+         JOIN exec_runs r ON r.run_id = a.run_id
+         JOIN exec_workers w ON w.worker_id = a.worker_id
+         WHERE r.docket = ?1 AND a.kind = 'remote'
+           AND w.state IN ('active', 'draining')
+         ORDER BY a.created_at DESC LIMIT 1"
+    };
+    let (run_hex, n, wid_hex, label, role_kind): (String, u32, String, String, String) =
+        c.query_row(sql, [docket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).ok()?;
+    let run = crate::execution::ids::RunId::parse(&run_hex).ok()?;
+    let worker = crate::execution::ids::WorkerId::parse(&wid_hex).ok()?;
+    if !core.workers.registered(worker) || core.workers.since(worker) >= Duration::from_secs(30) {
+        return None;
+    }
+    let principal = crate::control::store::worker_principal(worker);
+    if !crate::control::store::principal_features(c, &principal).ok()?.contains(crate::execution::wire::INTERACTIVE_FEATURE) {
+        return None;
+    }
+    let live = role_kind != "reviewer";
+    let base = crate::build::get(core, docket).ok().flatten().and_then(|t| t.base_head).or_else(|| {
+        crate::control::store::run(c, run).ok().flatten().and_then(|r| {
+            r.spec().ok().and_then(|s| match s.workspace {
+                crate::execution::spec::WorkspaceSpec::Git { base: Some(b), .. } => Some(b.as_str().to_string()),
+                _ => None,
+            })
+        })
+    });
+    Some((crate::execution::ids::AttemptRef { run, n }, worker, label, live, base))
+}
+
+async fn fetch_remote_diff(
+    shared: &Shared,
+    id: &str,
+    ask: &crate::diffs::Ask,
+    target: (crate::execution::ids::AttemptRef, crate::execution::ids::WorkerId, String, bool, Option<String>),
+) -> Result<Value> {
+    let (attempt, worker, label, live, base) = target;
+    let mut v = crate::control::rpc::call(
+        shared,
+        worker,
+        crate::execution::wire::RpcRequest::GitDiff { attempt, docket: id.to_string(), live: Some(live), base, ask: ask.clone() },
+        Duration::from_secs(30),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    if let Ok((_, points)) = crate::diffs::locate(shared, id) {
+        crate::diffs::attach_record_points(&mut v, &points);
+    }
+    if let Some(o) = v.as_object_mut() {
+        o.insert("worker".into(), json!(label));
+        o.insert("remote".into(), json!(true));
+    }
+    Ok(v)
+}
+
 /// A docket's code changes: from its base (or any point on its record) to
 /// its HEAD, a later point, or what isn't committed yet (`crate::diffs`).
+/// When the docket's active attempt runs on a remote worker (or no local checkout
+/// matches), fetches the live diff from that worker via `"interactive.v1"` RPC.
 async fn docket_diff(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<DiffQuery>) -> ApiResult {
     if shared.lock().store.state(&id).map_err(internal)?.is_none() {
         return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
     }
     let ask = crate::diffs::Ask { from: q.from, to: q.to, path: q.path, old_path: q.old_path, stat: matches!(q.stat.as_deref(), Some("1" | "true")) };
     ask.check().map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    let mut v = crate::diffs::diff(&shared, &id, &ask).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+
+    let active_remote = remote_diff_target(&shared.lock(), &id, true);
+    let mut v = if let Some(target) = active_remote {
+        match fetch_remote_diff(&shared, &id, &ask, target).await {
+            Ok(v) => v,
+            Err(remote_err) => crate::diffs::diff(&shared, &id, &ask).await.map_err(|_| fail(StatusCode::CONFLICT, format!("{remote_err:#}")))?,
+        }
+    } else {
+        match crate::diffs::diff(&shared, &id, &ask).await {
+            Ok(v) => v,
+            Err(local_err) => {
+                let fallback = remote_diff_target(&shared.lock(), &id, false);
+                if let Some(target) = fallback {
+                    fetch_remote_diff(&shared, &id, &ask, target).await.map_err(|_| fail(StatusCode::CONFLICT, format!("{local_err:#}")))?
+                } else {
+                    return Err(fail(StatusCode::CONFLICT, format!("{local_err:#}")));
+                }
+            }
+        }
+    };
     // Its comments, every version's: the app shows those on what it shows.
     if !ask.stat {
         let core = shared.lock();
@@ -1462,10 +1696,7 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
                 "That agent runs on another Mac's worker: send it from this hub's own Wheelhouse, not one forwarded from another Mac. Nothing was sent.",
             ));
         }
-        if req.steer {
-            return Err(fail(StatusCode::CONFLICT, "An agent on another Mac takes messages between turns only: send it without steering."));
-        }
-        return crate::control::bindings::send(shared, &b, &text, req.nonce.as_deref()).await.map(Json).map_err(|(s, v)| (s, Json(v)));
+        return crate::control::bindings::send_with_steer(shared, &b, &text, req.nonce.as_deref(), req.steer).await.map(Json).map_err(|(s, v)| (s, Json(v)));
     }
     let (session, block, app, agent_session, steer) = {
         let mut core = shared.lock();
@@ -2072,6 +2303,10 @@ async fn picker_now(State(shared): State<Shared>, Path(id): Path<String>, axum::
     if let Some(r) = crate::fleet::answer::forward(&shared, &id, "picker", json!({ "block": q.block })).await {
         return relay(r);
     }
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, q.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        return crate::control::bindings::read_picker(&shared, b.binding_id).await.map(Json).map_err(api_err);
+    }
     crate::picker::current(&shared, &id, q.block.as_deref()).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
 }
 
@@ -2079,6 +2314,10 @@ async fn picker_now(State(shared): State<Shared>, Path(id): Path<String>, axum::
 async fn pick(State(shared): State<Shared>, Path(id): Path<String>, Json(act): Json<crate::picker::Act>) -> ApiResult {
     if let Some(r) = crate::fleet::answer::forward(&shared, &id, "pick", json!({ "act": act })).await {
         return relay(r);
+    }
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, act.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        return crate::control::bindings::pick(&shared, b.binding_id, &act).await.map(Json).map_err(api_err);
     }
     crate::picker::answer(&shared, &id, &act, None).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
 }

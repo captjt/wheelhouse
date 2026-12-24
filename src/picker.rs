@@ -144,7 +144,7 @@ impl Picker {
     }
 
     /// Everything it shows, for the hidden-character check.
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         let mut s = self.question.clone();
         for t in &self.tabs {
             s.push_str(&t.label);
@@ -179,7 +179,7 @@ pub fn parse_for(app: &str, screen: &str) -> Option<Picker> {
 /// long-described options is well under it.
 const MAX_LINES: usize = 80;
 /// How much of the pane is read for it.
-const CAPTURE: usize = 120;
+pub(crate) const CAPTURE: usize = 120;
 /// The longest answer typed into "Type something".
 pub const MAX_TYPED: usize = 2000;
 
@@ -569,7 +569,7 @@ pub fn parse_agy(screen: &str) -> Option<Picker> {
 // ---- answering ----
 
 /// What you did, on the picker as the app showed it.
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Act {
     /// The agent's pane, on a docket with several: its lead when not given.
     #[serde(default)]
@@ -745,7 +745,7 @@ pub async fn current(shared: &Shared, docket: &str, block: Option<&str>) -> Resu
 }
 
 /// The one question the pane's records, read now, are waiting on.
-fn asking(records: &[Record]) -> Result<&Record> {
+pub(crate) fn asking(records: &[Record]) -> Result<&Record> {
     let blocked: Vec<&Record> = records.iter().filter(|r| r.state == "blocked").collect();
     match blocked.as_slice() {
         [r] if r.kind.as_deref() == Some("question") => Ok(r),
@@ -757,7 +757,7 @@ fn asking(records: &[Record]) -> Result<&Record> {
 
 /// Whether the question waiting is the asking of it you saw: a question
 /// with no report time can't be told from the next, so it never matches.
-fn same_asking(r: &Record, since: Option<&str>) -> bool {
+pub(crate) fn same_asking(r: &Record, since: Option<&str>) -> bool {
     r.updated_at.is_some() && r.updated_at.as_deref() == since
 }
 

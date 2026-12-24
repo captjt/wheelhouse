@@ -405,8 +405,9 @@ impl ControlLink for Embedded {
             let principal = cs::worker_principal(worker);
             let wait = Duration::from_millis(u64::from(req.wait_ms.min(wire::Tuning::default().max_wait_ms)));
             let deadline = tokio::time::Instant::now() + wait;
-            let (acks, need) = {
+            let (acks, need, rpc) = {
                 let mut core = self.shared.lock();
+                let rpc = core.rpc.clone();
                 let at = crate::time::now_ms();
                 core.store.write(|tx| {
                     cs::ack_commands(tx.conn(), &principal, req.ack_commands)?;
@@ -416,7 +417,7 @@ impl ControlLink for Embedded {
                     )?;
                     Ok(())
                 })?;
-                if req.events.is_empty() {
+                let out = if req.events.is_empty() {
                     (Vec::new(), Vec::new())
                 } else {
                     let b = admit::batch(&mut core, &req.header.principal, &req.events)?;
@@ -431,8 +432,12 @@ impl ControlLink for Embedded {
                     }
                     core.runs.wake();
                     (b.acks, b.need)
-                }
+                };
+                (out.0, out.1, rpc)
             };
+            if !req.rpc_replies.is_empty() {
+                rpc.deliver_replies(worker, req.rpc_replies);
+            }
             loop {
                 let notified = self.outbox.notified();
                 let (commands, grant, links) = {
@@ -442,7 +447,8 @@ impl ControlLink for Embedded {
                 // A changed grant answers a waiting exchange, and goes
                 // on every reply until the next Register.
                 let granted = grant.as_ref().is_some_and(|g| links.grant_unsent(worker, g.revision));
-                let done = !commands.is_empty() || !req.events.is_empty() || granted || tokio::time::Instant::now() >= deadline;
+                let has_rpcs = rpc.has_pending(worker);
+                let done = !commands.is_empty() || !req.events.is_empty() || granted || has_rpcs || tokio::time::Instant::now() >= deadline;
                 if done {
                     let grant = grant.filter(|g| links.grant_due(worker, g.revision));
                     if let Some(g) = &grant {
@@ -455,7 +461,8 @@ impl ControlLink for Embedded {
                     if commands.iter().any(|c| matches!(c.body, wire::Command::Activate(_))) {
                         crate::fault::point("activate.issued");
                     }
-                    return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false, grant });
+                    let rpcs = rpc.take_for(worker);
+                    return Ok(ExchangeResponse { header: req.header.clone(), acks, commands, need, snapshot_wanted: false, grant, rpcs });
                 }
                 tokio::select! {
                     _ = notified => {}

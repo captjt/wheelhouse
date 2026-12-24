@@ -319,6 +319,7 @@ impl SimProviderSoak {
                         kind: DeliveryKind::Message,
                         text: "p05-wake-ping".into(),
                         wait_ms: 5_000,
+                        steer: false,
                     },
                 )
                 .map_err(|e| anyhow!("deliver to wake suspended sandbox failed: {e:?}"))?;
@@ -586,6 +587,7 @@ impl SimProviderSoak {
                     kind: DeliveryKind::Message,
                     text: "p05-post-outage-wake".into(),
                     wait_ms: 5_000,
+                    steer: false,
                 },
             )
             .map_err(|e| anyhow!("deliver to wake post-outage sandbox failed: {e:?}"))?;

@@ -844,7 +844,7 @@ mod tests {
             .unwrap();
         assert_eq!(app.clone().oneshot(req_reg2).await.unwrap().status(), StatusCode::UNAUTHORIZED);
 
-        let ex_bytes = serde_json::to_vec(&ExchangeRequest { header: welcome.header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+        let ex_bytes = serde_json::to_vec(&ExchangeRequest { header: welcome.header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] }).unwrap();
         let req_ex = Request::builder()
             .method("POST")
             .uri("/worker/v1/exchange")
@@ -997,7 +997,7 @@ mod tests {
                 }
             })
             .collect();
-        let ex = serde_json::to_vec(&wire::ExchangeRequest { header, ack_commands: 0, events, inventory: None, wait_ms: 0 }).unwrap();
+        let ex = serde_json::to_vec(&wire::ExchangeRequest { header, ack_commands: 0, events, inventory: None, wait_ms: 0, rpc_replies: vec![] }).unwrap();
         let (est, ev) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex), ex).await;
         assert_eq!(est, StatusCode::OK, "{ev}");
         let rows_after: i64 = shared.lock().store.conn().query_row("SELECT COUNT(*) FROM exec_workers WHERE provider_id = ?1", [provider.hex()], |r| r.get(0)).unwrap();
@@ -1103,7 +1103,7 @@ mod tests {
         )
         .unwrap();
         // Next exchange receives one signed 200 carrying ReleaseSandbox first and Revoke last.
-        let ex1 = serde_json::to_vec(&wire::ExchangeRequest { header: header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+        let ex1 = serde_json::to_vec(&wire::ExchangeRequest { header: header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] }).unwrap();
         let (st1, v1) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex1), ex1).await;
         assert_eq!(st1, StatusCode::OK, "first post-revoke exchange must deliver releases+revoke: {v1}");
         let resp1: wire::ExchangeResponse = serde_json::from_value(v1).unwrap();
@@ -1119,7 +1119,15 @@ mod tests {
         assert_eq!(kinds, vec!["release_sandbox", "revoke"], "ReleaseSandbox must precede Revoke: {:?}", resp1.commands);
         assert!(resp1.commands[0].cmd_seq < resp1.commands[1].cmd_seq);
         // Subsequent exchange gets signed final 401 `revoked`.
-        let ex2 = serde_json::to_vec(&wire::ExchangeRequest { header, ack_commands: resp1.commands.last().unwrap().cmd_seq, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+        let ex2 = serde_json::to_vec(&wire::ExchangeRequest {
+            header,
+            ack_commands: resp1.commands.last().unwrap().cmd_seq,
+            events: vec![],
+            inventory: None,
+            wait_ms: 0,
+            rpc_replies: vec![],
+        })
+        .unwrap();
         let (st2, v2) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex2), ex2).await;
         assert_eq!(st2, StatusCode::UNAUTHORIZED, "second post-revoke exchange must get 401: {v2}");
         assert_eq!(v2["refusal"], "revoked");
@@ -1297,7 +1305,8 @@ mod tests {
         let (st, v) = r2_send(&shared, "POST", "/worker/v1/register", vec![("authorization".into(), format!("Bearer {cred}"))], reg_body).await;
         assert_eq!(st, StatusCode::OK, "draining provider's sandbox must keep registering: {v}");
         let welcome: wire::Welcome = serde_json::from_value(v).unwrap();
-        let ex_body = serde_json::to_vec(&wire::ExchangeRequest { header: welcome.header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).unwrap();
+        let ex_body =
+            serde_json::to_vec(&wire::ExchangeRequest { header: welcome.header, ack_commands: 0, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] }).unwrap();
         let (st_ex, v_ex) = r2_send(&shared, "POST", "/worker/v1/exchange", vec![("authorization".into(), format!("Bearer {cred}"))], ex_body).await;
         assert_eq!(st_ex, StatusCode::OK, "draining provider's sandbox must keep exchanging: {v_ex}");
     }

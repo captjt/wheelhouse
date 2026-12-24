@@ -37,6 +37,7 @@ pub mod remote;
 pub mod results;
 pub mod rex;
 pub mod rotate;
+pub mod rpc;
 pub mod safe_fs;
 pub mod signer;
 pub mod status;
@@ -224,6 +225,8 @@ struct Memory {
     /// Last emitted usage telemetry rows per remote attempt, so steady state
     /// journals nothing when transcripts haven't changed.
     usage_sent: HashMap<(ControlId, AttemptRef), HashMap<telemetry::RowKey, telemetry::RowVal>>,
+    /// Ephemeral RPC replies ready to ride the next exchange back to `control`.
+    rpc_replies: HashMap<ControlId, Vec<crate::execution::wire::RpcReply>>,
     draining: bool,
     revoked: bool,
 }
@@ -407,6 +410,23 @@ impl Worker {
 
     fn mem<R>(&self, f: impl FnOnce(&mut Memory) -> R) -> R {
         f(&mut self.mem.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Queue an ephemeral RPC reply for `control` and wake the link's exchange immediately.
+    pub(super) fn push_rpc_reply(&self, control: ControlId, reply: crate::execution::wire::RpcReply) {
+        self.mem(|m| {
+            let q = m.rpc_replies.entry(control).or_default();
+            if q.len() >= 64 {
+                q.remove(0);
+            }
+            q.push(reply);
+        });
+        self.events.notify_waiters();
+    }
+
+    /// Drain pending ephemeral RPC replies for `control`.
+    pub(super) fn take_rpc_replies(&self, control: ControlId) -> Vec<crate::execution::wire::RpcReply> {
+        self.mem(|m| m.rpc_replies.remove(&control).unwrap_or_default())
     }
 
     /// Journal one event on an attempt's stream, then wake the link.

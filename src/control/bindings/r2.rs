@@ -124,7 +124,8 @@ async fn r2_a_nonce_is_one_control_planes_never_anothers() {
     };
     let other = crate::execution::ids::ControlId(cs::new_id());
     assert!(matches!(b.w.answer(other, &replay).await, DeliveryDisposition::Stale), "not a duplicate of another control plane's");
-    let d = Delivery { delivery: n6, binding: bound.binding_id, generation: 1, kind: DeliveryKind::Message, text: "x".into(), wait_ms: 0, dismiss_safe_dialogs: false };
+    let d =
+        Delivery { delivery: n6, binding: bound.binding_id, generation: 1, kind: DeliveryKind::Message, text: "x".into(), wait_ms: 0, dismiss_safe_dialogs: false, steer: false };
     let another = crate::execution::ids::ControlId(cs::new_id());
     assert!(matches!(b.w.deliver(another, &d).await, DeliveryDisposition::Stale));
     assert!(matches!(b.w.answer(pin.control, &replay).await, DeliveryDisposition::Duplicate { .. }), "its own control plane's replay: its first word");

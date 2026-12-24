@@ -532,6 +532,92 @@ impl RexAdapter {
         }
     }
 
+    /// Type `text` into a dialog the agent is waiting on (its question picker's
+    /// "Type something" box), then press Enter: skips the `between_turns` check
+    /// because the agent is blocked on a question by design.
+    pub async fn type_into_dialog(&self, session: &str, block: &str, text: &str) -> Result<()> {
+        match self.via().await? {
+            Some(c) => match self.api.paste_and_enter(&c, session, block, text).await {
+                Typed::Sent => Ok(()),
+                Typed::Maybe(why) => Err(anyhow::Error::new(crate::runtime::MaybeTyped(why))),
+                Typed::NotSent(why) => Err(anyhow!(why)),
+            },
+            None => crate::runtime::Runtime::Rex(self.cli.clone()).type_into_dialog(session, block, text).await,
+        }
+    }
+
+    /// Paste `text` into a working agent mid-turn (`runtime::can_steer`),
+    /// pressing Alt+M for Antigravity once queued.
+    pub async fn steer_text(&self, session: &str, block: &str, text: &str) -> Typed {
+        match self.via().await {
+            Ok(Some(c)) => {
+                let _typing = match crate::runtime::Typing::wait(block).await {
+                    Ok(t) => t,
+                    Err(e) => return Typed::NotSent(format!("{e:#}")),
+                };
+                let records = match api_block(&c, session, block, "program_status", json!({})).await.map(|v| records_of(&v)) {
+                    Ok(r) => r,
+                    Err(e) => return Typed::NotSent(format!("{e:#}")),
+                };
+                if let Err(e) = crate::runtime::can_steer(&records) {
+                    return Typed::NotSent(format!("{e:#}"));
+                }
+                let typed = self.api.paste_and_enter_unlocked(&c, session, block, text).await;
+                if matches!(typed, Typed::Sent) && crate::runtime::is_agy(&records) {
+                    self.agy_send_now(session, block).await;
+                }
+                typed
+            }
+            Ok(None) => {
+                let rt = crate::runtime::Runtime::Rex(self.cli.clone());
+                match rt.steer(session, block, text).await {
+                    Ok(()) => Typed::Sent,
+                    Err(e) if crate::runtime::pasted(&e) => Typed::Maybe(format!("{e:#}")),
+                    Err(e) => Typed::NotSent(format!("{e:#}")),
+                }
+            }
+            Err(e) => Typed::NotSent(format!("Rex's API isn't reachable, so nothing was typed: {e:#}")),
+        }
+    }
+
+    /// Antigravity mid-turn send-now (`alt+m`), matching `runtime::Runtime::agy_send_now`.
+    async fn agy_send_now(&self, session: &str, block: &str) {
+        for wait in [100, 200, 300, 400, 500] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let Ok(screen) = self.capture(session, block, 40).await else { continue };
+            if !crate::runtime::agy_queued(&screen) {
+                continue;
+            }
+            let working = self
+                .records(session, block)
+                .await
+                .is_ok_and(|r| crate::runtime::can_steer(&r).is_ok() && r.iter().find(|r| r.is_root()).is_some_and(|r| matches!(r.state.as_str(), "working" | "starting")));
+            if !working {
+                say!("{block}: Antigravity stopped working or is asking something; the message stays queued for its turn's end");
+            } else if let Err(e) = self.keys(session, block, &["alt+m"]).await {
+                say!("{block}: the message is queued for the turn's end; Alt+M didn't go in: {e:#}");
+            }
+            return;
+        }
+    }
+
+    /// Bring `block` to the front in Rex (API `session.focus_block` + best-effort
+    /// `session.select`, or CLI `rex focus`).
+    pub async fn focus(&self, session: &str, block: &str, window: Option<&str>) -> Result<()> {
+        match self.via().await? {
+            Some(c) => {
+                api_call(&c, "session.focus_block", json!({ "session_id": session, "block_id": block })).await?;
+                let mut args = json!({ "session_id": session });
+                if let Some(w) = window {
+                    args["window_id"] = json!(w);
+                }
+                let _ = api_call(&c, "client.perform", json!({ "action": "session.select", "args": args })).await;
+                Ok(())
+            }
+            None => self.cli.focus(session, block, window).await,
+        }
+    }
+
     /// Press keys in a pane, by the names `rex send-key` takes.
     pub async fn keys(&self, session: &str, block: &str, keys: &[&str]) -> Result<()> {
         match self.via().await? {
@@ -574,36 +660,56 @@ fn choose_again(setting: RexSetting, wh_rex: bool, on_api: bool, chosen_at: &str
     setting == RexSetting::Auto && !wh_rex && !on_api && !now.is_empty() && chosen_at != now
 }
 
-/// A key as Rex's key event names it: its physical key, the text it types
-/// and the code point it types unshifted.
+/// A key as Rex's key event names it: its physical key, modifiers, the text
+/// it types and the code point it types unshifted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeyEvent {
     key: &'static str,
+    mods: &'static str,
     text: &'static str,
     codepoint: u32,
 }
 
 /// The key event for a key named as `rex send-key` takes it, with the
 /// fields it sends (seen on a scratch Rex: the same bytes reach a program
-/// with the kitty keyboard protocol off, in mode 1 and in mode 31). The
-/// worker presses Enter, Escape and digits (`approve::prompt_keys`).
+/// with the kitty keyboard protocol off, in mode 1 and in mode 31). Supports
+/// plain keys, digits, and `ctrl+<letter>` / `alt+<letter>` (for `picker`'s
+/// `ctrl+e` and Antigravity's `alt+m`).
 fn key_event(name: &str) -> Option<KeyEvent> {
     const DIGITS: [&str; 10] = ["digit_0", "digit_1", "digit_2", "digit_3", "digit_4", "digit_5", "digit_6", "digit_7", "digit_8", "digit_9"];
     const TEXT: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
-    let k = |key, text, codepoint| Some(KeyEvent { key, text, codepoint });
+    const LETTERS: [&str; 26] = [
+        "key_a", "key_b", "key_c", "key_d", "key_e", "key_f", "key_g", "key_h", "key_i", "key_j", "key_k", "key_l", "key_m", "key_n", "key_o", "key_p", "key_q", "key_r", "key_s",
+        "key_t", "key_u", "key_v", "key_w", "key_x", "key_y", "key_z",
+    ];
+    let k = |key, mods, text, codepoint| Some(KeyEvent { key, mods, text, codepoint });
+    if let Some(rest) = name.strip_prefix("ctrl+")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_lowercase()
+    {
+        let b = rest.as_bytes()[0];
+        return k(LETTERS[usize::from(b - b'a')], "ctrl", "", u32::from(b));
+    }
+    if let Some(rest) = name.strip_prefix("alt+")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_lowercase()
+    {
+        let b = rest.as_bytes()[0];
+        return k(LETTERS[usize::from(b - b'a')], "alt", "", u32::from(b));
+    }
     match name {
-        "enter" | "return" => k("enter", "\r", 13),
-        "escape" | "esc" => k("escape", "", 27),
-        "tab" => k("tab", "\t", 9),
-        "backspace" => k("backspace", "", 127),
-        "space" => k("space", " ", 32),
-        "up" => k("arrow_up", "", 0),
-        "down" => k("arrow_down", "", 0),
-        "right" => k("arrow_right", "", 0),
-        "left" => k("arrow_left", "", 0),
+        "enter" | "return" => k("enter", "", "\r", 13),
+        "escape" | "esc" => k("escape", "", "", 27),
+        "tab" => k("tab", "", "\t", 9),
+        "backspace" => k("backspace", "", "", 127),
+        "space" => k("space", "", " ", 32),
+        "up" => k("arrow_up", "", "", 0),
+        "down" => k("arrow_down", "", "", 0),
+        "right" => k("arrow_right", "", "", 0),
+        "left" => k("arrow_left", "", "", 0),
         d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
             let i = usize::from(d.as_bytes()[0] - b'0');
-            k(DIGITS[i], TEXT[i], u32::from(d.as_bytes()[0]))
+            k(DIGITS[i], "", TEXT[i], u32::from(d.as_bytes()[0]))
         }
         _ => None,
     }
@@ -614,7 +720,7 @@ fn key_event(name: &str) -> Option<KeyEvent> {
 async fn press(c: &::rex::Client, session: &str, block: &str, k: KeyEvent) -> Result<()> {
     let event = |action: &str, text: &str| {
         json!({ "session_id": session, "block_id": block, "event": { "type": "key", "payload": {
-            "key": k.key, "mods": "", "consumed_mods": "", "text": text, "unshifted_codepoint": k.codepoint, "composing": false, "action": action
+            "key": k.key, "mods": k.mods, "consumed_mods": "", "text": text, "unshifted_codepoint": k.codepoint, "composing": false, "action": action
         } } })
     };
     api_call(c, "block.event", event("press", k.text)).await?;
@@ -1086,6 +1192,18 @@ impl ApiRex {
             }
             Err(e) => return Typed::NotSent(format!("{e:#}")),
         }
+        self.paste_and_enter_unlocked(c, session, block, text).await
+    }
+
+    async fn paste_and_enter(&self, c: &::rex::Client, session: &str, block: &str, text: &str) -> Typed {
+        let _typing = match crate::runtime::Typing::wait(block).await {
+            Ok(t) => t,
+            Err(e) => return Typed::NotSent(format!("{e:#}")),
+        };
+        self.paste_and_enter_unlocked(c, session, block, text).await
+    }
+
+    async fn paste_and_enter_unlocked(&self, c: &::rex::Client, session: &str, block: &str, text: &str) -> Typed {
         let paste = json!({ "session_id": session, "block_id": block, "event": { "type": "paste", "payload": { "text": crate::runtime::plain(text) } } });
         match within(self.0.waits.call, c.call_raw("block.event", paste)).await {
             Ok(_) => {}

@@ -80,6 +80,7 @@ pub mod publisher;
 pub mod record_outbox;
 pub mod results;
 pub mod role;
+pub mod rpc;
 #[cfg(any(test, feature = "faults"))]
 pub mod sim;
 #[cfg(any(test, feature = "faults"))]

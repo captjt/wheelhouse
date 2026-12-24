@@ -577,7 +577,7 @@ impl SimWorker {
         };
         let events = self.journal.unacked(self.control)?;
         let ack_commands = self.journal.commands_acked(self.control)?;
-        Ok(ExchangeRequest { header, ack_commands, events, inventory: None, wait_ms })
+        Ok(ExchangeRequest { header, ack_commands, events, inventory: None, wait_ms, rpc_replies: vec![] })
     }
 
     /// Spawn an in-flight long-poll exchange (`wait_ms > 0`) against the real
@@ -1759,7 +1759,8 @@ mod tests {
             let _ = dispatch::pass(&w.shared);
 
             // Real worker receives Offer, applies it through worker/commands.rs:offer, and reports Reserved.
-            let resp = real_link.exchange(ExchangeRequest { header: header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0 }).await.unwrap();
+            let resp =
+                real_link.exchange(ExchangeRequest { header: header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![] }).await.unwrap();
             assert_eq!(resp.commands.len(), 1, "real worker got Offer: {:?}", resp.commands);
             let offer_cmd = resp.commands[0].clone();
             let (offer_id, attempt_ref) = match &offer_cmd.body {
@@ -1770,7 +1771,8 @@ mod tests {
             assert_eq!(real_w.read(|t| t.reservation(offer_id)).unwrap().unwrap().state, ReservationState::Held);
             let ev1 = real_w.journal(|j| j.unacked(w.control)).unwrap();
             let ack1 = real_w.journal(|j| j.commands_acked(w.control)).unwrap();
-            let resp1 = real_link.exchange(ExchangeRequest { header: header.clone(), ack_commands: ack1, events: ev1, inventory: None, wait_ms: 0 }).await.unwrap();
+            let resp1 =
+                real_link.exchange(ExchangeRequest { header: header.clone(), ack_commands: ack1, events: ev1, inventory: None, wait_ms: 0, rpc_replies: vec![] }).await.unwrap();
             real_w.journal(|j| j.ack(w.control, &resp1.acks)).unwrap();
             assert_eq!(w.phase(run), Some(AttemptPhase::Reserved), "control plane admitted A2 Reserved from real worker");
 
@@ -1790,7 +1792,7 @@ mod tests {
             assert_eq!(real_w.read(|t| t.reservation(offer_id)).unwrap().unwrap().state, ReservationState::Released);
             let ev2 = real_w.journal(|j| j.unacked(w.control)).unwrap();
             let ack2 = real_w.journal(|j| j.commands_acked(w.control)).unwrap();
-            let resp2 = real_link.exchange(ExchangeRequest { header, ack_commands: ack2, events: ev2, inventory: None, wait_ms: 0 }).await.unwrap();
+            let resp2 = real_link.exchange(ExchangeRequest { header, ack_commands: ack2, events: ev2, inventory: None, wait_ms: 0, rpc_replies: vec![] }).await.unwrap();
             real_w.journal(|j| j.ack(w.control, &resp2.acks)).unwrap();
 
             // Undrain w2 and drain real-w1 so requeued attempt 2 lands on w2 and runs.

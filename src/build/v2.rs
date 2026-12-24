@@ -264,7 +264,7 @@ fn deliver_if_running(shared: &Shared, t: &mut Task, run_id: RunId) {
         return;
     }
     let delivery_id = deterministic_delivery_id(run_id, n, "initial");
-    let req = DeliveryRequest { delivery_id, generation, kind: DeliveryKind::InitialPrompt, text: prompt, wait_ms: 90_000 };
+    let req = DeliveryRequest { delivery_id, generation, kind: DeliveryKind::InitialPrompt, text: prompt, wait_ms: 90_000, steer: false };
     match bindings::deliver(shared, binding_id, &req) {
         Ok(_) => {
             let arr = t.extra.entry("v2_delivered").or_insert_with(|| json!([]));
@@ -299,7 +299,7 @@ fn deliver_followup(shared: &Shared, run_id: RunId, tag: &str, text: &str) -> Re
     };
     let (n, binding_id, generation) = live;
     let delivery_id = deterministic_delivery_id(run_id, n, tag);
-    let req = DeliveryRequest { delivery_id, generation, kind: DeliveryKind::Instruction, text: text.to_string(), wait_ms: 30_000 };
+    let req = DeliveryRequest { delivery_id, generation, kind: DeliveryKind::Instruction, text: text.to_string(), wait_ms: 30_000, steer: false };
     match bindings::deliver(shared, binding_id, &req) {
         Ok(_) => Ok(true),
         Err(e) => {
