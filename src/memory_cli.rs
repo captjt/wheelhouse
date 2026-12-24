@@ -103,8 +103,13 @@ fn body_of(text: String, input: impl std::io::Read) -> Result<String> {
 }
 
 pub fn forget(id: String, why: Option<String>) -> Result<()> {
-    let (block, _) = here();
-    let v = client::json("POST", "/api/memory/forget", Some(&json!({ "id": id, "why": why, "block": block })))?;
+    let (block, cwd) = here();
+    let v = if client::run_token().is_some() {
+        let repo = cwd.as_deref().and_then(|c| crate::memory::repo_of_dir(Path::new(c)));
+        client::agent_json("POST", "memory/forget", Some(&json!({ "id": id, "why": why, "repo": repo })))?
+    } else {
+        client::json("POST", "/api/memory/forget", Some(&json!({ "id": id, "why": why, "block": block })))?
+    };
     println!("Forgot {}: it stays on the record, and isn't handed out again.", crate::memory::short(v["id"].as_str().unwrap_or_default()));
     Ok(())
 }

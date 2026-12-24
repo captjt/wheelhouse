@@ -951,15 +951,37 @@ pub(crate) fn parse_agent_segments(path: &str) -> Option<Vec<&str>> {
     Some(segs)
 }
 
-/// Rebuild a known forwardable `/agent/v1/*` path (and query, for `wait`)
+/// Rebuild a known forwardable `/agent/v1/*` path (and query, for `wait` and `show`)
 /// from parsed segments. Unknown routes and bad parameters return
 /// `None` so the worker answers 404 before any forward.
 pub(crate) fn forward_agent_target(method: &str, segs: &[&str], query: Option<&str>) -> Option<String> {
     match (method, segs) {
         ("GET", ["brief"]) => Some("/agent/v1/brief".into()),
+        ("GET", ["show"]) => {
+            let mut docket = None;
+            if let Some(q) = query {
+                for kv in q.split('&').filter(|s| !s.is_empty()) {
+                    let v = kv.strip_prefix("docket=")?;
+                    if v.is_empty() || v.len() > 40 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                        return None;
+                    }
+                    docket = Some(v);
+                }
+            }
+            match docket {
+                Some(d) => Some(format!("/agent/v1/show?docket={d}")),
+                None => Some("/agent/v1/show".into()),
+            }
+        }
+        ("POST", ["intent"]) => Some("/agent/v1/intent".into()),
+        ("POST", ["set"]) => Some("/agent/v1/set".into()),
+        ("GET", ["whoami"]) => Some("/agent/v1/whoami".into()),
         ("POST", ["recall"]) => Some("/agent/v1/recall".into()),
         ("POST", ["memory"]) => Some("/agent/v1/memory".into()),
+        ("POST", ["memory", "forget"]) => Some("/agent/v1/memory/forget".into()),
+        ("POST", ["memory", "context"]) => Some("/agent/v1/memory/context".into()),
         ("POST", ["note"]) => Some("/agent/v1/note".into()),
+        ("GET", ["messages"]) => Some("/agent/v1/messages".into()),
         ("POST", ["messages"]) => Some("/agent/v1/messages".into()),
         ("GET", ["messages", "wait"]) => {
             let mut params = Vec::new();
@@ -976,6 +998,7 @@ pub(crate) fn forward_agent_target(method: &str, segs: &[&str], query: Option<&s
             }
             if params.is_empty() { Some("/agent/v1/messages/wait".into()) } else { Some(format!("/agent/v1/messages/wait?{}", params.join("&"))) }
         }
+        ("GET", ["messages", n]) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<i64>().is_ok() => Some(format!("/agent/v1/messages/{n}")),
         ("POST", ["messages", n, "reply"]) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<i64>().is_ok() => Some(format!("/agent/v1/messages/{n}/reply")),
         ("POST", ["artifacts"]) => Some("/agent/v1/artifacts".into()),
         ("GET", ["images"]) => Some("/agent/v1/images".into()),
@@ -1069,7 +1092,7 @@ impl Agents {
                 if let Err(ms) = HOOKS.take(l.binding, "hook", 20.0, 200.0) {
                     return too_fast(ms);
                 }
-                self.hook(&l, &bytes)
+                self.hook(&l, &own, &bytes).await
             }
             ("POST", ["share"]) => self.share(&l, &own, &bytes).await,
             ("POST", ["share", "stop"]) => self.share_stop(&l, &own, &bytes).await,
@@ -1093,9 +1116,13 @@ impl Agents {
                 if let Err(e) = self.w.claim_token(&l, false).await {
                     say!("worker: renewing {}'s run token: {e:#}", l.attempt);
                 }
-                // Recall and remember are the run's repo's, as this worker
-                // reads it from the run's folder: never the caller's.
-                let body = if matches!(segs.as_slice(), ["recall"] | ["memory"]) { self.run_repo_body(&l, &bytes).await } else { bytes.to_vec() };
+                // Recall, remember, forget, and memory context are scoped to the
+                // run's repo, as this worker reads it from the run's folder.
+                let body = if matches!(segs.as_slice(), ["recall"] | ["memory"] | ["memory", "forget"] | ["memory", "context"]) {
+                    self.run_repo_body(&l, &bytes).await
+                } else {
+                    bytes.to_vec()
+                };
                 // A wait holds as long as it asked, then some.
                 let secs = if segs.as_slice() == ["messages", "wait"] {
                     parts.uri.query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("timeout=")).and_then(|t| t.parse::<u64>().ok())).unwrap_or(300).min(900) + 30
@@ -1163,16 +1190,67 @@ impl Agents {
         None
     }
 
-    /// A hook becomes a `Hook` event on the attempt's stream,
-    /// after its `Started` (`Worker::hook_event`).
-    fn hook(&self, l: &super::journal::Launch, body: &[u8]) -> Response {
+    /// A hook becomes a durable `Hook` event on the attempt's stream, after its
+    /// `Started` (`Worker::hook_event`). On `SessionStart` / `UserPromptSubmit`
+    /// (unless memory is explicitly off), also synchronously asks the control
+    /// plane for centralized memory context (`POST /agent/v1/memory/context`)
+    /// with a tight timeout, degrading gracefully to `{}` if unreachable or slow.
+    async fn hook(&self, l: &super::journal::Launch, token: &str, body: &[u8]) -> Response {
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let Some(event) = v["event"].as_str().filter(|e| !e.is_empty() && e.len() <= 64) else {
             return agent_error(ErrorCode::Malformed, "A hook names its event.");
         };
-        match self.w.hook_event(l, event, v["agent"].as_str().unwrap_or("agent"), &v["payload"]) {
-            Ok(()) => (StatusCode::OK, Json(json!({}))).into_response(),
-            Err(e) => failed(e),
+        let agent = v["agent"].as_str().unwrap_or("agent");
+        if let Err(e) = self.w.hook_event(l, event, agent, &v["payload"]) {
+            return failed(e);
+        }
+        let explicit_mode = v["memory"].as_str().map_or(crate::memory::Mode::Recall, |s| crate::memory::Mode::parse(s).unwrap_or(crate::memory::Mode::Off));
+        let explicit_auto = v["memory_auto"].as_bool().unwrap_or(true);
+        if !crate::memory::wanted(agent, event, explicit_mode, explicit_auto) {
+            return (StatusCode::OK, Json(json!({}))).into_response();
+        }
+        let pin = match self.w.pins() {
+            Ok(p) => p.into_iter().find(|p| p.control == l.control && p.stopped.is_none()),
+            Err(_) => None,
+        };
+        let Some(pin) = pin else {
+            return (StatusCode::OK, Json(json!({}))).into_response();
+        };
+        let cwd = v["payload"]["cwd"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| l.activation.as_ref().and_then(|a| a.activate.as_ref()).map(|a| std::path::PathBuf::from(&a.launch.cwd)));
+        let repo = match cwd {
+            Some(c) => tokio::time::timeout(std::time::Duration::from_millis(500), tokio::task::spawn_blocking(move || crate::memory::repo_of_dir(&c)))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten(),
+            None => None,
+        };
+        let req = json!({
+            "event": event,
+            "agent": agent,
+            "payload": v["payload"],
+            "repo": repo,
+            "memory": v["memory"],
+            "memory_auto": v["memory_auto"],
+        });
+        let timeout = std::time::Duration::from_millis(if event == "UserPromptSubmit" { 3_500 } else { 1_500 });
+        match signed(&self.w, &pin, "POST", "/agent/v1/memory/context", serde_json::to_vec(&req).unwrap_or_default(), Some(token), timeout).await {
+            Ok((200, _, bytes)) => {
+                let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                (StatusCode::OK, Json(val)).into_response()
+            }
+            Ok((status, _, _)) => {
+                say!("worker: memory context for {} answered HTTP {status}; continuing without context", l.attempt);
+                (StatusCode::OK, Json(json!({}))).into_response()
+            }
+            Err(e) => {
+                say!("worker: memory context for {} failed: {e:#}; continuing without context", l.attempt);
+                (StatusCode::OK, Json(json!({}))).into_response()
+            }
         }
     }
 

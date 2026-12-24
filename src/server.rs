@@ -720,6 +720,46 @@ struct DocketQ {
     after: Option<i64>,
 }
 
+pub(crate) fn show_docket_json(core: &mut crate::hub::Core, id: &str, after: Option<i64>) -> Result<Option<Value>> {
+    let Some(st) = core.store.state(id)? else { return Ok(None) };
+    let keys: std::collections::BTreeMap<String, String> = core.store.keys()?.into_iter().collect();
+    let mut entries = Vec::new();
+    let mut read = Vec::new();
+    let stored = core.store.entries(id)?;
+    for s in &stored {
+        let e = s.entry()?;
+        read.push(e.clone());
+        let keyid = s.keyid();
+        entries.push(json!({
+            "seq": s.seq,
+            "id": s.id,
+            "chain": s.chain,
+            "kind": e.kind,
+            "at": e.at,
+            "actor": e.actor,
+            "body": e.body,
+            "data": e.data,
+            "mark": mark(&e),
+            "key": keyid.as_ref().and_then(|k| keys.get(k)),
+        }));
+    }
+    let report = core.verify(id)?;
+    let queued: Vec<Value> = core.store.queued_prompts(Some(id))?.into_iter().map(|(q, _, _, body, at)| json!({ "id": q, "body": body, "at": at })).collect();
+    let decisions: Vec<Value> = crate::decisions::of_stored(&stored).iter().map(crate::decisions::Decision::json).collect();
+    let numbered: Vec<(i64, record::Entry)> = entries.iter().filter_map(|v| v["seq"].as_i64()).zip(read.iter().cloned()).collect();
+    let verify_view = crate::evidence::view(core, &st, &numbered);
+    let head = stored.last().map_or(0, |s| s.seq);
+    let after = after.filter(|a| (0..=head).contains(a));
+    if let Some(a) = after {
+        entries.retain(|v| v["seq"].as_i64().is_some_and(|n| n > a));
+    }
+    let mut page = json!({ "docket": view(core, &st), "entries": entries, "head": head, "verify": report, "queued": queued, "decisions": decisions, "evidence": verify_view });
+    if let Some(a) = after {
+        page["after"] = json!(a);
+    }
+    Ok(Some(page))
+}
+
 async fn docket(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<DocketQ>) -> ApiResult {
     let mut core = shared.lock();
     let st = core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
@@ -3251,6 +3291,10 @@ async fn artifacts_attach(State(shared): State<Shared>, Path(id): Path<String>, 
 /// `artifacts_attach` for a caller already known: a local pane's, or a
 /// remote agent's by its run token (`control::agent_api`).
 pub(crate) fn attach_as(core: &mut crate::hub::Core, id: &str, from: &crate::messages::Caller, req: Attach) -> ApiResult {
+    attach_as_reported(core, id, from, req, None)
+}
+
+pub(crate) fn attach_as_reported(core: &mut crate::hub::Core, id: &str, from: &crate::messages::Caller, req: Attach, reported_by: Option<Value>) -> ApiResult {
     use base64::Engine;
     let id = id.to_string();
     if core.store.state(&id).map_err(internal)?.is_none() {
@@ -3298,6 +3342,9 @@ pub(crate) fn attach_as(core: &mut crate::hub::Core, id: &str, from: &crate::mes
             return Err(fail(StatusCode::BAD_REQUEST, format!("#{n} isn't an image on {id}: `wh images {id}` lists them")));
         }
         extra["against"] = json!(n);
+    }
+    if let Some(rb) = reported_by {
+        extra["reported_by"] = rb;
     }
     let a = crate::artifacts::New { title, name, bytes, url: req.url.clone(), source: source.into(), group: Some("Attached".into()), extra };
     let (seq, new) = crate::artifacts::attach(core, &id, &from.who, a).map_err(bad)?;
@@ -3458,6 +3505,7 @@ async fn hook(State(shared): State<Shared>, crate::worker::local::PeerPid(peer):
             mode,
             auto,
             repo,
+            docket: None,
             block: &req.block,
             prompt: req.payload["prompt"].as_str(),
             session: req.payload["session_id"].as_str(),

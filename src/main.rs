@@ -907,6 +907,9 @@ fn main() {
                 println!("left {}{}", v["left"].as_str().unwrap_or("?"), v["docket"].as_str().map(|d| format!("; this pane is on {d} now")).unwrap_or_default());
             })
         }
+        Some(Cmd::Whoami) if client::run_token().is_some() => client::agent_json("GET", "whoami", None).map(|v| {
+            println!("{}{}", v["addr"].as_str().unwrap_or("?"), v["docket"].as_str().map(|d| format!(" on {d}")).unwrap_or_default());
+        }),
         Some(Cmd::Whoami) => client::json("GET", &format!("/api/whoami{}", block_q("?")), None).map(|v| {
             println!("{}{}", v["addr"].as_str().unwrap_or("?"), v["docket"].as_str().map(|d| format!(" on {d}")).unwrap_or_default());
         }),
@@ -922,6 +925,11 @@ fn main() {
         Some(Cmd::Attach { what, title, docket, against }) => attach(&what, title, docket, against),
         Some(Cmd::Images { docket, json }) => images(docket, json),
         Some(Cmd::Call { file, docket, title, again }) => call(file, docket, title, again),
+        Some(Cmd::Set { docket, title, status, anyway, reason }) if client::run_token().is_some() => {
+            let d = normalize(&docket);
+            client::agent_json("POST", "set", Some(&json!({ "docket": d, "title": title, "status": status, "anyway": anyway, "reason": reason })))
+                .map(|v| println!("{}", placed(v["docket"].as_str().unwrap_or(&d), &v)))
+        }
         Some(Cmd::Set { docket, title, status, anyway, reason }) => {
             let d = normalize(&docket);
             client::json("POST", &format!("/api/dockets/{d}/set"), Some(&json!({ "title": title, "status": status, "anyway": anyway, "reason": reason })))
@@ -1255,6 +1263,13 @@ fn own_prefix() -> String {
     static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PREFIX
         .get_or_init(|| {
+            if client::run_token().is_some()
+                && let Ok(v) = client::agent_json("GET", "whoami", None)
+                && let Some(p) = v["docket"].as_str().and_then(|d| d.split_once('-').map(|(p, _)| p))
+                && fleet::prefix_ok(p)
+            {
+                return p.to_string();
+            }
             client::json("GET", "/api/fleet", None)
                 .ok()
                 .and_then(|v| v["prefix"].as_str().map(str::to_string))
@@ -1981,7 +1996,7 @@ fn msg_reply(n: i64, choice: Option<String>, text: Option<String>) -> Result<()>
 }
 
 fn msg_inbox(as_json: bool) -> Result<()> {
-    let v = client::json("GET", &format!("/api/messages{}", block_q("?")), None)?;
+    let v = if client::run_token().is_some() { client::agent_json("GET", "messages", None)? } else { client::json("GET", &format!("/api/messages{}", block_q("?")), None)? };
     if as_json {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -2034,7 +2049,11 @@ Options: {}",
 }
 
 fn msg_read(n: i64, as_json: bool) -> Result<()> {
-    let v = client::json("GET", &format!("/api/messages/{n}{}", block_q("?")), None)?;
+    let v = if client::run_token().is_some() {
+        client::agent_json("GET", &format!("messages/{n}"), None)?
+    } else {
+        client::json("GET", &format!("/api/messages/{n}{}", block_q("?")), None)?
+    };
     print_msg(&v, as_json)
 }
 
@@ -2075,9 +2094,10 @@ fn new_docket(title: Option<String>, linear: Option<String>) -> Result<()> {
 }
 
 fn intent(d: &str, text: Option<String>) -> Result<()> {
+    let token = client::run_token().is_some();
     match text {
         None => {
-            let v = client::json("GET", &format!("/api/dockets/{d}"), None)?;
+            let v = if token { client::agent_json("GET", &format!("show?docket={}", enc(d)), None)? } else { client::json("GET", &format!("/api/dockets/{d}"), None)? };
             match v["docket"]["intent"]["body"].as_str() {
                 Some(b) => println!("{b}"),
                 None => println!("{d} has no intent yet. Set one: wh intent {d} \"...\" (or - to read it from stdin)"),
@@ -2092,12 +2112,17 @@ fn intent(d: &str, text: Option<String>) -> Result<()> {
             } else {
                 t
             };
-            let block = crate::runtime::pane_from_env();
-            let v = client::json("POST", &format!("/api/dockets/{d}/intent"), Some(&json!({ "body": body, "block": block })))?;
-            if v["unchanged"].as_bool() == Some(true) {
-                println!("{d}: the intent is already that")
+            let v = if token {
+                client::agent_json("POST", "intent", Some(&json!({ "docket": d, "body": body })))?
             } else {
-                println!("{}", placed(d, &v))
+                let block = crate::runtime::pane_from_env();
+                client::json("POST", &format!("/api/dockets/{d}/intent"), Some(&json!({ "body": body, "block": block })))?
+            };
+            let docket = v["docket"].as_str().unwrap_or(d);
+            if v["unchanged"].as_bool() == Some(true) {
+                println!("{docket}: the intent is already that")
+            } else {
+                println!("{}", placed(docket, &v))
             }
             Ok(())
         }
@@ -2353,7 +2378,8 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 fn show(d: &str) -> Result<()> {
-    let v = client::json("GET", &format!("/api/dockets/{d}"), None)?;
+    let v =
+        if client::run_token().is_some() { client::agent_json("GET", &format!("show?docket={}", enc(d)), None)? } else { client::json("GET", &format!("/api/dockets/{d}"), None)? };
     let dk = &v["docket"];
     println!("{d}  {}", dk["title"].as_str().unwrap_or_default());
     println!(

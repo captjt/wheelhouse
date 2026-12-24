@@ -481,7 +481,14 @@ pub fn docket_for(core: &mut Core, repo: &str) -> Result<String> {
 
 /// Keep a memory. `{did: remembered | unchanged, id, docket, seq, tier}`.
 pub fn remember(core: &mut Core, who: &Who, w: Write) -> Result<Value> {
+    remember_with(core, who, w, None)
+}
+
+pub fn remember_with(core: &mut Core, who: &Who, w: Write, reported_by: Option<Value>) -> Result<Value> {
     let (body, mut data) = validate(&w)?;
+    if let Some(rb) = reported_by {
+        data["reported_by"] = rb;
+    }
     if let Some(what) = crate::team::shared::secret_in(Some(&body), &data) {
         bail!("it looks like it holds {what}: a memory is signed and can't be scrubbed later, so it isn't kept");
     }
@@ -609,6 +616,10 @@ pub fn remember(core: &mut Core, who: &Who, w: Write) -> Result<Value> {
 
 /// Forget a memory: a version with no body. It stays on the record.
 pub fn forget(core: &mut Core, who: &Who, id: &str, why: Option<&str>) -> Result<Value> {
+    forget_with(core, who, id, why, None)
+}
+
+pub fn forget_with(core: &mut Core, who: &Who, id: &str, why: Option<&str>, reported_by: Option<Value>) -> Result<Value> {
     let m = get(core.store.conn(), id)?.ok_or_else(|| anyhow!("no memory {id}"))?;
     ensure!(m.expired_at.is_none(), "{} was already replaced or forgotten", short(&m.id));
     if matches!(who, Who::Agent { .. }) && m.tier == "accepted" {
@@ -618,7 +629,10 @@ pub fn forget(core: &mut Core, who: &Who, id: &str, why: Option<&str>) -> Result
     if let Some(what) = crate::team::shared::secret_in(why.as_deref(), &Value::Null) {
         bail!("the reason looks like it holds {what}: it's signed and can't be scrubbed later, so nothing was forgotten");
     }
-    let data = json!({ "repo": m.repo, "forget": true, "subject": m.subject, "why": why });
+    let mut data = json!({ "repo": m.repo, "forget": true, "subject": m.subject, "why": why });
+    if let Some(rb) = reported_by {
+        data["reported_by"] = rb;
+    }
     let docket = docket_for(core, &m.repo)?;
     let s = core.append_replacing(&docket, "memory", who, None, data, Some(m.id.clone()))?;
     Ok(json!({ "did": "forgot", "id": m.id, "docket": docket, "seq": s.seq }))
@@ -1802,6 +1816,7 @@ pub struct HookAsk<'a> {
     pub mode: Mode,
     pub auto: bool,
     pub repo: Option<String>,
+    pub docket: Option<&'a str>,
     pub block: &'a str,
     pub prompt: Option<&'a str>,
     pub session: Option<&'a str>,
@@ -1829,7 +1844,7 @@ pub fn on_hook(core: &mut Core, ask: &HookAsk) -> Result<Option<String>> {
         return Ok(None);
     }
     let Some(repo) = ask.repo.as_deref() else { return Ok(None) };
-    let docket = core.agents.by_block.get(ask.block).map(|t| t.docket.clone());
+    let docket = ask.docket.map(str::to_string).or_else(|| core.agents.by_block.get(ask.block).map(|t| t.docket.clone()));
     let conn = core.store.conn();
     let accepted = live(conn, repo, HANDED, usize::MAX)?;
     if accepted.is_empty() {
@@ -1899,7 +1914,7 @@ pub fn hand_hits(core: &mut Core, ask: &HookAsk, hits: &[(Mem, String)], how: &s
     }
     let q = ask.prompt.unwrap_or_default();
     let Some((text, ids)) = fitted(repo, q, hits) else { return Ok(None) };
-    let docket = core.agents.by_block.get(ask.block).map(|t| t.docket.clone());
+    let docket = ask.docket.map(str::to_string).or_else(|| core.agents.by_block.get(ask.block).map(|t| t.docket.clone()));
     if let Err(e) = log(core.store.conn(), ask.event, ask.mode, Some(repo), docket.as_deref(), Some(ask.block), ask.session, text.len(), &ids, Some(how)) {
         say!("memory: not logged: {e:#}");
     }
@@ -2091,7 +2106,17 @@ mod tests {
         // The agent's own note is handed out now, and says whose it is; what
         // untrusted input shaped isn't.
         assert_eq!(live(core.store.conn(), "o/api", HANDED, 10).unwrap().len(), 1);
-        let ask = HookAsk { event: "SessionStart", agent: "claude-code", mode: Mode::Digest, auto: false, repo: Some("o/api".into()), block: "b1", prompt: None, session: None };
+        let ask = HookAsk {
+            event: "SessionStart",
+            agent: "claude-code",
+            mode: Mode::Digest,
+            auto: false,
+            repo: Some("o/api".into()),
+            docket: None,
+            block: "b1",
+            prompt: None,
+            session: None,
+        };
         let text = on_hook(&mut core, &ask).unwrap().unwrap();
         assert!(text.contains("Run the migrations") && text.contains(", local, agent)") && !text.contains("push straight"), "{text}");
         // An agent may retire or replace its own kind.
@@ -2174,7 +2199,17 @@ mod tests {
         let mut core = test_core();
         remember(&mut core, &Who::Owner, w("o/api", "Run just check before a push.")).unwrap();
         let n = remember(&mut core, &agent(), w("o/api", "The e2e suites need Node from nvm.")).unwrap();
-        let ask = HookAsk { event: "SessionStart", agent: "claude-code", mode: Mode::Index, auto: false, repo: Some("o/api".into()), block: "b1", prompt: None, session: None };
+        let ask = HookAsk {
+            event: "SessionStart",
+            agent: "claude-code",
+            mode: Mode::Index,
+            auto: false,
+            repo: Some("o/api".into()),
+            docket: None,
+            block: "b1",
+            prompt: None,
+            session: None,
+        };
         let text = on_hook(&mut core, &ask).unwrap().unwrap();
         let agents: Vec<&str> = text.lines().filter(|l| l.contains("(local, agent)")).collect();
         assert!(agents.len() == 1 && agents[0].contains(short(n["id"].as_str().unwrap())), "{text}");
@@ -2256,7 +2291,7 @@ mod tests {
             remember(&mut core, &Who::Owner, Write { subject: Some(format!("Rule {i}")), ..w("o/api", &format!("Rule {i}: {}", "keep the hub's lock short. ".repeat(20))) })
                 .unwrap();
         }
-        let ask = |event, mode, auto, prompt| HookAsk { event, agent: "claude-code", mode, auto, repo: Some("o/api".into()), block: "b1", prompt, session: None };
+        let ask = |event, mode, auto, prompt| HookAsk { event, agent: "claude-code", mode, auto, repo: Some("o/api".into()), docket: None, block: "b1", prompt, session: None };
         let index = on_hook(&mut core, &ask("SessionStart", Mode::Index, false, None)).unwrap().unwrap();
         assert!(index.len() <= 6_000 && index.contains("…and"), "{}", index.len());
         let digest = on_hook(&mut core, &ask("SessionStart", Mode::Digest, false, None)).unwrap().unwrap();
@@ -2305,8 +2340,17 @@ mod tests {
     fn a_long_prompt_isnt_handed_back_and_nothing_fit_is_nothing() {
         let mut core = test_core();
         remember(&mut core, &Who::Owner, w("o/api", "Keep the hub's lock short: never run git under it.")).unwrap();
-        let ask =
-            |prompt| HookAsk { event: "UserPromptSubmit", agent: "claude-code", mode: Mode::Recall, auto: true, repo: Some("o/api".into()), block: "b1", prompt, session: None };
+        let ask = |prompt| HookAsk {
+            event: "UserPromptSubmit",
+            agent: "claude-code",
+            mode: Mode::Recall,
+            auto: true,
+            repo: Some("o/api".into()),
+            docket: None,
+            block: "b1",
+            prompt,
+            session: None,
+        };
         let long = format!("Why must the lock stay short? {}", "Here is a lot of pasted log output. ".repeat(200));
         let text = on_hook(&mut core, &ask(Some(&long))).unwrap().unwrap();
         assert!(text.len() < 1_000 && text.contains("never run git") && !text.contains(&long[..120]), "{}", text.len());
@@ -2320,7 +2364,17 @@ mod tests {
     fn a_digest_keeps_memory_text_as_written_and_quoted() {
         let mut core = test_core();
         remember(&mut core, &Who::Owner, Write { summary: Some("Format strings".into()), ..w("o/api", "Use {n} placeholders.\n## Not a heading\nSecond line.") }).unwrap();
-        let ask = HookAsk { event: "SessionStart", agent: "claude-code", mode: Mode::Digest, auto: false, repo: Some("o/api".into()), block: "b1", prompt: None, session: None };
+        let ask = HookAsk {
+            event: "SessionStart",
+            agent: "claude-code",
+            mode: Mode::Digest,
+            auto: false,
+            repo: Some("o/api".into()),
+            docket: None,
+            block: "b1",
+            prompt: None,
+            session: None,
+        };
         let text = on_hook(&mut core, &ask).unwrap().unwrap();
         assert!(text.contains("> Use {n} placeholders.") && text.contains("> ## Not a heading") && text.contains("These 1 of 1"), "{text}");
     }

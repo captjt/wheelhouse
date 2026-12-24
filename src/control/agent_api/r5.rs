@@ -37,6 +37,20 @@ fn r5_sa_agent_route_parser_rejects_traversal_and_rebuilds_known_routes() {
     assert_eq!(forward_agent_target("GET", &bad_img, None), None);
     let unknown = parse_agent_segments("/agent/v1/approve").unwrap();
     assert_eq!(forward_agent_target("POST", &unknown, None), None);
+    for (method, path, q, want) in [
+        ("GET", "/agent/v1/show", Some("docket=S-141"), Some("/agent/v1/show?docket=S-141")),
+        ("GET", "/agent/v1/show", Some("docket=../S-2"), None),
+        ("POST", "/agent/v1/intent", None, Some("/agent/v1/intent")),
+        ("POST", "/agent/v1/set", None, Some("/agent/v1/set")),
+        ("GET", "/agent/v1/whoami", None, Some("/agent/v1/whoami")),
+        ("GET", "/agent/v1/messages", None, Some("/agent/v1/messages")),
+        ("GET", "/agent/v1/messages/42", None, Some("/agent/v1/messages/42")),
+        ("POST", "/agent/v1/memory/forget", None, Some("/agent/v1/memory/forget")),
+        ("POST", "/agent/v1/memory/context", None, Some("/agent/v1/memory/context")),
+    ] {
+        let segs = parse_agent_segments(path).unwrap();
+        assert_eq!(forward_agent_target(method, &segs, q).as_deref(), want, "{method} {path} ?{q:?}");
+    }
 }
 
 /// Dot segments (raw `..` and percent-encoded `%2e%2e`),
