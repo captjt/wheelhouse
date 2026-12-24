@@ -1,0 +1,755 @@
+/* ================================================================
+   A docket's activity on a phone (src/PhoneFeed.tsx): short rows by
+   day, newest first, under tabs and filters that tuck away as you read
+   down. `--dock` is how much of them shows.
+   ================================================================ */
+
+.phone .view.docket {
+  --dock-tabs: 45px;
+  --dock-bar: 52px;
+  --dock: var(--dock-tabs);
+}
+.phone .view.docket:has(.fd-bar) {
+  --dock: calc(var(--dock-tabs) + var(--dock-bar));
+}
+.phone .view.docket.m-tucked {
+  --dock: 0px;
+}
+
+/* New entries go in above what you're reading, and PhoneFeed keeps it in
+   place: a browser that does so too (WebKit, lately) would move it twice. */
+.phone .docket-body:has(.fd) {
+  overflow-anchor: none;
+}
+
+/* The bar's title: the docket's id, and its name once that has scrolled off. */
+.phone button.m-nav-title {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  max-width: 46vw;
+  min-height: 44px;
+  line-height: 1.2;
+}
+.m-nav-name {
+  max-width: 100%;
+  height: 0;
+  opacity: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+  transition: height 0.18s, opacity 0.18s;
+}
+.phone .m-deep .m-nav-name {
+  height: 14px;
+  opacity: 1;
+}
+
+/* The sections, always a scroll up away. */
+.m-dock-mark {
+  height: 0;
+}
+.phone .docket-tabs-bar {
+  position: sticky;
+  top: calc(var(--dock) - var(--dock-tabs));
+  z-index: 6;
+  height: var(--dock-tabs);
+  margin: 0 -16px;
+  background: var(--main);
+  transition: top 0.2s ease-out;
+}
+.phone .view.docket:has(.fd-bar) .docket-tabs-bar {
+  top: calc(var(--dock) - var(--dock-tabs) - var(--dock-bar));
+}
+.phone .docket-tabs-bar .docket-tabs {
+  padding: 0 8px;
+}
+.phone .docket-tab-panel:has(> .fd) {
+  padding-top: 0;
+}
+
+/* A short record still has its composer at the bottom of the screen. */
+.phone .docket-main,
+.phone .docket-col,
+.phone .docket-tab-panel:has(> .fd),
+.fd {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+.phone .docket-col > *,
+.fd > * {
+  flex-shrink: 0;
+}
+.phone .fd > .fd-foot {
+  margin-top: auto;
+}
+
+/* Which agent, which kind, and search. */
+.fd-bar {
+  position: sticky;
+  top: calc(var(--dock) - var(--dock-bar));
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--dock-bar);
+  margin: 0 -16px;
+  padding: 0 8px 0 16px;
+  background: var(--main);
+  transition: top 0.2s ease-out;
+}
+.fd-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 44px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+/* 44pt to touch, 34 to see. */
+.phone .fd-pill {
+  position: relative;
+  padding: 0 12px;
+}
+.fd-pill::before {
+  content: "";
+  position: absolute;
+  inset: 5px 0;
+  z-index: -1;
+  border-radius: 17px;
+  border: 1px solid var(--line-2);
+}
+.fd-pill {
+  isolation: isolate;
+}
+.fd-pill > span:not(.avatar) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fd-pill > .glyph,
+.fd-pill > .avatar {
+  flex: none;
+}
+/* A long name gives way before the kind does, but not down to a letter. */
+.phone .fd-pill-agent {
+  flex-shrink: 20;
+}
+.phone .fd-pill-agent.on {
+  min-width: 104px;
+}
+.fd-pill.on {
+  color: var(--accent);
+}
+.fd-pill.on::before {
+  border-color: transparent;
+  background: var(--accent-soft);
+}
+.fd-icon {
+  flex: none;
+  color: var(--muted);
+}
+.fd-icon + .fd-icon {
+  margin-left: -8px;
+}
+.fd-find {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  background: var(--recessed);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.fd-find input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--text);
+  /* Under 16px, iOS zooms in on it. */
+  font: 16px var(--sans);
+}
+.fd-found {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.fd-cancel {
+  flex: none;
+  padding: 0 8px;
+  font-size: 15px;
+  color: var(--accent);
+}
+
+/* A day. */
+.fd-list {
+  margin: 0 -16px;
+}
+.fd-day {
+  position: relative;
+}
+.fd-day-head {
+  position: sticky;
+  top: var(--dock);
+  z-index: 3;
+  display: flex;
+  height: 44px;
+  background: var(--group);
+  box-shadow: inset 0 1px 0 var(--line), inset 0 -1px 0 var(--line);
+  color: var(--muted);
+  transition: top 0.2s ease-out;
+}
+.phone .fd-day-name {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px 0 16px;
+  font-size: 13px;
+  color: inherit;
+  text-align: left;
+}
+.fd-day-name strong {
+  flex: none;
+  font-weight: 600;
+  color: var(--text);
+}
+.fd-day-count {
+  font-variant-numeric: tabular-nums;
+}
+.fd-day-name .glyph {
+  flex: none;
+}
+.fd-day-in {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  color: var(--accent);
+}
+.fd-day-step {
+  flex: none;
+  width: 44px;
+  display: grid;
+  place-items: center;
+  color: var(--text-2);
+}
+.fd-day-step:last-child {
+  margin-right: 6px;
+}
+.fd-day-step:disabled {
+  opacity: 0.3;
+}
+
+/* A row: who, when, and two lines of what they said. */
+/* Its height is feed.ts's ROW_H, set where it's drawn: what's in it keeps to that. */
+.fd-item {
+  position: absolute;
+  left: 0;
+  right: 0;
+  overflow: hidden;
+  contain: strict;
+}
+.phone .fd-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  padding: 11px 16px 12px;
+  text-align: left;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.fd-item + .fd-item::before {
+  content: "";
+  position: absolute;
+  left: 44px;
+  right: 0;
+  top: 0;
+  border-top: 1px solid var(--line);
+}
+.fd-row:active {
+  background: var(--hover);
+}
+.fd-row.tone-you {
+  background: color-mix(in oklch, var(--you) 7%, transparent);
+}
+.fd-row.tone-ask {
+  background: var(--warning-tint);
+}
+/* The one you read last, so the eye finds its place again. */
+.fd-item.last {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.fd-avatar {
+  flex: none;
+  width: 18px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+}
+.fd-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fd-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 20px;
+}
+/* The name stays whole; what it did gives way first. */
+.fd-head strong {
+  flex: none;
+  max-width: 62%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--text);
+}
+.fd-verb {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--muted);
+}
+.fd-head .act-time {
+  flex: none;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.fd-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 14px;
+  line-height: 19px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.fd-text mark {
+  border-radius: 3px;
+  background: color-mix(in oklch, var(--progress) 45%, transparent);
+  color: inherit;
+}
+/* An image, at the row's end: small, and whole once the row opens. */
+.fd-pic {
+  position: relative;
+  flex: none;
+  align-self: center;
+  width: 60px;
+  height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--group);
+}
+.fd-pic img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 5px;
+  object-fit: cover;
+  object-position: top;
+}
+.fd-pic-n {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--popover);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+}
+.fd-file .fd-text > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* What the hub saw, between them: one quiet line. */
+.fd-item .act-sys {
+  height: 100%;
+  padding: 0 16px;
+  align-items: center;
+}
+.fd-item .act-sys .act-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fd-item .act-sys > .act-time {
+  flex: none;
+  margin-left: auto;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.fd-file .fd-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--link);
+}
+.fd-file .fd-text > .glyph {
+  flex: none;
+  margin-top: 2px;
+}
+/* A line's own links and buttons (a check's output) keep to the line, with 44pt to touch. */
+.phone .fd-item .act-sys button.act-link {
+  position: relative;
+  display: inline-flex;
+  min-height: 44px;
+  margin: -13px 0;
+  padding: 0;
+}
+.fd-none {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 40px 16px;
+  color: var(--muted);
+}
+
+/* The handle at the right edge, while a long record scrolls. */
+.fd-scrub {
+  position: sticky;
+  top: calc(var(--dock) + 52px);
+  z-index: 7;
+  height: 0;
+  margin: 0 -16px;
+  opacity: 0;
+  transition: opacity 0.2s;
+  pointer-events: none;
+}
+.fd-scrub.on,
+.fd-scrub.drag {
+  opacity: 1;
+}
+.fd-thumb {
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 44px;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.fd-scrub.on .fd-thumb,
+.fd-scrub.drag .fd-thumb {
+  pointer-events: auto;
+}
+.fd-grip {
+  width: 6px;
+  height: 44px;
+  margin-right: 3px;
+  border-radius: 3px;
+  background: var(--faint);
+  transition: width 0.15s, background 0.15s;
+}
+.fd-scrub.drag .fd-grip {
+  width: 10px;
+  background: var(--accent);
+}
+.fd-said {
+  position: absolute;
+  right: 52px;
+  padding: 9px 14px;
+  border-radius: 18px;
+  background: var(--popover);
+  box-shadow: var(--shadow);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateX(8px);
+  transition: opacity 0.15s, transform 0.15s;
+}
+.fd-scrub.drag .fd-said {
+  opacity: 1;
+  transform: none;
+}
+
+/* The box to write in, and the way back to the latest. */
+.phone .fd-foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+}
+.phone .fd-foot .composer {
+  position: relative;
+  margin-top: 0;
+  background: var(--main);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+/* Why it can't be sent, whole: on a line of its own, and more when it needs them. */
+.phone .fd-foot .composer-bar:has(> .compose-warn) {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+.phone .fd-foot .compose-warn {
+  flex: 1;
+  min-width: 0;
+  white-space: normal;
+}
+/* Not writing: one line, so the record has the screen. */
+.phone .fd-foot .composer.idle .composer-mode,
+.phone .fd-foot .composer.idle .composer-bar > .btn {
+  display: none;
+}
+.phone .fd-foot .composer.idle textarea {
+  height: 44px;
+  min-height: 44px;
+  overflow: hidden;
+}
+.phone .fd-foot .composer.idle textarea::placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phone .fd-latest {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 10px);
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 44px;
+  padding: 0 16px;
+  border-radius: 22px;
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: var(--shadow);
+  font-size: 14px;
+  font-weight: 500;
+}
+/* To the top, and to where it all began. */
+.fd-jump {
+  position: absolute;
+  right: 12px;
+  bottom: calc(100% + 12px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 22px;
+  background: var(--popover);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.fd-jump button {
+  width: 48px;
+  height: 50px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+}
+.fd-jump button:active {
+  background: var(--hover);
+}
+.fd-jump button + button {
+  border-top: 1px solid var(--line);
+}
+
+/* The agents, the kinds and the days, to pick from. */
+.fd-sheet .fd-agents {
+  padding: 0;
+}
+.fd-agents > .fd-find {
+  margin-bottom: 6px;
+}
+.fd-sheet .fd-agents > .fd-find {
+  margin: 0 8px 6px;
+}
+.fd-agents-label {
+  padding: 14px 12px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.fd-agent {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 54px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  text-align: left;
+  color: var(--text);
+}
+.fd-agent:active {
+  background: var(--hover);
+}
+.fd-agent > .glyph {
+  flex: none;
+  color: var(--faint);
+}
+.fd-agent.on > .glyph {
+  color: var(--accent);
+}
+.fd-agent-all {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  background: var(--sel);
+  font-size: 12px;
+  font-weight: 600;
+}
+.fd-agent-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.fd-agent-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+  font-weight: 500;
+}
+.fd-agent.on .fd-agent-name {
+  color: var(--accent);
+}
+.fd-agent-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.fd-agent-count {
+  flex: none;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.docket-tab-panel > .fd-agents {
+  margin: -12px -12px 0;
+}
+.docket-tab-panel > .fd-agents > .fd-find {
+  margin: 12px 12px 6px;
+}
+.phone .sa-fold {
+  width: 100%;
+  min-height: 44px;
+  text-align: left;
+}
+.sa-fold > .glyph {
+  flex: none;
+  transition: transform 0.15s;
+}
+.sa-fold.open > .glyph {
+  transform: rotate(90deg);
+}
+
+/* One entry, whole. */
+.fd-reader .sheet-body {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+.fd-whole {
+  flex: 1 0 auto;
+  padding: 0 18px 8px;
+}
+.fd-whole .act-card {
+  border: 0;
+  padding: 0;
+  background: none;
+}
+/* The sheet's title says when. */
+.fd-whole .act-card-head :is(.act-time, .act-dot, .act-mark) {
+  display: none;
+}
+.fd-whole .prose {
+  font-size: 15px;
+  line-height: 1.5;
+}
+.fd-whole-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 18px 16px;
+}
+.fd-whole-acts .btn {
+  max-width: 100%;
+}
+.fd-steps {
+  position: sticky;
+  bottom: 0;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: var(--popover);
+  border-top: 1px solid var(--line);
+}
+.fd-steps .btn:first-child {
+  justify-self: start;
+}
+.fd-steps .btn:last-child {
+  justify-self: end;
+}
+.fd-steps-at {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .phone .docket-tabs-bar,
+  .fd-bar,
+  .fd-day-head,
+  .m-nav-name,
+  .fd-said {
+    transition: none;
+  }
+}

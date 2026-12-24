@@ -103,6 +103,8 @@ import { RunsPanel } from "./RunViews";
 import { DocketEffectsPanel } from "./EffectViews";
 import { DocketLineagesPanel } from "./LineageViews";
 import { SubagentsSection } from "./Subagents";
+import { clockOf, marked, NO_FILTER, previewOf, type FeedFilter } from "./feed";
+import { PhoneAgents, PhoneFeed, useSectionPlaces, useTuck, type FeedLook } from "./PhoneFeed";
 import { IconCode, IconDisplay } from "./icons";
 import {
   ALL_DOCKET_TABS,
@@ -133,9 +135,9 @@ import {
   type TrayItem,
 } from "./images";
 import { ImageTray } from "./ImageTray";
-import { Thumbs } from "./Compare";
+import { RowPic, Thumbs } from "./Compare";
 import { carriedBy, entryImages, imagesOf, splitImageBlock } from "./images";
-import { IconPaperclip } from "./icons";
+import { IconFile, IconImage, IconLink, IconPaperclip } from "./icons";
 import "./docket-tabs.css";
 
 // ---- Phase 4 pure helpers (exported for unit tests) ----
@@ -300,11 +302,26 @@ export function DocketScreen({
   // A long record shows its latest entries first; the rest are a tap away.
   const [earlier, setEarlier] = useState(false);
   // On a docket with several agents: only one agent's entries, by its pane.
-  const [only, setOnly] = useState<string | null>(null);
+  // A phone narrows to a kind, or by words, too.
+  const [feed, setFeed] = useState<FeedFilter>(NO_FILTER);
+  const only = feed.block;
+  const setOnly = (block: string | null) => setFeed((f) => ({ ...f, block }));
+  // On a phone, what scrolls, and its Agents section (not one of the desktop's tabs).
+  const [body, setBody] = useState<HTMLDivElement | null>(null);
+  const [onAgents, setOnAgents] = useState(false);
+  useTuck(body, phone);
+  const places = useSectionPlaces(body, phone, onAgents ? "agents" : sectionTab);
+  const goSection = (t: DocketTabKey | "agents") => {
+    places.leave();
+    setOnAgents(t === "agents");
+    if (t !== "agents") setSectionTab(t);
+  };
 
   useEffect(() => {
     setTab(null);
     setSectionTab("activity");
+    setOnAgents(false);
+    setFeed(NO_FILTER);
   }, [id]);
 
   // Keep active section tab visible when docket tab visibility changes via preferences.
@@ -466,6 +483,8 @@ export function DocketScreen({
   const view = tab ?? defaultDocketView(d);
   const chatting = talks && view === "chat";
   const counts = docketTabCounts(data);
+  const agentsHere = (d.agents?.length ?? 0) > 0 || !!d.agent;
+  const agentsNow = phone && onAgents && agentsHere;
   const seg = talks && (
     <span className="seg seg-text docket-seg" role="tablist">
       <button
@@ -892,7 +911,19 @@ export function DocketScreen({
             <IconBack size={20} />
             <span>{lastList.title}</span>
           </button>
-          {seg || <span className="m-nav-title">{d.id}</span>}
+          {seg || (
+            <button
+              type="button"
+              className="m-nav-title"
+              aria-label={`${d.id}: to the top`}
+              onClick={() => body?.scrollTo({ top: 0, behavior: body.scrollTop < body.clientHeight * 4 ? "smooth" : "auto" })}
+            >
+              <span>{d.id}</span>
+              <span className="m-nav-name" aria-hidden="true">
+                {d.title}
+              </span>
+            </button>
+          )}
           <span className="m-nav-end">
             {d.live && (
               <button
@@ -981,7 +1012,7 @@ export function DocketScreen({
           onArtifact={setViewing}
         />
       ) : (
-        <div className="docket-body">
+        <div className="docket-body" ref={setBody}>
           <div className="docket-main">
             <div className="docket-col">
               <Title
@@ -1103,14 +1134,7 @@ export function DocketScreen({
                   {d.hold && (
                     <button
                       className="m-chip held"
-                      onClick={() =>
-                        document
-                          .getElementById("verify")
-                          ?.scrollIntoView({
-                            block: "start",
-                            behavior: "smooth",
-                          })
-                      }
+                      onClick={() => goSection("verify")}
                     >
                       <IconPause size={14} />
                       On hold
@@ -1217,7 +1241,8 @@ export function DocketScreen({
               <DocketLineagesPanel d={d} />
               <RunsPanel d={d} />
               <DocketEffectsPanel d={d} />
-              <SubagentsSection d={d} />
+              {!phone && <SubagentsSection d={d} />}
+              {phone && <div className="m-dock-mark" />}
 
               {(() => {
                 const knownIds = ALL_DOCKET_TABS.map((t) => t.id);
@@ -1271,9 +1296,9 @@ export function DocketScreen({
                     <button
                       key={tabId}
                       role="tab"
-                      aria-selected={activeTab === tabId}
-                      className={`docket-tab${activeTab === tabId ? " on" : ""}`}
-                      onClick={() => setSectionTab(tabId)}
+                      aria-selected={!agentsNow && activeTab === tabId}
+                      className={`docket-tab${!agentsNow && activeTab === tabId ? " on" : ""}`}
+                      onClick={() => goSection(tabId)}
                     >
                       <span>{label}</span>
                       {tabId === "activity" && counts.activity > 0 && (
@@ -1322,7 +1347,24 @@ export function DocketScreen({
                       role="tablist"
                       aria-label="Docket sections"
                     >
-                      {shownIds.map(renderTabButton)}
+                      {shownIds.flatMap((t, i) => {
+                        const button = renderTabButton(t);
+                        // A phone's own section, second: in sight without scrolling the tabs.
+                        if (i > 0 || !phone || !agentsHere) return [button];
+                        return [
+                          button,
+                          <button
+                            key="agents"
+                            role="tab"
+                            aria-selected={agentsNow}
+                            className={`docket-tab${agentsNow ? " on" : ""}`}
+                            onClick={() => goSection("agents")}
+                          >
+                            <span>Agents</span>
+                            {(d.agents?.length ?? 0) > 1 && <span className="docket-tab-badge">{d.agents!.length}</span>}
+                          </button>,
+                        ];
+                      })}
                     </div>
                     {!phone && (
                       <div className="docket-tabs-custom">
@@ -1416,7 +1458,48 @@ export function DocketScreen({
               })()}
 
               <div className="docket-tab-panel" role="tabpanel">
-                {sectionTab === "activity" && (
+                {agentsNow && (
+                  <>
+                    <PhoneAgents
+                      d={d}
+                      entries={entries}
+                      onPick={(block) => {
+                        // That agent's activity, from its newest.
+                        places.forget("activity");
+                        setFeed({ ...NO_FILTER, block });
+                        goSection("activity");
+                      }}
+                    />
+                    <SubagentsSection d={d} fold />
+                  </>
+                )}
+                {!agentsNow && sectionTab === "activity" && phone && (
+                  <PhoneFeed
+                    d={d}
+                    entries={entries}
+                    body={body}
+                    filter={feed}
+                    setFilter={setFeed}
+                    reader={`${hub.state?.owner ?? ""} ${hub.state?.team?.workspace?.you ?? ""}`}
+                    line={(e, look, onRead, find) => (
+                      <Activity
+                        e={e}
+                        d={d}
+                        entries={entries}
+                        owner={hub.state?.owner || "you"}
+                        me={hub.state?.team?.workspace?.you}
+                        onOpen={setViewing}
+                        onCheck={setCheckOut}
+                        look={look}
+                        onRead={onRead}
+                        find={find}
+                      />
+                    )}
+                  >
+                    <Composer ref={composerRef} d={d} onDone={reload} />
+                  </PhoneFeed>
+                )}
+                {sectionTab === "activity" && !phone && (
                   <>
                     <div className="activity-head">
                       <span>Activity</span>
@@ -1493,10 +1576,10 @@ export function DocketScreen({
                     <Composer ref={composerRef} d={d} onDone={reload} />
                   </>
                 )}
-                {sectionTab === "intent" && d.protocol !== "call" && (
+                {!agentsNow && sectionTab === "intent" && d.protocol !== "call" && (
                   <IntentSection d={d} entries={entries} onSaved={reload} locked={penAway(d)} />
                 )}
-                {sectionTab === "calls" && (
+                {!agentsNow && sectionTab === "calls" && (
                   <CallsSection
                     d={d}
                     calls={data.calls ?? []}
@@ -1505,7 +1588,7 @@ export function DocketScreen({
                     onAdd={callable(d) ? () => setAddingCall(true) : undefined}
                   />
                 )}
-                {sectionTab === "decisions" && (
+                {!agentsNow && sectionTab === "decisions" && (
                   <DecisionsSection
                     decisions={data.decisions ?? []}
                     docket={d.id}
@@ -1513,10 +1596,10 @@ export function DocketScreen({
                     showEmpty
                   />
                 )}
-                {sectionTab === "verify" && (
+                {!agentsNow && sectionTab === "verify" && (
                   <VerifySection d={d} ev={ev} onCheck={setCheckOut} />
                 )}
-                {sectionTab === "artifacts" &&
+                {!agentsNow && sectionTab === "artifacts" &&
                   (counts.artifacts > 0 ? (
                     <ArtifactsSection entries={entries} onOpen={setViewing} />
                   ) : (
@@ -1757,6 +1840,11 @@ type ActivityProps = {
   me?: string;
   onOpen: (e: EntryView) => void;
   onCheck: (c: CheckRun) => void;
+  /** On a phone (src/PhoneFeed.tsx): a short row that opens with `onRead`, or whole. */
+  look?: FeedLook;
+  onRead?: (e: EntryView) => void;
+  /** The words looked for, marked in a row. */
+  find?: string;
 };
 
 /** What of a docket an entry's line reads: its id, and who its agents are (not their live state, which moves all the time). */
@@ -1790,7 +1878,10 @@ function sameActivity(a: ActivityProps, b: ActivityProps): boolean {
     a.owner !== b.owner ||
     a.me !== b.me ||
     a.onOpen !== b.onOpen ||
-    a.onCheck !== b.onCheck
+    a.onCheck !== b.onCheck ||
+    a.look !== b.look ||
+    a.onRead !== b.onRead ||
+    a.find !== b.find
   )
     return false;
   if (a.d !== b.d && agentsKey(a.d) !== agentsKey(b.d)) return false;
@@ -1808,28 +1899,37 @@ function ActivityLine({
   me,
   onOpen,
   onCheck,
+  look,
+  onRead,
+  find = "",
 }: ActivityProps) {
   useClock();
   // On a shared docket, whose it is: a teammate's (`sam`, `hub@sam`,
   // `codex@sam`) is named for them, never "You".
   const mate = mateOf(e.actor, d.id, me);
   const youName = mate && e.actor.type === "person" ? mate : "You";
+  // A row names an agent by what it's there for: on a docket with thirty, "Claude Code" says nothing.
+  const row = look === "row";
+  const rowAgent = row && (d.agents?.length ?? 0) > 1 ? agentOfEntry(d, e) : undefined;
   const actorApp =
-    (mate ? `${mate}'s ` : "") + appName(String(e.actor.id).split("@")[0]);
+    (mate ? `${mate}'s ` : "") +
+    (rowAgent && e.actor.type === "agent" ? agentLabel(rowAgent) : appName(String(e.actor.id).split("@")[0]));
   // The entry's own agent, on a docket that's had several; named by its role or pane.
   const who = agentOfEntry(d, e);
   const several = (d.agents?.length ?? 0) > 1;
   const agent =
     (mate ? `${mate}'s ` : "") +
     (several && who
-      ? `${appName(who.app)} (${agentLabel(who)})`
+      ? row
+        ? agentLabel(who)
+        : `${appName(who.app)} (${agentLabel(who)})`
       : appName(who?.app));
   const time = (
     <span
       className="act-time"
       title={`${stamp(e.at)}\n#${e.seq} · ${e.mark}, by ${e.actor?.id || "?"}\n${e.id}`}
     >
-      {agoLong(e.at)}
+      {row ? clockOf(e.at) : agoLong(e.at)}
     </span>
   );
   const mark = <span className={`act-mark mark-${e.mark}`}>{e.mark}</span>;
@@ -1837,9 +1937,16 @@ function ActivityLine({
     <div className={`act act-sys${tone ? ` tone-${tone}` : ""}`}>
       <span className="act-avatar">{avatar}</span>
       <span className="act-text">
-        {text} <span className="act-dot">·</span> {time}
+        {text}
+        {!row && (
+          <>
+            {" "}
+            <span className="act-dot">·</span> {time}
+          </>
+        )}
       </span>
-      {mark}
+      {/* A row is one line: its time stays, whatever the words take. */}
+      {row ? time : mark}
     </div>
   );
   // The images an entry carries (src/images.rs), shown under what it says.
@@ -1851,7 +1958,24 @@ function ActivityLine({
     body: string,
     tone = "",
     images = true,
-  ) => (
+  ) => row ? (
+    <button type="button" className={`fd-row${tone ? ` tone-${tone}` : ""}`} onClick={() => onRead?.(e)}>
+      <span className="fd-avatar">{avatar}</span>
+      <span className="fd-main">
+        <span className="fd-head">
+          <strong>{name}</strong>
+          {/* Most of a long record is turns: their words say it. */}
+          {e.kind !== "turn" && <span className="fd-verb">{verb}</span>}
+          <span className="spacer" />
+          {time}
+        </span>
+        <span className="fd-text">
+          {marked(previewOf(body, find), find).map((r, i) => (r.hit ? <mark key={i}>{r.text}</mark> : r.text))}
+        </span>
+      </span>
+      <RowPic items={carried} />
+    </button>
+  ) : (
     <div className={`act act-comment${tone ? ` tone-${tone}` : ""}`}>
       <div className="act-card">
         <div className="act-card-head">
@@ -1863,9 +1987,13 @@ function ActivityLine({
           <span className="spacer" />
           {mark}
         </div>
-        <Clamp>
+        {look === "full" ? (
           <Prose text={body} images={images} />
-        </Clamp>
+        ) : (
+          <Clamp>
+            <Prose text={body} images={images} />
+          </Clamp>
+        )}
         <Thumbs items={carried} onOpen={onOpen} />
       </div>
     </div>
@@ -2562,12 +2690,12 @@ function ActivityLine({
             : "Wheelhouse";
       // Shown already, under the message it went with.
       if (carriedBy(e, entries)) return null;
+      const against =
+        data.against != null
+          ? entries.find((x) => x.seq === data.against)
+          : undefined;
       // An image: shown, not only named. An original before markup stays a line.
-      if (imagesOf([e]).length && data.image !== "original") {
-        const against =
-          data.against != null
-            ? entries.find((x) => x.seq === data.against)
-            : undefined;
+      if (!row && imagesOf([e]).length && data.image !== "original") {
         return (
           <div className="act act-sys act-image">
             <span className="act-avatar">{by}</span>
@@ -2597,6 +2725,36 @@ function ActivityLine({
             </span>
             {mark}
           </div>
+        );
+      }
+      if (row) {
+        const pics = imagesOf([e]);
+        const did = data.url
+          ? "linked"
+          : !pics.length || data.image === "original"
+            ? "kept"
+            : data.image === "attached" && against
+              ? `compared with #${against.seq}`
+              : data.image === "intent"
+                ? "put in the intent"
+                : "shared";
+        return (
+          <button type="button" className="fd-row fd-file" onClick={() => onOpen(e)}>
+            <span className="fd-avatar">{by}</span>
+            <span className="fd-main">
+              <span className="fd-head">
+                <strong>{name}</strong>
+                <span className="fd-verb">{did}</span>
+                <span className="spacer" />
+                {time}
+              </span>
+              <span className="fd-text">
+                {data.url ? <IconLink size={14} /> : pics.length ? <IconImage size={14} /> : <IconFile size={14} />}
+                <span>{marked(String(data.caption || e.body || data.name || ""), find).map((r, i) => (r.hit ? <mark key={i}>{r.text}</mark> : r.text))}</span>
+              </span>
+            </span>
+            <RowPic items={pics} />
+          </button>
         );
       }
       return sys(
@@ -2845,6 +3003,15 @@ const Composer = forwardRef<
   const [busy, setBusy] = useState(false);
   const [tray, setTray] = useState<TrayItem[]>([]);
   const [dragging, setDragging] = useState(false);
+  // On a phone it's one line until you tap it, and again once you leave it empty.
+  const root = useRef<HTMLDivElement>(null);
+  const [awake, setAwake] = useState(false);
+  useEffect(() => {
+    if (!awake) return;
+    const away = (e: PointerEvent) => root.current?.contains(e.target as Node) || setAwake(false);
+    document.addEventListener("pointerdown", away);
+    return () => document.removeEventListener("pointerdown", away);
+  }, [awake]);
   const picker = useRef<HTMLInputElement>(null);
   const trayOk = trayState(tray);
   useEffect(() => {
@@ -2929,7 +3096,9 @@ const Composer = forwardRef<
   };
   return (
     <div
-      className={`composer${dragging ? " dropping" : ""}`}
+      ref={root}
+      className={`composer${dragging ? " dropping" : ""}${awake || text || tray.length ? "" : " idle"}`}
+      onFocus={() => setAwake(true)}
       onDragOver={(e) => {
         if (Array.from(e.dataTransfer.items).some((i) => i.kind === "file"))
           (e.preventDefault(), setDragging(true));

@@ -200,6 +200,9 @@ export function LiveProvider({ children }: { children: ReactNode }) {
 /** The ages' clock. What shows an age ("4m") and skips renders (memo) reads it, to move on with it. */
 export const useClock = () => useContext(Clock);
 
+/** Around what shows no ages: the clock moving on doesn't render it again. */
+export const StillClock = ({ children }: { children: ReactNode }) => <Clock.Provider value={0}>{children}</Clock.Provider>;
+
 /** Called with each burst of changes the hub's events describe. */
 export function useChanges(on: (c: Change) => void) {
   const listeners = useContext(Bus);

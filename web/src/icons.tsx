@@ -192,6 +192,9 @@ export const IconDisplay = glyph("M2.5 4.5h7M11.5 4.5h2M2.5 11.5h2M6.5 11.5h7M9.
 export const IconSession = glyph("M2.5 3.5h11v9h-11v-9ZM2.5 6h11");
 export const IconEye = glyph("M1.8 8S4 3.8 8 3.8 14.2 8 14.2 8 12 12.2 8 12.2 1.8 8 1.8 8ZM8 6.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z");
 export const IconX = glyph("M4 4l8 8M12 4l-8 8");
+/** To the very top, and the very end: an arrow to a line. */
+export const IconToTop = glyph("M3.5 3h9M8 13.5V6.2M4.8 9.2L8 6l3.2 3.2");
+export const IconToEnd = glyph("M3.5 13h9M8 2.5v7.3M4.8 6.8L8 10l3.2-3.2");
 export const IconIssue = glyph("M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11ZM5.2 10.8l5.6-5.6M3.6 8.6l4.8-4.8M7.6 12.4l4.8-4.8");
 export const IconHistory = glyph("M2.8 8a5.2 5.2 0 1 0 1.6-3.8M2.5 2.8v2.6h2.6M8 5.2V8l2 1.4");
 export const IconExternal = glyph("M9 3h4v4M13 3 7.5 8.5M11.5 9.5V13H3V4.5h3.5");

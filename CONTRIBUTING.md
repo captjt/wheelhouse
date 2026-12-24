@@ -50,7 +50,7 @@ runs the hub at login, and installs the agents' hooks and skill.
 | `src/review/` | The Review protocol: rules, rounds, posting, links to Linear. [docs/review.md](docs/review.md) |
 | `src/build/` | The Build protocol: steps, plans, decisions, the wall. [docs/build.md](docs/build.md) |
 | `briefs/`, `guides/`, `skills/` | What agents read: round briefs, review and plan guides, the `wheelhouse` skill |
-| `web/` | The web app: React and TypeScript, built with Vite into the binary. `web/src/mobile.tsx` is the phone's gestures; `web/src/markdown.ts` renders and sanitizes Markdown |
+| `web/` | The web app: React and TypeScript, built with Vite into the binary. `web/src/mobile.tsx` is the phone's gestures, and `web/src/PhoneFeed.tsx` a docket's activity there; `web/src/markdown.ts` renders and sanitizes Markdown |
 | `mac/` | Wheelhouse.app: SwiftUI, against the same API. `Store.swift` follows the hub; `Models.swift` reads its JSON; `Markdown.swift` renders as the web app does; `Notifier.swift` posts notifications with their actions. `./build.sh` makes the bundle |
 | `scripts/` | The made-up world for screenshots and demos (below) |
 | `examples/` | `review.lua` and `build.lua` to start from |

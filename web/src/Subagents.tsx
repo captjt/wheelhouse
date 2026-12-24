@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Docket } from "./api";
-import { AppAvatar, LiveIcon } from "./icons";
+import { AppAvatar, IconChevron, LiveIcon } from "./icons";
 import { ago, useData } from "./live";
 import { Prose } from "./ui";
 
@@ -30,12 +30,20 @@ const tokens = (n?: number | null) => (!n ? "" : n >= 1e6 ? `${(n / 1e6).toFixed
 const live = (s: Sub["state"]) => ({ running: "working", done: "done", idle: "idle", stopped: "error" })[s];
 const word = (s: Sub["state"]) => ({ running: "Running", done: "Done", idle: "Quiet", stopped: "Stopped" })[s];
 
-export function SubagentsSection({ d }: { d: Docket }) {
+/** `fold`: each agent's are a tap away (a phone, where a hundred would bury the rest); those running show. */
+export function SubagentsSection({ d, fold }: { d: Docket; fold?: boolean }) {
   // Subagents run in an agent's turn, read from its transcripts: its
   // docket's events, every so often at most, and a look now and then.
   const { data } = useData<Answer>(`/api/dockets/${d.id}/subagents`, { docket: d.id }, { every: POLL, gap: POLL });
   const [earlier, setEarlier] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
+  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
+  const toggle = (session: string) =>
+    setUnfolded((s) => {
+      const next = new Set(s);
+      if (!next.delete(session)) next.add(session);
+      return next;
+    });
 
   const agents = (data?.agents ?? []).filter((a) => a.subagents.length > 0);
   if (!data || agents.length === 0) return null;
@@ -64,16 +72,31 @@ export function SubagentsSection({ d }: { d: Docket }) {
           {groups.length > 1 && g.round != null && <div className="art-group-label">Round {g.round}</div>}
           {g.agents.map((a) => (
             <div key={a.session} className="sa-agent">
-              <div className="sa-agent-head" title={`${a.cwd}\nsession ${a.session}`}>
-                <AppAvatar app={a.app === "claude" ? "claude-code" : a.app} size={16} />
-                <span className="sa-agent-label">{a.label}</span>
-                <span className="muted small">
-                  {a.subagents.length} subagent{a.subagents.length === 1 ? "" : "s"}
-                  {a.began_at ? ` · ${ago(a.began_at)}` : ""}
-                </span>
-              </div>
+              {(() => {
+                const head = (
+                  <>
+                    <AppAvatar app={a.app === "claude" ? "claude-code" : a.app} size={16} />
+                    <span className="sa-agent-label">{a.label}</span>
+                    <span className="muted small">
+                      {a.subagents.length} subagent{a.subagents.length === 1 ? "" : "s"}
+                      {a.began_at ? ` · ${ago(a.began_at)}` : ""}
+                    </span>
+                  </>
+                );
+                return fold ? (
+                  <button type="button" className={`sa-agent-head sa-fold${unfolded.has(a.session) ? " open" : ""}`} aria-expanded={unfolded.has(a.session)} onClick={() => toggle(a.session)}>
+                    {head}
+                    <span className="spacer" />
+                    <IconChevron size={12} />
+                  </button>
+                ) : (
+                  <div className="sa-agent-head" title={`${a.cwd}\nsession ${a.session}`}>
+                    {head}
+                  </div>
+                );
+              })()}
               <ul className="sa-list">
-                {a.subagents.map((s) => {
+                {(fold && !unfolded.has(a.session) ? a.subagents.filter((s) => s.state === "running") : a.subagents).map((s) => {
                   const k = `${a.session}/${s.id}`;
                   const expanded = open === k;
                   return (
