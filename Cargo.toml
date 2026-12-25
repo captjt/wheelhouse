@@ -20,7 +20,6 @@ path = "src/main.rs"
 faults = ["dep:tower"]
 
 [dev-dependencies]
-flate2 = "1.1"
 # MockServer, for the Rex adapter's tests.
 rex-rs = { version = "=0.1.1", features = ["testing"] }
 tower = { version = "0.5", features = ["util"] }
@@ -34,6 +33,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 ed25519-compact = "2.6.0"
 fastembed = { version = "7.8.0", default-features = false, features = ["ort-download-binaries-rustls-tls", "fancy-regex"] }
+flate2 = "1.1"
 include_dir = "0.7.4"
 libc = "0.2"
 # The Rex API client: exact, as it speaks exactly one

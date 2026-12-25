@@ -68,7 +68,7 @@ pub const MAX_REGISTERS: usize = 8;
 /// Events held past a hole, per stream.
 pub const HOLD_MAX: usize = 64;
 /// What this control plane says it can do, for the Register's negotiation.
-pub const FEATURES: [&str; 13] = [
+pub const FEATURES: [&str; 14] = [
     "activation.exec_gate",
     "activation.delivery_gate",
     "inputs.v1",
@@ -2846,6 +2846,7 @@ fn reconcile_unmanaged_panes(core: &mut crate::hub::Core, worker: WorkerId, inv:
             (bid, first_gen, docket)
         };
 
+        let pane = if up.label.is_empty() { up.block.clone() } else { up.label.clone() };
         let agent = super::live::Agent {
             binding,
             generation,
@@ -2856,7 +2857,9 @@ fn reconcile_unmanaged_panes(core: &mut crate::hub::Core, worker: WorkerId, inv:
             worker,
             worker_label: row.label.clone(),
             block: up.block.clone(),
-            pane: if up.label.is_empty() { up.block.clone() } else { up.label.clone() },
+            label: pane.clone(),
+            pane,
+            began_at: now.clone(),
             session: up.session_id.clone(),
             phase: AttemptPhase::Running,
             prompt: None,

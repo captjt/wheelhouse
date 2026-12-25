@@ -1224,7 +1224,16 @@ async fn subagents_v1_negotiation_live_inventory_durable_finish_outbox_and_wrong
             "parent": "sess-mbp"
         })],
     }];
-    let ex_live = ExchangeRequest { header: w1.header.clone(), ack_commands: 0, events: vec![], inventory: Some(inv_live), wait_ms: 0 };
+    let ex_live = ExchangeRequest {
+        header: w1.header.clone(),
+        ack_commands: 0,
+        events: vec![],
+        inventory: Some(inv_live),
+        wait_ms: 0,
+        rpc_replies: vec![],
+        config_report: None,
+        capabilities: None,
+    };
     let (st, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_live).unwrap())).await;
     assert_eq!(st, StatusCode::OK);
 
@@ -1283,7 +1292,16 @@ async fn subagents_v1_negotiation_live_inventory_durable_finish_outbox_and_wrong
         WireEvent { stream, seq, event: EventId(cs::new_id()), lane: Lane::Telemetry, digest: Digest::of(bytes.as_bytes()), bytes }
     };
     let ev1 = mk_ev(1, Stream::Attempt { attempt: me }, &ev_body);
-    let ex_done = ExchangeRequest { header: w1.header.clone(), ack_commands: 0, events: vec![ev1], inventory: None, wait_ms: 0 };
+    let ex_done = ExchangeRequest {
+        header: w1.header.clone(),
+        ack_commands: 0,
+        events: vec![ev1],
+        inventory: None,
+        wait_ms: 0,
+        rpc_replies: vec![],
+        config_report: None,
+        capabilities: None,
+    };
     let (st, _, b_done) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_done).unwrap())).await;
     assert_eq!(st, StatusCode::OK);
     let resp_done: ExchangeResponse = serde_json::from_slice(&b_done).unwrap();
@@ -1304,7 +1322,16 @@ async fn subagents_v1_negotiation_live_inventory_durable_finish_outbox_and_wrong
 
     // Resending the exact same finished items on seq 2 dedupes and writes 0 new record entries.
     let ev2 = mk_ev(2, Stream::Attempt { attempt: me }, &ev_body);
-    let ex_dup = ExchangeRequest { header: w1.header.clone(), ack_commands: 0, events: vec![ev2], inventory: None, wait_ms: 0 };
+    let ex_dup = ExchangeRequest {
+        header: w1.header.clone(),
+        ack_commands: 0,
+        events: vec![ev2],
+        inventory: None,
+        wait_ms: 0,
+        rpc_replies: vec![],
+        config_report: None,
+        capabilities: None,
+    };
     let (st, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_dup).unwrap())).await;
     assert_eq!(st, StatusCode::OK);
     {
@@ -1356,7 +1383,16 @@ async fn subagents_v1_negotiation_live_inventory_durable_finish_outbox_and_wrong
     };
     let ev3 = mk_ev(3, Stream::Attempt { attempt: me }, &ev_body_pen);
     let ev4 = mk_ev(4, Stream::Attempt { attempt: me }, &ev_body_pen);
-    let ex_pen = ExchangeRequest { header: w1.header.clone(), ack_commands: 0, events: vec![ev3, ev4], inventory: None, wait_ms: 0 };
+    let ex_pen = ExchangeRequest {
+        header: w1.header.clone(),
+        ack_commands: 0,
+        events: vec![ev3, ev4],
+        inventory: None,
+        wait_ms: 0,
+        rpc_replies: vec![],
+        config_report: None,
+        capabilities: None,
+    };
     let (st, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_pen).unwrap())).await;
     assert_eq!(st, StatusCode::OK);
     let back = {

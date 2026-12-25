@@ -962,9 +962,18 @@ async fn memory_context_for_hook(
     }
     let repo = run_repo(shared, ctx, body_repo)?;
     let p = if payload["payload"].is_object() { &payload["payload"] } else { payload };
+    if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
     let block_key = live::message_key(ctx.agent.binding);
     let prompt = p["prompt"].as_str().or_else(|| p["lastUserInput"].as_str());
-    let session = p["session_id"].as_str().or_else(|| p["conversationId"].as_str()).or(ctx.agent.session.as_deref());
+    let session = p["session_id"]
+        .as_str()
+        .or_else(|| p["thread_id"].as_str())
+        .or_else(|| p["thread-id"].as_str())
+        .or_else(|| p["conversationId"].as_str())
+        .filter(|s| !s.is_empty())
+        .or(ctx.agent.session.as_deref());
     let ask = crate::memory::HookAsk { event, agent, mode, auto, repo: Some(repo.clone()), docket: Some(&ctx.agent.docket), block: &block_key, prompt, session };
     let found = if event == "UserPromptSubmit" {
         match prompt.filter(|q| !q.trim().is_empty()) {
@@ -1278,6 +1287,9 @@ async fn hook(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
     // A Mac's worker sends hooks as events on the run's stream.
     if ctx.via.is_some() {
         return error(api_error(ErrorCode::Forbidden, "A worker sends its run's hooks as Hook events, on its exchange."));
+    }
+    if r.payload["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        return (StatusCode::OK, axum::Json(json!({ "docket": ctx.agent.docket }))).into_response();
     }
     let committed = {
         let mut core = shared.lock();

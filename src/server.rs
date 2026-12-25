@@ -3818,7 +3818,7 @@ async fn hook(State(shared): State<Shared>, crate::worker::local::PeerPid(peer):
     let by = tokio::time::Instant::now() + Duration::from_millis(3_500);
     let mode = crate::memory::Mode::pick(req.memory.as_deref());
     let auto = crate::memory::auto_pick(req.memory_auto);
-    let wanted = crate::memory::wanted(&req.agent, &req.event, mode, auto);
+    let wanted = req.payload["agent_id"].as_str().is_none_or(str::is_empty) && crate::memory::wanted(&req.agent, &req.event, mode, auto);
     // A pane this Mac's worker holds for another
     // control plane (one that lost WH_SOCKET) is never a docket's here: its
     // hook goes to the worker, as a `Hook` event on its run's stream.
@@ -3873,7 +3873,7 @@ async fn hook(State(shared): State<Shared>, crate::worker::local::PeerPid(peer):
             docket: None,
             block: &req.block,
             prompt: req.payload["prompt"].as_str(),
-            session: req.payload["session_id"].as_str(),
+            session: req.payload["session_id"].as_str().or_else(|| req.payload["thread_id"].as_str()).or_else(|| req.payload["thread-id"].as_str()).filter(|s| !s.is_empty()),
         };
         // Memory never fails a hook: the agent goes on without it.
         let found = if req.event == "UserPromptSubmit" {

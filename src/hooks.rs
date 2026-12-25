@@ -676,6 +676,11 @@ mod tests {
         assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SessionStart");
         assert_eq!(out["hookSpecificOutput"]["additionalContext"], text);
         assert!(output("claude-code", "UserPromptSubmit", c).is_some());
+        let codex_out: Value = serde_json::from_str(&output("codex", "SessionStart", c).unwrap()).unwrap();
+        assert_eq!(codex_out["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        assert_eq!(codex_out["hookSpecificOutput"]["additionalContext"], text);
+        assert!(output("codex", "UserPromptSubmit", c).is_some());
+        assert_eq!(output("codex", "Stop", c), None);
         // Stop's output isn't context; no memory, nothing; other agents, nothing.
         assert_eq!(output("claude-code", "Stop", c), None);
         assert_eq!(output("claude-code", "SessionStart", None), None);

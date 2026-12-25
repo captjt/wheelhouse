@@ -57,6 +57,7 @@ fn inv_with(rev: u64, binding: BindingId, state: Option<&str>, prompt: Option<Pr
         }],
         reservations: Vec::new(),
         launches: Vec::new(),
+        subagents: Vec::new(),
         capacity: CapacityNow { slots_free: 1, slots_total: 2, unmanaged_agents: 0, disk_free_mb: 1000, draining: false },
     }
 }
@@ -196,4 +197,64 @@ fn remote_stop_hook_broadcasts_turn_and_preserves_artifact_links() {
     );
     crate::control::admit::batch(&mut c, &principal, &[e3]).unwrap();
     assert_eq!(crate::artifacts::list(&c, &docket).unwrap().len(), 1, "duplicate artifact URL is not re-attached");
+}
+
+#[test]
+fn adopted_pane_codex_hooks_filter_subagents_and_preserve_view_subagents() {
+    use crate::execution::ids::{BindingId, RunId, WorkerId};
+    use crate::execution::wire::AttemptSubagents;
+    use rusqlite::params;
+
+    let mut c = crate::hub::test_core();
+    let docket = c.open(&crate::hub::Who::Owner, "Adopted Codex", json!({})).unwrap();
+    let worker = WorkerId(cs::new_id());
+    let binding = BindingId(cs::new_id());
+    let now = crate::time::now_ms();
+    c.store
+        .conn_for_tests()
+        .execute(
+            "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, obs_quality, created_at, updated_at)
+             VALUES (?1, 'host', 'mbp', 'k1', 1, 'active', '{}', 'current', ?2, ?2)",
+            params![worker.hex(), now],
+        )
+        .unwrap();
+    c.store
+        .conn_for_tests()
+        .execute(
+            "INSERT INTO exec_adopted_panes (worker_id, block, binding_id, generation, docket, app, cwd, label, created_at, ended_at)
+             VALUES (?1, 'block:codex-1', ?2, 1, ?3, 'codex', '/Users/you/git/api', 'codex-pane', ?4, NULL)",
+            params![worker.hex(), binding.hex(), docket, now],
+        )
+        .unwrap();
+
+    // 1. adopted_agent populates label & began_at; project_pane preserves existing View.subagents.
+    let a = super::adopted_agent(c.store.conn(), binding).unwrap().expect("adopted_agent");
+    assert_eq!(a.label, "codex-pane");
+    assert_eq!(a.began_at, now);
+    c.live.note_admitted_subagents(&a, "codex", "th-1", Some("/Users/you/git/api"), &[json!({ "id": "sub-1", "state": "done" })]);
+    let _ = c.live.project_pane(&a, Some("working".into()), None);
+    let view = c.live.get(binding).unwrap();
+    assert_eq!(view.app.as_deref(), Some("codex"));
+    assert_eq!(view.label.as_deref(), Some("codex-pane"));
+    assert_eq!(view.subagents.as_ref().map(|s: &AttemptSubagents| s.subagents.len()), Some(1), "project_pane must not clobber View.subagents");
+    let _ = RunId(binding.0);
+
+    // 2. Subagent hook (`agent_id` set) on adopted pane is ignored.
+    let live = c.live.clone();
+    let (ignored, _) = c
+        .commit(&[crate::hub::Who::Hub], |tx, s| {
+            super::hook_adopted(tx, s, &live, worker, binding, "UserPromptSubmit", None, &json!({ "thread_id": "th-1", "agent_id": "sub-1", "prompt": "Internal subagent prompt" }))
+        })
+        .unwrap();
+    assert!(ignored.entry.is_none(), "subagent hook must not write to record");
+
+    // 3. Codex parent Stop hook using `thread_id` and `last-assistant-message` records turn & session.
+    let (res, _) = c
+        .commit(&[crate::hub::Who::Hub], |tx, s| {
+            super::hook_adopted(tx, s, &live, worker, binding, "Stop", None, &json!({ "thread_id": "th-1", "last-assistant-message": "Codex finished cleanly." }))
+        })
+        .unwrap();
+    assert!(res.entry.is_some());
+    assert_eq!(res.turn.as_ref().map(|t| t.text.as_str()), Some("Codex finished cleanly."));
+    assert_eq!(c.live.get(binding).and_then(|v| v.session), Some("th-1".into()));
 }

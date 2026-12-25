@@ -1619,6 +1619,7 @@ mod tests {
             }],
             reservations: Vec::new(),
             launches: Vec::new(),
+            subagents: Vec::new(),
             capacity: CapacityNow { slots_free: 1, slots_total: 2, unmanaged_agents: 0, disk_free_mb: 1000, draining: false },
         };
         c.live.apply_inventory(c.store.conn(), worker, &inv).unwrap();

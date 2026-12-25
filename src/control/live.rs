@@ -94,31 +94,34 @@ impl Agent {
 
 /// Look up an active adopted hand-opened pane (`exec_adopted_panes`) as a remote [`Agent`].
 pub fn adopted_agent(c: &Connection, binding: BindingId) -> Result<Option<Agent>> {
-    type Row = (String, String, u32, String, String, String, String);
+    type Row = (String, String, u32, String, String, String, String, String);
     let row: Option<Row> = c
         .query_row(
-            "SELECT a.worker_id, a.block, a.generation, a.docket, a.app, a.label, w.label
+            "SELECT a.worker_id, a.block, a.generation, a.docket, a.app, a.label, a.created_at, w.label
              FROM exec_adopted_panes a
              JOIN exec_workers w ON w.worker_id = a.worker_id
              WHERE a.binding_id = ?1 AND a.ended_at IS NULL AND w.state IN ('active', 'draining')",
             [binding.hex()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()?;
-    let Some((worker_s, block, generation, docket, app, pane_label, worker_label)) = row else { return Ok(None) };
+    let Some((worker_s, block, generation, docket, app, pane_label, created_at, worker_label)) = row else { return Ok(None) };
     let Ok(worker) = WorkerId::parse(&worker_s) else { return Ok(None) };
     let run = RunId(binding.0);
+    let pane = if pane_label.is_empty() { docket.clone() } else { pane_label };
     Ok(Some(Agent {
         binding,
         generation,
         attempt: AttemptRef { run, n: 0 },
         run,
-        docket: docket.clone(),
+        docket,
         app,
         worker,
         worker_label,
         block,
-        pane: if pane_label.is_empty() { docket } else { pane_label },
+        label: pane.clone(),
+        pane,
+        began_at: created_at,
         session: None,
         phase: AttemptPhase::Running,
         prompt: None,
@@ -1000,7 +1003,15 @@ pub fn hook_adopted(
     if agent.worker != worker || s.writable(tx, &agent.docket).is_err() {
         return Ok(HookOutcome::default());
     }
-    let session = session.or_else(|| p["session_id"].as_str()).or_else(|| p["conversationId"].as_str()).filter(|s| !s.is_empty());
+    if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        return Ok(HookOutcome::default());
+    }
+    let session = session
+        .or_else(|| p["session_id"].as_str())
+        .or_else(|| p["thread_id"].as_str())
+        .or_else(|| p["thread-id"].as_str())
+        .or_else(|| p["conversationId"].as_str())
+        .filter(|s| !s.is_empty());
     live.update(&agent, |v| {
         if let Some(sess) = session {
             v.session = Some(sess.to_string());
@@ -1032,7 +1043,7 @@ pub fn hook_adopted(
             if p["stop_hook_active"].as_bool() == Some(true) || p["continuationActive"].as_bool() == Some(true) {
                 return Ok(HookOutcome::default());
             }
-            let msg = p["last_assistant_message"].as_str().map(str::to_string).filter(|m| !m.trim().is_empty());
+            let msg = p["last_assistant_message"].as_str().or_else(|| p["last-assistant-message"].as_str()).map(str::to_string).filter(|m| !m.trim().is_empty());
             let summary = msg.as_deref().and_then(crate::agents::summarize);
             let at = crate::time::now_ms();
             live.update(&agent, |v| {
@@ -1074,7 +1085,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
         return Ok(HookOutcome::default());
     }
     if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
-        return Ok(None);
+        return Ok(HookOutcome::default());
     }
     let session = session
         .or_else(|| p["session_id"].as_str())

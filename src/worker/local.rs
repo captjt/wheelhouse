@@ -1237,6 +1237,9 @@ impl Agents {
             return agent_error(ErrorCode::Malformed, "A hook names its event.");
         };
         let agent = v["agent"].as_str().unwrap_or("agent");
+        if v["payload"]["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+            return (StatusCode::OK, Json(json!({}))).into_response();
+        }
         if let Err(e) = self.w.hook_event(l, event, agent, &v["payload"]) {
             return failed(e);
         }

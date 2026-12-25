@@ -1647,6 +1647,7 @@ pub fn adopt_pane(shared: &Shared, name: &str, req: &AdoptPaneRequest) -> std::r
                 json!({ "what": "adopted_pane", "worker": worker_label, "block": block, "app": app, "via": "adopt" }),
             );
             let existing_view = core.live.get(binding);
+            let pane = if label.is_empty() { block.to_string() } else { label };
             let agent = super::live::Agent {
                 binding,
                 generation,
@@ -1657,7 +1658,9 @@ pub fn adopt_pane(shared: &Shared, name: &str, req: &AdoptPaneRequest) -> std::r
                 worker,
                 worker_label: worker_label.clone(),
                 block: block.to_string(),
-                pane: if label.is_empty() { block.to_string() } else { label },
+                label: pane.clone(),
+                pane,
+                began_at: existing_view.as_ref().and_then(|v| v.began_at.clone()).unwrap_or_else(|| at.clone()),
                 session: existing_view.as_ref().and_then(|v| v.session.clone()),
                 phase: AttemptPhase::Running,
                 prompt: None,

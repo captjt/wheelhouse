@@ -1824,7 +1824,7 @@ pub struct HookAsk<'a> {
 
 /// The agents whose hooks can add context. Others get nothing, and no work
 /// is done for them.
-const READS_CONTEXT: &[&str] = &["claude-code"];
+const READS_CONTEXT: &[&str] = &["claude-code", "codex"];
 
 /// Whether a hook needs memory at all: decided before any git runs.
 pub fn wanted(agent: &str, event: &str, mode: Mode, auto: bool) -> bool {
@@ -2331,9 +2331,13 @@ mod tests {
         assert!(wanted("claude-code", "SessionStart", Mode::Digest, false));
         assert!(!wanted("claude-code", "Stop", Mode::Digest, true));
         assert!(!wanted("claude-code", "UserPromptSubmit", Mode::Digest, false));
+        // Codex hooks also inject additionalContext on SessionStart and UserPromptSubmit.
+        assert!(wanted("codex", "SessionStart", Mode::Digest, false));
+        assert!(wanted("codex", "UserPromptSubmit", Mode::Recall, true));
+        assert!(!wanted("codex", "Stop", Mode::Digest, true));
         // Agents whose hooks can't add context get no work done for them.
         assert!(!wanted("agy", "SessionStart", Mode::Digest, true));
-        assert!(!wanted("codex", "UserPromptSubmit", Mode::Recall, true));
+        assert!(!wanted("pi", "UserPromptSubmit", Mode::Recall, true));
     }
 
     #[test]

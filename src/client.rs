@@ -25,10 +25,10 @@ fn is_forced_local() -> bool {
 }
 
 /// Paths that always target this Mac's local Unix socket (wrapper, managed
-/// agent proxy, worker admin, and local daemon stop).
+/// agent proxy, worker admin, local agent hooks, and local daemon stop).
 fn is_local_only_path(path: &str) -> bool {
     let p = path.split('?').next().unwrap_or(path);
-    p.starts_with("/worker/local/v1/") || p.starts_with("/agent/v1/") || p == "/api/v1/worker" || p.starts_with("/api/v1/worker/") || p == "/api/hub/stop"
+    p.starts_with("/worker/local/v1/") || p.starts_with("/agent/v1/") || p == "/api/hook" || p == "/api/v1/worker" || p.starts_with("/api/v1/worker/") || p == "/api/hub/stop"
 }
 
 fn normalize_base_url(raw: &str) -> Option<String> {
@@ -135,7 +135,7 @@ pub fn call_http(base: &str, method: &str, path: &str, headers: &[(&str, &str)],
             let connect_timeout = timeout.min(Duration::from_secs(10));
             let http = reqwest::Client::builder().connect_timeout(connect_timeout).timeout(timeout).build().context("building HTTP client")?;
             let m = reqwest::Method::from_bytes(method_owned.as_bytes()).with_context(|| format!("invalid HTTP method {method_owned:?}"))?;
-            let mut req = http.request(m, &url).header("X-Wheelhouse", "cli").header("Accept", "application/json");
+            let mut req = http.request(m, &url).header("X-Wheelhouse", "cli").header("Accept", "application/json").header("Accept-Encoding", "gzip");
             if let Some(tok) = owner_token {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             }
@@ -147,7 +147,16 @@ pub fn call_http(base: &str, method: &str, path: &str, headers: &[(&str, &str)],
             }
             let resp = req.send().await.map_err(|e| if e.is_connect() { anyhow!("couldn't reach control plane {url}: {e}") } else { AfterSend(e.to_string()).into() })?;
             let status = resp.status().as_u16();
-            let bytes = resp.bytes().await.map_err(|e| AfterSend(e.to_string()))?.to_vec();
+            let gzipped =
+                resp.headers().get(reqwest::header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("gzip")));
+            let raw = resp.bytes().await.map_err(|e| AfterSend(e.to_string()))?.to_vec();
+            let bytes = if gzipped && !raw.is_empty() {
+                let mut out = Vec::new();
+                flate2::read::GzDecoder::new(&raw[..]).read_to_end(&mut out).map_err(|e| AfterSend(format!("decoding gzip response: {e}")))?;
+                out
+            } else {
+                raw
+            };
             Ok((status, bytes))
         })
     };
@@ -268,5 +277,54 @@ mod tests {
         assert_eq!(body, b"hello world");
         let resp = b"HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\n\r\nno";
         assert_eq!(super::parse(resp).unwrap(), (404, b"no".to_vec()));
+    }
+
+    #[test]
+    fn local_only_paths_include_api_hook() {
+        assert!(super::is_local_only_path("/api/hook"));
+        assert!(super::is_local_only_path("/api/hook?foo=1"));
+        assert!(super::is_local_only_path("/api/v1/worker/status"));
+        assert!(super::is_local_only_path("/agent/v1/whoami"));
+        assert!(super::is_local_only_path("/worker/local/v1/register"));
+        assert!(super::is_local_only_path("/api/hub/stop"));
+        assert!(!super::is_local_only_path("/api/state"));
+        assert!(!super::is_local_only_path("/api/v1/workers"));
+    }
+
+    #[tokio::test]
+    async fn call_http_requests_and_decodes_gzip_from_tailnet_router() {
+        use std::time::Duration;
+
+        let mut core = crate::hub::test_core();
+        core.tailnet_owner = Some("owner@example.com".into());
+        for i in 0..8 {
+            let id = core.open(&crate::hub::Who::Owner, &format!("Gzip CLI docket {i} with enough payload text to exceed one kilobyte"), serde_json::json!({})).unwrap();
+            let _ = core.append(&id, "note", &crate::hub::Who::Owner, Some("Repeated note content for gzip compression over remote CLI. ".repeat(4)), serde_json::json!({}));
+        }
+        let shared = crate::hub::Shared::new(core);
+        let created = crate::control::auth::create(&shared, "gzip-cli").unwrap();
+        let app = crate::server::tailnet_router(shared);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let auth = format!("Bearer {}", created.token);
+        // Confirm the tailnet listener genuinely serves gzip when Accept-Encoding: gzip is sent.
+        let raw_resp = reqwest::Client::new().get(format!("{base}/api/state")).header("Authorization", &auth).header("Accept-Encoding", "gzip").send().await.unwrap();
+        assert_eq!(raw_resp.status(), 200);
+        assert_eq!(raw_resp.headers().get(reqwest::header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()), Some("gzip"));
+
+        // Verify call_http sends Accept-Encoding: gzip and transparently decodes the JSON body.
+        let (status, bytes) = tokio::task::spawn_blocking(move || super::call_http(&base, "GET", "/api/state", &[("Authorization", auth.as_str())], None, Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("decoded gzip JSON");
+        assert!(v["dockets"].as_array().is_some_and(|a| a.len() >= 8), "expected decoded dockets in /api/state");
+        srv.abort();
     }
 }

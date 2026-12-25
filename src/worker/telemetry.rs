@@ -87,7 +87,17 @@ fn attempt_info(w: &Worker, control: ControlId, attempt: AttemptRef) -> Option<A
 /// Scan only this attempt's transcripts on disk and aggregate them into minute
 /// buckets matching `usage::Row` / `recap::attribute`.
 fn collect_rows(info: AttemptInfo) -> Vec<UsageRow> {
-    let claim = crate::subagents::Claim { app: info.app, label: info.label, cwd: PathBuf::from(info.cwd), session: info.session, host: None, block: None, round: None, from: info.started_at, until: None };
+    let claim = crate::subagents::Claim {
+        app: info.app,
+        label: info.label,
+        cwd: PathBuf::from(info.cwd),
+        session: info.session,
+        host: None,
+        block: None,
+        round: None,
+        from: info.started_at,
+        until: None,
+    };
     let mut finder = crate::subagents::Finder::new();
     let transcripts = finder.transcripts(&[claim]);
     if transcripts.is_empty() {
@@ -377,9 +387,13 @@ mod tests {
         )
         .unwrap();
 
-        // Verify subagents::claims skips the remote worker claim completely.
+        // Verify Finder with local-worker filtering skips the remote worker claim completely.
         let entries: Vec<_> = core.store.entries(&remote_docket).unwrap().into_iter().filter_map(|s| s.entry().ok()).collect();
-        assert!(crate::subagents::claims(&entries).is_empty(), "remote worker claims must not trigger local disk discovery");
+        let claims = crate::subagents::claims(&entries);
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].host.as_deref(), Some("worker:laptop"));
+        let mut finder = crate::subagents::Finder::new().with_local_worker(Some("studio".into()));
+        assert!(finder.transcripts(&claims).is_empty(), "remote worker claims must not trigger local disk discovery");
 
         let since = (now_dt - time::Duration::hours(1)).format(&time::format_description::well_known::Rfc3339).unwrap();
         let until_ts = (now_dt + time::Duration::hours(1)).format(&time::format_description::well_known::Rfc3339).unwrap();

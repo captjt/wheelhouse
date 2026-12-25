@@ -68,9 +68,7 @@ pub fn probe_with(path_env: &str, hooks_for: impl Fn(&str) -> bool) -> ProbeResu
         agents.push(AgentCap { app: AgentApp::ClaudeCode, version: None, hooks: hooks_for("claude-code"), models: vec![] });
     }
     if has("codex") {
-        // Codex does not have a Wheelhouse hook config file yet; report hooks=true
-        // so doctor only warns about agents that support `wh hooks install`.
-        agents.push(AgentCap { app: AgentApp::Codex, version: None, hooks: true, models: vec![] });
+        agents.push(AgentCap { app: AgentApp::Codex, version: None, hooks: hooks_for("codex"), models: vec![] });
     }
     if has("agy") {
         agents.push(AgentCap { app: AgentApp::Agy, version: None, hooks: hooks_for("agy"), models: vec![] });
@@ -182,7 +180,11 @@ mod tests {
         assert_eq!(res.agents[0].app, AgentApp::ClaudeCode);
         assert!(res.agents[0].hooks);
         assert_eq!(res.agents[1].app, AgentApp::Codex);
-        assert!(res.agents[1].hooks);
+        assert!(!res.agents[1].hooks, "missing Codex hooks must report hooks=false");
+
+        let res_both = probe_with(&path_str, |app| matches!(app, "claude-code" | "codex"));
+        assert!(res_both.agents[0].hooks);
+        assert!(res_both.agents[1].hooks, "installed Codex hooks must report hooks=true");
 
         assert!(res.tools.contains("git"));
         assert!(res.tools.contains("rust"));
@@ -191,8 +193,9 @@ mod tests {
         assert!(!res.tools.contains("docker"));
         assert!(!res.tools.contains("go"));
 
-        // Missing Claude hooks reports hooks=false accurately.
+        // Missing hooks for all agents reports hooks=false accurately.
         let res2 = probe_with(&path_str, |_| false);
         assert!(!res2.agents[0].hooks);
+        assert!(!res2.agents[1].hooks);
     }
 }

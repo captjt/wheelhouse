@@ -338,15 +338,23 @@ async fn hook_route(State(st): State<AppState>, body: axum::body::Bytes) -> Resp
     let (Some(event), Some(block)) = (v["event"].as_str(), v["block"].as_str()) else {
         return axum::Json(json!({})).into_response();
     };
+    let payload = v.get("payload").cloned().unwrap_or_else(|| json!({}));
+    if payload["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        return axum::Json(json!({})).into_response();
+    }
     if let Some(adopted) = st.worker.adopted_by_block(block) {
-        let mut data = v.get("payload").cloned().unwrap_or_else(|| json!({}));
+        let agent = v["agent"].as_str().unwrap_or("agent");
+        let mut data = super::local::hook_data(agent, &payload);
         if let Some(obj) = data.as_object_mut() {
             obj.insert("binding".into(), json!(adopted.binding));
-            if let Some(agent) = v["agent"].as_str() {
-                obj.insert("agent".into(), json!(agent));
-            }
         }
-        let session = v["payload"]["session_id"].as_str().or_else(|| v["payload"]["conversationId"].as_str()).map(str::to_string);
+        let session = data["session_id"]
+            .as_str()
+            .or_else(|| data["thread_id"].as_str())
+            .or_else(|| data["thread-id"].as_str())
+            .or_else(|| data["conversationId"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let ev = crate::execution::wire::EventBody::Hook { event: event.to_string(), session, data };
         if let Err(e) = st.worker.tx(|t| t.event(adopted.control, &crate::execution::wire::Stream::Principal, crate::execution::wire::Lane::Run, &ev).map(|_| ())) {
             say!("worker: journaling adopted hook for {block}: {e:#}");
