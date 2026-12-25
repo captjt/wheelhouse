@@ -114,6 +114,15 @@ impl Worker {
             Command::RunChecks(rc) => super::checks::run(self, control, cmd, rc)?,
             Command::ReleaseLineage(rl) => self.release_lineage_cmd(control, cmd, rl)?,
             Command::Finish(f) => self.finish_cmd(control, cmd, f).await?,
+            // Sprint 4 (`unmanaged.v1`): adopt or release a hand-opened local Rex pane.
+            Command::AdoptPane(a) => {
+                self.adopt_pane(control, a)?;
+                self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+            }
+            Command::ReleaseAdopted(r) => {
+                self.release_adopted(control, r.binding)?;
+                self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+            }
         }
         Ok(())
     }
@@ -130,8 +139,9 @@ impl Worker {
         let stopped = if self.is_remote(control) { self.remote_stopped(control) } else { self.mem(|m| m.draining || m.revoked) };
         // A full outbox takes no new work; control and terminal events go on.
         let full = self.outbox_full(control);
+        let eff_slots = self.effective_slots();
         // Read before the journal's lock: the mirror is the hub's.
-        let unmanaged = if self.settings.slots == u32::MAX { 0 } else { self.unmanaged_agents(&self.observe.panes())? };
+        let unmanaged = if eff_slots == u32::MAX { 0 } else { self.unmanaged_agents(&self.observe.panes())? };
         let stream = Stream::Attempt { attempt: o.attempt };
         // The key the reservation keeps is checked against the workspace
         // offered, so what the key says is the spec's.
@@ -160,7 +170,7 @@ impl Worker {
             if let Some(reason) = by_grant {
                 return decline(reason, false);
             }
-            if t.slots_held()? + u64::from(unmanaged) + u64::from(o.resources.slots) > u64::from(self.settings.slots) {
+            if t.slots_held()? + u64::from(unmanaged) + u64::from(o.resources.slots) > u64::from(eff_slots) {
                 return decline(ReasonCode::NoCapacity, false);
             }
             let r = Reservation {
@@ -230,6 +240,9 @@ impl Worker {
             }
             match space {
                 Some(WorkspaceSpec::Folder { path }) if std::path::Path::new(&path).is_dir() => {
+                    if let Err(why) = self.folder_allowed(std::path::Path::new(&path)) {
+                        return failed(ReasonCode::PrepareFailed, true, why);
+                    }
                     if let Err(r) = super::workspace::validate_inputs(&p.inputs) {
                         return failed(r.reason, r.permanent, r.detail);
                     }
@@ -346,7 +359,7 @@ impl Worker {
     /// checked again as Prepare checks it (still a folder on this Mac).
     /// Never a held one's (the new boot declines it, A3), nor another
     /// worker's key.
-    fn launched_folder(&self, r: &Reservation) -> Option<String> {
+    pub(super) fn launched_folder(&self, r: &Reservation) -> Option<String> {
         if r.state != ReservationState::Launched {
             return None;
         }
@@ -869,6 +882,10 @@ impl Worker {
         let _ = super::results::final_check(self, control, attempt, std::time::Duration::ZERO).await;
         let _ = super::results::forget_watch(self, control, attempt);
         self.emit_finished_subagents(control, attempt, false).await;
+        if self.is_remote(control) {
+            super::telemetry::flush_attempt(self, control, attempt).await;
+            super::telemetry::forget(self, control, attempt);
+        }
         let mut outputs = Vec::new();
         if let Some(d) = self.cut_attempt_checkpoint(control, attempt).await {
             outputs.push(d);

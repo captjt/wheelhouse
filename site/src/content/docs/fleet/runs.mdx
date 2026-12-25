@@ -60,27 +60,34 @@ nothing.
   name a folder that's on that Mac: the agent works there, in place. A
   folder that isn't there doesn't start: "/Users/you/code/api isn't a folder
   on this Mac".
-- **A Git workspace** (`--repo acme/api --head SHA`) is a checkout of that
-  commit of its own, made for the run on whichever worker takes it, and
-  removed once the run ends and its pane closes. The worker makes it from its
-  clone of the repo (the one Review and Build use there), or from a bundle
-  the Studio sends. `--head` is a full commit SHA. This is the workspace `--auto` and a
-  pool can move between Macs. A worker takes one only for a repo its grant
-  names (`--projects`).
+- **A Git workspace** (`--repo acme/api --head SHA` on the CLI, or a repo
+  and branch/ref in the apps) is a checkout made for the run on whichever
+  worker takes it, and removed once the run ends and its pane closes. The
+  worker makes it from its clone of the repo (from `worker.json` or
+  Review/Build config), or from a bundle the Studio sends. In the web app,
+  Wheelhouse.app, phone, and `POST /api/v1/runs`, branch/ref names or the
+  repo's default branch resolve automatically via
+  `/api/v1/placement/{repos,refs}` (with an optional 40-char SHA override);
+  on the command line, `wh run start --repo OWNER/NAME` still requires
+  `--head <40-char SHA>`. This is the workspace `--auto` and a pool can
+  move between Macs. A worker takes one only for a repo its grant names
+  (`--projects`).
 
-## From the web app and your phone
+## From Wheelhouse.app, the web app, and your phone
 
-**New docket** (Agent) and **Start an agent** open the start sheet. Choose a
-**Workspace**:
+**New docket** (Agent) and **Start an agent** open the start sheet in both
+Wheelhouse.app and the web app / phone. Choose a **Workspace**:
 
-- **Git repo**: the repo and the commit (its full SHA), then **Where**:
+- **Git repo**: pick the repo and a branch or ref (or leave it on the
+  default branch, with an optional commit SHA override), then **Where**:
   **Auto**, **This Mac**, each worker (whether it's reachable, and its slots
   in use), and each pool. **Requires** and **Priority** are there too. A line
   under them says where it would start, or why it would wait, before you
   start it.
-- **Folder**: a folder on this Mac, or on a [Rex host or Herdr
-  machine](/concepts/runtimes/#agents-on-other-hosts). The start sheet
-  offers no worker for a folder: "A folder runs on this Mac only."
+- **Folder**: pick **This Mac**, any enrolled Owner worker (with live
+  remote folder browsing via `interactive.v1`), or a [Rex host or Herdr
+  machine](/concepts/runtimes/#agents-on-other-hosts). Selecting an enrolled
+  worker pins the Folder run straight onto that Mac.
 
 <Shot name="fleet-start-on" alt="Start an agent on S-8, Search ranking for partial SKUs, on the Mac Studio: the workspace a Git repo, acme/storefront at a full commit SHA, and Where listing Auto (the best worker for each run), This Mac (3 of 4 free), mbp (3 of 4 free, chosen) and the pool mac (1 worker, mbp). Requires left empty, priority Interactive, and the line Would start on mbp, pinned, checkout here, 3 of 4 free; Claude Code as the agent, and Start agent" />
 
@@ -90,23 +97,20 @@ On a phone, **Where** opens a sheet of its own:
   <Shot name="phone-fleet-start-on" alt="Start an agent on a phone, for a Git repo, acme/storefront: Where says mbp, 3 of 4 free, and its sheet, Where to run, lists Auto, This Mac, mbp (chosen) and the pool mac" />
 </Shots>
 
-<Aside type="note" title="Limits today">
-  The start sheet offers workers only for a Git repo workspace. To run in a
-  folder on another Mac, use `wh run start --on mbp -C DIR` from a shell.
-  Wheelhouse.app starts agents on this Mac or a Rex host, as before.
-</Aside>
-
 ## Start from the laptop
 
-On an enrolled laptop, `wh run start` and `wh start` with no `--docket` the
-laptop writes make the run on the Studio, and it runs on the laptop: it's
-"This Mac" to you. With `--auto`, the Studio places it: a Git workspace
-anywhere it fits, a folder on the Studio.
+On a thin worker Mac (`wh worker serve`) or when `WH_CONTROL` is set, `wh`
+runs in remote-first mode and reaches the Studio directly, so `wh run start
+--on studio`, `--on mbp`, `--auto`, and `--pool` all target any enrolled
+worker on the Studio. Pass `--local` (or `WH_LOCAL=1`) when you want a
+command to hit the laptop's own socket.
 
-On the laptop, `--on` doesn't reach the Studio's workers yet: it looks the
-name up on the laptop's own hub, and says "There's no worker studio." Leave
-it out to run on the laptop, use `--auto` to let the Studio place it, or
-start the run on the Studio to pick a worker.
+On a laptop running a full dual-brain hub, `wh run start` without a
+`--docket` the laptop writes relays to the Studio and defaults to the
+laptop; use `--auto` or run from a remote-first shell (`WH_CONTROL`) to pick
+any worker. Hand-opened Rex panes on a thin worker (`unmanaged.v1`) get a
+Studio docket automatically and can be moved onto another docket with
+`wh join S-12`.
 
 ## Follow it
 
@@ -146,18 +150,26 @@ same, with **Why** for the list of workers it could go to.
 
 ## Answer it from anywhere
 
-What a run's agent waits on shows in the Studio's app, in the Inbox and in
-Attention, on any Mac or your phone, marked with the worker it's on.
+What a run's agent waits on shows in both Wheelhouse.app (local or remote
+control-plane mode) and the web app / phone, in the Inbox, Menu bar,
+Notifications, Web Push, and Attention, marked with the worker it's on.
 
-- **A permission prompt** (Claude Code's, Antigravity's): **Approve** or
-  **Deny**. The answer names the prompt you saw and the session in its pane.
-  If either changed, it's refused: "It changed: look again." If the worker
-  took the key and then didn't say, you're told "It may have gone in": look
-  before you answer again.
+- **A permission prompt or trust dialog** (Claude Code's, Antigravity's):
+  **Approve** or **Deny**. The answer names the prompt you saw and the
+  session in its pane. If either changed, it's refused: "It changed: look
+  again." If the worker took the key and then didn't say, you're told "It
+  may have gone in": look before you answer again.
+- **Claude Code's interactive picker:** read and pick options (or enter
+  custom text) remotely in both apps via `interactive.v1`.
 - **A message the agent sent you** (`wh send --to me`): its options, or
   **Reply**, as on any docket.
-- **A message to the agent**: from the docket's Chat. It goes in once, when
-  the agent is ready for it.
+- **Messages and Send now steering:** type in the docket's Chat to deliver
+  between turns, or press **Send now** (`⌘⇧↩`) to steer Claude Code, Codex,
+  or Antigravity mid-turn.
+- **Live screen, live diff, focus, and results:** inspect the remote pane's
+  live screen (**Peek**), browse live committed and uncommitted changes
+  (**Changes**), click **Focus on `<worker>`** to focus Rex on that Mac,
+  and download admitted run result files from the **Runs** panel.
 - **An image**: attach it to a note or a message on the run's docket, with
   the composer's paperclip. The agent gets it with `wh images`, on
   whichever Mac it runs.
@@ -170,26 +182,29 @@ Attention, on any Mac or your phone, marked with the worker it's on.
 
 Some things are answered only in the agent's pane, on the Mac it runs on:
 
-- **A question Claude Code asks in its pane**, with its own picker, and Codex's
-  or Pi's prompts. The Inbox says the run "is waiting: answer it in its
-  pane".
+- **Codex's or Pi's interactive prompts.** The Inbox says the run "is
+  waiting: answer it in its pane".
 - **A prompt from a worker that's asleep.** It shows with when the worker
   was last heard, and nothing to press, until it's back.
 
-The pane itself is in that Mac's Rex: open Rex there to see it.
-
 ## What the agent's wh can do
 
-A run's agent uses `wh` as any agent does: `wh brief`, `wh recall`, `wh
-remember`, `wh note`, `wh attach`, `wh images`, `wh send`, `wh share`. On a
-worker, its `wh` reaches the Studio through its worker, with a token for
-that run alone, and:
+A run's agent has full `/agent/v1/*` CLI parity for its own docket and
+repo: `wh brief`, `wh show`, `wh intent`, `wh set`, `wh whoami`, `wh note`,
+`wh attach`, `wh images`, `wh share`, `wh send`, `wh reply`, `wh inbox`,
+`wh read`, `wh wait`, `wh recall`, `wh remember`, `wh forget`, and
+`wh check`. On a worker, its `wh` reaches the Studio through its worker
+socket, with a token for that run alone:
 
-- messages only you, and its own docket and the agents on it: "This run's
-  wh reaches its own docket (S-12) and you: message other dockets from the
-  Studio.";
-- recalls and remembers for the run's own repo;
-- reports a `wh check` as said, never witnessed (see [Review and Build in a
+- Claude Code and Codex hooks fetch centralized Studio memory synchronously
+  on `SessionStart` and `UserPromptSubmit` (`/agent/v1/memory/context`);
+- remote worker transcript usage (`telemetry.v1`) flows into Studio
+  **Recap**, and subagents (`subagents.v1`) stream live and persist as
+  `subagents` record entries;
+- messages reach only you, its own docket, and the agents on it: "This
+  run's wh reaches its own docket (S-12) and you: message other dockets
+  from the Studio.";
+- `wh check` reports as said, never witnessed (see [Review and Build in a
   fleet](/fleet/controllers/#checks-on-a-worker));
 - can't approve, change Settings, move a pen, or start or cancel a run.
 

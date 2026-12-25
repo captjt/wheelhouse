@@ -182,6 +182,7 @@ pub(super) fn register(l: &Embedded, held: &[AttemptRef], written: Vec<StreamCur
         pools: Vec::new(),
         inventory,
         cursors: Cursors { commands_acked: 0, written },
+        config_report: None,
     }
 }
 
@@ -251,7 +252,16 @@ async fn an_exchange_admits_events_and_waits_for_commands() {
     let l = link(&shared);
     let w = l.register(register(&l, &[], Vec::new())).await.unwrap();
     let ev = crate::control::admit::tests::event(me, 1, &EventBody::Reserved { offer, workspace: None });
-    let req = ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: vec![ev], inventory: None, wait_ms: 0 };
+    let req = ExchangeRequest {
+        header: w.header.clone(),
+        ack_commands: 0,
+        events: vec![ev],
+        inventory: None,
+        wait_ms: 0,
+        rpc_replies: Vec::new(),
+        config_report: None,
+        capabilities: None,
+    };
     let r = l.exchange(req).await.unwrap();
     assert_eq!(r.acks, [StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 1 }]);
     let kinds: Vec<&str> = r
@@ -270,7 +280,16 @@ async fn an_exchange_admits_events_and_waits_for_commands() {
     assert_eq!(kinds, ["offer", "prepare"], "the Prepare follows the reservation");
     assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Reserved);
     // Both journaled: acknowledged, and an idle exchange waits.
-    let idle = ExchangeRequest { header: w.header.clone(), ack_commands: 2, events: Vec::new(), inventory: None, wait_ms: 5_000 };
+    let idle = ExchangeRequest {
+        header: w.header.clone(),
+        ack_commands: 2,
+        events: Vec::new(),
+        inventory: None,
+        wait_ms: 5_000,
+        rpc_replies: Vec::new(),
+        config_report: None,
+        capabilities: None,
+    };
     let waiting = tokio::spawn({
         let l = Embedded { shared: l.shared.clone(), control: l.control, worker: l.worker, outbox: l.outbox.clone(), w: None };
         async move { l.exchange(idle).await }
@@ -314,7 +333,19 @@ async fn t05_what_the_dispatcher_committed_reaches_the_worker_after_a_restart() 
     let shared = Shared::new(reopen(&dir));
     let l = link(&shared);
     let w = l.register(register(&l, &[], Vec::new())).await.unwrap();
-    let r = l.exchange(ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: Vec::new(), inventory: None, wait_ms: 0 }).await.unwrap();
+    let r = l
+        .exchange(ExchangeRequest {
+            header: w.header.clone(),
+            ack_commands: 0,
+            events: Vec::new(),
+            inventory: None,
+            wait_ms: 0,
+            rpc_replies: Vec::new(),
+            config_report: None,
+            capabilities: None,
+        })
+        .await
+        .unwrap();
     assert!(r.commands.iter().any(|c| matches!(&c.body, Command::Offer(o) if o.attempt == offered)), "dispatch.commit: the Offer, after the restart");
     let activates: Vec<_> = r.commands.iter().filter_map(|c| if let Command::Activate(a) = &c.body { Some(a.activation) } else { None }).collect();
     assert_eq!(activates, [activated], "activate.issued: the same Activate, once");

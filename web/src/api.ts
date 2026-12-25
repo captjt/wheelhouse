@@ -57,21 +57,104 @@ export const openLabel = (
 ): string =>
   `Open in ${block ? runtimeTitle(runtimeOf(block)) : paneRuntime(d)}`;
 
+/** A live Fleet v2 remote binding attached to a docket in `/api/state` and `/api/dockets/{id}`. */
+export type RemoteLive = {
+  block: string;
+  app: string;
+  role?: string | null;
+  state: string;
+  state_since?: string | null;
+  since?: string | null;
+  msg?: string | null;
+  worker: string;
+  host: string;
+  binding: string;
+  run: string;
+  alias: string;
+  generation: number;
+  remote: true;
+  unreachable?: boolean;
+  prompt?: {
+    record: string;
+    updated_at: string;
+    kind?: string | null;
+    words?: string | null;
+    digest: string;
+  } | null;
+  prompt_digest?: string | null;
+  blocked_by?: { delivery: string; state: string } | null;
+  last_turn?: string | null;
+  turn_at?: string | null;
+};
+
+/** Extract the worker label from a `worker:<label>` host string, if it is one. */
+export const workerFromHost = (host?: string | null): string | null =>
+  host && host.startsWith("worker:") ? host.slice("worker:".length) || null : null;
+
+/** Whether an agent app supports mid-turn steering (`Delivery { steer: true }`). */
+export const supportsSteer = (app?: string | null): boolean =>
+  app === "claude-code" || app === "claude" || app === "codex" || app === "agy" || app === "antigravity";
+
+/** Project a docket's local `live` or Fleet v2 `remote_live` into a unified `Live` object. */
+export function effectiveLive(d?: Pick<Docket, "live" | "remote_live"> | null): Live | null {
+  if (!d) return null;
+  if (d.live) return d.live;
+  const rl = d.remote_live;
+  if (!rl) return null;
+  const unreachable = !!rl.unreachable;
+  const kind = rl.prompt?.kind ?? null;
+  const isPerm = (kind ?? "permission") === "permission";
+  return {
+    block: rl.binding || rl.block,
+    runtime: "rex",
+    host: rl.host,
+    record: rl.prompt?.record ?? null,
+    answerable: !unreachable && rl.state === "blocked" && !!rl.prompt?.digest && isPerm,
+    short: !unreachable && rl.state === "blocked" && !!rl.prompt?.digest && isPerm && (rl.prompt?.words ? rl.prompt.words.split("\n").length <= 4 : false),
+    pickable: !unreachable && rl.state === "blocked" && kind === "question",
+    steer: !unreachable && supportsSteer(rl.app),
+    stale: false,
+    away: unreachable,
+    app: rl.app,
+    state: rl.state,
+    kind,
+    msg: rl.msg ?? rl.prompt?.words ?? null,
+    since: rl.since ?? rl.state_since ?? null,
+    rex_session: rl.worker,
+    pane: rl.alias,
+    remote: true,
+    worker: rl.worker,
+    binding: rl.binding,
+    run: rl.run,
+    alias: rl.alias,
+    generation: rl.generation,
+    unreachable,
+  };
+}
+
 /** The quiet badge on a stale pane ("Herdr lost" or "Rex lost"), or null when live. */
 export const staleBadge = (
-  live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> | null,
+  live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> & { unreachable?: boolean; worker?: string | null } | null,
 ): string | null =>
-  live?.away
-    ? asleepBadge(live.host)
-    : live?.stale
-      ? `${runtimeTitle(live.runtime ?? runtimeOf(live.block))} lost`
-      : null;
+  live?.unreachable
+    ? `${live.worker || workerFromHost(live.host) || "worker"} unreachable`
+    : live?.away
+      ? workerFromHost(live.host)
+        ? `${workerFromHost(live.host)} unreachable`
+        : asleepBadge(live.host)
+      : live?.stale
+        ? `${runtimeTitle(live.runtime ?? runtimeOf(live.block))} lost`
+        : null;
 
 /** Plain-text reason actions are disabled on a stale pane, from `runtimes[].error`. */
 export function staleReason(
   s: Pick<HubState, "runtimes"> | null | undefined,
-  live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> | null,
+  live?: (Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> & { unreachable?: boolean; worker?: string | null }) | null,
 ): string | null {
+  if (live?.unreachable || (live?.away && workerFromHost(live.host))) {
+    const w = live.worker || workerFromHost(live.host) || "the worker";
+    return `Not heard from ${w}: actions come back once it reconnects`;
+  }
   if (live?.away) return `${waitingOn(live.host)}: answer it once it's back`;
   if (!live?.stale) return null;
   const name = live.runtime ?? runtimeOf(live.block);
@@ -87,8 +170,12 @@ export function staleReason(
 /** One-line muted reason inside a stale ask callout or phone ask row. */
 export function staleAnswerReason(
   s: Pick<HubState, "runtimes"> | null | undefined,
-  live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> | null,
+  live?: (Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> & { unreachable?: boolean; worker?: string | null }) | null,
 ): string | null {
+  if (live?.unreachable || (live?.away && workerFromHost(live.host))) {
+    const w = live.worker || workerFromHost(live.host) || "the worker";
+    return `Not heard from ${w}: you can answer once it reconnects.`;
+  }
   if (live?.away)
     return `${waitingOn(live.host)}: you can answer once it's back.`;
   if (!live?.stale) return null;
@@ -146,25 +233,42 @@ export const agentsOn = (d?: Docket | null): DocketAgent[] => {
 };
 
 /** The agents on a docket whose panes are live now, the lead first. */
-/** An agent in the hub's state: a live pane, and the docket it's on. */
-export type HubAgent = Live & { docket?: string | null; role?: string | null };
+/** An agent in the hub's state: a live pane or Fleet v2 remote binding, and the docket it's on. */
+export type HubAgent = Live & {
+  docket?: string | null;
+  title?: string | null;
+  role?: string | null;
+  remote?: boolean;
+  worker?: string | null;
+  binding?: string | null;
+  run?: string | null;
+  alias?: string | null;
+  generation?: number | null;
+  updated_at?: string | null;
+  unreachable?: boolean;
+  blocked_by?: { delivery: string; state: string } | null;
+  prompt_digest?: string | null;
+  plain?: boolean;
+};
 
 /** Where an agent sorts among others: what needs you, then what failed, then what's working, then the rest. */
 export const agentStateRank = (state?: string | null) =>
   ({ blocked: 0, error: 1, working: 2, starting: 3 })[state ?? ""] ?? 4;
 
 /**
- * The Agents view's groups: by the session each pane is in, or the docket
- * each is on. In each group what needs you comes first. Dockets with an
- * agent that needs you (or failed) go on top, then those with the most
- * agents, then the newest; sessions go by name.
+ * The Agents view's groups: by the session each pane is in (or worker for remote
+ * bindings), or the docket each is on. In each group what needs you comes first.
+ * Dockets with an agent that needs you (or failed) go on top, then those with the
+ * most agents, then the newest; sessions go by name.
  */
 export function groupAgents(
   agents: HubAgent[],
   by: "session" | "docket",
 ): [string, HubAgent[]][] {
   const keyOf = (a: HubAgent) =>
-    by === "docket" ? a.docket || "—" : a.rex_session || "—";
+    by === "docket"
+      ? a.docket || "—"
+      : a.rex_session || (a.worker ? `on ${a.worker}` : "—");
   const m = new Map<string, HubAgent[]>();
   // A stable sort: agents of one rank keep the hub's order.
   for (const a of [...agents].sort(
@@ -296,6 +400,14 @@ export type Live = {
   rex_session: string;
   pane: string;
   cwd?: string | null;
+  /** Fleet v2 remote binding fields when projected from `/api/state` `remote_live` or `agents[]`. */
+  remote?: boolean;
+  worker?: string | null;
+  binding?: string | null;
+  run?: string | null;
+  alias?: string | null;
+  generation?: number | null;
+  unreachable?: boolean;
 };
 
 export type AgentRef = {
@@ -322,6 +434,8 @@ export type DocketAgent = AgentRef & {
   runtime?: RuntimeName;
   /** What it's doing now, when its pane is live. */
   live?: Live | null;
+  /** Fleet v2 remote live state when this agent runs on an enrolled worker. */
+  remote_live?: RemoteLive | null;
   /** Its message address, when live. */
   addr?: string | null;
   /** On a shared docket, the workspace member whose agent it is; none for this hub's own dockets. */
@@ -357,6 +471,10 @@ export type Docket = {
   /** Where its pen last went, once it has moved. */
   pen?: { to: string; from: string; seq: number; at: string; by?: string } | null;
   live: Live | null;
+  /** Lead active Fleet v2 remote binding on this docket, when any. */
+  remote_live?: RemoteLive | null;
+  /** All active Fleet v2 remote bindings on this docket. */
+  remote_agents?: RemoteLive[];
   /** Every agent that's been on it (on /api/state, only those on it now). Older hubs leave it out. */
   agents?: DocketAgent[];
   /** The pane of the agent shown first: the one that needs you most. */
@@ -550,6 +668,18 @@ export type Ask = {
   since?: string | null;
   stale?: boolean;
   app: string;
+  remote?: boolean;
+  host?: string | null;
+  worker?: string | null;
+  binding?: string | null;
+  run?: string | null;
+  alias?: string | null;
+  generation?: number | null;
+  record?: string | null;
+  updated_at?: string | null;
+  prompt_digest?: string | null;
+  unreachable?: boolean;
+  blocked_by?: { delivery: string; state: string } | null;
 };
 
 export type Msg = {

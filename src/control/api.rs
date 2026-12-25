@@ -133,8 +133,10 @@ pub fn routes_with(d: Arc<dyn Dispatch>) -> Router<Shared> {
         .route("/api/v1/runs", get(runs_list).post(runs_submit))
         .route("/api/v1/runs/{run}", get(runs_one))
         .route("/api/v1/runs/{run}/commands", post(runs_command))
+        .route("/api/v1/runs/{run}/results/{digest}", get(runs_result_file))
         .route("/api/v1/workers", get(workers_list))
         .route("/api/v1/workers/{worker}", get(workers_one))
+        .route("/api/v1/workers/{worker}/browse", get(workers_browse))
         .layer(Extension(d))
 }
 
@@ -295,6 +297,102 @@ fn request(shared: &Shared, body: &[u8]) -> std::result::Result<RunRequest, ApiE
     Ok(req)
 }
 
+#[derive(Deserialize)]
+struct ResultDownloadQuery {
+    #[serde(default)]
+    download: Option<String>,
+}
+
+/// `GET /api/v1/runs/{run}/results/{digest}`: verify `digest` belongs to an
+/// `exec_results` row of `run` (either in `files` or `bundle`), read the bytes
+/// from `blobs`, and serve with strict sandbox CSP + `X-Content-Type-Options: nosniff`.
+async fn runs_result_file(State(shared): State<Shared>, Path((run, raw_digest)): Path<(String, String)>, Query(q): Query<ResultDownloadQuery>) -> Response {
+    let normalized = if raw_digest.starts_with("sha256:") { raw_digest.clone() } else { format!("sha256:{raw_digest}") };
+    let want = match Digest::parse(&normalized) {
+        Ok(d) => d,
+        Err(_) => return error(api_error(ErrorCode::Malformed, format!("{raw_digest:?} isn't a sha256 digest."))),
+    };
+    enum Lookup {
+        RunMissing(ApiError),
+        FileMissing(ApiError),
+        Found { id: RunId, filename: String, bytes: Vec<u8>, is_bundle: bool },
+    }
+    let res = read(&shared, |c| -> Result<Lookup> {
+        let id = match find_run(c, &run) {
+            Ok(id) => id,
+            Err(e) => {
+                let api = as_api(e);
+                return if api.code == ErrorCode::NotFound { Ok(Lookup::RunMissing(api)) } else { Err(Refused(api).into()) };
+            }
+        };
+        let Some(run_row) = cs::run(c, id)? else {
+            return Ok(Lookup::RunMissing(api_error(ErrorCode::NotFound, format!("There's no run {run}."))));
+        };
+        let mut st = c.prepare("SELECT name, files, bundle FROM exec_results WHERE run_id = ?1 ORDER BY n DESC, version DESC")?;
+        let rows: Vec<(String, String, Option<String>)> = st.query_map([id.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut matched: Option<(String, bool)> = None;
+        for (res_name, files_json, bundle_json) in rows {
+            if let Ok(files) = serde_json::from_str::<Vec<crate::execution::wire::FileRef>>(&files_json)
+                && let Some(f) = files.into_iter().find(|f| f.digest == want)
+            {
+                matched = Some((crate::artifacts::clean_name(&f.path), false));
+                break;
+            }
+            if let Some(bj) = bundle_json
+                && let Ok(b) = serde_json::from_str::<crate::execution::workspace::ReturnBundle>(&bj)
+                && b.digest == want
+            {
+                let safe_alias = run_row.alias().replace('/', "-");
+                let safe_name = crate::artifacts::clean_name(&format!("{safe_alias}-{res_name}.bundle"));
+                matched = Some((safe_name, true));
+                break;
+            }
+        }
+        let Some((filename, is_bundle)) = matched else {
+            return Ok(Lookup::FileMissing(api_error(ErrorCode::NotFound, format!("Run {} has no result file with digest {}.", run_row.alias(), want))));
+        };
+        let bytes: Option<Vec<u8>> = c.query_row("SELECT bytes FROM blobs WHERE digest = ?1", [want.hex()], |r| r.get(0)).optional()?;
+        let Some(bytes) = bytes else {
+            return Ok(Lookup::FileMissing(api_error(ErrorCode::NotFound, format!("Result blob {} is missing from storage.", want))));
+        };
+        Ok(Lookup::Found { id, filename, bytes, is_bundle })
+    });
+    let (id, filename, content, is_bundle) = match res {
+        Ok(Lookup::Found { id, filename, bytes, is_bundle }) => (id, filename, bytes, is_bundle),
+        Ok(Lookup::FileMissing(api)) => return error(api),
+        Ok(Lookup::RunMissing(api)) => {
+            if let Some(s) = super::forward::studio(&shared) {
+                let suffix = if q.download.is_some() { "?download=1" } else { "" };
+                let path = format!("/api/v1/runs/{}/results/{}{suffix}", crate::enc(&run), crate::enc(&raw_digest));
+                return super::forward::run_call(&s, reqwest::Method::GET, &path, None).await;
+            }
+            return error(api);
+        }
+        Err(e) => return error(as_api(e)),
+    };
+    if let Some(refused) = two_runs(&shared, &run, id).await {
+        return error(refused);
+    }
+    let mut ty = if is_bundle { "application/octet-stream".to_string() } else { crate::artifacts::media_type(&filename).to_string() };
+    if ty.starts_with("text/") || ty == "application/json" || ty == "image/svg+xml" {
+        ty.push_str("; charset=utf-8");
+    }
+    let force_download = q.download.is_some() || is_bundle || ty == "application/octet-stream";
+    let disposition = format!("{}; filename=\"{}\"", if force_download { "attachment" } else { "inline" }, filename.replace('"', ""));
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, ty),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox".into()),
+            (header::CACHE_CONTROL, "private, max-age=31536000, immutable".into()),
+        ],
+        content,
+    )
+        .into_response()
+}
+
 // ---- GET /api/v1/runs/{run} and the list ---------------------------------------------
 
 async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Response {
@@ -360,48 +458,8 @@ fn shown(c: &Connection, facts: &super::dispatch::Facts, settings: &super::dispa
     let allocations: Vec<Value> = cs::allocations_of(c, id)?.into_iter().map(|a| json!({ "attempt": a.attempt, "class": a.class, "amount": a.amount, "state": a.state })).collect();
     v["allocations"] = json!(allocations);
     v["placement"] = serde_json::to_value(super::placement::explain_on(c, facts, settings, &id.hex())?)?;
-    enrich_run(c, live, &mut v)?;
+    super::views::enrich_run(c, live, &mut v)?;
     Ok(v)
-}
-
-/// Add a live remote binding's `live: {state, prompt, seen}` and
-/// any T11 `blocked_by: {delivery, state}` on the current attempt's binding.
-fn enrich_run(c: &Connection, live: &super::live::Bindings, v: &mut Value) -> Result<()> {
-    let current = v["current"].as_u64();
-    let Some(attempts) = v["attempts"].as_array_mut() else { return Ok(()) };
-    let Some(cur) = attempts.iter_mut().find(|a| a["attempt"]["n"].as_u64() == current) else { return Ok(()) };
-    let mut seen = cur.get("observation").cloned().unwrap_or(Value::Null);
-    let Some(binding) = cur.get_mut("binding").and_then(Value::as_object_mut) else { return Ok(()) };
-    if binding.get("state").and_then(Value::as_str) == Some("released") {
-        return Ok(());
-    }
-    let Some(bid) = binding.get("binding").and_then(Value::as_str).and_then(|s| crate::execution::ids::BindingId::parse(s).ok()) else {
-        return Ok(());
-    };
-    let generation = binding.get("generation").and_then(Value::as_u64).unwrap_or(1) as u32;
-    if let Some((delivery, state)) = super::bindings::blocking(c, bid, generation)? {
-        binding.insert("blocked_by".into(), json!({ "delivery": delivery, "state": state }));
-    }
-    if v["status"].as_str() != Some("ended")
-        && let Some(agent) = super::live::agent(c, bid)?
-        && agent.live()
-    {
-        if seen.get("quality").and_then(Value::as_str) != Some("unreachable")
-            && let Some((w_obs, last_seen)) = c
-                .query_row("SELECT obs_quality, last_seen_at FROM exec_workers WHERE worker_id = ?1", [agent.worker.hex()], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-                })
-                .optional()?
-            && w_obs == "unreachable"
-        {
-            seen = json!({ "quality": "unreachable", "since": last_seen.unwrap_or_default() });
-        }
-        v["live"] = match live.get(bid) {
-            Some(view) => view.live_json(seen),
-            None => json!({ "state": null, "prompt": null, "seen": seen }),
-        };
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -465,7 +523,7 @@ async fn runs_list(State(shared): State<Shared>, Query(q): Query<ListQ>) -> Resp
         let mut out = Vec::with_capacity(runs.len());
         for r in runs {
             let mut v = serde_json::to_value(r)?;
-            enrich_run(c, &live, &mut v)?;
+            super::views::enrich_run(c, &live, &mut v)?;
             out.push(v);
         }
         Ok((out, next))
@@ -1081,6 +1139,82 @@ async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -
                 _ => error(e),
             }
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerBrowseQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// `GET /api/v1/workers/{worker}/browse?path=...`: list folders on an
+/// owner-trust host worker (or local filesystem for the embedded worker).
+async fn workers_browse(State(shared): State<Shared>, Path(worker): Path<String>, Query(q): Query<WorkerBrowseQuery>) -> Response {
+    let checked = match crate::hosts::check_path(q.path.as_deref().unwrap_or("")) {
+        Ok(p) => p.to_string(),
+        Err(e) => return error(api_error(ErrorCode::Malformed, format!("{e:#}"))),
+    };
+    let found: std::result::Result<(WorkerId, String, String, String, String), ApiError> = read(&shared, |c| {
+        let missing = || refused(ErrorCode::NotFound, format!("There's no worker {}.", worker.trim()));
+        let w = crate::control::enroll::worker_named(c, &worker)?.ok_or_else(missing)?;
+        let row: Option<(String, String, String, String)> = c
+            .query_row("SELECT kind, label, state, grant_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .optional()?;
+        let Some((kind, label, state, grant_json)) = row else { return Err(missing()) };
+        Ok((w, kind, label, state, grant_json))
+    })
+    .map_err(as_api);
+    let (wid, kind, label, state, grant_json) = match found {
+        Ok(x) => x,
+        Err(e) => {
+            if e.code == ErrorCode::NotFound
+                && let Some(s) = super::forward::studio(&shared)
+            {
+                let mut url = format!("/api/v1/workers/{}/browse", crate::enc(&worker));
+                if !checked.is_empty() {
+                    url.push_str(&format!("?path={}", crate::enc(&checked)));
+                }
+                return super::forward::run_call(&s, reqwest::Method::GET, &url, None).await;
+            }
+            return error(e);
+        }
+    };
+    if kind == "embedded" {
+        let p = checked.clone();
+        let host = format!("worker:{label}");
+        return match tokio::task::spawn_blocking(move || crate::hosts::list_local(&p)).await {
+            Ok(Ok(listing)) => {
+                let mut v = listing.json(&host);
+                v["worker"] = json!(label);
+                v["worker_id"] = json!(wid);
+                Json(v).into_response()
+            }
+            Ok(Err(e)) => error(api_error(ErrorCode::NotFound, format!("{e:#}"))),
+            Err(e) => error(api_error(ErrorCode::Unavailable, format!("listing folders stopped: {e}"))),
+        };
+    }
+    if kind != "host" {
+        return error(api_error(ErrorCode::Forbidden, format!("{label} is a {kind} worker and doesn't expose host folder browsing.")));
+    }
+    if !matches!(state.as_str(), "active" | "draining") {
+        return error(api_error(ErrorCode::Unavailable, format!("{label} is {state} right now.")));
+    }
+    let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant_json).ok();
+    if !grant.is_some_and(|g| g.trust == crate::execution::worker::TrustClass::Owner) {
+        return error(api_error(ErrorCode::Forbidden, format!("{label} doesn't have owner trust, so its folders aren't browsable.")));
+    }
+    let req = crate::execution::wire::RpcRequest::BrowseFolders { path: (!checked.is_empty()).then_some(checked) };
+    match super::rpc::call(&shared, wid, req, super::rpc::DEFAULT_TIMEOUT).await {
+        Ok(mut v) => {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("host".into(), json!(format!("worker:{label}")));
+                o.insert("worker".into(), json!(label));
+                o.insert("worker_id".into(), json!(wid));
+            }
+            Json(v).into_response()
+        }
+        Err(e) => error(e),
     }
 }
 

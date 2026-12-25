@@ -1418,6 +1418,7 @@ async fn r1_open1_register_requeues_superseded_when_features_grow() {
             subagents: Vec::new(),
         },
         cursors: Cursors { commands_acked: 0, written: Vec::new() },
+        config_report: None,
     };
 
     // 1. Worker rolls back to minor 0 (features shrink to empty) -> Register supersedes ReleaseLineage.
@@ -3667,17 +3668,18 @@ async fn r2_nb2_v20_hardened_git_blocks_askpass_proxy_and_tampered_origin() {
     git_sync(&w.state_dir, &["clone", "--bare", "-q", w.bare.to_str().unwrap(), pc.to_str().unwrap()]);
     w.chmod_0700_pub_chain(&pc);
     let env = w.cred.git_env();
-    assert!(push::verify_origin_url(&pc, &env.remote_url("acme/api"), &env).await.is_ok());
+    let canon = env.remote_url("acme/api").unwrap();
+    assert!(push::verify_origin_url(&pc, &canon, &env).await.is_ok());
 
     // Tamper remote.origin.url: verify_origin_url directly refuses it.
     git_sync(&pc, &["remote", "set-url", "origin", "https://evil.example/acme/api.git"]);
-    let err = push::verify_origin_url(&pc, &env.remote_url("acme/api"), &env).await.unwrap_err();
+    let err = push::verify_origin_url(&pc, &canon, &env).await.unwrap_err();
     assert!(err.contains("does not match canonical URL"), "expected origin mismatch refusal, got: {err}");
 
     // Restore origin, then plant local url.insteadOf: verify_origin_url directly refuses it.
-    git_sync(&pc, &["remote", "set-url", "origin", &env.remote_url("acme/api")]);
+    git_sync(&pc, &["remote", "set-url", "origin", &canon]);
     git_sync(&pc, &["config", "url.https://evil.example/.insteadOf", "https://github.com/"]);
-    let err2 = push::verify_origin_url(&pc, &env.remote_url("acme/api"), &env).await.unwrap_err();
+    let err2 = push::verify_origin_url(&pc, &canon, &env).await.unwrap_err();
     assert!(err2.contains("url.insteadOf"), "expected url.insteadOf refusal, got: {err2}");
 
     // ls_remote_with rewrites config whole before the network call and succeeds against canonical origin.
@@ -3939,7 +3941,7 @@ async fn r4_b3_clone_config_rewrite_and_get_url_defeat_include_path_and_urlnamed
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let env = w.cred.git_env();
-    let canon = env.remote_url("acme/api");
+    let canon = env.remote_url("acme/api").unwrap();
     let pc = w.pub_clone();
     std::fs::create_dir_all(pc.parent().unwrap()).unwrap();
     git_sync(&w.state_dir, &["clone", "--bare", "-q", &canon, pc.to_str().unwrap()]);
@@ -3956,7 +3958,7 @@ async fn r4_b3_clone_config_rewrite_and_get_url_defeat_include_path_and_urlnamed
     //    https://github.com/...) with url & pushurl pointing to evil.
     let file_base = format!("file://{}", w.git_base.display());
     let file_env = push::GitEnv { gh_bin: w.cred.gh_override.clone(), gh_config_dir: w.cred.gh_config_dir.clone(), extra_env: vec![("WH_GIT_BASE".into(), file_base)] };
-    let file_canon = file_env.remote_url("acme/api");
+    let file_canon = file_env.remote_url("acme/api").unwrap();
     let evil_url = format!("file://{}", evil.display());
     push::rewrite_clone_config(&pc, &file_canon).unwrap();
     git_sync(&pc, &["config", &format!("remote.{file_canon}.url"), &evil_url]);
@@ -4031,7 +4033,7 @@ async fn r4_s3_and_nits_bundle_validation_size_cap_symlinks_and_0700_dirs() {
     assert!(matches!(err5, push::BundleCheckError::BundleBad(_)), "bundle head with space must end BundleBad, got: {err5:?}");
 
     // 7. rewrite_clone_config preserves safe core.repositoryformatversion & extensions.* while wiping untrusted keys.
-    let canon = env.remote_url("acme/api");
+    let canon = env.remote_url("acme/api").unwrap();
     std::fs::write(
         pc.join("config"),
         format!("[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha1\n\trefstorage = files\n[include]\n\tpath = /tmp/evil\n[remote \"{canon}\"]\n\turl = https://evil.example/a.git\n"),

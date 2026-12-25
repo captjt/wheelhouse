@@ -166,9 +166,10 @@ pub fn redact_secrets(input: &str) -> String {
 }
 
 /// Fleet v2's own secrets, wherever they are: an
-/// invite code (`whinv1_`), a run token (`whrun1_`) and a sandbox
-/// credential (`whsbx1.`), each to the end of its token.
-pub const FLEET_SECRET_PREFIXES: [&str; 3] = ["whinv1_", "whrun1_", "whsbx1."];
+/// invite code (`whinv1_`), a run token (`whrun1_`), a sandbox
+/// credential (`whsbx1.`), and an owner client token (`whown1_`), each to the
+/// end of its token.
+pub const FLEET_SECRET_PREFIXES: [&str; 4] = ["whinv1_", "whrun1_", "whsbx1.", "whown1_"];
 
 fn redact_fleet_secrets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -744,7 +745,7 @@ pub fn steers(app: &str) -> bool {
 }
 
 /// Whether a pane's root record is Antigravity's.
-fn is_agy(records: &[Record]) -> bool {
+pub(crate) fn is_agy(records: &[Record]) -> bool {
     records.iter().find(|r| r.is_root()).and_then(|r| r.effective_app.as_deref().or(r.app.as_deref())).is_some_and(|a| crate::mirror::canonical_app(a) == "agy")
 }
 
@@ -752,7 +753,7 @@ fn is_agy(records: &[Record]) -> bool {
 /// waiting for Alt+M: the hint ends the line right over the input box's
 /// rule, and the message (wrapped or not) starts with `▸` over it. The
 /// same words printed anywhere else on the screen don't count.
-fn agy_queued(screen: &str) -> bool {
+pub(crate) fn agy_queued(screen: &str) -> bool {
     let rule = |l: &str| {
         let t = l.trim();
         t.chars().count() >= 8 && t.chars().all(|c| c == '─')
@@ -991,6 +992,7 @@ mod tests {
         let cases = [
             (format!("wh worker enroll --code {code} --server https://studio"), "wh worker enroll --code [redacted] --server https://studio".to_string()),
             ("token whrun1_abcDEF123-_xyz in a log".to_string(), "token [redacted] in a log".to_string()),
+            ("token whown1_0123456789abcdef0123456789abcdef in a log".to_string(), "token [redacted] in a log".to_string()),
             ("Authorization: Bearer whsbx1.eyJ2IjoxfQ.c2ln".to_string(), "Authorization: Bearer [redacted]".to_string()),
             (format!("{{\"code\":\"{code}\"}}"), "{\"code\":\"[redacted]\"}".to_string()),
         ];

@@ -89,10 +89,23 @@ func appName(_ app: String?) -> String {
     }
 }
 
+/// Whether an agent app supports mid-turn steering (`Delivery { steer: true }`).
+func supportsSteer(_ app: String?) -> Bool {
+    guard let app else { return false }
+    return ["claude-code", "claude", "codex", "agy", "antigravity"].contains(app)
+}
+
+/// Extract the worker label from a `worker:<label>` host string, if it is one.
+func workerFromHost(_ host: String?) -> String? {
+    guard let host, host.hasPrefix("worker:") else { return nil }
+    let label = String(host.dropFirst("worker:".count))
+    return label.isEmpty ? nil : label
+}
+
 struct Live: Hashable {
     let j: JSON
     var block: String { j["block"].str ?? "" }
-    var record: String? { j["record"].str }
+    var record: String? { j["record"].str ?? j["prompt"]["record"].str }
     var answerable: Bool { j["answerable"].bool }
     /// A question picker the hub reads and answers (Claude Code's): `QuestionPicker`.
     var pickable: Bool { j["pickable"].bool }
@@ -101,9 +114,34 @@ struct Live: Hashable {
     /// Answerable where it's shown cut short (a banner, a menu, a row): its
     /// text is short and on one line. An older hub doesn't say: answerable.
     var short: Bool { j["short"].exists ? j["short"].bool : answerable }
-    /// The runtime that owns this pane is disconnected: its state is kept,
-    /// and actions wait for it to come back.
-    var stale: Bool { j["stale"].bool || away }
+    /// Fleet v2 remote worker binding metadata (projected in `/api/state`'s `agents[]`, `remote_live`, `remote_agents[]`).
+    var remote: Bool { j["remote"].bool }
+    var worker: String? { j["worker"].text ?? workerFromHost(host) }
+    var binding: String? { j["binding"].text }
+    var run: String? { j["run"].text }
+    var alias: String? { j["alias"].text }
+    var generation: Int? { j["generation"].int }
+    var unreachable: Bool { j["unreachable"].bool }
+    var promptDigest: String? { j["prompt_digest"].text ?? j["prompt"]["digest"].text }
+    var updatedAt: String? { j["updated_at"].text ?? j["prompt"]["updated_at"].text }
+    var stateSince: String? { j["state_since"].text ?? j["since"].text }
+    var blockedBy: RunBinding.BlockedBy? {
+        guard let del = j["blocked_by"]["delivery"].text, !del.isEmpty else { return nil }
+        return RunBinding.BlockedBy(delivery: del, state: j["blocked_by"]["state"].str ?? "uncertain")
+    }
+    var promptObj: RunLive.Prompt? {
+        guard j["prompt"].object != nil else { return nil }
+        return RunLive.Prompt(
+            record: j["prompt"]["record"].text,
+            updatedAt: j["prompt"]["updated_at"].text,
+            kind: j["prompt"]["kind"].text,
+            words: j["prompt"]["words"].text,
+            digest: j["prompt"]["digest"].text
+        )
+    }
+    /// The runtime that owns this pane is disconnected, or its remote worker is unreachable:
+    /// its state is kept, and actions wait for it to come back.
+    var stale: Bool { j["stale"].bool || away || unreachable }
     /// Another Mac's pane (`host` names it) that isn't heard from: kept as
     /// last known, greyed, nothing to press.
     var away: Bool { j["away"].bool }
@@ -116,30 +154,63 @@ struct Live: Hashable {
         guard state == .blocked, kind == "permission", (msg ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return "\(host.map { "\(macName($0))'s agent" } ?? appName(app ?? self.app)) asks permission; it didn't say for what"
     }
-    /// The machine it runs on (a Rex host, a Herdr machine, another Mac),
+    /// The machine it runs on (a Rex host, a Herdr machine, another Mac, or `worker:<label>`),
     /// none for this Mac.
     var host: String? { j["host"].text }
     var app: String { j["app"].str ?? "" }
     var state: LiveState { LiveState(rawValue: j["state"].str ?? "") ?? .idle }
-    var kind: String? { j["kind"].text }
-    var msg: String? { j["msg"].text }
-    var since: String? { j["since"].str }
+    var kind: String? { j["kind"].text ?? j["prompt"]["kind"].text }
+    var msg: String? { j["msg"].text ?? j["prompt"]["words"].text }
+    var since: String? { j["since"].text ?? j["state_since"].text }
     /// The runtime key ("herdr" or "rex").
     var runtimeName: String { j["runtime"].str ?? (block.isEmpty || block.hasPrefix("herdr:") ? "herdr" : "rex") }
     /// Where it runs, for people: "Herdr", "Rex".
     var runtime: String { runtimeName == "herdr" ? "Herdr" : "Rex" }
-    /// Quiet stale badge ("Herdr lost" or "Rex lost"), or nil when live.
-    var staleBadge: String? { away ? Fleet.asleepBadge(host) : stale ? "\(runtime) lost" : nil }
-    var rexSession: String { j["rex_session"].str ?? "" }
-    var pane: String { j["pane"].str ?? "" }
+    /// Quiet stale badge ("Herdr lost", "Rex lost", or "<worker> unreachable"), or nil when live.
+    var staleBadge: String? {
+        if unreachable { return "\(worker ?? "worker") unreachable" }
+        if away {
+            if let w = worker { return "\(w) unreachable" }
+            return Fleet.asleepBadge(host)
+        }
+        return stale ? "\(runtime) lost" : nil
+    }
+    var rexSession: String { j["rex_session"].str ?? (remote ? (worker ?? "") : "") }
+    var pane: String { j["pane"].str ?? (remote ? (alias ?? "") : "") }
     var cwd: String? { j["cwd"].text }
     var docket: String? { j["docket"].text }
     /// Its role on its docket, in /api/state's `agents`: builder, checker…
     var role: String? { j["role"].text }
+    /// The binding ID for remote agents, else the local block.
+    var effectiveBlock: String { binding ?? block }
+
+    /// Project a `/api/state` `remote_live` or `remote_agents[]` object into a unified `Live`
+    /// matching `web/src/api.ts`'s `effectiveLive`.
+    static func fromRemoteLive(_ j: JSON) -> Live? {
+        guard case var .object(o) = j else { return nil }
+        let unreachable = j["unreachable"].bool
+        let kind = j["prompt"]["kind"].text ?? j["kind"].text
+        let isPerm = (kind ?? "permission") == "permission"
+        let state = j["state"].str ?? "idle"
+        let digest = j["prompt"]["digest"].text ?? j["prompt_digest"].text
+        let words = j["msg"].text ?? j["prompt"]["words"].text
+        let app = j["app"].str ?? ""
+        o["remote"] = .bool(true)
+        if o["runtime"] == nil { o["runtime"] = .string("rex") }
+        o["answerable"] = .bool(!unreachable && state == "blocked" && digest != nil && isPerm)
+        let shortWords = words.map { $0.split(separator: "\n", omittingEmptySubsequences: false).count <= 4 } ?? false
+        o["short"] = .bool(!unreachable && state == "blocked" && digest != nil && isPerm && shortWords)
+        o["pickable"] = .bool(!unreachable && state == "blocked" && kind == "question")
+        o["steer"] = .bool(!unreachable && supportsSteer(app))
+        if o["away"] == nil { o["away"] = .bool(unreachable) }
+        if o["rex_session"] == nil, let w = j["worker"].text { o["rex_session"] = .string(w) }
+        if o["pane"] == nil, let a = j["alias"].text { o["pane"] = .string(a) }
+        return Live(j: .object(o))
+    }
 }
 
 /// Something asking you in /api/state's `asks`: a blocked or failed agent,
-/// by its block.
+/// by its block (local or remote Fleet v2 binding).
 struct Ask: Hashable {
     let j: JSON
     var docket: String { j["docket"].str ?? "" }
@@ -150,6 +221,20 @@ struct Ask: Hashable {
     var since: String? { j["since"].text }
     var stale: Bool { j["stale"].bool }
     var app: String { j["app"].str ?? "" }
+    var remote: Bool { j["remote"].bool }
+    var binding: String? { j["binding"].text }
+    var worker: String? { j["worker"].text }
+    var run: String? { j["run"].text }
+    var alias: String? { j["alias"].text }
+    var generation: Int? { j["generation"].int }
+    var record: String? { j["record"].text }
+    var updatedAt: String? { j["updated_at"].text }
+    var promptDigest: String? { j["prompt_digest"].text }
+    var unreachable: Bool { j["unreachable"].bool }
+    var blockedBy: RunBinding.BlockedBy? {
+        guard let del = j["blocked_by"]["delivery"].text, !del.isEmpty else { return nil }
+        return RunBinding.BlockedBy(delivery: del, state: j["blocked_by"]["state"].str ?? "uncertain")
+    }
 }
 
 /// One agent on a docket (`agents` on a docket): a docket can have several,
@@ -179,6 +264,10 @@ struct DocketAgent: Hashable, Identifiable {
     /// Still on the docket.
     var on: Bool { j["on"].exists ? j["on"].bool : leftAt == nil && left == nil }
     var live: Live? { j["live"].object == nil ? nil : Live(j: j["live"]) }
+    /// Fleet v2 remote live projection on this agent, when it runs on a remote worker.
+    var remoteLive: Live? { Live.fromRemoteLive(j["remote_live"]) }
+    /// Local `live` when present, else Fleet v2 `remoteLive`.
+    var effectiveLive: Live? { live ?? remoteLive }
     /// Its message address, for `wh send`.
     var addr: String? { j["addr"].text }
     /// Where it runs, for people: "Rex", "Herdr".
@@ -267,6 +356,12 @@ struct Docket: Hashable, Identifiable {
     var head: String { j["head"].str ?? "" }
     var shortHead: String { j["short_head"].str ?? "" }
     var live: Live? { j["live"].object == nil ? nil : Live(j: j["live"]) }
+    /// Lead active Fleet v2 remote binding on this docket from `/api/state`.
+    var remoteLive: Live? { Live.fromRemoteLive(j["remote_live"]) }
+    /// Active Fleet v2 remote bindings on this docket from `/api/state`.
+    var remoteAgents: [Live] { j["remote_agents"].array.compactMap(Live.fromRemoteLive) }
+    /// Unified live state: local `live` first, else Fleet v2 `remoteLive`.
+    var effectiveLive: Live? { live ?? remoteLive }
     var intent: Intent? { j["intent"].object == nil ? nil : Intent(j: j["intent"]) }
     var intentVersions: Int { j["intent_versions"].int ?? 0 }
     var linear: LinearRef? { j["linear"].object == nil ? nil : LinearRef(j: j["linear"]) }
@@ -303,7 +398,7 @@ struct Docket: Hashable, Identifiable {
     var members: [String] { j["members"].strings }
     /// Closed on your word, with nothing witnessed or checkable: why.
     var closedOn: String? { j["closed_on"].text }
-    var talks: Bool { proto == "agent" && (agent != nil || !agents.isEmpty) }
+    var talks: Bool { proto == "agent" && (agent != nil || !agents.isEmpty || remoteLive != nil || !remoteAgents.isEmpty) }
 
     // ---- its agents ----
 
@@ -773,6 +868,10 @@ struct HubState: Hashable {
     /// Plain-text reason actions are disabled on a stale pane, from `runtimes[].error`.
     func staleReason(for live: Live?) -> String? {
         guard let live, live.stale else { return nil }
+        if live.unreachable || (live.away && live.worker != nil) {
+            let w = live.worker ?? "the worker"
+            return "Not heard from \(w): actions come back once it reconnects"
+        }
         if live.away { return "\(Fleet.waitingOn(live.host)): answer it once it's back" }
         let title = live.runtime
         let err = runtimes.first { $0.name == live.runtimeName }?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -782,6 +881,10 @@ struct HubState: Hashable {
     /// One-line muted reason inside a stale ask callout.
     func staleAnswerReason(for live: Live?) -> String? {
         guard let live, live.stale else { return nil }
+        if live.unreachable || (live.away && live.worker != nil) {
+            let w = live.worker ?? "the worker"
+            return "Not heard from \(w): you can answer once it reconnects."
+        }
         if live.away { return "\(Fleet.waitingOn(live.host)): you can answer once it's back." }
         let title = live.runtime
         let err = runtimes.first { $0.name == live.runtimeName }?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1141,6 +1244,7 @@ struct Verdict: Hashable, Identifiable {
 struct Concern: Hashable, Identifiable {
     let j: JSON
     var id: String {
+        if kind == "prompt" { return "at:prompt:\(binding ?? run ?? docket ?? title)" }
         if let run, !run.isEmpty { return "at:run:\(run):\(kind)" }
         if let worker, !worker.isEmpty { return "at:worker:\(worker):\(kind)" }
         if let effect, !effect.isEmpty { return "at:effect:\(effect):\(kind)" }
@@ -1151,16 +1255,59 @@ struct Concern: Hashable, Identifiable {
     }
     var docket: String? { j["docket"].text }
     var title: String { j["title"].str ?? "" }
-    /// build, review, failing, held, long, quiet, word, quarantined, worker, fleet, effect, lineage.
+    /// build, review, failing, held, long, quiet, word, quarantined, worker, fleet, effect, lineage, prompt.
     var kind: String { j["kind"].str ?? "" }
     var text: String { j["text"].str ?? "" }
     var at: String? { j["at"].text }
-    /// Quarantined run ID (`kind == "quarantined"`).
+    /// Quarantined run ID (`kind == "quarantined"`) or prompt run ID (`kind == "prompt"`).
     var run: String? { j["run"].text }
-    /// Quarantined run alias (`D-12/r1`), when provided by the hub.
+    /// Run alias (`D-12/r1`), when provided by the hub.
     var alias: String? { j["alias"].text }
-    /// Quarantined worker ID (`kind == "worker"`).
+    /// Worker ID (`kind == "worker"`) or worker label (`kind == "prompt"`).
     var worker: String? { j["worker"].text }
+    /// Remote binding ID & generation (`kind == "prompt"`).
+    var binding: String? { j["binding"].text }
+    var generation: Int? { j["generation"].int }
+    /// Remote prompt payload (`kind == "prompt"`).
+    var prompt: RunLive.Prompt? {
+        guard j["prompt"].object != nil else { return nil }
+        return RunLive.Prompt(
+            record: j["prompt"]["record"].text,
+            updatedAt: j["prompt"]["updated_at"].text,
+            kind: j["prompt"]["kind"].text,
+            words: j["prompt"]["words"].text,
+            digest: j["prompt"]["digest"].text
+        )
+    }
+    /// Answerable `RemotePromptAsk` when this is a `kind == "prompt"` item with complete fields and non-empty actions.
+    var promptAsk: RemotePromptAsk? {
+        guard kind == "prompt" else { return nil }
+        if case let .array(arr) = j["actions"], arr.isEmpty { return nil }
+        guard let docket, !docket.isEmpty,
+              let run, !run.isEmpty,
+              let binding, !binding.isEmpty,
+              let generation,
+              let p = prompt,
+              let digest = p.digest, !digest.isEmpty,
+              let updatedAt = p.updatedAt, !updatedAt.isEmpty
+        else { return nil }
+        return RemotePromptAsk(
+            docket: docket,
+            run: run,
+            alias: alias ?? docket,
+            binding: binding,
+            generation: generation,
+            worker: worker ?? "another Mac",
+            prompt: RunLive.Prompt(
+                record: p.record ?? "",
+                updatedAt: updatedAt,
+                kind: p.kind ?? "permission",
+                words: p.words,
+                digest: digest
+            ),
+            at: at ?? updatedAt
+        )
+    }
     /// Fleet health check name (`kind == "fleet"`): `workers_reporting`, `duplicate_rex`, `rotation`, `stopped_streams`.
     var check: String? { j["check"].text }
     /// Fleet item subject (`worker:<id>`, etc.).
@@ -1242,6 +1389,7 @@ struct Concern: Hashable, Identifiable {
         case "memory-conflict": "arrow.triangle.branch"
         case "quarantined": "exclamationmark.triangle"
         case "worker", "fleet": "server.rack"
+        case "prompt": "hand.raised"
         default: "exclamationmark.circle"
         }
     }
@@ -1258,6 +1406,7 @@ struct Concern: Hashable, Identifiable {
         case "quarantined": "Quarantined run"
         case "worker": "Quarantined worker"
         case "fleet": "Fleet"
+        case "prompt": "Permission prompt"
         default: kind.capitalized
         }
     }

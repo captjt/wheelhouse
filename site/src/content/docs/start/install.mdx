@@ -53,10 +53,11 @@ Optional:
 
    `just setup` builds the hub (`wh`, in `~/.cargo/bin`, with the web app built
    in) and runs it at login (`wh up`; its log is `wh logs`). It installs Claude
-   Code's and Antigravity's hooks and Pi's extension, which add your prompts and
-   each turn's last message to the docket, name dockets from your prompts, and
-   open a new docket on `/clear` (or Pi's `/new`). It installs the `wheelhouse`
-   skill for agents, and puts Wheelhouse.app in `~/Applications`.
+   Code's, Codex's and Antigravity's hooks and Pi's extension, which add your
+   prompts, each turn's last message, and subagents to the docket, name dockets
+   from your prompts, and open a new docket on `/clear` (or Pi's `/new`). It
+   installs the `wheelhouse` skill for agents, and puts Wheelhouse.app in
+   `~/Applications`.
 
 2. Open Wheelhouse.app and allow its notifications. Both apps open on the
    **Inbox** by default, and every agent pane in Rex is already a docket. Without the Mac app, open
@@ -71,9 +72,10 @@ Optional:
    - `~/.gemini/config/GEMINI.md`, for Antigravity
    - `~/.pi/agent/AGENTS.md`, for Pi
 
-4. Memory. Claude Code sessions get it from the start, found by keywords. To
-   find memories by meaning too, fetch the embedding model (about 135 MB) from
-   **Settings → Memory** or with:
+4. Memory. Claude Code and Codex sessions get it from the start, found by
+   keywords (both locally and on enrolled Fleet v2 workers). To find memories by
+   meaning too, fetch the embedding model (about 135 MB) from **Settings →
+   Memory** or with:
 
    ```sh
    wh memory model
@@ -111,7 +113,11 @@ Optional:
    - store a read-only Linear API key in the Keychain (`wh setup-linear`), so
      dockets can link issues and Build can start from them;
    - check, install, or remove agent hooks (`wh hooks`) and the Wheelhouse
-     skill (`wh skill`).
+     skill (`wh skill`);
+   - on a laptop in a fleet, point Wheelhouse.app at a remote Studio control
+     plane (`Remote · <host>`) or enroll this Mac as a worker (including
+     running the thin `wh worker serve` daemon with no local database or web
+     UI). See [Add a Mac as a worker](/fleet/workers/).
 
    See [Web and phone](/apps/web-phone/) and [Settings](/reference/settings/#setup).
 
@@ -120,9 +126,10 @@ Optional:
 ## Check it
 
 `wh doctor` says what's set up, what isn't, and what to do about each: the hub
-and whether it starts at login, each runtime, the agents' hooks, `gh`, LuaJIT
-and Tailscale, Review and Build and each repo's checks, Linear, the Mac app and
-tab completion.
+and whether it starts at login, each runtime, the agents' hooks (Claude Code,
+Codex, Antigravity, Pi), `gh`, LuaJIT and Tailscale, Review and Build and each
+repo's checks, Linear, fleet checks (sandbox providers, worker config, owner
+auth tokens, and control-plane repo mirrors), the Mac app, and tab completion.
 
 ```sh
 wh doctor     # what's set up, and what to do about the rest
@@ -144,9 +151,11 @@ just setup
 
 ## Review and Build
 
-Add your repos and checkouts in **Settings → Repos** (in either app, or with
-`wh settings`). Review is off until you turn it on; Build is on as soon as a
-repo is configured:
+Add your repos in **Settings → Repos** (in either app, or with `wh settings`).
+On a single Mac, set each repo's local checkout path; on a Fleet v2 control
+plane, `checkout` is optional and falls back to an isolated bare Git mirror under
+`~/.local/state/wheelhouse/mirrors/<owner>/<name>.git`. Review is off until
+you turn it on; Build is on as soon as a repo is configured:
 
 - **Review:** add your repos in **Settings → Repos**, then turn Review on in
   **Settings → Standing orders** (or run `wh review on` and `wh review resume`).

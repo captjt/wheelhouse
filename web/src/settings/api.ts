@@ -62,8 +62,7 @@ export const SUPPORTED_SCHEMA_KINDS: ReadonlySet<string> = new Set([
   "secret",
   "lua_file",
   "saved_views",
-  // Fleet v2's object settings: shown read-only
-  // until their editors land; `wh settings` edits them.
+  // Fleet v2 structured execution object editors.
   "accounts",
   "aging",
   "admission",
@@ -601,6 +600,7 @@ export function sectionBrokenReason(
       "orders",
       "gates",
       "runtimes",
+      "execution",
       "agents",
       "repos",
       "build",
@@ -610,6 +610,7 @@ export function sectionBrokenReason(
       "costs",
       "setup",
       "lua",
+      "hub",
     ].includes(sectionId)
       ? "Fix settings.json first"
       : null;
@@ -902,4 +903,217 @@ export function unsubscribePush(opts: {
   subscriptions: PushSubInfo[];
 }> {
   return post("/api/setup/push/unsubscribe", opts);
+}
+
+// ---- Fleet v2 execution object editors (`accounts`, `aging`, `admission`) ----
+
+export const EXEC_AGENT_APPS = [
+  { key: "claude-code", label: "Claude Code" },
+  { key: "codex", label: "Codex" },
+  { key: "agy", label: "Antigravity" },
+  { key: "pi", label: "Pi" },
+] as const;
+
+export type ExecAgentApp = (typeof EXEC_AGENT_APPS)[number]["key"];
+const EXEC_APP_SET: ReadonlySet<string> = new Set(EXEC_AGENT_APPS.map((a) => a.key));
+
+export type AccountRow = {
+  name: string;
+  apps: ExecAgentApp[];
+  workers: string[];
+  max: number;
+};
+
+export type AccountDraft = {
+  name: string;
+  apps: ExecAgentApp[];
+  workersText: string;
+  maxText: string;
+};
+
+/** Account slug rule matching Rust `registry::name_ok`: `^[a-z0-9][a-z0-9-]{0,31}$`. */
+export const accountNameOk = (name: string): boolean => /^[a-z0-9][a-z0-9-]{0,31}$/.test(name.trim());
+
+/** Parse `execution.accounts` value from schema into normalized `AccountRow[]`. */
+export function parseAccountRows(v: unknown): AccountRow[] {
+  if (!Array.isArray(v)) return [];
+  const out: AccountRow[] = [];
+  for (const item of v) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const o = item as Record<string, unknown>;
+    const name = typeof o.name === "string" ? o.name : "";
+    const apps = Array.isArray(o.apps)
+      ? o.apps.filter((a): a is ExecAgentApp => typeof a === "string" && EXEC_APP_SET.has(a))
+      : [];
+    const workers = Array.isArray(o.workers)
+      ? o.workers.filter((w): w is string => typeof w === "string" && w.trim().length > 0)
+      : [];
+    const max = typeof o.max === "number" && Number.isInteger(o.max) && o.max >= 1 ? o.max : 1;
+    if (name) out.push({ name, apps, workers, max });
+  }
+  return out;
+}
+
+export function accountDraftFrom(row?: AccountRow): AccountDraft {
+  if (!row) {
+    return { name: "", apps: ["claude-code"], workersText: "*", maxText: "4" };
+  }
+  return {
+    name: row.name,
+    apps: [...row.apps],
+    workersText: row.workers.join(", "),
+    maxText: String(row.max),
+  };
+}
+
+export function validateAccountDraft(
+  d: AccountDraft,
+  existingNames: readonly string[],
+  editingName?: string,
+): { value: AccountRow } | { error: string } {
+  const name = d.name.trim();
+  if (!accountNameOk(name)) {
+    return { error: "Account name must be 1–32 lowercase letters, digits, or dashes." };
+  }
+  if (name !== editingName && existingNames.includes(name)) {
+    return { error: `An account named "${name}" already exists.` };
+  }
+  const apps = d.apps.filter((a): a is ExecAgentApp => EXEC_APP_SET.has(a));
+  if (apps.length === 0) {
+    return { error: "Pick at least one agent app for this account." };
+  }
+  const workers: string[] = [];
+  for (const raw of d.workersText.split(/[\s,]+/)) {
+    const t = raw.trim();
+    if (t && !workers.includes(t)) workers.push(t);
+  }
+  if (workers.length === 0) {
+    return { error: "Enter * for all workers, or one or more worker labels." };
+  }
+  const maxStr = d.maxText.trim();
+  const max = Number(maxStr);
+  if (!maxStr || !Number.isInteger(max) || max < 1) {
+    return { error: "Max concurrent agents must be a whole number of at least 1." };
+  }
+  return { value: { name, apps: [...new Set(apps)], workers, max } };
+}
+
+/** Parse a duration string (`90s`, `10m`, `2h`, `7d`) or whole seconds, matching Rust `duration_secs`. */
+export function parseDurationText(raw: string | number): number | null {
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw > 0 ? raw : null;
+  }
+  const s = raw.trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  const m = /^(\d+)([smhd])$/.exec(s);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isSafeInteger(n) || n <= 0) return null;
+  const per = m[2] === "s" ? 1 : m[2] === "m" ? 60 : m[2] === "h" ? 3600 : 86_400;
+  return n * per;
+}
+
+/** Format a seconds count cleanly back to a compact duration token (`10m`, `2h`, `90s`). */
+export function formatDurationToken(v: unknown, fallback: string): string {
+  if (typeof v === "string" && v.trim()) return v.trim();
+  if (typeof v === "number" && Number.isInteger(v) && v > 0) {
+    if (v % 86_400 === 0) return `${v / 86_400}d`;
+    if (v % 3600 === 0) return `${v / 3600}h`;
+    if (v % 60 === 0) return `${v / 60}m`;
+    return `${v}s`;
+  }
+  return fallback;
+}
+
+export type AgingDraft = {
+  normal: string;
+  background: string;
+};
+
+export function agingDraftFrom(v: unknown, def?: unknown): AgingDraft {
+  const o = v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+  const d = def && typeof def === "object" && !Array.isArray(def) ? (def as Record<string, unknown>) : {};
+  return {
+    normal: formatDurationToken(o.normal, formatDurationToken(d.normal, "10m")),
+    background: formatDurationToken(o.background, formatDurationToken(d.background, "30m")),
+  };
+}
+
+export function validateAgingDraft(
+  d: AgingDraft,
+): { value: { normal: string; background: string } } | { error: string } {
+  const normRaw = d.normal.trim();
+  const bgRaw = d.background.trim();
+  const normSecs = parseDurationText(normRaw);
+  if (!normSecs) {
+    return { error: `Normal aging "${normRaw}" must be a positive duration such as 10m or 2h.` };
+  }
+  const bgSecs = parseDurationText(bgRaw);
+  if (!bgSecs) {
+    return { error: `Background aging "${bgRaw}" must be a positive duration such as 30m or 2h.` };
+  }
+  const toVal = (raw: string) => (/^\d+$/.test(raw) ? `${raw}s` : raw);
+  return { value: { normal: toVal(normRaw), background: toVal(bgRaw) } };
+}
+
+export const ADMISSION_FIELDS = [
+  { key: "submit_per_s", label: "Submits / sec" },
+  { key: "submit_burst", label: "Submit burst" },
+  { key: "queued_max", label: "Max queued (total)" },
+  { key: "queued_per_project", label: "Max queued / project" },
+] as const;
+
+export type AdmissionKey = (typeof ADMISSION_FIELDS)[number]["key"];
+export type AdmissionDraft = Record<AdmissionKey, string>;
+export type AdmissionValue = Record<AdmissionKey, number>;
+
+export function admissionDraftFrom(v: unknown, def?: unknown): AdmissionDraft {
+  const o = v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+  const d = def && typeof def === "object" && !Array.isArray(def) ? (def as Record<string, unknown>) : {};
+  const pick = (k: AdmissionKey) => {
+    const val = o[k] ?? d[k] ?? 0;
+    return typeof val === "number" && Number.isFinite(val) ? String(val) : "0";
+  };
+  return {
+    submit_per_s: pick("submit_per_s"),
+    submit_burst: pick("submit_burst"),
+    queued_max: pick("queued_max"),
+    queued_per_project: pick("queued_per_project"),
+  };
+}
+
+export function validateAdmissionDraft(
+  d: AdmissionDraft,
+): { value: AdmissionValue } | { error: string } {
+  const out = {} as AdmissionValue;
+  for (const f of ADMISSION_FIELDS) {
+    const raw = d[f.key].trim();
+    if (!raw || !/^\d+$/.test(raw)) {
+      return { error: `${f.label} must be a whole number (0 turns the limit off).` };
+    }
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n < 0) {
+      return { error: `${f.label} must be a whole number (0 turns the limit off).` };
+    }
+    out[f.key] = n;
+  }
+  return { value: out };
+}
+
+/** Separate Hub section entries into editable settings (`Store::Settings`) and read-only env settings. */
+export function splitHubEntries(entries: readonly SchemaEntry[]): {
+  editable: SchemaEntry[];
+  readOnly: SchemaEntry[];
+} {
+  const editable: SchemaEntry[] = [];
+  const readOnly: SchemaEntry[] = [];
+  for (const e of entries) {
+    if (e.access === "edit") editable.push(e);
+    else readOnly.push(e);
+  }
+  return { editable, readOnly };
 }

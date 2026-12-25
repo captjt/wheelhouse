@@ -17,7 +17,8 @@ use super::Worker;
 use crate::execution::ids::{ControlId, EnrollmentGen};
 use crate::execution::journal::ReservationState;
 use crate::execution::wire::{
-    CapacityNow, Cursors, ExchangeRequest, ExchangeResponse, Header, Inventory, PROTOCOL_MAJOR, PaneSeen, Principal, PromptSeen, Register, RuntimeInventory, Verdict, Welcome,
+    CapacityNow, Cursors, ExchangeRequest, ExchangeResponse, Header, Inventory, PROTOCOL_MAJOR, PaneSeen, Principal, PromptSeen, Register, RuntimeInventory, UnmanagedPane,
+    Verdict, Welcome,
 };
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -150,9 +151,49 @@ pub(super) fn pane_prompt(records: &[crate::mirror::Record]) -> Option<PromptSee
     Some(PromptSeen { record: r.id.clone(), updated_at, kind: "permission".into(), words, digest })
 }
 
+/// Extract the canonical agent app name (`claude-code`, `codex`, `agy`, `pi`)
+/// from a local Rex pane's status records or foreground process name.
+pub(super) fn pane_app(p: &super::observe::PaneView) -> Option<String> {
+    let from_rec = p.records.iter().filter(|r| !r.is_wrapper()).find_map(|r| r.effective_app.as_deref().or(r.app.as_deref())).map(|a| crate::mirror::canonical_app(a).to_string());
+    from_rec.or_else(|| match p.process.as_deref() {
+        Some("claude") => Some("claude-code".into()),
+        Some("codex") => Some("codex".into()),
+        Some("agy") => Some("agy".into()),
+        Some("pi") => Some("pi".into()),
+        _ => None,
+    })
+}
+
 impl Worker {
-    /// A full inventory: the local Rex's managed panes and its
-    /// coverage, the reservations and launches that haven't ended.
+    /// Collect hand-opened local Rex agent panes eligible for `unmanaged.v1`
+    /// reporting to `control`.
+    pub(super) fn unmanaged_panes_for(&self, control: ControlId, panes: &[super::observe::PaneView]) -> Result<Vec<UnmanagedPane>> {
+        if !self.is_remote(control) || !self.effective_report_unmanaged() || !self.control_supports(control, crate::execution::wire::UNMANAGED_FEATURE) {
+            return Ok(Vec::new());
+        }
+        let managed: std::collections::BTreeSet<String> = self.read(|t| Ok(super::open_launches(t)?.into_iter().filter_map(|l| l.block().map(str::to_string)).collect()))?;
+        let mut out: Vec<UnmanagedPane> = panes
+            .iter()
+            .filter(|p| p.is_agent() && !managed.contains(&p.block) && !self.partition.contains(&p.block))
+            .map(|p| UnmanagedPane {
+                block: p.block.clone(),
+                session: p.session.clone(),
+                session_label: p.session_label.clone(),
+                label: p.label.clone(),
+                app: pane_app(p),
+                cwd: p.cwd.clone(),
+                state: pane_state(&p.records),
+                prompt: pane_prompt(&p.records),
+                session_id: None,
+            })
+            .collect();
+        out.sort_by(|a, b| a.block.cmp(&b.block));
+        Ok(out)
+    }
+
+    /// A full inventory: the local Rex's managed and adopted panes and its
+    /// coverage, unmanaged agent panes (`unmanaged.v1`), and open reservations
+    /// and launches.
     pub fn inventory(&self, control: ControlId) -> Result<Inventory> {
         let (reservations, launches) = self.read(|t| {
             let r: Vec<_> = t
@@ -183,11 +224,33 @@ impl Worker {
                 });
             }
         }
+        // Adopted hand-opened panes held for `control` (`unmanaged.v1`).
+        for a in self.adopted_for(control) {
+            if seen.iter().any(|p| p.block == a.block) {
+                continue;
+            }
+            if let Some(p) = panes.iter().find(|p| p.block == a.block) {
+                let state = pane_state(&p.records);
+                let prompt = pane_prompt(&p.records);
+                seen.push(PaneSeen {
+                    block: p.block.clone(),
+                    session: p.session.clone(),
+                    label: p.label.clone(),
+                    binding: Some((a.binding, a.generation)),
+                    correlation: None,
+                    state,
+                    input: None,
+                    prompt,
+                });
+            }
+        }
         // Capacity is this Mac's, across every control plane: the
         // other link's attempts are charged here too, never "unmanaged".
         let unmanaged = self.unmanaged_agents(&panes)?;
+        let unmanaged_panes = self.unmanaged_panes_for(control, &panes)?;
         let held = self.read(|t| t.slots_held())?;
-        let free = u64::from(self.settings.slots).saturating_sub(held + u64::from(unmanaged));
+        let slots = self.effective_slots();
+        let free = u64::from(slots).saturating_sub(held + u64::from(unmanaged));
         let ids = self.rex.ids();
         let coverage = match self.observe.coverage() {
             crate::mirror::Coverage::Complete => crate::execution::wire::Coverage::Complete,
@@ -197,7 +260,7 @@ impl Worker {
         Ok(Inventory {
             revision: 1,
             base: None,
-            runtimes: vec![RuntimeInventory { instance: ids.instance, boot: ids.boot, coverage, panes: seen, unmanaged }],
+            runtimes: vec![RuntimeInventory { instance: ids.instance, boot: ids.boot, coverage, panes: seen, unmanaged, unmanaged_panes }],
             reservations,
             launches: launches.iter().map(|l| l.view()).collect(),
             capacity: CapacityNow {
@@ -211,10 +274,11 @@ impl Worker {
         })
     }
 
-    /// Its slots as it reports them (`Limits.slots`): `execution.slots`,
-    /// where `u32::MAX` (and a 0 that reached it) is no limit.
+    /// Its slots as it reports them (`Limits.slots`): effective worker slots
+    /// (`worker.json` / `settings.json` / control plane, clamped by local `slots_ceiling`),
+    /// where `u32::MAX` (and 0) is no limit.
     pub fn slots(&self) -> u32 {
-        if self.settings.slots == 0 { u32::MAX } else { self.settings.slots }
+        self.effective_slots()
     }
 
     /// Agents in this Mac's Rex that no launch of any control plane holds:
@@ -225,26 +289,54 @@ impl Worker {
     }
 
     /// What this worker can do: its Rex, the exec-gated activation,
-    /// registered folders, and (M3) isolated Git workspaces
-    /// from the clones Build and Review configure here; its slots and the
-    /// free disk of the volume holding `WH_STATE`.
+    /// registered folders, isolated Git workspaces from configured clones and
+    /// decoupled worker checkouts, real probed agents/hooks/tools, its effective
+    /// slots, and the free disk of the volume holding `WH_STATE`.
     pub fn capabilities(&self) -> crate::execution::worker::Capabilities {
-        use crate::execution::spec::{AgentApp, IsolationMode};
-        use crate::execution::worker::{AgentCap, Capabilities, Limits, ProtocolRange, WorkspaceCaps};
-        let agent = |app| AgentCap { app, version: None, hooks: true, models: vec![] };
+        use crate::execution::spec::IsolationMode;
+        use crate::execution::worker::{Capabilities, Limits, ProtocolRange, WorkspaceCaps};
+        let (mut agents, tools) = if self.settings.probe {
+            let p = super::probe::probe_cached(&self.effective_path_sync());
+            (p.agents, p.tools)
+        } else {
+            (super::probe::default_agents(), Default::default())
+        };
+        if std::env::var_os("WH_REX").is_some_and(|v| !v.is_empty()) {
+            use crate::execution::spec::AgentApp;
+            for app in [AgentApp::ClaudeCode, AgentApp::Codex, AgentApp::Agy, AgentApp::Pi] {
+                if !agents.iter().any(|a| a.app == app) {
+                    agents.push(crate::execution::worker::AgentCap { app, version: None, hooks: true, models: vec![] });
+                }
+            }
+        }
         Capabilities {
             protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: crate::execution::wire::PROTOCOL_MINOR },
-            features: ["activation.exec_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", super::checks::FEATURE, "lineages.v1", "finish.v1", "subagents.v1"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+            features: [
+                "activation.exec_gate",
+                "inputs.v1",
+                "results.v1",
+                "checkpoints.v1",
+                "refresh.v1",
+                super::checks::FEATURE,
+                "lineages.v1",
+                "finish.v1",
+                "subagents.v1",
+                crate::execution::wire::TELEMETRY_FEATURE,
+                crate::execution::wire::INTERACTIVE_FEATURE,
+                crate::execution::wire::CONFIG_FEATURE,
+                crate::execution::wire::UNMANAGED_FEATURE,
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
             os: if std::env::consts::OS == "macos" { "macos".into() } else { std::env::consts::OS.into() },
             arch: std::env::consts::ARCH.into(),
             runtimes: vec![self.rex.capability()],
-            agents: vec![agent(AgentApp::ClaudeCode), agent(AgentApp::Codex), agent(AgentApp::Agy), agent(AgentApp::Pi)],
-            tools: Default::default(),
+            agents,
+            tools,
             workspace: {
-                let repos = self.settings.repos.map(|list| list()).unwrap_or_default();
+                let mut repos = self.settings.repos.map(|list| list()).unwrap_or_default();
+                repos.extend(self.effective_config_repos());
                 let clones = !repos.is_empty();
                 WorkspaceCaps { folder: true, modes: [IsolationMode::Isolated, IsolationMode::Blind, IsolationMode::Writable].into(), local_clone: clones, bundles: true, repos }
             },
@@ -267,6 +359,7 @@ impl Worker {
             pools: vec![],
             inventory: self.inventory(control)?,
             cursors: Cursors { commands_acked: acked, written },
+            config_report: Some(self.config_report(control)),
         })
     }
 
@@ -280,6 +373,9 @@ impl Worker {
     /// `Inspect` reconciles it; `Continue` goes on.
     async fn welcome(&self, control: ControlId, w: &Welcome) -> Result<()> {
         self.mem(|m| m.features.insert(control, w.features.clone()));
+        if let Some(cfg) = &w.config {
+            self.apply_remote_config(control, cfg.clone());
+        }
         self.journal(|j| j.ack(control, &w.acks))?;
         self.results.on_acks(control, &w.acks);
         for v in &w.resume {
@@ -359,16 +455,35 @@ impl Worker {
         // Reconciliation, then offers. No Register, so no offers,
         // until the boot's pass has run.
         self.until_booted().await;
+        if self.settings.probe {
+            let _ = self.path_env().await;
+        }
         refresh_disk(crate::paths::state_dir()).await;
-        let welcome = link.register(self.register_message(link.as_ref())?).await?;
+        let reg = self.register_message(link.as_ref())?;
+        let reg_caps_json = reg.capabilities.as_ref().and_then(|c| serde_json::to_string(c).ok());
+        let reg_report_json = reg.config_report.as_ref().and_then(|r| serde_json::to_string(r).ok());
+        let welcome = link.register(reg).await?;
         self.welcome(control, &welcome).await?;
         let header: Header = welcome.header.clone();
-        let mut out = Outgoing::default();
+        let config_v1 = welcome.features.contains(crate::execution::wire::CONFIG_FEATURE);
+        let mut out = Outgoing { last_caps_json: reg_caps_json, last_report_json: reg_report_json, ..Outgoing::default() };
         loop {
             // A new event supersedes a waiting exchange. Listened for
             // before the journal is read, so an event another task journals
             // in between wakes it, rather than waiting out the exchange.
             let (notified, events) = self.unacked_and_listening(control)?;
+            let rpc_replies = self.take_rpc_replies(control);
+            let (config_report, capabilities) = if config_v1 {
+                let rep = self.config_report(control);
+                let rep_json = serde_json::to_string(&rep).ok();
+                let send_rep = (rep_json != out.last_report_json).then_some(rep);
+                let caps = self.capabilities();
+                let caps_json = serde_json::to_string(&caps).ok();
+                let send_caps = (caps_json != out.last_caps_json).then_some(caps);
+                (send_rep.map(|r| (r, rep_json)), send_caps.map(|c| (c, caps_json)))
+            } else {
+                (None, None)
+            };
             // A minor-1 event isn't journaled unless `control_supports`
             // holds, but one already journaled before a control-plane rollback
             // is sent as-is (never held, so no stream blocks); log once per stream.
@@ -376,10 +491,21 @@ impl Worker {
             let ack_commands = self.journal(|j| j.commands_acked(control))?;
             let (events, inventory, wait_ms) =
                 if link.remote() { self.outgoing(control, events, &welcome.tuning, &mut out).await? } else { (events, None, welcome.tuning.max_wait_ms) };
-            let idle = events.is_empty() && inventory.is_none();
+            let idle = events.is_empty() && inventory.is_none() && rpc_replies.is_empty() && config_report.is_none() && capabilities.is_none();
             let sent = events.len();
             let first = events.first().map(|e| e.stream.clone());
-            let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory, wait_ms: if idle { wait_ms } else { 0 } };
+            let next_report_json = config_report.as_ref().and_then(|(_, j)| j.clone());
+            let next_caps_json = capabilities.as_ref().and_then(|(_, j)| j.clone());
+            let req = ExchangeRequest {
+                header: header.clone(),
+                ack_commands,
+                events,
+                inventory,
+                wait_ms: if idle { wait_ms } else { 0 },
+                rpc_replies,
+                config_report: config_report.map(|(r, _)| r),
+                capabilities: capabilities.map(|(c, _)| c),
+            };
             let reply = tokio::select! {
                 r = link.exchange(req) => Some(r),
                 _ = notified, if idle => None,
@@ -400,6 +526,15 @@ impl Worker {
                 }
                 r => r?,
             };
+            if let Some(j) = next_report_json {
+                out.last_report_json = Some(j);
+            }
+            if let Some(j) = next_caps_json {
+                out.last_caps_json = Some(j);
+            }
+            if let Some(cfg) = reply.config {
+                self.apply_remote_config(control, cfg);
+            }
             out.limit = None;
             out.snapshot |= reply.snapshot_wanted;
             self.journal(|j| j.ack(control, &reply.acks))?;
@@ -410,6 +545,13 @@ impl Worker {
                 if let Err(e) = self.apply(control, c).await {
                     self.reject(control, c, &e)?;
                 }
+            }
+            for rpc in reply.rpcs {
+                let w = self.clone();
+                tokio::spawn(async move {
+                    let rep = super::rpc::execute(&w, control, rpc).await;
+                    w.push_rpc_reply(control, rep);
+                });
             }
         }
     }
@@ -431,6 +573,10 @@ struct Outgoing {
     /// Streams already logged for sending a minor-1 event to a control plane
     /// without its feature (logged once per stream).
     unsupported_logged: std::collections::BTreeSet<String>,
+    /// Last `Capabilities` JSON reported to this control plane (`config.v1`).
+    last_caps_json: Option<String>,
+    /// Last `WorkerConfigReport` JSON reported to this control plane (`config.v1`).
+    last_report_json: Option<String>,
 }
 
 impl Worker {
@@ -753,7 +899,16 @@ mod caps_tests {
         assert_eq!(st, axum::http::StatusCode::OK);
         let w: Welcome = serde_json::from_slice(&b).unwrap();
         let wire_events = vec![mk_raw(1, r#"{"type":"unknown_minor_event","x":1}"#.into()), mk(2, &drained), mk(3, &rej)];
-        let ex = ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: wire_events, inventory: None, wait_ms: 0 };
+        let ex = ExchangeRequest {
+            header: w.header.clone(),
+            ack_commands: 0,
+            events: wire_events,
+            inventory: None,
+            wait_ms: 0,
+            rpc_replies: vec![],
+            config_report: None,
+            capabilities: None,
+        };
         let (st, _, b) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex).unwrap())).await;
         assert_eq!(st, axum::http::StatusCode::OK);
         let resp: ExchangeResponse = serde_json::from_slice(&b).unwrap();

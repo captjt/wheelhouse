@@ -1770,7 +1770,7 @@ async fn r1_9_retry_handler_updates_mixed_case_repo_slug() {
             role: RoleSpec { kind: RoleKind::Checker, instance: Some("review:Acme/API#61/r1/check".into()), label: Some("checker".into()), round: Some(1) },
             agent: RawAgent { app: "claude".into(), model: None, effort: None },
             prompt: None,
-            workspace: WorkspaceSpec::Git { repo: "Acme/API".into(), base: None, head: GitOid::parse(&h.head1).unwrap(), mode: IsolationMode::Isolated, lineage: None },
+            workspace: WorkspaceSpec::Git { repo: "Acme/API".into(), base: None, head: GitOid::parse(&h.head1).unwrap(), mode: IsolationMode::Isolated, lineage: None }.into(),
             placement: None,
             resources: None,
             priority: None,

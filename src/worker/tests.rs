@@ -282,6 +282,7 @@ impl Harness {
             cwd: self.work.to_string_lossy().into_owned(),
             then_deliver: None,
             token: false,
+            disable_codex_mcp: false,
         };
         self.apply(Command::Activate(Activate {
             attempt: s.a,
@@ -966,7 +967,7 @@ async fn an_activation_unconsumed_past_its_ttl_expires() {
         generation: 1,
         intent_revision: 3,
         ttl_ms: 1,
-        launch: Launch { argv: vec!["/bin/true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false },
+        launch: Launch { argv: vec!["/bin/true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false, disable_codex_mcp: false },
         results: vec![],
         docket: None,
         lineage_generation: None,
@@ -1209,7 +1210,15 @@ async fn a_worker_restart_keeps_a_live_wrapper_and_its_launch() {
     w2.sweep(Pass::Boot).await;
     assert!(w2.read(|t| t.latest_launch(s.binding)).unwrap().unwrap().void.is_none(), "its wrapper is alive: kept");
     // Activated on the new boot, consumed by the poll; polled again: the same Launch.
-    let launch = Launch { argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false };
+    let launch = Launch {
+        argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+        env: BTreeMap::new(),
+        unset: vec![],
+        cwd: "/".into(),
+        then_deliver: None,
+        token: false,
+        disable_codex_mcp: false,
+    };
     let act = Activate {
         attempt: s.a,
         activation: ActivationId(random_id()),
@@ -1260,6 +1269,7 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
                     header,
                     features: Default::default(),
                     grant: None,
+                    config: None,
                     tuning: Tuning { max_wait_ms: 50, ..Tuning::default() },
                     acks: vec![],
                     resume: vec![],
@@ -1277,7 +1287,7 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
                 if !sent_events && pending.is_empty() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                Ok(ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None })
+                Ok(ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None, config: None, rpcs: vec![] })
             })
         }
     }
@@ -1369,6 +1379,7 @@ async fn deliveries_follow_deckhands_rules() {
         text: "Run the tests again".into(),
         wait_ms,
         dismiss_safe_dialogs: true,
+        steer: false,
     };
     let stale = h.w.deliver(h.control, &d(2, 0)).await;
     assert!(matches!(stale, DeliveryDisposition::Stale));
@@ -1722,7 +1733,16 @@ impl super::link::ControlLink for R2Link {
                 boot: r.boot,
             };
             let tuning = crate::execution::wire::Tuning { max_wait_ms: 50, ..Default::default() };
-            Ok(crate::execution::wire::Welcome { header, features: Default::default(), grant: None, tuning, acks: vec![], resume: self.resume.clone(), signature: None })
+            Ok(crate::execution::wire::Welcome {
+                header,
+                features: Default::default(),
+                grant: None,
+                config: None,
+                tuning,
+                acks: vec![],
+                resume: self.resume.clone(),
+                signature: None,
+            })
         })
     }
     fn exchange(&self, r: crate::execution::wire::ExchangeRequest) -> super::link::BoxFut<'_, anyhow::Result<crate::execution::wire::ExchangeResponse>> {
@@ -1735,7 +1755,7 @@ impl super::link::ControlLink for R2Link {
             if idle {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Ok(crate::execution::wire::ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None })
+            Ok(crate::execution::wire::ExchangeResponse { header, acks, commands: pending, need: vec![], snapshot_wanted: false, grant: None, config: None, rpcs: vec![] })
         })
     }
 }
@@ -1875,6 +1895,7 @@ async fn r2_c3_an_exec_that_fails_before_admission_ends_the_launch() {
         cwd: "/no/such/folder".into(),
         then_deliver: None,
         token: false,
+        disable_codex_mcp: false,
     };
     h.apply(Command::Activate(Activate {
         attempt: s.a,
@@ -1911,7 +1932,7 @@ fn r2_c4_a_fenced_activation_is_never_consumed() {
         generation: 1,
         intent_revision: 3,
         ttl_ms: 60_000,
-        launch: Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false },
+        launch: Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false, disable_codex_mcp: false },
         results: vec![],
         docket: None,
         lineage_generation: None,
@@ -2014,7 +2035,7 @@ async fn r2_c6_the_launch_goes_only_to_its_own_panes_wrapper() {
         generation: 1,
         intent_revision: 3,
         ttl_ms: 60_000,
-        launch: Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false },
+        launch: Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/".into(), then_deliver: None, token: false, disable_codex_mcp: false },
         results: vec![],
         docket: None,
         lineage_generation: None,
@@ -2769,7 +2790,7 @@ async fn an_isolated_git_run_starts_in_its_own_worktree_and_leaves_nothing() {
     let s = Started { a, binding, correlation };
     h.registered(&s).await;
     let out = root.0.join("agent.out");
-    let launch = Launch { argv: h.agent(&out), env: BTreeMap::new(), unset: vec![], cwd: String::new(), then_deliver: None, token: false };
+    let launch = Launch { argv: h.agent(&out), env: BTreeMap::new(), unset: vec![], cwd: String::new(), then_deliver: None, token: false, disable_codex_mcp: false };
     h.apply(Command::Activate(Activate {
         attempt: a,
         activation: ActivationId(random_id()),

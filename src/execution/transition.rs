@@ -913,6 +913,7 @@ pub enum Beside {
     Refreshed,
     Subagents,
     ChecksReported,
+    UsageReported,
 }
 
 /// Each such event: the event, its stream, and what handles it.
@@ -985,6 +986,7 @@ pub fn classify(body: &EventBody) -> Classified {
         EventBody::Refreshed { .. } => B(Beside::Refreshed),
         EventBody::Subagents { .. } => B(Beside::Subagents),
         EventBody::ChecksReported { .. } => B(Beside::ChecksReported),
+        EventBody::UsageReported { .. } => B(Beside::UsageReported),
     }
 }
 

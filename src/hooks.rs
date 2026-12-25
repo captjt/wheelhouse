@@ -36,18 +36,26 @@ pub fn run(agent: &str, event: &str) -> Result<()> {
     // `agy -p` or `claude -p` from a tool's shell) inherits the pane's
     // variables, and its session start would take the pane off its docket.
     let mut context = None;
-    // A remote run's pane: its worker makes the hook an
-    // event on the run's attempt, in order, for the run's control plane.
+    // A remote run's pane: its worker makes the hook an event on the run's
+    // attempt, in order, for the run's control plane, and synchronously fetches
+    // centralized memory context on SessionStart / UserPromptSubmit.
     if crate::client::run_token().is_some() {
         let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
         let block = crate::runtime::pane_from_env();
-        let body = json!({ "event": event, "agent": agent, "block": block, "payload": payload });
-        match crate::client::agent("POST", "hook", Some(&body), Duration::from_secs(2)) {
-            Ok((200, _)) => {}
+        let mode = std::env::var("WH_MEMORY_MODE").ok();
+        let auto = std::env::var("WH_MEMORY_AUTO").ok().and_then(|s| crate::memory::switch(&s));
+        let mut body = json!({ "event": event, "agent": agent, "block": block, "payload": payload, "memory": mode });
+        if let Some(a) = auto {
+            body["memory_auto"] = json!(a);
+        }
+        let memory_off = mode.as_deref().and_then(crate::memory::Mode::parse) == Some(crate::memory::Mode::Off) || auto == Some(false);
+        let wait = Duration::from_secs(if event == "UserPromptSubmit" && !memory_off { 4 } else { 2 });
+        match crate::client::agent("POST", "hook", Some(&body), wait) {
+            Ok((200, bytes)) => context = context_in(&bytes),
             Ok((code, bytes)) => log(&format!("{event}: the worker answered {code}: {}", crate::client::agent_error(&bytes))),
             Err(e) => log(&format!("{event}: {e:#}")),
         }
-        if let Some(out) = output(agent, event, None) {
+        if let Some(out) = output(agent, event, context.as_deref()) {
             println!("{out}");
         }
         return Ok(());
@@ -668,6 +676,11 @@ mod tests {
         assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SessionStart");
         assert_eq!(out["hookSpecificOutput"]["additionalContext"], text);
         assert!(output("claude-code", "UserPromptSubmit", c).is_some());
+        let codex_out: Value = serde_json::from_str(&output("codex", "SessionStart", c).unwrap()).unwrap();
+        assert_eq!(codex_out["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        assert_eq!(codex_out["hookSpecificOutput"]["additionalContext"], text);
+        assert!(output("codex", "UserPromptSubmit", c).is_some());
+        assert_eq!(output("codex", "Stop", c), None);
         // Stop's output isn't context; no memory, nothing; other agents, nothing.
         assert_eq!(output("claude-code", "Stop", c), None);
         assert_eq!(output("claude-code", "SessionStart", None), None);

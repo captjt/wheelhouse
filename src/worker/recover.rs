@@ -77,6 +77,7 @@ pub struct Facts {
 
 /// What a launch comes to.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Step {
     /// Nothing to do now.
     Keep(Option<Evidence>),
@@ -246,11 +247,15 @@ impl Worker {
     /// and recovery again whenever Rex's `instance_id` changes, read each time
     /// the hub's follower reconnects.
     pub async fn run(&self) {
+        if self.settings.probe {
+            let _ = self.path_env().await;
+        }
         let started = Instant::now();
         let mut was_connected = false;
         let mut booted = false;
         let mut last_check: Option<Instant> = None;
         let mut last_tick = Instant::now();
+        let mut last_telemetry = Instant::now();
         // The instance_id last read, whatever `connected` showed since.
         let mut seen: Option<String> = None;
         loop {
@@ -291,6 +296,10 @@ impl Worker {
                 // A run that ended or stopped keeps no token file.
                 self.prune_run_tokens();
             }
+            if booted && last_telemetry.elapsed() >= super::telemetry::SWEEP_EVERY {
+                last_telemetry = Instant::now();
+                super::telemetry::sweep(self).await;
+            }
             tokio::time::sleep(SAMPLE.min(self.settings.tick)).await;
         }
     }
@@ -310,7 +319,7 @@ impl Worker {
         let now = Instant::now();
         let register_late = l.registered.is_none()
             && matches!(l.create, CreateOutcome::Created { .. })
-            && self.mem(|m| *m.created_at.entry(key).or_insert(now)).elapsed() > self.settings.register_deadline;
+            && self.mem(|m| *m.created_at.entry(key).or_insert(now)).elapsed() > self.effective_register_deadline();
         let (labelled, ambiguous) = match (l.block(), l.label.as_deref()) {
             (None, Some(name)) => {
                 let named: Vec<&PaneView> = panes.iter().filter(|p| format!("{}/{}", p.session_label, p.label) == name).collect();
@@ -373,11 +382,13 @@ impl Worker {
         // remote one let go once its end is acknowledged.
         self.refresh_partition(&launches);
         let launches: Vec<Launch> = launches.into_iter().filter(|l| only.is_none_or(|c| l.control == c)).collect();
+        let (panes, complete) = (self.observe.panes(), self.observe.coverage() == Coverage::Complete);
+        self.prune_gone_adopted(&panes, complete);
+        self.notify_remote_panes(&launches, &panes, only);
         if launches.is_empty() {
             if only.is_none() {
                 let had = self.mem(|m| {
-                    let had = !m.remote_seen.is_empty() || !m.subagents.is_empty();
-                    m.remote_seen.clear();
+                    let had = !m.subagents.is_empty();
                     m.subagents.clear();
                     m.subagents_at.clear();
                     had
@@ -388,8 +399,6 @@ impl Worker {
             }
             return vec![];
         }
-        let (panes, complete) = (self.observe.panes(), self.observe.coverage() == Coverage::Complete);
-        self.notify_remote_panes(&launches, &panes, only);
         self.refresh_remote_subagents(&launches, &panes, only).await;
         let mut out = Vec::new();
         for l in launches {
@@ -399,8 +408,8 @@ impl Worker {
         out
     }
 
-    /// Wake the remote link's exchange when any managed remote pane's status
-    /// or waiting permission prompt changed since the last sweep tick.
+    /// Wake the remote link's exchange when any managed remote pane, adopted
+    /// pane, or unmanaged agent pane (`unmanaged.v1`) appears or changes state/prompt.
     fn notify_remote_panes(&self, launches: &[Launch], panes: &[PaneView], only: Option<ControlId>) {
         use std::collections::HashMap;
         let mut by_control: HashMap<ControlId, Vec<super::RemotePaneSeen>> = HashMap::new();
@@ -415,8 +424,28 @@ impl Worker {
                 by_control.entry(l.control).or_default().push((l.binding, state, prompt));
             }
         }
+        let adopted: Vec<super::AdoptedPane> = self.mem(|m| m.adopted.values().filter(|a| only.is_none_or(|c| a.control == c)).cloned().collect());
+        for a in adopted {
+            if !self.is_remote(a.control) {
+                continue;
+            }
+            if let Some(p) = panes.iter().find(|p| p.block == a.block) {
+                let state = super::link::pane_state(&p.records);
+                let prompt = super::link::pane_prompt(&p.records);
+                by_control.entry(a.control).or_default().push((a.binding, state, prompt));
+            }
+        }
         for v in by_control.values_mut() {
             v.sort_by_key(|(b, _, _)| *b);
+        }
+        let mut unmanaged_by_control: HashMap<ControlId, Vec<crate::execution::wire::UnmanagedPane>> = HashMap::new();
+        let remote_controls: Vec<ControlId> = self.mem(|m| m.features.keys().copied().filter(|c| only.is_none_or(|want| *c == want)).collect());
+        for c in remote_controls {
+            if let Ok(list) = self.unmanaged_panes_for(c, panes)
+                && !list.is_empty()
+            {
+                unmanaged_by_control.insert(c, list);
+            }
         }
         let changed = self.mem(|m| {
             let mut moved = false;
@@ -426,10 +455,21 @@ impl Worker {
                 if m.remote_seen.len() != before {
                     moved = true;
                 }
+                let u_before = m.unmanaged_seen.len();
+                m.unmanaged_seen.retain(|c, _| unmanaged_by_control.contains_key(c));
+                if m.unmanaged_seen.len() != u_before {
+                    moved = true;
+                }
             }
             for (c, now) in by_control {
                 if m.remote_seen.get(&c) != Some(&now) {
                     m.remote_seen.insert(c, now);
+                    moved = true;
+                }
+            }
+            for (c, now) in unmanaged_by_control {
+                if m.unmanaged_seen.get(&c) != Some(&now) {
+                    m.unmanaged_seen.insert(c, now);
                     moved = true;
                 }
             }

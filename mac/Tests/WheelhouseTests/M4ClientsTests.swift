@@ -208,7 +208,7 @@ private func sampleLineageDict(
     let book = RunBook(transport: transport, longPollWaitMs: 0)
     try await book.syncStep()
     let reqs = await transport.requests
-    #expect(reqs[0].path.contains("kinds=run,worker,pool,effect,lineage"))
+    #expect(reqs[0].path.contains("kinds=run,worker,provider,pool,effect,lineage"))
     #expect(book.effect("5f2af97c7f55e80de20289756831369b")?.state == .unknown)
     #expect(book.lineage("build:D-40")?.state == .live)
 
@@ -829,4 +829,200 @@ private func sampleLineageDict(
     #expect(mk(.completed, "other", 0).endWords == "completed, exit 0")
     #expect(mk(.completed, "other", nil).summaryLine == "r1.1 completed")
     #expect(mk(.exited, "result_missing", nil).endWords == "exited: result missing")
+}
+
+@Test func effectPayloadDecodingCoversAllSixVariants() throws {
+    let decoder = JSONDecoder()
+
+    let prJson = #"""
+    {"effect":"eff-pr","kind":"pr_create","docket":"S-141","repo":"acme/api","target":"acme/api#new","state":"proposed","digest":"sha256:abc","payload":{"kind":"pr_create","repo":"acme/api","base":"main","branch":"feat/x","head":"0123456789abcdef0123456789abcdef01234567","title":"Add Fleet v2","body":"sha256:def","draft":true,"body_text":"## Summary\nShips Fleet v2.","body_missing":false,"body_truncated":false}}
+    """#
+    let prResp = try decoder.decode(EffectPayloadResponse.self, from: Data(prJson.utf8))
+    if case let .prCreate(repo, base, branch, _, title, _, draft, bodyText, bodyMissing, bodyTruncated) = prResp.payload {
+        #expect(repo == "acme/api")
+        #expect(base == "main")
+        #expect(branch == "feat/x")
+        #expect(title == "Add Fleet v2")
+        #expect(draft)
+        #expect(bodyText == "## Summary\nShips Fleet v2.")
+        #expect(!bodyMissing && !bodyTruncated)
+    } else {
+        Issue.record("expected .prCreate payload")
+    }
+
+    let pushJson = #"""
+    {"effect":"eff-push","kind":"push","docket":"S-141","repo":"acme/api","target":"acme/api:feat/x","state":"proposed","digest":"sha256:1","payload":{"kind":"push","repo":"acme/api","branch":"feat/x","new":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bundle":"sha256:b","lease":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","rewrite":true}}
+    """#
+    let pushResp = try decoder.decode(EffectPayloadResponse.self, from: Data(pushJson.utf8))
+    if case let .push(_, branch, newSha, _, lease, rewrite) = pushResp.payload {
+        #expect(branch == "feat/x" && newSha.count == 40 && lease?.count == 40 && rewrite)
+    } else {
+        Issue.record("expected .push payload")
+    }
+
+    let reviewJson = #"""
+    {"effect":"eff-rev","kind":"review_post","docket":"S-141","repo":"acme/api","target":"acme/api#42","state":"proposed","digest":"sha256:2","payload":{"kind":"review_post","repo":"acme/api","pr":42,"head":"cccccccccccccccccccccccccccccccccccccccc","marker":"m1","review":{"event":"APPROVE","body":"Looks great!","comments":[{"path":"src/main.rs","line":18,"body":"Nice clean helper."}]}}}
+    """#
+    let revResp = try decoder.decode(EffectPayloadResponse.self, from: Data(reviewJson.utf8))
+    if case let .reviewPost(_, pr, _, _, review) = revResp.payload {
+        #expect(pr == 42)
+        #expect(review.eventLabel.label == "Approve")
+        #expect(review.comments.count == 1 && review.comments[0].path == "src/main.rs")
+    } else {
+        Issue.record("expected .reviewPost payload")
+    }
+
+    let replyJson = #"""
+    {"effect":"eff-rep","kind":"comment_reply","docket":"S-141","repo":"acme/api","target":"acme/api#42","state":"proposed","digest":"sha256:3","payload":{"kind":"comment_reply","repo":"acme/api","pr":42,"reply_to":901,"body":"Fixed in abc123."}}
+    """#
+    let repResp = try decoder.decode(EffectPayloadResponse.self, from: Data(replyJson.utf8))
+    if case let .commentReply(_, pr, replyTo, body) = repResp.payload {
+        #expect(pr == 42 && replyTo == 901 && body == "Fixed in abc123.")
+    } else {
+        Issue.record("expected .commentReply payload")
+    }
+
+    let issueJson = #"""
+    {"effect":"eff-ic","kind":"issue_comment","docket":"S-141","repo":"acme/api","target":"acme/api#7","state":"proposed","digest":"sha256:4","payload":{"kind":"issue_comment","repo":"acme/api","number":7,"body":"Shipped!"}}
+    """#
+    let icResp = try decoder.decode(EffectPayloadResponse.self, from: Data(issueJson.utf8))
+    if case let .issueComment(_, num, body) = icResp.payload {
+        #expect(num == 7 && body == "Shipped!")
+    } else {
+        Issue.record("expected .issueComment payload")
+    }
+
+    let reviewersParentJson = #"""
+    {"effect":"eff-rr","kind":"reviewers_request","docket":"S-141","repo":"acme/api","target":"acme/api","state":"proposed","digest":"sha256:5","payload":{"kind":"reviewers_request","repo":"acme/api","pr":{"from_parent":"eff-pr"},"reviewers":["alice","bob"]}}
+    """#
+    let rrResp = try decoder.decode(EffectPayloadResponse.self, from: Data(reviewersParentJson.utf8))
+    if case let .reviewersRequest(_, pr, reviewers) = rrResp.payload {
+        #expect(pr.displayLabel == "PR opened by parent effect")
+        #expect(reviewers == ["alice", "bob"])
+    } else {
+        Issue.record("expected .reviewersRequest payload")
+    }
+}
+
+@Test @MainActor func providersElsewhereAndPlacementReposRefsRoundTrip() async throws {
+    let transport = M4MockTransport { method, path, body in
+        if method == "GET", path == "/api/v1/providers" {
+            return try jsonResponse(200, [
+                "providers": [[
+                    "provider": "p-yard",
+                    "label": "yard",
+                    "kind": "sandbox_provider",
+                    "state": "active",
+                    "enrollment": 1,
+                    "revision": 3,
+                    "observation": ["quality": "current", "age_ms": 10],
+                    "grant": [
+                        "revision": 1,
+                        "projects": ["acme/*"],
+                        "roles": ["agent", "builder"],
+                        "pools": ["yard:small"],
+                        "labels": ["linux"],
+                        "max_slots": 8,
+                        "trust": "limited",
+                    ],
+                    "pools": [],
+                    "attempts": [],
+                ]],
+            ])
+        }
+        if method == "POST", path == "/api/v1/providers/p-yard/commands" {
+            #expect(body?["expected_revision"] as? UInt64 == 3)
+            #expect(body?["action"] as? String == "drain")
+            return try jsonResponse(200, [
+                "provider": "p-yard",
+                "label": "yard",
+                "kind": "sandbox_provider",
+                "state": "draining",
+                "enrollment": 1,
+                "revision": 4,
+                "observation": ["quality": "current", "age_ms": 10],
+                "grant": [
+                    "revision": 1,
+                    "projects": ["acme/*"],
+                    "roles": ["agent", "builder"],
+                    "pools": ["yard:small"],
+                    "labels": ["linux"],
+                    "max_slots": 8,
+                    "trust": "limited",
+                ],
+                "pools": [],
+                "attempts": [],
+            ])
+        }
+        if method == "GET", path == "/api/v1/runs?status=live&limit=1" {
+            return try jsonResponse(200, [
+                "runs": [],
+                "elsewhere": [[
+                    "control": "ctrl_studio",
+                    "name": "studio",
+                    "run": "6f8a0c2e9911",
+                    "attempt": 2,
+                    "pane": "p1",
+                    "state": "running",
+                    "since": "2026-12-24T10:00:00Z",
+                ]],
+            ])
+        }
+        if method == "GET", path == "/api/v1/placement/repos" {
+            return try jsonResponse(200, [
+                "repos": [[
+                    "repo": "acme/api",
+                    "configured": true,
+                    "mirror": true,
+                    "workers": ["studio"],
+                    "default_branch": "main",
+                ]],
+            ])
+        }
+        if method == "GET", path.hasPrefix("/api/v1/placement/refs?repo=") {
+            return try jsonResponse(200, [
+                "repo": "acme/api",
+                "default_branch": "main",
+                "head": String(repeating: "f", count: 40),
+                "branches": [
+                    ["name": "main", "head": String(repeating: "f", count: 40)],
+                    ["name": "feat/v2", "head": String(repeating: "e", count: 40)],
+                ],
+            ])
+        }
+        return try jsonResponse(404, ["error": ["code": "not_found", "message": "Not found"]])
+    }
+
+    let book = RunBook(transport: transport, longPollWaitMs: 0)
+    await book.refreshProviders()
+    let prov = try #require(book.providers["p-yard"])
+    #expect(prov.label == "yard" && prov.revision == 3)
+
+    // ProviderGrantDraft pool validation & normalization
+    var pDraft = ProviderGrantDraft.from(prov.grant)
+    pDraft.pools = "small, yard:gpu"
+    #expect(pDraft.problem(providerLabel: "yard") == nil)
+    #expect(ProviderGrantDraft.normalizePools(providerLabel: "yard", raw: pDraft.pools) == ["yard:small", "yard:gpu"])
+    pDraft.pools = "other:small"
+    #expect(pDraft.problem(providerLabel: "yard") != nil)
+
+    let cmdRes = await book.sendProviderCommand(provider: prov, action: .drain, reason: "maintenance", commandId: String(repeating: "a", count: 32))
+    if case let .done(updated) = cmdRes {
+        #expect(updated.state == .draining && updated.revision == 4)
+    } else {
+        Issue.record("expected .done for provider drain")
+    }
+
+    let elsewhere = await book.fetchElsewhereRuns()
+    #expect(elsewhere.count == 1)
+    #expect(elsewhere[0].shortId == "6f8a0c2e.2")
+    #expect(elsewhere[0].onLabel == "on studio")
+    #expect(elsewhere[0].paneLabel == "pane p1")
+
+    let repos = await book.fetchPlacementRepos()
+    #expect(repos.map(\.repo) == ["acme/api"])
+    #expect(repos[0].defaultBranch == "main")
+
+    let refs = try #require(await book.fetchPlacementRefs(repo: "acme/api"))
+    #expect(refs.defaultBranch == "main" && refs.branches.map(\.name) == ["main", "feat/v2"])
 }

@@ -21,6 +21,13 @@ pub const DEFAULT_SETTLE: u64 = 120;
 /// the PR's own diff than this goes to the checker alone.
 pub const CHECKER_PUSH_LINES: i64 = 40;
 
+/// A guide resolved either to a local file on the control plane or to inline instructions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuideSource {
+    File(PathBuf),
+    Inline(String),
+}
+
 /// Who follows a push mid-round.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OnPush {
@@ -176,7 +183,10 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
         if slug.split('/').count() != 2 {
             bail!("repos: {slug} isn't owner/name");
         }
-        let checkout = r["checkout"].as_str().ok_or_else(|| anyhow!("repos[\"{slug}\"].checkout is required"))?;
+        let checkout = match r["checkout"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => crate::paths::expand(p),
+            None => crate::control::bundles::mirror_path(&crate::paths::state_dir(), slug).unwrap_or_default(),
+        };
         let post = posting::parse(&r["post"], &format!("repos[\"{slug}\"].post"))?;
         let placement = match r["placement"].as_str() {
             Some(p) if !p.trim().is_empty() => {
@@ -190,7 +200,7 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
             _ => bail!("repos[\"{slug}\"].placement must be a string (auto, pool:<name>, or pin:<label>)"),
         };
         let requires = strings(&r["requires"]);
-        repos.insert(slug.clone(), Repo { checkout: crate::paths::expand(checkout), notes: r["notes"].as_str().unwrap_or("").to_string(), post, placement, requires });
+        repos.insert(slug.clone(), Repo { checkout, notes: r["notes"].as_str().unwrap_or("").to_string(), post, placement, requires });
     }
     if repos.is_empty() {
         bail!("the config lists no repos");
@@ -330,8 +340,8 @@ impl Config {
         }
     }
 
-    /// The guide for `slot`, as instructions for the brief, or `None`.
-    pub fn guide(&self, repo: &str, slot: &str, reviewer: Option<&str>, entry: &Value) -> Result<Option<String>> {
+    /// A guide resolved either to a local file on the control plane or to inline text.
+    pub fn guide_source(&self, repo: &str, slot: &str, reviewer: Option<&str>, entry: &Value) -> Result<Option<GuideSource>> {
         let rv = reviewer.and_then(|n| self.raw["reviewers"].as_array().and_then(|a| a.iter().find(|r| r["name"].as_str().or(r["agent"].as_str()) == Some(n))));
         let default = match slot {
             "style" | "merge_risk" => Value::String("bundled".into()),
@@ -352,16 +362,24 @@ impl Config {
         };
         if s == "bundled" {
             let path = super::bundled_guide(slot).ok_or_else(|| anyhow!("guides.{slot}: there's no bundled guide for {slot}"))?;
-            return Ok(Some(format!("Read `{}` and follow it.", path.display())));
+            return Ok(Some(GuideSource::File(path)));
         }
         let expanded = crate::paths::expand(&s);
         if expanded.is_absolute() && !s.contains('\n') {
             if !expanded.exists() {
                 bail!("guides.{slot} for {repo}: {} doesn't exist", expanded.display());
             }
-            return Ok(Some(format!("Read `{}` and follow it.", expanded.display())));
+            return Ok(Some(GuideSource::File(expanded)));
         }
-        Ok(Some(s))
+        Ok(Some(GuideSource::Inline(s)))
+    }
+
+    /// The guide for `slot`, as instructions for the brief, or `None`.
+    pub fn guide(&self, repo: &str, slot: &str, reviewer: Option<&str>, entry: &Value) -> Result<Option<String>> {
+        Ok(self.guide_source(repo, slot, reviewer, entry)?.map(|g| match g {
+            GuideSource::File(path) => format!("Read `{}` and follow it.", path.display()),
+            GuideSource::Inline(s) => s,
+        }))
     }
 
     pub fn merge_risk_enabled(&self, repo: &str, entry: &Value) -> bool {

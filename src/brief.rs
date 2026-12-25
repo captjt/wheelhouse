@@ -11,16 +11,33 @@ const ELSEWHERE_MAX: usize = 16_000;
 const ELSEWHERE_INTENT_MAX: usize = 8_000;
 const ELSEWHERE_NOTES_MAX: usize = 3_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Local,
+    /// Fleet v2 remote worker or sandbox: has `wh` (including `wh images`),
+    /// never sees Studio's local filesystem paths.
+    Remote,
+    /// Remote pane without `wh` (SSH/Herdr host): brief is pasted into the prompt.
+    Elsewhere,
+}
+
 /// `me`: the pane reading it, so the agents on the docket are the others.
 pub fn brief(core: &Core, id: &str, me: Option<&str>) -> Result<String> {
-    build(core, id, me, false)
+    build(core, id, me, Mode::Local)
+}
+
+/// The brief for a Fleet v2 remote worker or sandbox agent (`GET /agent/v1/brief`):
+/// keeps `wh` commands and sibling remote bindings, never materializes images onto
+/// Studio's `images_dir` or injects Studio local file paths.
+pub fn remote(core: &Core, id: &str, me: Option<&str>) -> Result<String> {
+    build(core, id, me, Mode::Remote)
 }
 
 /// The brief for an agent on another machine (a Rex host, a Herdr machine),
 /// put into its prompt because it has no `wh` there: what `brief` says, with
 /// no `wh` to run and no path on this Mac, held to a size a prompt can carry.
 pub fn elsewhere(core: &Core, id: &str, me: Option<&str>) -> Result<String> {
-    Ok(fit(build(core, id, me, true)?))
+    Ok(fit(build(core, id, me, Mode::Elsewhere)?))
 }
 
 /// A brief held to [`ELSEWHERE_MAX`]: cut before Writing back, which stays.
@@ -70,7 +87,8 @@ fn held(s: &str, max: usize, what: &str) -> String {
     format!("{}\n\n(The {what} is cut here: it runs to {} characters. Ask the user for the rest if you need it.)", cut(s, max).trim_end(), s.chars().count())
 }
 
-fn build(core: &Core, id: &str, me: Option<&str>, elsewhere: bool) -> Result<String> {
+fn build(core: &Core, id: &str, me: Option<&str>, mode: Mode) -> Result<String> {
+    let elsewhere = mode == Mode::Elsewhere;
     let st = core.store.state(id)?.ok_or_else(|| anyhow!("no docket {id}"))?;
     let mut out = format!("# {id}: {}\n\n", st.title);
     let mut meta = vec![format!("Status: {}", st.status.replace('_', " "))];
@@ -87,22 +105,31 @@ fn build(core: &Core, id: &str, me: Option<&str>, elsewhere: bool) -> Result<Str
     }
     out.push_str(&meta.join(" · "));
     out.push_str("\n\n## Intent\n\n");
-    match &st.intent {
-        // The intent as written: its images' links stay links, with no file beside them.
-        Some(t) if elsewhere => {
+    match (&st.intent, mode) {
+        // Elsewhere: held to prompt size, no local file paths.
+        (Some(t), Mode::Elsewhere) => {
             out.push_str(&held(t.body.trim(), ELSEWHERE_INTENT_MAX, "intent"));
             out.push_str(&format!("\n\n(version {}, from {})\n", st.intent_versions, t.source));
         }
-        None if elsewhere => out.push_str("None yet: work from the task you were given.\n"),
-        Some(t) => {
+        (None, Mode::Elsewhere) => out.push_str("None yet: work from the task you were given.\n"),
+        // Remote Fleet v2 agent: full intent as written, never materializing Studio paths.
+        (Some(t), Mode::Remote) => {
+            out.push_str(t.body.trim());
+            out.push_str(&format!("\n\n(version {}, from {})\n", st.intent_versions, t.source));
+        }
+        (Some(t), Mode::Local) => {
             // Its images' files beside their links, for what its entry pins.
             out.push_str(crate::images::intent_for_agent(core, &core.images_dir, id, t.body.trim(), &intent_pins(core, id, t.seq)).trim());
             out.push_str(&format!("\n\n(version {}, from {})\n", st.intent_versions, t.source));
         }
-        None => out.push_str("None yet. If the work's goal is clear, write it: what must be true when it's done, and what's out of scope.\n"),
+        (None, Mode::Local | Mode::Remote) => out.push_str("None yet. If the work's goal is clear, write it: what must be true when it's done, and what's out of scope.\n"),
     }
     let pins = st.intent.as_ref().map(|t| intent_pins(core, id, t.seq)).unwrap_or_default();
-    let images = if elsewhere { crate::images::brief_section_elsewhere(core, id, &pins) } else { crate::images::brief_section(core, &core.images_dir, id, &pins) };
+    let images = match mode {
+        Mode::Elsewhere => crate::images::brief_section_elsewhere(core, id, &pins),
+        Mode::Remote => crate::images::brief_section_remote(core, id, &pins),
+        Mode::Local => crate::images::brief_section(core, &core.images_dir, id, &pins),
+    };
     match images {
         Ok(images) => out.push_str(&images),
         Err(e) => say!("{id}: the brief's images: {e:#}"),
@@ -255,6 +282,43 @@ fn agents_on(core: &Core, st: &crate::record::fold::DocketState, me: Option<&str
             format!("- `{addr}`: {}{role}, in {} ({state})\n", crate::mirror::app_name(&a.agent.app), crate::runtime::of(&a.agent.block).title())
         })
         .collect();
+    // Active Fleet v2 remote bindings on the same docket (excluding self).
+    let remote_bindings: Vec<String> = core
+        .store
+        .conn()
+        .prepare(
+            "SELECT b.binding_id FROM exec_bindings b
+             JOIN exec_runs r ON r.run_id = b.run_id
+             WHERE r.docket = ?1 AND b.state = 'live'
+             ORDER BY b.created_at",
+        )
+        .and_then(|mut q| q.query_map([&st.id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>())
+        .unwrap_or_default();
+    for raw_id in remote_bindings {
+        let Ok(bid) = crate::execution::ids::BindingId::parse(&raw_id) else { continue };
+        let Ok(Some(ag)) = crate::control::live::agent(core.store.conn(), bid) else { continue };
+        if !ag.live() {
+            continue;
+        }
+        let msg_key = crate::control::live::message_key(bid);
+        if me == Some(msg_key.as_str()) || (!ag.block.is_empty() && me == Some(ag.block.as_str())) {
+            continue;
+        }
+        let state = core.live.get(bid).and_then(|v| v.state).unwrap_or_else(|| "running".into());
+        let role = crate::control::store::run(core.store.conn(), ag.run)
+            .ok()
+            .flatten()
+            .and_then(|r| r.spec().ok())
+            .and_then(|s| match s.role.label {
+                Some(l) if !l.is_empty() => Some(format!(", {l}")),
+                _ => match s.role.kind {
+                    crate::execution::spec::RoleKind::Agent => None,
+                    k => Some(format!(", {}", crate::control::store::word(&k))),
+                },
+            })
+            .unwrap_or_default();
+        others.push(format!("- `{}`: {}{role}, on {} ({state})\n", ag.addr(), crate::mirror::app_name(&ag.app), ag.worker_label));
+    }
     // A shared docket's other members' agents, on their own Macs.
     let teammates: Vec<String> = st
         .agents_on()
@@ -391,5 +455,96 @@ mod shared_tests {
         // Alone on it: no section.
         crate::agents::leave(&mut core, "b2", None).unwrap();
         assert!(!brief(&core, &d, Some("b1")).unwrap().contains("Other agents"));
+    }
+
+    #[test]
+    fn remote_brief_skips_studio_image_paths_and_lists_sibling_remote_bindings() {
+        use crate::execution::ids::{BindingId, CorrelationId, Digest, OfferId, RunId, WorkerId};
+        use crate::execution::spec::{AgentApp, AgentProfile, Placement, Priority, Resources, RoleKind, RoleSpec, RunSpec, SPEC_VERSION, Target, WorkspaceSpec};
+        use rusqlite::params;
+        use std::collections::BTreeSet;
+
+        let mut core = test_core();
+        let d = core.open(&Who::Owner, "Remote design", json!({ "protocol": "none" })).unwrap();
+
+        // Stage a valid 2x2 PNG and attach both a reference image and an intent-pinned image.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(2u32.to_be_bytes());
+        png.extend(2u32.to_be_bytes());
+        png.extend([8, 6, 0, 0, 0, 0, 0, 0, 1]);
+        let staged = crate::images::stage(&mut core, "mockup.png", &png).unwrap();
+        let ref_img = crate::images::Ref { digest: staged.digest.clone(), name: staged.name.clone(), caption: "Target layout".into(), original: None, pins: Vec::new() };
+        let checked = crate::images::check(&core, &[ref_img]).unwrap();
+        crate::images::keep(&mut core, &d, &Who::Owner, &checked).unwrap();
+        let intent_md = format!("Match ![mockup](/api/blobs/{}) closely.", staged.digest);
+        core.append_with(&d, "intent", &Who::Owner, Some(intent_md.clone()), json!({}), vec![staged.digest.clone()]).unwrap();
+
+        // Enroll a remote worker `laptop` with two active live Fleet v2 bindings on the same docket.
+        let now = crate::time::now_ms();
+        let worker = WorkerId(crate::control::store::new_id());
+        let b1 = BindingId(crate::control::store::new_id());
+        let b2 = BindingId(crate::control::store::new_id());
+        {
+            let conn = core.store.conn_for_tests();
+            conn.execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at)
+                 VALUES (?1, 'host', 'laptop', 'k1', 1, 'active', '{}', ?2, ?2)",
+                params![worker.hex(), now],
+            )
+            .unwrap();
+            for (ord, bid, lbl, role_lbl) in [(1i64, b1, "impl", "builder"), (2i64, b2, "reviewer", "reviewer")] {
+                let run = RunId(crate::control::store::new_id());
+                let spec = RunSpec {
+                    v: SPEC_VERSION,
+                    target: Target::Docket { docket: d.clone() },
+                    role: RoleSpec { kind: RoleKind::Agent, instance: None, label: Some(role_lbl.into()), round: None },
+                    agent: AgentProfile { app: AgentApp::ClaudeCode, model: None, effort: None },
+                    prompt: None,
+                    workspace: WorkspaceSpec::Folder { path: "/Users/laptop/git/api".into() },
+                    placement: Placement::Pin { worker, requires: BTreeSet::new() },
+                    resources: Resources { slots: 1 },
+                    priority: Priority::Normal,
+                    title: None,
+                };
+                let spec_s = serde_json::to_string(&spec).unwrap();
+                conn.execute(
+                    "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, desired, status, revision, current_n, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'agent', ?4, ?5, '{}', 'owner', 'api', 'run', 'running', 1, 1, ?6, ?6)",
+                    params![run.hex(), d, ord, spec_s, Digest::of(spec_s.as_bytes()).as_str(), now],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO exec_attempts (run_id, n, worker_id, enrollment, phase, revision, activation, kind, offer_id, workspace_key, created_at, updated_at)
+                     VALUES (?1, 1, ?2, 1, 'running', 1, 'required', 'remote', ?3, 'folder:/Users/laptop/git/api', ?4, ?4)",
+                    params![run.hex(), worker.hex(), OfferId(crate::control::store::new_id()).hex(), now],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO exec_bindings (binding_id, run_id, n, generation, worker_id, runtime, instance, label, activation, correlation, state, block, created_at, updated_at)
+                     VALUES (?1, ?2, 1, 1, ?3, 'rex', 'inst-1', ?4, 'required', ?5, 'live', ?6, ?7, ?7)",
+                    params![bid.hex(), run.hex(), worker.hex(), lbl, CorrelationId(crate::control::store::new_id()).hex(), format!("block:{ord}"), now],
+                )
+                .unwrap();
+            }
+        }
+
+        // Verify remote brief: no Studio images_dir materialization, no `(file: `, instructs `wh images`,
+        // includes sibling remote binding `laptop/reviewer`, and excludes self `laptop/impl`.
+        let me = crate::control::live::message_key(b1);
+        let out = remote(&core, &d, Some(&me)).unwrap();
+        assert!(!core.images_dir.exists() || std::fs::read_dir(&core.images_dir).unwrap().next().is_none(), "remote brief must not materialize images onto Studio's images_dir");
+        assert!(!out.contains("(file: "), "remote brief must not inject Studio local file paths: {out}");
+        assert!(!out.contains(&core.images_dir.display().to_string()), "remote brief must not contain Studio images_dir: {out}");
+        assert!(out.contains(&format!("wh images {d}")), "remote brief must instruct wh images: {out}");
+        assert!(out.contains("mockup.png"), "remote brief must list reference images: {out}");
+        assert!(out.contains(&format!("## Other agents on {d}")), "{out}");
+        assert!(out.contains("`laptop/reviewer`: Claude Code, reviewer, on laptop"), "must list sibling remote binding: {out}");
+        assert!(!out.contains("`laptop/impl`"), "must exclude self: {out}");
+
+        // Verify Build v2 remote intent helper also never materializes or injects Studio paths.
+        let remote_intent = crate::images::intent_for_remote(&core, &d, &intent_md, &[staged.digest]);
+        assert!(!core.images_dir.exists() || std::fs::read_dir(&core.images_dir).unwrap().next().is_none());
+        assert!(!remote_intent.contains("(file: "), "{remote_intent}");
+        assert!(remote_intent.contains(&format!("wh images {d}")), "{remote_intent}");
     }
 }

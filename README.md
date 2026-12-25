@@ -45,22 +45,29 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
   says. Put mockups in the intent, and compare an agent's screenshot with
   what you asked for, side by side.
 - **Memory.** What later work on a repo should know, kept on the record
-  and shared by every agent on it: Claude Code is handed the memories
-  closest to each prompt, labelled with who wrote them and where they came
-  from. See what your agents know, what each was given, and accept, correct
-  or retire any of it.
+  and shared by every agent on it: Claude Code and Codex are handed the
+  memories closest to each prompt (both locally and on remote Fleet v2
+  workers), labelled with who wrote them and where they came from. See what
+  your agents know, what each was given, and accept, correct or retire any
+  of it.
+- **Subagents.** Track subagents spawned by Claude Code, Codex, Antigravity,
+  and Pi (including nested trees and remote workers via `subagents.v1`),
+  with finished summaries persisted to the docket record.
 - **Traffic.** Your agents talking, live: each message crosses a graph
   from sender to receiver, circles an agent that's mid-turn until there's
   a gap to type it in, then lands. Every message is listed beside it with
   its words. It only watches, and never marks anything read.
 - **Recap.** What happened today, this week, or in 30 days, as a standup
-  note, and the tokens all of it took, by provider and model, with what
+  note, and the tokens all of it took (including remote workers via
+  `telemetry.v1` and Calls Listener runs), by provider and model, with what
   they cost at each model's API price.
 - **Fleet** (experimental). Your Mac Studio keeps the dockets and starts
-  each agent on whichever of your Macs you choose, or wherever it fits.
-  Answer them all from one Inbox, on any Mac or your phone; a laptop that
-  sleeps mid-run picks up where it was; and only the Studio writes to
-  GitHub.
+  each agent on whichever of your Macs you choose, or wherever it fits. Run
+  a thin worker daemon (`wh worker serve`) on laptops with no local
+  database, manage every worker's settings live (`wh workers config`),
+  answer prompts and pickers from one Inbox on any Mac or your phone (over
+  gzip-compressed Tailscale), pick up where a sleeping laptop left off, and
+  keep all GitHub writes on the Studio.
 - **Teams.** A wheelhouse of wheelhouses: share the dockets you choose
   with your teammates, see who's on each, people and agents alike, and let
   your agents work with theirs across Macs, on one signed record. Your
@@ -86,8 +93,8 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
 
 ## Built on Rex
 
-Wheelhouse is built around [Rex](https://www.superlogical.com/rex): it's the
-runtime we recommend, and the one the docs show. Wheelhouse follows Rex's
+Wheelhouse is built around [Rex](https://www.superlogical.com/rex), the
+recommended runtime shown across the docs. Wheelhouse follows Rex's
 sessions and panes, and never draws a terminal itself:
 
 - **One list of agents.** Every agent in a Rex pane gets a docket, in the
@@ -146,8 +153,11 @@ and words in the system's own controls:
   peon's "Work complete!" when an agent finishes.
 - **The Mac's own ways.** Kept files open in Quick Look once their bytes
   match the record's hash; drop a file on a docket to keep it there; swipe
-  a row on the trackpad; full live **Settings** (⌘,) including Setup & Hub;
-  ⌘1–⌘9 go anywhere (⌘8 Memory, ⌘9 Recap); Traffic is `G` then `F`.
+  a row on the trackpad; full live **Settings** (⌘,) including Setup & Hub,
+  Workers live config, and Providers; first-class **Remote control-plane
+  mode** to point Wheelhouse.app directly at your Studio over Tailscale;
+  ⌘1–⌘9 go anywhere (⌘8 Memory, ⌘9 Recap); Traffic is `G` then `F`, and
+  Effects is `G` then `E`.
 
 <p align="center">
   <img src="docs/images/mac-menubar-light.png" width="340" alt="The menu bar panel: a prompt to approve, a question with its two answers as buttons, a failed migration, and a finished turn">
@@ -201,9 +211,10 @@ phone over Tailscale.
 
 Agents keep what the next session needs with `wh remember`: a convention,
 a decision and its reason, a gotcha. Each memory is a signed entry on its
-repo's memory docket, versioned, never deleted. Claude Code's hooks hand
-each session the few closest to what it was just asked, found by keywords
-and meaning, within a budget, and log every hand-out.
+repo's memory docket, versioned, never deleted. Claude Code and Codex hooks
+hand each session the few closest to what it was just asked (both locally
+and on remote Fleet v2 workers), found by keywords and meaning, within a
+budget, and log every hand-out.
 
 <table>
   <tr>
@@ -222,26 +233,38 @@ folders. See [docs/memory.md](docs/memory.md).
 ## Fleet
 
 > **Experimental:** this works and is tested, but it hasn't had much daily
-> use yet. Expect rough edges, and [tell us what breaks](https://github.com/captjt/wheelhouse/issues).
+> use yet. Expect rough edges, and [report issues on GitHub](https://github.com/captjt/wheelhouse/issues).
 
-Run a hub on each of your Macs, say a Mac Studio and a MacBook Pro. The
-Studio is the **control plane**: it keeps the dockets, decides where each
-agent runs, and is the only Mac that writes to GitHub. The laptop enrolls
-as a **worker**, and runs what the Studio places on it, in its own Rex.
+Run the control plane on one Mac (say a Mac Studio) and enroll your other
+Macs as workers, either with a thin worker daemon (`wh worker serve`, with
+no local `wheelhouse.db` or Web UI) or beside a full hub. The Studio keeps
+the dockets, decides where each agent runs, and is the only Mac that writes
+to GitHub.
 
 - **Enroll a Mac.** `wh workers invite mbp` on the Studio prints a one-use
   code; `wh worker enroll --server URL` on the laptop asks for it. `wh
-  workers ls` lists the workers, and `wh worker status` the link.
-- **Start a run anywhere.** `wh run start --on mbp -C ~/code/api "…"`, or
-  `--auto` for wherever it fits. Every agent start is a run, named by its
-  docket (`S-12/r1`): `wh run show`, `why`, `cancel`, `retry`.
-- **Answer from anywhere.** Its prompts show in the Studio's Inbox, on any
-  Mac or your phone.
+  workers ls` lists the workers, `wh workers config mbp` updates slots,
+  Rex mode, checkouts, and guardrails live, and `wh worker status` shows
+  the link.
+- **Start a run anywhere.** From Web, Wheelhouse.app, or phone, pick a
+  worker for a Folder workspace (with remote folder browsing) or a Git repo
+  (with branch/ref selection). On the CLI, `wh run start --on mbp -C
+  ~/code/api "…"` or `--repo acme/api --head SHA` (with remote-first CLI
+  routing to the Studio automatically; `--local` forces the local socket).
+- **Answer from anywhere.** Both Wheelhouse.app (local or remote mode) and
+  the web app / phone answer every worker's prompts, Claude Code question
+  pickers, mid-turn **Send now** steering, live screen, and live git diff,
+  including hand-opened laptop Rex panes (`unmanaged.v1`).
+- **Owner bearer auth & tailnet gzip.** Mint `whown1_` tokens with
+  `wh auth token create --label laptop --save`, enforce strict API auth
+  with `hub.require_owner_token` or `hub.allowed_hosts`, and serve tailnet
+  API answers and web assets with gzip compression.
 - **A laptop that sleeps** keeps its runs: they show as unreachable, and go
   on, on the same attempt, when it wakes.
-- **Review and Build** take new work on the Studio, and place each
-  reviewer, checker and builder on a worker. Every push, PR and review is
-  an effect, sent once by the Studio (`wh effect ls`).
+- **Review and Build** take new work on the Studio (falling back to bare
+  mirrors when no local checkout exists), place each reviewer, checker, and
+  builder on a worker, and manage outward GitHub writes as effects
+  (`wh effect ls` and the **Effects** view, `G` then `E`).
 
 <table>
   <tr>
@@ -324,11 +347,12 @@ just setup
 
 `just setup` builds the hub (`wh`, in `~/.cargo/bin`, with the web app
 built in), runs it at login as a LaunchAgent (`wh up`; logs with
-`wh logs`), installs Claude Code's and Antigravity's hooks and Pi's
-extension (names from your prompts, turns with their last message, a new
-docket on `/clear` or Pi's `/new`) and the `wheelhouse`
-skill for agents, and puts Wheelhouse.app in `~/Applications`. Run it again
-after pulling to update (`just app` rebuilds only the Mac app).
+`wh logs`), installs Claude Code's, Codex's, and Antigravity's hooks and
+Pi's extension (names from your prompts, turns with their last message,
+memory hand-outs for Claude Code and Codex, a new docket on `/clear` or
+Pi's `/new`) and the `wheelhouse` skill for agents, and puts Wheelhouse.app
+in `~/Applications`. Run it again after pulling to update (`just app`
+rebuilds only the Mac app).
 
 Then:
 
@@ -411,7 +435,9 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh join D-4 [--role R]`, `wh leave` | From an agent's pane: put it on a docket beside the agents there, or take it off its docket |
 | `wh send --to ADDR "text"`, `wh reply N "text"`, `wh whoami`, `wh name NAME` | From an agent's pane, in either runtime: message another agent (`api/builder`, `reviewer`, `herdr:wheelhouse/D-12`, `herdr:t2h`), every agent on a docket (`@D-12`), or you (`--to me`); answer; where you are; name your pane |
 | `wh run start [--on W\|--auto\|--pool P] [-C DIR\|--repo R --head SHA] "prompt"`, `wh run ls\|show\|why\|follow\|cancel\|retry\|mark-lost\|resolve` | (Experimental) Start an agent as a run, on a worker you pick or wherever it fits, and follow it by its name (`S-12/r1`) |
-| `wh workers ls\|show\|invite\|grant\|drain\|undrain\|revoke`, `wh pools ls\|show\|set\|rm`, `wh worker enroll\|status\|rotate\|leave` | (Experimental) On the Studio, the Macs that run its agents; on a worker, its link to the Studio |
+| `wh workers ls\|show\|invite\|grant\|config\|drain\|undrain\|revoke`, `wh pools ls\|show\|set\|rm`, `wh providers ls\|show\|grant\|drain\|undrain\|revoke`, `wh worker serve\|enroll\|status\|rotate\|leave` | (Experimental) On the Studio, manage workers (including live `config.v1` overrides), pools, and providers; on a worker Mac, run a thin daemon (`wh worker serve`) or inspect its link |
+| `wh auth token create [--label NAME] [--save]`, `ls`, `revoke ID` | Mint, list, or revoke `whown1_` owner bearer tokens for remote CLI and reverse-proxy API access |
+| `wh --local …` | Force this CLI invocation to talk to the local Unix socket instead of routing remotely to a control plane |
 | `wh effect ls\|show\|authorize\|deny\|lookup\|resolve\|retry`, `wh lineage show\|preview\|move\|restore` | (Experimental) The GitHub writes Review and Build make, each sent once; a Build's working copy, moved between Macs |
 | `wh fleet`, `wh fleet init\|backup-root\|restore-root\|join\|add\|repos\|controllers\|revoke\|leave` | (Experimental) Two paired hubs: pair them, choose what each serves, and remove a Mac gone for good ([docs/fleet.md](docs/fleet.md)) |
 | `wh pen D-4`, `wh pen give\|ask\|work D-4` | (Experimental) Which Mac writes a docket; hand it, and its work, to the other Mac, or ask for it back |
@@ -429,7 +455,7 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh settings list\|get\|set\|edit\|history\|restore\|migrate` | Inspect, change, edit in `$EDITOR`, restore from `.history/`, or migrate `review.lua` data into `settings.json` ([docs/settings.md](docs/settings.md)) |
 | `wh up`, `down`, `logs`, `status` | The hub at login; its log; what it sees, Rex and Herdr each |
 | `wh web [--publish]` | The app's address on your tailnet |
-| `wh hooks [install\|remove]`, `wh skill [install\|remove]` | Claude Code's and Antigravity's hooks, and Pi's extension; the agents' skill |
+| `wh hooks [install\|remove]`, `wh skill [install\|remove]` | Claude Code's, Codex's, and Antigravity's hooks, and Pi's extension; the agents' skill |
 | `wh setup-linear` | Store a Linear API key in the Keychain |
 | `wh completions zsh\|bash` | Tab completion, for `eval "$(wh completions zsh)"` in `~/.zshrc` |
 | `wh import rex-reviewer` | Move over from rex-reviewer, once |
@@ -449,7 +475,7 @@ works from any app, and ⌘/ lists them all.
 | --- | --- |
 | `⌘K`, `/` | Search dockets and commands |
 | `C` | New docket |
-| `G` then `I`, `R`, `B`, `A`, `D`, `X`, `N`, `F`, `T`, `M`, `P`, `S` | Inbox, Reviews, Builds, Active, All, Done, Agents, Traffic, Team, Memory, Recap, Settings |
+| `G` then `I`, `R`, `B`, `A`, `D`, `X`, `N`, `F`, `E`, `T`, `M`, `P`, `S` | Inbox, Reviews, Builds, Active, All, Done, Agents, Traffic, Effects, Team, Memory, Recap, Settings |
 | `J`, `K`, `↩`, `Esc` | Move, open, back |
 | `O`, `R`, `⇧R`, `S`, `D`, `E`, `I` | On a docket: open pane, reply/composer, rename, status, Changes, mark Done (5s Undo), toggle inspector |
 | `A`, `X`, `R`, `P`, `S`, `E`, `1`–`6` | In the Inbox: approve, deny (5s Undo; `D` never denies), reply, post review (5s Undo), snooze 30m, done/file (5s Undo), pick option |
@@ -485,14 +511,24 @@ odd setups.
 | `WH_REX`, `WH_GH`, `WH_LUAJIT`, `WH_TAILSCALE` | found on PATH | The tools the hub runs |
 | `WH_LINEAR_KEY` | the Keychain | A Linear API key |
 | `WH_WEB_DIR` | built in | Serve `web/dist` from disk, to iterate on the app |
+| `WH_CONTROL` | none | Remote control-plane URL targeted by remote-first `wh` CLI calls |
+| `WH_LOCAL` | `false` | Force `wh` CLI calls onto the local Unix socket (same as `--local`) |
+| `WH_OWNER_TOKEN`, `WH_OWNER_TOKEN_FILE` | `~/.config/wheelhouse/owner.token` | `whown1_` owner bearer token or `0600` token file path for remote CLI calls |
+| `WH_ALLOWED_HOSTS` | `[]` | Extra hostnames or `*.domain` patterns accepted by the HTTP/tailnet Host guard |
+| `WH_REQUIRE_OWNER_TOKEN` | `false` | Require a valid `whown1_` bearer token on all tailnet `/api/*` and non-GET/HEAD requests |
+| `WH_WORKER_CONFIG` | `~/.config/wheelhouse/worker.json` | Path to a worker Mac's local `worker.json` overrides and guardrails |
+| `WH_GIT_HOST` | `github.com` | Git hostname used by the outward publisher (supports GitHub Enterprise Server) |
+| `WH_PUBLISHER_GIT`, `WH_PUBLISHER_GH` | standard system paths | Explicit absolute paths for publisher `git` and `gh` binaries |
 
 ## How it works
 
 - **The hub** (`wh serve`) follows Rex's events (and Herdr's) and mirrors
   their sessions, panes and each agent's program status
   ([docs/runtimes.md](docs/runtimes.md)). An agent pane gets a docket;
-  Claude Code's and Antigravity's hooks, and Pi's extension, add your
-  prompts and their turns.
+  Claude Code's, Codex's, and Antigravity's hooks, and Pi's extension, add
+  your prompts and their turns. A laptop enrolled with a Studio can also
+  run a thin worker daemon (`wh worker serve`) without a local database or
+  Web UI.
 - **The record** is SQLite: one signed, chained entry per thing that
   happened, and each docket's state folded from its entries. Files are kept
   once, by hash. Keys are Ed25519, one per signer, on this Mac.

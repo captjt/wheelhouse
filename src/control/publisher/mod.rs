@@ -190,7 +190,7 @@ impl GhCredential {
         match &self.gh_override {
             Some(p) if p.is_absolute() => Ok(p.clone()),
             Some(p) => Err(ProviderError::Local(format!("gh override path {} must be absolute", p.display()))),
-            None => push::resolved_gh_bin().map(Path::to_path_buf).map_err(ProviderError::Local),
+            None => push::resolve_gh_bin_path().map_err(ProviderError::Local),
         }
     }
 
@@ -233,6 +233,10 @@ impl GhCredential {
         if let Some(ref gh_cfg) = self.gh_config_dir {
             cmd.env("GH_CONFIG_DIR", gh_cfg);
         }
+        let host = push::git_host().map_err(ProviderError::Local)?;
+        if host != "github.com" {
+            cmd.env("GH_HOST", &host);
+        }
         let mut child = cmd.spawn().map_err(|e| ProviderError::Local(format!("cannot run {}: {e}", bin.display())))?;
         if let Some(input) = stdin {
             let mut si = child.stdin.take().ok_or_else(|| ProviderError::Local("gh stdin unavailable".into()))?;
@@ -246,10 +250,12 @@ impl GhCredential {
         Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
     }
 
-    /// Defense-in-depth check: verify both top-level and `github.com`
+    /// Defense-in-depth check: verify both top-level and configured host's
     /// `http_unix_socket` are empty before EVERY `gh` call, failing closed on any non-zero exit.
     async fn check_gh_socket_inner(&self) -> std::result::Result<(), ProviderError> {
-        for args in [&["config", "get", "http_unix_socket"][..], &["config", "get", "-h", "github.com", "http_unix_socket"][..]] {
+        let host = push::git_host().map_err(ProviderError::Local)?;
+        let host_args = ["config", "get", "-h", host.as_str(), "http_unix_socket"];
+        for args in [&["config", "get", "http_unix_socket"][..], &host_args[..]] {
             let (ok, stdout, stderr) = self.run_gh_raw(args, None).await?;
             if !ok {
                 return Err(ProviderError::Local(format!("checking gh http_unix_socket failed: {}", compact_detail(&stderr))));
@@ -648,8 +654,34 @@ fn compact_detail(s: &str) -> String {
     if trimmed.chars().count() > 400 { format!("{clean}...") } else { clean }
 }
 
+/// Resolve the human-facing name of this control plane host for publisher alerts
+/// (fleet node name first, then OS hostname, falling back to `"the control plane"`).
+pub fn control_plane_host_name(shared: &Shared) -> String {
+    if let Some(node) = shared.lock().fleet.node().map(str::trim).filter(|s| !s.is_empty()) {
+        return node.to_string();
+    }
+    if let Ok(h) = std::env::var("HOSTNAME")
+        && !h.trim().is_empty()
+    {
+        return h.trim().to_string();
+    }
+    "the control plane".to_string()
+}
+
+/// Format the expired-sign-in publisher alert naming the control plane host dynamically.
+pub fn auth_expired_alert(host: &str) -> String {
+    let h = host.trim();
+    let target = if h.is_empty() { "the control plane" } else { h };
+    format!("GitHub's sign-in on {target} expired: run `gh auth login` there")
+}
+
 /// Classify an HTTP response from a GitHub write against the status table.
 pub fn classify_http(kind: EffectKind, payload: &Payload, resp: &HttpResponse) -> SendVerdict {
+    classify_http_for(kind, payload, resp, "the control plane")
+}
+
+/// Like [`classify_http`], naming the control plane `host` in auth-expired alerts.
+pub fn classify_http_for(kind: EffectKind, payload: &Payload, resp: &HttpResponse, host: &str) -> SendVerdict {
     let s = resp.status;
     if (200..300).contains(&s) {
         return match parse_write_receipt(kind, payload, &resp.body) {
@@ -663,11 +695,7 @@ pub fn classify_http(kind: EffectKind, payload: &Payload, resp: &HttpResponse) -
         return SendVerdict::AlreadyExists;
     }
     if s == 401 {
-        return SendVerdict::Defer {
-            retry_after_ms: DEFAULT_DEFER_MS,
-            alert: Some((AlertKind::AuthExpired, "GitHub's sign-in on studio expired: run `gh auth login` there".into())),
-            detail: format!("HTTP 401: {detail}"),
-        };
+        return SendVerdict::Defer { retry_after_ms: DEFAULT_DEFER_MS, alert: Some((AlertKind::AuthExpired, auth_expired_alert(host))), detail: format!("HTTP 401: {detail}") };
     }
     if s == 429 {
         let wait = parse_retry_after_ms(&resp.headers).unwrap_or(DEFAULT_DEFER_MS);
@@ -781,6 +809,8 @@ pub struct Publisher {
     generation: u64,
     /// State root whose `publisher/<owner>/<name>.git` holds the publisher's own bare clones.
     state_dir: PathBuf,
+    /// Dynamic control-plane host name for operator alerts (fleet node / hostname / `"the control plane"`).
+    host_name: String,
     /// Optional kill-switch override for tests (`None` reads `execution.publisher` from settings).
     kill_switch_override: Option<Arc<AtomicBool>>,
     /// Optional custom hook registry for isolated tests (`None` uses `hooks::global()`).
@@ -841,7 +871,8 @@ impl Publisher {
         }
 
         let state_dir = state_dir.unwrap_or_else(crate::paths::state_dir);
-        let pub_inst = Publisher { shared, cred, control_id, generation, state_dir, kill_switch_override, hook_registry };
+        let host_name = control_plane_host_name(&shared);
+        let pub_inst = Publisher { shared, cred, control_id, generation, state_dir, host_name, kill_switch_override, hook_registry };
 
         // 3b. Refresh publisher-owned `<state_dir>/publisher/gh` config & hosts.yml at boot.
         if let Err(why) = pub_inst.cred.refresh_gh_config() {
@@ -1486,7 +1517,7 @@ impl Publisher {
                 Err(push::BundleCheckError::AuthExpired(why)) => {
                     let _ = self.cred.refresh_gh_config();
                     if self.is_current_gen_now()? {
-                        raise_alert(self.control_id, AlertKind::AuthExpired, "GitHub's sign-in on studio expired: run `gh auth login` there".into(), &now);
+                        raise_alert(self.control_id, AlertKind::AuthExpired, auth_expired_alert(&self.host_name), &now);
                     }
                     let next = lookup::add_ms(&now, DEFAULT_DEFER_MS);
                     let detail = compact_detail(&why);
@@ -1644,11 +1675,9 @@ impl Publisher {
                 match self.cred.git_push(dir, repo, branch, local_ref, lease.clone()).await {
                     Ok(()) => SendVerdict::Confirmed(ProviderReceipt::Pushed { branch: branch.clone(), sha: new.clone() }),
                     Err(push::PushError::Rejected(why)) => SendVerdict::Refused(why),
-                    Err(push::PushError::AuthExpired(why)) => SendVerdict::Defer {
-                        retry_after_ms: DEFAULT_DEFER_MS,
-                        alert: Some((AlertKind::AuthExpired, "GitHub's sign-in on studio expired: run `gh auth login` there".into())),
-                        detail: why,
-                    },
+                    Err(push::PushError::AuthExpired(why)) => {
+                        SendVerdict::Defer { retry_after_ms: DEFAULT_DEFER_MS, alert: Some((AlertKind::AuthExpired, auth_expired_alert(&self.host_name))), detail: why }
+                    }
                     Err(push::PushError::Local(why)) => {
                         note_local_failure(self.control_id, &why, &self.shared.lock().clock.wall());
                         SendVerdict::Defer { retry_after_ms: DEFAULT_DEFER_MS, alert: None, detail: why }
@@ -1694,8 +1723,8 @@ impl Publisher {
 
     async fn execute_http_write(&self, kind: EffectKind, payload: &Payload, method: &str, path: &str, body: String) -> SendVerdict {
         match self.cred.api(method, path, Some(body)).await {
-            Ok(resp) => classify_http(kind, payload, &resp),
-            Err(ProviderError::Http(resp)) => classify_http(kind, payload, &resp),
+            Ok(resp) => classify_http_for(kind, payload, &resp, &self.host_name),
+            Err(ProviderError::Http(resp)) => classify_http_for(kind, payload, &resp, &self.host_name),
             Err(ProviderError::Local(why)) => {
                 note_local_failure(self.control_id, &why, &self.shared.lock().clock.wall());
                 SendVerdict::Defer { retry_after_ms: DEFAULT_DEFER_MS, alert: None, detail: why }

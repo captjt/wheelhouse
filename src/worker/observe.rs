@@ -17,6 +17,7 @@ pub struct PaneView {
     pub session_label: String,
     pub window: Option<String>,
     pub label: String,
+    pub cwd: Option<String>,
     /// The foreground process's name and pid.
     pub process: Option<String>,
     pub pid: Option<u32>,
@@ -48,6 +49,7 @@ impl PaneView {
 
 /// What the mirror shows of one pane.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Seen {
     Here(PaneView),
     /// Shown gone: closed, or missing from a full read of its server.
@@ -85,6 +87,7 @@ fn view(m: &crate::mirror::Mirror, p: &crate::mirror::Pane) -> PaneView {
         session_label: m.session_label(&p.session_id).to_string(),
         window: p.window_id.clone(),
         label: p.label.clone(),
+        cwd: p.cwd.clone(),
         process: p.process.clone(),
         pid: p.pid,
         records: p.records.values().cloned().collect(),
@@ -122,6 +125,41 @@ impl Observe for MirrorObserve {
     fn session_id(&self, label: &str) -> Option<String> {
         let core = self.0.lock();
         core.mirror.sessions.values().find(|s| s.runtime == Kind::Rex && s.host.is_none() && s.label == label).map(|s| s.session_id.clone())
+    }
+}
+
+/// Standalone local Rex mirror for `wh worker serve` (no `hub::Core` or
+/// `wheelhouse.db`). Fed directly by `runtime::rex::follow_mirror`.
+pub struct StandaloneMirrorObserve(pub Arc<std::sync::Mutex<crate::mirror::Mirror>>);
+
+impl Observe for StandaloneMirrorObserve {
+    fn coverage(&self) -> Coverage {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).coverage_on(Kind::Rex, None)
+    }
+
+    fn connected(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).link(Kind::Rex).connected
+    }
+
+    fn pane(&self, block: &str) -> Seen {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match m.panes.get(block) {
+            Some(p) if local_rex(p) => Seen::Here(view(&m, p)),
+            Some(_) => Seen::Unknown,
+            None if m.gone.contains(block) => Seen::Gone,
+            None if m.link(Kind::Rex).connected && m.layout_read_on(Kind::Rex, None) && crate::runtime::rex::host_of(block).is_none() => Seen::Gone,
+            None => Seen::Unknown,
+        }
+    }
+
+    fn panes(&self) -> Vec<PaneView> {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.panes.values().filter(|p| local_rex(p)).map(|p| view(&m, p)).collect()
+    }
+
+    fn session_id(&self, label: &str) -> Option<String> {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.sessions.values().find(|s| s.runtime == Kind::Rex && s.host.is_none() && s.label == label).map(|s| s.session_id.clone())
     }
 }
 

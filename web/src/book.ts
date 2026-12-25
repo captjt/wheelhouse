@@ -9,6 +9,7 @@ import {
   type Fetcher,
   type LineageView,
   type PoolView,
+  type ProviderView,
   type RunState,
   type WorkerView,
 } from "./runs";
@@ -143,6 +144,24 @@ export function useWorkers(): { workers: WorkerView[] | undefined; resyncing: bo
     return () => window.clearInterval(timer);
   }, []);
   return { workers: runBook.workers(), resyncing: runBook.resyncing, error, reload };
+}
+
+/** Providers from the change feed, refreshed every 10 s while open. */
+export function useProviders(): { providers: ProviderView[] | undefined; resyncing: boolean; error: string | null; reload: () => void } {
+  useBook();
+  const [error, setError] = useState<string | null>(null);
+  const reload = () => {
+    void runBook.pullChanges().then(
+      () => setError(null),
+      (e: Error) => setError(e.message),
+    );
+  };
+  useEffect(() => {
+    reload();
+    const timer = window.setInterval(reload, 10_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return { providers: runBook.providers(), resyncing: runBook.resyncing, error, reload };
 }
 
 /** Pools from the change feed, refreshed every 10 s while open. */

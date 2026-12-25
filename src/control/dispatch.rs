@@ -126,6 +126,8 @@ pub struct PolicyInput {
     pub unset: Vec<String>,
     /// Extra environment variables set on `Launch` (M4).
     pub env: BTreeMap<String, String>,
+    /// Ask the worker to append its own Codex MCP-disabling flags at activation time.
+    pub disable_codex_mcp: bool,
 }
 
 impl PolicyInput {
@@ -143,6 +145,7 @@ impl PolicyInput {
             features: BTreeSet::new(),
             unset: Vec::new(),
             env: BTreeMap::new(),
+            disable_codex_mcp: false,
         }
     }
 }
@@ -550,7 +553,7 @@ fn effective(spec: &RunSpec, p: &PolicyInput, hosts: &BTreeMap<String, String>) 
                     unset.push(u.clone());
                 }
             }
-            Some(wire::Launch { argv, env: p.env.clone(), unset, cwd, then_deliver: None, token: false })
+            Some(wire::Launch { argv, env: p.env.clone(), unset, cwd, then_deliver: None, token: false, disable_codex_mcp: p.disable_codex_mcp })
         }
     };
     let mut rest = serde_json::Map::new();

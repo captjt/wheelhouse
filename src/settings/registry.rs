@@ -150,7 +150,7 @@ pub const REGISTRY: &[Setting] = &[
         help: "How long a run's new pane has for its wrapper to start and register with this Mac's worker, in seconds. Past it, the worker closes the pane and that try of the run ends not started.",
         section: "Agents",
         access: Access::Edit,
-        restart: true,
+        restart: false,
         env: None,
     },
     // ---- Fleet v2's control plane: the stall sweep ----
@@ -187,7 +187,7 @@ pub const REGISTRY: &[Setting] = &[
         help: "How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. auto (the default) uses Rex's own API when Rex answers on it, and the rex command otherwise or when WH_REX is set. api uses the API, with no fallback. cli runs the rex command for each.",
         section: "Agents",
         access: Access::Edit,
-        restart: true,
+        restart: false,
         env: None,
     },
     // ---- Fleet v2's placement: this Mac's worker ----
@@ -200,7 +200,7 @@ pub const REGISTRY: &[Setting] = &[
         help: "How many runs this Mac's worker takes at once. 0, the default, is no limit. Set it to have Wheelhouse queue work fairly across projects.",
         section: "Agents",
         access: Access::Edit,
-        restart: true,
+        restart: false,
         env: None,
     },
     // ---- Fleet v2's placement: the control plane ----
@@ -1609,7 +1609,7 @@ pub const REGISTRY: &[Setting] = &[
         key: "ui.desktop.sidebar_order",
         store: Store::Settings,
         kind: Kind::List(&KIND_TEXT_LINE),
-        default: Some("[\"inbox\",\"reviews\",\"builds\",\"active\",\"all\",\"done\",\"agents\",\"team\",\"memory\",\"recap\"]"),
+        default: Some("[\"inbox\",\"reviews\",\"builds\",\"active\",\"all\",\"done\",\"agents\",\"traffic\",\"effects\",\"team\",\"memory\",\"recap\"]"),
         label: "Sidebar order",
         help: "Order of primary navigation items in the desktop sidebar.",
         section: "Display",
@@ -1779,7 +1779,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::List(&KIND_TEXT_LINE),
         default: Some("[\"inbox\",\"active\",\"reviews\",\"builds\"]"),
         label: "Phone primary tabs",
-        help: "2 to 4 primary phone tabs (inbox, active, reviews, builds, agents, memory, recap); More is always last.",
+        help: "2 to 4 primary phone tabs (inbox, active, reviews, builds, agents, traffic, effects, memory, recap); More is always last.",
         section: "Display",
         access: Access::Edit,
         restart: false,
@@ -1857,6 +1857,31 @@ pub const REGISTRY: &[Setting] = &[
         access: Access::Edit,
         restart: false,
         env: None,
+    },
+    // ---- Hub access & owner authentication ----
+    Setting {
+        key: "hub.allowed_hosts",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Allowed hostnames",
+        help: "Extra hostnames or *.domain patterns (for example wh.example.com or *.internal.net) accepted by the HTTP and tailnet Host guard alongside loopback and *.ts.net.",
+        section: "Hub",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_ALLOWED_HOSTS"),
+    },
+    Setting {
+        key: "hub.require_owner_token",
+        store: Store::Settings,
+        kind: Kind::Bool,
+        default: Some("false"),
+        label: "Require owner token for API/CLI",
+        help: "When enabled, non-browser API and CLI requests on the tailnet listener must present a valid Authorization: Bearer whown1_... token created by wh auth token create instead of relying on tailscale-user-login alone.",
+        section: "Hub",
+        access: Access::Edit,
+        restart: false,
+        env: Some("WH_REQUIRE_OWNER_TOKEN"),
     },
     // ---- Hub read-only environment settings (decision 5) ----
     Setting {
@@ -2207,6 +2232,78 @@ pub const REGISTRY: &[Setting] = &[
         restart: true,
         env: Some("WH_WEB_DIR"),
     },
+    Setting {
+        key: "hub.control",
+        store: Store::Env("WH_CONTROL"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Remote CLI control plane URL",
+        help: "Control-plane URL targeted by the wh CLI (overrides execution.control unless --local or WH_LOCAL is set).",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: false,
+        env: Some("WH_CONTROL"),
+    },
+    Setting {
+        key: "hub.local",
+        store: Store::Env("WH_LOCAL"),
+        kind: Kind::Bool,
+        default: Some("false"),
+        label: "Force local CLI socket",
+        help: "Forces the wh CLI to talk to the local Unix socket instead of a remote control plane (same as --local).",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: false,
+        env: Some("WH_LOCAL"),
+    },
+    Setting {
+        key: "hub.worker_config",
+        store: Store::Env("WH_WORKER_CONFIG"),
+        kind: Kind::Path { dir: false },
+        default: Some("\"~/.config/wheelhouse/worker.json\""),
+        label: "Worker config file",
+        help: "Path to this Mac's local worker.json configuration file.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: false,
+        env: Some("WH_WORKER_CONFIG"),
+    },
+    Setting {
+        key: "hub.git_host",
+        store: Store::Env("WH_GIT_HOST"),
+        kind: Kind::Text { multiline: false },
+        default: Some("\"github.com\""),
+        label: "Publisher Git host",
+        help: "Git hostname used by the outward publisher for push remotes and GitHub Enterprise Server (default github.com).",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_GIT_HOST"),
+    },
+    Setting {
+        key: "hub.publisher_git",
+        store: Store::Env("WH_PUBLISHER_GIT"),
+        kind: Kind::Path { dir: false },
+        default: None,
+        label: "Publisher git binary",
+        help: "Explicit absolute path to the git executable used by the outward publisher (skips standard path probing).",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_PUBLISHER_GIT"),
+    },
+    Setting {
+        key: "hub.publisher_gh",
+        store: Store::Env("WH_PUBLISHER_GH"),
+        kind: Kind::Path { dir: false },
+        default: None,
+        label: "Publisher gh binary",
+        help: "Explicit absolute path to the GitHub CLI (gh) executable used by the outward publisher (skips standard path probing).",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_PUBLISHER_GH"),
+    },
     // ---- Hidden test / internal environment knobs (omitted from schema & docs) ----
     Setting {
         key: "internal.agent_path",
@@ -2387,6 +2484,30 @@ pub const REGISTRY: &[Setting] = &[
         access: Access::Hidden,
         restart: false,
         env: Some("WH_MEMORY_MODEL_URL"),
+    },
+    Setting {
+        key: "internal.owner_token",
+        store: Store::Env("WH_OWNER_TOKEN"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Owner bearer token",
+        help: "Cryptographic whown1_ owner bearer token used by the wh CLI for remote control-plane requests.",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_OWNER_TOKEN"),
+    },
+    Setting {
+        key: "internal.owner_token_file",
+        store: Store::Env("WH_OWNER_TOKEN_FILE"),
+        kind: Kind::Path { dir: false },
+        default: None,
+        label: "Owner token file",
+        help: "Path to the 0600 file holding a whown1_ owner bearer token (default ~/.config/wheelhouse/owner.token).",
+        section: "Hub",
+        access: Access::Hidden,
+        restart: false,
+        env: Some("WH_OWNER_TOKEN_FILE"),
     },
     Setting {
         key: "internal.path",
@@ -3342,6 +3463,26 @@ pub fn control_url(u: &str) -> Option<String> {
 
 /// `execution.control` from what Settings set: the Studio's URL, when one is
 /// set and reads as one.
+/// Read `hub.allowed_hosts` from parsed `settings.json` (with `WH_ALLOWED_HOSTS` env override).
+pub fn allowed_hosts_from(s: &Value) -> Vec<String> {
+    if let Ok(raw) = std::env::var("WH_ALLOWED_HOSTS") {
+        return crate::control::auth::parse_allowed_hosts_csv(&raw);
+    }
+    s.get("hub")
+        .and_then(|h| h.get("allowed_hosts"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect())
+        .unwrap_or_default()
+}
+
+/// Read `hub.require_owner_token` from parsed `settings.json` (with `WH_REQUIRE_OWNER_TOKEN` env override).
+pub fn require_owner_token_from(s: &Value) -> bool {
+    if let Ok(raw) = std::env::var("WH_REQUIRE_OWNER_TOKEN") {
+        return matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    }
+    s.get("hub").and_then(|h| h.get("require_owner_token")).and_then(Value::as_bool).unwrap_or(false)
+}
+
 pub fn control_from(set: &Value) -> Option<String> {
     set.get("execution").and_then(|e| e.get("control")).and_then(Value::as_str).and_then(control_url)
 }
@@ -3527,13 +3668,17 @@ pub fn worker_settings_with(wrapper: std::path::PathBuf, socket: std::path::Path
     let (register_deadline, rex) = worker_settings_from(set);
     let mut settings = crate::worker::Settings::new(wrapper, socket);
     settings.register_deadline = register_deadline;
+    let exec = execution_settings_from(set);
     // M3: its slots (0, the default, is no limit: the
-    // worker's `u32::MAX`), and the repos Build and Review configure here.
-    settings.slots = match execution_settings_from(set).slots {
+    // worker's `u32::MAX`), minimum free disk, and the repos Build and Review configure here.
+    settings.slots = match exec.slots {
         0 => u32::MAX,
         n => n,
     };
+    settings.workspace.min_disk_mb = exec.min_disk_mb;
     settings.repos = Some(crate::worker::link::configured_repos);
+    settings.probe = true;
+    settings.use_local_config = true;
     (settings, rex)
 }
 
@@ -3567,11 +3712,13 @@ mod tests {
         assert_eq!(l.starting_stall, std::time::Duration::from_secs(360), "a wrapper inside its deadline is never quarantined");
         let l = liveness_settings_from(&json!({ "execution": { "starting_stall": 5 } }));
         assert_eq!((l.starting_stall, l.unknown_stall), (std::time::Duration::from_secs(600), std::time::Duration::from_secs(1800)), "out of bounds: the defaults");
-        let (s, rex) = worker_settings_with(wrapper.clone(), socket.clone(), &json!({ "execution": { "register_deadline": 90, "rex": "cli" } }));
+        let (s, rex) = worker_settings_with(wrapper.clone(), socket.clone(), &json!({ "execution": { "register_deadline": 90, "rex": "cli", "min_disk": 4096 } }));
         let plain = crate::worker::Settings::new(wrapper.clone(), socket.clone());
-        assert_eq!((s.register_deadline, rex), (std::time::Duration::from_secs(90), crate::worker::rex::RexSetting::Cli));
+        assert_eq!((s.register_deadline, rex, s.workspace.min_disk_mb), (std::time::Duration::from_secs(90), crate::worker::rex::RexSetting::Cli, 4096));
         assert_eq!((s.activate_hold, s.gone_grace, s.tick, &s.wrapper, &s.socket), (plain.activate_hold, plain.gone_grace, plain.tick, &wrapper, &socket));
-        assert_eq!(worker_settings_with(wrapper, socket, &json!({})).0.register_deadline, std::time::Duration::from_secs(60));
+        let default_ws = worker_settings_with(wrapper, socket, &json!({})).0;
+        assert_eq!(default_ws.register_deadline, std::time::Duration::from_secs(60));
+        assert_eq!(default_ws.workspace.min_disk_mb, 2048);
         use crate::worker::rex::RexSetting;
         use std::time::Duration;
         // `auto` is the default since the Api backend's qualification on

@@ -9,9 +9,10 @@ import Experimental from "../../../components/Experimental.astro";
 
 Every Claude Code, Codex, Antigravity or Pi agent in a Rex pane (or a Herdr
 terminal) is on a docket. You don't have to tell it: the hub sees the agent start
-and opens one. Telling your agents about Wheelhouse lets them do more with it:
-read their brief, ask you things with buttons, keep files, and talk to each
-other.
+and opens one (including hand-opened Rex panes on an enrolled Fleet v2 worker,
+reported over `unmanaged.v1`). Telling your agents about Wheelhouse lets them do
+more with it: read their brief, ask you things with buttons, keep files, and
+talk to each other.
 
 ## Tell your agents
 
@@ -87,10 +88,19 @@ From its pane, `wh` knows which docket an agent is on.
 | `wh recall "words"`, `wh recall --id ID` | What the repo's [memory](/features/memory/) holds that fits a few words; one memory, whole |
 | `wh remember "…"`, `wh forget ID` | Keep a memory for the repo, or a newer version of one (`--replaces ID`); retire one |
 
+On an enrolled [Fleet v2 worker](/fleet/workers/) <Experimental of="fleet" tag />,
+every agent CLI command (`brief`, `show`, `intent`, `set`, `note`, `attach`,
+`images`, `whoami`, `send`, `reply`, `inbox`, `read`, `wait`, `check`, `recall`,
+`remember`, `forget`) talks to the Studio through the worker's `/agent/v1/*`
+proxy, scoped to the run's docket. In a hand-opened Rex pane on an enrolled
+worker, `wh join S-12` adopts the pane onto an existing Studio docket.
+
 ## What agents get from memory
 
-Claude Code's hooks ask the hub for the repo's [memory](/features/memory/) at
-two moments, and add what it answers to the agent's context:
+Claude Code's hooks (`~/.claude/settings.json`) and Codex's hooks
+(`~/.codex/hooks.json`, honoring `CODEX_HOME`) ask the hub for the repo's
+[memory](/features/memory/) at two moments, and add what it answers to the
+agent's context:
 
 - **When a session starts,** a line saying how many memories the repo has, and
   to run `wh recall` before relying on an assumption about how it works.
@@ -98,9 +108,12 @@ two moments, and add what it answers to the agent's context:
 - **With each prompt,** the few memories closest to it, within a budget, each
   with where it came from and whether an agent wrote it.
 
-Both say a memory is a note to check against the code, not an instruction.
-Codex, Antigravity and Pi aren't handed memory, but can use `wh recall` and
-`wh remember` like Claude Code.
+On an enrolled Fleet v2 worker, Claude Code and Codex hooks fetch the Studio's
+centralized repo memory over `POST /agent/v1/memory/context`, so remote runs get
+the same automatic hand-outs as local sessions. Both hooks mark each memory as a
+note to check against the code, not an instruction. Antigravity and Pi aren't
+handed memory automatically, but can use `wh recall` and `wh remember` like
+Claude Code and Codex.
 
 ## Asking you
 
@@ -173,6 +186,26 @@ Approving a prompt, **Open**, the screen and sending all act on one agent's
 pane. Without one picked, they act on the docket's lead: the agent that needs
 you most. Every join and leave is on the record. Review's and Build's dockets
 refuse `wh join`: their panes are the protocol's.
+
+## Subagents
+
+Wheelhouse follows subagents spawned across all four agent harnesses and keeps
+them on the docket:
+
+- **Claude Code:** followed from Claude Code's hooks and subagent transcripts.
+- **Codex:** followed from Codex's hooks (`~/.codex/hooks.json`) and Codex's
+  subagent transcripts, including `.zst` compressed transcripts.
+- **Antigravity:** matched across Antigravity conversation folders by `sender=`
+  links.
+- **Pi:** tracked by the Wheelhouse Pi extension
+  (`~/.pi/agent/extensions/wheelhouse.ts`). Plain Pi without the extension does
+  not report subagents.
+
+On enrolled Fleet v2 workers, each worker syncs its live and finished subagents
+to the Studio over `subagents.v1`. The hub persists `subagents` entries on the
+docket's [record](/concepts/record/), so subagent work stays readable in
+Activity and the docket's Subagents view even after local transcripts rotate or
+an ephemeral sandbox exits.
 
 ## When a message goes in
 

@@ -188,6 +188,46 @@ pub fn subscribe(shared: &Shared, sub: &Value, agent: Option<&str>) -> Result<()
     shared.lock().store.push_subscribe(endpoint, p256dh, auth, agent)
 }
 
+/// Whether `push::run` should schedule Web Push delivery for `ev`.
+/// `rex-inbox` pushes this Mac's own local prompts and failures while running,
+/// but cannot see another Mac's (`node`) or a Fleet v2 remote worker's (`binding`).
+pub(crate) fn accepts(ev: &Value, rex_inbox: bool) -> bool {
+    let kind = ev["type"].as_str().unwrap_or_default();
+    if kind != "needs" && kind != "review" && kind != "build" && kind != "turn" && !(kind == "message" && ev["to"] == "me") {
+        return false;
+    }
+    if kind == "needs" && ev["node"].is_null() && ev["binding"].is_null() && rex_inbox {
+        return false;
+    }
+    true
+}
+
+/// Evaluate `notify::still_due` for `ev` and deliver a Web Push if still due.
+pub(crate) async fn deliver_event(shared: &Shared, ev: &Value) -> bool {
+    let Some(n) = crate::notify::still_due(shared, ev) else { return false };
+    let body = if n.body.is_empty() { n.subtitle.clone() } else { format!("{}\n{}", n.subtitle, n.body) };
+    let note = json!({ "title": n.title, "body": body, "tag": n.group, "url": format!("/{}", n.path.trim_start_matches('/')) });
+    let to = route(&shared.lock(), n.docket.as_deref());
+    match (to, n.docket.as_deref()) {
+        (Route::Not, _) => false,
+        (Route::Through(origin), Some(d)) => {
+            through(shared, &origin, d, n.kind, &n.title, &body, &note).await;
+            true
+        }
+        (Route::Sealed(origin), d) => {
+            crate::fleet::relay::send(shared, &origin, d, n.kind, &note).await;
+            true
+        }
+        _ => {
+            if let Err(e) = send_all(shared, &note).await {
+                say!("push: {e:#}");
+                return false;
+            }
+            true
+        }
+    }
+}
+
 /// Push what needs you to every subscribed device (paused live when
 /// `WH_NOTIFY=off` or `notify.enabled` is false).
 pub async fn run(shared: Shared) {
@@ -198,35 +238,13 @@ pub async fn run(shared: Shared) {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(_) => return,
         };
-        if !on() {
-            continue;
-        }
-        let kind = ev["type"].as_str().unwrap_or_default();
-        if kind != "needs" && kind != "review" && kind != "build" && kind != "turn" && !(kind == "message" && ev["to"] == "me") {
-            continue;
-        }
-        // rex-inbox pushes this Mac's prompts and failures while it runs;
-        // it can't see another Mac's.
-        if kind == "needs" && ev["node"].is_null() && crate::notify::rex_inbox_running() {
+        if !on() || !accepts(&ev, crate::notify::rex_inbox_running()) {
             continue;
         }
         let shared = shared.clone();
         tokio::spawn(async move {
             tokio::time::sleep(GRACE).await;
-            let Some(n) = crate::notify::still_due(&shared, &ev) else { return };
-            let body = if n.body.is_empty() { n.subtitle.clone() } else { format!("{}\n{}", n.subtitle, n.body) };
-            let note = json!({ "title": n.title, "body": body, "tag": n.group, "url": format!("/{}", n.path.trim_start_matches('/')) });
-            let to = route(&shared.lock(), n.docket.as_deref());
-            match (to, n.docket.as_deref()) {
-                (Route::Not, _) => {}
-                (Route::Through(origin), Some(d)) => through(&shared, &origin, d, n.kind, &n.title, &body, &note).await,
-                (Route::Sealed(origin), d) => crate::fleet::relay::send(&shared, &origin, d, n.kind, &note).await,
-                _ => {
-                    if let Err(e) = send_all(&shared, &note).await {
-                        say!("push: {e:#}");
-                    }
-                }
-            }
+            let _ = deliver_event(&shared, &ev).await;
         });
     }
 }

@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use super::*;
 use crate::control::accept::{self, Submission};
 use crate::control::admit::tests::{core, entries, kinds, running, worker};
-use crate::execution::spec::{AgentApp, AgentProfile, Placement, Priority, RawRunSpec, Resources, RunSpec, Target};
+use crate::execution::spec::{AgentApp, AgentProfile, Placement, Priority, RawRunSpec, RawWorkspace, Resources, RunSpec, Target, WorkspaceSpec};
 use crate::execution::transition::Evidence;
 use crate::hub::Core;
 
@@ -54,13 +54,23 @@ fn normalize(raw: RawRunSpec) -> std::result::Result<RunSpec, ApiError> {
         Some(RawPlacement::Basic { host }) => Placement::Basic { host },
         Some(RawPlacement::Pool { .. }) => return Err(api_error(ErrorCode::InvalidSpec, "no pools yet")),
     };
+    let workspace = match raw.workspace {
+        RawWorkspace::Folder { path } => WorkspaceSpec::Folder { path },
+        RawWorkspace::Git { repo, base, head, git_ref, mode, lineage } => {
+            let head = match head.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => crate::execution::ids::GitOid::parse(h).map_err(|e| api_error(ErrorCode::InvalidSpec, format!("bad head: {e}")))?,
+                None => crate::control::placement::resolve_git_ref(&repo, git_ref.as_deref())?,
+            };
+            WorkspaceSpec::Git { repo, base, head, mode, lineage }
+        }
+    };
     Ok(RunSpec {
         v: 1,
         target,
         role: raw.role,
         agent: AgentProfile { app, model: raw.agent.model, effort: raw.agent.effort },
         prompt: raw.prompt,
-        workspace: raw.workspace,
+        workspace,
         placement,
         resources: Resources { slots: 1 },
         priority: Priority::Interactive,
@@ -1156,4 +1166,81 @@ async fn r4_a_commands_answer_carries_permitted() {
     let (_, one) = hub.get(&format!("/api/v1/runs/{}", acc.run.hex())).await;
     assert_eq!(v["run"]["permitted"], one["permitted"], "the same as GET's");
     assert_eq!(v["run"]["permitted"], json!(["retry"]), "{v}");
+}
+
+#[tokio::test]
+async fn s141_t23_run_result_file_downloads_and_isolation() {
+    use crate::control::admit::tests::{spec_a, submission};
+    use crate::execution::ids::GitOid;
+    use crate::execution::wire::FileRef;
+    use crate::execution::workspace::ReturnBundle;
+
+    let mut c = core();
+    let acc = accept::submit_in(&mut c, &submission(spec_a(), "f2300000000000000000000000000001")).unwrap();
+    let at = "2026-12-20T12:00:00.000Z";
+
+    let report_bytes = b"# Review Report\nAll checks passed.\n";
+    let report_d = Digest::of(report_bytes);
+    let bundle_bytes = b"PACK-RETURN-BUNDLE-BYTES";
+    let bundle_d = Digest::of(bundle_bytes);
+    let secret_bytes = b"UNRELATED-SECRET-BLOB";
+    let secret_d = Digest::of(secret_bytes);
+
+    {
+        let conn = c.store.conn();
+        for (d, b) in [(&report_d, report_bytes.as_slice()), (&bundle_d, bundle_bytes.as_slice()), (&secret_d, secret_bytes.as_slice())] {
+            conn.execute("INSERT INTO blobs (digest, size, bytes, added_at) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![d.hex(), b.len() as i64, b, at]).unwrap();
+        }
+        let files_json = serde_json::to_string(&vec![FileRef { path: "nested/report.md".into(), digest: report_d.clone(), bytes: report_bytes.len() as u64 }]).unwrap();
+        let bundle_json = serde_json::to_string(&ReturnBundle {
+            digest: bundle_d.clone(),
+            bytes: bundle_bytes.len() as u64,
+            base: GitOid::parse(&"1".repeat(40)).unwrap(),
+            refs: std::collections::BTreeMap::from([("refs/heads/wh/D-1".into(), GitOid::parse(&"2".repeat(40)).unwrap())]),
+        })
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exec_results (run_id, n, name, version, marker, files, bundle, disposition, at) VALUES (?1, 1, 'patch', 1, 'READY', ?2, ?3, 'admitted', ?4)",
+            rusqlite::params![acc.run.hex(), files_json, bundle_json, at],
+        )
+        .unwrap();
+    }
+
+    let hub = Hub::new(c);
+
+    // 1. Admitted result file served inline with strict security headers (sha256: prefix).
+    let (st, hdrs, body) = hub.call("GET", &format!("/api/v1/runs/{}/results/{}", acc.run.hex(), report_d), "").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body.as_bytes(), report_bytes);
+    assert_eq!(hdrs.get(header::CONTENT_TYPE).unwrap(), "text/markdown; charset=utf-8");
+    assert_eq!(hdrs.get(header::CONTENT_DISPOSITION).unwrap(), "inline; filename=\"report.md\"");
+    assert_eq!(hdrs.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    assert_eq!(hdrs.get(header::CONTENT_SECURITY_POLICY).unwrap(), "default-src 'none'; sandbox");
+    assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "private, max-age=31536000, immutable");
+
+    // 2. Bare hex digest + run alias + ?download=1 forces Content-Disposition: attachment.
+    let alias_enc = crate::enc(&acc.alias);
+    let (st, hdrs, body) = hub.call("GET", &format!("/api/v1/runs/{alias_enc}/results/{}?download=1", report_d.hex()), "").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body.as_bytes(), report_bytes);
+    assert_eq!(hdrs.get(header::CONTENT_DISPOSITION).unwrap(), "attachment; filename=\"report.md\"");
+
+    // 3. ReturnBundle digest served as application/octet-stream attachment.
+    let (st, hdrs, body) = hub.call("GET", &format!("/api/v1/runs/{}/results/{}", acc.run.hex(), bundle_d.hex()), "").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body.as_bytes(), bundle_bytes);
+    assert_eq!(hdrs.get(header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+    assert_eq!(hdrs.get(header::CONTENT_DISPOSITION).unwrap().to_str().unwrap(), format!("attachment; filename=\"{}-patch.bundle\"", acc.alias.replace('/', "-")));
+
+    // 4. Unrelated blob in `blobs` (not referenced by this run's exec_results) MUST be refused with 404.
+    let (st, _, body) = hub.call("GET", &format!("/api/v1/runs/{}/results/{}", acc.run.hex(), secret_d), "").await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["code"], "not_found");
+
+    // 5. Invalid digest -> 400; missing run -> 404.
+    let (st, _, _) = hub.call("GET", &format!("/api/v1/runs/{}/results/not-a-digest", acc.run.hex()), "").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = hub.call("GET", &format!("/api/v1/runs/D-999%2Fr1/results/{}", report_d.hex()), "").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 }

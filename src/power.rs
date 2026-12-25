@@ -78,10 +78,26 @@ pub fn parse_switch(v: &str) -> bool {
     !(v.is_empty() || v == "off" || v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
 }
 
+/// Optional live power overrides pushed by a control plane to this Mac's worker
+/// (`config.v1`: `power_keep_awake`, `power_on_battery`). `WH_KEEP_AWAKE` env var
+/// still wins over everything.
+static WORKER_OVERRIDE: Mutex<Option<(Option<bool>, Option<bool>)>> = Mutex::new(None);
+
+/// Apply live worker-config power overrides (pass `None` for either field to fall
+/// back to local `settings.json`) and immediately sync macOS power assertions.
+pub fn set_worker_override(keep_awake: Option<bool>, on_battery: Option<bool>) {
+    {
+        let mut o = WORKER_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+        *o = if keep_awake.is_none() && on_battery.is_none() { None } else { Some((keep_awake, on_battery)) };
+    }
+    sync();
+}
+
 /// `power.keep_awake` and `power.on_battery`, both off by default, with
-/// `WH_KEEP_AWAKE` winning over the first. `None` while `settings.json` is
-/// there but can't be read or parsed (a hand edit half done): the hub keeps
-/// what it had, rather than letting the Mac sleep under someone mid-edit.
+/// `WH_KEEP_AWAKE` winning over the first, then any live worker override, then
+/// `settings.json`. `None` while `settings.json` is there but can't be read or
+/// parsed (a hand edit half done): the hub keeps what it had, rather than letting
+/// the Mac sleep under someone mid-edit.
 fn read() -> Option<(bool, bool)> {
     let raw = match std::fs::read_to_string(crate::settings::path()) {
         Ok(raw) => raw,
@@ -89,11 +105,13 @@ fn read() -> Option<(bool, bool)> {
         Err(_) => return None,
     };
     let set: Value = if raw.trim().is_empty() { json!({}) } else { serde_json::from_str(&raw).ok()? };
+    let ov = *WORKER_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
     let keep = match std::env::var(ENV) {
         Ok(v) => parse_switch(&v),
-        Err(_) => set["power"]["keep_awake"].as_bool().unwrap_or(false),
+        Err(_) => ov.and_then(|(k, _)| k).unwrap_or_else(|| set["power"]["keep_awake"].as_bool().unwrap_or(false)),
     };
-    Some((keep, set["power"]["on_battery"].as_bool().unwrap_or(false)))
+    let battery = ov.and_then(|(_, b)| b).unwrap_or_else(|| set["power"]["on_battery"].as_bool().unwrap_or(false));
+    Some((keep, battery))
 }
 
 /// `power.keep_awake` as the hub reads it (off when it can't).

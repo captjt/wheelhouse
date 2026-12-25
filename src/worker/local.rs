@@ -268,6 +268,12 @@ impl Worker {
         // delivery after it is the worker's, not the wrapper's.
         let mut launch = act.launch.clone();
         launch.then_deliver = None;
+        if launch.disable_codex_mcp
+            && let Some(program) = launch.argv.first().cloned()
+        {
+            let extra = tokio::task::spawn_blocking(move || crate::review::agentcli::codex_mcp_off(&program)).await.unwrap_or_default();
+            apply_codex_mcp_off(&mut launch, extra);
+        }
         launch.env.insert("PATH".into(), self.path_env().await);
         // A remote run's agent reaches `wh` through this worker: its
         // socket, its run and binding, and its token's file. These are the
@@ -641,14 +647,16 @@ impl Worker {
         self.emit(l.control, l.attempt, Lane::Run, EventBody::Hook { event: event.to_string(), session: session.clone(), data })?;
         if event == "Stop"
             && self.is_remote(l.control)
-            && self.control_supports(l.control, "subagents.v1")
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
             let w = self.clone();
-            let control = l.control;
-            let attempt = l.attempt;
+            let (control, attempt) = (l.control, l.attempt);
+            let subagents = self.control_supports(control, "subagents.v1");
             rt.spawn(async move {
-                w.emit_finished_subagents(control, attempt, true).await;
+                if subagents {
+                    w.emit_finished_subagents(control, attempt, true).await;
+                }
+                super::telemetry::flush_attempt(&w, control, attempt).await;
             });
         }
         if event == "SessionStart"
@@ -669,8 +677,20 @@ impl Worker {
                                 say!("worker: ending {} on its new session: {e:#}", l_owned.attempt);
                             }
                         });
-                    } else if let Err(e) = self.end_remote_as(l, ReasonCode::NewSession) {
-                        say!("worker: ending {} on its new session: {e:#}", l.attempt);
+                    } else {
+                        if let Err(e) = self.end_remote_as(l, ReasonCode::NewSession) {
+                            say!("worker: ending {} on its new session: {e:#}", l.attempt);
+                        }
+                        if self.is_remote(l.control)
+                            && let Ok(rt) = tokio::runtime::Handle::try_current()
+                        {
+                            let w = self.clone();
+                            let (control, attempt) = (l.control, l.attempt);
+                            rt.spawn(async move {
+                                super::telemetry::flush_attempt(&w, control, attempt).await;
+                                super::telemetry::forget(&w, control, attempt);
+                            });
+                        }
                     }
                 }
             }
@@ -951,15 +971,37 @@ pub(crate) fn parse_agent_segments(path: &str) -> Option<Vec<&str>> {
     Some(segs)
 }
 
-/// Rebuild a known forwardable `/agent/v1/*` path (and query, for `wait`)
+/// Rebuild a known forwardable `/agent/v1/*` path (and query, for `wait` and `show`)
 /// from parsed segments. Unknown routes and bad parameters return
 /// `None` so the worker answers 404 before any forward.
 pub(crate) fn forward_agent_target(method: &str, segs: &[&str], query: Option<&str>) -> Option<String> {
     match (method, segs) {
         ("GET", ["brief"]) => Some("/agent/v1/brief".into()),
+        ("GET", ["show"]) => {
+            let mut docket = None;
+            if let Some(q) = query {
+                for kv in q.split('&').filter(|s| !s.is_empty()) {
+                    let v = kv.strip_prefix("docket=")?;
+                    if v.is_empty() || v.len() > 40 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                        return None;
+                    }
+                    docket = Some(v);
+                }
+            }
+            match docket {
+                Some(d) => Some(format!("/agent/v1/show?docket={d}")),
+                None => Some("/agent/v1/show".into()),
+            }
+        }
+        ("POST", ["intent"]) => Some("/agent/v1/intent".into()),
+        ("POST", ["set"]) => Some("/agent/v1/set".into()),
+        ("GET", ["whoami"]) => Some("/agent/v1/whoami".into()),
         ("POST", ["recall"]) => Some("/agent/v1/recall".into()),
         ("POST", ["memory"]) => Some("/agent/v1/memory".into()),
+        ("POST", ["memory", "forget"]) => Some("/agent/v1/memory/forget".into()),
+        ("POST", ["memory", "context"]) => Some("/agent/v1/memory/context".into()),
         ("POST", ["note"]) => Some("/agent/v1/note".into()),
+        ("GET", ["messages"]) => Some("/agent/v1/messages".into()),
         ("POST", ["messages"]) => Some("/agent/v1/messages".into()),
         ("GET", ["messages", "wait"]) => {
             let mut params = Vec::new();
@@ -976,7 +1018,24 @@ pub(crate) fn forward_agent_target(method: &str, segs: &[&str], query: Option<&s
             }
             if params.is_empty() { Some("/agent/v1/messages/wait".into()) } else { Some(format!("/agent/v1/messages/wait?{}", params.join("&"))) }
         }
+        ("GET", ["messages", n]) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<i64>().is_ok() => Some(format!("/agent/v1/messages/{n}")),
         ("POST", ["messages", n, "reply"]) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<i64>().is_ok() => Some(format!("/agent/v1/messages/{n}/reply")),
+        ("GET", ["checks"]) => {
+            let mut repo = None;
+            if let Some(q) = query {
+                for kv in q.split('&').filter(|s| !s.is_empty()) {
+                    let v = kv.strip_prefix("repo=")?;
+                    if !crate::memory::valid_repo(v) {
+                        return None;
+                    }
+                    repo = Some(v);
+                }
+            }
+            match repo {
+                Some(r) => Some(format!("/agent/v1/checks?repo={r}")),
+                None => Some("/agent/v1/checks".into()),
+            }
+        }
         ("POST", ["artifacts"]) => Some("/agent/v1/artifacts".into()),
         ("GET", ["images"]) => Some("/agent/v1/images".into()),
         ("GET", ["images", raw]) => {
@@ -1069,11 +1128,11 @@ impl Agents {
                 if let Err(ms) = HOOKS.take(l.binding, "hook", 20.0, 200.0) {
                     return too_fast(ms);
                 }
-                self.hook(&l, &bytes)
+                self.hook(&l, &own, &bytes).await
             }
             ("POST", ["share"]) => self.share(&l, &own, &bytes).await,
             ("POST", ["share", "stop"]) => self.share_stop(&l, &own, &bytes).await,
-            ("POST", ["checks"]) => self.checks(&l, &own),
+            ("POST", ["checks"]) => self.checks(&l, &own).await,
             ("GET", ["checks", run]) => {
                 // Only this run's own check runs.
                 if !run.starts_with(&format!("{}-", l.attempt)) {
@@ -1093,9 +1152,13 @@ impl Agents {
                 if let Err(e) = self.w.claim_token(&l, false).await {
                     say!("worker: renewing {}'s run token: {e:#}", l.attempt);
                 }
-                // Recall and remember are the run's repo's, as this worker
-                // reads it from the run's folder: never the caller's.
-                let body = if matches!(segs.as_slice(), ["recall"] | ["memory"]) { self.run_repo_body(&l, &bytes).await } else { bytes.to_vec() };
+                // Recall, remember, forget, and memory context are scoped to the
+                // run's repo, as this worker reads it from the run's folder.
+                let body = if matches!(segs.as_slice(), ["recall"] | ["memory"] | ["memory", "forget"] | ["memory", "context"]) {
+                    self.run_repo_body(&l, &bytes).await
+                } else {
+                    bytes.to_vec()
+                };
                 // A wait holds as long as it asked, then some.
                 let secs = if segs.as_slice() == ["messages", "wait"] {
                     parts.uri.query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("timeout=")).and_then(|t| t.parse::<u64>().ok())).unwrap_or(300).min(900) + 30
@@ -1163,16 +1226,66 @@ impl Agents {
         None
     }
 
-    /// A hook becomes a `Hook` event on the attempt's stream,
-    /// after its `Started` (`Worker::hook_event`).
-    fn hook(&self, l: &super::journal::Launch, body: &[u8]) -> Response {
+    /// A hook becomes a durable `Hook` event on the attempt's stream, after its
+    /// `Started` (`Worker::hook_event`). On `SessionStart` / `UserPromptSubmit`
+    /// (unless memory is explicitly off), also synchronously asks the control
+    /// plane for centralized memory context (`POST /agent/v1/memory/context`)
+    /// with a tight timeout, degrading gracefully to `{}` if unreachable or slow.
+    async fn hook(&self, l: &super::journal::Launch, token: &str, body: &[u8]) -> Response {
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let Some(event) = v["event"].as_str().filter(|e| !e.is_empty() && e.len() <= 64) else {
             return agent_error(ErrorCode::Malformed, "A hook names its event.");
         };
-        match self.w.hook_event(l, event, v["agent"].as_str().unwrap_or("agent"), &v["payload"]) {
-            Ok(()) => (StatusCode::OK, Json(json!({}))).into_response(),
-            Err(e) => failed(e),
+        let agent = v["agent"].as_str().unwrap_or("agent");
+        if v["payload"]["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+            return (StatusCode::OK, Json(json!({}))).into_response();
+        }
+        if let Err(e) = self.w.hook_event(l, event, agent, &v["payload"]) {
+            return failed(e);
+        }
+        let explicit_mode = v["memory"].as_str().map_or(crate::memory::Mode::Recall, |s| crate::memory::Mode::parse(s).unwrap_or(crate::memory::Mode::Off));
+        let explicit_auto = v["memory_auto"].as_bool().unwrap_or(true);
+        if !crate::memory::wanted(agent, event, explicit_mode, explicit_auto) {
+            return (StatusCode::OK, Json(json!({}))).into_response();
+        }
+        let pin = match self.w.pins() {
+            Ok(p) => p.into_iter().find(|p| p.control == l.control && p.stopped.is_none()),
+            Err(_) => None,
+        };
+        let Some(pin) = pin else {
+            return (StatusCode::OK, Json(json!({}))).into_response();
+        };
+        let cwd = l.activation.as_ref().and_then(|a| a.activate.as_ref()).map(|a| std::path::PathBuf::from(&a.launch.cwd));
+        let repo = match cwd {
+            Some(c) => tokio::time::timeout(std::time::Duration::from_millis(500), tokio::task::spawn_blocking(move || crate::memory::repo_of_dir(&c)))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten(),
+            None => None,
+        };
+        let req = json!({
+            "event": event,
+            "agent": agent,
+            "payload": v["payload"],
+            "repo": repo,
+            "memory": v["memory"],
+            "memory_auto": v["memory_auto"],
+        });
+        let timeout = std::time::Duration::from_millis(if event == "UserPromptSubmit" { 3_500 } else { 1_500 });
+        match signed(&self.w, &pin, "POST", "/agent/v1/memory/context", serde_json::to_vec(&req).unwrap_or_default(), Some(token), timeout).await {
+            Ok((200, _, bytes)) => {
+                let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                (StatusCode::OK, Json(val)).into_response()
+            }
+            Ok((status, _, _)) => {
+                say!("worker: memory context for {} answered HTTP {status}; continuing without context", l.attempt);
+                (StatusCode::OK, Json(json!({}))).into_response()
+            }
+            Err(e) => {
+                say!("worker: memory context for {} failed: {e:#}; continuing without context", l.attempt);
+                (StatusCode::OK, Json(json!({}))).into_response()
+            }
         }
     }
 
@@ -1262,21 +1375,57 @@ impl Agents {
         (StatusCode::OK, Json(json!({ "stopped": mine.len() }))).into_response()
     }
 
-    /// `wh check` from a remote run's pane: its repo's checks, by this Mac's
-    /// settings, run here in the run's folder (the worker that holds the
-    /// checkout), each reported to the run's control plane as it finishes.
+    /// `wh check` from a remote run's pane: fetches the repo's check specs from
+    /// Studio (`GET /agent/v1/checks`), runs them here in the run's folder (the
+    /// worker that holds the checkout), and reports each result back to Studio.
     /// They're **reported**, never witnessed (M4 repeats them).
-    fn checks(&self, l: &super::journal::Launch, token: &str) -> Response {
+    async fn checks(&self, l: &super::journal::Launch, token: &str) -> Response {
         let Some(cwd) = l.activation.as_ref().and_then(|a| a.activate.as_ref()).map(|a| a.launch.cwd.clone()) else {
             return agent_error(ErrorCode::NotFound, "This run has no folder here.");
         };
-        let cfg = match crate::build::config::load() {
-            Ok(c) => c,
-            Err(e) => return agent_error(ErrorCode::InvalidState, &format!("This Mac's settings don't read: {e:#}")),
-        };
-        let t = match crate::checks::target_for_dir(&cfg, std::path::Path::new(&cwd)) {
-            Ok(t) => t,
-            Err(e) => return agent_error(ErrorCode::InvalidState, &format!("{e:#}")),
+        let local_path = crate::build::config::load().ok().map(|c| c.path_dirs).unwrap_or_default();
+        let cwd_path = std::path::PathBuf::from(&cwd);
+        let repo_hint = tokio::time::timeout(std::time::Duration::from_millis(500), tokio::task::spawn_blocking(move || crate::memory::repo_of_dir(&cwd_path)))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .filter(|r| crate::memory::valid_repo(r));
+        let pin = self.w.pins().ok().and_then(|p| p.into_iter().find(|p| p.control == l.control && p.stopped.is_none()));
+        let t = match &pin {
+            Some(pin) => {
+                let path = match &repo_hint {
+                    Some(r) => format!("/agent/v1/checks?repo={r}"),
+                    None => "/agent/v1/checks".into(),
+                };
+                match signed(&self.w, pin, "GET", &path, Vec::new(), Some(token), std::time::Duration::from_secs(15)).await {
+                    Ok((200, _, bytes)) => {
+                        #[derive(Deserialize)]
+                        struct SpecResp {
+                            repo: String,
+                            checks: Vec<crate::build::config::CheckSpec>,
+                        }
+                        match serde_json::from_slice::<SpecResp>(&bytes) {
+                            Ok(resp) => crate::checks::Target { repo: resp.repo, dir: std::path::PathBuf::from(&cwd), base: None, specs: resp.checks, path: local_path },
+                            Err(e) => return agent_error(ErrorCode::Unavailable, &format!("Studio's check specs didn't parse: {e}")),
+                        }
+                    }
+                    // Older control plane without `GET /agent/v1/checks`: fall back to local build.lua.
+                    Ok((404, _, _)) => match crate::build::config::load().and_then(|cfg| crate::checks::target_for_dir(&cfg, std::path::Path::new(&cwd))) {
+                        Ok(t) => t,
+                        Err(e) => return agent_error(ErrorCode::InvalidState, &format!("{e:#}")),
+                    },
+                    Ok((status, headers, bytes)) => {
+                        let mut res = (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), bytes).into_response();
+                        if let Some(ct) = headers.get(axum::http::header::CONTENT_TYPE) {
+                            res.headers_mut().insert(axum::http::header::CONTENT_TYPE, ct.clone());
+                        }
+                        return res;
+                    }
+                    Err(e) => return agent_error(ErrorCode::Unavailable, &format!("Couldn't fetch check specs from Studio: {e:#}")),
+                }
+            }
+            None => return agent_error(ErrorCode::Unavailable, "This run's control plane isn't linked here now."),
         };
         if t.specs.is_empty() {
             return agent_error(ErrorCode::InvalidState, &format!("{} has no checks yet: add them in Settings, under Repos, or in build.lua", t.repo));
@@ -1288,7 +1437,6 @@ impl Agents {
             return agent_error(ErrorCode::InvalidState, &format!("This run's checks are already running ({r})."));
         }
         check_runs(|m| m.insert(run.clone(), CheckRun { names: names.clone(), ..CheckRun::default() }));
-        let pin = self.w.pins().ok().and_then(|p| p.into_iter().find(|p| p.control == l.control));
         let (w, token, id) = (self.w.clone(), token.to_string(), run.clone());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::checks::Ran>();
         let ran_id = run.clone();
@@ -1327,6 +1475,15 @@ impl Agents {
             });
         });
         (StatusCode::OK, Json(json!({ "run": run, "checks": names }))).into_response()
+    }
+}
+
+/// Apply worker-resolved Codex MCP-disabling flags to an activated `Launch`
+/// and clear the flag so it isn't applied twice.
+pub(crate) fn apply_codex_mcp_off(launch: &mut crate::execution::wire::Launch, extra: Vec<String>) {
+    if launch.disable_codex_mcp {
+        launch.argv.extend(extra);
+        launch.disable_codex_mcp = false;
     }
 }
 

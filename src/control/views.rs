@@ -19,7 +19,7 @@ use crate::execution::ids::{AttemptRef, Digest, EffectId, GitOid, ProviderId, Ru
 use crate::execution::state::{AttemptPhase, Desired, Observation, RunState, RunStatus};
 use crate::execution::views::{AttemptBrief, LineageCheckpoint, LineageState, LineageView, LinkView, PoolKind, PoolMember, PoolView, ProviderView, RuntimeView, WorkerView};
 use crate::execution::wire::{CapacityNow, Coverage, PoolOffer};
-use crate::execution::worker::{Capabilities, CreateIdempotency, Grant, ProviderKind, WorkerKind, WorkerState};
+use crate::execution::worker::{Capabilities, CreateIdempotency, Grant, ProviderKind, WorkerConfig, WorkerConfigReport, WorkerKind, WorkerState};
 use crate::execution::workspace::Checkpoint;
 
 /// A worker's link facts, which the store doesn't hold. `worker_api::Links`
@@ -30,6 +30,10 @@ pub trait LinkSource {
     fn runtimes(&self, w: WorkerId) -> Option<Vec<RuntimeSeen>>; // its last inventory's; none before its first since boot
     /// Link facts for a provider (`ProviderView.link`).
     fn provider_link(&self, _p: ProviderId) -> Option<LinkView> {
+        None
+    }
+    /// Live remote bindings state (`Core::live`) so change-feed run views include `live`.
+    fn live_bindings(&self) -> Option<crate::control::live::Bindings> {
         None
     }
 }
@@ -82,6 +86,48 @@ pub fn run_object(c: &Connection, id: RunId) -> Result<Option<RunObject>> {
     Ok(Some(RunObject { run: r.state_with(states, results), permitted }))
 }
 
+/// Add a live remote binding's `live: {state, state_since, prompt, seen}` and
+/// any T11 `blocked_by: {delivery, state}` on the current attempt's binding.
+/// Shared between `GET /api/v1/runs*` and the `/api/v1/snapshot` + `/api/v1/changes` feed.
+pub fn enrich_run(c: &Connection, live: &super::live::Bindings, v: &mut serde_json::Value) -> Result<()> {
+    use serde_json::{Value, json};
+    let current = v["current"].as_u64();
+    let Some(attempts) = v["attempts"].as_array_mut() else { return Ok(()) };
+    let Some(cur) = attempts.iter_mut().find(|a| a["attempt"]["n"].as_u64() == current) else { return Ok(()) };
+    let mut seen = cur.get("observation").cloned().unwrap_or(Value::Null);
+    let Some(binding) = cur.get_mut("binding").and_then(Value::as_object_mut) else { return Ok(()) };
+    if binding.get("state").and_then(Value::as_str) == Some("released") {
+        return Ok(());
+    }
+    let Some(bid) = binding.get("binding").and_then(Value::as_str).and_then(|s| crate::execution::ids::BindingId::parse(s).ok()) else {
+        return Ok(());
+    };
+    let generation = binding.get("generation").and_then(Value::as_u64).unwrap_or(1) as u32;
+    if let Some((delivery, state)) = super::bindings::blocking(c, bid, generation)? {
+        binding.insert("blocked_by".into(), json!({ "delivery": delivery, "state": state }));
+    }
+    if v["status"].as_str() != Some("ended")
+        && let Some(agent) = super::live::agent(c, bid)?
+        && agent.live()
+    {
+        if seen.get("quality").and_then(Value::as_str) != Some("unreachable")
+            && let Some((w_obs, last_seen)) = c
+                .query_row("SELECT obs_quality, last_seen_at FROM exec_workers WHERE worker_id = ?1", [agent.worker.hex()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+            && w_obs == "unreachable"
+        {
+            seen = json!({ "quality": "unreachable", "since": last_seen.unwrap_or_default() });
+        }
+        v["live"] = match live.get(bid) {
+            Some(view) => view.live_json(seen),
+            None => json!({ "state": null, "state_since": null, "prompt": null, "seen": seen }),
+        };
+    }
+    Ok(())
+}
+
 /// What a command may do to a run now (`permitted`), in its order.
 pub fn permitted(r: &RunRow, current: Option<&AttemptRow>) -> Vec<&'static str> {
     let phase = current.map(|a| a.phase).filter(|p| *p != AttemptPhase::Ended);
@@ -121,18 +167,22 @@ pub fn effective_slots(grant: &Grant, caps: Option<&Capabilities>) -> Option<u32
 /// (`Clock::wall`), which an observation's age counts to. None for a
 /// worker there isn't.
 pub fn worker_view(c: &Connection, w: WorkerId, links: &dyn LinkSource, now: &str) -> Result<Option<WorkerView>> {
-    type Row = (String, String, String, i64, i64, String, Option<String>, Option<String>, String);
+    type Row = (String, String, String, i64, i64, String, Option<String>, Option<String>, String, Option<String>, Option<String>);
     let row: Option<Row> = c
-        .query_row("SELECT label, kind, state, enrollment, revision, grant_json, capabilities, last_seen_at, obs_quality FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
-        })
+        .query_row(
+            "SELECT label, kind, state, enrollment, revision, grant_json, capabilities, last_seen_at, obs_quality, config_json, config_report_json FROM exec_workers WHERE worker_id = ?1",
+            [w.hex()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+        )
         .optional()?;
-    let Some((label, kind, state, enrollment, revision, grant, caps, last_seen_at, quality)) = row else { return Ok(None) };
+    let Some((label, kind, state, enrollment, revision, grant, caps, last_seen_at, quality, config_raw, config_report_raw)) = row else { return Ok(None) };
     let kind: WorkerKind = cs::parse(&kind)?;
     let state: WorkerState = cs::parse(&state)?;
     let grant: Grant = serde_json::from_str(&grant).with_context(|| format!("worker {w}'s grant"))?;
     // What a worker sent that this build can't read is shown as unknown.
     let capabilities: Option<Capabilities> = caps.and_then(|x| serde_json::from_str(&x).ok());
+    let config: Option<WorkerConfig> = config_raw.and_then(|x| serde_json::from_str::<WorkerConfig>(&x).ok()).filter(|cfg| cfg.revision > 0 || !cfg.is_empty());
+    let config_report: Option<WorkerConfigReport> = config_report_raw.and_then(|x| serde_json::from_str(&x).ok());
     let slots = effective_slots(&grant, capabilities.as_ref());
     let charged = cs::charged(c, &cs::slot_class(w))?.min(u64::from(u32::MAX)) as u32;
     // Its last report, with the control plane's own numbers for its slots:
@@ -221,6 +271,8 @@ pub fn worker_view(c: &Connection, w: WorkerId, links: &dyn LinkSource, now: &st
         attempts,
         quarantine_reason,
         last_seen_at,
+        config,
+        config_report,
     }))
 }
 

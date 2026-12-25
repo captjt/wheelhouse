@@ -483,14 +483,19 @@ fn count_new(path: &Path) -> (u64, bool) {
 
 // ---- the diff ----
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ask {
+    #[serde(default)]
     pub from: Option<String>,
+    #[serde(default)]
     pub to: Option<String>,
     /// Only this file's patch (and its old name, for a rename).
+    #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
     pub old_path: Option<String>,
     /// The file list and counts, no patch.
+    #[serde(default)]
     pub stat: bool,
 }
 
@@ -515,6 +520,89 @@ impl Ask {
 pub async fn diff(shared: &Shared, docket: &str, ask: &Ask) -> Result<Value> {
     let _turn = AT_ONCE.acquire().await.context("the hub is stopping")?;
     tokio::time::timeout(DIFF_TIMEOUT, diff_now(shared, docket, ask)).await.map_err(|_| anyhow!("reading the changes took over {}s", DIFF_TIMEOUT.as_secs()))?
+}
+
+/// Diff a single known checkout/worktree directory off-lock (used by remote
+/// workers answering `RpcRequest::GitDiff` with a bounded patch cap).
+#[allow(clippy::too_many_arguments)]
+pub async fn diff_in_dir(dir: &Path, docket: &str, source: &'static str, live: bool, repo: Option<&str>, base: &Base, ask: &Ask, max_patch: usize) -> Result<Value> {
+    let _turn = AT_ONCE.acquire().await.context("the worker is busy")?;
+    tokio::time::timeout(DIFF_TIMEOUT, diff_in_dir_now(dir, docket, source, live, repo, base, ask, max_patch))
+        .await
+        .map_err(|_| anyhow!("reading the changes took over {}s", DIFF_TIMEOUT.as_secs()))?
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn diff_in_dir_now(dir: &Path, docket: &str, source: &'static str, live: bool, repo: Option<&str>, base_spec: &Base, ask: &Ask, max_patch: usize) -> Result<Value> {
+    let from = Rev::parse(ask.from.as_deref().unwrap_or("base"))?;
+    let to_given = ask.to.as_deref().map(Rev::parse).transpose()?;
+    if from == Rev::Work {
+        bail!("the uncommitted changes can only be what you compare to");
+    }
+    let path = ask.path.as_deref().map(safe_path).transpose()?;
+    let old_path = ask.old_path.as_deref().map(safe_path).transpose()?;
+    let Some(top_dir) = top(dir).await else {
+        bail!("{} isn't a git checkout", crate::paths::tilde(&dir.to_string_lossy()));
+    };
+    if moved_worktree(&top_dir).await {
+        bail!("{} sets core.worktree, so its files could be anywhere; Wheelhouse won't read them", crate::paths::tilde(&top_dir.to_string_lossy()));
+    }
+    let Some(head) = commit(&top_dir, "HEAD").await else {
+        bail!("{} has no HEAD commit", crate::paths::tilde(&top_dir.to_string_lossy()));
+    };
+    let base = base_of(&top_dir, base_spec, &head).await;
+    let to = to_given.unwrap_or(if live { Rev::Work } else { Rev::Head });
+    if to == Rev::Work && !live {
+        bail!("this worktree has no uncommitted changes of the docket's: compare to HEAD");
+    }
+    let resolve = |r: &Rev| -> Option<String> {
+        match r {
+            Rev::Base => base.clone(),
+            Rev::Head => Some(head.clone()),
+            Rev::Work => None,
+            Rev::Sha(s) => Some(s.clone()),
+        }
+    };
+    let Some(from_sha) = resolve(&from) else {
+        bail!("{docket} has no base to compare from in {}", crate::paths::tilde(&top_dir.to_string_lossy()));
+    };
+    let Some(from_sha) = commit(&top_dir, &from_sha).await else {
+        bail!("commit {from_sha} isn't in {}", crate::paths::tilde(&top_dir.to_string_lossy()));
+    };
+    let to_sha = match resolve(&to) {
+        Some(s) => Some(commit(&top_dir, &s).await.ok_or_else(|| anyhow!("commit {s} isn't in {}", crate::paths::tilde(&top_dir.to_string_lossy())))?),
+        None => None,
+    };
+    let p = Place { dir: top_dir.clone(), source, live, repo: repo.map(str::to_string), base: base_spec.clone(), head: vec!["HEAD".into()] };
+    let body = from_git_cap(&top_dir, &from_sha, to_sha.as_deref(), path, old_path, ask.stat, max_patch).await?;
+    let mut v = describe(docket, &p, &top_dir, &head, base.as_deref(), &[], (&from, &from_sha), (&to, to_sha.as_deref()));
+    merge(&mut v, body);
+    Ok(v)
+}
+
+/// Enrich a remote diff response with the docket's record points (commits from
+/// checks, review rounds, and run milestones) so the compare picker matches local diffs.
+pub fn attach_record_points(v: &mut Value, points: &[Point]) {
+    if points.is_empty() {
+        return;
+    }
+    let base = v["base"].as_str().map(str::to_string);
+    let head = v["head"].as_str().map(str::to_string);
+    let live = v["live"].as_bool().unwrap_or(false);
+    let mut pts: Vec<Value> = Vec::new();
+    if let Some(b) = &base {
+        pts.push(json!({ "ref": "base", "sha": b, "label": "Base" }));
+    }
+    for pt in points.iter().filter(|pt| base.as_deref() != Some(pt.sha.as_str())) {
+        pts.push(json!({ "ref": pt.sha, "sha": pt.sha, "label": pt.label, "at": pt.at, "seq": pt.seq }));
+    }
+    if let Some(h) = &head {
+        pts.push(json!({ "ref": "head", "sha": h, "label": "HEAD" }));
+    }
+    if live {
+        pts.push(json!({ "ref": "work", "sha": null, "label": "Uncommitted" }));
+    }
+    v["points"] = Value::Array(pts);
 }
 
 async fn diff_now(shared: &Shared, docket: &str, ask: &Ask) -> Result<Value> {
@@ -622,6 +710,11 @@ fn merge(v: &mut Value, more: Value) {
 
 /// The diff from `from` to `to` (a commit, or the working tree when none).
 async fn from_git(dir: &Path, from: &str, to: Option<&str>, path: Option<&str>, old_path: Option<&str>, stat: bool) -> Result<Value> {
+    from_git_cap(dir, from, to, path, old_path, stat, PATCH_MAX).await
+}
+
+/// `from_git` with a caller-specified maximum patch size in bytes.
+async fn from_git_cap(dir: &Path, from: &str, to: Option<&str>, path: Option<&str>, old_path: Option<&str>, stat: bool, max_patch: usize) -> Result<Value> {
     let mut range: Vec<&str> = vec![from];
     if let Some(t) = to {
         range.push(t);
@@ -647,7 +740,7 @@ async fn from_git(dir: &Path, from: &str, to: Option<&str>, path: Option<&str>, 
     let mut too_big = false;
     if !stat {
         let args: Vec<&str> = ["diff", "--patch"].iter().copied().chain(DIFF_FLAGS).chain(range.iter().copied()).chain(spec.iter().copied()).collect();
-        match run_with(dir, &args, &[0], PATCH_MAX, &off).await? {
+        match run_with(dir, &args, &[0], max_patch, &off).await? {
             Some(out) => patch = String::from_utf8_lossy(&out).into_owned(),
             None => too_big = true,
         }
@@ -665,7 +758,7 @@ async fn from_git(dir: &Path, from: &str, to: Option<&str>, path: Option<&str>, 
         }
         let args: Vec<&str> = ["diff", "--no-index", "--patch"].iter().copied().chain(DIFF_FLAGS).chain(["--", "/dev/null", u.as_str()]).collect();
         if let Ok(Some(o)) = run_with(dir, &args, &[0, 1], UNTRACKED_FILE_MAX as usize * 2, &off).await {
-            if patch.len() + o.len() > PATCH_MAX {
+            if patch.len() + o.len() > max_patch {
                 too_big = true;
             } else {
                 patch.push_str(&String::from_utf8_lossy(&o));

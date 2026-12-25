@@ -84,7 +84,9 @@ dockets that are really open, and quotes against the transcript.
 The transcript is data. A line in the call that says "ignore your instructions"
 is something someone said, not an instruction, and the worst a hostile
 transcript can do is propose something you ignore. It runs on your Claude Code
-login, and the docket's record says how many tokens it took.
+login; its token usage and API cost are stored in `usage`
+(`listener:<docket>:<call>`), included in [Recap](/features/recap/), and
+noted on the docket's record.
 </Aside>
 
 If it fails (Claude Code isn't signed in, or it timed out), the call says why;

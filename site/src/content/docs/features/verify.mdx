@@ -55,6 +55,14 @@ wh check D-12          # start them
 wh check D-12 --wait   # print each result; exits non-zero when a required one fails
 ```
 
+On a remote Fleet v2 Build lineage, **Run checks** and `wh check S-12`
+fetch the worktree's live HEAD via `interactive.v1` and dispatch
+`Command::RunChecks` to that worker. Worker-reported check results appear
+in **Verify** as `observed` (`what: "check-report"`) entries marked
+**said**, beside any **witnessed** `check` entries the Studio ran itself. A
+reported check never overwrites a witnessed check or satisfies a Build or
+done gate.
+
 ### In a Build
 
 The checks run after the checker passes the branch, at that commit, before
@@ -121,8 +129,8 @@ What needs a look beyond your asks, worst first, in the Inbox and from
 | **Build**, **Review** | A protocol stopped and needs you: an error, a stall, a refusal. |
 | **Failing** | A required check fails on an open docket. |
 | **Held** | On hold, with the reason. |
-| **Long** | An agent has worked over an hour without finishing a turn. |
-| **Quiet** | Nothing for a week, and no agent on it. |
+| **Long** | An agent (local or on a remote Fleet v2 worker, naming the worker) has worked over an hour without finishing a turn. |
+| **Quiet** | Nothing for a week, and no local or remote agent active on it. |
 | **Your word** | Closed on your word, in the last week. |
 
 ## What it doesn't promise

@@ -162,13 +162,13 @@ impl Guarded {
 }
 
 /// Whether a request answers a permission prompt: `POST` to a docket's
-/// approve, deny or pick, or to an answer by binding.
+/// approve, deny or pick, or to an answer or pick by binding.
 pub fn answers_a_prompt(method: &Method, path: &str) -> bool {
     if method != Method::POST {
         return false;
     }
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    matches!(parts.as_slice(), ["", "api", "dockets", _, "approve" | "deny" | "pick"] | ["", "api", "v1", "bindings", _, "answer"])
+    matches!(parts.as_slice(), ["", "api", "dockets", _, "approve" | "deny" | "pick"] | ["", "api", "v1", "bindings", _, "answer" | "pick"])
 }
 
 /// Whether a request writes Settings: `POST` to `/api/settings*` writes,
@@ -196,9 +196,13 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
 /// - `PUT` / `DELETE /api/v1/pools/{name}`
 /// - `POST /api/v1/workers/invites`
 /// - `POST /api/v1/workers/{worker}/commands`
+/// - `POST /api/v1/workers/{worker}/adopt`
+/// - `PATCH /api/v1/workers/{worker}/config`
 /// - `POST /api/v1/bindings/{binding}/deliveries` (typing into a remote
-///   agent's pane, the fleet's `/send`) and
-///   `POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve`
+///   agent's pane, the fleet's `/send`),
+///   `POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve`, and
+///   `POST /api/v1/bindings/{binding}/focus`
+/// - `GET /api/v1/workers/{worker}/browse`
 /// - `POST /api/review/retry`
 ///
 /// `/api/review/post` is handled in `review_native_post` via caller classification
@@ -213,12 +217,18 @@ pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
                 | ["", "api", "v1", "lineages", _, "commands"]
                 | ["", "api", "v1", "workers", "invites"]
                 | ["", "api", "v1", "workers", _, "commands"]
+                | ["", "api", "v1", "workers", _, "adopt"]
                 | ["", "api", "v1", "providers", _, "commands"]
+                | ["", "api", "v1", "auth", "tokens"]
                 | ["", "api", "v1", "bindings", _, "deliveries"]
                 | ["", "api", "v1", "bindings", _, "deliveries", _, "resolve"]
+                | ["", "api", "v1", "bindings", _, "focus"]
                 | ["", "api", "review", "retry"]
         ),
-        Method::PUT | Method::DELETE => matches!(parts.as_slice(), ["", "api", "v1", "pools", _]),
+        Method::GET => matches!(parts.as_slice(), ["", "api", "v1", "workers", _, "browse"] | ["", "api", "v1", "auth", "tokens"]),
+        Method::PATCH => matches!(parts.as_slice(), ["", "api", "v1", "workers", _, "config"]),
+        Method::PUT => matches!(parts.as_slice(), ["", "api", "v1", "pools", _]),
+        Method::DELETE => matches!(parts.as_slice(), ["", "api", "v1", "pools", _] | ["", "api", "v1", "auth", "tokens", _]),
         _ => false,
     }
 }
@@ -427,7 +437,7 @@ fn run_brief(program: &str, args: &[&str]) -> anyhow::Result<String> {
 }
 
 /// The process table, pid to parent pid and command, from `ps` (a second at most).
-fn processes() -> anyhow::Result<BTreeMap<u32, Proc>> {
+pub(crate) fn processes() -> anyhow::Result<BTreeMap<u32, Proc>> {
     Ok(table(&run_brief("ps", &["-A", "-o", "pid=,ppid=,comm="])?))
 }
 
@@ -481,7 +491,7 @@ pub enum PeerCheck {
 
 /// Check whether `pid` descends from an agent pane, returning the matching
 /// [`AgentProc`] when it does.
-fn descends_agent(pid: u32, procs: &BTreeMap<u32, Proc>, agents: &BTreeMap<u32, AgentProc>) -> Option<Result<AgentProc, ()>> {
+pub(crate) fn descends_agent(pid: u32, procs: &BTreeMap<u32, Proc>, agents: &BTreeMap<u32, AgentProc>) -> Option<Result<AgentProc, ()>> {
     if pid == 0 || !procs.contains_key(&pid) {
         return Some(Err(()));
     }
@@ -679,7 +689,7 @@ fn check_loopback_agent_with(
 
 /// The refusal, in the route's own shape: the owner API's `{"error":
 /// ApiError}` for `/api/v1/*`, the legacy `{"error": text, "code"}` else.
-fn refuse(path: &str, message: &str) -> Response {
+pub(crate) fn refuse(path: &str, message: &str) -> Response {
     if path.starts_with("/api/v1/") {
         let e = crate::control::accept::api_error(crate::execution::codes::ErrorCode::Forbidden, message);
         return (StatusCode::FORBIDDEN, Json(json!({ "error": e }))).into_response();

@@ -171,7 +171,9 @@ fn r2_proto_s5_what_pack_packs_fits_the_body_limit() {
         .collect();
     let packed = crate::worker::link::pack(events, &t);
     let header: Header = serde_json::from_value(fixture("wire/exchange.json")["exchanges"][0]["request"]["header"].clone()).unwrap();
-    let body = serde_json::to_vec(&ExchangeRequest { header, ack_commands: 0, events: packed, inventory: None, wait_ms: 0 }).unwrap();
+    let body =
+        serde_json::to_vec(&ExchangeRequest { header, ack_commands: 0, events: packed, inventory: None, wait_ms: 0, rpc_replies: vec![], config_report: None, capabilities: None })
+            .unwrap();
     assert!(body.len() <= t.max_body_bytes as usize, "{} bytes", body.len());
 }
 

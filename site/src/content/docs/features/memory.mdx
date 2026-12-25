@@ -58,8 +58,16 @@ being handed out. Either way, the old version stays on the record.
 ### In a fleet
 
 An agent [run](/fleet/runs/) on a worker <Experimental of="fleet" tag />
-recalls and remembers through the Studio, for its run's repo only. What it
-remembers is kept on the Studio, as an agent's memory there would be.
+uses centralized Studio memory through its scoped run token for its run's
+repo:
+
+- **Automatic hook hand-outs:** Claude Code and Codex hooks synchronously
+  fetch matching memories from the Studio on `SessionStart` and
+  `UserPromptSubmit` via `POST /agent/v1/memory/context`, degrading cleanly
+  if the Studio is unreachable.
+- **Full CLI parity:** `wh recall`, `wh remember`, and `wh forget`
+  (`/agent/v1/memory/forget`) reach the Studio directly. Entries written
+  from a worker carry `reported_by {worker, label}` attribution.
 
 ### On two Macs
 
@@ -77,8 +85,9 @@ stands with **Keep this one** on its page, or `wh memory keep ID`.
 
 ## How agents get it
 
-Claude Code's [hooks](/concepts/agents/#what-agents-get-from-memory) ask the hub
-for memory at two moments:
+Claude Code and Codex [hooks](/concepts/agents/#what-agents-get-from-memory)
+(`wh hooks install`) ask the hub (or Studio, on a remote worker) for memory
+at two moments:
 
 - **When a session starts,** a line saying how many memories the repo has, and
   to run `wh recall` before relying on an assumption about how the repo works.
@@ -102,8 +111,9 @@ wh remember "…" --replaces 350fc8798fab      # a newer version of one
 wh forget 350fc8798fab --why "moved to CI"
 ```
 
-Only Claude Code is handed memory by its hooks. Codex, Antigravity and Pi can
-use `wh recall` and `wh remember` from their panes.
+Claude Code and Codex receive automatic memory hand-outs from their hooks.
+Antigravity and Pi use `wh recall` and `wh remember` directly from their
+panes.
 
 ### How much a session gets
 

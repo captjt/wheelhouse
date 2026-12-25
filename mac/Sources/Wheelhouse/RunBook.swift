@@ -7,11 +7,16 @@ protocol RunFeedTransport: Sendable {
     func get(_ path: String, longPoll: Bool) async throws -> HubClient.RawResponse
     func post(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse
     func put(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse
+    func patch(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse
     func delete(_ path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> HubClient.RawResponse
 }
 
 extension RunFeedTransport {
     func put(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        HubClient.RawResponse(status: 501, data: Data(), etag: nil)
+    }
+
+    func patch(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
         HubClient.RawResponse(status: 501, data: Data(), etag: nil)
     }
 
@@ -31,6 +36,10 @@ extension HubClient: RunFeedTransport {
 
     func put(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
         try await rawPut(path, body, timeout: timeout)
+    }
+
+    func patch(_ path: String, body: [String: Any], timeout: TimeInterval) async throws -> HubClient.RawResponse {
+        try await rawPatch(path, body, timeout: timeout)
     }
 
     func delete(_ path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> HubClient.RawResponse {
@@ -65,10 +74,11 @@ final class RunBook {
     private let transport: any RunFeedTransport
     private let longPollWaitMs: Int
 
-    static let feedKinds = "run,worker,pool,effect,lineage"
+    static let feedKinds = "run,worker,provider,pool,effect,lineage"
 
     private(set) var runs: [String: RunState] = [:]
     private(set) var workers: [String: WorkerView] = [:]
+    private(set) var providers: [String: ProviderView] = [:]
     private(set) var pools: [String: PoolView] = [:]
     private(set) var providerPoolsList: [PoolView] = []
     private(set) var effects: [String: EffectView] = [:]
@@ -157,6 +167,19 @@ final class RunBook {
 
     func worker(_ id: String) -> WorkerView? {
         workers[id]
+    }
+
+    var orderedProviders: [ProviderView] {
+        providers.values
+            .filter { $0.state != .revoked }
+            .sorted { a, b in
+                if a.label != b.label { return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending }
+                return a.provider < b.provider
+            }
+    }
+
+    func provider(_ id: String) -> ProviderView? {
+        providers[id]
     }
 
     var orderedPools: [PoolView] {
@@ -302,6 +325,7 @@ final class RunBook {
     private func runLoop() async {
         var backoff = 1.0
         while !Task.isCancelled {
+            let gen = generation
             do {
                 if cursor == nil {
                     try await takeSnapshot()
@@ -312,13 +336,15 @@ final class RunBook {
                     if more { continue }
                 }
             } catch is CancellationError {
-                break
+                return
             } catch FeedSyncError.cursorExpired {
+                if Task.isCancelled || gen != generation { return }
                 clearForResnapshot()
                 backoff = 1.0
                 // Loop immediately takes a fresh snapshot.
                 continue
             } catch {
+                if Task.isCancelled || gen != generation { return }
                 self.error = Self.errorMessage(error)
                 let retryAfterMs: UInt64?
                 if case let FeedSyncError.http(status, _, ms) = error, status == 503 || status == 429 {
@@ -328,6 +354,7 @@ final class RunBook {
                 }
                 let wait = Self.backoffSeconds(base: backoff, retryAfterMs: retryAfterMs, jitterUnit: Double.random(in: 0 ... 1))
                 await sleepOrWake(seconds: wait)
+                if Task.isCancelled || gen != generation { return }
                 backoff = min(backoff * 2, 10.0)
             }
         }
@@ -363,6 +390,7 @@ final class RunBook {
         runs.removeAll()
         liveRuns.removeAll()
         workers.removeAll()
+        providers.removeAll()
         pools.removeAll()
         providerPoolsList.removeAll()
         effects.removeAll()
@@ -388,6 +416,7 @@ final class RunBook {
         var snapCursor: String?
         var stagedRuns: [String: RunState] = [:]
         var stagedWorkers: [String: WorkerView] = [:]
+        var stagedProviders: [String: ProviderView] = [:]
         var stagedPools: [String: PoolView] = [:]
         var stagedEffects: [String: EffectView] = [:]
         var stagedLineages: [String: LineageView] = [:]
@@ -426,6 +455,8 @@ final class RunBook {
                         stagedFeedRunVersions[r.run] = (feedRunVersions[r.run] ?? 0) + 1
                     case let .worker(w):
                         stagedWorkers[w.worker] = w
+                    case let .provider(p):
+                        stagedProviders[p.provider] = p
                     case let .pool(p):
                         stagedPools[p.name] = p
                     case let .effect(e):
@@ -440,10 +471,11 @@ final class RunBook {
                     switch item.subject {
                     case let .run(id): stagedRuns.removeValue(forKey: id)
                     case let .worker(id): stagedWorkers.removeValue(forKey: id)
+                    case let .provider(id): stagedProviders.removeValue(forKey: id)
                     case let .pool(name): stagedPools.removeValue(forKey: name)
                     case let .effect(id): stagedEffects.removeValue(forKey: id)
                     case let .lineage(name): stagedLineages.removeValue(forKey: name)
-                    case .docket, .provider, .other: break
+                    case .docket, .other: break
                     }
                 case .other:
                     break
@@ -458,10 +490,11 @@ final class RunBook {
                         switch subject {
                         case let .run(id): stagedRuns.removeValue(forKey: id)
                         case let .worker(id): stagedWorkers.removeValue(forKey: id)
+                        case let .provider(id): stagedProviders.removeValue(forKey: id)
                         case let .pool(name): stagedPools.removeValue(forKey: name)
                         case let .effect(id): stagedEffects.removeValue(forKey: id)
                         case let .lineage(name): stagedLineages.removeValue(forKey: name)
-                        case .docket, .provider, .other: break
+                        case .docket, .other: break
                         }
                     }
                 }
@@ -471,6 +504,7 @@ final class RunBook {
 
         runs = stagedRuns
         workers = stagedWorkers
+        providers = stagedProviders
         pools = stagedPools
         effects = stagedEffects
         lineages = stagedLineages
@@ -562,6 +596,9 @@ final class RunBook {
             case let .worker(w):
                 workers[w.worker] = w
                 return true
+            case let .provider(p):
+                providers[p.provider] = p
+                return true
             case let .pool(p):
                 pools[p.name] = p
                 return true
@@ -591,6 +628,9 @@ final class RunBook {
             case let .worker(id):
                 workers.removeValue(forKey: id)
                 return true
+            case let .provider(id):
+                providers.removeValue(forKey: id)
+                return true
             case let .pool(name):
                 pools.removeValue(forKey: name)
                 return true
@@ -602,7 +642,7 @@ final class RunBook {
             case let .lineage(name):
                 removedLineages.insert(name)
                 return lineages.removeValue(forKey: name) != nil
-            case .docket, .provider, .other:
+            case .docket, .other:
                 return false
             }
         case .other:
@@ -626,6 +666,8 @@ final class RunBook {
             return had || true
         case let .worker(id):
             return workers.removeValue(forKey: id) != nil
+        case let .provider(id):
+            return providers.removeValue(forKey: id) != nil
         case let .pool(name):
             return pools.removeValue(forKey: name) != nil
         case let .effect(id):
@@ -634,7 +676,7 @@ final class RunBook {
             return had || true
         case let .lineage(name):
             return lineages.removeValue(forKey: name) != nil
-        case .docket, .provider, .other:
+        case .docket, .other:
             return false
         }
     }
@@ -678,20 +720,191 @@ final class RunBook {
         bumpVersion()
     }
 
+    /// Merge a provider received from a direct GET or provider command response.
+    func mergeProvider(_ provider: ProviderView) {
+        if provider.state == .revoked {
+            providers.removeValue(forKey: provider.provider)
+            bumpVersion()
+            return
+        }
+        if let existing = providers[provider.provider], existing.revision > provider.revision {
+            return
+        }
+        providers[provider.provider] = provider
+        bumpVersion()
+    }
+
     // MARK: - Agents on other Macs
 
     /// The docket's agents that another Mac's worker runs: the feed says
-    /// which there are, and the last read what each is doing.
-    func remoteAgents(for docket: String) -> [RemoteAgent] {
+    /// which there are, and the last read plus `/api/state`'s `remote_agents`
+    /// overlay says what each is doing.
+    func remoteAgents(for docket: String, stateRemotes: [Live] = []) -> [RemoteAgent] {
         let read = liveRuns[docket] ?? [:]
         let merged = runs(for: docket).map { r -> RunState in
             guard let d = read[r.run] else { return r }
             var r = r
-            r.live = d.live
+            r.live = d.live ?? r.live
             if d.revision >= r.revision { r.attempts = d.attempts }
             return r
         }
-        return RemoteAgent.all(merged, workers: workers)
+        return RemoteAgent.mergeState(RemoteAgent.all(merged, workers: workers), stateRemotes: stateRemotes)
+    }
+
+    // MARK: - Interactive remote bindings (answer, deliveries, screen, picker, focus, browse)
+
+    /// Answer a remote binding's permission prompt (`POST /api/v1/bindings/{b}/answer`).
+    func answerBinding(_ ask: RemotePromptAsk, choice: RemoteAnswerChoice, nonce: String) async -> RemoteAnswered {
+        let path = "/api/v1/bindings/\(Self.pathEncode(ask.binding))/answer"
+        let body: [String: Any] = [
+            "nonce": nonce,
+            "generation": ask.generation,
+            "prompt": ask.digest,
+            "choice": choice.rawValue,
+        ]
+        do {
+            let res = try await transport.post(path, body: body, timeout: Self.commandTimeoutSeconds)
+            return RemoteAnswered.parse(status: res.status, data: res.data, ask: ask, choice: choice)
+        } catch {
+            let ns = error as NSError
+            let why = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut)
+                ? "The hub didn't answer in \(Int(Self.commandTimeoutSeconds)) s."
+                : "\(Self.errorMessage(error))."
+            return .uncertain(
+                headline: "It may have gone in.",
+                detail: "\(why) Check again before answering it another way."
+            )
+        }
+    }
+
+    /// Read a delivery's state (`GET /api/v1/bindings/{b}/deliveries/{d}`).
+    func readDelivery(binding: String, delivery: String) async -> Result<(state: String, words: String, blocks: Bool), FeedSyncError> {
+        let path = "/api/v1/bindings/\(Self.pathEncode(binding))/deliveries/\(Self.pathEncode(delivery))"
+        do {
+            let res = try await transport.get(path, longPoll: false)
+            if res.status == 404 {
+                return .success(("missing", "The hub has no such message: nothing of it was typed.", false))
+            }
+            guard (200 ..< 300).contains(res.status) else {
+                let err = Self.decodeApiError(res)
+                return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+            }
+            let j = (try? JSON.parse(res.data)) ?? JSON(any: NSNull())
+            let state = j["state"].str ?? ""
+            let desc = RemoteDeliveryState.describe(state)
+            return .success((state, desc.words, desc.blocks))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    /// Resolve a T11 unclear delivery (`POST /api/v1/bindings/{b}/deliveries/{d}/resolve`).
+    func resolveDelivery(binding: String, delivery: String) async -> Result<String?, FeedSyncError> {
+        let path = "/api/v1/bindings/\(Self.pathEncode(binding))/deliveries/\(Self.pathEncode(delivery))/resolve"
+        do {
+            let res = try await transport.post(path, body: [:], timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status) {
+                let j = (try? JSON.parse(res.data)) ?? JSON(any: NSNull())
+                return .success(j["note"].text)
+            }
+            let err = Self.decodeApiError(res)
+            if err.code == "invalid_state", err.message.contains("nothing to resolve") {
+                return .success(err.message)
+            }
+            if res.status == 404 {
+                return .success("The hub has no such message: nothing of it was typed.")
+            }
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: "\(Self.errorMessage(error)). Try again."))
+        }
+    }
+
+    /// Send or steer a message to a remote binding (`POST /api/dockets/{id}/send`), returning structured T11 outcomes.
+    func sendRemote(docket: String, to remote: RemoteAgent, text: String, nonce: String, steer: Bool = false) async -> RemoteDelivered {
+        let path = "/api/dockets/\(Self.pathEncode(docket))/send"
+        var body: [String: Any] = [
+            "text": text,
+            "block": remote.binding,
+            "nonce": nonce,
+            "queue": false,
+        ]
+        if steer { body["steer"] = true }
+        do {
+            let res = try await transport.post(path, body: body, timeout: Self.commandTimeoutSeconds)
+            return RemoteDelivered.parse(status: res.status, data: res.data, binding: remote.binding, nonce: nonce)
+        } catch {
+            let ns = error as NSError
+            let why = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut)
+                ? "The hub didn't answer in \(Int(Self.commandTimeoutSeconds)) s"
+                : Self.errorMessage(error)
+            return .unclear(
+                words: "\(why). It may have gone in: look at the pane.",
+                binding: remote.binding,
+                delivery: nonce
+            )
+        }
+    }
+
+    /// Capture a remote binding's pane screen (`GET /api/v1/bindings/{b}/screen?lines=...`).
+    func remoteScreen(binding: String, lines: Int = 400) async throws -> JSON {
+        let path = "/api/v1/bindings/\(Self.pathEncode(binding))/screen?lines=\(max(1, min(600, lines)))"
+        let res = try await transport.get(path, longPoll: false)
+        guard (200 ..< 300).contains(res.status) else {
+            let err = Self.decodeApiError(res)
+            throw FeedSyncError.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs)
+        }
+        return try JSON.parse(res.data)
+    }
+
+    /// Read a remote binding's question picker (`GET /api/v1/bindings/{b}/picker`).
+    func remotePicker(binding: String) async -> JSON? {
+        let path = "/api/v1/bindings/\(Self.pathEncode(binding))/picker"
+        guard let res = try? await transport.get(path, longPoll: false),
+              (200 ..< 300).contains(res.status)
+        else { return nil }
+        return try? JSON.parse(res.data)
+    }
+
+    /// Answer a remote binding's question picker (`POST /api/v1/bindings/{b}/pick`).
+    func remotePick(binding: String, body: [String: Any]) async throws -> JSON {
+        let path = "/api/v1/bindings/\(Self.pathEncode(binding))/pick"
+        let res = try await transport.post(path, body: body, timeout: 20)
+        guard (200 ..< 300).contains(res.status) else {
+            let err = Self.decodeApiError(res)
+            throw FeedSyncError.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs)
+        }
+        return try JSON.parse(res.data)
+    }
+
+    /// Focus a remote binding's pane on its worker (`POST /api/v1/bindings/{b}/focus`).
+    func remoteFocus(binding: String) async -> Result<Void, FeedSyncError> {
+        let path = "/api/v1/bindings/\(Self.pathEncode(binding))/focus"
+        do {
+            let res = try await transport.post(path, body: [:], timeout: 15)
+            if (200 ..< 300).contains(res.status) { return .success(()) }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    /// Browse directories on an enrolled worker (`GET /api/v1/workers/{worker}/browse[?path=...]`).
+    func browseWorker(worker: String, path dir: String? = nil) async throws -> JSON {
+        var path = "/api/v1/workers/\(Self.pathEncode(worker))/browse"
+        if let dir, !dir.isEmpty {
+            var comps = URLComponents()
+            comps.queryItems = [URLQueryItem(name: "path", value: dir)]
+            let q = (comps.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
+            path += "?\(q)"
+        }
+        let res = try await transport.get(path, longPoll: false)
+        guard (200 ..< 300).contains(res.status) else {
+            let err = Self.decodeApiError(res)
+            throw FeedSyncError.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs)
+        }
+        return try JSON.parse(res.data)
     }
 
     /// Read what they're doing now. Nothing is asked for a docket with none.
@@ -766,6 +979,63 @@ final class RunBook {
         return detail
     }
 
+    /// Fetch one worker's full detail (`GET /api/v1/workers/{worker}`), including `live` attempts,
+    /// `link`, and `capacity`, and merge into the book.
+    func fetchWorkerDetail(_ id: String) async -> WorkerView? {
+        let gen = generation
+        let path = "/api/v1/workers/\(Self.pathEncode(id))"
+        guard let res = try? await transport.get(path, longPoll: false),
+              gen == generation,
+              (200 ..< 300).contains(res.status),
+              let detail = try? await Self.decodeOffMain(WorkerView.self, from: res.data),
+              gen == generation
+        else { return nil }
+        if let existing = workers[detail.worker] {
+            var merged = existing
+            if detail.revision >= existing.revision {
+                merged = detail
+            } else {
+                merged.live = detail.live
+                merged.link = detail.link ?? existing.link
+                merged.capacity = detail.capacity ?? existing.capacity
+            }
+            if merged != existing {
+                workers[detail.worker] = merged
+                bumpVersion()
+            }
+        } else if detail.state != .revoked {
+            workers[detail.worker] = detail
+            bumpVersion()
+        }
+        return detail
+    }
+
+    /// Fetch runs placed on this Mac by another control plane (`GET /api/v1/runs?status=live&limit=1`'s `elsewhere`).
+    func fetchElsewhereRuns() async -> [ElsewhereRun] {
+        guard let res = try? await transport.get("/api/v1/runs?status=live&limit=1", longPoll: false),
+              (200 ..< 300).contains(res.status),
+              let list = try? await Self.decodeOffMain(RunsListResponse.self, from: res.data)
+        else { return [] }
+        return list.elsewhere
+    }
+
+    /// Fetch the decoded outward write payload for an effect (`GET /api/v1/effects/{id}/payload`).
+    func fetchEffectPayload(_ id: String) async -> Result<EffectPayloadResponse, FeedSyncError> {
+        let path = "/api/v1/effects/\(Self.pathEncode(id))/payload"
+        do {
+            let res = try await transport.get(path, longPoll: false)
+            if (200 ..< 300).contains(res.status),
+               let payload = try? await Self.decodeOffMain(EffectPayloadResponse.self, from: res.data)
+            {
+                return .success(payload)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
     /// Refresh workers via `GET /api/v1/workers` so `capacity`, `link` and
     /// observation ages stay fresh while Settings › Workers is open.
     /// Never overwrites feed-tracked worker state or observation quality flips.
@@ -790,6 +1060,9 @@ final class RunBook {
                     merged.observation = w.observation
                     merged.capacity = w.capacity
                     merged.link = w.link
+                    merged.config = w.config
+                    merged.configReport = w.configReport
+                    merged.capabilities = w.capabilities
                     if let seen = w.lastSeenAt, existing.lastSeenAt == nil || seen > existing.lastSeenAt! {
                         merged.lastSeenAt = seen
                     }
@@ -1214,8 +1487,114 @@ final class RunBook {
         }
     }
 
+    /// Refresh providers via `GET /api/v1/providers`.
+    func refreshProviders() async {
+        guard !resnapshotting else { return }
+        let gen = generation
+        let seqsBefore = subjectSeq
+        guard let res = try? await transport.get("/api/v1/providers", longPoll: false),
+              gen == generation,
+              (200 ..< 300).contains(res.status),
+              let list = try? await Self.decodeOffMain(ProvidersListResponse.self, from: res.data),
+              gen == generation
+        else { return }
+        var changed = false
+        for p in list.providers {
+            let key = "provider:\(p.provider)"
+            if (subjectSeq[key] ?? 0) > (seqsBefore[key] ?? 0) { continue }
+            if let existing = providers[p.provider], existing.revision > p.revision { continue }
+            if p.state != .revoked, providers[p.provider] != p {
+                providers[p.provider] = p
+                changed = true
+            }
+        }
+        if changed { bumpVersion() }
+    }
+
+    /// Send drain, undrain, or revoke on a provider (`POST /api/v1/providers/{id}/commands`, checked against `expected_revision`).
+    func sendProviderCommand(
+        provider: ProviderView,
+        action: WorkerAction,
+        reason: String,
+        commandId: String
+    ) async -> ProviderCommandOutcome {
+        let path = "/api/v1/providers/\(Self.pathEncode(provider.provider))/commands"
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body: [String: Any] = [
+            "command_id": commandId,
+            "action": action.rawValue,
+            "expected_revision": provider.revision,
+            "reason": trimmed.isEmpty ? NSNull() : trimmed,
+        ]
+        return await postProviderCommand(provider: provider, path: path, body: body)
+    }
+
+    /// Update a provider's grant (`POST /api/v1/providers/{id}/commands` with `action: "grant"` and `expected_revision`).
+    func sendProviderGrantCommand(
+        provider: ProviderView,
+        projects: [String],
+        roles: [String],
+        pools: [String],
+        labels: [String],
+        maxSlots: UInt32?,
+        reason: String = "",
+        commandId: String
+    ) async -> ProviderCommandOutcome {
+        let path = "/api/v1/providers/\(Self.pathEncode(provider.provider))/commands"
+        var grant: [String: Any] = [
+            "projects": projects,
+            "roles": roles,
+            "pools": pools,
+            "labels": labels,
+        ]
+        if let maxSlots { grant["max_slots"] = maxSlots }
+        var body: [String: Any] = [
+            "command_id": commandId,
+            "action": "grant",
+            "expected_revision": provider.revision,
+            "grant": grant,
+        ]
+        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedReason.isEmpty { body["reason"] = trimmedReason }
+        return await postProviderCommand(provider: provider, path: path, body: body)
+    }
+
+    private func postProviderCommand(provider: ProviderView, path: String, body: [String: Any]) async -> ProviderCommandOutcome {
+        let res: HubClient.RawResponse
+        do {
+            res = try await transport.post(path, body: body, timeout: Self.commandTimeoutSeconds)
+        } catch {
+            let ns = error as NSError
+            let why = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut)
+                ? "The hub didn't answer in \(Int(Self.commandTimeoutSeconds)) s"
+                : Self.errorMessage(error)
+            return .unknown(message: "\(why). It may have gone through: look at \(provider.label) again.")
+        }
+        if (200 ..< 300).contains(res.status),
+           let updated = try? JSONDecoder().decode(ProviderView.self, from: res.data)
+        {
+            mergeProvider(updated)
+            return .done(updated)
+        }
+        let err = Self.decodeApiError(res)
+        if err.code != "stale_revision" {
+            return .refused(code: err.code, message: err.message)
+        }
+        let rereadPath = "/api/v1/providers/\(Self.pathEncode(provider.provider))"
+        if let reread = try? await transport.get(rereadPath, longPoll: false),
+           (200 ..< 300).contains(reread.status),
+           let fresh = try? JSONDecoder().decode(ProviderView.self, from: reread.data)
+        {
+            mergeProvider(fresh)
+            return .stale(message: err.message, provider: fresh)
+        }
+        return .stale(message: err.message, provider: nil)
+    }
+
+    /// Create an invite for a host worker or sandbox provider (`POST /api/v1/workers/invites`).
     func createInvite(
         label: String,
+        kind: String = "host",
         projects: [String],
         roles: [String],
         pools: [String],
@@ -1226,7 +1605,7 @@ final class RunBook {
     ) async -> Result<WorkerInviteResponse, FeedSyncError> {
         var body: [String: Any] = [
             "label": label.trimmingCharacters(in: .whitespacesAndNewlines),
-            "kind": "host",
+            "kind": kind,
             "ttl_s": ttlSeconds,
         ]
         if rotate {
@@ -1266,6 +1645,23 @@ final class RunBook {
         return targets
     }
 
+    func fetchPlacementRepos() async -> [PlacementRepoInfo] {
+        guard let res = try? await transport.get("/api/v1/placement/repos", longPoll: false),
+              (200 ..< 300).contains(res.status),
+              let list = try? await Self.decodeOffMain(PlacementReposResponse.self, from: res.data)
+        else { return [] }
+        return list.repos
+    }
+
+    func fetchPlacementRefs(repo: String) async -> PlacementRepoRefs? {
+        let path = "/api/v1/placement/refs?repo=\(Self.queryEncode(repo))"
+        guard let res = try? await transport.get(path, longPoll: false),
+              (200 ..< 300).contains(res.status),
+              let refs = try? await Self.decodeOffMain(PlacementRepoRefs.self, from: res.data)
+        else { return nil }
+        return refs
+    }
+
     func previewPlacement(spec: [String: Any]) async -> Result<Explanation, FeedSyncError> {
         do {
             let res = try await transport.post("/api/v1/placement/preview", body: ["spec": spec], timeout: 10)
@@ -1302,6 +1698,125 @@ final class RunBook {
         }
     }
 
+    // MARK: - Centralized worker configuration & local worker enrollment
+
+    /// Read a worker's full desired/local/effective/locked config (`GET /api/v1/workers/{worker}/config`).
+    func fetchWorkerConfig(_ id: String) async -> Result<WorkerConfigView, FeedSyncError> {
+        let path = "/api/v1/workers/\(Self.pathEncode(id))/config"
+        do {
+            let res = try await transport.get(path, longPoll: false)
+            if (200 ..< 300).contains(res.status),
+               let view = try? await Self.decodeOffMain(WorkerConfigView.self, from: res.data)
+            {
+                return .success(view)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    /// Update a worker's control-plane config overrides (`PATCH /api/v1/workers/{worker}/config`)
+    /// with CAS `expected_revision` and optional `command_id`; automatically reloads on `409 stale_revision`.
+    func patchWorkerConfig(
+        worker id: String,
+        expectedRevision: UInt64,
+        patch: [String: Any],
+        commandId: String? = nil
+    ) async -> WorkerConfigOutcome {
+        let path = "/api/v1/workers/\(Self.pathEncode(id))/config"
+        var body: [String: Any] = [
+            "expected_revision": expectedRevision,
+            "patch": patch,
+        ]
+        if let commandId, !commandId.isEmpty {
+            body["command_id"] = commandId
+        }
+        let res: HubClient.RawResponse
+        do {
+            res = try await transport.patch(path, body: body, timeout: Self.commandTimeoutSeconds)
+        } catch {
+            let ns = error as NSError
+            let why = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut)
+                ? "The hub didn't answer in \(Int(Self.commandTimeoutSeconds)) s"
+                : Self.errorMessage(error)
+            return .unknown(message: "\(why). It may have gone through: reload and check the configuration.")
+        }
+        if (200 ..< 300).contains(res.status),
+           let updated = try? JSONDecoder().decode(WorkerConfigView.self, from: res.data)
+        {
+            return .done(updated)
+        }
+        let err = Self.decodeApiError(res)
+        if err.code != "stale_revision" {
+            return .refused(code: err.code, message: err.message)
+        }
+        if case let .success(fresh) = await fetchWorkerConfig(id) {
+            return .stale(message: err.message, view: fresh)
+        }
+        return .stale(message: err.message, view: nil)
+    }
+
+    /// Read this Mac's local worker status (`GET /api/v1/worker/status`).
+    func fetchLocalWorkerStatus() async -> Result<LocalWorkerStatus, FeedSyncError> {
+        do {
+            let res = try await transport.get("/api/v1/worker/status", longPoll: false)
+            if (200 ..< 300).contains(res.status),
+               let status = try? await Self.decodeOffMain(LocalWorkerStatus.self, from: res.data)
+            {
+                return .success(status)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    /// Enroll this Mac's local worker with a control plane (`POST /api/v1/worker/enroll`).
+    func enrollThisWorker(server: String, code: String, name: String? = nil) async -> Result<EnrollWorkerResponse, FeedSyncError> {
+        var body: [String: Any] = [
+            "server": server.trimmingCharacters(in: .whitespacesAndNewlines),
+            "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            body["name"] = name
+        }
+        do {
+            let res = try await transport.post("/api/v1/worker/enroll", body: body, timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status),
+               let enrolled = try? JSONDecoder().decode(EnrollWorkerResponse.self, from: res.data)
+            {
+                return .success(enrolled)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    /// Leave a remote control plane from this Mac's local worker (`POST /api/v1/worker/leave`).
+    func leaveControlPlane(control: String? = nil, newKey: Bool = false) async -> Result<LeaveWorkerResponse, FeedSyncError> {
+        var body: [String: Any] = ["new_key": newKey]
+        if let control = control?.trimmingCharacters(in: .whitespacesAndNewlines), !control.isEmpty {
+            body["control"] = control
+        }
+        do {
+            let res = try await transport.post("/api/v1/worker/leave", body: body, timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status),
+               let left = try? JSONDecoder().decode(LeaveWorkerResponse.self, from: res.data)
+            {
+                return .success(left)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
     // MARK: - Helpers
 
     private func bumpVersion() {
@@ -1314,7 +1829,7 @@ final class RunBook {
         return UInt64(parts[2])
     }
 
-    static func decodeApiError(_ res: HubClient.RawResponse) -> ApiErrorBody {
+    nonisolated static func decodeApiError(_ res: HubClient.RawResponse) -> ApiErrorBody {
         if let env = try? JSONDecoder().decode(ApiErrorEnvelope.self, from: res.data) {
             return env.error
         }

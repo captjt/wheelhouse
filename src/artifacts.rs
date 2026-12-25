@@ -193,6 +193,47 @@ pub fn keep_links(core: &mut Core, docket: &str, text: &str) -> Result<usize> {
     Ok(n)
 }
 
+/// Keep the Claude artifacts an agent's text links to, inside an open
+/// commit transaction (used by remote `control::live::hook` `Stop`).
+pub fn keep_links_in(tx: &mut crate::store::Tx<'_>, s: &mut crate::hub::Signer<'_>, docket: &str, text: &str) -> Result<usize> {
+    let urls = links_in(text);
+    if urls.is_empty() {
+        return Ok(0);
+    }
+    let mut seen = std::collections::HashSet::new();
+    {
+        let mut st = tx.conn().prepare("SELECT envelope FROM entries WHERE docket = ?1 AND kind = 'artifact'")?;
+        for env_str in st.query_map([docket], |r| r.get::<_, String>(0))?.flatten() {
+            if let Ok(env) = serde_json::from_str::<crate::record::Envelope>(&env_str)
+                && let Ok(bytes) = env.payload_bytes()
+                && let Ok(e) = serde_json::from_slice::<crate::record::Entry>(&bytes)
+                && let Some(u) = e.data["url"].as_str()
+            {
+                seen.insert(u.to_string());
+            }
+        }
+    }
+    let mut n = 0;
+    for url in urls {
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let id = url.rsplit('/').find(|p| !p.is_empty()).unwrap_or("artifact");
+        let name = clean_name(id);
+        let data = json!({
+            "name": name,
+            "source": "turn",
+            "group": "Linked",
+            "provider": "claude",
+            "url": url,
+        });
+        let staged = s.sign(tx, docket, "artifact", &Who::Hub, Some("A Claude artifact".into()), data, Vec::new())?;
+        tx.append_staged(&staged)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

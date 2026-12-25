@@ -20,6 +20,8 @@ export const MAX_EFFECT_SENDS = 3;
 
 export const effectPath = (id: string) => `/api/v1/effects/${encodeURIComponent(id)}`;
 
+export const effectPayloadPath = (id: string) => `${effectPath(id)}/payload`;
+
 export const effectHref = (id: string) => `#/effects/${encodeURIComponent(id)}`;
 
 /**
@@ -471,4 +473,122 @@ export async function sendEffectCommand(
   }
   if (!fresh) return { kind: "stale", message: err.message, effect: null, again: false, reread: reread ?? "the hub's answer had no effect" };
   return { kind: "stale", message: err.message, effect: fresh, again: fresh.permitted.includes(draft.action) };
+}
+
+// ---- Effect payload preview (`GET /api/v1/effects/{effect}/payload`) ----
+
+export type ReviewInlineComment = {
+  path?: string;
+  line?: number;
+  start_line?: number;
+  side?: string;
+  body?: string;
+};
+
+export type EffectPayload =
+  | {
+      kind: "push";
+      repo: string;
+      branch: string;
+      new: string;
+      bundle: string;
+      lease?: string | null;
+      rewrite?: boolean;
+    }
+  | {
+      kind: "pr_create";
+      repo: string;
+      base: string;
+      branch: string;
+      head: string;
+      title: string;
+      body: string;
+      draft?: boolean;
+      body_text?: string | null;
+      body_missing?: boolean;
+      body_truncated?: boolean;
+    }
+  | {
+      kind: "review_post";
+      repo: string;
+      pr: number;
+      head: string;
+      marker: string;
+      review: {
+        event?: string;
+        body?: string;
+        commit_id?: string;
+        comments?: ReviewInlineComment[];
+      };
+    }
+  | {
+      kind: "comment_reply";
+      repo: string;
+      pr: number;
+      reply_to: number;
+      body: string;
+    }
+  | {
+      kind: "issue_comment";
+      repo: string;
+      number: number;
+      body: string;
+    }
+  | {
+      kind: "reviewers_request";
+      repo: string;
+      pr: number | { number?: number; from_parent?: string };
+      reviewers: string[];
+    };
+
+export type EffectPayloadResponse = {
+  effect: string;
+  kind: EffectKind;
+  docket: string;
+  repo: string;
+  target: string;
+  state: EffectState;
+  digest: string;
+  payload: EffectPayload;
+};
+
+export type EffectPayloadResult =
+  | { ok: true; data: EffectPayloadResponse }
+  | { ok: false; message: string };
+
+/** Fetch the decoded outward write payload for an effect before authorization. */
+export async function fetchEffectPayload(f: Fetcher, id: string): Promise<EffectPayloadResult> {
+  let g: Got;
+  try {
+    g = await f(effectPayloadPath(id));
+  } catch (err) {
+    return { ok: false, message: (err as Error).message || "The hub didn't answer." };
+  }
+  if (g.status === 200 && g.body && typeof g.body === "object") {
+    const data = g.body as EffectPayloadResponse;
+    if (data.payload && typeof data.payload === "object") return { ok: true, data };
+  }
+  return { ok: false, message: errorOf(g).message };
+}
+
+/** Human-readable PR reference for `reviewers_request` payloads. */
+export function reviewersPrLabel(pr: number | { number?: number; from_parent?: string }): string {
+  if (typeof pr === "number") return `#${pr}`;
+  if (typeof pr?.number === "number") return `#${pr.number}`;
+  if (pr?.from_parent) return "PR opened by parent effect";
+  return "PR";
+}
+
+/** Human label for a GitHub review event (`APPROVE`, `REQUEST_CHANGES`, `COMMENT`). */
+export function reviewEventLabel(event?: string | null): { label: string; tone: Tone } {
+  switch ((event ?? "").toUpperCase()) {
+    case "APPROVE":
+      return { label: "Approve", tone: "working" };
+    case "REQUEST_CHANGES":
+      return { label: "Request changes", tone: "warn" };
+    case "COMMENT":
+      return { label: "Comment", tone: "progress" };
+    default:
+      return { label: event || "Review", tone: "idle" };
+  }
 }

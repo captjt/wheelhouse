@@ -165,21 +165,10 @@ function FlavorBadge({ flavor }: { flavor: Flavor }) {
   );
 }
 
-function EffectsNavItem({ active, fallbackCount }: { active: boolean; fallbackCount: number }) {
-  useBook();
-  const effectsList = runBook.effects() ?? [];
-  const count = effectsList.filter((e) => effectNeedsAttention(e, effectsList)).length || fallbackCount;
-  return (
-    <a className={`nav-item${active ? " on" : ""}`} href="#/effects">
-      <IconPR size={15} />
-      <span className="nav-label">Effects</span>
-      {count > 0 && <span className="nav-count alert">{count}</span>}
-    </a>
-  );
-}
-
 function App() {
   const hub = useHub();
+  // Boot the Fleet v2 change feed (`runBook`) immediately on both desktop and phone.
+  useBook();
   // Ages ("4m") move on: the app renders again on the clock (what skips renders reads it itself).
   const clock = useClock();
   const route = useRoute();
@@ -421,6 +410,9 @@ function App() {
       />
     );
 
+  const effectsList = runBook.effects() ?? [];
+  const effectsAlertCount = effectsList.filter((e) => effectNeedsAttention(e, effectsList)).length || effectFallbackAlerts;
+
   const renderPrimaryNav = (id: string) => {
     switch (id) {
       case "inbox":
@@ -439,6 +431,8 @@ function App() {
         return item("/agents", "Agents", <IconAgents size={15} />, counts.agents);
       case "traffic":
         return item("/traffic", "Traffic", <IconTraffic size={15} />);
+      case "effects":
+        return item("/effects", "Effects", <IconPR size={15} />, effectsAlertCount, effectsAlertCount > 0);
       case "team":
         return hub.state?.team?.workspace
           ? item("/team", hub.state.team.workspace.name, <IconTeam size={15} />, hub.state.team.dockets?.length, !hub.state.team.online || (hub.state.team.outbox ?? []).some((o) => o.status !== "queued"))
@@ -474,7 +468,6 @@ function App() {
         </div>
         <nav className="nav">
           {orderedNavIds.filter((id) => !hiddenNavSet.has(id)).map((id) => renderPrimaryNav(id))}
-          <EffectsNavItem active={here === "effects" || here.startsWith("effects/")} fallbackCount={effectFallbackAlerts} />
         </nav>
         {pinnedViews.length > 0 && (
           <>

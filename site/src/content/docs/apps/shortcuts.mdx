@@ -31,6 +31,7 @@ show the shortcuts too, and ⌘/ opens the full reference sheet.
 | `G` then `X` | Done |
 | `G` then `N` | Agents |
 | `G` then `F` | Traffic |
+| `G` then `E` | Effects |
 | `G` then `T` | Team (when in a workspace) |
 | `G` then `M` | Memory |
 | `G` then `P` | Recap |
@@ -47,15 +48,16 @@ show the shortcuts too, and ⌘/ opens the full reference sheet.
 
 ## In the Inbox
 
-Works in both Wheelhouse.app and the web app.
+Works in both Wheelhouse.app and the web app, for both local panes and
+remote Fleet v2 worker agents.
 
 | Keys | |
 | --- | --- |
 | `J` / `↓` and `K` / `↑` | Next or previous row |
 | ↩ | Open selected docket |
-| `O` | Open in Rex or Herdr (disabled if stale) |
-| `A` | Approve selected prompt (disabled if stale) |
-| `X` | Deny selected prompt (5-second Undo; `D` never denies) |
+| `O` | Open in Rex/Herdr, or focus the pane on its remote worker (disabled if stale or unreachable) |
+| `A` | Approve selected local or remote prompt (disabled if stale or unreachable) |
+| `X` | Deny selected local or remote prompt (5-second Undo; `D` never denies) |
 | `R` | Reply to selected item (focuses reply box or Chat composer) |
 | `P` | Post checked review (5-second Undo) |
 | `S` | Snooze selected item for 30 minutes (repeat to cycle or unsnooze; Undo toast) |
@@ -73,17 +75,17 @@ Works in both Wheelhouse.app and the web app.
 
 ## On a docket
 
-Shared across both apps:
+Shared across both apps (and applies to remote Fleet v2 worker agents too):
 
 | Keys | |
 | --- | --- |
 | `J` and `K` | Next or previous docket in the list |
 | Esc | Back to the list |
-| `O` | Open in Rex or Herdr (disabled if stale) |
+| `O` | Open in Rex/Herdr, or focus on the remote worker (disabled if stale or unreachable) |
 | `R` | Focus reply or composer |
 | `⇧R` | Rename docket |
 | `S` | Change status menu |
-| `D` | Open Changes (diff) |
+| `D` | Open Changes (local diff or live remote `GitDiff`) |
 | `E` | Mark docket Done (5-second Undo) |
 | `I` | Toggle inspector visibility |
 
@@ -91,12 +93,12 @@ Additional Docket menu shortcuts on the Mac:
 
 | Keys | |
 | --- | --- |
-| ⇧⌘O | Open the pane in Rex or Herdr |
-| ⇧⌘P | Peek at the pane |
+| ⇧⌘O | Open the pane in Rex/Herdr, or focus on the remote worker |
+| ⇧⌘P | Peek at the local or remote pane |
 | ⇧⌘R | Read the record |
-| ⇧⌘D | View changes |
+| ⇧⌘D | View local or remote changes |
 | ⌥⌘1 to ⌥⌘4 | To do, In progress, Done, Dropped |
-| ⇧⌘U | Run its checks |
+| ⇧⌘U | Run checks (local witnessed or remote Build lineage) |
 | ⇧⌘H | Hold, or resume |
 | ⇧⌘A | Start an agent on it, or add one |
 | Double-click the title | Rename |
@@ -129,6 +131,6 @@ In the web app and in Wheelhouse.app's Changes window alike.
 | --- | --- |
 | ⌘↩ | Send, save, or note |
 | ↩ and ⇧↩ | In Chat: send, and a new line |
-| ⌘⇧↩ | In Chat, while the agent works: **Send now**. Claude Code, Codex, or Antigravity reads it at its next step instead of waiting for the turn to end |
+| ⌘⇧↩ | In Chat, while a local or remote agent works: **Send now**. Claude Code, Codex, or Antigravity reads it at its next step instead of waiting for the turn to end |
 | Esc | Cancel |
 | ⌘B, ⌘I | Bold, italic (Markdown) |

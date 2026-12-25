@@ -308,6 +308,11 @@ struct EffectDetailView: View {
     @State private var detail: EffectDetailResponse?
     @State private var loadError: String?
     @State private var loading = false
+    @State private var payload: EffectPayloadResponse?
+    @State private var payloadError: String?
+    @State private var loadingPayload = false
+    @State private var showFullPayloadBody = false
+    @State private var showAllComments = false
     @State private var asking: EffectAction?
 
     init(
@@ -345,6 +350,8 @@ struct EffectDetailView: View {
 
                         factsSection(effect: effect)
 
+                        payloadPreviewSection
+
                         if let lookups = detail?.lookups, !lookups.isEmpty {
                             lookupsSection(lookups)
                         }
@@ -369,6 +376,13 @@ struct EffectDetailView: View {
         }
         .task(id: "\(effectId):\(feedVersion)") {
             await loadDetail()
+        }
+        .task(id: effectId) {
+            payload = nil
+            payloadError = nil
+            showFullPayloadBody = false
+            showAllComments = false
+            await loadPayload()
         }
     }
 
@@ -665,6 +679,248 @@ struct EffectDetailView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var payloadPreviewSection: some View {
+        Panel {
+            HStack(spacing: 8) {
+                Text("Outward write preview").sectionLabel()
+                Spacer(minLength: 4)
+                if loadingPayload {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+            if let resp = payload {
+                payloadBody(resp.payload)
+            } else if let payloadError {
+                Text("Preview unavailable: \(payloadError)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(K.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if loadingPayload {
+                Text("Reading payload preview…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(K.muted)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func payloadBody(_ p: EffectPayload) -> some View {
+        switch p {
+        case let .push(repo, branch, newSha, bundle, lease, rewrite):
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 5) {
+                factRow("repo") {
+                    Text(repo).font(.system(size: 12, design: .monospaced)).foregroundStyle(K.text).textSelection(.enabled)
+                }
+                factRow("branch") {
+                    HStack(spacing: 6) {
+                        Text(branch).font(.system(size: 12, weight: .medium, design: .monospaced)).foregroundStyle(K.text).textSelection(.enabled)
+                        if rewrite {
+                            Chip(text: "force-with-lease", color: K.blocked)
+                        }
+                    }
+                }
+                factRow("new commit") {
+                    Text(String(newSha.prefix(12)))
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(K.text)
+                        .textSelection(.enabled)
+                        .help(newSha)
+                }
+                if let lease, !lease.isEmpty {
+                    factRow("lease") {
+                        Text(String(lease.prefix(12)))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(K.text2)
+                            .textSelection(.enabled)
+                            .help(lease)
+                    }
+                }
+                if !bundle.isEmpty {
+                    factRow("bundle") {
+                        Text(String(bundle.prefix(19)))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(K.muted)
+                            .help(bundle)
+                    }
+                }
+            }
+
+        case let .prCreate(_, base, branch, head, title, _, draft, bodyText, bodyMissing, bodyTruncated):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(K.text)
+                        .textSelection(.enabled)
+                    if draft {
+                        Chip(text: "Draft", color: K.muted)
+                    }
+                }
+                Text("\(branch) → \(base) · \(String(head.prefix(10)))")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(K.muted)
+                    .textSelection(.enabled)
+                if bodyMissing {
+                    Text("PR description blob is not available on this hub.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(K.blocked)
+                } else if let text = bodyText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    collapsibleTextBlock(text, truncatedNote: bodyTruncated ? "Preview truncated to hub size limit." : nil)
+                } else {
+                    Text("Empty PR description.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(K.muted)
+                }
+            }
+
+        case let .reviewPost(_, pr, head, _, review):
+            let ev = review.eventLabel
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("PR #\(pr)")
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(K.text)
+                    Chip(text: ev.label, color: K.execution(ev.tone))
+                    if !head.isEmpty {
+                        Text(String(head.prefix(10)))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(K.muted)
+                    }
+                }
+                if let body = review.body, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    collapsibleTextBlock(body, truncatedNote: nil)
+                }
+                if !review.comments.isEmpty {
+                    let shown = showAllComments ? review.comments : Array(review.comments.prefix(5))
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Inline comments (\(review.comments.count))")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(K.muted)
+                        ForEach(shown) { c in
+                            VStack(alignment: .leading, spacing: 3) {
+                                let loc: String = {
+                                    let p = c.path ?? "(file)"
+                                    if let line = c.line { return "\(p):\(line)" }
+                                    return p
+                                }()
+                                Text(loc)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(K.accent)
+                                    .textSelection(.enabled)
+                                if let cb = c.body, !cb.isEmpty {
+                                    Text(cb)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(K.text2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        if review.comments.count > 5 {
+                            Button(showAllComments ? "Show fewer comments" : "Show all \(review.comments.count) comments") {
+                                showAllComments.toggle()
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11.5))
+                        }
+                    }
+                }
+            }
+
+        case let .commentReply(_, pr, replyTo, body):
+            VStack(alignment: .leading, spacing: 6) {
+                Text("PR #\(pr) · reply to comment #\(replyTo)")
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(K.muted)
+                collapsibleTextBlock(body, truncatedNote: nil)
+            }
+
+        case let .issueComment(_, number, body):
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Issue / PR #\(number)")
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(K.muted)
+                collapsibleTextBlock(body, truncatedNote: nil)
+            }
+
+        case let .reviewersRequest(_, pr, reviewers):
+            VStack(alignment: .leading, spacing: 6) {
+                Text(pr.displayLabel)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(K.text)
+                if reviewers.isEmpty {
+                    Text("No reviewers listed.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(K.muted)
+                } else {
+                    HStack(spacing: 6) {
+                        ForEach(reviewers, id: \.self) { r in
+                            Chip(text: "@\(r)", color: K.accent)
+                        }
+                    }
+                }
+            }
+
+        case let .other(kind):
+            Text("Payload kind: \(kind)")
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(K.muted)
+        }
+    }
+
+    @ViewBuilder
+    private func collapsibleTextBlock(_ text: String, truncatedNote: String?) -> some View {
+        let isLong = text.count > 700
+        let shown = (!isLong || showFullPayloadBody) ? text : String(text.prefix(700)) + "…"
+        VStack(alignment: .leading, spacing: 5) {
+            Text(shown)
+                .font(.system(size: 12))
+                .foregroundStyle(K.text2)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(K.recessed, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(K.line))
+            HStack(spacing: 10) {
+                if isLong {
+                    Button(showFullPayloadBody ? "Show less" : "Show full text (\(text.count) chars)") {
+                        showFullPayloadBody.toggle()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11.5))
+                }
+                if let truncatedNote {
+                    Text(truncatedNote)
+                        .font(.system(size: 11))
+                        .foregroundStyle(K.blocked)
+                }
+            }
+        }
+    }
+
+    private func loadPayload() async {
+        guard !loadingPayload else { return }
+        loadingPayload = true
+        defer { loadingPayload = false }
+        let res = await store.runBook.fetchEffectPayload(effectId)
+        switch res {
+        case let .success(resp):
+            payload = resp
+            payloadError = nil
+        case let .failure(err):
+            if case let .http(_, msg, _) = err {
+                payloadError = msg
+            } else {
+                payloadError = "Could not load payload preview."
             }
         }
     }

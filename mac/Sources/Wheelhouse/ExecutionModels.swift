@@ -942,9 +942,43 @@ struct RunCommandResponse: Hashable, Sendable, Codable {
     let run: RunState
 }
 
+/// One run another control plane placed on this Mac, from its worker's journal (`GET /api/v1/runs`'s `elsewhere`).
+struct ElsewhereRun: Hashable, Sendable, Codable, Identifiable {
+    let control: String
+    let name: String
+    var endpoint: String?
+    let run: String
+    let attempt: Int
+    var pane: String?
+    var block: String?
+    let state: String
+    var since: String?
+
+    var id: String { "\(control):\(run):\(attempt)" }
+    var shortId: String { "\(run.prefix(8)).\(attempt)" }
+    var onLabel: String { "on \(name.isEmpty ? "another control plane" : name)" }
+    var paneLabel: String? { pane.map { "pane \($0)" } }
+}
+
 struct RunsListResponse: Hashable, Sendable, Codable {
     let runs: [RunState]
     var next: String?
+    var elsewhere: [ElsewhereRun]
+
+    enum CodingKeys: String, CodingKey { case runs, next, elsewhere }
+
+    init(runs: [RunState], next: String? = nil, elsewhere: [ElsewhereRun] = []) {
+        self.runs = runs
+        self.next = next
+        self.elsewhere = elsewhere
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        runs = try c.decodeIfPresent([RunState].self, forKey: .runs) ?? []
+        next = try c.decodeIfPresent(String.self, forKey: .next)
+        elsewhere = try c.decodeIfPresent([ElsewhereRun].self, forKey: .elsewhere) ?? []
+    }
 }
 
 // MARK: - Placement & Explanation models
@@ -1223,6 +1257,79 @@ enum PlacementDefault: Hashable, Sendable, Codable {
 struct PlacementTargets: Hashable, Sendable, Codable {
     let targets: [PlacementTarget]
     let `default`: PlacementDefault
+}
+
+/// One repo returned by `GET /api/v1/placement/repos`.
+struct PlacementRepoInfo: Hashable, Sendable, Codable, Identifiable {
+    let repo: String
+    let configured: Bool
+    let mirror: Bool
+    var workers: [String]
+    var defaultBranch: String?
+
+    var id: String { repo }
+
+    enum CodingKeys: String, CodingKey {
+        case repo, configured, mirror, workers
+        case defaultBranch = "default_branch"
+    }
+
+    init(repo: String, configured: Bool = false, mirror: Bool = false, workers: [String] = [], defaultBranch: String? = nil) {
+        self.repo = repo
+        self.configured = configured
+        self.mirror = mirror
+        self.workers = workers
+        self.defaultBranch = defaultBranch
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try c.decode(String.self, forKey: .repo)
+        configured = try c.decodeIfPresent(Bool.self, forKey: .configured) ?? false
+        mirror = try c.decodeIfPresent(Bool.self, forKey: .mirror) ?? false
+        workers = try c.decodeIfPresent([String].self, forKey: .workers) ?? []
+        defaultBranch = try c.decodeIfPresent(String.self, forKey: .defaultBranch)
+    }
+}
+
+struct PlacementReposResponse: Hashable, Sendable, Codable {
+    let repos: [PlacementRepoInfo]
+}
+
+/// One branch returned by `GET /api/v1/placement/refs?repo=owner/name`.
+struct PlacementBranchRef: Hashable, Sendable, Codable, Identifiable {
+    let name: String
+    let head: String
+
+    var id: String { name }
+}
+
+/// Response of `GET /api/v1/placement/refs?repo=owner/name`.
+struct PlacementRepoRefs: Hashable, Sendable, Codable {
+    let repo: String
+    var defaultBranch: String?
+    var head: String?
+    var branches: [PlacementBranchRef]
+
+    enum CodingKeys: String, CodingKey {
+        case repo, head, branches
+        case defaultBranch = "default_branch"
+    }
+
+    init(repo: String, defaultBranch: String? = nil, head: String? = nil, branches: [PlacementBranchRef] = []) {
+        self.repo = repo
+        self.defaultBranch = defaultBranch
+        self.head = head
+        self.branches = branches
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try c.decode(String.self, forKey: .repo)
+        defaultBranch = try c.decodeIfPresent(String.self, forKey: .defaultBranch)
+        head = try c.decodeIfPresent(String.self, forKey: .head)
+        branches = try c.decodeIfPresent([PlacementBranchRef].self, forKey: .branches) ?? []
+    }
 }
 
 // MARK: - Worker, Capabilities, Pool models
@@ -1636,13 +1743,18 @@ struct WorkerView: Hashable, Sendable, Codable, Identifiable {
     var lastSeenAt: String?
     /// Present only on `GET /api/v1/workers/{worker}`.
     var live: [AttemptState]?
+    /// Control-plane managed config overrides (Sprint 3 `config.v1`).
+    var config: WorkerConfig?
+    /// Worker-reported applied revision, local overrides, locks, and runtime info.
+    var configReport: WorkerConfigReport?
 
     var id: String { worker }
 
     enum CodingKeys: String, CodingKey {
-        case worker, label, kind, state, enrollment, revision, observation, capacity, charged, slots, capabilities, grant, pools, runtimes, link, attempts, live
+        case worker, label, kind, state, enrollment, revision, observation, capacity, charged, slots, capabilities, grant, pools, runtimes, link, attempts, live, config
         case quarantineReason = "quarantine_reason"
         case lastSeenAt = "last_seen_at"
+        case configReport = "config_report"
     }
 
     init(from decoder: Decoder) throws {
@@ -1666,6 +1778,12 @@ struct WorkerView: Hashable, Sendable, Codable, Identifiable {
         quarantineReason = try c.decodeIfPresent(String.self, forKey: .quarantineReason)
         lastSeenAt = try c.decodeIfPresent(String.self, forKey: .lastSeenAt)
         live = try c.decodeIfPresent([AttemptState].self, forKey: .live)
+        config = try c.decodeIfPresent(WorkerConfig.self, forKey: .config)
+        configReport = try c.decodeIfPresent(WorkerConfigReport.self, forKey: .configReport)
+    }
+
+    var configSyncStatus: WorkerConfigSyncStatus {
+        WorkerConfigSyncStatus.from(desired: config, report: configReport)
     }
 
     var seenWords: String {
@@ -1790,6 +1908,652 @@ struct WorkerActionView: Hashable, Sendable, Identifiable {
 
 struct WorkersListResponse: Hashable, Sendable, Codable {
     let workers: [WorkerView]
+}
+
+// MARK: - Centralized per-worker configuration (`config.v1`) & local worker enroll/leave
+
+enum WorkerConfigKey: String, Hashable, Sendable, CaseIterable, Identifiable {
+    case slots
+    case minDiskMb = "min_disk_mb"
+    case registerDeadlineS = "register_deadline_s"
+    case rex
+    case powerKeepAwake = "power_keep_awake"
+    case powerOnBattery = "power_on_battery"
+    case reportUnmanaged = "report_unmanaged"
+    case checkouts
+    case allowedFolders = "allowed_folders"
+    case pathDirs = "path_dirs"
+
+    var id: String { rawValue }
+}
+
+enum WorkerConfigSource: Hashable, Sendable {
+    case locked
+    case controlPlane
+    case workerLocal
+    case `default`
+
+    var label: String {
+        switch self {
+        case .locked: "Locked"
+        case .controlPlane: "Control plane"
+        case .workerLocal: "Worker local"
+        case .default: "Default"
+        }
+    }
+
+    var tone: ExecutionTone {
+        switch self {
+        case .locked: .warn
+        case .controlPlane: .progress
+        case .workerLocal: .working
+        case .default: .idle
+        }
+    }
+}
+
+struct WorkerConfig: Hashable, Sendable, Codable {
+    var revision: UInt64
+    var slots: UInt32?
+    var minDiskMb: UInt64?
+    var registerDeadlineS: UInt64?
+    var rex: String?
+    var powerKeepAwake: Bool?
+    var powerOnBattery: Bool?
+    var reportUnmanaged: Bool?
+    var checkouts: [String: String]?
+    var allowedFolders: [String]?
+    var pathDirs: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case revision, slots, rex, checkouts
+        case minDiskMb = "min_disk_mb"
+        case registerDeadlineS = "register_deadline_s"
+        case powerKeepAwake = "power_keep_awake"
+        case powerOnBattery = "power_on_battery"
+        case reportUnmanaged = "report_unmanaged"
+        case allowedFolders = "allowed_folders"
+        case pathDirs = "path_dirs"
+    }
+
+    init(
+        revision: UInt64 = 0,
+        slots: UInt32? = nil,
+        minDiskMb: UInt64? = nil,
+        registerDeadlineS: UInt64? = nil,
+        rex: String? = nil,
+        powerKeepAwake: Bool? = nil,
+        powerOnBattery: Bool? = nil,
+        reportUnmanaged: Bool? = nil,
+        checkouts: [String: String]? = nil,
+        allowedFolders: [String]? = nil,
+        pathDirs: [String]? = nil
+    ) {
+        self.revision = revision
+        self.slots = slots
+        self.minDiskMb = minDiskMb
+        self.registerDeadlineS = registerDeadlineS
+        self.rex = rex
+        self.powerKeepAwake = powerKeepAwake
+        self.powerOnBattery = powerOnBattery
+        self.reportUnmanaged = reportUnmanaged
+        self.checkouts = checkouts
+        self.allowedFolders = allowedFolders
+        self.pathDirs = pathDirs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try c.decodeIfPresent(UInt64.self, forKey: .revision) ?? 0
+        slots = try c.decodeIfPresent(UInt32.self, forKey: .slots)
+        minDiskMb = try c.decodeIfPresent(UInt64.self, forKey: .minDiskMb)
+        registerDeadlineS = try c.decodeIfPresent(UInt64.self, forKey: .registerDeadlineS)
+        rex = try c.decodeIfPresent(String.self, forKey: .rex)
+        powerKeepAwake = try c.decodeIfPresent(Bool.self, forKey: .powerKeepAwake)
+        powerOnBattery = try c.decodeIfPresent(Bool.self, forKey: .powerOnBattery)
+        reportUnmanaged = try c.decodeIfPresent(Bool.self, forKey: .reportUnmanaged)
+        checkouts = try c.decodeIfPresent([String: String].self, forKey: .checkouts)
+        allowedFolders = try c.decodeIfPresent([String].self, forKey: .allowedFolders)
+        pathDirs = try c.decodeIfPresent([String].self, forKey: .pathDirs)
+    }
+
+    func hasValue(for key: WorkerConfigKey) -> Bool {
+        switch key {
+        case .slots: slots != nil
+        case .minDiskMb: minDiskMb != nil
+        case .registerDeadlineS: registerDeadlineS != nil
+        case .rex: rex != nil
+        case .powerKeepAwake: powerKeepAwake != nil
+        case .powerOnBattery: powerOnBattery != nil
+        case .reportUnmanaged: reportUnmanaged != nil
+        case .checkouts: checkouts.map { !$0.isEmpty } ?? false
+        case .allowedFolders: allowedFolders != nil
+        case .pathDirs: pathDirs != nil
+        }
+    }
+}
+
+struct WorkerConfigReport: Hashable, Sendable, Codable {
+    let appliedRevision: UInt64
+    let local: WorkerConfig
+    let effective: WorkerConfig
+    var lockedKeys: [String]
+    var slotsCeiling: UInt32?
+    var version: String?
+    var rexBackend: String?
+    var rexReason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case local, effective, version
+        case appliedRevision = "applied_revision"
+        case lockedKeys = "locked_keys"
+        case slotsCeiling = "slots_ceiling"
+        case rexBackend = "rex_backend"
+        case rexReason = "rex_reason"
+    }
+
+    init(
+        appliedRevision: UInt64 = 0,
+        local: WorkerConfig = WorkerConfig(),
+        effective: WorkerConfig = WorkerConfig(),
+        lockedKeys: [String] = [],
+        slotsCeiling: UInt32? = nil,
+        version: String? = nil,
+        rexBackend: String? = nil,
+        rexReason: String? = nil
+    ) {
+        self.appliedRevision = appliedRevision
+        self.local = local
+        self.effective = effective
+        self.lockedKeys = lockedKeys
+        self.slotsCeiling = slotsCeiling
+        self.version = version
+        self.rexBackend = rexBackend
+        self.rexReason = rexReason
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        appliedRevision = try c.decodeIfPresent(UInt64.self, forKey: .appliedRevision) ?? 0
+        local = try c.decodeIfPresent(WorkerConfig.self, forKey: .local) ?? WorkerConfig()
+        effective = try c.decodeIfPresent(WorkerConfig.self, forKey: .effective) ?? WorkerConfig()
+        lockedKeys = try c.decodeIfPresent([String].self, forKey: .lockedKeys) ?? []
+        slotsCeiling = try c.decodeIfPresent(UInt32.self, forKey: .slotsCeiling)
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        rexBackend = try c.decodeIfPresent(String.self, forKey: .rexBackend)
+        rexReason = try c.decodeIfPresent(String.self, forKey: .rexReason)
+    }
+}
+
+struct WorkerConfigSyncStatus: Equatable, Sendable {
+    let synced: Bool
+    let tone: ExecutionTone
+    let label: String
+    let detail: String?
+
+    static func from(desired: WorkerConfig?, report: WorkerConfigReport?) -> WorkerConfigSyncStatus {
+        let desiredRev = desired?.revision ?? 0
+        guard let report else {
+            if desiredRev > 0 {
+                return WorkerConfigSyncStatus(
+                    synced: false,
+                    tone: .warn,
+                    label: "Pending sync…",
+                    detail: "desired rev \(desiredRev), awaiting worker report"
+                )
+            }
+            return WorkerConfigSyncStatus(synced: true, tone: .idle, label: "Not reported yet", detail: nil)
+        }
+        if report.appliedRevision >= desiredRev {
+            return WorkerConfigSyncStatus(synced: true, tone: .working, label: "Applied rev \(report.appliedRevision)", detail: nil)
+        }
+        return WorkerConfigSyncStatus(
+            synced: false,
+            tone: .warn,
+            label: "Pending sync…",
+            detail: "applied rev \(report.appliedRevision) · desired rev \(desiredRev)"
+        )
+    }
+}
+
+struct WorkerConfigView: Hashable, Sendable, Codable {
+    let worker: String
+    let label: String
+    let revision: UInt64
+    let desired: WorkerConfig
+    var report: WorkerConfigReport?
+    let effective: WorkerConfig
+    var lockedKeys: [String]
+    var capabilities: Capabilities?
+
+    enum CodingKeys: String, CodingKey {
+        case worker, label, revision, desired, report, effective, capabilities
+        case lockedKeys = "locked_keys"
+    }
+
+    init(
+        worker: String,
+        label: String,
+        revision: UInt64,
+        desired: WorkerConfig,
+        report: WorkerConfigReport? = nil,
+        effective: WorkerConfig,
+        lockedKeys: [String] = [],
+        capabilities: Capabilities? = nil
+    ) {
+        self.worker = worker
+        self.label = label
+        self.revision = revision
+        self.desired = desired
+        self.report = report
+        self.effective = effective
+        self.lockedKeys = lockedKeys
+        self.capabilities = capabilities
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        worker = try c.decode(String.self, forKey: .worker)
+        label = try c.decode(String.self, forKey: .label)
+        revision = try c.decode(UInt64.self, forKey: .revision)
+        desired = try c.decode(WorkerConfig.self, forKey: .desired)
+        report = try c.decodeIfPresent(WorkerConfigReport.self, forKey: .report)
+        effective = try c.decode(WorkerConfig.self, forKey: .effective)
+        lockedKeys = try c.decodeIfPresent([String].self, forKey: .lockedKeys) ?? []
+        capabilities = try c.decodeIfPresent(Capabilities.self, forKey: .capabilities)
+    }
+
+    var syncStatus: WorkerConfigSyncStatus {
+        WorkerConfigSyncStatus.from(desired: desired, report: report)
+    }
+
+    func isLocked(_ key: WorkerConfigKey) -> Bool {
+        lockedKeys.contains(key.rawValue)
+    }
+
+    func source(for key: WorkerConfigKey) -> WorkerConfigSource {
+        if isLocked(key) { return .locked }
+        if desired.hasValue(for: key) { return .controlPlane }
+        if report?.local.hasValue(for: key) == true { return .workerLocal }
+        return .default
+    }
+}
+
+struct WorkerCheckoutEntry: Hashable, Sendable, Identifiable {
+    var id = UUID()
+    var repo: String
+    var path: String
+}
+
+struct WorkerStringRow: Hashable, Sendable, Identifiable {
+    var id = UUID()
+    var value: String
+}
+
+struct WorkerConfigDraft: Equatable, Sendable {
+    var slots: String
+    var minDiskMb: String
+    var registerDeadlineS: String
+    var rex: String
+    var powerKeepAwake: Bool
+    var powerOnBattery: Bool
+    var reportUnmanaged: Bool
+    var checkouts: [WorkerCheckoutEntry]
+    var allowedFolders: [WorkerStringRow]
+    var pathDirs: [WorkerStringRow]
+
+    static func from(_ view: WorkerConfigView) -> WorkerConfigDraft {
+        let eff = view.effective
+        let desCheckouts = (view.desired.checkouts ?? [:])
+            .sorted { $0.key < $1.key }
+            .map { WorkerCheckoutEntry(repo: $0.key, path: $0.value) }
+        return WorkerConfigDraft(
+            slots: String(eff.slots ?? 0),
+            minDiskMb: String(eff.minDiskMb ?? 2048),
+            registerDeadlineS: String(eff.registerDeadlineS ?? 60),
+            rex: eff.rex ?? "auto",
+            powerKeepAwake: eff.powerKeepAwake ?? true,
+            powerOnBattery: eff.powerOnBattery ?? false,
+            reportUnmanaged: eff.reportUnmanaged ?? true,
+            checkouts: desCheckouts,
+            allowedFolders: (eff.allowedFolders ?? []).map { WorkerStringRow(value: $0) },
+            pathDirs: (eff.pathDirs ?? []).map { WorkerStringRow(value: $0) }
+        )
+    }
+
+    static func checkoutSlugOk(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = s.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        func partOk(_ p: Substring) -> Bool {
+            guard !p.isEmpty, p.count <= 100, p != ".", p != ".." else { return false }
+            return p.unicodeScalars.allSatisfy {
+                CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "_" || $0 == "-"
+            }
+        }
+        return partOk(parts[0]) && partOk(parts[1])
+    }
+
+    /// Build a minimal JSON patch relative to `view`, returning a validation problem or the patch dictionary.
+    func buildPatch(against view: WorkerConfigView) -> (patch: [String: Any], problem: String?) {
+        let base = Self.from(view)
+        var patch: [String: Any] = [:]
+
+        if !view.isLocked(.slots), slots.trimmingCharacters(in: .whitespacesAndNewlines) != base.slots {
+            guard let n = Int(slots.trimmingCharacters(in: .whitespacesAndNewlines)), n >= 0, n <= 10_000 else {
+                return (patch, "Slots must be a whole number between 0 (unlimited) and 10,000.")
+            }
+            patch["slots"] = n
+        }
+        if !view.isLocked(.minDiskMb), minDiskMb.trimmingCharacters(in: .whitespacesAndNewlines) != base.minDiskMb {
+            guard let n = Int(minDiskMb.trimmingCharacters(in: .whitespacesAndNewlines)), n >= 0, n <= 1_048_576 else {
+                return (patch, "Min free disk must be a whole number between 0 and 1,048,576 MB.")
+            }
+            patch["min_disk_mb"] = n
+        }
+        if !view.isLocked(.registerDeadlineS), registerDeadlineS.trimmingCharacters(in: .whitespacesAndNewlines) != base.registerDeadlineS {
+            guard let n = Int(registerDeadlineS.trimmingCharacters(in: .whitespacesAndNewlines)), n >= 10, n <= 600 else {
+                return (patch, "Register deadline must be a whole number between 10 and 600 seconds.")
+            }
+            patch["register_deadline_s"] = n
+        }
+        if !view.isLocked(.rex), rex != base.rex {
+            let v = rex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard v == "auto" || v == "api" || v == "cli" else {
+                return (patch, "Rex backend must be auto, api, or cli.")
+            }
+            patch["rex"] = v
+        }
+        if !view.isLocked(.powerKeepAwake), powerKeepAwake != base.powerKeepAwake {
+            patch["power_keep_awake"] = powerKeepAwake
+        }
+        if !view.isLocked(.powerOnBattery), powerOnBattery != base.powerOnBattery {
+            patch["power_on_battery"] = powerOnBattery
+        }
+        if !view.isLocked(.reportUnmanaged), reportUnmanaged != base.reportUnmanaged {
+            patch["report_unmanaged"] = reportUnmanaged
+        }
+        if !view.isLocked(.checkouts) {
+            let clean = checkouts
+                .map { ($0.repo.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), $0.path.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .filter { !$0.0.isEmpty || !$0.1.isEmpty }
+            let baseClean = base.checkouts.map { ($0.repo.lowercased(), $0.path) }
+            if clean.count != baseClean.count || zip(clean, baseClean).contains(where: { $0.0 != $1.0 || $0.1 != $1.1 }) {
+                if clean.isEmpty {
+                    patch["checkouts"] = NSNull()
+                } else {
+                    var map: [String: String] = [:]
+                    for (repo, path) in clean {
+                        guard Self.checkoutSlugOk(repo) else {
+                            return (patch, "\"\(repo)\" is not a valid owner/name repo slug.")
+                        }
+                        guard !path.isEmpty else {
+                            return (patch, "Checkout path for \"\(repo)\" cannot be empty.")
+                        }
+                        map[repo] = path
+                    }
+                    patch["checkouts"] = map
+                }
+            }
+        }
+        if !view.isLocked(.allowedFolders) {
+            let clean = allowedFolders.map { $0.value.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            let baseClean = base.allowedFolders.map { $0.value.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if clean != baseClean {
+                patch["allowed_folders"] = clean
+            }
+        }
+        if !view.isLocked(.pathDirs) {
+            let clean = pathDirs.map { $0.value.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            let baseClean = base.pathDirs.map { $0.value.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if clean != baseClean {
+                patch["path_dirs"] = clean
+            }
+        }
+        return (patch, nil)
+    }
+}
+
+enum WorkerConfigOutcome: Equatable, Sendable {
+    case done(WorkerConfigView)
+    case stale(message: String, view: WorkerConfigView?)
+    case refused(code: String, message: String)
+    case unknown(message: String)
+}
+
+/// Local worker Rex telemetry returned inside `GET /api/v1/worker/status`.
+struct LocalWorkerRexStatus: Hashable, Sendable, Codable {
+    let instance: String
+    let boot: String
+    let backend: String
+    let why: String
+    let setting: String
+}
+
+/// One remote control-plane link from `GET /api/v1/worker/status`.
+struct LocalWorkerLinkStatus: Hashable, Sendable, Codable, Identifiable {
+    let control: String
+    let endpoint: String
+    let label: String
+    let worker: String
+    let enrollment: Int
+    let state: String
+    var why: String?
+    let connection: UInt64
+    var lastExchangeAt: String?
+    let unackedEvents: UInt32
+    let outboxFull: Bool
+    let draining: Bool
+
+    var id: String { control }
+
+    enum CodingKeys: String, CodingKey {
+        case control, endpoint, label, worker, enrollment, state, why, connection, draining
+        case lastExchangeAt = "last_exchange_at"
+        case unackedEvents = "unacked_events"
+        case outboxFull = "outbox_full"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        control = try c.decode(String.self, forKey: .control)
+        endpoint = try c.decode(String.self, forKey: .endpoint)
+        label = try c.decode(String.self, forKey: .label)
+        worker = try c.decode(String.self, forKey: .worker)
+        enrollment = try c.decode(Int.self, forKey: .enrollment)
+        state = try c.decode(String.self, forKey: .state)
+        why = try c.decodeIfPresent(String.self, forKey: .why)
+        connection = try c.decodeIfPresent(UInt64.self, forKey: .connection) ?? 0
+        lastExchangeAt = try c.decodeIfPresent(String.self, forKey: .lastExchangeAt)
+        unackedEvents = try c.decodeIfPresent(UInt32.self, forKey: .unackedEvents) ?? 0
+        outboxFull = try c.decodeIfPresent(Bool.self, forKey: .outboxFull) ?? false
+        draining = try c.decodeIfPresent(Bool.self, forKey: .draining) ?? false
+    }
+
+    var tone: ExecutionTone {
+        switch state {
+        case "linked": .working
+        case "registering": .progress
+        case "backing_off": .warn
+        case "stopped": .error
+        default: .idle
+        }
+    }
+}
+
+/// Subset of `GET /api/v1/worker/status` needed by the Mac enroll/leave UI.
+struct LocalWorkerStatus: Hashable, Sendable, Codable {
+    let worker: String
+    let key: String
+    let boot: String
+    let backend: String
+    var rex: LocalWorkerRexStatus?
+    var links: [LocalWorkerLinkStatus]
+    let live: UInt64
+
+    enum CodingKeys: String, CodingKey { case worker, key, boot, backend, rex, links, live }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        worker = try c.decode(String.self, forKey: .worker)
+        key = try c.decode(String.self, forKey: .key)
+        boot = try c.decode(String.self, forKey: .boot)
+        backend = try c.decode(String.self, forKey: .backend)
+        rex = try c.decodeIfPresent(LocalWorkerRexStatus.self, forKey: .rex)
+        links = try c.decodeIfPresent([LocalWorkerLinkStatus].self, forKey: .links) ?? []
+        live = try c.decodeIfPresent(UInt64.self, forKey: .live) ?? 0
+    }
+}
+
+struct LocalWorkerPin: Hashable, Sendable, Codable {
+    let control: String
+    let endpoint: String
+    let label: String
+    let worker: String
+    let enrollment: Int
+}
+
+struct EnrollWorkerResponse: Hashable, Sendable, Codable {
+    let pin: LocalWorkerPin
+    let controlSet: Bool
+    var controlError: String?
+
+    enum CodingKeys: String, CodingKey {
+        case pin
+        case controlSet = "control_set"
+        case controlError = "control_error"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pin = try c.decode(LocalWorkerPin.self, forKey: .pin)
+        controlSet = try c.decodeIfPresent(Bool.self, forKey: .controlSet) ?? false
+        controlError = try c.decodeIfPresent(String.self, forKey: .controlError)
+    }
+}
+
+struct LeaveWorkerResponse: Hashable, Sendable, Codable {
+    var left: LocalWorkerPin?
+    var key: String?
+}
+
+// MARK: - Providers
+
+/// Complete provider view served by `GET /api/v1/providers`, `GET /api/v1/providers/{provider}`,
+/// and the change feed (`subject.kind == "provider"`).
+struct ProviderView: Hashable, Sendable, Codable, Identifiable {
+    let provider: String
+    let label: String
+    let kind: String
+    let state: WorkerState
+    let enrollment: Int
+    let revision: UInt64
+    var observation: RunObservation
+    let grant: WorkerGrant
+    var pools: [PoolView]
+    var link: LinkView?
+    var attempts: [AttemptBrief]
+    var quarantineReason: String?
+    var lastSeenAt: String?
+
+    var id: String { provider }
+
+    enum CodingKeys: String, CodingKey {
+        case provider, label, kind, state, enrollment, revision, observation, grant, pools, link, attempts
+        case quarantineReason = "quarantine_reason"
+        case lastSeenAt = "last_seen_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decode(String.self, forKey: .provider)
+        label = try c.decode(String.self, forKey: .label)
+        kind = try c.decode(String.self, forKey: .kind)
+        state = try c.decode(WorkerState.self, forKey: .state)
+        enrollment = try c.decode(Int.self, forKey: .enrollment)
+        revision = try c.decode(UInt64.self, forKey: .revision)
+        observation = try c.decode(RunObservation.self, forKey: .observation)
+        grant = try c.decode(WorkerGrant.self, forKey: .grant)
+        pools = try c.decodeIfPresent([PoolView].self, forKey: .pools) ?? []
+        link = try c.decodeIfPresent(LinkView.self, forKey: .link)
+        attempts = try c.decodeIfPresent([AttemptBrief].self, forKey: .attempts) ?? []
+        quarantineReason = try c.decodeIfPresent(String.self, forKey: .quarantineReason)
+        lastSeenAt = try c.decodeIfPresent(String.self, forKey: .lastSeenAt)
+    }
+
+    var seenWords: String {
+        let why = observation.reason.map { ": \(words($0))" } ?? ""
+        return "\(words(observation.quality))\(why)"
+    }
+
+    var tone: ExecutionTone {
+        if state == .revoked || state == .quarantined { return .error }
+        if state == .draining { return .progress }
+        switch observation {
+        case .unreachable: return .warn
+        case .current: return .working
+        default: return .idle
+        }
+    }
+
+    var allowedActions: [WorkerAction] {
+        if state == .revoked { return [] }
+        if state == .quarantined { return [.revoke] }
+        return state == .draining ? [.undrain, .revoke] : [.drain, .revoke]
+    }
+
+    func actionView(_ action: WorkerAction) -> WorkerActionView {
+        let count = attempts.count
+        let runsText: String
+        if count == 0 {
+            runsText = "No sandbox attempt is live on it."
+        } else if count == 1 {
+            runsText = "Its 1 live sandbox attempt will be released and marked uncertain."
+        } else {
+            runsText = "Its \(count) live sandbox attempts will be released and marked uncertain."
+        }
+        switch action {
+        case .drain:
+            return WorkerActionView(
+                action: action,
+                label: "Drain",
+                ask: "Drain \(label)?",
+                detail: "It gets no new sandbox placements. Active sandboxes keep running.",
+                needsReason: false,
+                destructive: false
+            )
+        case .undrain:
+            return WorkerActionView(
+                action: action,
+                label: "Undrain",
+                ask: "Let \(label) take sandboxes again?",
+                detail: "New runs can place onto \(label)'s pools again.",
+                needsReason: false,
+                destructive: false
+            )
+        case .revoke:
+            return WorkerActionView(
+                action: action,
+                label: "Revoke",
+                ask: "Revoke \(label)?",
+                detail: "Its key stops working at once, and it can't come back without a new invite. \(runsText)",
+                needsReason: true,
+                destructive: true
+            )
+        }
+    }
+}
+
+struct ProvidersListResponse: Hashable, Sendable, Codable {
+    let providers: [ProviderView]
+}
+
+/// Result of `POST /api/v1/providers/{provider}/commands`.
+enum ProviderCommandOutcome: Equatable, Sendable {
+    case done(ProviderView)
+    case stale(message: String, provider: ProviderView?)
+    case refused(code: String, message: String)
+    case unknown(message: String)
 }
 
 // MARK: - Pools & Docket hints
@@ -1961,6 +2725,7 @@ enum FeedChangeOp: Hashable, Sendable, Codable {
 enum FeedObject: Hashable, Sendable {
     case run(RunState)
     case worker(WorkerView)
+    case provider(ProviderView)
     case pool(PoolView)
     case docket(DocketHint)
     case effect(EffectView)
@@ -2000,6 +2765,8 @@ struct FeedChange: Hashable, Sendable, Decodable {
             object = .run(try c.decode(RunState.self, forKey: .object))
         case .worker:
             object = .worker(try c.decode(WorkerView.self, forKey: .object))
+        case .provider:
+            object = .provider(try c.decode(ProviderView.self, forKey: .object))
         case .pool:
             object = .pool(try c.decode(PoolView.self, forKey: .object))
         case .docket:
@@ -2008,7 +2775,7 @@ struct FeedChange: Hashable, Sendable, Decodable {
             object = .effect(try c.decode(EffectView.self, forKey: .object))
         case .lineage:
             object = .lineage(try c.decode(LineageView.self, forKey: .object))
-        case .provider, .other:
+        case .other:
             object = .ignored
         }
     }

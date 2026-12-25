@@ -8,8 +8,18 @@ import Shot from "../../../components/Shot.astro";
 import Shots from "../../../components/Shots.astro";
 
 The hub serves the web app itself. It opens on your **Inbox** by default and
-gives you the same lists, saved views, dockets, Chat, Reviews, Builds, Memory,
-Recap, and Settings as Wheelhouse.app, on the same record.
+gives you the same lists, saved views, dockets, Chat, Agents, Traffic,
+**Effects** (`G` then `E`, customizable in the sidebar and phone tab bar
+with a live badge), Reviews, Builds, Memory, Recap, and Settings as
+Wheelhouse.app, on the same record.
+
+Across Inbox, Agents, Docket, Chat, Pane peek, QuestionPicker, Changes, and
+Start Agent, remote Fleet v2 worker agents and local agents share one
+unified view: browse folders on enrolled Owner workers, start Git runs by
+repo and branch/ref, preview outward **Effects** payloads, download run
+result files, and configure **Workers** (live `config.v1` + probed
+telemetry), **Providers**, structured **Execution** settings (accounts,
+aging, admission), and **Hub** settings directly in Settings.
 
 ## In a browser
 
@@ -40,8 +50,8 @@ Wheelhouse.app on your Mac.
   to show as much or as little metadata as you want.
 - **Saved views.** Five starter views sit in the sidebar (**Waiting on me**,
   **Building**, **Reviewing**, **Stalled**, **By repo**). Filter any view by
-  repo, session, runtime, protocol, status, Needs me, or Stalled, click **Save
-  view…** to keep it, and pin or unpin views in your sidebar.
+  repo, session, runtime, **worker**, protocol, status, Needs me, or Stalled,
+  click **Save view…** to keep it, and pin or unpin views in your sidebar.
 - **Sidebar and docket tabs.** Click **Customize** in the sidebar to reorder or
   hide views and pick your opening view. On any docket, click the tab
   customize button to reorder or hide **Activity**, **Intent**, **Calls**,
@@ -84,7 +94,11 @@ own tailnet, answering only your Tailscale user.
 </Steps>
 
 Anyone else on your tailnet gets a 403. Every request must carry your
-Tailscale login.
+Tailscale login (or a `whown1_` owner bearer token when
+`hub.require_owner_token` is enabled). Over the tailnet listener, eligible
+API JSON responses and web assets are compressed automatically with gzip
+while `/api/events` (SSE) and signed `/fleet/v1/*`, `/worker/v1/*`, and
+`/agent/v1/*` routes bypass compression and ETags.
 
 <Aside type="tip">
 `wh doctor` says whether Tailscale is seen and the app is published, and
@@ -190,9 +204,10 @@ how it works.
   **Waiting** (for you to accept), or **New this week**. On a phone, that's one
   menu beside List and Map.
 - **What would an agent get for…** Type a question and **Preview**: the
-  memories a Claude Code prompt would be handed, ranked, each with how close
-  it is in meaning and the floor it had to clear. One that was found but had
-  no room left in the hook says **Over budget**. Previewing hands nothing out.
+  memories a Claude Code or Codex prompt would be handed, ranked, each with
+  how close it is in meaning and the floor it had to clear. One that was
+  found but had no room left in the hook says **Over budget**. Previewing
+  hands nothing out.
 - **The map**, by meaning: close together means close in meaning, and bigger
   means handed out more. Point at one (tap, on a phone) for its `[[links]]`.
   Drag to pan, and scroll or pinch to zoom.

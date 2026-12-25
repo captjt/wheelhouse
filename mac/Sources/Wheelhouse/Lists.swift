@@ -64,10 +64,10 @@ func groupDockets(_ list: [Docket], by: GroupBy, state: HubState? = nil) -> [Doc
     case .attention:
         let tests: [(String, String, LiveState?, Status?, (Docket) -> Bool)] = [
             ("blocked", "Needs you", .blocked, nil, { UiPrefs.docketNeedsYou($0, state: state) }),
-            ("error", "Failed", .error, nil, { $0.live?.state == .error }),
-            ("working", "Working", .working, nil, { $0.live?.state == .working || $0.live?.state == .starting }),
-            ("done", "Finished, your move", .done, nil, { $0.live?.state == .done }),
-            ("idle", "Idle", .idle, nil, { $0.live != nil }),
+            ("error", "Failed", .error, nil, { $0.effectiveLive?.state == .error }),
+            ("working", "Working", .working, nil, { $0.effectiveLive?.state == .working || $0.effectiveLive?.state == .starting }),
+            ("done", "Finished, your move", .done, nil, { $0.effectiveLive?.state == .done }),
+            ("idle", "Idle", .idle, nil, { $0.effectiveLive != nil }),
             ("todo", "To do", nil, .todo, { $0.isOpen }),
             ("closed", "Done", nil, .done, { $0.status == .done }),
             ("dropped", "Dropped", nil, .dropped, { _ in true }),
@@ -397,6 +397,23 @@ struct SavedViewScreen: View {
         })).sorted()
     }
 
+    private var distinctWorkers: [String] {
+        var set = Set<String>()
+        for w in store.runBook.orderedWorkers where w.kind != .embedded {
+            if !w.label.isEmpty { set.insert(w.label) }
+        }
+        for d in store.dockets {
+            if let w = d.remoteLive?.worker { set.insert(w) }
+            for ra in d.remoteAgents {
+                if let w = ra.worker { set.insert(w) }
+            }
+            for a in d.onAgents {
+                if let w = workerFromHost(a.host) { set.insert(w) }
+            }
+        }
+        return set.sorted()
+    }
+
     private var isPinned: Bool {
         UiPrefs.shared.desktop.pinnedViews.contains(id)
     }
@@ -406,6 +423,7 @@ struct SavedViewScreen: View {
             filters.session != nil ||
             filters.runtime != nil ||
             filters.protocolName != nil ||
+            filters.worker != nil ||
             !(filters.status?.isEmpty ?? true) ||
             filters.needsMe ||
             filters.stalled
@@ -620,6 +638,28 @@ struct SavedViewScreen: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
 
+                // Worker
+                if !distinctWorkers.isEmpty || filters.worker != nil {
+                    Menu {
+                        Button("Any worker") { filters.worker = nil }
+                        if !distinctWorkers.isEmpty { Divider() }
+                        ForEach(distinctWorkers, id: \.self) { w in
+                            Button {
+                                filters.worker = w
+                            } label: {
+                                HStack {
+                                    Text(w)
+                                    if filters.worker == w { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    } label: {
+                        filterChip(title: filters.worker ?? "Worker", active: filters.worker != nil, icon: "server.rack")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+
                 // Needs me
                 Button {
                     filters.needsMe.toggle()
@@ -807,9 +847,15 @@ struct DocketList: View {
             case "j": move(1)
             case "k": move(-1)
             case "o":
-                // Another Mac's docket: its screen, here; its pane is that Mac's.
-                if let id = nav.selected(section), let d = store.docket(id), let l = d.live, !l.stale {
-                    if d.penAway == nil { store.openInRex(id) } else { nav.peek(id) }
+                // Another Mac's docket or remote Fleet v2 worker: focus or peek its pane.
+                if let id = nav.selected(section), let d = store.docket(id), let l = d.effectiveLive, !l.stale {
+                    if l.remote, let b = l.binding {
+                        store.focusRemote(binding: b, worker: l.worker ?? "worker")
+                    } else if d.penAway == nil, store.hub.isLocalHub {
+                        store.openInRex(id)
+                    } else {
+                        nav.peek(id)
+                    }
                 }
             case "s": if let id = nav.selected(section) { statusFor = IdBox(id: id) }
             default: return .ignored
@@ -903,7 +949,7 @@ struct DocketMenu: View {
                     let b = d.blockFor(a)
                     let l = x.live
                     Menu("\(a.label) · \(l.state.word)") {
-                        if d.penAway == nil { Button("Open in \(a.runtime)") { store.openInRex(d.id, block: b) }.disabled(l.stale) }
+                        if d.penAway == nil, store.hub.isLocalHub { Button("Open in \(a.runtime)") { store.openInRex(d.id, block: b) }.disabled(l.stale) }
                         Button("Peek at Pane") { nav.peek(d.id, block: b) }.disabled(l.stale)
                         if l.state == .blocked, l.short {
                             Divider()
@@ -915,11 +961,35 @@ struct DocketMenu: View {
             }
         } else if let l = d.live {
             Divider()
-            if d.penAway == nil { Button("Open in \(d.runtime)") { store.openInRex(d.id) }.disabled(l.stale) }
+            if d.penAway == nil, store.hub.isLocalHub { Button("Open in \(d.runtime)") { store.openInRex(d.id) }.disabled(l.stale) }
             Button("Peek at Pane") { nav.peek(d.id) }.disabled(l.stale)
             if l.short {
                 Button("Approve\(l.msg.map { ": \($0.prefix(40))" } ?? "")") { Task { await store.answer(d, approve: true) } }.disabled(l.stale)
                 Button("Deny") { Task { await store.answer(d, approve: false) } }.disabled(l.stale)
+            }
+        } else if let r = RemoteAgent.mostUrgent(in: store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents)) {
+            Divider()
+            Button("Focus on \(r.worker)") { store.focusRemote(binding: r.binding, worker: r.worker) }.disabled(r.unreachable)
+            Button("Peek at Pane") { nav.peek(d.id, block: r.binding) }.disabled(r.unreachable)
+            if let rp = r.promptAsk(docket: d.id) {
+                Button("Approve: \(rp.wordsText.prefix(40))") {
+                    let nonce = Store.pressNonce()
+                    Task {
+                        let ans = await store.runBook.answerBinding(rp, choice: .approve, nonce: nonce)
+                        store.toast(ans.headline, error: !ans.isSettled)
+                        store.reload()
+                        await store.runBook.loadLiveRuns(d.id)
+                    }
+                }
+                Button("Deny") {
+                    let nonce = Store.pressNonce()
+                    Task {
+                        let ans = await store.runBook.answerBinding(rp, choice: .deny, nonce: nonce)
+                        store.toast(ans.headline, error: !ans.isSettled)
+                        store.reload()
+                        await store.runBook.loadLiveRuns(d.id)
+                    }
+                }
             }
         }
         Divider()
@@ -956,11 +1026,13 @@ struct DocketRow: View {
         let fields = Set(prefs.desktop.rowFields)
         let repo = fields.contains(.repo) ? UiPrefs.docketRepo(d, state: store.state) : nil
         let cwd = fields.contains(.path) ? (d.agent?.cwd ?? d.live?.cwd ?? d.j["dir"].text) : nil
+        let effLive = d.effectiveLive
         let showMeta = fields.contains(.id)
-            || (fields.contains(.status) && d.live != nil)
+            || (fields.contains(.status) && effLive != nil)
             || (fields.contains(.session) && d.agent?.rexSession.isEmpty == false)
             || (fields.contains(.turns) && d.turns > 0)
-            || (fields.contains(.agent) && d.agent != nil)
+            || (fields.contains(.agent) && (d.agent != nil || effLive != nil))
+            || effLive?.remote == true
             || repo != nil
             || (cwd?.isEmpty == false)
             || d.linear != nil
@@ -968,7 +1040,7 @@ struct DocketRow: View {
 
         HStack(alignment: .top, spacing: 9) {
             Group {
-                if let l = d.live {
+                if let l = effLive {
                     LiveIcon(state: l.state, size: 14)
                 } else if fields.contains(.status) {
                     StatusIcon(status: d.status, size: 14)
@@ -981,7 +1053,10 @@ struct DocketRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(d.title).font(.system(size: fs.scaled(13), weight: .medium)).lineLimit(1)
                     Spacer(minLength: 4)
-                    StaleChip(live: d.live, reason: store.state?.staleReason(for: d.live))
+                    if let l = effLive, l.remote, let w = l.worker, !l.unreachable {
+                        Chip(text: "on \(w)", color: K.muted)
+                    }
+                    StaleChip(live: effLive, reason: store.state?.staleReason(for: effLive))
                     if fields.contains(.age) {
                         Text(ago(d.updatedAt)).font(.system(size: fs.scaled(11.5))).foregroundStyle(.tertiary).monospacedDigit()
                     }
@@ -989,7 +1064,7 @@ struct DocketRow: View {
                 if showMeta {
                     HStack(spacing: 6) {
                         if fields.contains(.id) { IdText(id: d.id, size: fs.scaled(11.5)) }
-                        if fields.contains(.status), d.live != nil { StatusIcon(status: d.status, size: 11) }
+                        if fields.contains(.status), effLive != nil { StatusIcon(status: d.status, size: 11) }
                         if fields.contains(.session), let s = d.agent?.rexSession, !s.isEmpty {
                             HStack(spacing: 4) { SessionIcon(name: s, size: 12); Text(s).lineLimit(1) }
                         }
@@ -1006,13 +1081,13 @@ struct DocketRow: View {
                             Text(shortPath(cwd)).lineLimit(1).truncationMode(.head)
                         }
                         Spacer(minLength: 0)
-                        if fields.contains(.agent), let a = d.agent { AppAvatar(app: a.app, size: 14) }
+                        if fields.contains(.agent), let app = d.agent?.app ?? effLive?.app, !app.isEmpty { AppAvatar(app: app, size: 14) }
                     }
                     .font(.system(size: fs.scaled(11.5)))
                     .foregroundStyle(.secondary)
                 }
                 if fields.contains(.note) {
-                    if d.live?.state == .blocked, let m = d.live?.msg {
+                    if effLive?.state == .blocked, let m = effLive?.msg {
                         Text(m).font(.system(size: fs.scaled(11.5))).foregroundStyle(K.blocked).lineLimit(1)
                     } else if let why = d.hold {
                         Label("On hold: \(why)", systemImage: "pause.circle").font(.system(size: fs.scaled(11.5))).foregroundStyle(K.blocked).lineLimit(1)
@@ -1098,9 +1173,9 @@ struct BoardView: View {
                 }
                 HStack(spacing: 6) {
                     if fields.contains(.status) { StatusIcon(status: d.status, size: 13) }
-                    if let l = d.live {
+                    if let l = d.effectiveLive {
                         LiveIcon(state: l.state, size: 12)
-                        Text(l.state.word).font(.system(size: fs.scaled(11.5))).foregroundStyle(.secondary)
+                        Text(l.remote ? "\(l.state.word) on \(l.worker ?? "worker")" : l.state.word).font(.system(size: fs.scaled(11.5))).foregroundStyle(.secondary)
                         StaleChip(live: l)
                     }
                     if fields.contains(.note), let why = d.hold {
@@ -1137,19 +1212,35 @@ struct AgentsScreen: View {
             ? Dictionary(grouping: agents) { $0.docket ?? "" }.map { ($0.key, $0.value) }.sorted { a, b in
                 a.key.isEmpty != b.key.isEmpty ? !a.key.isEmpty : (store.docket(a.key)?.updatedAt ?? "") > (store.docket(b.key)?.updatedAt ?? "")
             }
-            : Dictionary(grouping: agents) { $0.rexSession.isEmpty ? "—" : $0.rexSession }.map { ($0.key, $0.value) }.sorted { $0.key < $1.key }
+            : Dictionary(grouping: agents) { a -> String in
+                if a.remote, let w = a.worker, !w.isEmpty { return "worker: \(w)" }
+                return a.rexSession.isEmpty ? "—" : a.rexSession
+            }.map { ($0.key, $0.value) }.sorted { $0.key < $1.key }
         Group {
             if store.state != nil && agents.isEmpty {
-                ContentUnavailableView("No agents running", systemImage: "terminal", description: Text("Every Claude Code, Codex, Antigravity and Pi pane in \(store.state?.followed ?? "Rex") shows up here, live."))
+                ContentUnavailableView("No agents running", systemImage: "terminal", description: Text("Every Claude Code, Codex, Antigravity and Pi pane in \(store.state?.followed ?? "Rex") or on your enrolled workers shows up here, live."))
             } else {
                 SplitPane {
                     List(selection: Binding<String?>(get: { nav.selected(.agents) }, set: { nav.select($0, in: .agents) })) {
                         ForEach(groups, id: \.key) { g in
                             Section {
-                                ForEach(g.agents, id: \.block) { a in
+                                ForEach(g.agents, id: \.effectiveBlock) { a in
                                     AgentRow(a: a, d: store.docket(a.docket), inDocket: byDocket)
-                                        .tag(a.docket ?? a.block)
-                                        .contextMenu { if let d = store.docket(a.docket) { DocketMenu(d: d) } }
+                                        .tag(a.docket ?? a.effectiveBlock)
+                                        .contextMenu {
+                                            if a.remote, let b = a.binding {
+                                                if let dId = a.docket {
+                                                    Button("Peek at Pane") { nav.peek(dId, block: b) }.disabled(a.unreachable)
+                                                }
+                                                Button("Focus on \(a.worker ?? "worker")") { store.focusRemote(binding: b, worker: a.worker ?? "worker") }.disabled(a.unreachable)
+                                                if let d = store.docket(a.docket) {
+                                                    Divider()
+                                                    DocketMenu(d: d)
+                                                }
+                                            } else if let d = store.docket(a.docket) {
+                                                DocketMenu(d: d)
+                                            }
+                                        }
                                 }
                             } header: {
                                 if byDocket {
@@ -1163,11 +1254,11 @@ struct AgentsScreen: View {
                     .listStyle(.inset)
                     .scrollContentBackground(.hidden)
                 } detail: {
-                    DocketDetail(id: nav.selected(.agents).flatMap { sel in store.docket(sel) != nil ? sel : agents.first { $0.block == sel }?.docket })
+                    DocketDetail(id: nav.selected(.agents).flatMap { sel in store.docket(sel) != nil ? sel : agents.first { $0.effectiveBlock == sel || $0.block == sel }?.docket })
                 }
             }
         }
-        .navigationSubtitle(agents.isEmpty ? "" : "\(agents.count) in \(store.state?.followed ?? "Rex")")
+        .navigationSubtitle(agentsSubtitle(agents))
         .toolbar {
             ToolbarItem {
                 Picker("Group by", selection: $group) {
@@ -1181,17 +1272,38 @@ struct AgentsScreen: View {
         }
     }
 
+    private func agentsSubtitle(_ agents: [Live]) -> String {
+        if agents.isEmpty { return "" }
+        let remoteCount = agents.filter(\.remote).count
+        let localCount = agents.count - remoteCount
+        if remoteCount == 0 { return "\(localCount) in \(store.state?.followed ?? "Rex")" }
+        if localCount == 0 { return "\(remoteCount) on enrolled workers" }
+        return "\(localCount) local · \(remoteCount) remote"
+    }
+
     private func sessionHeader(_ s: String, _ agents: [Live]) -> some View {
-        HStack(spacing: 7) {
-            SessionIcon(name: s, size: 14)
-            Text(s).font(.system(size: 12, weight: .semibold)).foregroundStyle(K.text)
+        let isWorkerGroup = s.hasPrefix("worker: ")
+        return HStack(spacing: 7) {
+            if isWorkerGroup {
+                Image(systemName: "server.rack").font(.system(size: 12)).foregroundStyle(K.muted)
+                Text(String(s.dropFirst("worker: ".count))).font(.system(size: 12, weight: .semibold)).foregroundStyle(K.text)
+            } else {
+                SessionIcon(name: s, size: 14)
+                Text(s).font(.system(size: 12, weight: .semibold)).foregroundStyle(K.text)
+            }
             Text("\(agents.count)").font(.system(size: 11.5)).foregroundStyle(.tertiary)
-            // Which runtime the session's agents are in: Rex, Herdr.
-            ForEach(Array(Set(agents.map(\.runtime))).sorted(), id: \.self) { r in
-                Text(r).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+            // Which runtime the session's agents are in: Rex, Herdr, or Worker.
+            if isWorkerGroup {
+                Text("Worker").font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
                     .padding(.horizontal, 6).padding(.vertical, 1)
                     .overlay(Capsule().strokeBorder(.separator))
-                    .help("In \(r)")
+            } else {
+                ForEach(Array(Set(agents.map(\.runtime))).sorted(), id: \.self) { r in
+                    Text(r).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .overlay(Capsule().strokeBorder(.separator))
+                        .help("In \(r)")
+                }
             }
         }
     }
@@ -1213,28 +1325,43 @@ struct AgentRow: View {
     /// Under its docket's header: name the agent, not the docket again.
     var inDocket = false
     @Environment(Store.self) private var store
+    @Environment(Nav.self) private var nav
     var body: some View {
         // Its role or pane among its docket's others, as the docket names it.
-        let member = d?.member(block: a.block)
+        let member = d?.member(block: a.effectiveBlock) ?? d?.member(block: a.block)
         let name = inDocket ? (member?.label ?? a.role ?? (a.pane.isEmpty ? appName(a.app) : a.pane)) : d?.title ?? appName(a.app)
         HStack(alignment: .top, spacing: 9) {
-            LiveIcon(state: a.state, size: 14).padding(.top, 1.5)
+            LiveIcon(state: a.unreachable ? .idle : a.state, size: 14).padding(.top, 1.5)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(name).font(.system(size: 13, weight: .medium)).lineLimit(1)
                     if !inDocket, d?.several == true, let label = member?.label ?? a.role {
                         Text(label).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
                     }
+                    if a.remote, let w = a.worker, !a.unreachable {
+                        Chip(text: "on \(w)", color: K.muted)
+                    }
                     Spacer(minLength: 4)
                     StaleChip(live: a, reason: store.state?.staleReason(for: a))
+                    if a.remote, let b = a.binding, let dId = a.docket, !a.unreachable {
+                        Button { nav.peek(dId, block: b) } label: { Image(systemName: "eye") }
+                            .buttonStyle(.borderless)
+                            .help("Peek at \(a.alias ?? name)'s pane on \(a.worker ?? "worker")")
+                    }
                     AppAvatar(app: a.app, size: 14)
                 }
                 HStack(spacing: 6) {
                     if !inDocket, let id = a.docket { IdText(id: id) }
-                    Text(a.state == .blocked ? a.msg ?? a.state.word : a.state.word).foregroundStyle(a.state == .blocked ? K.blocked : a.state == .error ? K.error : .secondary).lineLimit(1)
-                    Text("· \(a.pane.isEmpty ? "pane" : a.pane)")
+                    Text(a.unreachable ? "Unreachable" : a.state == .blocked ? a.msg ?? a.state.word : a.state.word)
+                        .foregroundStyle(a.unreachable ? K.blocked : a.state == .blocked ? K.blocked : a.state == .error ? K.error : .secondary)
+                        .lineLimit(1)
+                    if a.remote, let alias = a.alias, !alias.isEmpty {
+                        Text("· \(alias)")
+                    } else {
+                        Text("· \(a.pane.isEmpty ? "pane" : a.pane)")
+                    }
                     Spacer(minLength: 0)
-                    Text(shortPath(a.cwd)).lineLimit(1).truncationMode(.head)
+                    if let cwd = a.cwd { Text(shortPath(cwd)).lineLimit(1).truncationMode(.head) }
                 }
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)

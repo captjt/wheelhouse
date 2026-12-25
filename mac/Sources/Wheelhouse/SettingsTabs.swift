@@ -380,8 +380,11 @@ struct OrdersSettings: View {
                         .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
             }
-            let reviewExtra = model.unhandledEntries(section: "Review", handledKeys: Self.handledReviewKeys)
-                .filter { !($0["key"].str ?? "").hasPrefix("review.repos.") }
+            let reviewExtra = model.unhandledEntries(
+                section: "Review",
+                handledKeys: SettingsLive.handledReviewKeys(reviewExists: model.review.exists)
+            )
+            .filter { !($0["key"].str ?? "").hasPrefix("review.repos.") }
             if !reviewExtra.isEmpty {
                 Section("Review settings") {
                     ForEach(reviewExtra, id: \.["key"].str) { entry in
@@ -389,8 +392,11 @@ struct OrdersSettings: View {
                     }
                 }
             }
-            let buildExtra = model.unhandledEntries(section: "Build", handledKeys: Self.handledBuildKeys)
-                .filter { !($0["key"].str ?? "").hasPrefix("build.repos.") }
+            let buildExtra = model.unhandledEntries(
+                section: "Build",
+                handledKeys: SettingsLive.handledBuildKeys(buildExists: model.build.exists)
+            )
+            .filter { !($0["key"].str ?? "").hasPrefix("build.repos.") }
             if !buildExtra.isEmpty {
                 Section("Build settings") {
                     ForEach(buildExtra, id: \.["key"].str) { entry in
@@ -404,16 +410,6 @@ struct OrdersSettings: View {
         .frame(width: 660, height: 680)
         .task { await model.load() }
     }
-
-    private static let handledReviewKeys: Set<String> = [
-        "review.enabled", "review.paused", "review.post_override", "review.post", "review.max_rounds",
-    ]
-
-    private static let handledBuildKeys: Set<String> = [
-        "build.paused", "build.gates",
-        "build.prereview.loops", "build.fix_loops", "build.max_tasks",
-        "build.pr.draft", "build.update",
-    ]
 }
 
 struct OrderRow: View {
@@ -612,12 +608,27 @@ struct AgentsSettings: View {
                     Text("Review")
                 }
             }
-            let agentEntries = model.unhandledEntries(section: "Agents", handledKeys: Self.handledAgentKeys)
-            let effortEntries = agentEntries.filter { $0["type"]["kind"].str == "effort_rule" }
-            let cmdEntries = agentEntries.filter { $0["type"]["kind"].str == "agent_cfg" }
-            let otherAgentEntries = agentEntries.filter {
+            let handledAgents = SettingsLive.handledAgentKeys(buildExists: b.exists, reviewExists: r.exists)
+            let agentEntries = model.unhandledEntries(section: "Agents", handledKeys: handledAgents)
+            let executionEntries = agentEntries.filter { ($0["key"].str ?? "").hasPrefix("execution.") }
+            let nonExecEntries = agentEntries.filter { !($0["key"].str ?? "").hasPrefix("execution.") }
+            let effortEntries = nonExecEntries.filter { $0["type"]["kind"].str == "effort_rule" }
+            let cmdEntries = nonExecEntries.filter { $0["type"]["kind"].str == "agent_cfg" }
+            let otherAgentEntries = nonExecEntries.filter {
                 let k = $0["type"]["kind"].str ?? ""
                 return k != "effort_rule" && k != "agent_cfg"
+            }
+            if !executionEntries.isEmpty {
+                Section {
+                    ForEach(executionEntries, id: \.["key"].str) { entry in
+                        RegistryEntryRow(entry: entry)
+                    }
+                } header: {
+                    Text("Execution & placement")
+                } footer: {
+                    Text("Fleet v2 worker slots, account limits, queue aging, admission controls, and publisher behavior.")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
             }
             if !effortEntries.isEmpty {
                 Section("Effort") {
@@ -654,11 +665,6 @@ struct AgentsSettings: View {
         .frame(width: 660, height: 680)
         .task { await model.load() }
     }
-
-    private static let handledAgentKeys: Set<String> = [
-        "runtime", "build.builder", "build.checker", "build.prereview.reviewers",
-        "review.reviewers", "review.checker",
-    ]
 
     private func agent(_ title: String, _ field: String, _ text: String, part: String = "build") -> some View {
         let cfg = part == "build" ? model.build : model.review
@@ -2190,6 +2196,12 @@ struct RegistryEntryRow: View {
                     LuaFileSettingRow(entry: entry, label: label, help: help)
                 case "saved_views":
                     SavedViewsSettingRow(entry: entry, label: label, help: help, lock: lock)
+                case "accounts":
+                    AccountsSettingRow(entry: entry, label: label, help: help, lock: lock)
+                case "aging":
+                    AgingSettingRow(entry: entry, label: label, help: help, lock: lock)
+                case "admission":
+                    AdmissionSettingRow(entry: entry, label: label, help: help, lock: lock)
                 default:
                     ReadOnlySettingRow(entry: entry, label: label, help: help, restart: restart)
                 }
@@ -2291,6 +2303,353 @@ private struct ReadOnlySettingRow: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Structured Fleet v2 execution editors (`accounts`, `aging`, `admission`)
+
+private struct AccountsSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+    @State private var adding = false
+    @State private var editingName: String?
+    @State private var draft = SettingsLive.ExecAccountDraft()
+    @State private var localError: String?
+
+    private var key: String { entry["key"].str ?? "execution.accounts" }
+    private var rows: [SettingsLive.ExecAccountRow] { SettingsLive.parseAccountRows(entry["value"]) }
+    private var busy: Bool { model.isBusy(key) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Described(title: label, text: help)
+                Spacer(minLength: 8)
+                if !adding, editingName == nil {
+                    Button {
+                        draft = SettingsLive.ExecAccountDraft()
+                        localError = nil
+                        adding = true
+                    } label: {
+                        Label("Add Account", systemImage: "plus")
+                    }
+                    .controlSize(.small)
+                    .disabled(busy || lock != nil)
+                    .help(lock ?? "")
+                }
+            }
+
+            if rows.isEmpty && !adding {
+                Text("No account limits configured.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(rows) { row in
+                        if editingName == row.name {
+                            editorCard(existingName: row.name)
+                        } else {
+                            HStack(alignment: .center, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(row.name)
+                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        Chip(text: "max \(row.max)", color: K.accent)
+                                    }
+                                    Text("apps: \(row.apps.map(appName).joined(separator: ", ")) · workers: \(row.workers.joined(separator: ", "))")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                Button("Edit") {
+                                    adding = false
+                                    editingName = row.name
+                                    draft = SettingsLive.ExecAccountDraft.from(row)
+                                    localError = nil
+                                }
+                                .controlSize(.small)
+                                .disabled(busy || lock != nil)
+                                Button("Remove", role: .destructive) {
+                                    removeRow(named: row.name)
+                                }
+                                .controlSize(.small)
+                                .disabled(busy || lock != nil)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(K.recessed, in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(K.line2))
+                        }
+                    }
+                }
+            }
+
+            if adding {
+                editorCard(existingName: nil)
+            }
+        }
+    }
+
+    private func editorCard(existingName: String?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(existingName == nil ? "New agent account" : "Edit account \(existingName!)")
+                .font(.system(size: 12, weight: .semibold))
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Name").font(.system(size: 11)).foregroundStyle(.secondary)
+                    TextField("claude-sub", text: $draft.name)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Workers (* or labels)").font(.system(size: 11)).foregroundStyle(.secondary)
+                    TextField("*", text: $draft.workersText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Max").font(.system(size: 11)).foregroundStyle(.secondary)
+                    TextField("4", text: $draft.maxText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 64)
+                }
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Apps").font(.system(size: 11)).foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    ForEach(SettingsLive.execAgentApps, id: \.key) { app in
+                        Toggle(app.label, isOn: Binding(
+                            get: { draft.apps.contains(app.key) },
+                            set: { on in if on { draft.apps.insert(app.key) } else { draft.apps.remove(app.key) } }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 12))
+                    }
+                }
+            }
+            if let localError {
+                Text(localError).font(.system(size: 11.5)).foregroundStyle(K.error)
+            }
+            HStack(spacing: 8) {
+                Button("Cancel") {
+                    adding = false
+                    editingName = nil
+                    localError = nil
+                }
+                .controlSize(.small)
+                .disabled(busy)
+                Spacer()
+                Button(busy ? "Saving…" : "Save") {
+                    saveDraft(existingName: existingName)
+                }
+                .buttonStyle(.borderedProminent).tint(K.accent)
+                .controlSize(.small)
+                .disabled(busy || lock != nil)
+            }
+        }
+        .padding(10)
+        .background(K.elev, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(K.line2))
+    }
+
+    private func saveDraft(existingName: String?) {
+        let res = SettingsLive.validateAccountDraft(draft, existingNames: rows.map(\.name), editingName: existingName)
+        guard let nextRow = res.value else {
+            localError = res.error
+            return
+        }
+        localError = nil
+        var nextRows = rows
+        if let existingName, let idx = nextRows.firstIndex(where: { $0.name == existingName }) {
+            nextRows[idx] = nextRow
+        } else {
+            nextRows.append(nextRow)
+        }
+        let payload = nextRows.map(\.jsonValue)
+        Task {
+            if await model.change(key, SettingsLive.patchForDottedKey(key, value: payload)) {
+                adding = false
+                editingName = nil
+            }
+        }
+    }
+
+    private func removeRow(named name: String) {
+        let nextRows = rows.filter { $0.name != name }
+        let payload = nextRows.map(\.jsonValue)
+        Task { _ = await model.change(key, SettingsLive.patchForDottedKey(key, value: payload)) }
+    }
+}
+
+private struct AgingSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+    @State private var draft = SettingsLive.ExecAgingDraft(normal: "10m", background: "30m")
+    @State private var loaded = false
+    @State private var localError: String?
+
+    private var key: String { entry["key"].str ?? "execution.aging" }
+    private var serverDraft: SettingsLive.ExecAgingDraft {
+        SettingsLive.ExecAgingDraft.from(value: entry["value"], fallback: entry["default"])
+    }
+    private var dirty: Bool {
+        draft.normal.trimmingCharacters(in: .whitespacesAndNewlines) != serverDraft.normal
+            || draft.background.trimmingCharacters(in: .whitespacesAndNewlines) != serverDraft.background
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Described(title: label, text: help)
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Text("Normal").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    TextField("10m", text: $draft.normal)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 82)
+                        .disabled(model.isBusy(key) || lock != nil)
+                        .onSubmit { save() }
+                }
+                HStack(spacing: 6) {
+                    Text("Background").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    TextField("30m", text: $draft.background)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 82)
+                        .disabled(model.isBusy(key) || lock != nil)
+                        .onSubmit { save() }
+                }
+                Spacer(minLength: 4)
+                if dirty {
+                    Button("Revert") {
+                        draft = serverDraft
+                        localError = nil
+                    }
+                    .controlSize(.small)
+                    Button(model.isBusy(key) ? "Saving…" : "Save") { save() }
+                        .buttonStyle(.borderedProminent).tint(K.accent)
+                        .controlSize(.small)
+                        .disabled(model.isBusy(key) || lock != nil)
+                }
+            }
+            if let localError {
+                Text(localError).font(.system(size: 11.5)).foregroundStyle(K.error)
+            }
+        }
+        .onAppear {
+            if !loaded {
+                draft = serverDraft
+                loaded = true
+            }
+        }
+        .onChange(of: serverDraft) { _, next in
+            draft = next
+            localError = nil
+        }
+    }
+
+    private func save() {
+        let res = SettingsLive.validateAgingDraft(draft)
+        guard let val = res.value else {
+            localError = res.error
+            return
+        }
+        localError = nil
+        Task { _ = await model.change(key, SettingsLive.patchForDottedKey(key, value: val)) }
+    }
+}
+
+private struct AdmissionSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+    @Environment(SettingsModel.self) private var model
+    @State private var draft = SettingsLive.ExecAdmissionDraft(submitPerS: "20", submitBurst: "100", queuedMax: "1000", queuedPerProject: "200")
+    @State private var loaded = false
+    @State private var localError: String?
+
+    private var key: String { entry["key"].str ?? "execution.admission" }
+    private var serverDraft: SettingsLive.ExecAdmissionDraft {
+        SettingsLive.ExecAdmissionDraft.from(value: entry["value"], fallback: entry["default"])
+    }
+    private var dirty: Bool {
+        draft.submitPerS.trimmingCharacters(in: .whitespacesAndNewlines) != serverDraft.submitPerS
+            || draft.submitBurst.trimmingCharacters(in: .whitespacesAndNewlines) != serverDraft.submitBurst
+            || draft.queuedMax.trimmingCharacters(in: .whitespacesAndNewlines) != serverDraft.queuedMax
+            || draft.queuedPerProject.trimmingCharacters(in: .whitespacesAndNewlines) != serverDraft.queuedPerProject
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Described(title: label, text: help)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                GridRow {
+                    field("Submits / sec", text: $draft.submitPerS)
+                    field("Submit burst", text: $draft.submitBurst)
+                }
+                GridRow {
+                    field("Max queued (total)", text: $draft.queuedMax)
+                    field("Max queued / project", text: $draft.queuedPerProject)
+                }
+            }
+            HStack(spacing: 8) {
+                if let localError {
+                    Text(localError).font(.system(size: 11.5)).foregroundStyle(K.error)
+                }
+                Spacer(minLength: 4)
+                if dirty {
+                    Button("Revert") {
+                        draft = serverDraft
+                        localError = nil
+                    }
+                    .controlSize(.small)
+                    Button(model.isBusy(key) ? "Saving…" : "Save") { save() }
+                        .buttonStyle(.borderedProminent).tint(K.accent)
+                        .controlSize(.small)
+                        .disabled(model.isBusy(key) || lock != nil)
+                }
+            }
+        }
+        .onAppear {
+            if !loaded {
+                draft = serverDraft
+                loaded = true
+            }
+        }
+        .onChange(of: serverDraft) { _, next in
+            draft = next
+            localError = nil
+        }
+    }
+
+    private func field(_ title: String, text: Binding<String>) -> some View {
+        HStack(spacing: 6) {
+            Text(title).font(.system(size: 11.5)).foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            TextField("0", text: text)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12, design: .monospaced))
+                .frame(width: 78)
+                .disabled(model.isBusy(key) || lock != nil)
+                .onSubmit { save() }
+        }
+    }
+
+    private func save() {
+        let res = SettingsLive.validateAdmissionDraft(draft)
+        guard let val = res.value else {
+            localError = res.error
+            return
+        }
+        localError = nil
+        Task { _ = await model.change(key, SettingsLive.patchForDottedKey(key, value: val)) }
     }
 }
 
@@ -3712,9 +4071,11 @@ struct AddRepoSheet: View {
                 TextField("GitHub repo", text: $slug, prompt: Text("owner/name"))
                     .font(.system(size: 12.5, design: .monospaced))
                 HStack(spacing: 6) {
-                    TextField("Local checkout", text: $checkout, prompt: Text("~/code/repo"))
+                    TextField(Store.shared.hub.isLocalHub ? "Local checkout" : "Checkout on hub", text: $checkout, prompt: Text("~/code/repo"))
                         .font(.system(size: 12.5, design: .monospaced))
-                    Button("Choose…") { pickFolder() }.controlSize(.small)
+                    if Store.shared.hub.isLocalHub {
+                        Button("Choose…") { pickFolder() }.controlSize(.small)
+                    }
                 }
                 Toggle("Enable for Build", isOn: $forBuild)
                 Toggle("Enable for Review", isOn: $forReview)
@@ -3725,7 +4086,7 @@ struct AddRepoSheet: View {
             }
             .formStyle(.grouped)
             .scrollDisabled(true)
-            Text("The checkout must be an existing git repository on this Mac.")
+            Text(Store.shared.hub.isLocalHub ? "The checkout must be an existing git repository on this Mac." : "Enter the path to an existing git checkout on the remote hub.")
                 .font(.system(size: 11.5)).foregroundStyle(.secondary).padding(.horizontal, 20)
             HStack {
                 Spacer()
@@ -3809,9 +4170,10 @@ struct LuaEditorSheet: View {
                         .textSelection(.enabled)
                 }
                 Spacer()
-                Button("Open in your editor") { openLocally() }
+                Button(Store.shared.hub.isLocalHub ? "Open in your editor" : "Copy path") { openLocally() }
                     .controlSize(.small)
                     .disabled(loaded?["exists"].bool == false)
+                    .help(Store.shared.hub.isLocalHub ? "Open \(file) in your default editor" : "Remote hub path — copy path to clipboard")
                 Button("History…") { showingHistory = true }.controlSize(.small)
                 Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -3876,6 +4238,12 @@ struct LuaEditorSheet: View {
     }
 
     private func openLocally() {
+        guard Store.shared.hub.isLocalHub else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(rawPath, forType: .string)
+            Store.shared.toast("Copied remote path \(rawPath)")
+            return
+        }
         let expanded = (rawPath as NSString).expandingTildeInPath
         NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
     }
@@ -4108,14 +4476,14 @@ struct SetupHubSections: View {
 
     private static let knownSections: Set<String> = [
         "Review", "Build", "Agents", "Memory", "Notifications",
-        "Costs", "Guides", "Lua", "Setup", "Hub",
+        "Costs", "Guides", "Lua", "Setup", "Hub", "Display",
     ]
 
     var body: some View {
         let setup = model.setup ?? .null
         let setupEntries = model.schemaEntries(section: "Setup")
         let luaEntries = model.schemaEntries(section: "Lua")
-        let hubEntries = model.schemaEntries(section: "Hub")
+        let hubSplit = SettingsLive.splitHubEntries(model.schemaEntries(section: "Hub"))
         let extraSecs = model.extraSections(excluding: Self.knownSections)
 
         Section("Setup") {
@@ -4148,9 +4516,22 @@ struct SetupHubSections: View {
         }
         .sheet(isPresented: $migrating) { MigrateSheet() }
 
-        if !hubEntries.isEmpty {
+        if !hubSplit.editable.isEmpty {
             Section {
-                ForEach(hubEntries, id: \.["key"].str) { entry in
+                ForEach(hubSplit.editable, id: \.["key"].str) { entry in
+                    RegistryEntryRow(entry: entry)
+                }
+            } header: {
+                Text("Hub & Fleet")
+            } footer: {
+                Text("Saved in settings.json. Node id and Docket prefix take effect on restart.")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+        }
+
+        if !hubSplit.readOnly.isEmpty {
+            Section {
+                ForEach(hubSplit.readOnly, id: \.["key"].str) { entry in
                     RegistryEntryRow(entry: entry)
                 }
             } header: {

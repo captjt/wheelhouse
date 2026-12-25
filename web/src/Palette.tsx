@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   agentLabel,
   appName,
+  effectiveLive,
   get,
   liveAgents,
   quick,
@@ -105,39 +106,41 @@ export function Palette({
 
   const cmds = useMemo<Cmd[]>(() => {
     const out: Cmd[] = [];
-    // What needs you, answerable right here.
+    // What needs you, answerable right here (local AND Fleet v2 remote prompts).
     const asks = inboxItems(
       hub.state?.dockets ?? [],
       hub.state?.messages ?? [],
       hub.state?.review?.prs ?? [],
       hub.state?.fleet_items,
+      hub.state?.attention ?? [],
+      hub.state?.asks ?? [],
     );
     for (const it of asks) {
       const d = it.d;
       const l = it.live ?? d.live;
-      if (it.kind === "blocked" && l?.pickable && !l.stale) {
+      if (it.kind === "blocked" && l?.pickable && !l.stale && !l.away) {
         const who = it.who ? ` (${it.who})` : "";
         out.push({
           id: `pk-${it.key}`,
           group: "Needs you",
           label: `Answer ${d.id}${who}: ${l.msg ?? "question"}`,
-          keywords: `answer question picker choice ${d.title} ${it.who ?? ""}`,
+          keywords: `answer question picker choice ${d.title} ${it.who ?? ""} ${it.worker ?? ""}`,
           run: () => go(`/d/${d.id}`),
         });
-      } else if (it.kind === "blocked" && l && quick(l) && !l.stale) {
+      } else if (it.kind === "blocked" && l && (it.rp || quick(l)) && !l.stale && !l.away) {
         const who = it.who ? ` (${it.who})` : "";
         out.push({
           id: `ap-${it.key}`,
           group: "Needs you",
           label: `Approve ${d.id}${who}: ${l.msg ?? "the prompt"}`,
-          keywords: `approve permission yes ${d.title}`,
+          keywords: `approve permission yes ${d.title} ${it.worker ?? ""}`,
           run: () => hub.answer(d, true, l),
         });
         out.push({
           id: `dn-${it.key}`,
           group: "Needs you",
           label: `Deny ${d.id}${who}: ${l.msg ?? "the prompt"}`,
-          keywords: `deny permission no ${d.title}`,
+          keywords: `deny permission no ${d.title} ${it.worker ?? ""}`,
           run: () => hub.answer(d, false, l),
         });
       } else if (it.fm && it.fm.options.length && answerableThere(it.fm)) {
@@ -164,7 +167,8 @@ export function Palette({
     }
     if (context) {
       const d = context;
-      if (d.live && !d.live.stale && focusHere(d))
+      const cl = effectiveLive(d);
+      if (cl && !cl.stale && !cl.away && !cl.remote && focusHere(d))
         out.push({
           id: "rex",
           group: d.id,
@@ -173,30 +177,30 @@ export function Palette({
           hint: <Kbd>O</Kbd>,
           run: () => hub.openInRex(d.id),
         });
-      if (d.live && !d.live.stale && quick(d.live)) {
+      if (cl && !cl.stale && !cl.away && (cl.remote ? cl.answerable : quick(cl))) {
         out.push({
           id: "approve",
           group: d.id,
-          label: `Approve: ${d.live.msg ?? "the prompt"}`,
+          label: `Approve: ${cl.msg ?? "the prompt"}`,
           keywords: "permission yes allow",
-          run: () => hub.answer(d, true),
+          run: () => hub.answer(d, true, cl),
         });
         out.push({
           id: "deny",
           group: d.id,
           label: "Deny the prompt",
           keywords: "permission no reject",
-          run: () => hub.answer(d, false),
+          run: () => hub.answer(d, false, cl),
         });
       }
-      if (d.live && !d.live.stale)
+      if (cl && !cl.stale && !cl.away)
         out.push({
           id: "peek",
           group: d.id,
-          label: focusHere(d) ? "Peek at pane" : "View pane",
+          label: !cl.remote && focusHere(d) ? "Peek at pane" : "View pane",
           icon: <IconEye size={15} />,
           keywords: "screen terminal message send",
-          run: () => pane.view(d.id),
+          run: () => pane.view(d.id, cl.remote ? (cl.binding ?? undefined) : undefined),
         });
       for (const s of STATUSES)
         if (s.key !== d.status)
@@ -422,6 +426,12 @@ export function Palette({
         group: "Go to",
         label: "Effects",
         icon: <IconPR size={15} />,
+        hint: (
+          <>
+            <Kbd>G</Kbd>
+            <Kbd>E</Kbd>
+          </>
+        ),
         keywords: "effects publisher github push pr review reply unknown failed ledger",
         run: () => go("/effects"),
       },
@@ -514,6 +524,38 @@ export function Palette({
         icon: <IconSettings size={15} />,
         keywords: "settings guide brief prompt style",
         run: () => go("/settings/guides"),
+      },
+      {
+        id: "set-workers",
+        group: "Settings",
+        label: "Settings › Workers",
+        icon: <IconSettings size={15} />,
+        keywords: "settings workers fleet machines enroll drain mac host",
+        run: () => go("/settings/workers"),
+      },
+      {
+        id: "set-pools",
+        group: "Settings",
+        label: "Settings › Pools",
+        icon: <IconSettings size={15} />,
+        keywords: "settings pools fleet placement groups",
+        run: () => go("/settings/pools"),
+      },
+      {
+        id: "set-providers",
+        group: "Settings",
+        label: "Settings › Providers",
+        icon: <IconSettings size={15} />,
+        keywords: "settings providers sandbox cloud yard fleet",
+        run: () => go("/settings/providers"),
+      },
+      {
+        id: "set-execution",
+        group: "Settings",
+        label: "Settings › Execution & fleet",
+        icon: <IconSettings size={15} />,
+        keywords: "settings execution accounts aging admission slots publisher fleet",
+        run: () => go("/settings/execution"),
       },
       {
         id: "verify",
@@ -806,8 +848,8 @@ export function StartAgent({
       <div className="nd-foot">
         <span className="muted small nd-hint">
           {whereVal.workspace === "git"
-            ? `Isolated Git worktree on ${whereVal.repo.trim() || "the repo"}.`
-            : `${where(hub.state, whereVal.host)}, named ${id}. The agent works on this docket and reads its intent.`}
+            ? gitWhereHint(whereVal)
+            : `${where(hub.state, whereVal.host, workers)}, named ${id}. The agent works on this docket and reads its intent.`}
         </span>
         <span className="spacer" />
         <button
@@ -822,11 +864,27 @@ export function StartAgent({
   );
 }
 
+function gitWhereHint(w: WhereValue): string {
+  const repo = w.repo.trim() || "the repo";
+  const sha = w.head.trim();
+  const ref = w.gitRef?.trim();
+  const suffix = sha ? ` @ ${sha.slice(0, 7)}` : ref ? ` (${ref})` : "";
+  return `Isolated Git worktree on ${repo}${suffix}.`;
+}
+
 /** Where a new agent's pane opens, in words, for the line beside Start. */
-function where(s: Parameters<typeof spawnRuntime>[0], host: string): string {
+function where(
+  s: Parameters<typeof spawnRuntime>[0],
+  host: string,
+  workers?: { worker: string; label: string }[] | null,
+): string {
   const [kind, name] = host.includes(":")
     ? host.split(/:(.*)/s)
     : ["local", ""];
+  if (kind === "worker") {
+    const label = workers?.find((w) => w.worker === name || w.label === name)?.label ?? name;
+    return `A new tab on ${label}'s wheelhouse session`;
+  }
   if (kind === "herdr")
     return `A new terminal on ${name}, in Herdr's wheelhouse space`;
   if (kind === "rex")
@@ -1036,8 +1094,8 @@ export function NewDocket({
         <div className="nd-foot">
           <span className="muted small nd-hint">
             {whereVal.workspace === "git"
-              ? `Isolated Git worktree on ${whereVal.repo.trim() || "the repo"}.`
-              : `${where(hub.state, whereVal.host)}, named after the docket.`}
+              ? gitWhereHint(whereVal)
+              : `${where(hub.state, whereVal.host, workers)}, named after the docket.`}
           </span>
           <span className="spacer" />
           <button

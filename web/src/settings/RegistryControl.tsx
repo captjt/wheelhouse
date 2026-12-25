@@ -30,13 +30,27 @@ import {
 import { IconCode, IconFile, IconHistory, IconPlus, IconX } from "../icons";
 import { useToast } from "../ui";
 import {
+  ADMISSION_FIELDS,
+  EXEC_AGENT_APPS,
+  accountDraftFrom,
+  admissionDraftFrom,
+  agingDraftFrom,
   canSaveDraft,
   captureExpect,
   clearSecret,
   fieldConflictOnLiveUpdate,
+  parseAccountRows,
   saveSecret,
   schemaValue,
   secretLockReason,
+  validateAccountDraft,
+  validateAdmissionDraft,
+  validateAgingDraft,
+  type AccountDraft,
+  type AccountRow,
+  type AdmissionDraft,
+  type AdmissionKey,
+  type AgingDraft,
   type FieldConflict,
   type LuaFileName,
   type SchemaEntry,
@@ -1643,6 +1657,371 @@ function SavedViewsControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry })
   );
 }
 
+// ---- Fleet v2 Execution object editors (`accounts`, `aging`, `admission`) ----
+
+function AccountsControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
+  const where = `reg.${entry.key}`;
+  const lock = c.lockFor(entry.key);
+  const path = pathFromKey(entry.key);
+  const rows = parseAccountRows(entry.value);
+  const [editing, setEditing] = useState<{ draft: AccountDraft; editingName?: string } | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+
+  const appLabel = (k: string) => EXEC_AGENT_APPS.find((a) => a.key === k)?.label ?? k;
+
+  const saveRow = () => {
+    if (!editing) return;
+    const res = validateAccountDraft(
+      editing.draft,
+      rows.map((r) => r.name),
+      editing.editingName,
+    );
+    if ("error" in res) return setProblem(res.error);
+    const next: AccountRow[] = editing.editingName
+      ? rows.map((r) => (r.name === editing.editingName ? res.value : r))
+      : [...rows, res.value];
+    setProblem(null);
+    c.change(where, patchAt(path, next), `Saved account ${res.value.name}`).then((s) => {
+      if (s) setEditing(null);
+    });
+  };
+
+  const removeRow = (name: string) => {
+    const next = rows.filter((r) => r.name !== name);
+    c.change(where, patchAt(path, next), `Removed account ${name}`);
+  };
+
+  return (
+    <div className="set-prices">
+      {rows.length === 0 && !editing && (
+        <div className="set-empty-line">No agent accounts configured. All apps run without account caps.</div>
+      )}
+      {rows.length > 0 && (
+        <div className="set-price-list">
+          {rows.map((r) => (
+            <div key={r.name} className="set-price-row">
+              <span className="set-price-name mono-s">{r.name}</span>
+              <span className="set-price-vals muted small">
+                {r.apps.map(appLabel).join(", ")} · {r.workers.includes("*") ? "all workers" : r.workers.join(", ")} · max {r.max}
+              </span>
+              <span className="set-check-acts">
+                <button
+                  type="button"
+                  className="set-link"
+                  disabled={!!lock}
+                  title={lock ?? undefined}
+                  onClick={() => {
+                    setEditing({ draft: accountDraftFrom(r), editingName: r.name });
+                    setProblem(null);
+                  }}
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  className="set-link"
+                  disabled={c.busy === where || !!lock}
+                  title={lock ?? undefined}
+                  onClick={() => removeRow(r.name)}
+                >
+                  Remove
+                </button>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {editing ? (
+        <div className="set-check-edit">
+          <div className="set-check-fields">
+            <label className="set-field">
+              <span>Account name</span>
+              <input
+                className="set-input mono-s"
+                value={editing.draft.name}
+                placeholder="claude"
+                onChange={(e) => {
+                  setEditing({ ...editing, draft: { ...editing.draft, name: e.target.value } });
+                  setProblem(null);
+                }}
+                onKeyDown={(e) => e.key === "Enter" && saveRow()}
+              />
+            </label>
+            <label className="set-field set-field-grow">
+              <span>Workers (* or labels)</span>
+              <input
+                className="set-input mono-s"
+                value={editing.draft.workersText}
+                placeholder="* or studio, mbp"
+                onChange={(e) => {
+                  setEditing({ ...editing, draft: { ...editing.draft, workersText: e.target.value } });
+                  setProblem(null);
+                }}
+                onKeyDown={(e) => e.key === "Enter" && saveRow()}
+              />
+            </label>
+            <label className="set-field">
+              <span>Max concurrent</span>
+              <input
+                className="set-input set-num"
+                inputMode="numeric"
+                value={editing.draft.maxText}
+                placeholder="4"
+                onChange={(e) => {
+                  setEditing({
+                    ...editing,
+                    draft: { ...editing.draft, maxText: e.target.value.replace(/[^0-9]/g, "") },
+                  });
+                  setProblem(null);
+                }}
+                onKeyDown={(e) => e.key === "Enter" && saveRow()}
+              />
+            </label>
+          </div>
+          <div className="set-field">
+            <span>Apps covered</span>
+            <span className="set-chips" role="group" aria-label="Account apps">
+              {EXEC_AGENT_APPS.map((a) => {
+                const on = editing.draft.apps.includes(a.key);
+                return (
+                  <button
+                    type="button"
+                    key={a.key}
+                    className={`set-chip${on ? " on" : ""}`}
+                    aria-pressed={on}
+                    onClick={() => {
+                      const nextApps = on
+                        ? editing.draft.apps.filter((x) => x !== a.key)
+                        : [...editing.draft.apps, a.key];
+                      setEditing({ ...editing, draft: { ...editing.draft, apps: nextApps } });
+                      setProblem(null);
+                    }}
+                  >
+                    {a.label}
+                  </button>
+                );
+              })}
+            </span>
+          </div>
+          <div className="set-actions">
+            <span className="set-sentence">Lowercase slug (a–z, 0–9, -). Use * to cover every worker.</span>
+            <span className="spacer" />
+            <button
+              type="button"
+              className="btn btn-small btn-ghost"
+              onClick={() => {
+                setEditing(null);
+                setProblem(null);
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-small btn-primary"
+              disabled={c.busy === where || !!lock}
+              onClick={saveRow}
+            >
+              {editing.editingName ? "Save account" : "Add account"}
+            </button>
+          </div>
+          {problem && <div className="set-err">{problem}</div>}
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="btn btn-small btn-ghost set-add"
+          disabled={!!lock}
+          title={lock ?? undefined}
+          onClick={() => {
+            setEditing({ draft: accountDraftFrom() });
+            setProblem(null);
+          }}
+        >
+          <IconPlus size={12} /> Add account
+        </button>
+      )}
+      <InlineErr c={c} where={where} />
+    </div>
+  );
+}
+
+function AgingControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
+  const where = `reg.${entry.key}`;
+  const lock = c.lockFor(entry.key);
+  const path = pathFromKey(entry.key);
+  const server = agingDraftFrom(entry.value, entry.default);
+  const [draft, setDraft] = useState<AgingDraft | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+
+  const shown = draft ?? server;
+  const dirty = draft !== null && (draft.normal.trim() !== server.normal || draft.background.trim() !== server.background);
+
+  const save = () => {
+    const res = validateAgingDraft(shown);
+    if ("error" in res) return setProblem(res.error);
+    setProblem(null);
+    c.change(
+      where,
+      patchAt(path, res.value),
+      `Priority aging: normal ${res.value.normal}, background ${res.value.background}`,
+    ).then((s) => {
+      if (s) setDraft(null);
+    });
+  };
+
+  const onKey = (e: React.KeyboardEvent) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      save();
+    } else if (e.key === "Escape") {
+      setDraft(null);
+      setProblem(null);
+    }
+  };
+
+  return (
+    <div className="set-field-col">
+      <div className="set-exec-grid">
+        <label className="set-field">
+          <span>Normal → Interactive</span>
+          <input
+            className="set-input mono-s"
+            value={shown.normal}
+            disabled={!!lock}
+            title={lock ?? undefined}
+            placeholder="10m"
+            onChange={(e) => {
+              setDraft({ ...shown, normal: e.target.value });
+              setProblem(null);
+            }}
+            onKeyDown={onKey}
+          />
+        </label>
+        <label className="set-field">
+          <span>Background → Normal</span>
+          <input
+            className="set-input mono-s"
+            value={shown.background}
+            disabled={!!lock}
+            title={lock ?? undefined}
+            placeholder="30m"
+            onChange={(e) => {
+              setDraft({ ...shown, background: e.target.value });
+              setProblem(null);
+            }}
+            onKeyDown={onKey}
+          />
+        </label>
+      </div>
+      {dirty && (
+        <div className="set-inline-wrap">
+          <button type="button" className="btn btn-small btn-primary" disabled={c.busy === where || !!lock} onClick={save}>
+            Save
+          </button>
+          <button
+            type="button"
+            className="btn btn-small btn-ghost"
+            onClick={() => {
+              setDraft(null);
+              setProblem(null);
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+      {problem && <div className="set-err">{problem}</div>}
+      <InlineErr c={c} where={where} />
+    </div>
+  );
+}
+
+function AdmissionControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
+  const where = `reg.${entry.key}`;
+  const lock = c.lockFor(entry.key);
+  const path = pathFromKey(entry.key);
+  const server = admissionDraftFrom(entry.value, entry.default);
+  const [draft, setDraft] = useState<AdmissionDraft | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+
+  const shown = draft ?? server;
+  const dirty =
+    draft !== null &&
+    ADMISSION_FIELDS.some((f) => draft[f.key].trim() !== server[f.key]);
+
+  const setField = (k: AdmissionKey, val: string) => {
+    setDraft({ ...shown, [k]: val.replace(/[^0-9]/g, "") });
+    setProblem(null);
+  };
+
+  const save = () => {
+    const res = validateAdmissionDraft(shown);
+    if ("error" in res) return setProblem(res.error);
+    setProblem(null);
+    c.change(where, patchAt(path, res.value), `Saved ${entry.label}`).then((s) => {
+      if (s) setDraft(null);
+    });
+  };
+
+  const onKey = (e: React.KeyboardEvent) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      save();
+    } else if (e.key === "Escape") {
+      setDraft(null);
+      setProblem(null);
+    }
+  };
+
+  return (
+    <div className="set-field-col">
+      <div className="set-exec-grid">
+        {ADMISSION_FIELDS.map((f) => (
+          <label key={f.key} className="set-field">
+            <span>{f.label}</span>
+            <input
+              type="number"
+              min={0}
+              step={1}
+              className="set-input set-num"
+              value={shown[f.key]}
+              disabled={!!lock}
+              title={lock ?? undefined}
+              placeholder="0"
+              onChange={(e) => setField(f.key, e.target.value)}
+              onKeyDown={onKey}
+            />
+          </label>
+        ))}
+      </div>
+      <div className="set-inline-wrap">
+        <span className="muted small">0 turns a limit off.</span>
+        {dirty && (
+          <>
+            <button type="button" className="btn btn-small btn-primary" disabled={c.busy === where || !!lock} onClick={save}>
+              Save
+            </button>
+            <button
+              type="button"
+              className="btn btn-small btn-ghost"
+              onClick={() => {
+                setDraft(null);
+                setProblem(null);
+              }}
+            >
+              Cancel
+            </button>
+          </>
+        )}
+      </div>
+      {problem && <div className="set-err">{problem}</div>}
+      <InlineErr c={c} where={where} />
+    </div>
+  );
+}
+
 // ---- Main RegistryControl dispatcher ----
 
 /**
@@ -1949,6 +2328,39 @@ export function RegistryControl({
       control = (
         <>
           <SavedViewsControl c={c} entry={entry} />
+          <MetaBadges entry={entry} />
+          {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
+          <ResetLink c={c} entry={entry} where={where} />
+        </>
+      );
+      break;
+    }
+    case "accounts": {
+      control = (
+        <>
+          <AccountsControl c={c} entry={entry} />
+          <MetaBadges entry={entry} />
+          {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
+          <ResetLink c={c} entry={entry} where={where} />
+        </>
+      );
+      break;
+    }
+    case "aging": {
+      control = (
+        <>
+          <AgingControl c={c} entry={entry} />
+          <MetaBadges entry={entry} />
+          {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
+          <ResetLink c={c} entry={entry} where={where} />
+        </>
+      );
+      break;
+    }
+    case "admission": {
+      control = (
+        <>
+          <AdmissionControl c={c} entry={entry} />
           <MetaBadges entry={entry} />
           {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
           <ResetLink c={c} entry={entry} where={where} />

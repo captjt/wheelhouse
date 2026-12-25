@@ -82,6 +82,11 @@ impl Partition {
         self.write().insert(block.to_string(), Some(held));
     }
 
+    /// Whom `block` is held for (remote or embedded), when placed.
+    pub fn holder(&self, block: &str) -> Option<Held> {
+        self.read().get(block).copied().flatten()
+    }
+
     /// Whom `block` is held for, when it's a remote control plane.
     pub fn remote(&self, block: &str) -> Option<Held> {
         self.read().get(block).copied().flatten().filter(|h| h.remote)
@@ -111,7 +116,7 @@ impl Worker {
     /// Whether a block held for `control` is a remote control plane's, with
     /// its name kept for the legacy routes. Reads the journal: never under
     /// its lock.
-    fn held_as(&self, control: ControlId) -> bool {
+    pub(super) fn held_as(&self, control: ControlId) -> bool {
         let remote = self.is_remote(control);
         if remote
             && !self.partition.named(control)
@@ -151,7 +156,7 @@ impl Worker {
             });
         }
         for (block, h) in self.partition.remotes() {
-            if open.iter().any(|l| l.block() == Some(block.as_str())) {
+            if open.iter().any(|l| l.block() == Some(block.as_str())) || self.adopted_block_held(&block) {
                 continue;
             }
             let waiting = self.read(|t| t.unacked_on(h.control, &Stream::Attempt { attempt: h.attempt })).unwrap_or(1);

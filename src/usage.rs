@@ -20,6 +20,8 @@ use crate::review::agentcli;
 const MAX_LINE: usize = 16 << 20;
 /// No one call takes more tokens than this; a bigger count is garbage.
 const MAX_TOKENS: i64 = 100_000_000;
+/// Upper bound per token field in one minute bucket reported by a worker.
+pub const MAX_REPORTED_TOKENS: i64 = 1_000_000_000;
 /// A file no recap has asked for in this long is forgotten.
 const FORGET: Duration = Duration::from_secs(6 * 3600);
 /// A file last written this long ago is forgotten once read: what it came

@@ -21,6 +21,8 @@ import {
 } from "./icons";
 import { SIDEBAR_VIEWS, hasUrgent, needsYouCount } from "./keymap";
 import { go, lastList, useHub } from "./live";
+import { runBook } from "./book";
+import { effectNeedsAttention } from "./effects";
 import { Sheet, useToast } from "./ui";
 import {
   ALL_PHONE_TABS,
@@ -87,6 +89,8 @@ function phoneTabIcon(id: PhoneTabId, size: number): ReactNode {
       return <IconAgents size={size} />;
     case "traffic":
       return <IconTraffic size={size} />;
+    case "effects":
+      return <IconPR size={size} />;
     case "memory":
       return <IconMemory size={size} />;
     case "recap":
@@ -116,7 +120,8 @@ const onTab = (here: string, path: string, landingPath = "/inbox") =>
   here === path.slice(1) ||
   (here === "" && path === landingPath) ||
   (path === "/view/active" && here === "view") ||
-  (path === "/memory" && here.startsWith("memory/"));
+  (path === "/memory" && here.startsWith("memory/")) ||
+  (path === "/effects" && here.startsWith("effects/"));
 
 export function TabBar({ here, items, onMore }: { here: string; items: Tab[]; onMore: () => void }) {
   const prefs = useUiPrefsDom(true);
@@ -138,6 +143,10 @@ export function TabBar({ here, items, onMore }: { here: string; items: Tab[]; on
     const reviewsItem = byPath.get("/reviews");
     const buildsItem = byPath.get("/builds");
     const agentsItem = byPath.get("/agents");
+    const effectsList = runBook.effects() ?? [];
+    const effectsCount =
+      effectsList.filter((e) => effectNeedsAttention(e, effectsList)).length ||
+      (hub.state?.attention ?? []).filter((a) => a.kind === "effect").length;
 
     const inboxCount = inboxItem?.count ?? needsYouCount(hub.state);
     const inboxAlert = inboxItem?.alert ?? hasUrgent(hub.state);
@@ -162,6 +171,8 @@ export function TabBar({ here, items, onMore }: { here: string; items: Tab[]; on
           return { path: "/agents", label: "Agents", icon: <IconAgents size={22} />, count: agentsCount };
         case "traffic":
           return { path: "/traffic", label: "Traffic", icon: <IconTraffic size={22} /> };
+        case "effects":
+          return { path: "/effects", label: "Effects", icon: <IconPR size={22} />, count: effectsCount, alert: effectsCount > 0 };
         case "memory":
           return { path: "/memory", label: "Memory", icon: <IconMemory size={22} /> };
         case "recap":
@@ -543,8 +554,15 @@ export function MoreSheet({
           break;
         case "traffic":
           out.push({ path: v.path, label: v.label, icon: <IconTraffic size={18} /> });
-          out.push({ path: "/effects", label: "Effects", icon: <IconPR size={18} /> });
           break;
+        case "effects": {
+          const effectsList = runBook.effects() ?? [];
+          const count =
+            effectsList.filter((e) => effectNeedsAttention(e, effectsList)).length ||
+            (hub.state?.attention ?? []).filter((a) => a.kind === "effect").length;
+          out.push({ path: v.path, label: v.label, icon: <IconPR size={18} />, count });
+          break;
+        }
         case "memory":
           out.push({ path: v.path, label: v.label, icon: <IconMemory size={18} /> });
           break;
@@ -599,7 +617,8 @@ export function MoreSheet({
               const active =
                 here === l.path.slice(1) ||
                 (l.path === "/settings" && here.startsWith("settings/")) ||
-                (l.path === "/memory" && here.startsWith("memory/"));
+                (l.path === "/memory" && here.startsWith("memory/")) ||
+                (l.path === "/effects" && here.startsWith("effects/"));
               return (
                 <a key={l.path} className={`sheet-item${active ? " on" : ""}`} href={`#${l.path}`} onClick={close}>
                   <span className="sheet-item-icon">{l.icon}</span>

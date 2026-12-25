@@ -71,6 +71,8 @@ pub const TABLES: &[(&str, Class, &str)] = &[
     ("exec_runs", Class::Local, "Runs and their state: the record keeps their milestones"),
     ("exec_requests", Class::Local, "Each request ID's run and first response, for replay"),
     ("exec_owner_commands", Class::Local, "Each owner command ID's result, for replay"),
+    ("exec_owner_tokens", Class::Local, "Cryptographic owner client token SHA-256 hashes"),
+    ("exec_adopted_panes", Class::Local, "Hand-opened remote Rex panes adopted onto dockets"),
     ("exec_attempts", Class::Local, "Each run's attempts, placement and phase"),
     ("exec_bindings", Class::Local, "Each attempt's runtime target and generation"),
     ("exec_activations", Class::Local, "One-time activations issued, and their fate"),

@@ -18,6 +18,7 @@ import {
   runSetupSkill,
   runSetupTailnet,
   setupActionLockReason,
+  splitHubEntries,
   unsubscribePush,
   type SchemaEntry,
 } from "./api";
@@ -719,55 +720,78 @@ export function LuaAndFilesSection({
   );
 }
 
-// ---- Hub (Read-only) ----
+// ---- Hub (Editable settings.json keys + Read-only env vars) ----
 
-export function HubSection({ entries }: { entries: SchemaEntry[] }) {
+export function HubSection({
+  c,
+  entries,
+  lockReason,
+}: {
+  c: RegistryCtx;
+  entries: SchemaEntry[];
+  lockReason?: string | null;
+}) {
+  const { editable, readOnly } = splitHubEntries(entries);
   return (
     <SectionShell
       id="hub"
       title="Hub"
-      lead="Read-only environment settings for the hub process. Set these environment variables and restart the hub to change them."
+      lead="Hub settings stored in settings.json, plus read-only environment variables for the hub process."
+      lockReason={lockReason}
     >
       {entries.length === 0 ? (
         <div className="set-empty">Loading hub settings...</div>
       ) : (
-        <div className="set-hub-table-wrap">
-          <table className="set-hub-table">
-            <thead>
-              <tr>
-                <th>Setting</th>
-                <th>Env var</th>
-                <th>Value</th>
-                <th>Source</th>
-              </tr>
-            </thead>
-            <tbody>
-              {entries.map((e) => {
-                const val =
-                  e.value === null || e.value === undefined || e.value === ""
-                    ? "(not set)"
-                    : String(e.value);
-                return (
-                  <tr key={e.key} data-setting-key={e.key}>
-                    <td>
-                      <div className="set-hub-label">{e.label}</div>
-                      <div className="set-hub-help">{e.help}</div>
-                    </td>
-                    <td className="mono-s muted">{e.env ?? ""}</td>
-                    <td className="mono-s set-hub-val">{val}</td>
-                    <td>
-                      <span
-                        className={`set-meta-badge ${e.source === "env" ? "env" : ""}`}
-                      >
-                        {e.source === "env" ? "env" : "default"}
-                      </span>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <>
+          {editable.length > 0 && (
+            <div className="set-group">
+              <div className="set-sub">Hub settings</div>
+              <RegistryRows c={c} entries={editable} />
+            </div>
+          )}
+          {readOnly.length > 0 && (
+            <div className={editable.length > 0 ? "set-group" : undefined}>
+              {editable.length > 0 && <div className="set-sub">Environment variables (read-only)</div>}
+              <div className="set-hub-table-wrap">
+                <table className="set-hub-table">
+                  <thead>
+                    <tr>
+                      <th>Setting</th>
+                      <th>Env var</th>
+                      <th>Value</th>
+                      <th>Source</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {readOnly.map((e) => {
+                      const val =
+                        e.value === null || e.value === undefined || e.value === ""
+                          ? "(not set)"
+                          : String(e.value);
+                      return (
+                        <tr key={e.key} data-setting-key={e.key}>
+                          <td>
+                            <div className="set-hub-label">{e.label}</div>
+                            <div className="set-hub-help">{e.help}</div>
+                          </td>
+                          <td className="mono-s muted">{e.env ?? ""}</td>
+                          <td className="mono-s set-hub-val">{val}</td>
+                          <td>
+                            <span
+                              className={`set-meta-badge ${e.source === "env" ? "env" : ""}`}
+                            >
+                              {e.source === "env" ? "env" : "default"}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
       )}
     </SectionShell>
   );

@@ -725,7 +725,8 @@ fn submit_refuses_what_m1_cant_run() {
         head: crate::execution::ids::GitOid::parse(&"2".repeat(40)).unwrap(),
         mode: IsolationMode::Isolated,
         lineage: None,
-    };
+    }
+    .into();
     let e = submit(&shared, &Submitter::Owner, git, Origin::Api, PolicyInput::start()).unwrap_err();
     assert_eq!((e.code, e.message.as_str()), (ErrorCode::InvalidSpec, "There's no pool `gpu`."));
     assert_eq!(cs::runs_on(shared.lock().store.conn(), "D-1").unwrap().len(), 0);

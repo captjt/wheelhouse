@@ -28,7 +28,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -46,7 +46,7 @@ use crate::execution::spec::RoleKind;
 use crate::execution::state::AttemptPhase;
 use crate::execution::transition::{self as tr, Actor, Event, Evidence};
 use crate::execution::wire::{self, Command, Lane};
-use crate::execution::worker::{Capabilities, Grant, TrustClass};
+use crate::execution::worker::{Capabilities, Grant, TrustClass, WORKER_CONFIG_KEYS, WorkerConfig, WorkerConfigReport};
 use crate::hub::{Core, Shared, Who};
 use crate::record::keys::{self, Key};
 
@@ -309,7 +309,11 @@ pub fn endpoint(core: &Core) -> String {
 // ---- the owner's routes ----------------------------------------------------------------
 
 pub fn routes() -> Router<Shared> {
-    Router::new().route("/api/v1/workers/invites", post(invite_route)).route("/api/v1/workers/{worker}/commands", post(command_route))
+    Router::new()
+        .route("/api/v1/workers/invites", post(invite_route))
+        .route("/api/v1/workers/{worker}/commands", post(command_route))
+        .route("/api/v1/workers/{worker}/config", get(config_get_route).patch(config_patch_route))
+        .route("/api/v1/workers/{worker}/adopt", post(adopt_pane_route))
 }
 
 /// `{"error": ApiError}` with its status.
@@ -1304,6 +1308,399 @@ pub fn check_code(code: &str) -> Result<(String, String)> {
     match parse_code(code) {
         Some((s, f)) => Ok((s.to_string(), f.to_string())),
         None => bail!("that isn't an invite code: it looks like {INVITE_PREFIX}<43 characters>.<32 hex digits>"),
+    }
+}
+
+// ---- centralized per-worker config (`GET`/`PATCH /api/v1/workers/{worker}/config`) -----
+
+/// Response payload for `GET` and `PATCH /api/v1/workers/{worker}/config`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerConfigView {
+    pub worker: WorkerId,
+    pub label: String,
+    pub revision: u64,
+    pub desired: WorkerConfig,
+    pub report: Option<WorkerConfigReport>,
+    pub effective: WorkerConfig,
+    pub locked_keys: BTreeSet<String>,
+    pub capabilities: Option<Capabilities>,
+}
+
+/// Request body for `PATCH /api/v1/workers/{worker}/config`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchWorkerConfig {
+    pub expected_revision: u64,
+    #[serde(default)]
+    pub command_id: Option<crate::execution::ids::CommandId>,
+    pub patch: serde_json::Map<String, Value>,
+}
+
+fn build_config_view(c: &Connection, worker: WorkerId) -> Result<Option<WorkerConfigView>> {
+    type Row = (String, Option<String>, Option<String>, Option<String>);
+    let row: Option<Row> = c
+        .query_row("SELECT label, capabilities, config_json, config_report_json FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((label, caps_raw, cfg_raw, rep_raw)) = row else { return Ok(None) };
+    let desired: WorkerConfig = cfg_raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let report: Option<WorkerConfigReport> = rep_raw.and_then(|s| serde_json::from_str(&s).ok());
+    let capabilities: Option<Capabilities> = caps_raw.and_then(|s| serde_json::from_str(&s).ok());
+    let local = report.as_ref().map(|r| r.local.clone()).unwrap_or_default();
+    let locked_keys = report.as_ref().map(|r| r.locked_keys.clone()).unwrap_or_default();
+    let slots_ceiling = report.as_ref().and_then(|r| r.slots_ceiling);
+    let effective = WorkerConfig::resolve(&local, Some(&desired), &locked_keys, slots_ceiling);
+    Ok(Some(WorkerConfigView { worker, label, revision: desired.revision, desired, report, effective, locked_keys, capabilities }))
+}
+
+fn apply_config_patch(base: &WorkerConfig, patch: &serde_json::Map<String, Value>) -> Result<WorkerConfig> {
+    let mut next = base.clone();
+    for (k, v) in patch {
+        if !WORKER_CONFIG_KEYS.contains(&k.as_str()) {
+            return Err(refused(ErrorCode::InvalidSpec, format!("Unknown worker config key {k:?}. Allowed keys: {}.", WORKER_CONFIG_KEYS.join(", "))));
+        }
+        match k.as_str() {
+            "slots" => {
+                next.slots = if v.is_null() {
+                    None
+                } else {
+                    let n = v.as_u64().ok_or_else(|| refused(ErrorCode::InvalidSpec, "slots must be an integer or null."))?;
+                    Some(u32::try_from(n).map_err(|_| refused(ErrorCode::InvalidSpec, "slots is out of range."))?)
+                };
+            }
+            "min_disk_mb" => {
+                next.min_disk_mb = if v.is_null() { None } else { Some(v.as_u64().ok_or_else(|| refused(ErrorCode::InvalidSpec, "min_disk_mb must be an integer or null."))?) };
+            }
+            "register_deadline_s" => {
+                next.register_deadline_s =
+                    if v.is_null() { None } else { Some(v.as_u64().ok_or_else(|| refused(ErrorCode::InvalidSpec, "register_deadline_s must be an integer or null."))?) };
+            }
+            "rex" => {
+                next.rex = if v.is_null() {
+                    None
+                } else {
+                    Some(v.as_str().ok_or_else(|| refused(ErrorCode::InvalidSpec, "rex must be a string (auto, api, or cli) or null."))?.trim().to_ascii_lowercase())
+                };
+            }
+            "power_keep_awake" => {
+                next.power_keep_awake =
+                    if v.is_null() { None } else { Some(v.as_bool().ok_or_else(|| refused(ErrorCode::InvalidSpec, "power_keep_awake must be a boolean or null."))?) };
+            }
+            "power_on_battery" => {
+                next.power_on_battery =
+                    if v.is_null() { None } else { Some(v.as_bool().ok_or_else(|| refused(ErrorCode::InvalidSpec, "power_on_battery must be a boolean or null."))?) };
+            }
+            "checkouts" => {
+                if v.is_null() {
+                    next.checkouts = None;
+                } else {
+                    let obj = v.as_object().ok_or_else(|| refused(ErrorCode::InvalidSpec, "checkouts must be an object mapping owner/name to path (or null)."))?;
+                    let mut map = std::collections::BTreeMap::new();
+                    for (repo, path_val) in obj {
+                        if path_val.is_null() {
+                            continue;
+                        }
+                        let path =
+                            path_val.as_str().ok_or_else(|| refused(ErrorCode::InvalidSpec, format!("checkout path for {repo:?} must be a string or null.")))?.trim().to_string();
+                        map.insert(repo.trim().to_ascii_lowercase(), path);
+                    }
+                    next.checkouts = (!map.is_empty()).then_some(map);
+                }
+            }
+            "allowed_folders" => {
+                next.allowed_folders = if v.is_null() {
+                    None
+                } else {
+                    let arr = v.as_array().ok_or_else(|| refused(ErrorCode::InvalidSpec, "allowed_folders must be an array of paths or null."))?;
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| refused(ErrorCode::InvalidSpec, "allowed_folders entries must be strings."))?.trim().to_string();
+                        list.push(s);
+                    }
+                    Some(list)
+                };
+            }
+            "path_dirs" => {
+                next.path_dirs = if v.is_null() {
+                    None
+                } else {
+                    let arr = v.as_array().ok_or_else(|| refused(ErrorCode::InvalidSpec, "path_dirs must be an array of paths or null."))?;
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| refused(ErrorCode::InvalidSpec, "path_dirs entries must be strings."))?.trim().to_string();
+                        list.push(s);
+                    }
+                    Some(list)
+                };
+            }
+            "report_unmanaged" => {
+                next.report_unmanaged =
+                    if v.is_null() { None } else { Some(v.as_bool().ok_or_else(|| refused(ErrorCode::InvalidSpec, "report_unmanaged must be a boolean or null."))?) };
+            }
+            _ => unreachable!("checked against WORKER_CONFIG_KEYS"),
+        }
+    }
+    if let Err(msg) = next.validate() {
+        return Err(refused(ErrorCode::InvalidSpec, msg));
+    }
+    Ok(next)
+}
+
+async fn config_get_route(State(shared): State<Shared>, Path(worker): Path<String>) -> Response {
+    let sh = shared.clone();
+    match tokio::task::spawn_blocking(move || get_config(&sh, &worker)).await {
+        Ok(Ok(view)) => axum::Json(view).into_response(),
+        Ok(Err(e)) => error(e),
+        Err(e) => error(unavailable("reading worker config", &anyhow!("{e}"))),
+    }
+}
+
+async fn config_patch_route(State(shared): State<Shared>, Path(worker): Path<String>, body: Bytes) -> Response {
+    let req: PatchWorkerConfig = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a worker config patch: {e}."))),
+    };
+    let sh = shared.clone();
+    match tokio::task::spawn_blocking(move || patch_config(&sh, &worker, &req)).await {
+        Ok(Ok(json_body)) => (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")], json_body).into_response(),
+        Ok(Err(e)) => error(e),
+        Err(e) => error(unavailable("updating worker config", &anyhow!("{e}"))),
+    }
+}
+
+/// `GET /api/v1/workers/{worker}/config`.
+pub fn get_config(shared: &Shared, name: &str) -> std::result::Result<WorkerConfigView, ApiError> {
+    let core = shared.lock();
+    let c = core.store.conn();
+    let Some(worker) = worker_named(c, name).map_err(|e| unavailable("reading worker", &e))? else {
+        return Err(api_error(ErrorCode::NotFound, format!("There's no worker {}.", name.trim())));
+    };
+    build_config_view(c, worker).map_err(|e| unavailable("reading worker config", &e))?.ok_or_else(|| api_error(ErrorCode::NotFound, format!("There's no worker {}.", name.trim())))
+}
+
+/// `PATCH /api/v1/workers/{worker}/config`: CAS on `expected_revision`, optional
+/// `command_id` idempotency, validates keys/bounds, persists `config_json`,
+/// audits `config`, and wakes the worker link immediately.
+pub fn patch_config(shared: &Shared, name: &str, req: &PatchWorkerConfig) -> std::result::Result<String, ApiError> {
+    let digest =
+        crate::record::hex::encode(&sha2::Sha256::digest(serde_json::to_vec(&json!({ "expected_revision": req.expected_revision, "patch": req.patch })).unwrap_or_default()));
+    let mut core = shared.lock();
+    let at = crate::time::now_ms();
+    let res = core.store.write(|tx| {
+        let c = tx.conn();
+        let Some(worker) = worker_named(c, name)? else {
+            return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", name.trim())));
+        };
+        let subject = cs::worker_principal(worker);
+        if let Some(cmd_id) = req.command_id {
+            let had: Option<(String, String, String)> = c
+                .query_row("SELECT subject, digest, response FROM exec_owner_commands WHERE principal = 'owner' AND command_id = ?1", [cmd_id.hex()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?;
+            if let Some((sub, d, response)) = had {
+                if sub == subject && d == digest {
+                    return Ok((worker, response, false));
+                }
+                return Err(refused(ErrorCode::RequestConflict, "This command ID was used for another command: make a new one."));
+            }
+        }
+        let Some(row) = cs::worker(c, worker)? else {
+            return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", name.trim())));
+        };
+        if row.state == "revoked" {
+            return Err(refused(ErrorCode::InvalidState, format!("{} is revoked.", row.label)));
+        }
+        let cur = cs::worker_config(c, worker)?;
+        if cur.revision != req.expected_revision {
+            let mut e = api_error(
+                ErrorCode::StaleRevision,
+                format!("{}'s configuration changed since revision {}: it's at {} now. Reload and try again.", row.label, req.expected_revision, cur.revision),
+            );
+            e.revision = Some(cur.revision);
+            return Err(Refused(e).into());
+        }
+        let mut next = apply_config_patch(&cur, &req.patch)?;
+        next.revision = cur.revision + 1;
+        let next_json = serde_json::to_string(&next)?;
+        c.execute("UPDATE exec_workers SET config_json = ?2, updated_at = ?3 WHERE worker_id = ?1", params![worker.hex(), next_json, at])?;
+        let keys: Vec<&str> = req.patch.keys().map(String::as_str).collect();
+        let summary = if keys.is_empty() { format!("rev {}", next.revision) } else { format!("rev {}: {}", next.revision, keys.join(", ")) };
+        audit(c, "owner", "config", &subject, Some(&summary), &at)?;
+        let view = build_config_view(c, worker)?.ok_or_else(|| anyhow!("worker {worker} missing after config update"))?;
+        let response = serde_json::to_string(&view)?;
+        if let Some(cmd_id) = req.command_id {
+            c.execute(
+                "INSERT INTO exec_owner_commands (principal, command_id, subject, digest, response, created_at) VALUES ('owner', ?1, ?2, ?3, ?4, ?5)",
+                params![cmd_id.hex(), subject, digest, response, at],
+            )?;
+        }
+        Ok((worker, response, true))
+    });
+    match res {
+        Ok((worker, response, fresh)) => {
+            if fresh {
+                let links = core.workers.clone();
+                core.runs.outbox.notify_waiters();
+                core.runs.wake();
+                drop(core);
+                links.poke(&cs::worker_principal(worker));
+                say!("workers: {} config updated", worker.short());
+            }
+            Ok(response)
+        }
+        Err(e) => Err(as_api("updating worker config", e)),
+    }
+}
+
+/// Request body for `POST /api/v1/workers/{worker}/adopt`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct AdoptPaneRequest {
+    pub block: String,
+    pub docket: String,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+async fn adopt_pane_route(State(shared): State<Shared>, Path(worker): Path<String>, body: Bytes) -> Response {
+    let req: AdoptPaneRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't an adopt request: {e}."))),
+    };
+    let sh = shared.clone();
+    match tokio::task::spawn_blocking(move || adopt_pane(&sh, &worker, &req)).await {
+        Ok(Ok(v)) => axum::Json(v).into_response(),
+        Ok(Err(e)) => error(e),
+        Err(e) => error(unavailable("adopting pane", &anyhow!("{e}"))),
+    }
+}
+
+/// `POST /api/v1/workers/{worker}/adopt`: explicitly join a hand-opened (or
+/// already auto-adopted) remote pane on `worker` onto a target Studio docket.
+pub fn adopt_pane(shared: &Shared, name: &str, req: &AdoptPaneRequest) -> std::result::Result<Value, ApiError> {
+    let block = req.block.trim();
+    let docket = crate::normalize(&req.docket);
+    if block.is_empty() {
+        return Err(api_error(ErrorCode::InvalidSpec, "block is required."));
+    }
+    if docket.is_empty() {
+        return Err(api_error(ErrorCode::InvalidSpec, "docket is required."));
+    }
+    let mut core = shared.lock();
+    let at = crate::time::now_ms();
+    let Some(st) = core.store.state(&docket).map_err(|e| unavailable("reading docket", &e))? else {
+        return Err(api_error(ErrorCode::NotFound, format!("There's no docket {docket}.")));
+    };
+    if !st.is_open() {
+        return Err(api_error(ErrorCode::InvalidState, format!("{docket} is {}: reopen it first.", st.status.replace('_', " "))));
+    }
+    if let Some(h) = &st.hold {
+        return Err(api_error(ErrorCode::InvalidState, format!("{docket} is on hold ({h}): resume it first.")));
+    }
+    let is_build_task = core.store.build_task(&docket).map_err(|e| unavailable("reading build task", &e))?.is_some();
+    if is_build_task || matches!(st.protocol.as_str(), "build" | "review") {
+        let proto = if is_build_task || st.protocol == "build" { "Build" } else { "Review" };
+        return Err(api_error(ErrorCode::InvalidState, format!("{docket} is {proto}'s: {proto} puts its own agents on it.")));
+    }
+    let res = core.store.write(|tx| {
+        let c = tx.conn();
+        let Some(worker) = worker_named(c, name)? else {
+            return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", name.trim())));
+        };
+        let Some(row) = cs::worker(c, worker)? else {
+            return Err(refused(ErrorCode::NotFound, format!("There's no worker {}.", name.trim())));
+        };
+        let trust_owner = cs::worker_grant(c, worker)?.is_some_and(|g| g.trust == crate::execution::worker::TrustClass::Owner);
+        if row.state == "revoked" || row.kind != "host" || !trust_owner {
+            return Err(refused(ErrorCode::InvalidState, format!("{} cannot adopt local panes.", row.label)));
+        }
+        let existing: Option<(String, u32, String, String, String)> = c
+            .query_row("SELECT binding_id, generation, app, label, docket FROM exec_adopted_panes WHERE worker_id = ?1 AND block = ?2", params![worker.hex(), block], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?;
+        let (binding, generation, app, label, old_docket) = match existing {
+            Some((bid_s, cur_gen, cur_app, cur_label, cur_docket)) => {
+                let bid = crate::execution::ids::BindingId::parse(&bid_s).unwrap_or_else(|_| crate::execution::ids::BindingId(cs::new_id()));
+                (bid, cur_gen + 1, req.app.clone().unwrap_or(cur_app), req.label.clone().unwrap_or(cur_label), Some(cur_docket))
+            }
+            None => (crate::execution::ids::BindingId(cs::new_id()), 1u32, req.app.clone().unwrap_or_else(|| "claude-code".into()), req.label.clone().unwrap_or_default(), None),
+        };
+        c.execute(
+            "INSERT INTO exec_adopted_panes (worker_id, block, binding_id, generation, docket, app, cwd, label, created_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, NULL)
+             ON CONFLICT (worker_id, block) DO UPDATE SET
+               binding_id = excluded.binding_id,
+               generation = excluded.generation,
+               docket = excluded.docket,
+               app = excluded.app,
+               label = excluded.label,
+               created_at = excluded.created_at,
+               ended_at = NULL",
+            params![worker.hex(), block, binding.hex(), generation, docket, app, label, at],
+        )?;
+        let principal = cs::worker_principal(worker);
+        let cmd = wire::Command::AdoptPane(wire::AdoptPane { block: block.to_string(), docket: docket.clone(), binding, generation });
+        cs::outbox_push(c, &principal, Lane::Control, None, None, cmd, &at)?;
+        audit(c, "owner", "adopt_pane", &principal, Some(&format!("{block} -> {docket}")), &at)?;
+        Ok((worker, row.label, binding, generation, app, label, old_docket))
+    });
+    match res {
+        Ok((worker, worker_label, binding, generation, app, label, old_docket)) => {
+            let _ = core.append(
+                &docket,
+                "observed",
+                &crate::hub::Who::Hub,
+                None,
+                json!({ "what": "adopted_pane", "worker": worker_label, "block": block, "app": app, "via": "adopt" }),
+            );
+            let existing_view = core.live.get(binding);
+            let pane = if label.is_empty() { block.to_string() } else { label };
+            let agent = super::live::Agent {
+                binding,
+                generation,
+                attempt: AttemptRef { run: crate::execution::ids::RunId(binding.0), n: 0 },
+                run: crate::execution::ids::RunId(binding.0),
+                docket: docket.clone(),
+                app,
+                worker,
+                worker_label: worker_label.clone(),
+                block: block.to_string(),
+                label: pane.clone(),
+                pane,
+                began_at: existing_view.as_ref().and_then(|v| v.began_at.clone()).unwrap_or_else(|| at.clone()),
+                session: existing_view.as_ref().and_then(|v| v.session.clone()),
+                phase: AttemptPhase::Running,
+                prompt: None,
+            };
+            let _ = core.live.project_pane(&agent, existing_view.as_ref().and_then(|v| v.state.clone()), existing_view.and_then(|v| v.prompt));
+            let mut touched = vec![docket.clone()];
+            if let Some(old) = old_docket
+                && old != docket
+            {
+                touched.push(old);
+            }
+            core.live_changed_for(&touched);
+            for d in &touched {
+                let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+            }
+            let links = core.workers.clone();
+            core.runs.outbox.notify_waiters();
+            drop(core);
+            links.poke(&cs::worker_principal(worker));
+            Ok(json!({
+                "worker": worker,
+                "worker_label": worker_label,
+                "block": block,
+                "docket": docket,
+                "binding": binding,
+                "generation": generation,
+            }))
+        }
+        Err(e) => Err(as_api("adopting pane", e)),
     }
 }
 

@@ -25,10 +25,14 @@ Pick **Today**,
   merged.
 - **You.** The decisions you made and what you chose, the prompts you approved
   and denied, the intents you edited, and how often agents asked you.
-- **Tokens.** All of it, across agents, Builds and reviews: by provider and
-  model, per day, by kind of work, and the dockets that took the most. They're
-  read from the agents' own transcripts (Claude Code, Codex, Antigravity and
-  Pi), by when each call was made.
+- **Tokens.** All of it, across local agents, remote Fleet v2 workers
+  (including subagents and ephemeral sandboxes via `telemetry.v1`), Calls
+  Listener runs (`listener:<docket>:<call>`), Builds, and reviews: by
+  provider and model, per day, by kind of work, and the dockets that took
+  the most. Local transcripts (Claude Code, Codex, Antigravity, and Pi) are
+  read from disk by when each call was made, while remote worker transcript
+  usage arrives in compact per-minute batches stored with worker attribution
+  so Studio Recap stays complete even when a worker sleeps or disappears.
 - **Cost.** What those tokens cost at each model's API price, beside them
   everywhere: in total and per day, by provider, model, kind of work and
   docket. See [Cost](#cost).
@@ -67,6 +71,18 @@ by provider, model and kind of work:
 ```md
 **Cost:** $145.90 at API prices (+$12.40 vs the period before) · Anthropic $107.92 (Opus 5.5 $107.88, Haiku 5.5 $0.05) · OpenAI $35.19 (GPT-6.2 Sol $14.17, GPT-6.2 Astra $21.02) · Google $2.79 · agents $38.02, reviews $107.88 · 2M tokens unpriced: Llama 4 (Ollama)
 ```
+
+## Remote workers and Calls Listener
+
+- **Remote workers (`telemetry.v1`):** Enrolled workers scan each managed
+  remote attempt's transcripts (and subagent transcripts) periodically, on
+  `Stop`, and right before an attempt ends, sending per-minute
+  `UsageReported` rows to the Studio. The Studio stores them in `usage`
+  with the worker's label and skips local disk discovery for remote worker
+  claims so nothing is double-counted or misattributed.
+- **Calls Listener:** When the Calls Listener reads a call transcript, its
+  model tokens and API cost are recorded in `usage` under
+  `listener:<docket>:<call>` and folded into Recap totals automatically.
 
 ## Paired hubs (legacy) <Experimental of="fleet" tag />
 

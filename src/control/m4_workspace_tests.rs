@@ -3014,7 +3014,15 @@ async fn r1_open1_minor_0_activate_is_byte_identical_and_refused_activate_saves_
         let minor0: BTreeSet<String> = ["activation.exec_gate".to_string()].into();
         let w_id = register_worker_caps(&mut core, "m0", &key, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), false, minor0);
         let mut policy = Policy {
-            launch: Some(wire::Launch { argv: vec!["/bin/true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/tmp/wt".into(), then_deliver: None, token: false }),
+            launch: Some(wire::Launch {
+                argv: vec!["/bin/true".into()],
+                env: BTreeMap::new(),
+                unset: vec![],
+                cwd: "/tmp/wt".into(),
+                then_deliver: None,
+                token: false,
+                disable_codex_mcp: false,
+            }),
             ..Policy::default()
         };
         policy.rest.insert("results".into(), json!([{"name": "built", "files": ["out.txt"], "marker": {"file": "DONE", "prefix": "DONE"}, "required": true}]));
@@ -3090,7 +3098,15 @@ async fn r1_open1_minor_0_activate_is_byte_identical_and_refused_activate_saves_
         generation: 99, // no matching launch -> refused!
         intent_revision: 1,
         ttl_ms: 60_000,
-        launch: wire::Launch { argv: vec!["/bin/true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: false },
+        launch: wire::Launch {
+            argv: vec!["/bin/true".into()],
+            env: BTreeMap::new(),
+            unset: vec![],
+            cwd: "/tmp".into(),
+            then_deliver: None,
+            token: false,
+            disable_codex_mcp: false,
+        },
         results: vec![ResultSpec {
             name: "built".into(),
             files: vec!["out.txt".into()],
@@ -3844,7 +3860,15 @@ fn r2_nits_requeue_superseded_activate_and_chunk_cap_and_take_size() {
         generation: 1,
         intent_revision: 1,
         ttl_ms: 60_000,
-        launch: crate::execution::wire::Launch { argv: vec!["true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: false },
+        launch: crate::execution::wire::Launch {
+            argv: vec!["true".into()],
+            env: BTreeMap::new(),
+            unset: vec![],
+            cwd: "/tmp".into(),
+            then_deliver: None,
+            token: false,
+            disable_codex_mcp: false,
+        },
         results: vec![ResultSpec {
             name: "draft".into(),
             files: vec!["draft.json".into()],
@@ -4743,7 +4767,7 @@ async fn r7_second_register_never_requeues_a_row_twice() {
                 generation: 1,
                 intent_revision: 7,
                 ttl_ms: 60_000,
-                launch: Launch { argv: vec!["true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: false },
+                launch: Launch { argv: vec!["true".into()], env: BTreeMap::new(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: false, disable_codex_mcp: false },
                 results: vec![ResultSpec {
                     name: "r".into(),
                     files: vec!["r.json".into()],
@@ -4854,6 +4878,7 @@ async fn r7_second_register_never_requeues_a_row_twice() {
             subagents: Vec::new(),
         },
         cursors: Cursors { commands_acked: 0, written: Vec::new() },
+        config_report: None,
     };
 
     // 1. Downgrade to minor 0 -> all 7 minor-1 commands are superseded.

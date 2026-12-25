@@ -53,6 +53,7 @@ pub mod admit;
 pub mod agent_api;
 pub mod agent_tx;
 pub mod api;
+pub mod auth;
 pub mod bindings;
 pub mod bundles;
 pub mod changes;
@@ -80,6 +81,7 @@ pub mod publisher;
 pub mod record_outbox;
 pub mod results;
 pub mod role;
+pub mod rpc;
 #[cfg(any(test, feature = "faults"))]
 pub mod sim;
 #[cfg(any(test, feature = "faults"))]

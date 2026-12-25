@@ -102,4 +102,60 @@ private func json(_ s: String) throws -> JSON { try JSON.parse(Data(s.utf8)) }
     #expect(Where.folder(ofAgent: NSHomeDirectory() + "/git", host: nil) == "~/git")
     #expect(Where.elsewhereWords(.local) == nil)
     #expect(Where.elsewhereWords(HostInfo(id: "rex:studio", kind: "rex", name: "studio", title: "studio", ready: true, note: nil))?.contains("no wh") == true)
+    #expect(Where.elsewhereWords(HostInfo(id: "worker:w_studio", kind: "worker", name: "studio", title: "studio", ready: true, note: nil)) == nil)
+}
+
+@Test func gitRefWithoutShaAndEnrolledOwnerWorkerFolderPlacement() throws {
+    // Worker hosts are valid host IDs alongside local/rex/herdr
+    #expect(Where.hostOk("worker:w-studio"))
+    #expect(Where.hostOk("worker:mbp_1.lan"))
+    #expect(!Where.hostOk("worker:"))
+    #expect(!Where.hostOk("worker:-bad"))
+
+    // Enrolled Owner worker in folder mode emits pin placement and preserves priority & requires
+    var folderState = PlacementState()
+    folderState.workspace = .folder
+    folderState.host = "worker:w-studio"
+    folderState.cwd = "/Users/jordan/git/app"
+    folderState.priority = .normal
+    folderState.requires = "tool:cargo, label:fast"
+    #expect(folderState.problem == nil)
+    let folderSpec = try #require(folderState.buildRawRunSpec(docket: "S-141", app: "claude-code", prompt: "Ship it"))
+    let folderPlacement = try #require(folderSpec["placement"] as? [String: Any])
+    #expect(folderPlacement["mode"] as? String == "pin")
+    #expect(folderPlacement["worker"] as? String == "w-studio")
+    #expect(folderPlacement["requires"] as? [String] == ["tool:cargo", "label:fast"])
+    #expect(folderSpec["priority"] as? String == "normal")
+
+    // Git mode accepts repo + default branch (empty gitRef & head) and repo + explicit gitRef without 40-char SHA
+    var gitState = PlacementState()
+    gitState.workspace = .git
+    gitState.repo = "acme/api"
+    gitState.head = ""
+    gitState.gitRef = ""
+    #expect(gitState.problem == nil)
+    let defaultBranchSpec = try #require(gitState.buildRawRunSpec(docket: nil, app: "codex"))
+    let defaultWs = try #require(defaultBranchSpec["workspace"] as? [String: Any])
+    #expect(defaultWs["kind"] as? String == "git")
+    #expect(defaultWs["repo"] as? String == "acme/api")
+    #expect(defaultWs["mode"] as? String == "isolated")
+    #expect(defaultWs["head"] == nil)
+    #expect(defaultWs["ref"] == nil)
+
+    gitState.gitRef = "feat/fleet-v2"
+    #expect(gitState.problem == nil)
+    let refSpec = try #require(gitState.buildRawRunSpec(docket: "S-141", app: "claude-code"))
+    let refWs = try #require(refSpec["workspace"] as? [String: Any])
+    #expect(refWs["ref"] as? String == "feat/fleet-v2")
+    #expect(refWs["head"] == nil)
+
+    // Invalid ref is rejected; valid explicit SHA overrides gitRef
+    gitState.gitRef = "bad..ref"
+    #expect(gitState.problem != nil)
+    gitState.head = String(repeating: "a", count: 40)
+    #expect(gitState.problem == nil)
+    let shaSpec = try #require(gitState.buildRawRunSpec(docket: "S-141", app: "claude-code"))
+    let shaWs = try #require(shaSpec["workspace"] as? [String: Any])
+    #expect(shaWs["head"] as? String == String(repeating: "a", count: 40))
+    #expect(shaWs["ref"] == nil)
 }

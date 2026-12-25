@@ -66,7 +66,7 @@ fn valid_name(n: &str) -> bool {
 
 /// A folder as asked for: absolute, or under the home folder (`~`, `~/x`).
 /// Nothing relative, which would be relative to wherever the hub runs.
-fn check_path(path: &str) -> Result<&str> {
+pub(crate) fn check_path(path: &str) -> Result<&str> {
     let p = path.trim();
     if p.len() > 4096 || p.contains('\0') {
         bail!("that's not a folder");
@@ -203,7 +203,7 @@ pub struct Listing {
 }
 
 impl Listing {
-    fn json(mut self, host: &str) -> Value {
+    pub(crate) fn json(mut self, host: &str) -> Value {
         self.dirs.sort_by_key(|(n, _)| n.to_lowercase());
         let shown = |p: &str| tilde_in(&self.home, p);
         let parent = Path::new(&self.abs).parent().map(|p| shown(&p.to_string_lossy()));
@@ -233,7 +233,7 @@ fn tilde_in(home: &str, path: &str) -> String {
     }
 }
 
-fn list_local(path: &str) -> Result<Listing> {
+pub(crate) fn list_local(path: &str) -> Result<Listing> {
     let home = crate::paths::home();
     let asked = if path.is_empty() { home.clone() } else { crate::paths::expand(path) };
     let abs = std::fs::canonicalize(&asked).with_context(|| format!("no folder {path}"))?;

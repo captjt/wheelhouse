@@ -627,8 +627,9 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
     // A remote binding's hooks keep its view here (`control::live`).
     let live = core.live.clone();
     let at = core.clock.wall();
-    let (out, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
+    let ((out, turns), _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| {
         let mut out = Batch::default();
+        let mut turns: Vec<super::live::TurnEvent> = Vec::new();
         let mut stopped: Vec<String> = Vec::new();
         for ev in events {
             let key = stream_key(&ev.stream);
@@ -722,12 +723,20 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
             }
             // Nothing in a peer's event fails the batch, only the database:
             // what fails on it is refused, and its part of the transaction undone.
+            let mut turn = None;
             let (disposition, reason, entry) = match tx.savepoint(|tx| match (*principal, attempt_worker) {
                 (Principal::Provider { provider, .. }, None) => admit_provider(tx, s, provider, ev, &at),
-                (_, Some(w)) => admit_one(tx, s, &live, w, ev, &at),
+                (_, Some(w)) => admit_one(tx, s, &live, w, ev, &at, &mut turn),
                 _ => refused(ReasonCode::NoEdge),
             }) {
-                Ok(x) => x,
+                Ok(x) => {
+                    if x.0 == Disposition::Admitted
+                        && let Some(t) = turn
+                    {
+                        turns.push(t);
+                    }
+                    x
+                }
                 Err(e) if from_the_database(&e) => return Err(e),
                 Err(e) => {
                     say!("runs: {tag} {key} #{}: refused, it couldn't be taken: {e:#}", ev.seq);
@@ -773,8 +782,11 @@ pub fn batch(core: &mut Core, principal: &Principal, events: &[WireEvent]) -> Re
                 tx.conn().query_row("SELECT committed FROM exec_cursors WHERE principal = ?1 AND stream = ?2", params![tag, stream_key(&stream)], |r| r.get(0)).optional()?.unwrap_or(0);
             out.acks.push(StreamCursor { stream, seq: committed as u64 });
         }
-        Ok(out)
+        Ok((out, turns))
     })?;
+    for turn in turns {
+        let _ = core.events.send(turn.to_json());
+    }
     if !out.taken.is_empty() {
         let mut dockets = Vec::new();
         let mut scoped = true;
@@ -1044,11 +1056,20 @@ fn refused(r: ReasonCode) -> Result<One> {
 /// One event in its place: its checks, its edge, and what follows it.
 #[cfg(test)]
 pub(crate) fn admit_one_for_test(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, worker: WorkerId, ev: &WireEvent, at: &str) -> Result<One> {
-    admit_one(tx, s, live, worker, ev, at)
+    let mut turn = None;
+    admit_one(tx, s, live, worker, ev, at, &mut turn)
 }
 
 /// One event in its place: its checks, its edge, and what follows it.
-fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, worker: WorkerId, ev: &WireEvent, at: &str) -> Result<One> {
+fn admit_one(
+    tx: &mut Tx<'_>,
+    s: &mut Signer<'_>,
+    live: &super::live::Bindings,
+    worker: WorkerId,
+    ev: &WireEvent,
+    at: &str,
+    turn: &mut Option<super::live::TurnEvent>,
+) -> Result<One> {
     if !ev.digest_matches() {
         return refused(ReasonCode::Other);
     }
@@ -1076,8 +1097,16 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
                 tx.conn().execute("UPDATE exec_outbox SET state = 'void' WHERE command_id = ?1 AND principal = ?2", params![command.hex(), cs::worker_principal(worker)])?;
             }
             if let (EventBody::Hook { event, session, data }, Stream::Attempt { attempt }) = (&body, &ev.stream) {
-                let entry = super::live::hook(tx, s, live, *attempt, event, session.as_deref(), data)?;
-                return Ok((Disposition::Admitted, None, entry));
+                let outcome = super::live::hook(tx, s, live, *attempt, event, session.as_deref(), data)?;
+                *turn = outcome.turn;
+                return Ok((Disposition::Admitted, None, outcome.entry));
+            }
+            if let (EventBody::Hook { event, session, data }, Stream::Principal) = (&body, &ev.stream)
+                && let Some(bid) = data["binding"].as_str().and_then(|h| crate::execution::ids::BindingId::parse(h).ok())
+            {
+                let outcome = super::live::hook_adopted(tx, s, live, worker, bid, event, session.as_deref(), data)?;
+                *turn = outcome.turn;
+                return Ok((Disposition::Admitted, None, outcome.entry));
             }
             if let EventBody::Delivered { delivery, disposition } = &body {
                 crate::control::bindings::delivered(tx, s, live, worker, *delivery, disposition)?;
@@ -1107,6 +1136,48 @@ fn admit_one(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &super::live::Bindings, 
             }
             if let EventBody::ChecksReported { lineage, generation, head, dirty, reports, refused } = &body {
                 return super::checks::take(tx, s, worker, &ev.stream, lineage, *generation, head, *dirty, reports, *refused);
+            }
+            if let (EventBody::UsageReported { rows }, Stream::Attempt { attempt }) = (&body, &ev.stream) {
+                let c = tx.conn();
+                let (Some(run), Some(a)) = (cs::run(c, attempt.run)?, cs::attempt(c, *attempt)?) else {
+                    return refused(ReasonCode::Other);
+                };
+                if a.worker_id != Some(worker) {
+                    return refused(ReasonCode::IdentityConflict);
+                }
+                if rows.len() > wire::MAX_USAGE_ROWS {
+                    return refused(ReasonCode::Other);
+                }
+                let worker_label = cs::worker(c, worker)?.map(|w| w.label).unwrap_or_default();
+                let mut valid = Vec::with_capacity(rows.len());
+                for r in rows {
+                    if r.file.is_empty()
+                        || r.file.len() > 256
+                        || r.provider.is_empty()
+                        || r.provider.len() > 64
+                        || r.model.is_empty()
+                        || r.model.len() > 128
+                        || r.minute <= 0
+                        || r.write_1h < 0
+                        || r.tokens.iter().any(|&t| !(0..=crate::usage::MAX_REPORTED_TOKENS).contains(&t))
+                        || r.write_1h > r.tokens[2]
+                    {
+                        return refused(ReasonCode::Other);
+                    }
+                    valid.push(crate::usage::Row {
+                        file: r.file.clone(),
+                        minute: r.minute,
+                        provider: r.provider.clone(),
+                        model: r.model.clone(),
+                        docket: run.docket.clone(),
+                        tokens: r.tokens,
+                        write_1h: r.write_1h,
+                    });
+                }
+                if !valid.is_empty() {
+                    crate::store::upsert_usage_rows(c, &valid, &worker_label)?;
+                }
+                return Ok((Disposition::Admitted, None, None));
             }
             return Ok((Disposition::Admitted, None, None));
         }
@@ -1833,6 +1904,7 @@ pub(crate) fn activate(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &At
             text: pr.text,
             wait_ms: 0,
             dismiss_safe_dialogs: false,
+            steer: false,
         });
     }
     let id = ActivationId(cs::new_id());

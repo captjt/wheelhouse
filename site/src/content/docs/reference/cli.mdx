@@ -7,8 +7,13 @@ import { Aside } from "@astrojs/starlight/components";
 import Experimental from "../../../components/Experimental.astro";
 
 `wh` is Wheelhouse's command line. You use it from any terminal; your agents
-use it from their panes. Every command talks to the hub on this Mac over its
-socket, so the hub must be running (`wh up` runs it at login).
+use it from their panes. On a single Mac, every command talks to the hub on
+this Mac over its Unix socket (`wh up` runs it at login). In a fleet, `wh` is
+remote-first: it targets the Studio control plane directly when `WH_CONTROL`
+is set, when this Mac runs the thin worker daemon (`wh worker serve`), or when
+`execution.control` is set (authenticating with `WH_OWNER_TOKEN`,
+`WH_OWNER_TOKEN_FILE`, or `~/.config/wheelhouse/owner.token`). Pass `--local`
+(or set `WH_LOCAL=1`) to force talking to this Mac's local socket.
 
 `wh --help` lists the commands, and `wh <command> --help` shows one's flags.
 With [tab completion](#setup) on, Tab fills in commands, flags, the dockets in
@@ -47,7 +52,7 @@ A docket is written `D-12`, or `ACME-12` when it's shared with a team.
 | `wh attach FILE\|URL [--title T] [--docket D-4]` | Keep a file (pinned by its hash) or an `https://` link with a docket. From an agent's pane, its own docket. The title defaults to the file's name |
 | `wh attach SHOT.png --against N` | Keep a screenshot to compare with image #N on the docket: side by side, as a swipe, or as an onion skin. See [Images](/features/images/) |
 | `wh images [D-4] [--json]` | A docket's images (what you shared, the intent's, and screenshots kept against them), each written out as a file, with who shared it, its caption and its pins |
-| `wh check D-4 [--wait]` | Run its witnessed checks now, in its worktree. `--wait` waits for the results and exits non-zero on a required failure |
+| `wh check D-4 [--wait]` | Run its witnessed checks now, in its worktree (or dispatch them to a remote Build lineage's worker over `interactive.v1` + `checks.v1`, recording a `check-report` marked `said`). `--wait` waits for the results and exits non-zero on a required failure |
 | `wh hold D-4 ["why"]` | Hold it: its protocol takes no steps until you resume it. The reason goes on the record |
 | `wh hold D-4 --off` | Resume it |
 
@@ -100,7 +105,7 @@ from a shell, where the messages are yours.
 | `wh wait [--thread N] [--timeout SECS] [--json]` | Wait for a message to this pane, or a reply in thread N. The timeout defaults to 300 seconds |
 | `wh share PORT [--title T] [--ask Q] [--option O]…` | Show you an app this pane serves, on your tailnet, with a question and answers as buttons |
 | `wh share --stop [PORT]` | Take it down, or all of this pane's |
-| `wh join D-4 [--role R]` | Put this pane's agent on a docket, beside the agents there. It leaves the docket it was on |
+| `wh join D-4 [--role R]` | Put this pane's agent on a docket, beside the agents there. It leaves the docket it was on. In a hand-opened Rex pane on an enrolled Fleet v2 worker, `wh join S-12` adopts the pane onto an existing Studio docket |
 | `wh leave [--reason R]` | Take this pane off its docket. The others keep it; this pane gets a docket of its own |
 
 **Addresses for `wh send --to`:**
@@ -223,7 +228,7 @@ by its docket, `S-12/r1`, and an attempt `S-12/r1.2`. Each command takes
 | --- | --- |
 | `wh run start [-C DIR] [--docket D] "prompt"` | Start an agent as a run, and print `S-12/r1 queued (request …)`. `--codex`, `--agy`, `--pi` and `--title` as for `wh start`. `--wait` follows it until its agent runs |
 | `wh run start … --on mbp`, `--auto`, `--pool NAME` | Where it runs: that worker, wherever it fits, or one of a pool's workers (or, for a provider's pool such as `yard:rex-claude`, one of its sandboxes). Without them, a folder runs on this Mac and a Git workspace wherever it fits |
-| `wh run start … --repo OWNER/NAME --head SHA [--base SHA]` | A fresh Git checkout of that commit, in place of a folder |
+| `wh run start … --repo OWNER/NAME --head SHA [--base SHA]` | A fresh Git checkout of that commit, in place of a folder. In the CLI, `--head` requires a full 40-char SHA; the web app, Wheelhouse.app, phone, and `POST /api/v1/runs` resolve branch or ref names (or the default branch) server-side |
 | `wh run start … --requires X`, `--priority interactive\|normal\|background` | A label or tool the worker must have (repeat it), and how soon it goes |
 | `wh run start … --preview` | Where it would start, or why it would wait. Starts nothing |
 | `wh run start … --request-id ID` | The same ID again answers the same run, never a second one |
@@ -248,6 +253,7 @@ On the Studio:
 | `wh workers show W` | One worker, with its live attempts |
 | `wh workers invite NAME [--projects …] [--roles …] [--slots N] [--pool P] [--label L] [--ttl 15m]` | A one-use code for a Mac to enroll as NAME, shown once. `--rotate` makes one for a new key on a worker enrolled already. `--provider` makes one for a sandbox provider, with its pools as `NAME:<template>` |
 | `wh workers grant W [--projects …] [--roles …] [--slots N] [--pools …] [--labels …]` | Change what a worker takes. Each option given replaces its own |
+| `wh workers config W [--slots N] [--min-disk MB] [--register-deadline SECS] [--rex auto\|api\|cli] [--keep-awake BOOL] [--on-battery BOOL] [--report-unmanaged BOOL] [--checkout REPO=PATH] [--unset-checkout REPO] [--allowed-folder DIR] [--path-dir DIR] [--clear KEY]` | Inspect or live-update a worker's managed config over `config.v1`. With no edit flags, prints desired, local, locked, and effective settings |
 | `wh workers drain W`, `wh workers undrain W` | Send it no new runs, or send them again. What it runs goes on |
 | `wh workers revoke W --reason "…"` | It takes nothing more, and its key stops working. Its live runs go uncertain |
 | `wh pools ls`, `wh pools show NAME` | The pools, and who's in each |
@@ -262,10 +268,22 @@ On the Mac that's a worker:
 
 | Command | What it does |
 | --- | --- |
+| `wh worker serve` | Run the thin worker-only daemon (no local `wheelhouse.db`, no `:7500` web UI, writes `worker.pid`, serves local Rex wrappers and `/agent/v1/*` on the Unix socket) |
 | `wh worker enroll --server URL` | Enroll with the Studio. It asks for the code, which never goes on the command line (`--code -` reads it from stdin) |
 | `wh worker status` | Its link to the Studio, its Rex backend and why, and what it runs |
 | `wh worker rotate` | A new key, with a code from `wh workers invite NAME --rotate` |
 | `wh worker leave [--new-key]` | Forget the Studio. Refused while its runs haven't ended here. `--new-key` for a Mac copied from another |
+
+### Owner tokens
+
+For remote CLI and API access to a control plane over Tailscale or
+`hub.allowed_hosts`:
+
+| Command | What it does |
+| --- | --- |
+| `wh auth token create [--label NAME] [--save] [--json]` | Mint a `whown1_` owner bearer token (shown once; stored only as a SHA-256 hash). `--save` writes `~/.config/wheelhouse/owner.token` (mode `0600`) |
+| `wh auth token ls [--json]` | List active and revoked owner tokens (metadata only) |
+| `wh auth token revoke ID [--json]` | Revoke an owner token immediately by ID or hex prefix |
 
 See [Add a Mac as a worker](/fleet/workers/).
 
@@ -350,7 +368,7 @@ changed elsewhere) or general error; `2` when the hub refuses the value
 
 | Command | What it does |
 | --- | --- |
-| `wh hooks [status\|install\|remove]` | Claude Code's and Antigravity's hooks, and Pi's extension |
+| `wh hooks [status\|install\|remove]` | Claude Code's, Codex's, and Antigravity's hooks, and Pi's extension |
 | `wh skill [show\|install\|remove]` | The `wheelhouse` skill for agents |
 | `wh setup-linear` | Store a read-only Linear API key in the Keychain |
 | `wh completions zsh\|bash` | Tab completion. Add `eval "$(wh completions zsh)"` to `~/.zshrc`, or `eval "$(wh completions bash)"` to `~/.bashrc` |

@@ -20,10 +20,12 @@ be one of your tabs (**More → Customize phone**), or find it under **More**.
 ## Reading it
 
 - **Nodes** are agents: Claude Code, Codex, Antigravity and Pi, each in its
-  own color. **You** sit at the top, and Wheelhouse appears when it messages
-  an agent itself (a Build's or a gate's note, say). A ring shows each
-  agent's state: green and turning while it works, orange when it's blocked,
-  red on an error, dashed once its pane is closed.
+  own color, across local panes and remote Fleet v2 workers
+  (`binding:<id>`, labelled `on <worker>`). **You** sit at the top, and
+  Wheelhouse appears when it messages an agent itself (a Build's or a
+  gate's note, say). A ring shows each agent's state: green and turning
+  while it works, orange when it's blocked, red on an error, dashed once
+  its pane is closed.
 - **A count on a node** is how many messages are waiting for it. Waiting is
   normal while an agent is mid-turn. A count that keeps growing points at
   an agent that's stuck, or a pane that's gone.
@@ -35,9 +37,11 @@ be one of your tabs (**More → Customize phone**), or find it under **More**.
   see only what it sent and received, and click it again to see everything.
 
 **Your prompts** adds what you typed or queued to each agent (from a docket's
-composer, your phone, or `wh send`). **Quiet agents** shows live agents that
-sent nothing in the window. **Replay** plays the window again, squeezed into
-a minute or two, so you can see an hour of coordination at a glance.
+composer, your phone, `wh send`, or remote Fleet v2 deliveries in
+`exec_deliveries`). **Quiet agents** shows live local and remote worker
+agents that sent nothing in the window. **Replay** plays the window again,
+squeezed into a minute or two, so you can see an hour of coordination at a
+glance.
 
 The numbers along the top cover the window: messages, how many are still in
 flight, the median time from sending to delivery, and how many agents are

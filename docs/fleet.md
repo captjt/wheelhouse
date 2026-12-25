@@ -42,7 +42,8 @@ in as you. A fleet runs agents in Rex only.
 | --- | --- |
 | The Studio's hub, the control plane | The dockets and their records. Every run and attempt, in the store's `exec_*` tables. Placement. The change feed the apps read. The effect ledger and the publisher, with the Studio's own `gh` login. Review and Build's intake. Build's checkpoints. Its control key (`exec-control`, in the hub's keyring), which signs every answer to a worker |
 | Every hub's embedded worker | Part of `wh serve`. It starts that hub's runs in its Mac's Rex. Its label is the hub's node id (`studio`), or `this-mac` |
-| An enrolled Mac's hub | Its own dockets and its own control plane, as before. Its worker is linked to the Studio too, with its own journal (`<WH_STATE>/worker/journal.db`) and key (`<WH_STATE>/worker/worker.seed`, never on the fleet log) |
+| A thin worker (`wh worker serve`) | A lightweight worker-only daemon with no local `wheelhouse.db`, no local control plane, and no `:7500` Web UI. It runs the local Rex mirror, `worker/journal.db`, `worker.pid`, remote control-plane links, interactive RPCs, live `config.v1` hot reload, and `/worker/local/v1/*`, `/agent/v1/*`, and `/api/hook` on the Unix socket |
+| An enrolled Mac's full hub | Its own dockets and its own control plane, as before. Its worker is linked to the Studio too, with its own journal (`<WH_STATE>/worker/journal.db`) and key (`<WH_STATE>/worker/worker.seed`, never on the fleet log) |
 | Each Mac's Rex | The panes. One worker drives each Rex, so the Studio doesn't follow an enrolled Mac's Rex as a Rex host, and refuses a `--host rex:` start on it |
 
 Every hub is a control plane for its own Mac: a fleet of one. Every agent
@@ -96,8 +97,8 @@ wh worker enroll --server https://studio.<tailnet>.ts.net:7500             # on 
   `--label`, which become the worker's grant.
 - **The code never goes on a command line.** `wh worker enroll` asks for
   it at a prompt that doesn't echo it; `--code -` reads it from stdin.
-  Logs never hold it: Wheelhouse redacts `whinv1_`, `whrun1_` and `whsbx1.`
-  tokens.
+  Logs never hold it: Wheelhouse redacts `whinv1_`, `whrun1_`, `whown1_` and
+  `whsbx1.` tokens.
 - **Enrolling** makes the worker's key, then sends the code, the public key,
   the label and what the Mac can do (`POST /worker/v1/enroll`). The Studio
   marks the code used, adds the worker (`exec_workers`, enrollment 1, the
@@ -132,6 +133,84 @@ what its runs are for (`--projects`, `--roles`) beyond its members'
 grants. `wh pools rm` is refused while a worker, an unused invite or a live
 run names the pool. A pool removed and made again under its name is a new
 pool.
+
+### Centralized worker configuration (`config.v1`)
+
+Each worker resolves its live settings in strict precedence: system
+defaults, then its local `~/.config/wheelhouse/worker.json` (or
+`WH_WORKER_CONFIG`, falling back to `settings.json`), then control-plane
+overrides pushed over `/worker/v1/exchange`, clamped by local guardrails.
+Changes apply live without restarting the worker.
+
+- **Control plane (`wh workers config`, Web & Mac Settings → Workers):**
+  `wh workers config mbp` prints desired, local, locked, and effective
+  values. Flags (`--slots`, `--min-disk`, `--register-deadline`, `--rex`,
+  `--keep-awake`, `--on-battery`, `--report-unmanaged`, `--checkout
+  OWNER/NAME=/path`, `--unset-checkout`, `--allowed-folder`, `--path-dir`,
+  `--clear KEY`) update the worker live through `PATCH
+  /api/v1/workers/{worker}/config` (optimistic locking on `revision`).
+- **Local guardrails (`worker.json`):** A Mac can lock specific keys
+  (`locked_keys`), enforce a hard slot ceiling (`slots_ceiling`, clamping
+  even unlimited `0`), restrict folder workspaces to specific roots
+  (`allowed_folders`), and declare its own repo `checkouts` decoupled from
+  Review/Build config.
+- **Capability probing:** Workers probe real installed agent CLIs (`claude`,
+  `codex`, `agy`, `pi`), their real Wheelhouse hook status (including
+  Codex `~/.codex/hooks.json`), and developer tools (`git`, `rust`, `node`,
+  `python`, `xcode`, `docker`, `gh`, `go`, `swift`) off-lock and report
+  them on `Register` and live `ExchangeRequest.capabilities`.
+
+### Remote-first CLI and owner bearer tokens
+
+When `WH_CONTROL` is set, when the local Unix socket is a thin worker
+daemon (`wh worker serve`, answering `GET /api/v1/worker/mode` with
+`mode: "worker"`), or when no local hub socket is running and
+`execution.control` points at a remote control plane, `wh` sends API
+requests directly to that control plane over HTTP/HTTPS (requesting and
+decoding `gzip` answers automatically). Pass `--local` or set `WH_LOCAL=1`
+to force the local Unix socket; local-only paths (`/worker/local/v1/*`,
+`/agent/v1/*`, `/api/hook`, `/api/v1/worker/*`, `/api/hub/stop`) always
+stay on the local socket.
+
+Remote CLI and non-Tailscale reverse-proxy deployments authenticate with
+cryptographic `whown1_` owner tokens:
+
+```sh
+wh auth token create --label laptop --save   # mints token and writes ~/.config/wheelhouse/owner.token (0600)
+wh auth token ls                             # lists token metadata (never prints raw tokens)
+wh auth token revoke <id-or-prefix>          # revokes immediately
+```
+
+`wh` reads `WH_OWNER_TOKEN` first, then `WH_OWNER_TOKEN_FILE` (default
+`~/.config/wheelhouse/owner.token`). Two Hub settings harden remote access:
+
+- `hub.require_owner_token` (`WH_REQUIRE_OWNER_TOKEN`): requires a valid
+  `Authorization: Bearer whown1_...` token on every `/api/*` and
+  non-GET/HEAD request on the tailnet listener (spoofable browser headers
+  never bypass it; `tailscale-user-login` remains only for static UI
+  GET/HEAD assets).
+- `hub.allowed_hosts` (`WH_ALLOWED_HOSTS`): accepts extra hostnames or
+  `*.domain` patterns alongside loopback and `*.ts.net` on the HTTP and
+  tailnet Host guard. Non-tailnet requests matching a non-loopback allowed
+  host must carry a verified `whown1_` owner token for all `/api/*` calls
+  (reads and writes alike).
+
+On the tailnet listener, eligible API JSON and web assets are compressed
+with gzip; `/api/events` (SSE) and signed `/fleet/v1/*`, `/worker/v1/*`,
+and `/agent/v1/*` routes bypass compression and ETags.
+
+### Unmanaged MacBook Rex panes (`unmanaged.v1`)
+
+Thin workers (`wh worker serve`) report hand-opened local Rex agent panes
+in `RuntimeInventory.unmanaged_panes` by default (`report_unmanaged: true`;
+full dual-brain hubs default `false` so their local hub avoids duplicate
+dockets, overridable via `worker.json` or `wh workers config`). When a
+reported pane is active or waiting on a prompt, the Studio opens one
+docket, pushes `Command::AdoptPane` (never restarting the pane), projects
+its live status and prompts into the Inbox, notifications, and phone push,
+and records its hooks through `/api/hook`. Running `wh join S-12` inside a
+hand-opened Rex pane on an enrolled worker moves that pane onto `S-12` via
+`POST /api/v1/workers/{worker}/adopt` (owner-gated).
 
 ### Drain, revoke, rotate, leave
 
@@ -320,13 +399,33 @@ A run's agent uses `wh` as any agent does. On a worker, its `wh` reaches
 the worker's own socket, which checks that the caller descends from that
 run's agent and forwards to the Studio, signed by the worker, with a token
 for that run alone (`whrun1_…`, in a 0600 file; the Studio keeps its hash
-in `exec_tokens`). The token reaches only its own docket and you, recalls
-and remembers for the run's repo, reports a `wh check` as said, and can't
-approve, change Settings, move a pen, or start or cancel a run. It's
-renewed while the run lives, for 12 hours at a time, and dies with the
-attempt or the worker's revocation. On a worker the agent runs as your own
-user, so these checks keep an agent to the `wh` it was given; they can't
-contain a hostile one.
+in `exec_tokens`). The token supports full `/agent/v1/*` CLI parity for its
+own docket and repo (`brief`, `show`, `intent`, `set`, `whoami`, `note`,
+`attach`, `images`, `share`, `send`, `reply`, `inbox`, `read`, `wait`,
+`recall`, `remember`, `forget`, and `check` reported as said). On
+`SessionStart` and `UserPromptSubmit`, Claude Code and Codex hooks
+synchronously fetch centralized Studio memory via `POST
+/agent/v1/memory/context`. The token can't approve, change Settings, move a
+pen, or start or cancel a run. It's renewed while the run lives, for 12
+hours at a time, and dies with the attempt or the worker's revocation. On a
+worker the agent runs as your own user, so these checks keep an agent to
+the `wh` it was given; they can't contain a hostile one.
+
+#### Remote telemetry (`telemetry.v1`) and subagents (`subagents.v1`)
+
+- **Usage telemetry (`telemetry.v1`):** Workers scan each managed remote
+  attempt's transcripts (including subagents) periodically, on `Stop`, and
+  before attempt end, sending compact per-minute `EventBody::UsageReported`
+  rows over `Lane::Telemetry`. The Studio stores them in `usage` with
+  `worker` attribution so **Recap** (and Calls Listener usage) reflects
+  remote Macs and ephemeral sandboxes without scanning local disk for
+  remote claims.
+- **Subagents (`subagents.v1`):** Workers stream live remote subagent
+  snapshots on `Inventory.subagents` and emit durable `EventBody::Subagents`
+  summaries on `Stop` and attempt end (chunked under 48 KiB, marked `said`
+  with `reported_by`). The Studio merges live and persisted remote
+  subagents seamlessly into each docket's **Subagents** view even after a
+  worker sleeps or disconnects.
 
 ### Placement
 
@@ -622,14 +721,15 @@ Logs never hold one: `whsbx1.` tokens are redacted.
 
 ### Answering from anywhere
 
-The Studio's app (on the Studio, the laptop, or your phone through its
-published address) shows every run's prompts, in the Inbox and Attention,
-marked with the worker. A worker reads what each of its panes waits on, and
-sends it with its inventory; the Studio keeps it in memory
-(`control::live`) and shows a prompt only when it's one Wheelhouse can
-answer: one permission prompt from Claude Code or Antigravity, with nothing
-hidden in its text. A question in Claude Code's own picker, and Codex's or
-Pi's prompts, show as "is waiting: answer it in its pane".
+Both Wheelhouse.app (in local or remote control-plane mode) and the web app
+(on any Mac or your phone) show every run's prompts, in the Inbox,
+Menu bar, Notifications, Web Push, and Attention, marked with the worker. A
+worker reads what each of its panes waits on, and sends it with its
+inventory; the Studio keeps it in memory (`control::live`) and shows an
+in-place prompt for Claude Code and Antigravity permission prompts (with
+nothing hidden in the text) as well as Claude Code's interactive question
+picker. Codex and Pi interactive prompts show as "is waiting: answer it in
+its pane".
 
 **Approve and Deny** go to the binding (`POST
 /api/v1/bindings/{binding}/answer`), naming the binding's generation, a
@@ -642,28 +742,63 @@ changed: look again"), `unavailable` (the worker is away: nothing is kept
 for later), or `uncertain` ("It may have gone in": look before you answer
 again).
 
+**Interactive worker RPCs (`interactive.v1`):** Ephemeral RPCs ride the
+worker exchange off-lock without writing to the control-plane outbox,
+powering full remote interaction across both apps:
+
+- **Claude Code question picker (`ReadPicker` / `Pick`):**
+  `GET /api/v1/bindings/{binding}/picker` and `POST
+  /api/v1/bindings/{binding}/pick` (owner-gated) read and answer Claude
+  Code multi-option pickers remotely, including custom text answers.
+- **Live screen capture (`CaptureScreen`):**
+  `GET /api/dockets/{id}/screen` and `GET /api/v1/bindings/{binding}/screen`
+  read the remote pane's live terminal output.
+- **Focus on worker (`FocusPane`):**
+  `POST /api/v1/bindings/{binding}/focus` (owner-gated) focuses the pane on
+  the worker Mac.
+- **Remote folder browse (`BrowseFolders`):**
+  `GET /api/v1/workers/{worker}/browse` (owner-gated, Owner-class workers
+  only) browses directories on an enrolled worker when starting a Folder
+  run from Web or Wheelhouse.app.
+- **Live remote git diff (`GitDiff`):** `GET /api/dockets/{id}/diff` fetches
+  live committed and uncommitted changes directly from the remote worker's
+  worktree (bounded to 512 KiB per reply).
+
 **Claude Code's trust dialog** ("Do you trust the contents of this
 project?" on a new folder) is answered the same way. Its keys come from
 the screen: Approve moves to "Yes, I trust this folder" and presses Enter,
 and Deny presses Escape. A dialog with options Wheelhouse doesn't know
 isn't answered from the app.
 
-**Messages to an agent** go as a delivery to its binding, typed in once
-when the agent is ready for input (an initial prompt waits up to 90 s). One
-whose fate is uncertain blocks more typing into that pane until you look at
-the pane and resolve it, in the docket's Chat. An image attached to a note
-or message reaches the agent through `wh images`, on whichever Mac it runs.
+**Messages and mid-turn steering (`steer`):** Messages to an agent go as a
+delivery to its binding, typed in once when the agent is ready for input
+(an initial prompt waits up to 90 s). **Send now** (`⌘⇧↩`) sends a durable
+`steer` delivery (`mode: "steer"`) while Claude Code, Codex, or Antigravity
+is mid-turn, guarded by the same delivery fencing. One whose fate is
+uncertain blocks more typing into that pane until you look at the pane and
+resolve it, in the docket's Chat. An image attached to a note or message
+reaches the agent through `wh images`, on whichever Mac it runs.
 
 ### Effects and the publisher
 
 Only the Studio writes to GitHub, and only through its publisher: pushes,
 PRs, reviews, review comment replies, issue comments, and reviewer requests.
-It uses the Studio's own `gh` login, at a fixed path, from a bare clone of
-its own per repo (`<WH_STATE>/publisher/<owner>/<name>.git`), never a
-worker's workspace or a checkout an agent can reach. Every launch takes the
-GitHub tokens and the SSH agent out of the agent's environment, and a
-worker's own `gh` is never used for fleet work. Nothing in Wheelhouse
-merges.
+It uses the Studio's own `gh` login, at a fixed path (probing standard
+macOS/Linux locations or honoring absolute `WH_PUBLISHER_GIT` and
+`WH_PUBLISHER_GH` overrides, and `WH_GIT_HOST` for GitHub Enterprise Server),
+from a bare clone of its own per repo
+(`<WH_STATE>/publisher/<owner>/<name>.git`), never a worker's workspace or
+a checkout an agent can reach. Every launch takes the GitHub tokens and the
+SSH agent out of the agent's environment, and a worker's own `gh` is never
+used for fleet work. Nothing in Wheelhouse merges. Review, Build, bundles, checkpoints, lineages, and checks fall back cleanly
+to isolated headless bare mirrors under `<WH_STATE>/mirrors/<owner>/<name>.git`
+when a control plane has no local working checkout, keeping the publisher's
+own `<WH_STATE>/publisher/<owner>/<name>.git` clones completely isolated.
+
+Effect payloads can be previewed before authorizing (`GET
+/api/v1/effects/{effect}/payload`), and admitted run result files can be
+downloaded directly (`GET /api/v1/runs/{run}/results/{digest}`) from both
+apps.
 
 Each write is an **effect**, in the ledger (`exec_effects`) before it's
 sent:
@@ -792,8 +927,12 @@ descends from one of that Mac's agent panes, on:
 
 - answering prompts, by docket or by binding;
 - Settings writes;
-- the owner gate: effects, lineages, pools, worker invites and commands,
-  typing into a run's pane, and resolving a delivery;
+- the owner gate: effects, lineages, pools, worker invites, commands,
+  live config, browse, and adoption (`/api/v1/workers/{worker}/{commands,config,browse,adopt}`),
+  provider commands (`/api/v1/providers/{provider}/commands`), owner bearer
+  tokens (`/api/v1/auth/tokens*`), picking/focusing a remote binding
+  (`/api/v1/bindings/{binding}/{pick,focus}`), typing into a run's pane,
+  and resolving a delivery;
 - hub setup and admin: stopping the hub, Setup, push subscriptions, Teams,
   fleet membership (`/api/fleet/{init,join,add,leave,revoke}`) and worker
   enrollment (`/api/v1/worker/{enroll,leave,rotate}`): "An agent can't
@@ -817,10 +956,11 @@ A worker drives its Rex one of two ways, set by `execution.rex` on each Mac:
 | `api` | The API only. A failure to connect is the worker's fault, shown by `wh worker status` and `wh doctor` |
 | `cli` | The `rex` command, always |
 
-The choice is made at the hub's start and at each Rex restart, and takes
-effect when the hub starts again. It also moves the hub's own follower of
-its local Rex to the API. `wh worker status` and `wh workers ls` show which
-is in use, and why. Rex hosts reached with `rex -S` stay on the command.
+The choice is made at boot, at each Rex restart, and whenever
+`execution.rex` or a worker's live `config.v1` setting changes (no restart
+required). It also moves the hub's own follower of its local Rex to the
+API. `wh worker status` and `wh workers ls` show which is in use, and why.
+Rex hosts reached with `rex -S` stay on the command.
 
 ### Storage
 
@@ -914,6 +1054,10 @@ with its fix:
 | invites | Unused invites past their time |
 | effects | An effect unknown for over 10 minutes |
 | lineages | A lineage parked, or moving for 10 minutes without restoring |
+| providers | A provider unreachable, quarantined, or failing offers |
+| worker_config | A worker whose managed `config.v1` revision has not applied, or whose probed agent CLI is missing Wheelhouse hooks |
+| auth | `hub.require_owner_token` enabled with zero active `whown1_` owner tokens (or count of active tokens) |
+| control_repos | A configured Review/Build repo that has neither a local checkout nor a bare mirror on the control plane yet |
 
 The bad ones that need you show in the Inbox's Attention too.
 
@@ -921,36 +1065,31 @@ The bad ones that need you show in the Inbox's Attention too.
 
 - **One control plane, no stand-in.** Nothing moves the control plane to
   another Mac.
-- **The web start sheet offers workers only for a Git workspace.** A folder
-  run from the web app or the phone runs on the Studio. From a shell, `wh
-  run start --on mbp -C DIR` puts one on another Mac. Wheelhouse.app starts
-  agents on its own Mac or a Rex host, as before.
-- **Wheelhouse.app shows a worker's agent, and messages it between its
-  turns.** Its permission prompts, and a message that may have gone in, are
-  settled in the web app, on the phone or in its pane.
-- **`--on studio` from an enrolled laptop fails**: the laptop looks the
-  name up on its own hub ("There's no worker studio."). Leave `--on` out to
-  run on the laptop, use `--auto`, or start the run on the Studio.
+- **CLI `--head` vs app branch picker.** In the web app, phone,
+  Wheelhouse.app, and `POST /api/v1/runs`, Git runs resolve branch/ref names
+  or the repo's default branch automatically via
+  `/api/v1/placement/{repos,refs}` (no 40-char SHA needed). On the command
+  line, `wh run start --repo OWNER/NAME` still takes `--head <40-char SHA>`.
 - **An agent's entries on a worker are labeled after the control plane**:
   an agent running on `mbp` signs as `claude-code@studio`. Which worker ran
   it is in the run and its `claim`.
 - **Antigravity hasn't run on the API backend on real hardware.** Claude
   Code has, on both Macs.
-- **Answers in the pane.** Claude Code's own picker questions, and Codex's
-  and Pi's prompts, are answered in the agent's pane, on its Mac.
+- **Codex and Pi prompts stay in-pane.** Claude Code permission prompts,
+  trust dialogs, and question pickers, plus Antigravity permission prompts,
+  can be answered remotely from either app; Codex and Pi interactive prompts
+  stay in their pane.
 - **Rex only.** Herdr agents don't run on workers.
 - **Shared dockets have no runs.** A Teams workspace's dockets keep their
   own path.
 - **Agents run as you.** A host worker's agents can read the worker's key,
   every run's token file and the hub's socket. Only a separate user or a
   sandbox could contain a hostile agent.
-- **No real provider yet.** The control plane takes providers and their
-  sandboxes, tested against stand-ins only. What runs inside a sandbox, how
-  it gets its credential, and real Kubernetes workers are follow-on work
+- **No real provider yet.** The control plane, Web/Mac Providers UI, and
+  `wh doctor` support providers and their sandboxes, tested against
+  stand-ins only. What runs inside a sandbox, how it gets its credential,
+  and real Kubernetes workers are follow-on work
   ([Stand-ins, and what isn't built](#stand-ins-and-what-isnt-built)).
-- **Providers are command-line only.** `wh providers` and its routes
-  manage them; the apps show their pools, read only, and their sandboxes
-  as workers. `wh doctor` has no line for them yet.
 
 ## Who a hub is
 
@@ -2349,6 +2488,8 @@ table a hub's store has is one of three:
 | `exec_runs` | Node-local | Runs and their state: the record keeps their milestones |
 | `exec_requests` | Node-local | Each request ID's run and first response, for replay |
 | `exec_owner_commands` | Node-local | Each owner command ID's result, for replay |
+| `exec_owner_tokens` | Node-local | Cryptographic owner client token SHA-256 hashes |
+| `exec_adopted_panes` | Node-local | Hand-opened remote Rex panes adopted onto dockets |
 | `exec_attempts` | Node-local | Each run's attempts, placement and phase |
 | `exec_bindings` | Node-local | Each attempt's runtime target and generation |
 | `exec_activations` | Node-local | One-time activations issued, and their fate |

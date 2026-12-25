@@ -48,10 +48,19 @@ says it's waiting for a worker: `wh run why` says why.
   the round. Reviewers can be on different Macs.
 - **A fresh checker.** The checker is a new run, in a clean checkout, given
   the drafts the reviewers handed back.
+- **Headless control plane.** A working `checkout` path on the Studio is
+  optional: Review, Build, bundles, checkpoints, lineages, and checks fall
+  back cleanly to isolated bare mirrors under
+  `<state_dir>/mirrors/<owner>/<name>.git` (separate from the publisher's own
+  bare clones under `<state_dir>/publisher/<owner>/<name>.git`). Custom Git
+  hosts and binary paths honor `WH_GIT_HOST`, `WH_PUBLISHER_GIT`, and
+  `WH_PUBLISHER_GH`.
 - **What a role hands back** (a draft, a plan, a verdict) goes to the Studio
   when its marker says it's ready, read twice to be sure it isn't half
-  written. A reviewer that ends without its draft says so: "codex ended
-  without a draft: retry it, or check with the drafts there are".
+  written. Admitted result files can be downloaded directly from the
+  docket's **Runs** panel in both apps. A reviewer that ends without its
+  draft says so: "codex ended without a draft: retry it, or check with the
+  drafts there are".
 
 ## Only the Studio writes to GitHub
 
@@ -73,9 +82,9 @@ once. One still unknown after 10 minutes is in Attention ("D-40's PR may
 have opened: GitHub didn't answer. Look, then resolve it."), with **Look**,
 **Look again** and **Resolve**.
 
-**Effects**, in the sidebar of both apps, lists every write: **Needs
-attention**, **Pending** and **Settled**, with each one's lookups and what
-you can do now.
+**Effects**, in the sidebar of both apps (`G` then `E`), lists every write:
+**Needs attention**, **Pending**, and **Settled**, with each one's lookups,
+a live **Payload preview** before you authorize, and what you can do now.
 
 <Shot name="fleet-effects" alt="Effects on the Mac Studio, 3 needing attention, with one open: Push branch, proposed, from the Build on S-9 in acme/api. It says Waiting for your approval: ready to push the branch wh/s-9-paginate-the-orders-export to acme/api, and nothing goes to GitHub until you authorize it. Below, its target, its op key, 0 of 3 sends, the payload digest and the run S-9/r2, with Authorize and Deny. Behind it the list: Request reviewers, Open pull request and Push branch, each proposed" />
 
@@ -122,10 +131,14 @@ preview lists it.
 ### Checks on a worker
 
 A repo's [witnessed checks](/features/verify/) run where the Build's
-checkout is. On another Mac, they're **reported**: said, not witnessed, and
-they open no gate. The Studio then runs them again itself, at the same
-commit, in its own walled runner, and those count. A check that passed on
-the laptop and failed on the Studio shows both.
+checkout is. Clicking **Run checks** or running `wh check S-12` on a remote
+Build lineage fetches the worktree's live HEAD via `interactive.v1` and
+dispatches `Command::RunChecks` to the worker. On another Mac, those results
+are recorded as **reported** (`observed` `what: "check-report"`, marked
+**said**) in **Verify**, and they open no gate. The Studio then runs them
+again itself, at the same commit, in its own walled runner, and those
+witnessed `check` entries count. A check that passed on the laptop and
+failed on the Studio shows both without overwriting the witnessed result.
 
 ## Older work and Herdr
 

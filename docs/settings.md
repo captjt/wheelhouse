@@ -203,11 +203,11 @@ its trust boundary (docs/security.md).
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
 | `runtime` | `rex` \| `herdr` | `"rex"` | `WH_RUNTIME` | Where wh start, Build and Review open new panes: Rex by default, or Herdr when Rex isn't installed. Agents already running stay where they are. |
-| `execution.register_deadline` | seconds (10..600) | `60` | none | How long a run's new pane has for its wrapper to start and register with this Mac's worker, in seconds. Past it, the worker closes the pane and that try of the run ends not started. (restart required) |
+| `execution.register_deadline` | seconds (10..600) | `60` | none | How long a run's new pane has for its wrapper to start and register with this Mac's worker, in seconds. Past it, the worker closes the pane and that try of the run ends not started. |
 | `execution.starting_stall` | seconds (60..3600) | `600` | none | How long a run's try may stay starting with no progress, in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost. It's read as at least the wrapper register deadline plus 60 s, so a wrapper still inside its deadline is never quarantined. (restart required) |
 | `execution.unknown_stall` | seconds (60..86400) | `1800` | none | How long a run's try may stay uncertain (it may be running, and nothing says so), in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost. (restart required) |
-| `execution.rex` | `cli` \| `auto` \| `api` | `"auto"` | none | How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. auto (the default) uses Rex's own API when Rex answers on it, and the rex command otherwise or when WH_REX is set. api uses the API, with no fallback. cli runs the rex command for each. (restart required) |
-| `execution.slots` | integer (0..10000) | `0` | none | How many runs this Mac's worker takes at once. 0, the default, is no limit. Set it to have Wheelhouse queue work fairly across projects. (restart required) |
+| `execution.rex` | `cli` \| `auto` \| `api` | `"auto"` | none | How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. auto (the default) uses Rex's own API when Rex answers on it, and the rex command otherwise or when WH_REX is set. api uses the API, with no fallback. cli runs the rex command for each. |
+| `execution.slots` | integer (0..10000) | `0` | none | How many runs this Mac's worker takes at once. 0, the default, is no limit. Set it to have Wheelhouse queue work fairly across projects. |
 | `execution.accounts` | list of accounts (`name`, `apps`, `workers`, `max`) | `[]` | none | Accounts whose agents are limited, such as a Claude subscription: each a name, the apps it covers, the workers (labels, or *) and how many agents at once. A run that would go over waits. |
 | `execution.interactive_reserve` | integer (0..64) | `1` | none | How many of each worker's slots other work leaves free for interactive runs. A worker with no slot limit keeps none. |
 | `execution.max_preparing` | integer (1..256) | `4` | none | How many runs a worker with a slot limit prepares at once, so a burst never takes every worker's preparation. |
@@ -369,7 +369,7 @@ its trust boundary (docs/security.md).
 | `ui.desktop.group_by` | `attention` \| `status` \| `session` \| `repo` \| `none` | `"attention"` | none | Default grouping for docket lists on Web desktop and Mac. |
 | `ui.desktop.order_by` | `updated` \| `created` \| `priority` \| `title` | `"updated"` | none | Default ordering within docket groups on Web desktop and Mac. |
 | `ui.desktop.row_fields` | list of text | `["id","status","session","agent","turns","age","note"]` | none | Visible fields in desktop docket rows (id, status, session, agent, turns, age, repo, path, note). |
-| `ui.desktop.sidebar_order` | list of text | `["inbox","reviews","builds","active","all","done","agents","team","memory","recap"]` | none | Order of primary navigation items in the desktop sidebar. |
+| `ui.desktop.sidebar_order` | list of text | `["inbox","reviews","builds","active","all","done","agents","traffic","effects","team","memory","recap"]` | none | Order of primary navigation items in the desktop sidebar. |
 | `ui.desktop.sidebar_hidden` | list of text | `[]` | none | Primary navigation item IDs hidden from the desktop sidebar. |
 | `ui.desktop.pinned_views` | list of text | `["waiting-on-me","building","reviewing","stalled","by-repo"]` | none | Saved view IDs pinned in the desktop sidebar. |
 | `ui.desktop.pinned_sessions` | list of text | `[]` | none | Session names pinned to the top of Sessions in the sidebar. |
@@ -383,7 +383,7 @@ its trust boundary (docs/security.md).
 | `ui.phone.group_by` | `attention` \| `status` \| `session` \| `repo` \| `none` | `"attention"` | none | Default grouping for docket lists on phone. |
 | `ui.phone.order_by` | `updated` \| `created` \| `priority` \| `title` | `"updated"` | none | Default ordering within docket groups on phone. |
 | `ui.phone.row_fields` | list of text | `["id","status","session","agent","age","note"]` | none | Visible fields in phone docket rows. |
-| `ui.phone.tabs` | list of text | `["inbox","active","reviews","builds"]` | none | 2 to 4 primary phone tabs (inbox, active, reviews, builds, agents, memory, recap); More is always last. |
+| `ui.phone.tabs` | list of text | `["inbox","active","reviews","builds"]` | none | 2 to 4 primary phone tabs (inbox, active, reviews, builds, agents, traffic, effects, memory, recap); More is always last. |
 | `ui.views` | list of saved views | `[]` | none | Custom filtered docket views synced across desktop, Mac, and phone. |
 
 ### Hub
@@ -395,6 +395,8 @@ its trust boundary (docs/security.md).
 | `fleet.serve` | list of text | `["memory:*"]` | none | Which of this Mac's dockets its other Macs copy (read only): memory:* (the default) for every repo's memory, memory:owner/name for one repo's, owner/name or owner/* for a repo's memory, review dockets and agents' dockets (by the repo of the agent's folder on this Mac), * for every docket. wh fleet repos lists the repos with open dockets. Empty, only the fleet log goes. Everything (*) or a repo's review dockets go only once you name them: an employer may say where its code and review text live (docs/fleet.md). |
 | `fleet.answer` | list of text | `[]` | none | The other Macs (by node id, as mbp) that may answer this Mac's agents' prompts (approve, deny, a question's options), type into their panes and read their screens, on the dockets it serves them (never a memory docket). Empty (the default), its prompts are answered only on this Mac. Each answer is on the docket's record, with the Mac it came from (docs/fleet.md). |
 | `fleet.phone_origin` | text | none | none | The Mac (by node id, as studio) whose hub sends your phone the pushes of every Mac in the fleet, so the phone needs only that Mac's app. Set the same on each Mac. Each Mac sends it the pushes about the dockets it serves it; when that Mac is asleep, or for dockets it doesn't serve, a Mac pushes through its own app as before. It also pushes once when another Mac goes quiet with asks waiting. Unset (the default), each Mac pushes its own (docs/fleet.md). |
+| `hub.allowed_hosts` | list of text | `[]` | `WH_ALLOWED_HOSTS` | Extra hostnames or *.domain patterns (for example wh.example.com or *.internal.net) accepted by the HTTP and tailnet Host guard alongside loopback and *.ts.net. |
+| `hub.require_owner_token` | boolean | `false` | `WH_REQUIRE_OWNER_TOKEN` | When enabled, non-browser API and CLI requests on the tailnet listener must present a valid Authorization: Bearer whown1_... token created by wh auth token create instead of relying on tailscale-user-login alone. |
 | `hub.http` | text | `"127.0.0.1:7500"` | `WH_HTTP` | Loopback listen address for the web app and API. (read-only) (restart required) |
 | `hub.slow_lock_ms` | text | `"250"` | `WH_SLOW_LOCK_MS` | Holds of (and waits for) the hub's lock this many milliseconds or longer are logged with where they were taken. Lower it to measure a test hub. (read-only) (restart required) |
 | `hub.tailnet` | text | `"127.0.0.1:7501"` | `WH_TAILNET` | Loopback listener behind tailscale serve (or "off"). (read-only) (restart required) |
@@ -424,5 +426,11 @@ its trust boundary (docs/security.md).
 | `hub.luajit` | file path | `"luajit"` | `WH_LUAJIT` | Program path used to evaluate review.lua and build.lua. (read-only) (restart required) |
 | `hub.tailscale` | file path | `"tailscale"` | `WH_TAILSCALE` | Program path used for tailscale status and serve. (read-only) (restart required) |
 | `hub.web_dir` | folder path | none | `WH_WEB_DIR` | Directory served for the web UI instead of the embedded bundle. (read-only) (restart required) |
+| `hub.control` | text | none | `WH_CONTROL` | Control-plane URL targeted by the wh CLI (overrides execution.control unless --local or WH_LOCAL is set). (read-only) |
+| `hub.local` | boolean | `false` | `WH_LOCAL` | Forces the wh CLI to talk to the local Unix socket instead of a remote control plane (same as --local). (read-only) |
+| `hub.worker_config` | file path | `"~/.config/wheelhouse/worker.json"` | `WH_WORKER_CONFIG` | Path to this Mac's local worker.json configuration file. (read-only) |
+| `hub.git_host` | text | `"github.com"` | `WH_GIT_HOST` | Git hostname used by the outward publisher for push remotes and GitHub Enterprise Server (default github.com). (read-only) (restart required) |
+| `hub.publisher_git` | file path | none | `WH_PUBLISHER_GIT` | Explicit absolute path to the git executable used by the outward publisher (skips standard path probing). (read-only) (restart required) |
+| `hub.publisher_gh` | file path | none | `WH_PUBLISHER_GH` | Explicit absolute path to the GitHub CLI (gh) executable used by the outward publisher (skips standard path probing). (read-only) (restart required) |
 
 <!-- END GENERATED REGISTRY -->

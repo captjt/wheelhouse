@@ -9,7 +9,9 @@ import { AnswerButtons, StaleChip, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import { Prose, isPhone, useToast } from "./ui";
 import {
+  bindingScreenPath,
   blockWords,
+  canSteerRemote,
   isUnreachable,
   remoteBlockOf,
   remoteNowWords,
@@ -17,6 +19,7 @@ import {
   remotePromptAsk,
   resolveChatTarget,
   sendRemote,
+  type RemoteAgent,
 } from "./bindings";
 import { DeliveryBlock, PromptCard, useRemoteAgentsWithReload, type Block } from "./Remote";
 import { fetchV1 } from "./book";
@@ -302,6 +305,117 @@ function NowLine({ d, a, several, onTerminal }: { d: Docket; a?: DocketAgent; se
   return null;
 }
 
+/** Remote Fleet v2 agent status line with Peek (screen tail), Terminal, PromptCard, and QuestionPicker. */
+function RemoteNowLine({ d, r, onTerminal }: { d: Docket; r: RemoteAgent; onTerminal: () => void }) {
+  const unreachable = isUnreachable(r);
+  const ask = remotePromptAsk(d.id, r);
+  const working = !unreachable && r.ready && (r.liveState === "working" || r.liveState === "starting");
+  const blocked = !unreachable && (!!ask || r.liveState === "blocked");
+  const errored = !unreachable && r.liveState === "error";
+  const idle = !unreachable && r.ready && (r.liveState === "idle" || r.liveState === "done");
+  const [peek, setPeek] = useState(false);
+  const [tail, setTail] = useState("");
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!working) return;
+    const t = window.setInterval(() => tick((n) => n + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [working]);
+  useEffect(() => {
+    if (!peek || unreachable) return;
+    let alive = true;
+    let timer: number | undefined;
+    const load = () =>
+      get<{ text: string }>(bindingScreenPath(r.binding, 120))
+        .then((s) => alive && setTail(s.text.replace(/\s+$/, "").split("\n").slice(-14).join("\n")))
+        .catch(() => {})
+        .finally(() => {
+          if (alive) timer = window.setTimeout(load, 2000);
+        });
+    load();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [peek, r.binding, unreachable]);
+
+  if (blocked) {
+    const isQuestion = !ask && (r.prompt?.kind === "question" || r.liveState === "blocked");
+    return (
+      <div className="chat-now blocked chat-remote">
+        <div className="chat-now-row">
+          <LiveIcon state="blocked" size={16} />
+          <div className="chat-now-text">
+            <span>{remoteNowWords(r)}</span>
+            {ask && <PromptCard key={`${ask.binding}:${ask.generation}`} p={ask} />}
+            {isQuestion && (
+              <QuestionPicker
+                d={d}
+                binding={r.binding}
+                fallback={r.prompt?.words && <div className="chat-now-msg">{r.prompt.words}</div>}
+              />
+            )}
+          </div>
+        </div>
+        <div className="chat-now-actions">
+          <button className="btn btn-small" disabled={unreachable} onClick={onTerminal}>
+            <IconTerminal size={14} /> Terminal
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (errored) {
+    return (
+      <div className="chat-now error chat-remote">
+        <LiveIcon state="error" size={16} /> {remoteNowWords(r)}{" "}
+        <button className="link" onClick={onTerminal}>
+          Look at the terminal
+        </button>
+      </div>
+    );
+  }
+  if (working) {
+    return (
+      <div className="chat-now working chat-remote">
+        <div className="chat-now-row">
+          <span className="chat-dots" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </span>
+          <span>
+            {remoteNowWords(r)}
+            {r.stateSince ? ` · ${elapsed(r.stateSince)}` : ""}
+          </span>
+          <span className="spacer" />
+          <button className="link" onClick={() => setPeek((p) => !p)}>
+            {peek ? "Hide" : "Peek"}
+          </button>
+          <button className="link" onClick={onTerminal}>
+            Terminal
+          </button>
+        </div>
+        {peek && <pre className="chat-peek">{tail || "…"}</pre>}
+      </div>
+    );
+  }
+  return (
+    <div className="chat-now chat-remote">
+      <div className="chat-now-row">
+        {idle && <LiveIcon state="idle" size={14} />}
+        <span>{remoteNowWords(r)}</span>
+        <span className="spacer" />
+        {!unreachable && (
+          <button className="link" onClick={onTerminal}>
+            Terminal
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export const ChatView = forwardRef<
   { focus: () => void },
   {
@@ -376,22 +490,23 @@ export const ChatView = forwardRef<
   };
 
   // While it works: Enter queues it for the turn's end; Send now (⌘⇧↩)
-  // steers the running turn, for an agent that reads it at its next step.
-  const showSteer = (willQueue || waits) && state !== "blocked" && !!tl?.steer;
-  const canSteer = showSteer && canSend;
+  // steers the running turn, for an agent (local or remote) that reads it at its next step.
+  const remoteSteerable = !tl && !!ra && canSteerRemote(ra) && !block;
+  const showSteer = remoteSteerable || ((willQueue || waits) && state !== "blocked" && !!tl?.steer);
+  const canSteer = remoteSteerable || (showSteer && canSend);
   const send = (steer = false) => {
     const t = text.trim();
     if (!t || busy || !canSend || (steer ? !canSteer : waits)) return;
     setBusy(true);
     if (ra && !tl) {
       const to = `${ra.alias} on ${ra.worker}`;
-      void sendRemote(fetchV1, d.id, ra, t, pressNonce()).then((r) => {
+      void sendRemote(fetchV1, d.id, ra, t, pressNonce(), steer).then((r) => {
         setBusy(false);
         stick.current = true;
         if (r.kind === "delivered") {
           setText("");
           setRemoteSent((s) => [...s, { id: r.delivery, text: t, to, state: "delivered" }]);
-          toast(`Typed into ${to}`);
+          toast(steer ? `Steered ${to}: reads it at its next step` : `Typed into ${to}`);
           reload();
         } else if (r.kind === "refused") toast(r.words, "error");
         else {
@@ -509,44 +624,9 @@ export const ChatView = forwardRef<
             {live.map((a) => (
               <NowLine key={a.block} d={d} a={a} several={several} onTerminal={() => pane.view(d.id, a.block)} />
             ))}
-            {remote.map((r) => {
-              const unreachable = isUnreachable(r);
-              const ask = remotePromptAsk(d.id, r);
-              const working = !unreachable && r.ready && (r.liveState === "working" || r.liveState === "starting");
-              const blocked = !unreachable && (!!ask || r.liveState === "blocked");
-              const idle = !unreachable && r.ready && (r.liveState === "idle" || r.liveState === "done");
-              if (blocked) {
-                return (
-                  <div key={r.binding} className="chat-now blocked chat-remote">
-                    <div className="chat-now-row">
-                      <LiveIcon state="blocked" size={16} />
-                      <span>{remoteNowWords(r)}</span>
-                    </div>
-                    {ask && <PromptCard key={`${ask.binding}:${ask.generation}`} p={ask} />}
-                  </div>
-                );
-              }
-              if (working) {
-                return (
-                  <div key={r.binding} className="chat-now working chat-remote">
-                    <div className="chat-now-row">
-                      <span className="chat-dots" aria-hidden="true">
-                        <span />
-                        <span />
-                        <span />
-                      </span>
-                      <span>{remoteNowWords(r)}</span>
-                    </div>
-                  </div>
-                );
-              }
-              return (
-                <div key={r.binding} className="chat-now chat-remote">
-                  {idle && <LiveIcon state="idle" size={14} />}
-                  <span>{remoteNowWords(r)}</span>
-                </div>
-              );
-            })}
+            {remote.map((r) => (
+              <RemoteNowLine key={r.binding} d={d} r={r} onTerminal={() => pane.view(d.id, r.binding)} />
+            ))}
           </>
         ) : (
           <NowLine d={d} onTerminal={() => pane.view(d.id)} />
@@ -603,9 +683,14 @@ export const ChatView = forwardRef<
             )}
             {showSteer && (
               <>
-                <span className="muted small">{waits ? "Send now steers it" : "Enter queues"}</span>
+                <span className="muted small">{remoteSteerable ? "Send now steers it mid-turn" : waits ? "Send now steers it" : "Enter queues"}</span>
                 <span className="spacer" />
-                <button className="chat-steer" disabled={!text.trim() || busy || !canSteer} onClick={() => send(true)} title={reason ?? `Send now: ${app} reads it at its next step, without waiting for the turn to end (⌘⇧↩)`}>
+                <button
+                  className="chat-steer"
+                  disabled={!text.trim() || busy || !canSteer}
+                  onClick={() => send(true)}
+                  title={reason ?? `Send now: ${ra ? ra.alias : app} reads it at its next step, without waiting for the turn to end (⌘⇧↩)`}
+                >
                   Send now
                 </button>
               </>

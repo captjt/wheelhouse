@@ -362,6 +362,95 @@
   margin-top: 16px;
 }
 
+/* Worker probed agents/hooks & centralized configuration panel (Sprint 3). */
+.worker-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--elev);
+  font-size: 12px;
+}
+.worker-agent-chip.missing-hooks {
+  border-color: color-mix(in oklch, var(--blocked) 45%, var(--line));
+  background: var(--warning-tint);
+}
+.worker-cfg {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 9px;
+  background: var(--elev);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.worker-cfg-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.worker-cfg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.worker-cfg-item {
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--recessed);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.worker-cfg-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.worker-cfg-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+.worker-cfg-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.worker-cfg-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.worker-cfg-num {
+  width: 120px;
+}
+.worker-cfg-kv-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.worker-cfg-kv-key {
+  flex: 0 1 170px;
+  min-width: 120px;
+}
+.worker-cfg-kv-val {
+  flex: 1 1 220px;
+  min-width: 160px;
+}
+.worker-cfg-reset {
+  margin-left: auto;
+  font-size: 11.5px;
+  padding: 2px 7px;
+}
+
 /* A remote agent's permission prompt: Approve and Deny, and what came of it. */
 .prompt-card {
   display: block;
@@ -1053,9 +1142,109 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 3px 0;
+  padding: 4px 0;
   font-size: 12px;
 }
 .run-result-file + .run-result-file {
   border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+}
+.run-result-link {
+  color: var(--focus);
+  text-decoration: none;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-result-link:hover {
+  text-decoration: underline;
+}
+.run-result-dl {
+  flex-shrink: 0;
+  text-decoration: none;
+}
+
+/* Effect payload preview (EffectViews.tsx) */
+.provider-subblock {
+  margin-top: 12px;
+}
+
+.effect-preview {
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--elev);
+  overflow: hidden;
+}
+.effect-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.effect-preview-body {
+  padding: 10px 12px;
+}
+.effect-preview-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.effect-preview-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13.5px;
+}
+.effect-preview-meta {
+  overflow-wrap: anywhere;
+}
+.effect-preview-prose {
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--main);
+  font-size: 13px;
+}
+.effect-preview-prose .prose > :first-child {
+  margin-top: 0;
+}
+.effect-preview-prose .prose > :last-child {
+  margin-bottom: 0;
+}
+.effect-preview-note {
+  margin: 0;
+}
+.effect-preview-facts {
+  margin-top: 0;
+}
+.effect-preview-comments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.effect-preview-comment-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.effect-preview-comment {
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--main);
+  font-size: 12.5px;
+}
+.effect-preview-comment .prose > :first-child {
+  margin-top: 4px;
+}
+.effect-preview-comment .prose > :last-child {
+  margin-bottom: 0;
 }

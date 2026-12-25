@@ -21,17 +21,23 @@ before it posts.
 
 <Steps>
 
-1. Add your repos and checkouts in **Settings → Repos** (in either app, or with
-   `wh settings`). Build shares the repos you set up for Review. If you want
-   Lua functions (`effort`) or outward settings (`agents.*`, `path`, `caches`,
-   `wall.mcp`), install LuaJIT (`brew install luajit`) and copy the example
-   config:
+1. Add your repos in **Settings → Repos** (in either app, or with
+   `wh settings`). On a Fleet v2 control plane, `checkout` is optional:
+   Build, bundles, checkpoints, lineages, and checks fall back to an isolated
+   bare mirror under `<state_dir>/mirrors/<owner>/<name>.git`
+   (while workers declare their own local clones in `worker.json` or
+   `config.v1`). Build shares the repos you set up for Review. If you want
+   Lua functions (`effort`) or outward settings (`agents.*`, `path`,
+   `caches`, `wall.mcp`), install LuaJIT (`brew install luajit`) and copy
+   the example config:
 
    ```sh
    cp examples/build.lua ~/.config/wheelhouse/build.lua
    ```
 
-2. Sign in to GitHub with `gh auth login`. The hub opens PRs with your login.
+2. Sign in to GitHub with `gh auth login`. The hub opens PRs with your
+   login (and honors `WH_GIT_HOST`, `WH_PUBLISHER_GIT`, and
+   `WH_PUBLISHER_GH` for custom Git hosts or binary paths).
 
 3. For Linear issues, save a read-only Linear API key in **Settings → Setup**
    (or **Setup & Hub** in Wheelhouse.app), or run `wh setup-linear`. Both store
@@ -106,7 +112,7 @@ docket, as a notification and on your phone.
 | **Plan gate** | The plan: Intent, Acceptance, Decisions, Approach, Out of scope, Notes. | **Approve**, **Revise** or **Discard** |
 | **Build** | The builder implements, tests, commits and drafts the PR. | |
 | **Check** | The checker checks the branch against the plan. Its findings go back to the builder, up to two fix rounds. | |
-| **Verify** | The hub runs the repo's checks itself, at that commit. A required one that fails goes back to the builder. | |
+| **Verify** | The hub runs the repo's checks itself at that commit (and dispatches remote Build lineage checks to the worker as reported checks in Verify, followed by witnessed Studio checks). A required one that fails goes back to the builder. | |
 | **Pre-review** | With `prereview` set, reviewers review the branch blind before it opens. | |
 | **Preview** | When there's something to see, the builder shares it on your tailnet. | **Looks right** or **Needs work** |
 | **Open gate** | The PR as it will open: title, body, commits, the check, and how the checks went. | **Open PR**, **Needs changes** or **Discard** |
@@ -151,7 +157,8 @@ Each person's review and comment on the PR also comes home to the docket, so it
 reads as the whole story, and the next round starts from there.
 
 Each push, PR, reply and reviewer request is an **effect**: kept before it's
-sent, sent once, and listed under **Effects** in the sidebar. In a
+sent, sent once, and listed under **Effects** in the sidebar (`G` then `E`)
+with a live **Payload preview** before you authorize. In a
 [fleet](/fleet/controllers/) <Experimental of="fleet" tag />, the builder can
 run on any Mac, its work moves with it, and the Studio pushes.
 
@@ -165,8 +172,11 @@ head the round started from, never over anyone's newer commits.
 
 Builders and checkers can't reach outward. In their panes, `gh` is signed out,
 there's no Linear key and no SSH agent, every push URL is one that can't work,
-and Claude Code runs with no MCP servers, so a GitHub or tracker connector can't
-route around it. Antigravity and Pi are walled the same way.
+and Claude Code runs with no MCP servers, so a GitHub or tracker connector
+can't route around it. Antigravity and Pi are walled the same way, Codex
+walls its MCP servers on the worker's own machine before launch, and custom
+guide files are uploaded as content blobs so remote workers never depend on
+control-plane paths.
 
 Only the hub writes outward, with your sign-ins, and only after your approval.
 Opening is refused when:
@@ -218,7 +228,7 @@ again.
 
 | Key | What | Default |
 | --- | --- | --- |
-| `repos["owner/name"]` | `checkout`, `notes`, `base`, `plan` (`"full"`, `"summary"`, `false`), and `checks` ([Verify](/features/verify/)) | `review.lua`'s repos |
+| `repos["owner/name"]` | `checkout` (optional on a Fleet v2 control plane, falling back to `<state_dir>/mirrors/<owner>/<name>.git`), `notes`, `base`, `plan` (`"full"`, `"summary"`, `false`), and `checks` ([Verify](/features/verify/)) | `review.lua`'s repos |
 | `sources.github` | `{ label = "agent" }`: labeled issues assigned to you start a Build | off |
 | `sources.linear` | `{ teams, label, cycle, skip_label }` | off |
 | `builder`, `checker` | `"claude"`, `"codex"`, `"agy"`, `"pi"`, or `{ agent, extra_args, effort }` | `"claude"` |

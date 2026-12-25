@@ -68,8 +68,22 @@ pub const MAX_REGISTERS: usize = 8;
 /// Events held past a hole, per stream.
 pub const HOLD_MAX: usize = 64;
 /// What this control plane says it can do, for the Register's negotiation.
-pub const FEATURES: [&str; 10] =
-    ["activation.exec_gate", "activation.delivery_gate", "inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1", "subagents.v1"];
+pub const FEATURES: [&str; 14] = [
+    "activation.exec_gate",
+    "activation.delivery_gate",
+    "inputs.v1",
+    "results.v1",
+    "checkpoints.v1",
+    "refresh.v1",
+    "checks.v1",
+    "lineages.v1",
+    "finish.v1",
+    "subagents.v1",
+    wire::TELEMETRY_FEATURE,
+    wire::INTERACTIVE_FEATURE,
+    wire::CONFIG_FEATURE,
+    wire::UNMANAGED_FEATURE,
+];
 
 // ---- signed requests -------------------------------------------------------------------
 
@@ -726,6 +740,12 @@ struct Facts {
     /// newest any reply since did.
     grant_welcomed: Option<u64>,
     grant_sent: Option<u64>,
+    /// Whether the last Register negotiated `config.v1`.
+    config_supported: bool,
+    /// The config revision last confirmed by Register or `config_report.applied_revision`,
+    /// and the newest revision any reply since carried.
+    config_welcomed: Option<u64>,
+    config_sent: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -1325,6 +1345,57 @@ impl Links {
         f.grant_sent = Some(revision);
     }
 
+    /// Whether `w`'s managed config revision needs to be included on replies
+    /// (different from the revision confirmed at Register or by `config_report`).
+    pub(crate) fn config_due(&self, w: WorkerId, revision: u64) -> bool {
+        self.config_due_peer(PeerKey::Worker(w), revision)
+    }
+
+    fn config_due_peer(&self, peer: PeerKey, revision: u64) -> bool {
+        lock(&self.0.facts).get(&peer).is_some_and(|f| f.config_supported && f.config_welcomed.is_some_and(|r| r != revision))
+    }
+
+    /// Whether a waiting exchange of `w` should wake now to push a new managed config.
+    pub(crate) fn config_unsent(&self, w: WorkerId, revision: u64) -> bool {
+        self.config_unsent_peer(PeerKey::Worker(w), revision)
+    }
+
+    fn config_unsent_peer(&self, peer: PeerKey, revision: u64) -> bool {
+        lock(&self.0.facts).get(&peer).is_some_and(|f| f.config_supported && f.config_welcomed.is_some_and(|r| r != revision) && f.config_sent != Some(revision))
+    }
+
+    pub(crate) fn config_went(&self, w: WorkerId, revision: u64, welcome: bool, supported: bool) {
+        self.config_went_peer(PeerKey::Worker(w), revision, welcome, supported);
+    }
+
+    fn config_went_peer(&self, peer: PeerKey, revision: u64, welcome: bool, supported: bool) {
+        let mut facts = lock(&self.0.facts);
+        let f = facts.entry(peer).or_default();
+        if welcome {
+            f.config_supported = supported;
+            f.config_welcomed = Some(revision);
+        }
+        f.config_sent = Some(revision);
+    }
+
+    pub(crate) fn config_acked(&self, w: WorkerId, applied_revision: u64) {
+        self.config_acked_peer(PeerKey::Worker(w), applied_revision);
+    }
+
+    fn config_acked_peer(&self, peer: PeerKey, applied_revision: u64) {
+        let mut facts = lock(&self.0.facts);
+        if let Some(f) = facts.get_mut(&peer)
+            && f.config_welcomed.is_some()
+        {
+            f.config_welcomed = Some(applied_revision);
+        }
+    }
+
+    pub(crate) fn set_runtimes(&self, w: WorkerId, runtimes: Vec<crate::execution::worker::RuntimeCap>) {
+        let mut facts = lock(&self.0.facts);
+        facts.entry(PeerKey::Worker(w)).or_default().runtimes = Some(runtimes);
+    }
+
     /// The counts a link's view shows: its pending commands as of its last
     /// exchange, and its stopped streams when they were read again.
     fn counted_peer(&self, peer: PeerKey, pending: u32, stopped: Option<u32>) {
@@ -1754,6 +1825,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     }
     let claimed_enrollment = principal.enrollment();
     let caps = r.capabilities.as_ref().map(serde_json::to_string).transpose().map_err(|e| Deny::from(unavailable("a register", &e.into())))?;
+    let report_json = r.config_report.as_ref().map(serde_json::to_string).transpose().map_err(|e| Deny::from(unavailable("a register", &e.into())))?;
     let mut core = shared.lock();
     let key = enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?;
     let links = core.workers.clone();
@@ -1856,8 +1928,9 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         let features_json = serde_json::to_string(&features)?;
         c.execute(
             "UPDATE exec_workers SET connection = connection + 1, session_id = ?2, boot_id = ?3, capabilities = COALESCE(?4, capabilities), inventory_rev = ?5,
-               commands_acked = ?6, last_seen_at = ?7, updated_at = ?7, obs_quality = 'current', minor = ?8, features = ?9 WHERE worker_id = ?1",
-            params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at, i64::from(minor), features_json],
+               commands_acked = ?6, last_seen_at = ?7, updated_at = ?7, obs_quality = 'current', minor = ?8, features = ?9,
+               config_report_json = COALESCE(?10, config_report_json) WHERE worker_id = ?1",
+            params![w.hex(), session.hex(), r.boot.hex(), caps, r.inventory.revision as i64, r.cursors.commands_acked as i64, at, i64::from(minor), features_json, report_json],
         )?;
         let connection: i64 = c.query_row("SELECT connection FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?;
         // One driver per Rex: a Rex another live worker drives is a
@@ -1929,10 +2002,11 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         let resume = verdicts(tx, s, w, &r, quarantined, is_sandbox, new_boot, &at)?;
         let voided = if new_boot { void_unused(tx, s, w, is_sandbox, &r)? } else { Vec::new() };
         let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
+        let config = cs::worker_config(tx.conn(), w)?;
         let counts = link_counts_principal(tx.conn(), &worker_principal)?;
-        Ok(Ok((connection as u64, enrollment as u32, acks, resume, grant, counts, features, voided)))
+        Ok(Ok((connection as u64, enrollment as u32, acks, resume, grant, config, counts, features, voided)))
     });
-    let (connection, row_enrollment, acks, resume, grant, (pending, stopped), features, voided) = match res {
+    let (connection, row_enrollment, acks, resume, grant, config, (pending, stopped), features, voided) = match res {
         Ok((Ok(x), _)) => x,
         Ok((Err(e), _)) => return Err(e),
         Err(e) => return Err(unavailable("a register", &e).into()),
@@ -1976,13 +2050,18 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         // The Welcome carries the grant: replies carry it again only once it changes.
         f.grant_welcomed = grant.as_ref().map(|g| g.revision);
         f.grant_sent = f.grant_welcomed;
+        f.config_supported = features.contains(wire::CONFIG_FEATURE);
+        f.config_welcomed = Some(config.revision);
+        f.config_sent = Some(config.revision);
     }
     links.took_inventory(who.worker, &r.inventory);
     let welcome_principal = if is_sandbox { Principal::Worker { worker: who.worker, enrollment: row_enrollment } } else { principal };
+    let welcome_config = (features.contains(wire::CONFIG_FEATURE) && config.revision > 0).then_some(config);
     let mut w = Welcome {
         header: Header { v: wire::PROTOCOL_MAJOR, minor, control: who.control, authority: who.authority, principal: welcome_principal, session, connection, boot: r.boot },
         features,
         grant,
+        config: welcome_config,
         tuning: Tuning::default(),
         acks,
         resume,
@@ -2117,6 +2196,7 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
         header: Header { v: wire::PROTOCOL_MAJOR, minor, control: who.control, authority: who.authority, principal, session, connection, boot: r.boot },
         features,
         grant,
+        config: None,
         tuning: Tuning::default(),
         acks,
         resume,
@@ -2496,9 +2576,9 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     }
     let principal = who.principal_tag();
     let peer = who.peer_key();
-    let (key, links) = {
+    let (key, links, rpc) = {
         let mut core = shared.lock();
-        (enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?, core.workers.clone())
+        (enroll::control_key(&mut core).map_err(|e| Deny::from(unavailable("the control key", &e)))?, core.workers.clone(), core.rpc.clone())
     };
     // If this provider is already revoked and still has
     // pending ReleaseSandbox / Revoke commands (e.g. it was between polls when revoked),
@@ -2525,8 +2605,16 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             }
         };
         if let Some(revoke_cmds) = drain_cmds {
-            let reply =
-                ExchangeResponse { header: req.header.clone(), acks: Vec::new(), commands: fill(revoke_cmds, &tuning), need: Vec::new(), snapshot_wanted: false, grant: None };
+            let reply = ExchangeResponse {
+                header: req.header.clone(),
+                acks: Vec::new(),
+                commands: fill(revoke_cmds, &tuning),
+                need: Vec::new(),
+                snapshot_wanted: false,
+                grant: None,
+                config: None,
+                rpcs: Vec::new(),
+            };
             let bytes = serde_json::to_vec(&reply).map_err(|e| Deny::from(unavailable("an exchange's reply", &e.into())))?;
             return Ok((key, who.control, h.session, bytes));
         }
@@ -2537,6 +2625,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     let (ticket, notify) = links.begin(&principal, h.session);
     links.seen_now_peer(peer);
     let had_events = !req.events.is_empty();
+    let rpc_replies = req.rpc_replies.clone();
     // The session's check, under the same lock as its admission.
     let (acks, need, snapshot_wanted) = match take(shared, &links, who, &principal, &req) {
         Ok(Some(x)) => x,
@@ -2544,10 +2633,16 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
         Ok(None) => return Err(unauthenticated("This session is over: register again.").into()),
         Err(e) => return Err(unavailable("an exchange", &e).into()),
     };
+    if !who.is_provider() && !rpc_replies.is_empty() {
+        rpc.deliver_replies(who.worker, rpc_replies);
+    }
     let wait = Duration::from_millis(u64::from(req.wait_ms.min(tuning.max_wait_ms)));
     let deadline = tokio::time::Instant::now() + wait;
     let outbox = shared.lock().runs.outbox.clone();
     let mut grant: Option<crate::execution::worker::Grant>;
+    let mut config: Option<crate::execution::worker::WorkerConfig>;
+    let mut was_superseded = false;
+    let mut was_revoked = false;
     let commands = loop {
         let woken = outbox.notified();
         let poked = notify.notified();
@@ -2558,23 +2653,26 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             // outbox_push and via Register's in-place ReleaseOffer rewrite.
             let pending = cs::outbox_pending(c, &principal).map_err(|e| Deny::from(unavailable("reading commands", &e)))?;
             let pending_count = pending.len().min(u32::MAX as usize) as u32;
-            let st: Option<(Option<String>, String, String)> = match who.kind {
+            let st: Option<(Option<String>, String, String, Option<String>)> = match who.kind {
                 AuthedKind::Provider(p) => c
-                    .query_row("SELECT session_id, state, grant_json FROM exec_providers WHERE provider_id = ?1", [p.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+                    .query_row("SELECT session_id, state, grant_json FROM exec_providers WHERE provider_id = ?1", [p.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, None)))
                     .optional()
                     .map_err(|e| Deny::from(unavailable("reading a provider", &e.into())))?,
                 AuthedKind::Host | AuthedKind::Sandbox { .. } => c
-                    .query_row("SELECT session_id, state, grant_json FROM exec_workers WHERE worker_id = ?1", [who.worker.hex()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+                    .query_row("SELECT session_id, state, grant_json, config_json FROM exec_workers WHERE worker_id = ?1", [who.worker.hex()], |x| {
+                        Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?))
+                    })
                     .optional()
                     .map_err(|e| Deny::from(unavailable("reading a worker", &e.into())))?,
             };
-            grant = st.as_ref().and_then(|(_, _, g)| serde_json::from_str(g).ok());
+            grant = st.as_ref().and_then(|(_, _, g, _)| serde_json::from_str(g).ok());
+            config = st.as_ref().and_then(|(_, _, _, cfg)| cfg.as_deref().and_then(|s| serde_json::from_str(s).ok()));
             // The pending count is the list just read; the stopped streams
             // are read again at most every STOPPED_EVERY.
             let stopped = if links.stopped_due_peer(peer) { stopped_streams_principal(c, &principal).ok() } else { None };
             links.counted_peer(peer, pending_count, stopped);
-            let revoked = st.as_ref().is_some_and(|(_, state, _)| state == "revoked");
-            let gone = st.is_none_or(|(s, state, _)| state == "revoked" || s.as_deref() != Some(h.session.hex().as_str()));
+            let revoked = st.as_ref().is_some_and(|(_, state, _, _)| state == "revoked");
+            let gone = st.is_none_or(|(s, state, _, _)| state == "revoked" || s.as_deref() != Some(h.session.hex().as_str()));
             (pending, gone, revoked)
         };
         // Revoked as it waits: answered 200, signed, with the Revoke that
@@ -2594,6 +2692,7 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
                     Ok(())
                 });
             }
+            was_revoked = true;
             break revoke;
         }
         // Woken for a session that's over: 401, with no command.
@@ -2601,11 +2700,14 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
             return Err(unauthenticated("This session is over: register again.").into());
         }
         let superseded = !links.current(&principal, ticket);
-        // A grant no reply carried yet answers now: the peer judges its
-        // next Offer by it.
+        // A grant or config no reply carried yet answers now: the peer judges its
+        // next Offer and local settings by it.
         let granted = grant.as_ref().is_some_and(|g| links.grant_unsent_peer(peer, g.revision));
-        if !commands.is_empty() || had_events || superseded || granted || tokio::time::Instant::now() >= deadline {
+        let config_changed = !who.is_provider() && config.as_ref().is_some_and(|cfg| links.config_unsent_peer(peer, cfg.revision));
+        let has_rpcs = !who.is_provider() && rpc.has_pending(who.worker);
+        if !commands.is_empty() || had_events || superseded || granted || config_changed || has_rpcs || tokio::time::Instant::now() >= deadline {
             // A superseded exchange is answered empty but for acks.
+            was_superseded = superseded;
             break if superseded { Vec::new() } else { commands };
         }
         tokio::select! {
@@ -2622,31 +2724,264 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     if let Some(g) = &grant {
         links.grant_went_peer(peer, g.revision, false);
     }
-    let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted, grant };
+    let config = if who.is_provider() { None } else { config.filter(|cfg| links.config_due_peer(peer, cfg.revision)) };
+    if let Some(cfg) = &config {
+        links.config_went_peer(peer, cfg.revision, false, true);
+    }
+    let rpcs = if !who.is_provider() && !was_superseded && !was_revoked { rpc.take_for(who.worker) } else { Vec::new() };
+    let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted, grant, config, rpcs };
     let bytes = serde_json::to_vec(&reply).map_err(|e| Deny::from(unavailable("an exchange's reply", &e.into())))?;
     Ok((key, who.control, h.session, bytes))
 }
 
-/// Feed `worker`'s inventory (`PaneSeen.state` and `PaneSeen.prompt`) into
-/// `control::live`, and notify clients: a `docket` event whenever a prompt
-/// appears, changes or clears, and `live_changed` for any state move.
-fn apply_inventory_live(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inventory) {
-    match core.live.apply_inventory(core.store.conn(), worker, inv) {
-        Ok(moved) => {
-            let mut live_dockets = moved.state_dockets;
-            for d in &moved.prompt_dockets {
-                if !live_dockets.contains(d) {
-                    live_dockets.push(d.clone());
-                }
+struct UnmanagedReconciled {
+    state_dockets: Vec<String>,
+    prompt_dockets: Vec<String>,
+    needs: Vec<super::live::NeedsEvent>,
+}
+
+/// Auto-adopt hand-opened agent panes reported by a trusted owner-class host
+/// worker (`unmanaged.v1`), and retire adopted panes that vanished under
+/// complete coverage.
+fn reconcile_unmanaged_panes(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inventory) -> Result<UnmanagedReconciled> {
+    let mut state_dockets = Vec::new();
+    let mut prompt_dockets = Vec::new();
+    let mut needs = Vec::new();
+    let mut poked = false;
+
+    let Some(row) = cs::worker(core.store.conn(), worker)? else {
+        return Ok(UnmanagedReconciled { state_dockets, prompt_dockets, needs });
+    };
+    let trust_owner = cs::worker_grant(core.store.conn(), worker)?.is_some_and(|g| g.trust == crate::execution::worker::TrustClass::Owner);
+    let owner_host = row.kind == "host" && matches!(row.state.as_str(), "active" | "draining") && trust_owner;
+    if !owner_host {
+        return Ok(UnmanagedReconciled { state_dockets, prompt_dockets, needs });
+    }
+
+    let unmanaged: Vec<&wire::UnmanagedPane> = inv.runtimes.iter().flat_map(|rt| rt.unmanaged_panes.iter()).collect();
+    let principal = cs::worker_principal(worker);
+    let now = crate::time::now_ms();
+
+    for up in &unmanaged {
+        let app = up.app.clone().unwrap_or_else(|| "claude-code".into());
+        let existing: Option<(String, u32, String)> = core
+            .store
+            .conn()
+            .query_row(
+                "SELECT binding_id, generation, docket FROM exec_adopted_panes WHERE worker_id = ?1 AND block = ?2 AND ended_at IS NULL",
+                params![worker.hex(), up.block],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let (binding, generation, docket) = if let Some((bid_s, cur_gen, docket)) = existing
+            && let Ok(bid) = crate::execution::ids::BindingId::parse(&bid_s)
+        {
+            let pending: bool = core
+                .store
+                .conn()
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM exec_outbox WHERE principal = ?1 AND state = 'pending' AND body LIKE ?2)",
+                    params![principal, format!("%\"adopt_pane\"%{}%", bid.hex())],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !pending {
+                let cmd = wire::Command::AdoptPane(wire::AdoptPane { block: up.block.clone(), docket: docket.clone(), binding: bid, generation: cur_gen });
+                core.store.write(|tx| {
+                    cs::outbox_push(tx.conn(), &principal, wire::Lane::Control, None, None, cmd, &now)?;
+                    Ok(())
+                })?;
+                poked = true;
             }
-            if !live_dockets.is_empty() {
-                core.live_changed_for(&live_dockets);
+            (bid, cur_gen, docket)
+        } else {
+            let title = if !up.label.trim().is_empty() && !up.label.starts_with("block:") {
+                up.label.trim().to_string()
+            } else if let Some(base) = up.cwd.as_deref().and_then(|c| std::path::Path::new(c).file_name()).and_then(|n| n.to_str()).filter(|s| !s.is_empty()) {
+                base.to_string()
+            } else {
+                format!("{} on {}", crate::mirror::app_name(&app), row.label)
+            };
+            let docket = core.open(&crate::hub::Who::Hub, &title, json!({ "source": "remote_unmanaged", "worker": row.label, "block": up.block, "app": app }))?;
+            let _ = core.append(
+                &docket,
+                "observed",
+                &crate::hub::Who::Hub,
+                None,
+                json!({
+                    "what": "adopted_pane",
+                    "worker": row.label,
+                    "block": up.block,
+                    "app": app,
+                    "cwd": up.cwd,
+                    "session": up.session_label,
+                }),
+            );
+            let bid = crate::execution::ids::BindingId(cs::new_id());
+            let first_gen = 1u32;
+            let cmd = wire::Command::AdoptPane(wire::AdoptPane { block: up.block.clone(), docket: docket.clone(), binding: bid, generation: first_gen });
+            core.store.write(|tx| {
+                tx.conn().execute(
+                    "INSERT INTO exec_adopted_panes (worker_id, block, binding_id, generation, docket, app, cwd, label, created_at, ended_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)
+                     ON CONFLICT (worker_id, block) DO UPDATE SET
+                       binding_id = excluded.binding_id,
+                       generation = excluded.generation,
+                       docket = excluded.docket,
+                       app = excluded.app,
+                       cwd = excluded.cwd,
+                       label = excluded.label,
+                       created_at = excluded.created_at,
+                       ended_at = NULL",
+                    params![worker.hex(), up.block, bid.hex(), first_gen, docket, app, up.cwd, up.label, now],
+                )?;
+                cs::outbox_push(tx.conn(), &principal, wire::Lane::Control, None, None, cmd, &now)?;
+                Ok(())
+            })?;
+            poked = true;
+            if !state_dockets.contains(&docket) {
+                state_dockets.push(docket.clone());
             }
-            for d in moved.prompt_dockets {
-                let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+            (bid, first_gen, docket)
+        };
+
+        let pane = if up.label.is_empty() { up.block.clone() } else { up.label.clone() };
+        let agent = super::live::Agent {
+            binding,
+            generation,
+            attempt: AttemptRef { run: crate::execution::ids::RunId(binding.0), n: 0 },
+            run: crate::execution::ids::RunId(binding.0),
+            docket,
+            app,
+            worker,
+            worker_label: row.label.clone(),
+            block: up.block.clone(),
+            label: pane.clone(),
+            pane,
+            began_at: now.clone(),
+            session: up.session_id.clone(),
+            phase: AttemptPhase::Running,
+            prompt: None,
+        };
+        let moved = core.live.project_pane(&agent, up.state.clone(), up.prompt.clone());
+        for d in moved.state_dockets {
+            if !state_dockets.contains(&d) {
+                state_dockets.push(d);
             }
         }
+        for d in moved.prompt_dockets {
+            if !prompt_dockets.contains(&d) {
+                prompt_dockets.push(d);
+            }
+        }
+        needs.extend(moved.needs);
+    }
+
+    let complete = !inv.runtimes.is_empty() && inv.runtimes.iter().all(|rt| matches!(rt.coverage, wire::Coverage::Complete));
+    if complete {
+        let mut present_blocks: BTreeSet<&str> = BTreeSet::new();
+        for rt in &inv.runtimes {
+            for p in &rt.panes {
+                present_blocks.insert(&p.block);
+            }
+            for u in &rt.unmanaged_panes {
+                present_blocks.insert(&u.block);
+            }
+        }
+        let pending_adopt_bindings: BTreeSet<String> = {
+            let mut st = core.store.conn().prepare("SELECT body FROM exec_outbox WHERE principal = ?1 AND state = 'pending'")?;
+            let bodies: Vec<String> = st.query_map([&principal], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let mut out = BTreeSet::new();
+            for raw in bodies {
+                if let Ok(wc) = serde_json::from_str::<wire::WireCommand>(&raw)
+                    && let wire::Command::AdoptPane(a) = wc.body
+                {
+                    out.insert(a.binding.hex());
+                }
+            }
+            out
+        };
+        let active_rows: Vec<(String, String, String)> = {
+            let mut st = core.store.conn().prepare("SELECT block, binding_id, docket FROM exec_adopted_panes WHERE worker_id = ?1 AND ended_at IS NULL")?;
+            st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let gone: Vec<(String, String, String)> =
+            active_rows.into_iter().filter(|(blk, bid_s, _)| !present_blocks.contains(blk.as_str()) && !pending_adopt_bindings.contains(bid_s.as_str())).collect();
+        if !gone.is_empty() {
+            core.store.write(|tx| {
+                for (blk, _, _) in &gone {
+                    tx.conn().execute("UPDATE exec_adopted_panes SET ended_at = ?3 WHERE worker_id = ?1 AND block = ?2 AND ended_at IS NULL", params![worker.hex(), blk, now])?;
+                }
+                Ok(())
+            })?;
+            for (_, bid_s, docket) in gone {
+                if let Ok(bid) = crate::execution::ids::BindingId::parse(&bid_s) {
+                    core.live.forget(bid);
+                }
+                if !state_dockets.contains(&docket) {
+                    state_dockets.push(docket.clone());
+                }
+                if !prompt_dockets.contains(&docket) {
+                    prompt_dockets.push(docket);
+                }
+            }
+        }
+    }
+
+    if poked {
+        core.runs.outbox.notify_waiters();
+        core.workers.poke(&principal);
+    }
+    Ok(UnmanagedReconciled { state_dockets, prompt_dockets, needs })
+}
+
+/// Feed `worker`'s inventory (`PaneSeen.state` and `PaneSeen.prompt`, plus
+/// `unmanaged_panes` auto-adoption under `unmanaged.v1`) into `control::live`,
+/// and notify clients: a `docket` event whenever a prompt appears, changes or
+/// clears, `needs` for newly arrived or changed prompts and errors
+/// (deduplicated), and `live_changed` for any state move.
+pub(crate) fn apply_inventory_live(core: &mut crate::hub::Core, worker: WorkerId, inv: &Inventory) {
+    let mut live_dockets = Vec::new();
+    let mut prompt_dockets = Vec::new();
+    let mut needs = Vec::new();
+    match reconcile_unmanaged_panes(core, worker, inv) {
+        Ok(r) => {
+            live_dockets.extend(r.state_dockets);
+            prompt_dockets.extend(r.prompt_dockets);
+            needs.extend(r.needs);
+        }
+        Err(e) => say!("workers: reconciling unmanaged panes for {}: {e:#}", worker.short()),
+    }
+    match core.live.apply_inventory(core.store.conn(), worker, inv) {
+        Ok(moved) => {
+            for d in moved.state_dockets {
+                if !live_dockets.contains(&d) {
+                    live_dockets.push(d);
+                }
+            }
+            for d in moved.prompt_dockets {
+                if !prompt_dockets.contains(&d) {
+                    prompt_dockets.push(d);
+                }
+            }
+            needs.extend(moved.needs);
+        }
         Err(e) => say!("workers: applying live pane inventory for {}: {e:#}", worker.short()),
+    }
+    for d in &prompt_dockets {
+        if !live_dockets.contains(d) {
+            live_dockets.push(d.clone());
+        }
+    }
+    if !live_dockets.is_empty() {
+        core.live_changed_for(&live_dockets);
+    }
+    for d in prompt_dockets {
+        let _ = core.events.send(json!({ "type": "docket", "docket": d }));
+    }
+    for n in needs {
+        let _ = core.events.send(n.to_json());
     }
 }
 
@@ -2675,10 +3010,18 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
     if !now.is_some_and(|(s, conn, state)| s.as_deref() == Some(h.session.hex().as_str()) && conn as u64 == h.connection && state != "revoked") {
         return Ok(None);
     }
+    let caps_json = req.capabilities.as_ref().map(serde_json::to_string).transpose()?;
+    let report_json = req.config_report.as_ref().map(serde_json::to_string).transpose()?;
     let (inv_rev, reconnected_dockets): (i64, Vec<String>) = core.store.write(|tx| {
         let c = tx.conn();
         cs::ack_commands(c, principal, req.ack_commands)?;
         c.execute("UPDATE exec_workers SET last_seen_at = ?2, commands_acked = MAX(commands_acked, ?3) WHERE worker_id = ?1", params![w.hex(), at, req.ack_commands as i64])?;
+        if caps_json.is_some() || report_json.is_some() {
+            c.execute(
+                "UPDATE exec_workers SET capabilities = COALESCE(?2, capabilities), config_report_json = COALESCE(?3, config_report_json), updated_at = ?4 WHERE worker_id = ?1",
+                params![w.hex(), caps_json, report_json, at],
+            )?;
+        }
         let dockets: Vec<String> = {
             let mut st = c.prepare("SELECT DISTINCT r.docket FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id WHERE a.worker_id = ?1 AND a.phase <> 'ended' AND a.obs_quality = 'unreachable'")?;
             st.query_map([w.hex()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
@@ -2692,6 +3035,13 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         c.execute("UPDATE exec_workers SET obs_quality = 'current', updated_at = ?2 WHERE worker_id = ?1 AND obs_quality <> 'current'", params![w.hex(), at])?;
         Ok((c.query_row("SELECT inventory_rev FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| x.get(0))?, dockets))
     })?;
+    if let Some(caps) = &req.capabilities {
+        links.set_runtimes(w, caps.runtimes.clone());
+        core.runs.wake();
+    }
+    if let Some(rep) = &req.config_report {
+        links.config_acked_peer(peer, rep.applied_revision);
+    }
     if !reconnected_dockets.is_empty() {
         core.live_changed_for(&reconnected_dockets);
         for d in &reconnected_dockets {

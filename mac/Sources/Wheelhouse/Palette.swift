@@ -47,10 +47,52 @@ struct PaletteOverlay: View {
     }
 
     private var commands: [Command] {
+        Self.buildCommands(
+            store: store,
+            nav: nav,
+            floating: floating,
+            reveal: reveal,
+            openDocketWindow: { id in openWindow(id: "docket", value: id) },
+            openChangesWindow: { id in openWindow(id: "changes", value: id) },
+            openSettingsTab: { tab in openSettingsTab(tab) }
+        )
+    }
+
+    @MainActor
+    static func buildCommands(
+        store: Store,
+        nav: Nav,
+        floating: Bool,
+        reveal: @escaping () -> Void = {},
+        openDocketWindow: @escaping (String) -> Void = { _ in },
+        openChangesWindow: @escaping (String) -> Void = { _ in },
+        openSettingsTab: @escaping (String) -> Void = { _ in }
+    ) -> [Command] {
         var out: [Command] = []
+        var seenBindings = Set<String>()
         // What needs you, answerable right here.
         for it in store.inbox {
-            if it.kind == .blocked, let d = it.docket, let l = it.live ?? d.live, l.pickable, !l.stale {
+            if let rp = it.remotePrompt {
+                guard seenBindings.insert(rp.binding).inserted else { continue }
+                out.append(Command(id: "rap-\(rp.binding)", group: "Needs you", label: "Approve \(rp.alias) on \(rp.worker): \(rp.wordsText)", symbol: "checkmark.circle", keywords: "approve permission yes remote \(rp.docket) \(rp.worker)") {
+                    let nonce = Store.pressNonce()
+                    Task {
+                        let ans = await store.runBook.answerBinding(rp, choice: .approve, nonce: nonce)
+                        store.toast(ans.headline, error: !ans.isSettled)
+                        store.reload()
+                        await store.runBook.loadLiveRuns(rp.docket)
+                    }
+                })
+                out.append(Command(id: "rdn-\(rp.binding)", group: "Needs you", label: "Deny \(rp.alias) on \(rp.worker): \(rp.wordsText)", symbol: "xmark.circle", keywords: "deny permission no remote \(rp.docket) \(rp.worker)") {
+                    let nonce = Store.pressNonce()
+                    Task {
+                        let ans = await store.runBook.answerBinding(rp, choice: .deny, nonce: nonce)
+                        store.toast(ans.headline, error: !ans.isSettled)
+                        store.reload()
+                        await store.runBook.loadLiveRuns(rp.docket)
+                    }
+                })
+            } else if it.kind == .blocked, let d = it.docket, let l = it.live ?? d.live, l.pickable, !l.stale {
                 let whose = it.who.map { "\(d.id) · \($0)" } ?? d.id
                 out.append(Command(id: "pk-\(it.id)", group: "Needs you", label: "Answer \(whose): \(l.msg ?? "question")", symbol: "list.bullet.circle", keywords: "answer question picker choice \(d.title) \(it.who ?? "")") { reveal(); nav.show(d.id, store: store) })
             } else if it.kind == .blocked, let d = it.docket, let l = it.live ?? d.live, l.short, !l.stale {
@@ -72,7 +114,7 @@ struct PaletteOverlay: View {
                 for (a, l) in d.lives where !l.stale {
                     guard let a else { continue }
                     let b = d.blockFor(a)
-                    if d.penAway == nil {
+                    if d.penAway == nil, store.hub.isLocalHub {
                         out.append(Command(id: "rex-\(a.block)", group: d.id, label: "Open \(a.label) in \(a.runtime)", symbol: "terminal", keywords: "\(appName(a.app)) \(a.pane)") { store.openInRex(d.id, block: b) })
                     }
                     out.append(Command(id: "peek-\(a.block)", group: d.id, label: "Peek at \(a.label)'s pane", symbol: "eye", keywords: "screen terminal message send \(appName(a.app)) \(a.pane)") { reveal(); nav.peek(d.id, block: b) })
@@ -83,7 +125,7 @@ struct PaletteOverlay: View {
                 }
             } else {
                 if let l = d.live, !l.stale {
-                    if d.penAway == nil {
+                    if d.penAway == nil, store.hub.isLocalHub {
                         out.append(Command(id: "rex", group: d.id, label: "Open in \(d.runtime)", symbol: "terminal", hint: "O") { store.openInRex(d.id) })
                     }
                     out.append(Command(id: "peek", group: d.id, label: "Peek at pane", symbol: "eye", keywords: "screen terminal message send") { reveal(); nav.peek(d.id) })
@@ -91,6 +133,30 @@ struct PaletteOverlay: View {
                         out.append(Command(id: "approve", group: d.id, label: "Approve: \(l.msg ?? "the prompt")", symbol: "checkmark.circle", keywords: "permission yes allow") { Task { await store.answer(d, approve: true) } })
                         out.append(Command(id: "deny", group: d.id, label: "Deny the prompt", symbol: "xmark.circle", keywords: "permission no reject") { Task { await store.answer(d, approve: false) } })
                     }
+                }
+            }
+            for r in store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents) where !r.unreachable {
+                out.append(Command(id: "rfocus-\(r.binding)", group: d.id, label: "Focus \(r.alias) on \(r.worker)", symbol: "terminal", keywords: "focus open rex remote \(r.worker)") { store.focusRemote(binding: r.binding, worker: r.worker) })
+                out.append(Command(id: "rpeek-\(r.binding)", group: d.id, label: "Peek at \(r.alias) on \(r.worker)", symbol: "eye", keywords: "screen terminal message send remote \(r.worker)") { reveal(); nav.peek(d.id, block: r.binding) })
+                if let rp = r.promptAsk(docket: d.id), seenBindings.insert(r.binding).inserted {
+                    out.append(Command(id: "rap-\(r.binding)", group: d.id, label: "Approve \(r.alias) on \(r.worker): \(rp.wordsText)", symbol: "checkmark.circle", keywords: "permission yes allow remote \(r.worker)") {
+                        let nonce = Store.pressNonce()
+                        Task {
+                            let ans = await store.runBook.answerBinding(rp, choice: .approve, nonce: nonce)
+                            store.toast(ans.headline, error: !ans.isSettled)
+                            store.reload()
+                            await store.runBook.loadLiveRuns(d.id)
+                        }
+                    })
+                    out.append(Command(id: "rdn-\(r.binding)", group: d.id, label: "Deny \(r.alias) on \(r.worker)", symbol: "xmark.circle", keywords: "permission no reject remote \(r.worker)") {
+                        let nonce = Store.pressNonce()
+                        Task {
+                            let ans = await store.runBook.answerBinding(rp, choice: .deny, nonce: nonce)
+                            store.toast(ans.headline, error: !ans.isSettled)
+                            store.reload()
+                            await store.runBook.loadLiveRuns(d.id)
+                        }
+                    })
                 }
             }
             if d.hold != nil {
@@ -108,9 +174,9 @@ struct PaletteOverlay: View {
             for s in Status.allCases where s != d.status {
                 out.append(Command(id: "st-\(s.rawValue)", group: d.id, label: "Move to \(s.label)", status: s, keywords: "status") { store.setStatus(d.id, s, undo: d.status) })
             }
-            out.append(Command(id: "win", group: d.id, label: "Open in new window", symbol: "macwindow") { openWindow(id: "docket", value: d.id) })
+            out.append(Command(id: "win", group: d.id, label: "Open in new window", symbol: "macwindow") { openDocketWindow(d.id) })
             if d.sharedFrom == nil {
-                out.append(Command(id: "changes", group: d.id, label: "View changes", symbol: "plus.forwardslash.minus", hint: "⇧⌘D", keywords: "diff code files commits patch") { openWindow(id: "changes", value: d.id) })
+                out.append(Command(id: "changes", group: d.id, label: "View changes", symbol: "plus.forwardslash.minus", hint: "⇧⌘D", keywords: "diff code files commits patch") { openChangesWindow(d.id) })
             }
             out.append(Command(id: "rec", group: d.id, label: "Read the record", symbol: "checkmark.shield", keywords: "verify signed chain") { reveal(); nav.record = d.id })
         }
@@ -133,20 +199,21 @@ struct PaletteOverlay: View {
             if p == .agents {
                 // No ⌘ number (Place.goOnly): G then its key.
                 for (q, k) in Place.goOnly {
-                    out.append(Command(id: "go-\(k)", group: "Go to", label: q.title, symbol: q.symbol, hint: "G \(k.uppercased())", keywords: q == .traffic ? "traffic messages agents talking live flow graph" : "") { reveal(); nav.go(q) })
+                    let kw = q == .traffic ? "traffic messages agents talking live flow graph" : q == .effects ? "effects github push pr review publish unknown failed" : ""
+                    out.append(Command(id: "go-\(k)", group: "Go to", label: q.title, symbol: q.symbol, hint: "G \(k.uppercased())", keywords: kw) { reveal(); nav.go(q) })
                 }
             }
             if p == .agents, let t = store.state?.team, t.inOne {
                 out.append(Command(id: "go-t", group: "Go to", label: t.name, symbol: Place.team.symbol, hint: "G T", keywords: "team workspace shared") { reveal(); nav.go(.team) })
             }
         }
-        out.append(Command(id: "go-effects", group: "Go to", label: "Effects", symbol: Place.effects.symbol, keywords: "effects github push pr review publish unknown failed") { reveal(); nav.go(.effects) })
         out.append(Command(id: "go-s", group: "Go to", label: "Settings", symbol: "gearshape", hint: "⌘,", keywords: "settings preferences config options") { openSettingsTab("orders") })
         out += [
             Command(id: "verify", group: "Record", label: "Verify every docket's record", symbol: "checkmark.shield", keywords: "check chain signatures") { store.verifyAll() },
             Command(id: "settings", group: "Settings", label: "Standing orders and gates", symbol: "list.bullet.clipboard", hint: "⌘,", keywords: "settings preferences gates ask auto pause post") { openSettingsTab("orders") },
             Command(id: "settings-agents", group: "Settings", label: "Runtimes & Agents: Rex, Herdr, builder, checker", symbol: "person.2", keywords: "settings runtime rex herdr claude codex agy antigravity fix rounds pre-review") { openSettingsTab("agents") },
             Command(id: "settings-workers", group: "Settings", label: "Workers: enrolled Macs, drain, undrain, revoke", symbol: "server.rack", keywords: "settings workers fleet drain undrain revoke slots pools link grant invite rotate") { openSettingsTab("workers") },
+            Command(id: "settings-providers", group: "Settings", label: "Providers: elastic sandbox providers, grants, invites", symbol: "shippingbox", keywords: "settings providers sandbox elastic pools drain undrain revoke grant invite") { openSettingsTab("providers") },
             Command(id: "settings-pools", group: "Settings", label: "Pools: host pools and provider offers", symbol: "square.grid.2x2", keywords: "settings pools host provider members offers") { openSettingsTab("pools") },
             Command(id: "settings-repos", group: "Settings", label: "Repos: notes, checks, review guide", symbol: "folder", keywords: "settings checks base branch plan notes rules") { openSettingsTab("repos") },
             Command(id: "settings-guides", group: "Settings", label: "Guides and briefs", symbol: "text.book.closed", keywords: "settings guide brief prompt markdown pr style plan format") { openSettingsTab("guides") },
@@ -412,21 +479,19 @@ struct NewDocketSheet: View {
         guard placement.problem == nil, !busy else { return }
         submitError = nil
         busy = true
-        if placement.workspace == .folder {
-            let dir = placement.cwd.trimmingCharacters(in: .whitespaces)
-            Task {
-                if let id = await store.startAgent(app: app, cwd: dir, prompt: note, title: title.isEmpty ? nil : title, host: placement.host) { done(id) } else { busy = false }
-            }
-        } else {
-            guard let spec = placement.buildRawRunSpec(docket: nil, app: app, prompt: note, title: title) else {
-                busy = false
-                return
-            }
+        let dir = placement.cwd.trimmingCharacters(in: .whitespaces)
+        // Route managed local/Rex/enrolled-worker folder starts AND Git starts to POST /api/v1/runs
+        // so priority, requires, request_id, and Owner worker pinning are preserved; fall back to
+        // legacy /api/agents/start only for Herdr hosts (where buildRawRunSpec returns nil).
+        if let spec = placement.buildRawRunSpec(docket: nil, app: app, prompt: note, title: title) {
             let reqId = requestIds.id(for: "\(placement.previewKey(docket: nil, app: app))|\(note)|\(title)")
             Task {
                 let res = await store.runBook.submitRun(spec: spec, requestId: reqId)
                 switch res {
                 case let .success(run):
+                    if placement.workspace == .folder, !dir.isEmpty {
+                        Where.remember(host: placement.host, folder: dir)
+                    }
                     store.toast("Queued \(run.alias)")
                     done(run.docket)
                 case let .failure(err):
@@ -437,6 +502,10 @@ struct NewDocketSheet: View {
                     }
                     busy = false
                 }
+            }
+        } else {
+            Task {
+                if let id = await store.startAgent(app: app, cwd: dir, prompt: note, title: title.isEmpty ? nil : title, host: placement.host) { done(id) } else { busy = false }
             }
         }
     }
@@ -542,28 +611,20 @@ struct StartAgentSheet: View {
         submitError = nil
         busy = true
         let trimmedPrompt = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        if placement.workspace == .folder {
-            let dir = placement.cwd.trimmingCharacters(in: .whitespaces)
-            Task {
-                if await store.startAgent(app: app, cwd: dir, prompt: trimmedPrompt, title: nil, docket: id, host: placement.host) != nil {
-                    store.reload()
-                    // The composer's /task that asked for it is done with.
-                    if prompt != nil { NotificationCenter.default.post(name: .taskStarted, object: id) }
-                    dismiss()
-                } else {
-                    busy = false
-                }
-            }
-        } else {
-            guard let spec = placement.buildRawRunSpec(docket: id, app: app, prompt: trimmedPrompt, title: nil) else {
-                busy = false
-                return
-            }
+        let dir = placement.cwd.trimmingCharacters(in: .whitespaces)
+        let d = store.docket(id)
+        let isSharedTeam = d?.sharedFrom != nil || !(d?.owners.isEmpty ?? true)
+        // Route non-shared local/Rex/enrolled-worker folder starts AND Git starts to POST /api/v1/runs;
+        // fall back to legacy /api/agents/start only for Herdr hosts or shared Team dockets.
+        if !isSharedTeam, let spec = placement.buildRawRunSpec(docket: id, app: app, prompt: trimmedPrompt, title: nil) {
             let reqId = requestIds.id(for: "\(placement.previewKey(docket: id, app: app))|\(trimmedPrompt)")
             Task {
                 let res = await store.runBook.submitRun(spec: spec, requestId: reqId)
                 switch res {
                 case let .success(run):
+                    if placement.workspace == .folder, !dir.isEmpty {
+                        Where.remember(host: placement.host, folder: dir)
+                    }
                     store.reload()
                     store.toast("Queued \(run.alias) on \(id)")
                     if prompt != nil { NotificationCenter.default.post(name: .taskStarted, object: id) }
@@ -574,6 +635,17 @@ struct StartAgentSheet: View {
                     } else {
                         submitError = "Could not start the run."
                     }
+                    busy = false
+                }
+            }
+        } else {
+            Task {
+                if await store.startAgent(app: app, cwd: dir, prompt: trimmedPrompt, title: nil, docket: id, host: placement.host) != nil {
+                    store.reload()
+                    // The composer's /task that asked for it is done with.
+                    if prompt != nil { NotificationCenter.default.post(name: .taskStarted, object: id) }
+                    dismiss()
+                } else {
                     busy = false
                 }
             }

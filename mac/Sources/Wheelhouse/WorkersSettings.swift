@@ -18,6 +18,7 @@ struct WorkersSettings: View {
     @State private var inspectingRun: RunInspectTarget?
     @State private var inviting = false
     @State private var shownInvite: (label: String, response: WorkerInviteResponse)?
+    @State private var elsewhere: [ElsewhereRun] = []
 
     var body: some View {
         let workers = store.runBook.orderedWorkers
@@ -104,6 +105,47 @@ struct WorkersSettings: View {
                     }
                 }
             }
+
+            if !elsewhere.isEmpty {
+                Section {
+                    ForEach(elsewhere) { item in
+                        HStack(spacing: 8) {
+                            Text(item.shortId)
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .foregroundStyle(K.text)
+                            Chip(text: item.state, color: item.state == "running" ? K.working : K.progress)
+                            Text(item.onLabel)
+                                .font(.system(size: 12))
+                                .foregroundStyle(K.text2)
+                            if let pane = item.paneLabel {
+                                Text(pane)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(K.muted)
+                            }
+                            Spacer(minLength: 4)
+                            if let since = item.since {
+                                Text(ago(since))
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(K.muted)
+                                    .help(stamp(since))
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    HStack {
+                        Text("Elsewhere on this Mac")
+                        Spacer()
+                        Text("\(elsewhere.count)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(K.muted)
+                    }
+                } footer: {
+                    Text("Runs placed on this Mac by another control plane, read from its worker journal.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped)
         .frame(width: 680, height: 580)
@@ -124,6 +166,12 @@ struct WorkersSettings: View {
             while !Task.isCancelled {
                 await store.runBook.refreshWorkers()
                 try? await Task.sleep(for: .seconds(10))
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                elsewhere = await store.runBook.fetchElsewhereRuns()
+                try? await Task.sleep(for: .seconds(30))
             }
         }
         .sheet(item: $inspectingRun) { target in
@@ -388,6 +436,7 @@ private struct InviteCodeCard: View {
 
 private enum WorkerPanelMode: Equatable {
     case action(WorkerAction)
+    case configure
     case editGrant
     case rotate
 }
@@ -417,6 +466,9 @@ private struct WorkerCard: View {
                             .foregroundStyle(K.text)
                             .lineLimit(1)
                         Chip(text: worker.state.rawValue, color: K.execution(worker.tone))
+                        if !worker.configSyncStatus.synced {
+                            Chip(text: "pending sync", color: K.blocked)
+                        }
                         ForEach(worker.pools, id: \.self) { pool in
                             Chip(text: pool, color: K.accent)
                         }
@@ -450,12 +502,29 @@ private struct WorkerCard: View {
                         }
                     }
 
+                    if let missing = missingHooksAgents, !missing.isEmpty {
+                        Callout(tone: .blocked) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Hooks missing on \(worker.label)")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(K.text)
+                                Text("Missing Wheelhouse hooks for \(missing.map(\.displayText).joined(separator: ", ")). Run `wh hooks install` on \(worker.label) so turn state and permission prompts report cleanly.")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(K.text2)
+                            }
+                        }
+                    }
+
                     factsGrid
                     attemptsList
                     actionsArea
                 }
                 .padding(.leading, 20)
                 .padding(.top, 2)
+                .task(id: "\(worker.worker):\(isExpanded)") {
+                    guard isExpanded else { return }
+                    _ = await store.runBook.fetchWorkerDetail(worker.worker)
+                }
             }
         }
         .padding(.vertical, 4)
@@ -469,9 +538,39 @@ private struct WorkerCard: View {
         return [worker.kind.wordsText, seen, worker.slotsWords].joined(separator: " · ")
     }
 
+    private var missingHooksAgents: [AgentCap]? {
+        guard let agents = worker.capabilities?.agents else { return nil }
+        return agents.filter { !$0.hooks }
+    }
+
     private var factsGrid: some View {
-        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
+        let sync = worker.configSyncStatus
+        let report = worker.configReport
+        return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
             factRow("kind", kindDetail)
+            if let version = report?.version, !version.isEmpty {
+                factRow("version", version, mono: true)
+            }
+            GridRow {
+                Text("config")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(K.muted)
+                    .gridColumnAlignment(.trailing)
+                HStack(spacing: 6) {
+                    Chip(text: sync.label, color: K.execution(sync.tone))
+                    if let detail = sync.detail {
+                        Text(detail)
+                            .font(.system(size: 11))
+                            .foregroundStyle(K.muted)
+                    }
+                    if let ceiling = report?.slotsCeiling {
+                        Chip(text: "ceiling \(ceiling)", color: K.blocked)
+                    }
+                    if let locked = report?.lockedKeys, !locked.isEmpty {
+                        Chip(text: "locked: \(locked.joined(separator: ", "))", color: K.blocked)
+                    }
+                }
+            }
             factRow("slots", slotsDetail)
             if !worker.pools.isEmpty {
                 factRow("pools", worker.pools.joined(separator: ", "))
@@ -486,16 +585,55 @@ private struct WorkerCard: View {
                 factRow("roles", worker.grant.roles.joined(separator: ", "))
             }
             factRow("link", linkDetail)
-            if !worker.runtimes.isEmpty {
+            if let rexBackend = report?.rexBackend, !rexBackend.isEmpty {
+                let reason = report?.rexReason.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
                 let rt = worker.runtimes.map { "\($0.backend) · \($0.coverage.label)" }.joined(separator: "; ")
-                factRow("runtimes", rt)
+                let line = rt.isEmpty ? "\(rexBackend)\(reason)" : "\(rexBackend)\(reason) · \(rt)"
+                factRow("rex", line)
+            } else if !worker.runtimes.isEmpty {
+                let rt = worker.runtimes.map { "\($0.backend) · \($0.coverage.label)" }.joined(separator: "; ")
+                factRow("rex", rt)
             }
             if let caps = worker.capabilities {
-                let agents = caps.agents.map(\.displayText).joined(separator: ", ")
-                let tools = caps.tools.joined(separator: ", ")
-                let bits = ["\(caps.os)/\(caps.arch)", agents, tools].filter { !$0.isEmpty }
-                if !bits.isEmpty {
-                    factRow("runs on", bits.joined(separator: " · "))
+                factRow("host", "\(caps.os)/\(caps.arch)")
+                if !caps.agents.isEmpty {
+                    GridRow {
+                        Text("agents")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(K.muted)
+                            .gridColumnAlignment(.trailing)
+                        HStack(spacing: 6) {
+                            ForEach(caps.agents, id: \.app) { agent in
+                                HStack(spacing: 4) {
+                                    Text(agent.displayText)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(K.text)
+                                    Chip(
+                                        text: agent.hooks ? "hooks ok" : "hooks missing",
+                                        color: agent.hooks ? K.working : K.blocked
+                                    )
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(K.recessed, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            }
+                        }
+                    }
+                }
+                if !caps.tools.isEmpty {
+                    GridRow {
+                        Text("tools")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(K.muted)
+                            .gridColumnAlignment(.trailing)
+                        Text(caps.tools.joined(separator: " · "))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(K.text2)
+                            .textSelection(.enabled)
+                    }
+                }
+                if !caps.workspace.repos.isEmpty {
+                    factRow("repos", caps.workspace.repos.joined(separator: ", "), mono: true)
                 }
             }
             factRow("heard", worker.lastSeenAt.map(agoLong) ?? (worker.observation.isCurrent ? "just now" : "never"))
@@ -557,13 +695,20 @@ private struct WorkerCard: View {
                     .foregroundStyle(K.muted)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
+                    let liveByAlias = Dictionary((worker.live ?? []).map { ($0.alias, $0) }, uniquingKeysWith: { a, _ in a })
                     ForEach(worker.attempts) { a in
+                        let liveBlock = liveByAlias[a.alias]?.binding?.block
                         Button { onOpenRun(a.attempt.run) } label: {
                             HStack(spacing: 8) {
                                 Text(a.alias)
                                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                                     .foregroundStyle(K.link)
                                 Chip(text: a.phase.rawValue.replacingOccurrences(of: "_", with: " "), color: phaseColor(a.phase))
+                                if let liveBlock, !liveBlock.isEmpty {
+                                    Text(liveBlock)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(K.muted)
+                                }
                                 if a.held {
                                     Chip(text: "held", color: K.blocked)
                                 }
@@ -592,15 +737,22 @@ private struct WorkerCard: View {
     @ViewBuilder
     private var actionsArea: some View {
         let actions = worker.allowedActions
+        let canConfig = worker.state != .revoked
         let canEditGrant = worker.state != .revoked
         let canRotate = worker.kind != .embedded && worker.state != .revoked
 
-        if !actions.isEmpty || canEditGrant || canRotate {
+        if !actions.isEmpty || canConfig || canEditGrant || canRotate {
             if store.runBook.resnapshotting {
                 Text("Syncing with the hub…").font(.system(size: 11.5)).foregroundStyle(K.muted)
             } else if case let .action(action) = mode {
                 WorkerCommandForm(worker: worker, action: action, onBack: { mode = nil }, onDone: { mode = nil })
                     .id("\(worker.worker):\(action.rawValue)")
+            } else if mode == .configure {
+                WorkerConfigForm(
+                    worker: worker,
+                    onBack: { mode = nil }
+                )
+                .id("\(worker.worker):config")
             } else if mode == .editGrant {
                 WorkerGrantForm(
                     worker: worker,
@@ -621,6 +773,10 @@ private struct WorkerCard: View {
                 .id("\(worker.worker):rotate")
             } else {
                 HStack(spacing: 8) {
+                    if canConfig {
+                        Button("Configure") { mode = .configure }
+                            .controlSize(.small)
+                    }
                     if canEditGrant {
                         Button("Edit grant") { mode = .editGrant }
                             .controlSize(.small)
@@ -999,6 +1155,633 @@ private struct WorkerCommandForm: View {
             outcome = res
         case .refused, .unknown:
             outcome = res
+        }
+    }
+}
+
+// MARK: - Centralized worker configuration editor (`GET`/`PATCH /api/v1/workers/{id}/config`)
+
+private struct WorkerConfigForm: View {
+    let worker: WorkerView
+    let onBack: () -> Void
+
+    @Environment(Store.self) private var store
+    @State private var view: WorkerConfigView?
+    @State private var draft: WorkerConfigDraft?
+    @State private var loading = true
+    @State private var loadError: String?
+    @State private var busy = false
+    @State private var outcome: WorkerConfigOutcome?
+    @State private var commandIds = StableCommandId()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if loading && view == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Reading configuration for \(worker.label)…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(K.muted)
+                }
+            } else if let loadError, view == nil {
+                Text(loadError).font(.system(size: 12)).foregroundStyle(K.error)
+                HStack(spacing: 8) {
+                    Button("Back", action: onBack).controlSize(.small)
+                    Button("Retry") { Task { await reload(resetDraft: true) } }.controlSize(.small)
+                }
+            } else if let view, let draftBinding = draftBinding {
+                editorBody(view: view, draft: draftBinding)
+            }
+        }
+        .padding(11)
+        .background(K.elev, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(K.line2))
+        .task { await reload(resetDraft: true) }
+        .onChange(of: worker.configReport?.appliedRevision) { _, _ in
+            guard !busy else { return }
+            Task { await reload(resetDraft: false) }
+        }
+        .onChange(of: worker.config?.revision) { _, _ in
+            guard !busy else { return }
+            Task { await reload(resetDraft: false) }
+        }
+    }
+
+    private var draftBinding: Binding<WorkerConfigDraft>? {
+        guard draft != nil else { return nil }
+        return Binding(
+            get: { draft! },
+            set: { draft = $0 }
+        )
+    }
+
+    @ViewBuilder
+    private func editorBody(view: WorkerConfigView, draft: Binding<WorkerConfigDraft>) -> some View {
+        let sync = view.syncStatus
+        let built = draft.wrappedValue.buildPatch(against: view)
+        let dirty = !built.patch.isEmpty
+        let localCheckouts = (view.report?.local.checkouts ?? [:]).sorted { $0.key < $1.key }
+
+        HStack(spacing: 8) {
+            Text("Configuration for \(view.label)")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(K.text)
+            Chip(text: sync.label, color: K.execution(sync.tone))
+            if let detail = sync.detail {
+                Text(detail).font(.system(size: 11)).foregroundStyle(K.muted)
+            }
+            Spacer()
+            Text("rev \(view.revision)")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(K.muted)
+        }
+
+        Text("Control-plane changes push live without restarting \(view.label). Keys locked in worker.json stay pinned locally.")
+            .font(.system(size: 11.5))
+            .foregroundStyle(K.muted)
+
+        if let ceiling = view.report?.slotsCeiling {
+            Callout(tone: .blocked) {
+                Text("This worker enforces a local slots_ceiling = \(ceiling). Effective slots will never exceed \(ceiling).")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(K.text)
+            }
+        }
+
+        if case let .stale(msg, fresh) = outcome {
+            Callout(tone: .blocked) {
+                Text(fresh != nil ? "\(msg) Loaded rev \(fresh!.revision); review and save again." : msg)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(K.text)
+            }
+        } else if case let .refused(_, msg) = outcome {
+            Text(msg).font(.system(size: 12)).foregroundStyle(K.error)
+        } else if case let .unknown(msg) = outcome {
+            Text(msg).font(.system(size: 12)).foregroundStyle(K.blocked)
+        }
+
+        // Scalar settings
+        configField(view: view, key: .slots, title: "Slots", hint: "0 = unlimited") {
+            HStack(spacing: 8) {
+                TextField("0", text: draft.slots)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 96)
+                    .disabled(busy || view.isLocked(.slots))
+                if let ceiling = view.report?.slotsCeiling,
+                   let desiredSlots = view.desired.slots,
+                   desiredSlots == 0 || desiredSlots > ceiling
+                {
+                    Text("desired \(desiredSlots == 0 ? "unlimited" : String(desiredSlots)), clamped to \(view.effective.slots ?? ceiling)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(K.muted)
+                }
+            }
+        }
+
+        configField(view: view, key: .minDiskMb, title: "Min free disk (MB)", hint: "default 2048 MB") {
+            TextField("2048", text: draft.minDiskMb)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 110)
+                .disabled(busy || view.isLocked(.minDiskMb))
+        }
+
+        configField(view: view, key: .registerDeadlineS, title: "Register deadline (s)", hint: "10–600 s") {
+            TextField("60", text: draft.registerDeadlineS)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 96)
+                .disabled(busy || view.isLocked(.registerDeadlineS))
+        }
+
+        let rexHint = view.report?.rexBackend.map { b in
+            let r = view.report?.rexReason.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
+            return "active: \(b)\(r)"
+        }
+        configField(view: view, key: .rex, title: "Rex backend", hint: rexHint) {
+            Picker("", selection: draft.rex) {
+                Text("auto").tag("auto")
+                Text("api").tag("api")
+                Text("cli").tag("cli")
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(width: 180)
+            .disabled(busy || view.isLocked(.rex))
+        }
+
+        configField(view: view, key: .powerKeepAwake, title: "Keep Mac awake while running", hint: "default on") {
+            Toggle(draft.wrappedValue.powerKeepAwake ? "Enabled" : "Disabled", isOn: draft.powerKeepAwake)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 12))
+                .disabled(busy || view.isLocked(.powerKeepAwake))
+        }
+
+        configField(view: view, key: .powerOnBattery, title: "Keep awake on battery", hint: "default off") {
+            Toggle(draft.wrappedValue.powerOnBattery ? "Enabled" : "Disabled", isOn: draft.powerOnBattery)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 12))
+                .disabled(busy || view.isLocked(.powerOnBattery))
+        }
+
+        configField(view: view, key: .reportUnmanaged, title: "Report local Rex agent panes", hint: "default on · remote prompts & adoption") {
+            Toggle(draft.wrappedValue.reportUnmanaged ? "Enabled" : "Disabled", isOn: draft.reportUnmanaged)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 12))
+                .disabled(busy || view.isLocked(.reportUnmanaged))
+        }
+
+        // Local repo checkouts
+        configField(view: view, key: .checkouts, title: "Local repo checkouts", hint: "owner/name -> local path") {
+            VStack(alignment: .leading, spacing: 6) {
+                if !localCheckouts.isEmpty {
+                    Text("Worker local: " + localCheckouts.map { "\($0.key)=\($0.value)" }.joined(separator: ", "))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(K.muted)
+                        .textSelection(.enabled)
+                }
+                ForEach(draft.checkouts) { $row in
+                    HStack(spacing: 6) {
+                        TextField("owner/name", text: $row.repo)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .frame(width: 145)
+                            .disabled(busy || view.isLocked(.checkouts))
+                        TextField("/Users/jordan/git/owner/name", text: $row.path)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .disabled(busy || view.isLocked(.checkouts))
+                        Button("Remove") {
+                            draft.wrappedValue.checkouts.removeAll { $0.id == row.id }
+                        }
+                        .controlSize(.small)
+                        .disabled(busy || view.isLocked(.checkouts))
+                    }
+                }
+                if !view.isLocked(.checkouts) {
+                    Button("+ Add checkout override") {
+                        draft.wrappedValue.checkouts.append(WorkerCheckoutEntry(repo: "", path: ""))
+                    }
+                    .controlSize(.small)
+                    .disabled(busy)
+                }
+            }
+        }
+
+        // Allowed folders
+        configField(view: view, key: .allowedFolders, title: "Allowed folders", hint: "empty = any owner folder") {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(draft.allowedFolders) { $row in
+                    HStack(spacing: 6) {
+                        TextField("/Users/jordan/git", text: $row.value)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .disabled(busy || view.isLocked(.allowedFolders))
+                        Button("Remove") {
+                            draft.wrappedValue.allowedFolders.removeAll { $0.id == row.id }
+                        }
+                        .controlSize(.small)
+                        .disabled(busy || view.isLocked(.allowedFolders))
+                    }
+                }
+                if !view.isLocked(.allowedFolders) {
+                    Button("+ Add allowed folder") {
+                        draft.wrappedValue.allowedFolders.append(WorkerStringRow(value: ""))
+                    }
+                    .controlSize(.small)
+                    .disabled(busy)
+                }
+            }
+        }
+
+        // Extra PATH dirs
+        configField(view: view, key: .pathDirs, title: "Extra PATH dirs", hint: "prepended to worker PATH") {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(draft.pathDirs) { $row in
+                    HStack(spacing: 6) {
+                        TextField("/opt/homebrew/bin", text: $row.value)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .disabled(busy || view.isLocked(.pathDirs))
+                        Button("Remove") {
+                            draft.wrappedValue.pathDirs.removeAll { $0.id == row.id }
+                        }
+                        .controlSize(.small)
+                        .disabled(busy || view.isLocked(.pathDirs))
+                    }
+                }
+                if !view.isLocked(.pathDirs) {
+                    Button("+ Add PATH dir") {
+                        draft.wrappedValue.pathDirs.append(WorkerStringRow(value: ""))
+                    }
+                    .controlSize(.small)
+                    .disabled(busy)
+                } else {
+                    Text("Locked locally in worker.json — control-plane edits are ignored.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(K.muted)
+                }
+            }
+        }
+
+        if let problem = built.problem {
+            Text(problem).font(.system(size: 11.5)).foregroundStyle(K.error)
+        }
+
+        HStack(spacing: 8) {
+            Button("Close", action: onBack)
+                .controlSize(.small)
+                .disabled(busy)
+            if dirty {
+                Button("Discard") {
+                    self.draft = WorkerConfigDraft.from(view)
+                }
+                .controlSize(.small)
+                .disabled(busy)
+            }
+            Spacer()
+            Button(busy ? "Saving…" : "Save changes") {
+                Task { await applyPatch(view: view, patch: built.patch, toastMessage: "Updated configuration for \(view.label).") }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(K.accent)
+            .controlSize(.small)
+            .disabled(!dirty || built.problem != nil || busy)
+        }
+    }
+
+    @ViewBuilder
+    private func configField<Content: View>(
+        view: WorkerConfigView,
+        key: WorkerConfigKey,
+        title: String,
+        hint: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let src = view.source(for: key)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(K.text)
+                Chip(text: src.label, color: K.execution(src.tone))
+                if let hint, !hint.isEmpty {
+                    Text(hint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(K.muted)
+                }
+                Spacer(minLength: 4)
+                if src == .controlPlane {
+                    Button("Reset to local") {
+                        Task {
+                            await applyPatch(
+                                view: view,
+                                patch: [key.rawValue: NSNull()],
+                                toastMessage: "Reset \(title.lowercased()) on \(view.label) to worker local."
+                            )
+                        }
+                    }
+                    .controlSize(.mini)
+                    .disabled(busy)
+                }
+            }
+            content()
+        }
+        .padding(8)
+        .background(K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(K.line))
+    }
+
+    private func reload(resetDraft: Bool) async {
+        if view == nil { loading = true }
+        let res = await store.runBook.fetchWorkerConfig(worker.worker)
+        loading = false
+        switch res {
+        case let .success(loaded):
+            view = loaded
+            loadError = nil
+            if resetDraft || draft == nil {
+                draft = WorkerConfigDraft.from(loaded)
+            }
+        case let .failure(err):
+            if case let .http(_, msg, _) = err {
+                loadError = msg
+            } else {
+                loadError = "Could not load worker configuration."
+            }
+        }
+    }
+
+    private func applyPatch(view current: WorkerConfigView, patch: [String: Any], toastMessage: String) async {
+        guard !busy else { return }
+        let encodedKey = (try? HubClient.encodeJSONBody(patch)).flatMap { String(data: $0, encoding: .utf8) } ?? UUID().uuidString
+        let cmdId = commandIds.id(for: "\(current.worker)|\(current.revision)|\(encodedKey)")
+        busy = true
+        outcome = nil
+        let res = await store.runBook.patchWorkerConfig(
+            worker: current.worker,
+            expectedRevision: current.revision,
+            patch: patch,
+            commandId: cmdId
+        )
+        busy = false
+        switch res {
+        case let .done(updated):
+            view = updated
+            draft = WorkerConfigDraft.from(updated)
+            store.toast(toastMessage)
+            await store.runBook.refreshWorkers()
+        case let .stale(_, fresh):
+            if let fresh {
+                view = fresh
+                draft = WorkerConfigDraft.from(fresh)
+            }
+            outcome = res
+        case .refused, .unknown:
+            outcome = res
+        }
+    }
+}
+
+// MARK: - Local Mac Worker Enrollment / Leave card (`Settings › Setup & Hub`)
+
+struct WorkerEnrollmentSection: View {
+    var onConnectControlPlane: ((String) -> Void)?
+
+    @Environment(Store.self) private var store
+    @State private var status: LocalWorkerStatus?
+    @State private var loading = false
+    @State private var loadError: String?
+
+    @State private var serverURL = ""
+    @State private var inviteCode = ""
+    @State private var workerName = ""
+    @State private var enrolling = false
+    @State private var enrollError: String?
+    @State private var enrolledPin: LocalWorkerPin?
+
+    @State private var leavingControl: LocalWorkerLinkStatus?
+    @State private var leaveNewKey = false
+    @State private var leaving = false
+    @State private var leaveError: String?
+
+    var body: some View {
+        Section {
+            if loading && status == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Checking this Mac's worker links…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(K.muted)
+                }
+            } else if let loadError, status == nil {
+                Text(loadError)
+                    .font(.system(size: 12))
+                    .foregroundStyle(K.muted)
+            }
+
+            if let status {
+                if status.links.isEmpty {
+                    Text("This Mac is running standalone and is not enrolled with a remote control plane.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(K.muted)
+                } else {
+                    ForEach(status.links) { link in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Text(link.label)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(K.text)
+                                Chip(text: link.state.replacingOccurrences(of: "_", with: " "), color: K.execution(link.tone))
+                                if link.draining {
+                                    Chip(text: "draining", color: K.progress)
+                                }
+                                Spacer()
+                                if let connect = onConnectControlPlane, !link.endpoint.isEmpty {
+                                    Button("Open Studio") { connect(link.endpoint) }
+                                        .controlSize(.small)
+                                }
+                                Button("Leave", role: .destructive) {
+                                    leaveError = nil
+                                    leaveNewKey = false
+                                    leavingControl = link
+                                }
+                                .controlSize(.small)
+                                .disabled(leaving)
+                            }
+                            Text("\(link.endpoint) · enrollment \(link.enrollment)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(K.muted)
+                                .textSelection(.enabled)
+                            if let why = link.why, !why.isEmpty {
+                                Text(why)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(K.blocked)
+                            }
+                        }
+                        .padding(8)
+                        .background(K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(K.line))
+                    }
+                }
+            }
+
+            if let target = leavingControl {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Leave \(target.endpoint)?")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(K.text)
+                    Text("This Mac disconnects from that control plane and clears execution.control if it pointed there.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(K.muted)
+                    Toggle("Also rotate this worker's Ed25519 key (new key)", isOn: $leaveNewKey)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 12))
+                        .disabled(leaving)
+                    if let leaveError {
+                        Text(leaveError).font(.system(size: 11.5)).foregroundStyle(K.error)
+                    }
+                    HStack(spacing: 8) {
+                        Button("Cancel") { leavingControl = nil }
+                            .controlSize(.small)
+                            .disabled(leaving)
+                        Spacer()
+                        Button(leaving ? "Leaving…" : "Leave control plane", role: .destructive) {
+                            Task { await performLeave(target) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(K.error)
+                        .controlSize(.small)
+                        .disabled(leaving)
+                    }
+                }
+                .padding(10)
+                .background(K.elev, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(K.error.opacity(0.35)))
+            }
+
+            if let pin = enrolledPin {
+                Callout(tone: .working) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Enrolled as \(pin.label) with \(pin.endpoint)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(K.text)
+                        HStack(spacing: 8) {
+                            if let connect = onConnectControlPlane {
+                                Button("Connect to Control Plane") { connect(pin.endpoint) }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(K.accent)
+                                    .controlSize(.small)
+                            }
+                            Button("Dismiss") { enrolledPin = nil }
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Enroll this Mac with a Control Plane")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(K.text)
+                TextField("Control plane URL (e.g. https://studio.tailnet.ts.net)", text: $serverURL)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(enrolling)
+                SecureField("One-time invite code (wh_inv_…)", text: $inviteCode)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(enrolling)
+                HStack(spacing: 8) {
+                    TextField("Worker name (optional, defaults to invite label)", text: $workerName)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(enrolling)
+                    Button(enrolling ? "Enrolling…" : "Enroll") {
+                        Task { await performEnroll() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(K.accent)
+                    .controlSize(.small)
+                    .disabled(enrolling || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || inviteCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let enrollError {
+                    Text(enrollError)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(K.error)
+                }
+            }
+            .padding(.top, 2)
+        } header: {
+            HStack {
+                Text("Worker Enrollment")
+                Spacer()
+                Button("Refresh") { Task { await loadStatus() } }
+                    .controlSize(.mini)
+                    .disabled(loading)
+            }
+        } footer: {
+            Text("Enroll this Mac's local worker with a central Studio control plane using an invite code, or leave cleanly.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+        }
+        .task { await loadStatus() }
+    }
+
+    private func loadStatus() async {
+        loading = true
+        let res = await store.runBook.fetchLocalWorkerStatus()
+        loading = false
+        switch res {
+        case let .success(s):
+            status = s
+            loadError = nil
+        case let .failure(err):
+            if case let .http(_, msg, _) = err {
+                loadError = msg
+            } else {
+                loadError = "Local worker status unavailable."
+            }
+        }
+    }
+
+    private func performEnroll() async {
+        guard !enrolling else { return }
+        enrolling = true
+        enrollError = nil
+        let res = await store.runBook.enrollThisWorker(
+            server: serverURL,
+            code: inviteCode,
+            name: workerName.isEmpty ? nil : workerName
+        )
+        enrolling = false
+        switch res {
+        case let .success(resp):
+            enrolledPin = resp.pin
+            inviteCode = ""
+            store.toast("Enrolled with \(resp.pin.endpoint) as \(resp.pin.label).")
+            await loadStatus()
+        case let .failure(err):
+            if case let .http(_, msg, _) = err {
+                enrollError = msg
+            } else {
+                enrollError = "Enrollment failed."
+            }
+        }
+    }
+
+    private func performLeave(_ target: LocalWorkerLinkStatus) async {
+        guard !leaving else { return }
+        leaving = true
+        leaveError = nil
+        let res = await store.runBook.leaveControlPlane(control: target.control, newKey: leaveNewKey)
+        leaving = false
+        switch res {
+        case .success:
+            leavingControl = nil
+            store.toast("Left \(target.endpoint).")
+            await loadStatus()
+        case let .failure(err):
+            if case let .http(_, msg, _) = err {
+                leaveError = msg
+            } else {
+                leaveError = "Could not leave control plane."
+            }
         }
     }
 }

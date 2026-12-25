@@ -32,8 +32,9 @@ until it's back.
 When the laptop wakes, its worker connects again and tells the Studio what
 it holds. Each run it still has goes on as it was: one attempt, the same
 pane, with nothing started twice. An agent that was mid-turn may show an
-API retry. Restarting the laptop's hub, or the Studio's, mid-run does the
-same: the run keeps its one attempt.
+API retry. Restarting the laptop's hub, thin worker daemon
+(`wh worker serve`), or the Studio's hub mid-run does the same: the run
+keeps its one attempt.
 
 However long the laptop sleeps, its runs aren't ended for it. You decide:
 cancel one, or let it wait.
@@ -55,14 +56,17 @@ cancel one, or let it wait.
   <Shot name="fleet-run-asleep-inbox" alt="The Inbox on the Mac Studio with the MacBook Pro asleep: Retry failed webhook deliveries, S-6/r1 on mbp, with when it was last heard, asks to run Bash: pnpm test, with no Approve or Deny; beside it the docket's Chat and its message box say Not heard from mbp since then" />
 - **Its slots stay taken.** A sleeping run still counts against the laptop's
   slots and any account limit, since it may still be running.
-- **Nothing starts from it.** A closed laptop can't start anything. Awake but
-  off the network, the laptop refuses a new docket or start, and makes
-  nothing: new work is the Studio's.
+- **Remote CLI when offline.** Awake but off the network, a remote-first
+  `wh` call to the Studio fails with a connection error rather than opening
+  a duplicate docket locally. Pass `--local` (or `WH_LOCAL=1`) when you
+  want to inspect the laptop's local worker (`wh --local worker status`) or
+  an existing local full hub.
 
 <Aside type="note">
   To keep a run going while you're away, put it on a Mac that stays awake,
-  such as the Studio. A Mac that's locked keeps working if Wheelhouse holds
-  it awake: see [While the Mac is
+  such as the Studio. You can also tune per-worker keep-awake live with
+  `wh workers config mbp --keep-awake true --on-battery false` (or in
+  `~/.config/wheelhouse/worker.json`), as well as [While the Mac is
   locked](/apps/web-phone/#while-the-mac-is-locked).
 </Aside>
 

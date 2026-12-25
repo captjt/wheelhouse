@@ -214,6 +214,9 @@ struct Sidebar: View {
                         row(.active, count: store.dockets.filter(\.isOpen).count, height: rowHeight)
                     case .agents:
                         row(.agents, count: s?.agents.count ?? 0, height: rowHeight)
+                    case .effects:
+                        let effectAlerts = store.runBook.effectAttentionCount
+                        row(.effects, count: effectAlerts, alert: effectAlerts > 0, height: rowHeight)
                     case .team:
                         if let t = s?.team, t.inOne {
                             Label(t.name, systemImage: Place.team.symbol)
@@ -225,8 +228,6 @@ struct Sidebar: View {
                         row(place, height: rowHeight)
                     }
                 }
-                let effectAlerts = store.runBook.effectAttentionCount
-                row(.effects, count: effectAlerts, alert: effectAlerts > 0, height: rowHeight)
             }
             if !views.isEmpty {
                 Section("Views") {
@@ -589,6 +590,27 @@ struct SidebarFoot: View {
                     Text(Flavor.build ?? "Wheelhouse Dev").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
             }
+            // Remote control-plane indicator when not connected to localhost.
+            if !store.hub.isLocalHub {
+                Button {
+                    UserDefaults.standard.set("hub", forKey: "settingsTab")
+                    NSApp.activate()
+                    Windows.openSettings?()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "network").font(.system(size: 10.5)).foregroundStyle(K.accent).frame(width: 14)
+                        Text(store.hub.base.host ?? store.hub.base.absoluteString)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(K.text2)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Connected to remote control plane \(store.hub.base.absoluteString). Click to open Setup & Hub settings.")
+            }
             // Dev has the runtimes, Linear and the hooks off on purpose: no hints to turn them on.
             if let s = store.state, !Flavor.isDev {
                 if !s.hooks { hint("Hooks off", "wh hooks install", "Claude Code's hooks are off, so dockets are named after their panes and turns carry no message.", symbol: "link") }
@@ -711,21 +733,33 @@ struct SidebarFoot: View {
     }
 }
 
-/// The hub isn't answering: say so, and offer to start it.
+/// The hub isn't answering: say so, and offer to start it (local) or retry (remote).
 struct HubDownView: View {
     @Environment(Store.self) private var store
     var body: some View {
-        ContentUnavailableView {
-            Label("The hub isn't running", systemImage: "bolt.horizontal.circle")
-        } description: {
-            Text(Flavor.isDev
-                ? "Wheelhouse Dev shows what its own hub keeps: a copy of your dockets. Start it here, or with `wh-dev up` in a terminal. It runs at login from then on."
-                : "Wheelhouse.app shows what the hub (wh serve) keeps. Start it here, or with `wh up` in a terminal. It runs at login from then on.")
-        } actions: {
-            Button(store.startingHub ? "Starting…" : "Start the hub") { store.startHub() }
-                .buttonStyle(.borderedProminent)
-                .disabled(store.startingHub)
-            SettingsLink { Text("Use another hub…") }
+        if store.hub.isLocalHub {
+            ContentUnavailableView {
+                Label("The hub isn't running", systemImage: "bolt.horizontal.circle")
+            } description: {
+                Text(Flavor.isDev
+                    ? "Wheelhouse Dev shows what its own hub keeps: a copy of your dockets. Start it here, or with `wh-dev up` in a terminal. It runs at login from then on."
+                    : "Wheelhouse.app shows what the hub (wh serve) keeps. Start it here, or with `wh up` in a terminal. It runs at login from then on.")
+            } actions: {
+                Button(store.startingHub ? "Starting…" : "Start the hub") { store.startHub() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(store.startingHub)
+                SettingsLink { Text("Use another hub…") }
+            }
+        } else {
+            ContentUnavailableView {
+                Label("Can't reach the control plane", systemImage: "network.slash")
+            } description: {
+                Text("Wheelhouse couldn't connect to \(store.hub.base.absoluteString). Check your network or Tailscale connection, then retry.")
+            } actions: {
+                Button("Retry") { store.switchHub() }
+                    .buttonStyle(.borderedProminent)
+                SettingsLink { Text("Hub settings…") }
+            }
         }
     }
 }
@@ -773,7 +807,7 @@ struct ShortcutsSheet: View {
             ("Go", [
                 ("⌘K  or  /", "Search dockets and commands"),
                 ("⌘1 … ⌘9", "Inbox, Reviews, Builds, Active, All, Done, Agents, Memory, Recap"),
-                ("G, then I R B A D X N T M P S", "Go to any view (Team when in workspace, Settings)"),
+                ("G, then I R B A D X N F E T M P S", "Go to any view (Traffic, Effects, Team when in workspace, Settings)"),
                 ("⌘R", "Refresh"),
                 ("⌘,", "Settings: standing orders, agents, repos, guides"),
             ]),

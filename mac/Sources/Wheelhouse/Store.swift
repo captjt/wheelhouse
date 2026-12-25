@@ -33,15 +33,23 @@ struct InboxItem: Identifiable, Hashable {
     var fleetReview: FleetReview? = nil
     /// The other Mac it's on, when it's another Mac's.
     var node: String? = nil
+    /// A Fleet v2 remote worker binding's permission prompt (answered via `/api/v1/bindings/{b}/answer`).
+    var remotePrompt: RemotePromptAsk? = nil
+    /// The enrolled worker label when this Inbox item comes from a Fleet v2 remote worker.
+    var remoteWorker: String? = nil
     /// That Mac isn't heard from: greyed, nothing to press.
     var away: Bool { fleetMsg?.away == true || fleetReview?.away == true || live?.away == true }
 
     /// Which agent, when its docket has more than one on it.
     var who: String? { docket?.several == true ? agent?.label : nil }
     /// The block to act on: nil means the docket's lead.
-    var block: String? { agent?.block }
+    var block: String? { remotePrompt?.binding ?? live?.binding ?? agent?.block }
 
-    static func == (a: InboxItem, b: InboxItem) -> Bool { a.id == b.id && a.line == b.line && a.docket == b.docket && a.msg == b.msg && a.pr == b.pr && a.live == b.live && a.fleetMsg == b.fleetMsg && a.fleetReview == b.fleetReview && a.node == b.node }
+    static func == (a: InboxItem, b: InboxItem) -> Bool {
+        a.id == b.id && a.line == b.line && a.docket == b.docket && a.msg == b.msg && a.pr == b.pr
+            && a.live == b.live && a.fleetMsg == b.fleetMsg && a.fleetReview == b.fleetReview
+            && a.node == b.node && a.remotePrompt == b.remotePrompt && a.remoteWorker == b.remoteWorker
+    }
     func hash(into h: inout Hasher) { h.combine(id) }
 }
 
@@ -92,6 +100,14 @@ final class Store {
 
     init() {
         runBook = RunBook(transport: hub)
+    }
+
+    func applyStateForTest(_ next: HubState) {
+        current = next
+        state = next
+        hasState = true
+        publish(next)
+        inbox = Self.inbox(next)
     }
     /// The whole of /api/state. A view that reads it draws again whenever
     /// anything in it changes: a docket's page reads the pieces below, and
@@ -212,6 +228,8 @@ final class Store {
     }
 
     private var stream: Task<Void, Never>?
+    private var retrySleep: Task<Void, Never>?
+    @ObservationIgnored private var reconnectImmediately = false
     /// The current stream told the hub the app posts notifications: only
     /// then does it post them (the hub posts none of its own).
     private(set) var notifying = false
@@ -222,16 +240,75 @@ final class Store {
         if await Notifier.shared.canPost() != notifying { reconnect() }
     }
 
-    /// Follow again from the top: the hub address changed, or whether the
-    /// app posts notifications did.
-    func reconnect() {
+    /// Follow again from the top: the hub address changed (`resetState: true`), or whether the
+    /// app posts notifications did (`resetState: false`).
+    func reconnect(resetState: Bool = false) {
+        reconnectImmediately = true
+        if resetState {
+            resetForHubSwitch(clearNav: true)
+        } else {
+            runBook.resetAndResnapshot()
+        }
         stream?.cancel()
+        retrySleep?.cancel()
+        if resetState {
+            let hub = self.hub
+            Task { await runRefresh(now: true) }
+            Task { await UiPrefs.shared.load(hub: hub) }
+        }
+    }
+
+    /// Switch to a different hub URL: drop all cached state from the previous hub
+    /// (ETag, bytes, memo, dockets, inbox, concerns, selection, RunBook) and reconnect immediately.
+    func switchHub() {
+        reconnect(resetState: true)
+    }
+
+    /// Pure state reset executed when switching hubs so zero cross-hub ETag or state leaks survive.
+    func resetForHubSwitch(clearNav: Bool = true) {
+        // Advance Overtaking so any in-flight refresh from the old hub cannot land.
+        _ = order.begin()
+        stateBytes = nil
+        stateTag = nil
+        stateMemo = [:]
+        current = nil
+        state = nil
+        hasState = false
+        messages = []
+        owner = "you"
+        tasks = []
+        prs = []
+        reviewOn = false
+        reviewPaused = false
+        reviewPost = nil
+        spawnRuntime = "Rex"
+        buildRepos = []
+        me = nil
+        inbox = []
+        concerns = []
+        urgent = 0
+        error = nil
+        live = false
+        wasLive = false
+        named = []
+        everyone = true
+        wholeNext = true
+        epoch += 1
+        refreshes += 1
+        memoryChanges += 1
+        trafficResets += 1
+        if clearNav {
+            Nav.main.selection.removeAll()
+            Nav.main.current = nil
+        }
+        Badge.update(0)
         runBook.resetAndResnapshot()
     }
 
     private func follow() async {
         var wait = 1.0
         while true {
+            reconnectImmediately = false
             let notifies = await Notifier.shared.canPost()
             notifying = notifies
             let task = Task { @MainActor in
@@ -248,8 +325,18 @@ final class Store {
             stream = task
             await task.value
             live = false
-            try? await Task.sleep(for: .seconds(wait))
-            wait = min(wait * 2, 10)
+            if reconnectImmediately {
+                wait = 1.0
+                continue
+            }
+            let sleepDuration = wait
+            let sleeper = Task {
+                _ = try? await Task.sleep(for: .seconds(sleepDuration))
+            }
+            retrySleep = sleeper
+            await sleeper.value
+            retrySleep = nil
+            wait = reconnectImmediately ? 1.0 : min(wait * 2, 10)
         }
     }
 
@@ -551,9 +638,9 @@ final class Store {
     /// reads it, and needn't draw again for each change in the state.)
     var hubDown: Bool { !hasState && error == "The hub isn't running" }
 
-    /// Start the hub at login and now: `wh up`, as in a terminal.
+    /// Start the hub at login and now: `wh up`, as in a terminal. Local hub only.
     func startHub() {
-        guard !startingHub else { return }
+        guard hub.isLocalHub, !startingHub else { return }
         startingHub = true
         Task.detached {
             let result = Shell.run(Shell.wh, ["up"])
@@ -619,14 +706,170 @@ final class Store {
                 }
             }
         }
+        // Remote Fleet v2 permission prompts & asks (from `attention` + `asks[]`), deduplicated by binding.
+        var coveredRemoteBindings = Set<String>()
+        for c in state.attention where c.kind == "prompt" {
+            guard let rp = c.promptAsk else { continue }
+            coveredRemoteBindings.insert(rp.binding)
+            let d = state.byId[rp.docket]
+            let agent = d?.onAgents.first { $0.block == rp.binding }
+            items.append(InboxItem(
+                kind: .blocked,
+                docket: d,
+                docketId: rp.docket,
+                title: d?.title ?? (c.title.isEmpty ? rp.alias : c.title),
+                line: rp.wordsText,
+                at: rp.at ?? c.at,
+                msg: nil,
+                pr: nil,
+                id: "rp:\(rp.binding)",
+                agent: agent,
+                live: d?.remoteAgents.first(where: { $0.binding == rp.binding }),
+                node: rp.worker,
+                remotePrompt: rp,
+                remoteWorker: rp.worker
+            ))
+        }
+        for a in state.asks where a.remote {
+            let d = state.byId[a.docket]
+            let binding = a.binding ?? a.block ?? a.docket
+            if let rp = RemotePromptAsk.fromAsk(a, docket: d) {
+                guard coveredRemoteBindings.insert(rp.binding).inserted else { continue }
+                let agent = d?.onAgents.first { $0.block == rp.binding }
+                items.append(InboxItem(
+                    kind: .blocked,
+                    docket: d,
+                    docketId: rp.docket,
+                    title: d?.title ?? rp.alias,
+                    line: rp.wordsText,
+                    at: rp.at ?? a.since,
+                    msg: nil,
+                    pr: nil,
+                    id: "rp:\(rp.binding)",
+                    agent: agent,
+                    live: d?.remoteAgents.first(where: { $0.binding == rp.binding }),
+                    node: rp.worker,
+                    remotePrompt: rp,
+                    remoteWorker: rp.worker
+                ))
+            } else if a.what == "blocked", !coveredRemoteBindings.contains(binding) {
+                coveredRemoteBindings.insert(binding)
+                let rl = d?.remoteAgents.first(where: { $0.binding == binding }) ?? d?.remoteLive
+                let agent = d?.onAgents.first { $0.block == binding }
+                let label = a.alias ?? appName(a.app)
+                let line = a.msg?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? a.msg! : "\(label) needs you"
+                items.append(InboxItem(
+                    kind: .blocked,
+                    docket: d,
+                    docketId: a.docket,
+                    title: d?.title ?? label,
+                    line: line,
+                    at: a.updatedAt ?? a.since,
+                    msg: nil,
+                    pr: nil,
+                    id: "rp:\(binding)",
+                    agent: agent,
+                    live: rl,
+                    node: a.worker,
+                    remotePrompt: nil,
+                    remoteWorker: a.worker
+                ))
+            } else if a.what == "error", d?.isOpen != false, !coveredRemoteBindings.contains(binding) {
+                coveredRemoteBindings.insert(binding)
+                let rl = d?.remoteAgents.first(where: { $0.binding == binding }) ?? d?.remoteLive
+                let agent = d?.onAgents.first { $0.block == binding }
+                items.append(InboxItem(
+                    kind: .error,
+                    docket: d,
+                    docketId: a.docket,
+                    title: d?.title ?? a.alias ?? a.docket,
+                    line: a.msg ?? "Failed",
+                    at: a.updatedAt ?? a.since,
+                    msg: nil,
+                    pr: nil,
+                    id: "re:\(binding)",
+                    agent: agent,
+                    live: rl,
+                    node: a.worker,
+                    remotePrompt: nil,
+                    remoteWorker: a.worker
+                ))
+            }
+        }
+        // Remote bindings on dockets that finished a turn (or blocked/errored without appearing in asks).
+        for d in state.dockets {
+            for rl in d.remoteAgents {
+                let b = rl.binding ?? rl.block
+                guard !b.isEmpty, !coveredRemoteBindings.contains(b) else { continue }
+                let agent = d.onAgents.first { $0.block == b || $0.block == rl.block }
+                switch rl.state {
+                case .blocked:
+                    coveredRemoteBindings.insert(b)
+                    let rp = RemoteAgent.fromState(rl)?.promptAsk(docket: d.id)
+                    items.append(InboxItem(
+                        kind: .blocked,
+                        docket: d,
+                        docketId: d.id,
+                        title: d.title,
+                        line: rp?.wordsText ?? rl.msg ?? "\(rl.alias ?? appName(rl.app)) needs you",
+                        at: rl.updatedAt ?? rl.since,
+                        msg: nil,
+                        pr: nil,
+                        id: "rp:\(b)",
+                        agent: agent,
+                        live: rl,
+                        node: rl.worker,
+                        remotePrompt: rp,
+                        remoteWorker: rl.worker
+                    ))
+                case .error where d.isOpen:
+                    coveredRemoteBindings.insert(b)
+                    items.append(InboxItem(
+                        kind: .error,
+                        docket: d,
+                        docketId: d.id,
+                        title: d.title,
+                        line: rl.msg ?? "Failed",
+                        at: rl.since,
+                        msg: nil,
+                        pr: nil,
+                        id: "re:\(b)",
+                        agent: agent,
+                        live: rl,
+                        node: rl.worker,
+                        remotePrompt: nil,
+                        remoteWorker: rl.worker
+                    ))
+                case .done where d.isOpen:
+                    coveredRemoteBindings.insert(b)
+                    items.append(InboxItem(
+                        kind: .done,
+                        docket: d,
+                        docketId: d.id,
+                        title: d.title,
+                        line: firstLine(d.lastTurn) ?? "Finished its turn",
+                        at: rl.since ?? d.updatedAt,
+                        msg: nil,
+                        pr: nil,
+                        id: "rd:\(b)",
+                        agent: agent,
+                        live: rl,
+                        node: rl.worker,
+                        remotePrompt: nil,
+                        remoteWorker: rl.worker
+                    ))
+                default: break
+                }
+            }
+        }
         return items.sorted { a, b in a.kind.rawValue != b.kind.rawValue ? a.kind.rawValue < b.kind.rawValue : (a.at ?? "") > (b.at ?? "") }
     }
 
     // `concerns`: what needs a look beyond your asks, the Inbox's Attention.
 
-    /// The hub's attention list, less what's already an ask: a Review's or
-    /// a Build's stop shows in the Inbox as its ask (a review to post, a
-    /// message from Wheelhouse), so it isn't listed twice.
+    /// The hub's attention list, less what's already an ask: a Review's,
+    /// a Build's stop, or a remote permission prompt shows in the Inbox as its
+    /// primary ask, so it isn't listed twice.
     nonisolated static func concerns(_ state: HubState?, inbox: [InboxItem]) -> [Concern] {
         guard let state else { return [] }
         return state.attention.filter { c in
@@ -635,6 +878,11 @@ final class Store {
                 return !inbox.contains { $0.kind == .review && ($0.docketId == c.docket || $0.pr?.key == c.title || $0.pr?.fullKey == c.title) }
             case "build":
                 return !inbox.contains { $0.docketId == c.docket }
+            case "prompt":
+                if let b = c.binding, !b.isEmpty {
+                    return !inbox.contains { $0.remotePrompt?.binding == b || $0.id == "rp:\(b)" }
+                }
+                return true
             default:
                 return true
             }
@@ -702,8 +950,8 @@ final class Store {
                 return
             }
             if let undo, undo != status {
-                toast("\(id) moved to \(status.label)", action: ("Undo", { [weak self] in
-                    Task { await self?.act("/api/dockets/\(id)/set", ["status": undo.rawValue], done: "\(id) is back in \(undo.label)") }
+                toast("\(id) moved to \(status.label)", action: ("Undo", { [weak store = self] in
+                    Task { await store?.act("/api/dockets/\(id)/set", ["status": undo.rawValue], done: "\(id) is back in \(undo.label)") }
                 }))
             } else {
                 toast("\(id) moved to \(status.label)")
@@ -754,8 +1002,14 @@ final class Store {
     /// The same, throwing the hub's refusal (no checks, or running already).
     func startChecks(_ id: String) async throws {
         defer { reload() }
-        let names = try await hub.post("/api/dockets/\(id)/check")["checks"].strings
-        toast("Running \(id)'s checks\(names.isEmpty ? "" : ": " + names.joined(separator: ", "))")
+        let r = try await hub.post("/api/dockets/\(id)/check")
+        let names = r["checks"].strings
+        let list = names.isEmpty ? "" : ": " + names.joined(separator: ", ")
+        if let worker = r["worker"].text, !worker.isEmpty {
+            toast("Dispatched \(id)'s checks\(list) to \(worker)")
+        } else {
+            toast("Running \(id)'s checks\(list)")
+        }
     }
 
     /// An answered decision, as a standing rule in its repo's notes: later
@@ -880,6 +1134,22 @@ final class Store {
         Task { await act("/api/dockets/\(id)/open\(Self.blockQuery(block))", done: "Showing \(whose) pane in \(a?.runtime ?? d?.runtime ?? "Rex")") }
     }
 
+    /// Focus a remote worker binding's pane via `"interactive.v1"` (`POST /api/v1/bindings/{b}/focus`).
+    func focusRemote(binding: String, worker: String) {
+        Task {
+            switch await runBook.remoteFocus(binding: binding) {
+            case .success:
+                toast("Focused pane on \(worker)")
+            case let .failure(err):
+                if case let .http(_, msg, _) = err {
+                    toast(msg, error: true)
+                } else {
+                    toast("Couldn't focus the pane on \(worker)", error: true)
+                }
+            }
+        }
+    }
+
     /// Approve or deny an agent's prompt: that agent's, or the lead's. The
     /// hub reads the prompt from its runtime again and answers only if it's
     /// the one shown here.
@@ -934,9 +1204,29 @@ final class Store {
     }
 
     /// Message an agent another Mac's worker runs: typed in between its
-    /// turns, never queued.
-    func send(_ id: String, _ text: String, to a: RemoteAgent) async -> Bool {
-        await act("/api/dockets/\(id)/send", ["text": text, "block": a.binding, "nonce": Self.pressNonce(), "queue": false], slow: true) != nil
+    /// turns (or steered mid-turn when `steer == true`), never queued.
+    /// Returns the structured `RemoteDelivered` outcome so callers surface T11 `DeliveryBlock` cleanly.
+    func sendRemote(_ id: String, _ text: String, to a: RemoteAgent, steer: Bool = false) async -> RemoteDelivered {
+        let res = await runBook.sendRemote(docket: id, to: a, text: text, nonce: Self.pressNonce(), steer: steer)
+        switch res {
+        case let .delivered(_, steered):
+            if steered { toast("Sent: \(a.alias) on \(a.worker) reads it at its next step") }
+            reload()
+            await runBook.loadLiveRuns(id)
+        case let .refused(words):
+            toast(words, error: true)
+            reload()
+            await runBook.loadLiveRuns(id)
+        case .unclear, .blocked:
+            reload()
+            await runBook.loadLiveRuns(id)
+        }
+        return res
+    }
+
+    /// Convenience bool wrapper for callers that only need pass/fail.
+    func send(_ id: String, _ text: String, to a: RemoteAgent, steer: Bool = false) async -> Bool {
+        await sendRemote(id, text, to: a, steer: steer).isDelivered
     }
 
     func unqueue(_ id: String, _ q: Int) {

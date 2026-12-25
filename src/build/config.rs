@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::review::config::AgentCfg;
+use crate::review::config::{AgentCfg, GuideSource};
 use crate::review::lua;
 
 #[derive(Clone, Debug)]
@@ -66,7 +66,7 @@ impl Repo {
 /// A check the hub runs in a worktree, at a commit (`checks` in a repo's
 /// table): `test = "cargo test"`, or `lint = { run = "…", required = false,
 /// timeout = 600 }`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CheckSpec {
     pub name: String,
     pub run: String,
@@ -198,8 +198,13 @@ pub fn from_value(path: Option<PathBuf>, raw: Value, review: Option<&crate::revi
             bail!("repos: {slug} isn't owner/name");
         }
         let prev = repos.get(slug).cloned();
-        let checkout = r["checkout"].as_str().map(crate::paths::expand).or(prev.as_ref().map(|p| p.checkout.clone()));
-        let Some(checkout) = checkout else { bail!("repos[\"{slug}\"].checkout is required") };
+        let checkout = r["checkout"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::paths::expand)
+            .or_else(|| prev.as_ref().map(|p| p.checkout.clone()))
+            .unwrap_or_else(|| crate::control::bundles::mirror_path(&crate::paths::state_dir(), slug).unwrap_or_default());
         let plan = match &r["plan"] {
             Value::String(s) if s == "full" || s == "summary" || s == "off" => Some(s.clone()),
             Value::Bool(false) => Some("off".into()),
@@ -368,13 +373,16 @@ impl Config {
     }
 
     /// A guide for the briefs: inline text, a file to read, or nothing.
-    pub fn guide(&self, slot: &str) -> Option<String> {
+    /// Resolve `guides.<slot>` into either a local file path on the control
+    /// plane or inline text so v2 dispatch can upload local files as input blobs
+    /// instead of leaking Studio paths into remote briefs.
+    pub fn guide_source(&self, slot: &str) -> Option<GuideSource> {
         let v = self.raw["guides"][slot].as_str()?;
         let p = crate::paths::expand(v);
         if p.is_absolute() && !v.contains('\n') && p.exists() {
-            return Some(format!("Read `{}` and follow it.", p.display()));
+            return Some(GuideSource::File(p));
         }
-        Some(v.to_string())
+        Some(GuideSource::Inline(v.to_string()))
     }
 }
 
@@ -399,5 +407,12 @@ mod tests {
         assert_eq!(c.repos["o/api"].checkout, PathBuf::from("/src/api"));
         assert_eq!((c.gate("plan"), c.checker.agent.as_str()), ("auto", "codex"));
         assert!(from_value(None, json!({ "gates": { "plan": "maybe" } }), Some(&rc)).is_err());
+
+        // Headless control plane: Review and Build accept repos with omitted `checkout`
+        // (falling back to the headless bare mirror path under `<state_dir>/mirrors/<owner>/<name>.git`).
+        let headless_rc = crate::review::config::from_value("/x".into(), json!({ "repos": { "acme/headless": { "notes": "No checkout here." } } })).unwrap();
+        assert!(headless_rc.repos["acme/headless"].checkout.ends_with("mirrors/acme/headless.git"));
+        let headless_bc = from_value(None, json!({ "repos": { "acme/headless": { "base": "main" } } }), None).unwrap();
+        assert!(headless_bc.repos["acme/headless"].checkout.ends_with("mirrors/acme/headless.git"));
     }
 }

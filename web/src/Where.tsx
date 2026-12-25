@@ -6,8 +6,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { get } from "./api";
-import { fetchV1 } from "./book";
-import { browsePath, crumbs, filterDirs, folderOk, hostKind, hostLabel, remember, type HostInfo, type Listing } from "./hosts";
+import { fetchV1, useWorkers } from "./book";
+import { browsePath, crumbs, filterDirs, folderOk, hostKind, hostLabel, isWorkerHost, remember, workerIdFromHost, type HostInfo, type Listing } from "./hosts";
 import { IconBranch, IconChevron, IconFolder, IconMonitor } from "./icons";
 import { store } from "./live";
 import {
@@ -15,8 +15,13 @@ import {
   buildRawRunSpec,
   choiceFromDefault,
   choiceFromTarget,
+  fetchPlacementRefs,
+  fetchPlacementRepos,
   fetchPreview,
   fetchTargets,
+  isValidRepo,
+  mergeKnownRepos,
+  ownerFolderHosts,
   previewTone,
   PRIORITIES,
   targetKey,
@@ -27,8 +32,11 @@ import {
   type Explanation,
   type PlacementDefault,
   type PlacementTarget,
+  type RepoInfo,
+  type RepoRefs,
   type WhereValue,
 } from "./placement";
+import { errorOf } from "./runs";
 import { Modal } from "./ui";
 
 const LOCAL: HostInfo = { id: "local", kind: "local", name: "This Mac", title: "This Mac", state: "connected", ready: true };
@@ -37,7 +45,15 @@ const FALLBACK_TARGET: PlacementTarget = { kind: "worker", label: "This Mac", re
 /** A host the hub hasn't answered about yet: shown while checking, never silently swapped to This Mac. */
 function pendingHost(id: string): HostInfo {
   const [kind, name] = id.split(/:(.*)/s);
-  return { id, kind: kind === "rex" ? "rex" : "herdr", name: name || id, title: name || id, state: "checking", ready: false, note: "checking" };
+  return {
+    id,
+    kind: kind === "rex" ? "rex" : kind === "worker" ? "worker" : "herdr",
+    name: name || id,
+    title: name || id,
+    state: "checking",
+    ready: false,
+    note: "checking",
+  };
 }
 
 /** Preview debounce delay. */
@@ -83,13 +99,25 @@ export function WherePicker(p: {
   onKeyDown?: (e: React.KeyboardEvent) => void;
 }) {
   const phone = usePhone();
-  const [hosts, setHosts] = useState<HostInfo[]>(() => (p.value.host === "local" ? [LOCAL] : [LOCAL, pendingHost(p.value.host)]));
+  const { workers } = useWorkers();
+  const [legacyHosts, setLegacyHosts] = useState<HostInfo[]>(() =>
+    p.value.host === "local" || isWorkerHost(p.value.host) ? [LOCAL] : [LOCAL, pendingHost(p.value.host)],
+  );
   const [targets, setTargets] = useState<PlacementTarget[]>([FALLBACK_TARGET]);
   const [def, setDef] = useState<PlacementDefault>({ kind: "auto" });
+  const [serverRepos, setServerRepos] = useState<RepoInfo[]>([]);
+  const [refsState, setRefsState] = useState<{
+    repo: string;
+    state: "idle" | "loading" | "ok" | "missing" | "error";
+    refs?: RepoRefs;
+    message?: string;
+  }>({ repo: "", state: "idle" });
+  const [showSha, setShowSha] = useState(() => Boolean(p.value.head.trim()));
   const [browsing, setBrowsing] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [preview, setPreview] = useState<{ state: "idle" | "loading" | "ok" | "error"; explanation?: Explanation; message?: string }>({ state: "idle" });
   const previewTicket = useRef(0);
+  const refsTicket = useRef(0);
   const loadedDefault = useRef(false);
   const userPickedTarget = useRef(false);
   // Keep latest value and onChange in refs so late async responses never overwrite user edits.
@@ -98,25 +126,63 @@ export function WherePicker(p: {
   const onChangeRef = useRef(p.onChange);
   onChangeRef.current = p.onChange;
 
+  const workerHosts = useMemo(() => ownerFolderHosts(workers), [workers]);
+  const hosts = useMemo(() => {
+    const out: HostInfo[] = [...legacyHosts];
+    const seen = new Set(out.map((h) => h.id));
+    for (const wh of workerHosts) {
+      if (!seen.has(wh.id)) {
+        seen.add(wh.id);
+        out.push(wh);
+      }
+    }
+    if (isWorkerHost(p.value.host) && !seen.has(p.value.host)) {
+      const ref = workerIdFromHost(p.value.host);
+      const byLabel = workerHosts.find((h) => h.name === ref);
+      if (!byLabel) out.push(pendingHost(p.value.host));
+    }
+    return out;
+  }, [legacyHosts, workerHosts, p.value.host]);
+
+  // Normalize `worker:<label>` (from /api/state) to `worker:<workerId>` once workers load,
+  // or fall back to This Mac if a previously stored worker is gone or unavailable.
+  useEffect(() => {
+    if (!workers) return;
+    const cur = valueRef.current;
+    const ref = workerIdFromHost(cur.host);
+    if (!ref) return;
+    const byId = workerHosts.find((h) => h.id === cur.host);
+    if (byId) {
+      if (!byId.ready) onChangeRef.current({ ...cur, host: "local", cwd: "" });
+      return;
+    }
+    const byLabel = workerHosts.find((h) => h.name === ref);
+    if (byLabel && byLabel.ready) {
+      onChangeRef.current({ ...cur, host: byLabel.id });
+    } else {
+      onChangeRef.current({ ...cur, host: "local", cwd: "" });
+    }
+  }, [workers, workerHosts]);
+
   // Load folder hosts (This Mac, Rex hosts, Herdr machines) from GET /api/hosts.
   useEffect(() => {
     let live = true;
     const fallBack = () => {
       const cur = valueRef.current;
-      if (cur.host === "local") return;
+      if (cur.host === "local" || isWorkerHost(cur.host)) return;
       onChangeRef.current({ ...cur, host: "local", cwd: "" });
     };
     get<HostInfo[]>("/api/hosts").then(
       (hs) => {
         if (!live) return;
         const list = hs.length ? hs : [LOCAL];
-        setHosts(list);
+        setLegacyHosts(list);
         const cur = valueRef.current;
-        if (!list.some((h) => h.id === cur.host && h.ready)) fallBack();
+        if (!isWorkerHost(cur.host) && !list.some((h) => h.id === cur.host && h.ready)) fallBack();
       },
       () => {
         if (!live) return;
-        setHosts([LOCAL]);
+        setLegacyHosts([LOCAL]);
         fallBack();
       },
     );
@@ -143,6 +209,56 @@ export function WherePicker(p: {
       live = false;
     };
   }, [p.docket]);
+
+  // Load known repos from GET /api/v1/placement/repos.
+  useEffect(() => {
+    let live = true;
+    void fetchPlacementRepos(fetchV1).then((repos) => {
+      if (live) setServerRepos(repos);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const knownRepos = useMemo(() => mergeKnownRepos(serverRepos, p.repos), [serverRepos, p.repos]);
+
+  // Load branches/refs whenever a valid Git repo is entered in Git workspace mode.
+  const trimmedRepo = p.value.repo.trim();
+  useEffect(() => {
+    if (p.value.workspace !== "git" || !isValidRepo(trimmedRepo)) {
+      refsTicket.current++;
+      setRefsState({ repo: trimmedRepo, state: "idle" });
+      return;
+    }
+    const ticket = ++refsTicket.current;
+    setRefsState({ repo: trimmedRepo, state: "loading" });
+    void fetchPlacementRefs(fetchV1, trimmedRepo).then((res) => {
+      if (ticket !== refsTicket.current) return;
+      if (res.ok) {
+        setRefsState({ repo: trimmedRepo, state: "ok", refs: res.refs });
+        const cur = valueRef.current;
+        if (
+          cur.workspace === "git" &&
+          cur.repo.trim() === trimmedRepo &&
+          !cur.head.trim() &&
+          !cur.gitRef?.trim() &&
+          res.refs.default_branch
+        ) {
+          onChangeRef.current({ ...cur, gitRef: res.refs.default_branch });
+        }
+      } else if (res.code === "not_found") {
+        setRefsState({ repo: trimmedRepo, state: "missing", message: res.message });
+      } else {
+        setRefsState({ repo: trimmedRepo, state: "error", message: res.message });
+      }
+    });
+  }, [p.value.workspace, trimmedRepo]);
+
+  // Keep SHA field revealed whenever a commit SHA is present.
+  useEffect(() => {
+    if (p.value.head.trim()) setShowSha(true);
+  }, [p.value.head]);
 
   // Build the preview spec and debounce POST /api/v1/placement/preview by 300 ms.
   const spec = useMemo(
@@ -199,8 +315,18 @@ export function WherePicker(p: {
     setSheetOpen(false);
   };
 
-  const showRequires = p.value.workspace === "git" || p.value.host === "local";
+  const showRequires = p.value.workspace === "git" || p.value.host === "local" || isWorkerHost(p.value.host);
   const showPriority = p.value.workspace === "git" || !p.value.host.startsWith("herdr:");
+  const activeRefs = refsState.repo === trimmedRepo && refsState.state === "ok" ? refsState.refs : undefined;
+  const branches = activeRefs?.branches ?? [];
+  const selectedRef = (p.value.gitRef ?? "").trim();
+  const shaVisible = showSha || Boolean(p.value.head.trim()) || (refsState.repo === trimmedRepo && refsState.state === "missing");
+
+  const pickRepo = (repo: string) => {
+    const info = knownRepos.find((r) => r.repo === repo);
+    set({ repo, gitRef: info?.default_branch ?? "", head: "" });
+    setShowSha(false);
+  };
 
   return (
     <div className="where">
@@ -278,38 +404,115 @@ export function WherePicker(p: {
               className="nd-input"
               placeholder="owner/name"
               value={p.value.repo}
-              onChange={(e) => set({ repo: e.target.value })}
+              onChange={(e) => set({ repo: e.target.value, gitRef: "", head: "" })}
               onKeyDown={p.onKeyDown}
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
             />
           </div>
-          {p.repos && p.repos.length > 0 && (
+          {knownRepos.length > 0 && (
             <div className="where-recent" aria-label="Known repositories">
-              {p.repos.slice(0, 6).map((r) => (
-                <button type="button" key={r} className={`where-chip${r === p.value.repo ? " on" : ""}`} onClick={() => set({ repo: r })} title={r}>
-                  {r}
-                </button>
-              ))}
+              {knownRepos.slice(0, 8).map((r) => {
+                const meta = [
+                  r.default_branch ? `default ${r.default_branch}` : null,
+                  r.configured ? "configured" : r.mirror ? "mirror" : null,
+                  r.workers.length ? `on ${r.workers.join(", ")}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                return (
+                  <button
+                    type="button"
+                    key={r.repo}
+                    className={`where-chip${r.repo === p.value.repo ? " on" : ""}`}
+                    onClick={() => pickRepo(r.repo)}
+                    title={meta ? `${r.repo} (${meta})` : r.repo}
+                  >
+                    {r.repo}
+                  </button>
+                );
+              })}
             </div>
           )}
           <div className="nd-row where-row">
-            <label className="nd-label" htmlFor="where-head">
-              Head
+            <label className="nd-label" htmlFor="where-ref">
+              Branch
             </label>
-            <input
-              id="where-head"
-              className="nd-input mono-s"
-              placeholder="40-character commit SHA"
-              value={p.value.head}
-              onChange={(e) => set({ head: e.target.value })}
-              onKeyDown={p.onKeyDown}
-              autoCapitalize="off"
-              autoCorrect="off"
-              spellCheck={false}
-            />
+            <div className="where-field">
+              {branches.length > 0 ? (
+                <select
+                  id="where-ref"
+                  className="nd-input where-select"
+                  value={selectedRef || activeRefs?.default_branch || ""}
+                  disabled={Boolean(p.value.head.trim())}
+                  onChange={(e) => set({ gitRef: e.target.value, head: "" })}
+                >
+                  {selectedRef && !branches.some((b) => b.name === selectedRef) && (
+                    <option value={selectedRef}>{selectedRef}</option>
+                  )}
+                  {branches.map((b) => (
+                    <option key={b.name} value={b.name}>
+                      {b.name}
+                      {b.name === activeRefs?.default_branch ? " (default)" : ""} · {b.head.slice(0, 7)}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  id="where-ref"
+                  className="nd-input"
+                  placeholder={
+                    refsState.state === "loading"
+                      ? "Loading branches…"
+                      : "Default branch (or branch/ref name)"
+                  }
+                  value={p.value.gitRef ?? ""}
+                  disabled={Boolean(p.value.head.trim())}
+                  onChange={(e) => set({ gitRef: e.target.value })}
+                  onKeyDown={p.onKeyDown}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                />
+              )}
+              <button
+                type="button"
+                className={`btn btn-small where-browse${shaVisible ? " on" : ""}`}
+                onClick={() => {
+                  if (shaVisible && p.value.head.trim()) set({ head: "" });
+                  setShowSha(!shaVisible);
+                }}
+                aria-expanded={shaVisible}
+                title="Pin an exact 40-character commit SHA instead of a branch"
+              >
+                {shaVisible ? "Use branch" : "Commit SHA"}
+              </button>
+            </div>
           </div>
+          {refsState.repo === trimmedRepo && refsState.state === "missing" && !p.value.head.trim() && (
+            <div className="where-ref-note muted small">
+              No local clone or mirror on this hub — enter a 40-character commit SHA below if needed.
+            </div>
+          )}
+          {shaVisible && (
+            <div className="nd-row where-row">
+              <label className="nd-label" htmlFor="where-head">
+                Commit
+              </label>
+              <input
+                id="where-head"
+                className="nd-input mono-s"
+                placeholder="40-character commit SHA (optional override)"
+                value={p.value.head}
+                onChange={(e) => set({ head: e.target.value })}
+                onKeyDown={p.onKeyDown}
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+              />
+            </div>
+          )}
         </>
       )}
 
@@ -492,7 +695,14 @@ function Browser({ host, start, onUse }: { host: HostInfo; start: string; onUse:
   useEffect(() => {
     const n = ++ticket.current;
     setLoading(true);
-    get<Listing>(browsePath(host.id, at)).then(
+    const load =
+      host.kind === "worker"
+        ? fetchV1(browsePath(host.id, at)).then((g) => {
+            if (g.status === 200 && g.body && typeof g.body === "object") return g.body as Listing;
+            throw new Error(errorOf(g).message);
+          })
+        : get<Listing>(browsePath(host.id, at));
+    load.then(
       (l) => {
         if (n !== ticket.current) return;
         setList(l);
@@ -508,7 +718,7 @@ function Browser({ host, start, onUse }: { host: HostInfo; start: string; onUse:
         if (at !== "~" && !list) setAt("~");
       },
     );
-  }, [host.id, at]);
+  }, [host.id, host.kind, at]);
   const dirs = list ? filterDirs(list.dirs, filter) : [];
   const here = list?.path ?? at;
   return (

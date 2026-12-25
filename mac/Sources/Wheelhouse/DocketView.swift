@@ -298,8 +298,8 @@ struct DocketView: View {
             }
             if let l = d.live {
                 let reason = store.state?.staleReason(for: l)
-                // Another Mac's docket: its panes are that Mac's; Peek shows their screen here.
-                if d.penAway == nil {
+                // Another Mac's docket or remote hub: its panes aren't on this Mac; Peek shows their screen here.
+                if d.penAway == nil, store.hub.isLocalHub {
                     Button("Open in \(d.runtime)", systemImage: "terminal") { store.openInRex(d.id) }
                         .controlSize(.small)
                         .disabled(reason != nil)
@@ -309,6 +309,17 @@ struct DocketView: View {
                     .controlSize(.small)
                     .disabled(reason != nil)
                     .help(reason ?? "Peek at the pane")
+            } else if let r = RemoteAgent.mostUrgent(in: store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents)) {
+                Button("Focus on \(r.worker)", systemImage: "terminal") {
+                    store.focusRemote(binding: r.binding, worker: r.worker)
+                }
+                .controlSize(.small)
+                .disabled(r.unreachable)
+                .help(r.unreachable ? r.words : "Bring \(r.alias)'s pane to the front on \(r.worker)")
+                Button { nav.peek(d.id, block: r.binding) } label: { Image(systemName: "eye") }
+                    .controlSize(.small)
+                    .disabled(r.unreachable)
+                    .help(r.unreachable ? r.words : "Peek at \(r.alias)'s pane on \(r.worker)")
             }
             Button("Open Docket") { openWindow(id: "docket", value: d.id) }.controlSize(.small)
         }
@@ -336,7 +347,7 @@ struct DocketView: View {
                 if l.stale {
                     StaleChip(live: l, reason: reason)
                 }
-                if d.penAway == nil {
+                if d.penAway == nil, store.hub.isLocalHub {
                     Button { store.openInRex(d.id) } label: { Label("Open in \(d.runtime)", systemImage: "terminal") }
                         .disabled(reason != nil)
                         .help(reason ?? "Bring the agent's pane to the front in \(d.runtime) (O)")
@@ -344,6 +355,17 @@ struct DocketView: View {
                 Button { nav.peek(d.id) } label: { Label("Peek", systemImage: "eye") }
                     .disabled(reason != nil)
                     .help(reason ?? "Peek at the agent's pane here")
+            } else if let r = RemoteAgent.mostUrgent(in: store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents)) {
+                if r.unreachable {
+                    Chip(text: "\(r.worker) unreachable", color: K.blocked)
+                        .help(r.words)
+                }
+                Button { store.focusRemote(binding: r.binding, worker: r.worker) } label: { Label("Focus on \(r.worker)", systemImage: "terminal") }
+                    .disabled(r.unreachable)
+                    .help(r.unreachable ? r.words : "Bring \(r.alias)'s pane to the front on \(r.worker)")
+                Button { nav.peek(d.id, block: r.binding) } label: { Label("Peek", systemImage: "eye") }
+                    .disabled(r.unreachable)
+                    .help(r.unreachable ? r.words : "Peek at \(r.alias)'s pane on \(r.worker)")
             }
             let inspectorOpen = UiPrefs.shared.desktop.inspectorOpen
             Button {
@@ -530,10 +552,14 @@ struct DocketBody: View {
                             AnswerButtons(d: d, block: block, live: l)
                         } else if let on = l.answerOn, !l.away {
                             Text("Answer it on \(macName(on))").font(.system(size: 12)).foregroundStyle(K.muted)
-                        } else {
+                        } else if store.hub.isLocalHub {
                             Button("Answer in \(runtime)") { store.openInRex(d.id, block: block) }
                                 .disabled(reason != nil)
                                 .help(reason ?? "Answer in \(runtime)")
+                        } else {
+                            Button("Peek pane") { nav.peek(d.id, block: block) }
+                                .disabled(reason != nil)
+                                .help(reason ?? "Peek at the pane here")
                         }
                     }
                 } else if l.state == .error {
@@ -544,6 +570,50 @@ struct DocketBody: View {
                                 if d.several { StaleChip(live: l, reason: reason) }
                             }
                             if let m = l.msg { Text(m).font(.system(size: 12.5)).foregroundStyle(K.text2).textSelection(.enabled) }
+                        }
+                    }
+                }
+            }
+            // Active remote Fleet v2 asks and errors above the fold.
+            ForEach(store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents)) { r in
+                if let rp = r.promptAsk(docket: d.id) {
+                    PromptCard(ask: rp, onPeek: { nav.peek(d.id, block: r.binding) })
+                } else if let qLive = r.pickerLive(fallbackApp: d.agent?.app) {
+                    Callout(tone: .blocked) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text("\(r.alias) on \(r.worker) is waiting on you · question")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Spacer(minLength: 8)
+                                Button("Peek", systemImage: "eye") { nav.peek(d.id, block: r.binding) }
+                                    .controlSize(.small)
+                            }
+                            QuestionPicker(id: d.id, block: r.binding, live: qLive) {
+                                if let m = r.prompt?.words {
+                                    Text(m).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(K.text2)
+                                }
+                            }
+                        }
+                    }
+                } else if r.waiting && !r.unreachable {
+                    Callout(tone: .blocked) {
+                        Text("\(r.alias) on \(r.worker) is waiting on you")
+                            .font(.system(size: 13, weight: .semibold))
+                        Spacer(minLength: 8)
+                        Button("Peek", systemImage: "eye") { nav.peek(d.id, block: r.binding) }
+                            .controlSize(.small)
+                        Button("Focus on \(r.worker)", systemImage: "terminal") {
+                            store.focusRemote(binding: r.binding, worker: r.worker)
+                        }
+                        .controlSize(.small)
+                    }
+                } else if r.state == .error && !r.unreachable {
+                    Callout(tone: .error) {
+                        HStack(spacing: 8) {
+                            Text("\(r.alias) on \(r.worker) failed").font(.system(size: 13, weight: .semibold))
+                            Spacer(minLength: 8)
+                            Button("Peek", systemImage: "eye") { nav.peek(d.id, block: r.binding) }
+                                .controlSize(.small)
                         }
                     }
                 }
@@ -943,7 +1013,7 @@ struct Chips: View {
             .disabled(d.penAway != nil)
             if let l = d.live {
                 HStack(spacing: 5) { LiveIcon(state: l.state, size: 12); Text(l.state.word) }.modifier(ChipLook(tint: K.live(l.state)))
-            } else if let r = RemoteAgent.of(d.onAgents.first, in: store.runBook.remoteAgents(for: d.id)) {
+            } else if let r = RemoteAgent.mostUrgent(in: store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents)) {
                 HStack(spacing: 5) { LiveIcon(state: r.icon, size: 12); Text(r.words) }.modifier(ChipLook(tint: K.live(r.icon)))
             }
             if let r = d.review {
@@ -1156,7 +1226,7 @@ struct Properties: View {
                 // The lead (or the one agent); the Agents section lists them all.
                 if let a = d.onAgents.first ?? d.leftAgents.first, d.proto != "review", !d.isCall, task == nil {
                     let on = d.onAgents.count
-                    let remote = RemoteAgent.of(a, in: store.runBook.remoteAgents(for: d.id))
+                    let remote = RemoteAgent.of(a, in: store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents))
                     prop(d.several ? "Lead" : "Agent") {
                         HStack(spacing: 6) {
                             AppAvatar(app: a.app, size: 15)
@@ -1178,30 +1248,57 @@ struct Properties: View {
                     }
                     prop(a.runtime) {
                         let reason = store.state?.staleReason(for: a.live)
-                        Button {
-                            if let l = a.live, !l.stale {
-                                // Another Mac's docket: its screen, here; its pane is that Mac's.
-                                if d.penAway == nil { store.openInRex(d.id, block: d.blockFor(a)) } else { nav.peek(d.id, block: d.blockFor(a)) }
-                            }
-                        } label: {
+                        if let remote {
                             HStack(spacing: 6) {
-                                SessionIcon(name: a.rexSession, size: 14)
-                                if a.live?.stale == true {
-                                    Text("\(a.place) · lost").foregroundStyle(K.muted)
-                                } else {
-                                    Text(a.place)
+                                Button {
+                                    store.focusRemote(binding: remote.binding, worker: remote.worker)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        SessionIcon(name: a.rexSession, size: 14)
+                                        Text("\(a.place) · \(remote.worker)")
+                                            .foregroundStyle(remote.unreachable ? K.muted : K.text)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(remote.unreachable)
+                                .help(remote.unreachable ? remote.words : "Focus \(remote.alias)'s pane on \(remote.worker)")
+                                Button { nav.peek(d.id, block: remote.binding) } label: { Image(systemName: "eye") }
+                                    .buttonStyle(.borderless)
+                                    .disabled(remote.unreachable)
+                                    .help(remote.unreachable ? remote.words : "Peek at \(remote.alias)'s pane on \(remote.worker)")
+                            }
+                        } else {
+                            Button {
+                                if let l = a.live, !l.stale {
+                                    // Another Mac's docket or remote hub: its screen, here; its pane is that Mac's.
+                                    if d.penAway == nil, store.hub.isLocalHub { store.openInRex(d.id, block: d.blockFor(a)) } else { nav.peek(d.id, block: d.blockFor(a)) }
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    SessionIcon(name: a.rexSession, size: 14)
+                                    if a.live?.stale == true {
+                                        Text("\(a.place) · lost").foregroundStyle(K.muted)
+                                    } else {
+                                        Text(a.place)
+                                    }
                                 }
                             }
+                            .buttonStyle(.plain)
+                            .disabled(a.live == nil || reason != nil)
+                            .help(reason ?? (a.live == nil ? "" : (store.hub.isLocalHub ? "Open the pane in \(a.runtime)" : "Peek at the pane")))
                         }
-                        .buttonStyle(.plain)
-                        .disabled(a.live == nil || reason != nil)
-                        .help(reason ?? (a.live == nil ? remote.map { "Its pane is on \($0.worker)" } ?? "" : "Open the pane in \(a.runtime)"))
                     }
                     if let cwd = a.cwd {
                         prop("Folder") {
-                            Button(shortPath(cwd)) { NSWorkspace.shared.open(URL(fileURLWithPath: cwd)) }
-                                .buttonStyle(.plain).help("\(cwd)\nClick to open it in Finder")
-                                .contextMenu { Button("Copy Path") { copy(cwd) } }
+                            if store.hub.isLocalHub && remote == nil {
+                                Button(shortPath(cwd)) { NSWorkspace.shared.open(URL(fileURLWithPath: cwd)) }
+                                    .buttonStyle(.plain).help("\(cwd)\nClick to open it in Finder")
+                                    .contextMenu { Button("Copy Path") { copy(cwd) } }
+                            } else {
+                                Button(shortPath(cwd)) { copy(cwd) }
+                                    .buttonStyle(.plain).help("\(cwd)\nRemote path — click to copy")
+                                    .contextMenu { Button("Copy Path") { copy(cwd) } }
+                            }
                         }
                     }
                     if let s = a.session ?? d.session {
@@ -1431,7 +1528,7 @@ struct AgentLine: View {
 
     var body: some View {
         let l = a.live
-        let remote = RemoteAgent.of(a, in: store.runBook.remoteAgents(for: d.id))
+        let remote = RemoteAgent.of(a, in: store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents))
         let state = l?.state ?? remote?.icon
         let reason = store.state?.staleReason(for: l)
         let block = d.blockFor(a)
@@ -1446,6 +1543,9 @@ struct AgentLine: View {
                     Text(a.runtime).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 1)
                         .overlay(Capsule().strokeBorder(K.line))
+                    if let remote {
+                        Chip(text: "on \(remote.worker)", color: remote.unreachable ? K.blocked : K.muted)
+                    }
                     StaleChip(live: l, reason: reason)
                 }
                 .font(.system(size: 12))
@@ -1474,12 +1574,14 @@ struct AgentLine: View {
                 // Under what it asks, so a narrow column keeps the line above whole.
                 if let l, a.on, l.state == .blocked, l.answerable {
                     AnswerButtons(d: d, block: block, live: l, small: true).padding(.top, 3)
+                } else if let remote, a.on, let rp = remote.promptAsk(docket: d.id) {
+                    PromptCard(ask: rp, row: true, onPeek: { nav.peek(d.id, block: remote.binding) }).padding(.top, 3)
                 }
             }
             Spacer(minLength: 8)
             if l != nil, a.on {
                 HStack(spacing: 6) {
-                    if d.penAway == nil {
+                    if d.penAway == nil, store.hub.isLocalHub {
                         Button("Open in \(a.runtime)", systemImage: "terminal") { store.openInRex(d.id, block: block) }
                             .labelStyle(.iconOnly)
                             .disabled(reason != nil)
@@ -1488,6 +1590,19 @@ struct AgentLine: View {
                     Button { nav.peek(d.id, block: block) } label: { Image(systemName: "eye") }
                         .disabled(reason != nil)
                         .help(reason ?? "Peek at \(a.label)'s pane here")
+                }
+                .controlSize(.small)
+            } else if let remote, a.on {
+                HStack(spacing: 6) {
+                    Button("Focus on \(remote.worker)", systemImage: "terminal") {
+                        store.focusRemote(binding: remote.binding, worker: remote.worker)
+                    }
+                    .labelStyle(.iconOnly)
+                    .disabled(remote.unreachable)
+                    .help(remote.unreachable ? remote.words : "Bring \(a.label)'s pane to the front on \(remote.worker)")
+                    Button { nav.peek(d.id, block: remote.binding) } label: { Image(systemName: "eye") }
+                        .disabled(remote.unreachable)
+                        .help(remote.unreachable ? remote.words : "Peek at \(a.label)'s pane on \(remote.worker)")
                 }
                 .controlSize(.small)
             }
@@ -1528,6 +1643,7 @@ struct Composer: View {
     @State private var dropping = false
     @State private var targetOverride: ComposerTarget?
     @State private var focusSeq = 0
+    @State private var t11Block: RemoteDeliveryBlock?
 
     var body: some View {
         let kind = Compose.kind(text)
@@ -1536,16 +1652,20 @@ struct Composer: View {
         let staleReasons = onLive.map { store.state?.staleReason(for: $0.live) }
         let sugg = Compose.suggestions(text, agents: agents, docket: d.id)
         let warn = Compose.warning(text, agents: agents, stale: staleReasons)
-        let hasAgent = d.talks && (!d.onAgents.isEmpty || d.live != nil)
+        let allRemotes = store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents)
+        let hasAgent = d.talks && (!d.onAgents.isEmpty || d.live != nil || !allRemotes.isEmpty)
         let leadAgent = d.onAgents.first(where: { $0.live != nil }) ?? d.onAgents.first
         let agentName = leadAgent.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
         let target = hasAgent ? (targetOverride ?? defaultComposerTarget(for: d)) : .note
         let targetLive = leadAgent?.live ?? d.live
-        let remote = targetLive == nil ? RemoteAgent.of(leadAgent, in: store.runBook.remoteAgents(for: d.id)) : nil
+        let remote = targetLive == nil ? (RemoteAgent.of(leadAgent, in: allRemotes) ?? allRemotes.first(where: \.ready) ?? allRemotes.first) : nil
+        let activeBlock: RemoteDeliveryBlock? = remote?.deliveryBlock ?? (t11Block?.binding == remote?.binding ? t11Block : nil)
+        let remoteCanSteer = target == .agent && kind == .note && remote?.canSteer(fallbackApp: leadAgent?.app ?? d.agent?.app) == true && activeBlock == nil
         let staleWhy = remote.map { $0.refuses(agentName) } ?? store.state?.staleReason(for: targetLive)
         // Another Mac's agent, busy: its hub takes a message from here only between turns, never queued.
         let busyOn = target == .agent && kind == .note && Fleet.compose(targetLive?.state, penAway: d.penAway) == .wait ? d.penAway : nil
-        let sendBlocked = target == .agent && kind == .note && ((targetLive == nil && remote == nil) || targetLive?.state == .error || staleWhy != nil || busyOn != nil)
+        let sendBlocked = target == .agent && kind == .note && ((targetLive == nil && remote == nil) || targetLive?.state == .error || staleWhy != nil || busyOn != nil || activeBlock != nil)
+        let canSteerInstead = sendBlocked && remoteCanSteer
         let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let trayWarn = tray.contains { $0.failure != nil } ? "Remove the image that couldn't be added" : !Images.ready(tray) ? "Adding the images…" : nil
         let placeholder: String = {
@@ -1557,10 +1677,11 @@ struct Composer: View {
             }
             return "Leave a note on the record… (Markdown) · @agent, /ask, /decide, /task"
         }()
-        let buttonTitle = kind == .note ? (target == .agent ? "Send" : "Note") : Compose.button(kind)
+        let buttonTitle = kind == .note ? (target == .agent ? (canSteerInstead ? "Send now" : "Send") : "Note") : Compose.button(kind)
         let hintText: String = {
             if let trayWarn { return trayWarn }
             if let warn { return warn.text }
+            if canSteerInstead { return "Send now: \(agentName) on \(remote?.worker ?? "worker") reads it at its next step" }
             if let busyOn { return Fleet.waitsWords(agentName, on: busyOn) }
             if sendBlocked, let staleWhy { return staleWhy }
             if blank && !tray.isEmpty {
@@ -1575,6 +1696,14 @@ struct Composer: View {
             return Compose.hint(kind, d.id)
         }()
         VStack(alignment: .leading, spacing: 8) {
+            if let activeBlock, target == .agent {
+                DeliveryBlock(block: activeBlock, onPeek: { nav.peek(d.id, block: activeBlock.binding) }) { words in
+                    t11Block = nil
+                    store.toast(words)
+                    store.reload()
+                    Task { await store.runBook.loadLiveRuns(d.id) }
+                }
+            }
             if hasAgent {
                 HStack(spacing: 8) {
                     Picker("Target", selection: Binding(get: { target }, set: { targetOverride = $0 })) {
@@ -1613,7 +1742,7 @@ struct Composer: View {
                     .padding(.vertical, 2)
                 }
             }
-            Editor(text: $text, placeholder: placeholder, minHeight: 40, maxHeight: 240, focus: focusSeq > 0, onSubmit: { if busyOn == nil { send(target: target) } }, onImages: { images, _ in add(images) })
+            Editor(text: $text, placeholder: placeholder, minHeight: 40, maxHeight: 240, focus: focusSeq > 0, onSubmit: { if busyOn == nil { send(target: target, steer: canSteerInstead) } }, onImages: { images, _ in add(images) })
                 .id("composer-\(d.id)-\(focusSeq)")
             if let staleWhy, warn == nil, !sendBlocked {
                 Text(staleWhy)
@@ -1628,15 +1757,15 @@ struct Composer: View {
                     .disabled(tray.count >= Images.maxPer)
                 Text(hintText)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(warn == nil && trayWarn == nil && !sendBlocked ? K.faint : K.blocked)
+                    .foregroundStyle(warn == nil && trayWarn == nil && (!sendBlocked || canSteerInstead) ? K.faint : K.blocked)
                     .lineLimit(1)
                 Spacer()
-                Button(action: { send(target: target) }) { Text("\(buttonTitle)  ⌘↩") }
+                Button(action: { send(target: target, steer: canSteerInstead) }) { Text("\(buttonTitle)  ⌘↩") }
                     .buttonStyle(.borderedProminent)
                     .tint(K.accent)
                     .controlSize(.small)
-                    .disabled((blank && tray.isEmpty) || busy || warn?.blocked == true || trayWarn != nil || sendBlocked)
-                    .help(warn?.blocked == true ? warn!.text : (sendBlocked ? (busyOn.map { Fleet.waitsWords(agentName, on: $0) } ?? staleWhy ?? "\(agentName) isn't running") : ""))
+                    .disabled((blank && tray.isEmpty) || busy || warn?.blocked == true || trayWarn != nil || (sendBlocked && !canSteerInstead))
+                    .help(warn?.blocked == true ? warn!.text : (sendBlocked && !canSteerInstead ? (busyOn.map { Fleet.waitsWords(agentName, on: $0) } ?? staleWhy ?? "\(agentName) isn't running") : ""))
             }
         }
         .padding(12)
@@ -1781,7 +1910,7 @@ struct Composer: View {
         }
     }
 
-    private func send(target: ComposerTarget) {
+    private func send(target: ComposerTarget, steer: Bool = false) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty || !tray.isEmpty, !busy, Images.ready(tray) else { return }
         let submission = resolveComposerSubmission(text: t, target: target, docket: d, hasImages: !tray.isEmpty)
@@ -1791,9 +1920,35 @@ struct Composer: View {
         Task {
             switch submission {
             case let .sendToAgent(body, block):
-                let remote = RemoteAgent.of(d.member(block: block), in: store.runBook.remoteAgents(for: d.id))
-                let went = if let remote { await store.send(d.id, body, to: remote) } else { await store.send(d.id, body, block: block) }
-                if went {
+                let allRemotes = store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents)
+                let remote = RemoteAgent.of(d.member(block: block), in: allRemotes)
+                    ?? (d.live == nil ? (allRemotes.first(where: \.ready) ?? allRemotes.first) : nil)
+                if let remote {
+                    let res = await store.sendRemote(d.id, body, to: remote, steer: steer)
+                    switch res {
+                    case .delivered:
+                        t11Block = nil
+                        if text.trimmingCharacters(in: .whitespacesAndNewlines) == t { text = "" }
+                    case let .unclear(_, b, del):
+                        t11Block = RemoteDeliveryBlock(
+                            binding: b,
+                            delivery: del,
+                            alias: remote.alias,
+                            worker: remote.worker,
+                            words: res.blockDetailWords ?? "It may have gone in."
+                        )
+                    case let .blocked(_, b, del):
+                        t11Block = RemoteDeliveryBlock(
+                            binding: b,
+                            delivery: del,
+                            alias: remote.alias,
+                            worker: remote.worker,
+                            words: res.blockDetailWords ?? "Nothing was sent just now: that one comes first."
+                        )
+                    case .refused:
+                        break
+                    }
+                } else if await store.send(d.id, body, block: block) {
                     if text.trimmingCharacters(in: .whitespacesAndNewlines) == t { text = "" }
                 }
             case let .compose(body):

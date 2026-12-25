@@ -18,7 +18,8 @@ use super::accept::api_error;
 use crate::execution::codes::{ApiError, ErrorCode};
 use crate::execution::ids::WorkerId;
 use crate::execution::spec::{
-    AgentApp, AgentProfile, Placement, Priority, PromptSpec, RawAgent, RawPlacement, RawRunSpec, RawTarget, Resources, RoleKind, RunSpec, SPEC_VERSION, Target, WorkspaceSpec,
+    AgentApp, AgentProfile, Placement, Priority, PromptSpec, RawAgent, RawPlacement, RawRunSpec, RawTarget, RawWorkspace, Resources, RoleKind, RunSpec, SPEC_VERSION, Target,
+    WorkspaceSpec,
 };
 
 /// The submitting endpoint: its worker (none for a phone) and its home
@@ -86,7 +87,7 @@ pub fn raw_of_legacy(b: &Legacy) -> RawRunSpec {
         role: crate::execution::spec::RoleSpec { kind: RoleKind::Agent, instance: None, label: None, round: None },
         agent: RawAgent { app: b.app.clone(), model: None, effort: None },
         prompt: b.prompt.as_ref().map(|p| PromptSpec { text: p.clone(), images: Vec::new() }),
-        workspace: WorkspaceSpec::Folder { path: cwd },
+        workspace: RawWorkspace::Folder { path: cwd },
         placement: Some(placement),
         resources: None,
         priority: None,
@@ -236,13 +237,13 @@ fn placement(p: Option<RawPlacement>, ctx: &Ctx) -> Result<Placement, ApiError> 
 /// hub with `Ctx::here`, so its folder runs pin to the hub's Mac); with a
 /// pool it's refused.
 #[allow(clippy::result_large_err)]
-fn one_mac(w: &WorkspaceSpec, p: Placement, ctx: &Ctx) -> Result<Placement, ApiError> {
+fn one_mac(w: &RawWorkspace, p: Placement, ctx: &Ctx) -> Result<Placement, ApiError> {
     match (w, p) {
-        (WorkspaceSpec::Folder { .. }, Placement::Auto { requires }) => match ctx.worker {
+        (RawWorkspace::Folder { .. }, Placement::Auto { requires }) => match ctx.worker {
             Some(worker) => Ok(Placement::Pin { worker, requires }),
             None => Err(invalid("A folder is on one Mac: start it from the Mac that has the folder, or pin the run to it.")),
         },
-        (WorkspaceSpec::Folder { .. }, Placement::Pool { .. }) => Err(invalid("A folder is on one Mac: pin the run to it.")),
+        (RawWorkspace::Folder { .. }, Placement::Pool { .. }) => Err(invalid("A folder is on one Mac: pin the run to it.")),
         (_, p) => Ok(p),
     }
 }
@@ -329,9 +330,9 @@ pub fn refresh_checkouts(now_ms: u64) {
 /// the worker's Prepare checks it. On another worker or a basic host it must
 /// be absolute already: that machine validates it. A repo is `owner/name`.
 #[allow(clippy::result_large_err)]
-fn workspace(w: WorkspaceSpec, placement: &Placement, ctx: &Ctx) -> Result<WorkspaceSpec, ApiError> {
+fn workspace(w: RawWorkspace, placement: &Placement, ctx: &Ctx) -> Result<WorkspaceSpec, ApiError> {
     match w {
-        WorkspaceSpec::Folder { path } => {
+        RawWorkspace::Folder { path } => {
             let path = path.trim();
             let here = matches!(placement, Placement::Pin { worker, .. } if Some(*worker) == ctx.worker) || matches!(placement, Placement::Auto { .. } if ctx.worker.is_some());
             let expanded = if here { expand(path, &ctx.home) } else { path.to_string() };
@@ -341,11 +342,15 @@ fn workspace(w: WorkspaceSpec, placement: &Placement, ctx: &Ctx) -> Result<Works
             let path = if here { std::fs::canonicalize(&expanded).map(|p| p.to_string_lossy().into_owned()).unwrap_or(expanded) } else { expanded };
             Ok(WorkspaceSpec::Folder { path })
         }
-        WorkspaceSpec::Git { repo, base, head, mode, lineage } => {
+        RawWorkspace::Git { repo, base, head, git_ref, mode, lineage } => {
             let repo = repo.trim().to_string();
             if !repo.contains('/') || !crate::memory::valid_repo(&repo) {
                 return Err(invalid(format!("{repo:?} isn't a repo's owner/name.")));
             }
+            let head = match head.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => crate::execution::ids::GitOid::parse(h).map_err(|e| invalid(format!("Git head {h:?} isn't a 40-char commit SHA: {e}.")))?,
+                None => super::placement::resolve_git_ref(&repo, git_ref.as_deref())?,
+            };
             Ok(WorkspaceSpec::Git { repo, base, head, mode, lineage: trimmed(lineage) })
         }
     }
@@ -443,10 +448,11 @@ mod tests {
         assert_ne!(spec_digest(&old), spec_digest(&spec(raw(serde_json::json!({"mode": "auto"})), &ctx).unwrap()));
         // A Git workspace is unchanged.
         let mut git = raw(serde_json::json!({"mode": "auto"}));
-        git.workspace = WorkspaceSpec::Git {
+        git.workspace = RawWorkspace::Git {
             repo: "acme/api".into(),
             base: None,
-            head: crate::execution::ids::GitOid::parse(&"2".repeat(40)).unwrap(),
+            head: Some("2".repeat(40)),
+            git_ref: None,
             mode: crate::execution::spec::IsolationMode::Isolated,
             lineage: None,
         };

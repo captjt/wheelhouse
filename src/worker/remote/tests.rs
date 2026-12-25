@@ -11,6 +11,7 @@ use crate::control::store as cs;
 use crate::execution::ids::RunId;
 use crate::execution::state::{AttemptPhase, RunStatus};
 use crate::hub::{Shared, TestDir};
+use rusqlite::OptionalExtension;
 use std::path::{Path, PathBuf};
 
 /// A loopback TCP proxy in front of the control plane: what a restart cuts
@@ -715,4 +716,714 @@ async fn the_link_takes_the_fixtures_signed_replies_and_refuses_a_changed_byte()
         assert!(link.exchange(req).await.unwrap_err().to_string().contains("no x-wh-control-sig"));
     }
     server.abort();
+}
+
+/// End-to-end Sprint 3 two-hub test (`config.v1`):
+/// 1. Worker starts with local `worker.json` (`locked_keys: ["path_dirs"]`,
+///    `slots_ceiling: 2`, local `path_dirs`) and reports `config_report` on Register.
+/// 2. Control plane `PATCH /api/v1/workers/{w}/config` pushes `slots`, `min_disk_mb`,
+///    `register_deadline_s`, `allowed_folders`, decoupled `checkouts` (no `review.lua`/`build.lua`),
+///    and a blocked `path_dirs` override live over `/worker/v1/exchange` WITHOUT restarting the worker.
+/// 3. Worker applies them live, respects `locked_keys` + `slots_ceiling`, updates `Capabilities`
+///    (`workspace.repos` + `limits.slots`), and reports `applied_revision == 1` back to Studio.
+/// 4. `wh doctor` (`worker_config` check) flags the locked-key drift & `slots_ceiling` clamp.
+/// 5. `allowed_folders` rejects a folder outside the allowlist at `Prepare` (`GrantProject`),
+///    while allowing a folder inside it.
+/// 6. A `WorkspaceSpec::Git` isolated run on the decoupled checkout repo prepares & runs cleanly
+///    via `LocalClone` with zero `review.lua`/`build.lua` configured!
+#[tokio::test]
+async fn sprint3_live_config_push_locks_allowed_folders_and_decoupled_checkouts() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let cp_dir = TestDir(std::env::temp_dir().join(format!("wh-s3-cp-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&cp_dir.0).unwrap();
+    let a = Plane::start(&cp_dir.0).await;
+
+    // Build a Mac worker with local `worker.json` enabled (locking `path_dirs`, capping `slots_ceiling: 2`).
+    let mut b = Mac::new("s3-cfg").await;
+    let worker_json = b.dir.0.join("worker.json");
+    std::fs::write(
+        &worker_json,
+        json!({
+            "min_disk_mb": 1024,
+            "path_dirs": ["/opt/local/bin"],
+            "locked_keys": ["path_dirs"],
+            "slots_ceiling": 2
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Restart worker cleanly with `use_local_config = true` pointing at `worker_json` (no review/build repos!).
+    for t in b.worker_tasks.drain(..) {
+        t.abort();
+        let _ = t.await;
+    }
+    let mut settings = super::super::Settings::new(wh_bin(), b.dir.0.join("w.sock"));
+    settings.path = Some(format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", b.dir.0.join("bin").display()));
+    settings.gone_grace = Duration::from_millis(600);
+    settings.tick = Duration::from_millis(200);
+    settings.use_local_config = true;
+    settings.worker_config_path = Some(worker_json.clone());
+    b.w = Worker::open(
+        &b.dir.0.join("worker"),
+        settings,
+        Arc::new(super::super::observe::MirrorObserve(b.hub.clone())),
+        super::super::rex::RexAdapter::open(super::super::rex::RexSetting::Cli),
+    )
+    .unwrap();
+    b.start_worker().await;
+
+    // Invite with `projects: ["*"]` so Git workspaces are allowed by grant.
+    let inv_req: crate::control::enroll::InviteRequest =
+        serde_json::from_value(json!({ "label": "mbp", "grant": { "roles": ["agent"], "projects": ["*"], "max_slots": 8 } })).unwrap();
+    let code = crate::control::enroll::invite(&a.shared, inv_req).unwrap().code;
+    let pin = b.w.enroll(&a.url(), &code, Some("mbp"), None).await.unwrap();
+    b.until("mbp registers with config_report", || crate::control::enroll::get_config(&a.shared, "mbp").ok().and_then(|v| v.report).is_some()).await;
+
+    let initial = crate::control::enroll::get_config(&a.shared, "mbp").unwrap();
+    let rep0 = initial.report.expect("initial config_report");
+    assert_eq!(rep0.applied_revision, 0);
+    assert!(rep0.locked_keys.contains("path_dirs"));
+    assert_eq!(rep0.slots_ceiling, Some(2));
+    assert!(rep0.version.is_some());
+    assert_eq!(rep0.rex_backend.as_deref(), Some("cli"));
+
+    // Create a local git clone with an origin remote naming `acme/demo` on the worker host (NO review.lua or build.lua anywhere!).
+    let bare_dir = b.dir.0.join("origin/acme/demo.git");
+    let repo_dir = b.dir.0.join("acme-demo");
+    std::fs::create_dir_all(&bare_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args).current_dir(cwd).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t");
+        for (k, v) in crate::paths::test_git_env() {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&bare_dir, &["init", "--bare", "-b", "main"]);
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+    run_git(&repo_dir, &["remote", "add", "origin", bare_dir.to_str().unwrap()]);
+    run_git(&repo_dir, &["push", "-u", "origin", "main"]);
+    let head_sha = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let allowed_root = b.dir.0.join("allowed");
+    let inside_dir = allowed_root.join("project");
+    let outside_dir = b.dir.0.join("forbidden");
+    std::fs::create_dir_all(&inside_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // Push live configuration from Studio WITHOUT restarting mbp.
+    let patch_req: crate::control::enroll::PatchWorkerConfig = serde_json::from_value(json!({
+        "expected_revision": 0,
+        "command_id": cs::new_id(),
+        "patch": {
+            "slots": 5,
+            "min_disk_mb": 128,
+            "register_deadline_s": 90,
+            "checkouts": { "acme/demo": repo_dir.to_string_lossy() },
+            "allowed_folders": [allowed_root.to_string_lossy()],
+            "path_dirs": ["/blocked/by/lock"]
+        }
+    }))
+    .unwrap();
+    crate::control::enroll::patch_config(&a.shared, "mbp", &patch_req).unwrap();
+
+    // Wait for mbp to receive, apply, and report applied_revision == 1 + updated capabilities live.
+    b.until("mbp applies config rev 1 live without restart", || {
+        crate::control::enroll::get_config(&a.shared, "mbp").ok().is_some_and(|v| {
+            v.report.as_ref().is_some_and(|r| r.applied_revision == 1) && v.capabilities.as_ref().is_some_and(|c| c.workspace.repos.contains("acme/demo") && c.limits.slots == 2)
+        })
+    })
+    .await;
+
+    // Verify live worker runtime settings directly (no restart happened!).
+    assert_eq!(b.w.effective_slots(), 2, "slots clamped by local slots_ceiling=2");
+    assert_eq!(b.w.effective_min_disk_mb(), 128);
+    assert_eq!(b.w.effective_register_deadline(), Duration::from_secs(90));
+    assert_eq!(b.w.effective_path_dirs(), vec!["/opt/local/bin".to_string()], "locked path_dirs preserved");
+    assert!(b.w.effective_checkouts().contains_key("acme/demo"));
+
+    // Verify wh doctor surfaces locked-key drift & slots_ceiling clamping.
+    let doc = crate::control::health::all(&a.shared).unwrap();
+    let wc: Vec<_> = doc.iter().filter(|c| c.check == "worker_config").collect();
+    assert!(wc.iter().any(|c| c.text.contains("locally locked") && c.text.contains("path_dirs")), "{wc:?}");
+    assert!(wc.iter().any(|c| c.text.contains("slots_ceiling") && c.text.contains("2")), "{wc:?}");
+
+    // Folder outside `allowed_folders` fails permanently at Prepare (`prepare_failed`, never requeued).
+    let bad_run = a.submit(pin.worker, &outside_dir, "outside");
+    until_phase(&b, &a, bad_run, 1, AttemptPhase::Ended).await;
+    let bad_att = a.attempt(bad_run, 1);
+    assert_eq!(bad_att.outcome, Some(crate::execution::codes::Outcome::NotStarted));
+    assert_eq!(bad_att.end_reason, Some(crate::execution::codes::ReasonCode::PrepareFailed));
+    assert_eq!(a.run(bad_run).status, RunStatus::Ended);
+
+    // Folder inside `allowed_folders` succeeds and reaches Running!
+    let ok_run = a.submit(pin.worker, &inside_dir, "inside");
+    until_phase(&b, &a, ok_run, 1, AttemptPhase::Running).await;
+    // Cancel ok_run cleanly so slots stay free.
+    crate::control::dispatch::cancel(
+        &a.shared,
+        &crate::control::dispatch::Submitter::Owner,
+        ok_run,
+        crate::control::dispatch::Cancel::plain(crate::control::dispatch::Pane::Close, None),
+    )
+    .unwrap();
+    until_phase(&b, &a, ok_run, 1, AttemptPhase::Ended).await;
+
+    // Decoupled Git run on `acme/demo` prepares via LocalClone (no review.lua / build.lua) and reaches Running!
+    let git_spec = json!({
+        "v": 1,
+        "target": { "kind": "new_docket" },
+        "role": { "kind": "agent" },
+        "agent": { "app": "claude-code" },
+        "prompt": { "text": "check decoupled clone" },
+        "workspace": { "kind": "git", "repo": "acme/demo", "head": head_sha, "mode": "isolated" },
+        "placement": { "mode": "pin", "worker": pin.worker },
+    });
+    let git_req: crate::execution::spec::RunRequest = serde_json::from_value(json!({ "v": 1, "request_id": cs::new_id(), "spec": git_spec })).unwrap();
+    let git_run = crate::control::dispatch::submit(
+        &a.shared,
+        &crate::control::dispatch::Submitter::Owner,
+        git_req,
+        crate::control::dispatch::Origin::Api,
+        crate::control::dispatch::PolicyInput::start(),
+    )
+    .unwrap()
+    .run;
+    until_phase(&b, &a, git_run, 1, AttemptPhase::Running).await;
+}
+
+/// Sprint 4 Task 4.1: thin worker daemon (`wh worker serve`) boots with ZERO
+/// `wheelhouse.db`, serves `/api/v1/worker/mode` (`"worker"`), `/api/v1/worker/status`,
+/// `/worker/local/v1/*`, and `/agent/v1/*` proxy to Studio, runs a real pinned run
+/// end-to-end, receives live `config.v1` pushes, and leaves zero `wheelhouse.db`.
+#[tokio::test]
+async fn sprint4_thin_worker_serve_zero_db_agent_proxy_and_config_sync() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-s4-thin-{}", cs::new_id().short())));
+    let cp_dir = dir.0.join("cp");
+    let worker_state = dir.0.join("worker-state");
+    let bin = dir.0.join("bin");
+    let work = dir.0.join("work");
+    std::fs::create_dir_all(&cp_dir).unwrap();
+    std::fs::create_dir_all(&worker_state).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    let a = Plane::start(&cp_dir).await;
+
+    // Stand-in agent that runs `wh whoami` inside its own pane (proving peer-PID + `/agent/v1/*` proxy to Studio) & sleeps.
+    let sleep_bin = bin.join("sleep");
+    std::os::unix::fs::symlink("/bin/sleep", &sleep_bin).unwrap();
+    let agent = bin.join("claude");
+    let who_out = dir.0.join("whoami_out");
+    std::fs::write(&agent, format!("#!/bin/sh\n'{}' whoami > '{}' 2>&1\nexec '{}' 600\n", wh_bin().display(), who_out.display(), sleep_bin.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let world_path = dir.0.join("world.json");
+    std::fs::write(&world_path, json!({ "sessions": [], "exec_argv": true, "host_id": "host-thin", "instance_id": "rex-thin-1", "home": dir.0 }).to_string()).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let sock = worker_state.join("worker.sock");
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path)), ("WH_RUNTIME", Some(Path::new("rex"))), ("WH_SOCKET", Some(&sock))]);
+
+    let mut settings = super::super::Settings::new(wh_bin(), sock.clone());
+    settings.path = Some(format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()));
+    settings.gone_grace = Duration::from_millis(600);
+    settings.tick = Duration::from_millis(200);
+    let running =
+        super::super::serve::start(super::super::serve::Options { state_dir: worker_state.clone(), socket: sock.clone(), settings, rex: super::super::rex::RexSetting::Cli })
+            .await
+            .unwrap();
+
+    // Wait for standalone Rex mirror coverage to settle.
+    for _ in 0..200 {
+        if running.worker.observe.coverage() == crate::mirror::Coverage::Complete {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(running.worker.observe.coverage(), crate::mirror::Coverage::Complete);
+
+    // Enroll through the thin daemon's Unix socket (`/api/v1/worker/enroll`).
+    let code = a.invite("thin-mbp");
+    let enroll_body = json!({ "server": a.url(), "code": code, "name": "thin-mbp" });
+    let (st, bytes) =
+        tokio::task::spawn_blocking(move || crate::client::call_local("POST", "/api/v1/worker/enroll", &[], Some(&enroll_body), Duration::from_secs(10))).await.unwrap().unwrap();
+    assert_eq!(st, 200, "enroll failed: {}", String::from_utf8_lossy(&bytes));
+    let enrolled: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(enrolled["control_set"], json!(true));
+    let worker_id: WorkerId = serde_json::from_value(enrolled["pin"]["worker"].clone()).unwrap();
+
+    // Wait for registration with Studio.
+    for _ in 0..200 {
+        if a.worker_row(worker_id).2.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(a.worker_row(worker_id).2.is_some(), "thin worker registered with Studio");
+
+    // Verify /api/v1/worker/mode reports mode=worker and the enrolled Studio URL, and /api/v1/worker/status works.
+    let (st, mode_bytes) = tokio::task::spawn_blocking(|| crate::client::call_local("GET", "/api/v1/worker/mode", &[], None, Duration::from_secs(5))).await.unwrap().unwrap();
+    assert_eq!(st, 200);
+    let mode: Value = serde_json::from_slice(&mode_bytes).unwrap();
+    assert_eq!(mode["mode"], json!("worker"));
+    assert_eq!(mode["control"], json!(a.url()));
+
+    // Remote-first `client::call_with` automatically detects the thin worker daemon and routes to Studio!
+    let (st, state_bytes) = tokio::task::spawn_blocking(|| crate::client::call_with("GET", "/api/v1/workers", &[], None, Duration::from_secs(5))).await.unwrap().unwrap();
+    assert_eq!(st, 200, "remote-first call_with failed: {}", String::from_utf8_lossy(&state_bytes));
+    let workers_json: Value = serde_json::from_slice(&state_bytes).unwrap();
+    assert!(workers_json["workers"].as_array().unwrap().iter().any(|w| w["label"] == "thin-mbp"));
+
+    let (st, status_bytes) = tokio::task::spawn_blocking(|| crate::client::call_local("GET", "/api/v1/worker/status", &[], None, Duration::from_secs(5))).await.unwrap().unwrap();
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&status_bytes));
+    let wst: Value = serde_json::from_slice(&status_bytes).unwrap();
+    assert_eq!(wst["links"].as_array().unwrap().len(), 1);
+
+    // Push config.v1 live from Studio to thin worker without restart.
+    let patch_req: crate::control::enroll::PatchWorkerConfig =
+        serde_json::from_value(json!({ "expected_revision": 0, "command_id": cs::new_id(), "patch": { "slots": 3, "min_disk_mb": 256 } })).unwrap();
+    crate::control::enroll::patch_config(&a.shared, "thin-mbp", &patch_req).unwrap();
+    for _ in 0..200 {
+        if running.worker.effective_slots() == 3 && running.worker.effective_min_disk_mb() == 256 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(running.worker.effective_slots(), 3);
+    assert_eq!(running.worker.effective_min_disk_mb(), 256);
+
+    // Run a pinned run on the thin worker and verify `/agent/v1/whoami` proxies cleanly to Studio.
+    let run = a.submit(worker_id, &work, "hello thin worker");
+    for _ in 0..400 {
+        if cs::attempt(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().is_some_and(|x| x.phase == AttemptPhase::Running) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(cs::attempt(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Running);
+
+    for _ in 0..200 {
+        if who_out.is_file() && !std::fs::read_to_string(&who_out).unwrap_or_default().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let who_text = std::fs::read_to_string(&who_out).unwrap();
+    assert!(who_text.contains("thin-mbp") || who_text.contains("D-") || who_text.contains("S-"), "agent `wh whoami` via thin worker proxy failed: {who_text:?}");
+
+    // Confirm ZERO wheelhouse.db was created anywhere in worker_state!
+    assert!(!worker_state.join("wheelhouse.db").exists(), "thin worker must NOT create wheelhouse.db");
+
+    // Clean up stand-in child processes before dropping.
+    let world = World(world_path);
+    for blk in world.blocks(None) {
+        if let Some(pid) = blk["pid"].as_u64() {
+            crate::control::dispatch::tests::kill_pane_pid(pid, &dir.0);
+        }
+    }
+    running.stop();
+}
+
+/// Sprint 4 Task 4.2: unmanaged MacBook Rex pane reporting & adoption (`unmanaged.v1`).
+/// Verifies:
+/// 1. Hand-opened Claude Code pane with a waiting permission prompt in `mbp`'s local Rex
+///    mirror is reported via `unmanaged.v1` -> Studio auto-opens ONE docket, broadcasts
+///    `"needs"`, pushes `Command::AdoptPane` -> `mbp` adopts without restarting the agent.
+/// 2. Studio captures the adopted pane's live screen via `interactive.v1` RPC and approves
+///    its permission prompt via `control::bindings::answer` -> `mbp` presses `"1"`, prompt clears.
+/// 3. Worker restart does NOT open a duplicate docket for the same `(worker, block)`.
+/// 4. Explicit `POST /api/v1/workers/{worker}/adopt` moves/joins the pane onto a target docket.
+/// 5. Setting `report_unmanaged: false` via `config.v1` suppresses new unmanaged pane reporting.
+#[tokio::test]
+async fn sprint4_unmanaged_pane_auto_adopt_prompt_answer_rpc_restart_and_opt_out() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-s4-unmanaged-{}", cs::new_id().short())));
+    let cp_dir = dir.0.join("cp");
+    std::fs::create_dir_all(&cp_dir).unwrap();
+    let a = Plane::start(&cp_dir).await;
+    let mut b = Mac::new("unmanaged").await;
+
+    let code = a.invite("mbp");
+    let pin = b.w.enroll(&a.url(), &code, Some("mbp"), None).await.unwrap();
+    b.until("mbp registers with Studio", || a.worker_row(pin.worker).2.is_some()).await;
+
+    let mut ev_rx = a.shared.lock().events.subscribe();
+
+    // 1. Hand-opened Claude Code pane with waiting permission prompt appears in mbp's local Rex.
+    let prompt_ts = "2026-12-24T12:00:00.000Z";
+    std::fs::write(
+        &b.world.0,
+        json!({
+            "sessions": [{
+                "session_id": "session:hand",
+                "label": "hand",
+                "windows": [{
+                    "window_id": "window:hand-1",
+                    "label": "feature-x",
+                    "blocks": [{
+                        "block_id": "block:hand-1",
+                        "label": "feature-x",
+                        "cwd": "/tmp/feature-x",
+                        "process": "claude",
+                        "screen": "Allow running `git status`?\n1. Yes\n2. No",
+                        "records": [{
+                            "id": "perm-1",
+                            "state": "blocked",
+                            "kind": "permission",
+                            "app": "claude-code",
+                            "msg": "Run git status",
+                            "updated_at": prompt_ts
+                        }]
+                    }]
+                }]
+            }],
+            "exec_argv": true,
+            "host_id": "host-mbp",
+            "instance_id": "rex-boot-1",
+            "home": b.dir.0
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Wait for Studio to auto-open a docket, adopt the pane, project the blocked prompt,
+    // and push Command::AdoptPane back to mbp.
+    b.until("Studio auto-adopts hand-opened pane and mbp stores adoption", || {
+        let adopted_on_cp: Option<(String, String)> = a
+            .shared
+            .lock()
+            .store
+            .conn()
+            .query_row("SELECT binding_id, docket FROM exec_adopted_panes WHERE worker_id = ?1 AND block = 'block:hand-1' AND ended_at IS NULL", [pin.worker.hex()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .ok();
+        let Some((bid_s, _)) = adopted_on_cp else { return false };
+        let Ok(bid) = crate::execution::ids::BindingId::parse(&bid_s) else { return false };
+        let live_has_prompt = a.shared.lock().live.get(bid).is_some_and(|v| v.state.as_deref() == Some("blocked") && v.prompt.is_some());
+        let worker_adopted = b.w.adopted_for(pin.control).iter().any(|ap| ap.block == "block:hand-1");
+        live_has_prompt && worker_adopted
+    })
+    .await;
+
+    // Verify no pane was spawned/restarted by adoption (`creates` stayed 0).
+    assert_eq!(b.world.read()["creates"].as_u64().unwrap_or(0), 0, "adoption must not spawn/restart a pane");
+
+    let (binding_s, auto_docket, generation): (String, String, u32) = a
+        .shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT binding_id, docket, generation FROM exec_adopted_panes WHERE worker_id = ?1 AND block = 'block:hand-1' AND ended_at IS NULL", [pin.worker.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    let binding = crate::execution::ids::BindingId::parse(&binding_s).unwrap();
+
+    // Verify Studio broadcast a `"needs"` event for the auto-opened docket.
+    let mut saw_needs = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if ev["type"] == "needs" && ev["docket"] == auto_docket {
+            saw_needs = true;
+        }
+    }
+    assert!(saw_needs, "Studio should broadcast a `needs` event for the remote unmanaged prompt");
+
+    // 2. Studio captures the adopted pane's live screen via `interactive.v1` RPC.
+    let screen_val = crate::control::bindings::screen(&a.shared, binding, 200).await.unwrap();
+    assert!(screen_val["text"].as_str().unwrap_or("").contains("Allow running `git status`?"), "captured screen: {screen_val}");
+
+    // Studio approves the waiting permission prompt via `control::bindings::answer`.
+    let prompt_digest = a.shared.lock().live.get(binding).and_then(|v| v.prompt).expect("waiting prompt").digest;
+    let ans = crate::control::bindings::answer(
+        &a.shared,
+        binding,
+        &crate::control::bindings::AnswerRequest {
+            nonce: crate::execution::ids::DeliveryId(cs::new_id()),
+            generation,
+            prompt: prompt_digest,
+            choice: crate::execution::input::AnswerChoice::Approve,
+        },
+        crate::control::bindings::Shown::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans.result, "confirmed", "prompt approval failed: {ans:?}");
+    assert!(ans.cleared, "prompt should clear after approving");
+
+    // Verify mbp pressed `"1"` in `block:hand-1` and Studio live state cleared the prompt.
+    let keys = b.world.read()["keys"].as_array().cloned().unwrap_or_default();
+    assert!(keys.iter().any(|k| k["block"] == "block:hand-1" && k["keys"] == json!(["1"])), "expected key `1` sent to block:hand-1: {keys:?}");
+    b.until("Studio clears prompt and marks adopted pane idle", || a.shared.lock().live.get(binding).is_some_and(|v| v.prompt.is_none() && v.state.as_deref() == Some("idle")))
+        .await;
+
+    // 3. Restart worker: adopted pane persists across restart with NO duplicate docket created.
+    b.restart_worker().await;
+    b.until("mbp reconnects after restart", || a.worker_row(pin.worker).3 >= 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let count: i64 = a
+        .shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT COUNT(*) FROM exec_adopted_panes WHERE worker_id = ?1 AND block = 'block:hand-1'", [pin.worker.hex()], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "reconnect/restart must not duplicate adopted pane rows");
+    let still_docket: String =
+        a.shared.lock().store.conn().query_row("SELECT docket FROM exec_adopted_panes WHERE worker_id = ?1 AND block = 'block:hand-1'", [pin.worker.hex()], |r| r.get(0)).unwrap();
+    assert_eq!(still_docket, auto_docket, "restart must keep the same docket");
+
+    // 4. Explicit `POST /api/v1/workers/{worker}/adopt` (used by `wh join S-N`) moves pane to target docket.
+    let target_docket = a.shared.lock().open(&crate::hub::Who::Owner, "explicit-join-target", json!({})).unwrap();
+    let adopt_res = crate::control::enroll::adopt_pane(
+        &a.shared,
+        "mbp",
+        &crate::control::enroll::AdoptPaneRequest { block: "block:hand-1".into(), docket: target_docket.clone(), app: None, label: None },
+    )
+    .unwrap();
+    assert_eq!(adopt_res["docket"], json!(target_docket));
+    b.until("mbp updates adopted pane to explicit target docket", || b.w.adopted_for(pin.control).iter().any(|ap| ap.block == "block:hand-1" && ap.docket == target_docket)).await;
+
+    // 5. Setting `report_unmanaged: false` suppresses reporting & auto-adoption of new hand-opened panes.
+    let opt_out: crate::control::enroll::PatchWorkerConfig =
+        serde_json::from_value(json!({ "expected_revision": 0, "command_id": cs::new_id(), "patch": { "report_unmanaged": false } })).unwrap();
+    crate::control::enroll::patch_config(&a.shared, "mbp", &opt_out).unwrap();
+    b.until("mbp applies report_unmanaged = false live", || !b.w.effective_report_unmanaged()).await;
+
+    let mut wj = b.world.read();
+    wj["sessions"][0]["windows"][0]["blocks"].as_array_mut().unwrap().push(json!({
+        "block_id": "block:hand-2",
+        "label": "private-agent",
+        "cwd": "/tmp/private",
+        "process": "claude",
+        "records": [{ "id": "", "state": "idle", "app": "claude-code", "updated_at": "2026-12-24T12:05:00.000Z" }]
+    }));
+    std::fs::write(&b.world.0, wj.to_string()).unwrap();
+    // Wait for local Rex mirror to see block:hand-2, then give multiple sweep ticks to prove Studio ignores it.
+    b.until("mbp mirror observes block:hand-2", || matches!(b.w.observe.pane("block:hand-2"), crate::worker::observe::Seen::Here(_))).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let hand2: Option<String> = a
+        .shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT docket FROM exec_adopted_panes WHERE worker_id = ?1 AND block = 'block:hand-2'", [pin.worker.hex()], |r| r.get(0))
+        .optional()
+        .unwrap();
+    assert_eq!(hand2, None, "report_unmanaged = false must suppress reporting & auto-docket for block:hand-2");
+}
+
+/// Regression: `AgentProxy::hook` must derive `cwd` exclusively from the
+/// launch's trusted `activation.launch.cwd`, NEVER from untrusted caller
+/// `payload.cwd`, so a Folder run cannot exfiltrate memories of another repo.
+#[tokio::test]
+async fn premerge_agent_proxy_hook_ignores_spoofed_payload_cwd() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-premerge-hookcwd-{}", cs::new_id().short())));
+    let cp_dir = dir.0.join("cp");
+    let worker_state = dir.0.join("worker-state");
+    let safe_folder = dir.0.join("safe-folder");
+    let secret_repo = dir.0.join("secret-repo");
+    let bin = dir.0.join("bin");
+    std::fs::create_dir_all(&cp_dir).unwrap();
+    std::fs::create_dir_all(&worker_state).unwrap();
+    std::fs::create_dir_all(&safe_folder).unwrap();
+    std::fs::create_dir_all(&secret_repo).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+
+    // Create a git repo at `secret_repo` whose origin is `acme/secret`.
+    let git_init = std::process::Command::new("git").arg("-C").arg(&secret_repo).args(["init", "-q"]).envs(crate::paths::test_git_env()).status().unwrap();
+    assert!(git_init.success());
+    let git_rem = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&secret_repo)
+        .args(["remote", "add", "origin", "git@github.com:acme/secret.git"])
+        .envs(crate::paths::test_git_env())
+        .status()
+        .unwrap();
+    assert!(git_rem.success());
+
+    let a = Plane::start(&cp_dir).await;
+    // Seed a memory in `acme/secret` on Studio.
+    {
+        let mut core = a.shared.lock();
+        crate::memory::remember(
+            &mut core,
+            &crate::hub::Who::Owner,
+            crate::memory::Write {
+                repo: "acme/secret".into(),
+                body: "SUPER_SECRET_MEMORY_BODY_MARKER".into(),
+                subject: Some("Secret deploy key procedure".into()),
+                summary: Some("Secret deploy key procedure".into()),
+                typ: Some("decision".into()),
+                cites: Vec::new(),
+                taint: Vec::new(),
+                replaces: None,
+                aka: None,
+                source: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // Stand-in agent posts `/agent/v1/hook` with spoofed `payload.cwd = secret_repo`!
+    let sleep_bin = bin.join("sleep");
+    std::os::unix::fs::symlink("/bin/sleep", &sleep_bin).unwrap();
+    let hook_out = dir.0.join("hook_resp.json");
+    let hook_status = dir.0.join("hook_status.txt");
+    let agent = bin.join("claude");
+    let spoof_payload = json!({
+        "event": "SessionStart",
+        "agent": "claude-code",
+        "memory": "digest",
+        "payload": { "session_id": "sess-1", "cwd": secret_repo.to_string_lossy() }
+    });
+    let payload_file = dir.0.join("hook_payload.json");
+    std::fs::write(&payload_file, spoof_payload.to_string()).unwrap();
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\ncurl -sS -o '{}' -w '%{{http_code}}' --unix-socket \"$WH_SOCKET\" -H 'content-type: application/json' -H \"Authorization: Bearer $(cat \"$WH_RUN_TOKEN_FILE\")\" -d @'{}' http://localhost/agent/v1/hook > '{}' 2>&1\nexec '{}' 600\n",
+            hook_out.display(),
+            payload_file.display(),
+            hook_status.display(),
+            sleep_bin.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let world_path = dir.0.join("world.json");
+    std::fs::write(&world_path, json!({ "sessions": [], "exec_argv": true, "host_id": "host-hook", "instance_id": "rex-hook-1", "home": dir.0 }).to_string()).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let sock = worker_state.join("worker.sock");
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path)), ("WH_RUNTIME", Some(Path::new("rex"))), ("WH_SOCKET", Some(&sock))]);
+
+    let mut settings = super::super::Settings::new(wh_bin(), sock.clone());
+    settings.path = Some(format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()));
+    settings.gone_grace = Duration::from_millis(600);
+    settings.tick = Duration::from_millis(200);
+    let running =
+        super::super::serve::start(super::super::serve::Options { state_dir: worker_state.clone(), socket: sock.clone(), settings, rex: super::super::rex::RexSetting::Cli })
+            .await
+            .unwrap();
+
+    for _ in 0..200 {
+        if running.worker.observe.coverage() == crate::mirror::Coverage::Complete {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let code = a.invite("hook-mbp");
+    let pin = running.worker.enroll(&a.url(), &code, Some("hook-mbp"), None).await.unwrap();
+    for _ in 0..200 {
+        if a.worker_row(pin.worker).2.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Run in `safe_folder` (NOT a git repo) and wait for agent hook response.
+    let _run = a.submit(pin.worker, &safe_folder, "work in safe folder");
+    for _ in 0..300 {
+        if hook_status.is_file() && !std::fs::read_to_string(&hook_status).unwrap_or_default().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status_text = std::fs::read_to_string(&hook_status).unwrap_or_default();
+    let resp_text = std::fs::read_to_string(&hook_out).unwrap_or_default();
+    assert_eq!(status_text.trim(), "200", "authenticated /agent/v1/hook must return 200 (body={resp_text})");
+    assert!(!resp_text.contains("SUPER_SECRET_MEMORY_BODY_MARKER"), "spoofed payload.cwd must never leak memories from another repo: {resp_text}");
+    assert!(!resp_text.contains("acme/secret"), "spoofed payload.cwd must not resolve acme/secret: {resp_text}");
+
+    let world = World(world_path);
+    for blk in world.blocks(None) {
+        if let Some(pid) = blk["pid"].as_u64() {
+            crate::control::dispatch::tests::kill_pane_pid(pid, &dir.0);
+        }
+    }
+    running.stop();
+}
+
+/// Regression: `wh worker leave` must delete persisted `config.<control>` and
+/// `adopted.<control>.*` metadata and clear in-memory remote config / adopted
+/// holds so a newly enrolled control plane with a lower config revision works.
+#[tokio::test]
+async fn premerge_worker_leave_clears_config_and_adopted_holds() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-premerge-leave-{}", cs::new_id().short())));
+    let cp_a_dir = dir.0.join("cp-a");
+    let cp_b_dir = dir.0.join("cp-b");
+    std::fs::create_dir_all(&cp_a_dir).unwrap();
+    std::fs::create_dir_all(&cp_b_dir).unwrap();
+    let plane_a = Plane::start(&cp_a_dir).await;
+    let plane_b = Plane::start(&cp_b_dir).await;
+    let b = Mac::new("leave-clean").await;
+
+    let code_a = plane_a.invite("mbp");
+    let pin_a = b.w.enroll(&plane_a.url(), &code_a, Some("mbp"), None).await.unwrap();
+    b.until("mbp registers with plane A", || plane_a.worker_row(pin_a.worker).2.is_some()).await;
+
+    // Seed an agent pane and adopt it for plane A, plus push high-revision config from plane A.
+    std::fs::write(
+        &b.world.0,
+        json!({
+            "sessions": [{
+                "session_id": "session:hand",
+                "label": "hand",
+                "windows": [{
+                    "window_id": "window:1",
+                    "label": "w1",
+                    "blocks": [{
+                        "block_id": "block:leave-1",
+                        "label": "w1",
+                        "cwd": "/tmp",
+                        "process": "claude",
+                        "records": [{ "id": "", "state": "idle", "app": "claude-code", "updated_at": "2026-12-25T12:00:00.000Z" }]
+                    }]
+                }]
+            }],
+            "exec_argv": true,
+            "host_id": "host-leave",
+            "instance_id": "rex-leave-1",
+            "home": b.dir.0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    b.until("mirror sees block:leave-1", || matches!(b.w.observe.pane("block:leave-1"), crate::worker::observe::Seen::Here(_))).await;
+
+    b.w.apply_remote_config(pin_a.control, crate::execution::worker::WorkerConfig { revision: 5, slots: Some(2), rex: Some("api".into()), ..Default::default() });
+    let binding_a = crate::execution::ids::BindingId(cs::new_id());
+    b.w.adopt_pane(pin_a.control, &crate::execution::wire::AdoptPane { block: "block:leave-1".into(), docket: "D-1".into(), binding: binding_a, generation: 1 }).unwrap();
+    assert_eq!(b.w.effective_slots(), 2);
+    assert_eq!(b.w.rex.setting(), crate::worker::rex::RexSetting::Api);
+    assert!(b.w.partition.contains("block:leave-1"));
+
+    // Leave plane A: persisted config + adopted rows and in-memory holds must all clear.
+    b.w.leave(Some(pin_a.control)).unwrap();
+    let cfg_metas = b.w.journal(|j| j.metas(&format!("{}{}", super::super::config::META_CONFIG_PREFIX, pin_a.control.hex()))).unwrap();
+    let adopt_metas = b.w.journal(|j| j.metas(&format!("{}{}.", super::super::META_ADOPTED_PREFIX, pin_a.control.hex()))).unwrap();
+    assert!(cfg_metas.is_empty(), "config.<control> must be deleted on leave: {cfg_metas:?}");
+    assert!(adopt_metas.is_empty(), "adopted.<control>.* must be deleted on leave: {adopt_metas:?}");
+    assert!(b.w.adopted_for(pin_a.control).is_empty());
+    assert!(!b.w.partition.contains("block:leave-1"), "adopted partition hold must clear on leave");
+    assert_eq!(b.w.effective_slots(), u32::MAX, "slots must revert after leaving plane A");
+    assert_eq!(b.w.rex.setting(), crate::worker::rex::RexSetting::Cli, "rex must revert to initial setting after leaving plane A");
+
+    // Enrolling with plane B and pushing lower revision 1 must take effect cleanly without plane A overriding it.
+    let code_b = plane_b.invite("mbp");
+    let pin_b = b.w.enroll(&plane_b.url(), &code_b, Some("mbp"), None).await.unwrap();
+    b.w.apply_remote_config(pin_b.control, crate::execution::worker::WorkerConfig { revision: 1, slots: Some(5), ..Default::default() });
+    assert_eq!(b.w.effective_slots(), 5, "plane B's rev 1 config must not be shadowed by left plane A's rev 5");
 }

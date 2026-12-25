@@ -8,7 +8,7 @@ use crate::execution::wire::ExchangeRequest;
 use serde_json::json;
 
 fn exchange(w: &Welcome, wait_ms: u32) -> ExchangeRequest {
-    ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: Vec::new(), inventory: None, wait_ms }
+    ExchangeRequest { header: w.header.clone(), ack_commands: 0, events: Vec::new(), inventory: None, wait_ms, rpc_replies: Vec::new(), config_report: None, capabilities: None }
 }
 
 /// Grants on the embedded link: its Welcome carries the grant; a change

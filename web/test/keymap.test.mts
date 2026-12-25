@@ -96,7 +96,7 @@ test("default launch route resolves to /inbox", () => {
 test("SIDEBAR_VIEWS order has Memory before Recap and matches Mac Nav.swift Place.order", () => {
   assert.deepEqual(
     SIDEBAR_VIEWS.map((v) => v.id),
-    ["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "team", "memory", "recap", "settings"],
+    ["inbox", "reviews", "builds", "active", "all", "done", "agents", "traffic", "effects", "team", "memory", "recap", "settings"],
   );
   const memIdx = SIDEBAR_VIEWS.findIndex((v) => v.id === "memory");
   const recIdx = SIDEBAR_VIEWS.findIndex((v) => v.id === "recap");
@@ -119,7 +119,7 @@ test("SIDEBAR_VIEWS order has Memory before Recap and matches Mac Nav.swift Plac
   assert.deepEqual(macGoOnly, webGoOnly, "Mac Place.goOnly must match Web main sidebar views without a ⌘ number");
 });
 
-test("GO_MAP includes all views including r, b, p, t, m, s", () => {
+test("GO_MAP includes all views including r, b, e, p, t, m, s", () => {
   assert.deepEqual(GO_MAP, {
     i: "/inbox",
     r: "/reviews",
@@ -129,6 +129,7 @@ test("GO_MAP includes all views including r, b, p, t, m, s", () => {
     x: "/view/done",
     n: "/agents",
     f: "/traffic",
+    e: "/effects",
     t: "/team",
     m: "/memory",
     p: "/recap",

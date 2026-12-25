@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { get, post, pressNonce, staleReason, type Docket, type Live } from "./api";
+import { bindingPickPath, bindingPickerPath } from "./bindings";
 import { useHub } from "./live";
 import { useToast } from "./ui";
 
@@ -31,12 +32,14 @@ type Done = Read & { did: string; cleared: boolean; recorded: boolean; now?: str
 export function QuestionPicker({
   d,
   live,
+  binding,
   fallback = null,
   compact,
   itemKey,
 }: {
   d: Docket;
   live?: Live | null;
+  binding?: string | null;
   fallback?: ReactNode;
   compact?: boolean;
   itemKey?: string;
@@ -44,12 +47,15 @@ export function QuestionPicker({
   const hub = useHub();
   const toast = useToast();
   const l = live ?? d.live;
-  const on = !!l?.pickable && l.state === "blocked";
+  const remoteBinding = binding ?? (l && "remote" in l && l.remote ? l.binding || l.block : null);
+  const on = remoteBinding ? !l?.away && !(l && "unreachable" in l && l.unreachable) : !!l?.pickable && l.state === "blocked";
   const [read, setRead] = useState<Read | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [typingHere, setTypingHere] = useState(false);
   const q = l?.block ? `?block=${encodeURIComponent(l.block)}` : "";
+  const readUrl = remoteBinding ? bindingPickerPath(remoteBinding) : `/api/dockets/${d.id}/picker${q}`;
+  const pickUrl = remoteBinding ? bindingPickPath(remoteBinding) : `/api/dockets/${d.id}/pick`;
   const busyRef = useRef(false);
   // Bumped by each answer: a read that started before it is older than its result, and dropped.
   const gen = useRef(0);
@@ -58,7 +64,7 @@ export function QuestionPicker({
 
   const load = useCallback(() => {
     const at = gen.current;
-    return get<Read>(`/api/dockets/${d.id}/picker${q}`).then(
+    return get<Read>(readUrl).then(
       (r) => {
         if (busyRef.current || at !== gen.current) return;
         if (r.picker) {
@@ -69,7 +75,7 @@ export function QuestionPicker({
       // The hub out of reach for a moment: keep what's shown; an answer is checked anyway.
       () => {},
     );
-  }, [d.id, q]);
+  }, [readUrl]);
 
   // Read it now, when the question changes, and every few seconds: it may be
   // answered in the pane, or move on to the next question. Not while you type
@@ -110,8 +116,8 @@ export function QuestionPicker({
     busyRef.current = true;
     gen.current++;
     setBusy(key);
-    post<Done>(`/api/dockets/${d.id}/pick`, {
-      block: l?.block,
+    post<Done>(pickUrl, {
+      ...(remoteBinding ? {} : { block: l?.block }),
       since: read?.since ?? null,
       checked: o?.checked,
       question: p.question,

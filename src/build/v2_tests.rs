@@ -377,6 +377,54 @@ fn dispatched_launch_strips_credentials_and_blocks_git_push() {
     }
 }
 
+#[test]
+fn v2_build_briefs_upload_local_guides_as_blobs_and_avoid_studio_paths() {
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-build-guides-{}", crate::control::store::new_id().hex())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let plan_guide = dir.0.join("plan-guide.md");
+    let pr_style = dir.0.join("pr-style.md");
+    std::fs::write(&plan_guide, "# Custom Plan Guide\nAlways state rollback steps.\n").unwrap();
+    std::fs::write(&pr_style, "# Custom PR Style\nUse bullet points.\n").unwrap();
+
+    let rc = crate::review::config::from_value(
+        dir.0.join("review.lua"),
+        json!({
+            "repos": { "acme/api": { "checkout": dir.0.display().to_string() } },
+            "guides": { "review": plan_guide.display().to_string() }
+        }),
+    )
+    .unwrap();
+    let cfg = super::config::from_value(
+        None,
+        json!({
+            "guides": {
+                "plan": plan_guide.display().to_string(),
+                "pr_style": pr_style.display().to_string(),
+                "build": "Keep commits atomic."
+            }
+        }),
+        Some(&rc),
+    )
+    .unwrap();
+    let t = make_task("S-42", &GitOid::parse(&"a".repeat(40)).unwrap());
+    let mut extra = Vec::new();
+    let vars = super::steps::vars_v2(&cfg, &t, "you", &mut extra);
+
+    assert!(extra.iter().any(|(n, b)| n == "guide-plan.md" && std::str::from_utf8(b).unwrap().contains("Always state rollback steps")));
+    assert!(extra.iter().any(|(n, b)| n == "guide-pr_style.md" && std::str::from_utf8(b).unwrap().contains("Use bullet points")));
+    let plan_val = vars.get("PLAN_GUIDE").unwrap();
+    assert!(plan_val.contains(".tmp/inputs/brief/guide-plan.md"), "{plan_val}");
+    assert!(!plan_val.contains(&plan_guide.display().to_string()), "must not leak Studio path: {plan_val}");
+    let pr_val = vars.get("PR_STYLE").unwrap();
+    assert!(pr_val.contains(".tmp/inputs/brief/guide-pr_style.md"), "{pr_val}");
+    assert!(!pr_val.contains(&pr_style.display().to_string()), "must not leak Studio path: {pr_val}");
+    assert!(vars.get("BUILD_GUIDE").unwrap().contains("Keep commits atomic."));
+
+    // Review config guide_source resolves both local files and bundled guides directly.
+    assert_eq!(rc.guide_source("acme/api", "review", None, &json!({})).unwrap(), Some(crate::review::config::GuideSource::File(plan_guide)));
+    assert!(matches!(rc.guide_source("acme/api", "style", None, &json!({})).unwrap(), Some(crate::review::config::GuideSource::File(_))));
+}
+
 #[tokio::test]
 async fn v2_role_submission_sets_minor1_features_result_specs_and_bundle_source() {
     let (shared, _dir) = test_hub("submit-roles");

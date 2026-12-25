@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -133,6 +133,9 @@ pub struct DeliveryRequest {
     /// How long the worker may wait for the agent to be ready (0: not at all).
     #[serde(default)]
     pub wait_ms: u64,
+    /// Type mid-turn into a working agent (Claude Code, Codex, Antigravity).
+    #[serde(default)]
+    pub steer: bool,
 }
 
 /// `POST /api/v1/bindings/{binding}/answer`: `prompt` is the digest
@@ -207,10 +210,57 @@ pub enum NotLive {
     Away(String),
 }
 
+/// Look up an active adopted hand-opened pane (`exec_adopted_panes`) as a
+/// synthetic [`BindingRow`] plus `(docket, app, ended)`.
+fn adopted_binding_row(c: &Connection, b: BindingId) -> Result<Option<(BindingRow, String, String, bool)>> {
+    type Row = (String, String, u32, String, String, String, Option<String>);
+    let row: Option<Row> = c
+        .query_row("SELECT worker_id, block, generation, docket, app, label, ended_at FROM exec_adopted_panes WHERE binding_id = ?1", [b.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        })
+        .optional()?;
+    let Some((worker_s, block, generation, docket, app, label, ended_at)) = row else { return Ok(None) };
+    let Ok(worker_id) = WorkerId::parse(&worker_s) else { return Ok(None) };
+    let ended = ended_at.is_some();
+    let row = BindingRow {
+        binding_id: b,
+        run_id: crate::execution::ids::RunId(b.0),
+        n: 0,
+        generation,
+        worker_id,
+        instance: String::new(),
+        session: None,
+        window: None,
+        block: Some(block),
+        label: if label.is_empty() { docket.clone() } else { label },
+        agent_session: None,
+        activation: crate::execution::state::ActivationMode::NotRequired,
+        correlation: None,
+        state: if ended { BindingState::Released } else { BindingState::Live },
+    };
+    Ok(Some((row, docket, app, ended)))
+}
+
 /// The binding `b` as it takes input at `generation`, read now.
 pub fn target(core: &Core, b: BindingId, generation: Option<BindingGen>) -> Result<std::result::Result<Target, NotLive>> {
     let c = core.store.conn();
-    let Some(binding) = cs::binding(c, b)? else { return Ok(Err(NotLive::Missing)) };
+    let Some(binding) = cs::binding(c, b)? else {
+        let Some((adopted, docket, app, ended)) = adopted_binding_row(c, b)? else { return Ok(Err(NotLive::Missing)) };
+        if let Some(g) = generation
+            && g != adopted.generation
+        {
+            return Ok(Err(NotLive::Generation(adopted.generation)));
+        }
+        let alias = format!("{docket}/adopted");
+        if ended {
+            return Ok(Err(NotLive::Gone(format!("{alias}'s agent isn't in that pane now."))));
+        }
+        if let Some(why) = away(core, adopted.worker_id)? {
+            return Ok(Err(NotLive::Away(why)));
+        }
+        let principal = cs::worker_principal(adopted.worker_id);
+        return Ok(Ok(Target { binding: adopted, docket, alias, app, principal, wake_provider: None }));
+    };
     let (Some(run), Some(at)) = (cs::run(c, binding.run_id)?, cs::attempt(c, binding.attempt_ref())?) else { return Ok(Err(NotLive::Missing)) };
     let alias = run.alias();
     if let Some(g) = generation
@@ -297,17 +347,33 @@ pub fn remote_agents(c: &Connection, docket: &str) -> Result<Vec<(BindingRow, cr
 /// `None`: the docket's own path, as today. Several remote agents and none
 /// named is refused: never a guess.
 pub fn remote_on(core: &Core, docket: &str, want: Option<&str>) -> std::result::Result<Option<BindingRow>, String> {
-    let remote = remote_agents(core.store.conn(), docket).map_err(|e| format!("{e:#}"))?;
-    if remote.is_empty() {
+    let mut bindings: Vec<BindingRow> = remote_agents(core.store.conn(), docket).map_err(|e| format!("{e:#}"))?.into_iter().map(|(b, _)| b).collect();
+    if let Ok(mut st) = core.store.conn().prepare(
+        "SELECT a.binding_id FROM exec_adopted_panes a
+         JOIN exec_workers w ON w.worker_id = a.worker_id
+         WHERE a.docket = ?1 AND a.ended_at IS NULL AND w.state IN ('active', 'draining')
+         ORDER BY a.created_at, a.binding_id",
+    ) && let Ok(rows) = st.query_map([docket], |r| r.get::<_, String>(0))
+    {
+        for bid_s in rows.flatten() {
+            if let Ok(bid) = BindingId::parse(&bid_s)
+                && let Ok(Some((b, _, _, false))) = adopted_binding_row(core.store.conn(), bid)
+                && !bindings.iter().any(|x| x.binding_id == b.binding_id)
+            {
+                bindings.push(b);
+            }
+        }
+    }
+    if bindings.is_empty() {
         return Ok(None);
     }
     match want.filter(|w| !w.is_empty()) {
-        Some(w) => Ok(remote.into_iter().map(|(b, _)| b).find(|b| b.binding_id.hex() == w)),
+        Some(w) => Ok(bindings.into_iter().find(|b| b.binding_id.hex() == w)),
         None => {
             let tracked = core.agents.by_block.values().any(|t| t.docket == docket);
-            match remote.as_slice() {
+            match bindings.as_slice() {
                 _ if tracked => Ok(None),
-                [(one, _)] => Ok(Some(one.clone())),
+                [one] => Ok(Some(one.clone())),
                 _ => Err(format!("{docket} has agents on more than one Mac: say which one.")),
             }
         }
@@ -341,8 +407,8 @@ fn refuse(code: ErrorCode, message: impl Into<String>) -> ApiError {
     api_error(code, message)
 }
 
-fn digest_of_text(kind: DeliveryKind, text: &str) -> Digest {
-    Digest::of(format!("{}\n{text}", cs::word(&kind)).as_bytes())
+fn digest_of_text(kind: DeliveryKind, text: &str, steer: bool) -> Digest {
+    if steer { Digest::of(format!("{}:steer\n{text}", cs::word(&kind)).as_bytes()) } else { Digest::of(format!("{}\n{text}", cs::word(&kind)).as_bytes()) }
 }
 
 /// The delivery's row, if it has one.
@@ -398,7 +464,7 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
         return Err(refuse(ErrorCode::Malformed, "That's too long to paste into a pane."));
     }
     let wait_ms = req.wait_ms.min(MAX_WAIT_MS);
-    let digest = digest_of_text(req.kind, text);
+    let digest = digest_of_text(req.kind, text, req.steer);
     let store_err = |e: anyhow::Error| {
         let api = refuse(ErrorCode::Unavailable, "Wheelhouse couldn't keep that delivery just now. Try again.");
         say!("bindings: a delivery failed ({}): {e:#}", api.correlation);
@@ -435,7 +501,28 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
         e.binding = Some(b);
         return Err(e);
     }
-    let delivery = Delivery { delivery: req.delivery_id, binding: b, generation: req.generation, kind: req.kind, text: text.to_string(), wait_ms, dismiss_safe_dialogs: false };
+    if req.steer {
+        if !crate::runtime::steers(&t.app) {
+            return Err(refuse(ErrorCode::InvalidState, format!("{} takes messages when its turn ends: send it without steering.", crate::mirror::app_name(&t.app))));
+        }
+        let features = cs::principal_features(core.store.conn(), &t.principal).map_err(store_err)?;
+        if !features.contains(crate::execution::wire::INTERACTIVE_FEATURE) {
+            return Err(refuse(
+                ErrorCode::UnsupportedFeature,
+                format!("{}'s worker doesn't speak {} yet: send without steering or update Wheelhouse on that worker.", t.alias, crate::execution::wire::INTERACTIVE_FEATURE),
+            ));
+        }
+    }
+    let delivery = Delivery {
+        delivery: req.delivery_id,
+        binding: b,
+        generation: req.generation,
+        kind: req.kind,
+        text: text.to_string(),
+        wait_ms,
+        dismiss_safe_dialogs: false,
+        steer: req.steer,
+    };
     let stored_text = (req.kind != DeliveryKind::InitialPrompt).then_some(text);
     let at = crate::time::now_ms();
     core.store
@@ -509,7 +596,13 @@ pub fn deliver(shared: &Shared, b: BindingId, req: &DeliveryRequest) -> std::res
 pub fn expire(shared: &Shared, id: DeliveryId) -> Result<bool> {
     let mut core = shared.lock();
     let (done, docket) = core.store.write(|tx| {
-        let docket = row(tx.conn(), id)?.and_then(|r| cs::binding(tx.conn(), r.binding).ok().flatten()).and_then(|b| cs::run(tx.conn(), b.run_id).ok().flatten()).map(|r| r.docket);
+        let docket = row(tx.conn(), id)?.and_then(|r| {
+            if let Ok(Some(b)) = cs::binding(tx.conn(), r.binding) {
+                cs::run(tx.conn(), b.run_id).ok().flatten().map(|run| run.docket)
+            } else {
+                adopted_binding_row(tx.conn(), r.binding).ok().flatten().map(|(_, d, _, _)| d)
+            }
+        });
         let done = expire_in(tx.conn(), id)?;
         Ok((done, docket))
     })?;
@@ -550,7 +643,13 @@ enum CommandNow {
 /// same `cmd_seq` and command ID, so the worker's acknowledgments stay
 /// contiguous. A command the worker acknowledged can't be called back.
 fn neutralize(c: &Connection, binding: BindingId, id: DeliveryId) -> Result<CommandNow> {
-    let Some(b) = cs::binding(c, binding)? else { return Ok(CommandNow::Missing) };
+    let b = match cs::binding(c, binding)? {
+        Some(b) => b,
+        None => match adopted_binding_row(c, binding)? {
+            Some((b, _, _, _)) => b,
+            None => return Ok(CommandNow::Missing),
+        },
+    };
     let principal = cs::worker_principal(b.worker_id);
     let mut st = c.prepare("SELECT cmd_seq, state, body FROM exec_outbox WHERE principal = ?1 AND lane = 'input' AND run_id = ?2 AND n = ?3")?;
     let rows: Vec<(i64, String, String)> = st.query_map(params![principal, b.run_id.hex(), b.n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
@@ -627,7 +726,11 @@ pub fn resolve(shared: &Shared, b: BindingId, id: DeliveryId) -> std::result::Re
             Ok(taken)
         })
         .map_err(|e| refuse(ErrorCode::Unavailable, format!("{e:#}")))?;
-    let docket = cs::binding(core.store.conn(), b).ok().flatten().and_then(|br| cs::run(core.store.conn(), br.run_id).ok().flatten()).map(|r| r.docket);
+    let docket = if let Ok(Some(br)) = cs::binding(core.store.conn(), b) {
+        cs::run(core.store.conn(), br.run_id).ok().flatten().map(|r| r.docket)
+    } else {
+        adopted_binding_row(core.store.conn(), b).ok().flatten().map(|(_, d, _, _)| d)
+    };
     if let Some(d) = docket {
         core.live_changed_for(&[d]);
     } else {
@@ -692,8 +795,13 @@ fn refused_words(r: &crate::execution::input::InputReadiness, screen: &[String])
 /// send says it. 409: nothing typed. 502: it may have gone in, and it
 /// blocks more typing into that pane until it's resolved (T11).
 pub async fn send(shared: &Shared, b: &BindingRow, text: &str, nonce: Option<&str>) -> std::result::Result<Value, (StatusCode, Value)> {
+    send_with_steer(shared, b, text, nonce, false).await
+}
+
+/// Like [`send`], optionally steering a working agent mid-turn (`steer: true`).
+pub async fn send_with_steer(shared: &Shared, b: &BindingRow, text: &str, nonce: Option<&str>, steer: bool) -> std::result::Result<Value, (StatusCode, Value)> {
     let id = nonce.and_then(|n| DeliveryId::parse(n).ok()).unwrap_or_else(|| DeliveryId(cs::new_id()));
-    let req = DeliveryRequest { delivery_id: id, generation: b.generation, kind: DeliveryKind::Message, text: text.to_string(), wait_ms: SEND_WAIT_MS };
+    let req = DeliveryRequest { delivery_id: id, generation: b.generation, kind: DeliveryKind::Message, text: text.to_string(), wait_ms: SEND_WAIT_MS, steer };
     let q = deliver(shared, b.binding_id, &req).map_err(|e| {
         let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::CONFLICT);
         let mut body = json!({ "error": e.message });
@@ -723,7 +831,13 @@ pub async fn send(shared: &Shared, b: &BindingRow, text: &str, nonce: Option<&st
         )
     };
     match (state.as_str(), d.as_ref().map(first_of)) {
-        ("delivered", _) => Ok(json!({ "ok": true, "delivery": id, "binding": b.binding_id })),
+        ("delivered", _) => {
+            let mut v = json!({ "ok": true, "delivery": id, "binding": b.binding_id });
+            if steer {
+                v["steered"] = json!(true);
+            }
+            Ok(v)
+        }
         ("refused", Some(DeliveryDisposition::Refused { readiness, screen })) => Err((StatusCode::CONFLICT, json!({ "error": refused_words(readiness, screen) }))),
         ("stale", _) => Err((StatusCode::CONFLICT, json!({ "error": "That agent moved on: a new session, or its pane closed. Nothing was typed." }))),
         ("resolved", _) => Err((StatusCode::CONFLICT, json!({ "error": "That message was resolved already." }))),
@@ -887,7 +1001,13 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
 pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindings, worker: WorkerId, id: DeliveryId, disp: &DeliveryDisposition) -> Result<()> {
     let c = tx.conn();
     let Some(r) = row(c, id)? else { return Ok(()) };
-    let Some(b) = cs::binding(c, r.binding)? else { return Ok(()) };
+    let (b, adopted_docket) = match cs::binding(c, r.binding)? {
+        Some(b) => (b, None),
+        None => match adopted_binding_row(c, r.binding)? {
+            Some((b, docket, _, _)) => (b, Some(docket)),
+            None => return Ok(()),
+        },
+    };
     if b.worker_id != worker || !matches!(r.state.as_str(), "queued" | "expired") {
         return Ok(());
     }
@@ -896,9 +1016,13 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindi
         "UPDATE exec_deliveries SET state = ?2, disposition = ?3, updated_at = ?4 WHERE delivery_id = ?1",
         params![id.hex(), state_of(first), serde_json::to_string(first)?, crate::time::now_ms()],
     )?;
+    let docket_and_run = match adopted_docket {
+        Some(d) => Some((d, b.run_id, None)),
+        None => cs::run(c, b.run_id)?.map(|run| (run.docket, run.run_id, Some(b.n))),
+    };
     if is_answer(&r.kind)
         && let DeliveryDisposition::Delivered { started } = first
-        && let Some(run) = cs::run(c, b.run_id)?
+        && let Some((docket, run_id, opt_n)) = docket_and_run
     {
         let label: String = c.query_row("SELECT label FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| r.get(0)).unwrap_or_default();
         let shown = shown_take(id).unwrap_or_default();
@@ -916,7 +1040,7 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindi
         if let Some(rec) = shown.record {
             data["record"] = json!(rec);
         }
-        record_outbox::write(tx, s, RunEntry { docket: &run.docket, kind: "approval", body: shown.words, data, blobs: Vec::new(), run: run.run_id, n: Some(b.n) })?;
+        record_outbox::write(tx, s, RunEntry { docket: &docket, kind: "approval", body: shown.words, data, blobs: Vec::new(), run: run_id, n: opt_n })?;
     } else if !is_answer(&r.kind) && r.kind != "initial_prompt" && matches!(first, DeliveryDisposition::Delivered { .. }) {
         if r.noted.as_deref() == Some("hook") {
             tx.conn().execute("UPDATE exec_deliveries SET noted = 'both' WHERE delivery_id = ?1", [id.hex()])?;
@@ -924,8 +1048,8 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindi
             && let Some(raw) = r.text.as_deref()
             && let text = raw.trim()
             && !text.is_empty()
-            && let Some(run) = cs::run(tx.conn(), b.run_id)?
-            && s.writable(tx, &run.docket).is_ok()
+            && let Some((docket, _, _)) = docket_and_run
+            && s.writable(tx, &docket).is_ok()
         {
             let data = json!({
                 "via": "prompt",
@@ -935,17 +1059,126 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindi
                 "binding": b.binding_id,
                 "delivery": id,
             });
-            let st = s.sign(tx, &run.docket, "note", &crate::hub::Who::Owner, Some(text.to_string()), data, Vec::new())?;
+            let st = s.sign(tx, &docket, "note", &crate::hub::Who::Owner, Some(text.to_string()), data, Vec::new())?;
             tx.append_staged(&st)?;
-            let untitled = tx.state(&run.docket)?.is_some_and(|st| st.title_source == "pane");
+            let untitled = tx.state(&docket)?.is_some_and(|st| st.title_source == "pane");
             if untitled && let Some(title) = crate::agents::title_from(text) {
-                let st = s.sign(tx, &run.docket, "set", &crate::hub::Who::Hub, None, json!({ "title": title, "title_source": "prompt" }), Vec::new())?;
+                let st = s.sign(tx, &docket, "set", &crate::hub::Who::Hub, None, json!({ "title": title, "title_source": "prompt" }), Vec::new())?;
                 tx.append_staged(&st)?;
             }
             tx.conn().execute("UPDATE exec_deliveries SET noted = 'delivered' WHERE delivery_id = ?1", [id.hex()])?;
         }
     }
     Ok(())
+}
+
+// ---- interactive RPCs (screen, picker, pick, focus) -----------------------------------------
+
+fn rpc_target(core: &Core, b: BindingId) -> std::result::Result<(Target, Value), ApiError> {
+    let t = match target(core, b, None).map_err(|e| refuse(ErrorCode::Unavailable, format!("{e:#}")))? {
+        Ok(t) => t,
+        Err(NotLive::Missing) => return Err(refuse(ErrorCode::NotFound, format!("No binding {b}."))),
+        Err(NotLive::Generation(now)) => return Err(refuse(ErrorCode::StaleRevision, format!("That binding moved to generation {now}."))),
+        Err(NotLive::Gone(why)) => return Err(refuse(ErrorCode::InvalidState, why)),
+        Err(NotLive::NotDriven(why)) => return Err(refuse(ErrorCode::InvalidState, why)),
+        Err(NotLive::Away(why)) => return Err(refuse(ErrorCode::Unavailable, why)),
+    };
+    if t.wake_provider.is_some() {
+        return Err(refuse(ErrorCode::Unavailable, format!("{}'s sandbox is suspended right now.", t.alias)));
+    }
+    let live =
+        super::live::active_remotes(core.store.conn(), &core.live).ok().and_then(|all| all.into_iter().find(|r| r.binding == b).map(|r| r.docket_json())).unwrap_or(Value::Null);
+    Ok((t, live))
+}
+
+/// Capture the pane screen of binding `b` via `"interactive.v1"` RPC.
+pub async fn screen(shared: &Shared, b: BindingId, lines: usize) -> std::result::Result<Value, ApiError> {
+    let (t, live) = rpc_target(&shared.lock(), b)?;
+    let mut payload =
+        super::rpc::call(shared, t.binding.worker_id, crate::execution::wire::RpcRequest::CaptureScreen { binding: b, lines: lines.clamp(1, 600) }, super::rpc::DEFAULT_TIMEOUT)
+            .await?;
+    if let Some(o) = payload.as_object_mut() {
+        o.insert("binding".into(), json!(b));
+        o.insert("live".into(), live);
+        o.insert("remote".into(), json!(true));
+    }
+    Ok(payload)
+}
+
+/// Read the question picker currently displayed in binding `b`'s pane via `"interactive.v1"` RPC.
+pub async fn read_picker(shared: &Shared, b: BindingId) -> std::result::Result<Value, ApiError> {
+    let (t, live) = rpc_target(&shared.lock(), b)?;
+    let mut payload = super::rpc::call(shared, t.binding.worker_id, crate::execution::wire::RpcRequest::ReadPicker { binding: b }, super::rpc::DEFAULT_TIMEOUT).await?;
+    if let Some(o) = payload.as_object_mut() {
+        o.insert("binding".into(), json!(b));
+        o.insert("live".into(), live);
+        o.insert("remote".into(), json!(true));
+    }
+    Ok(payload)
+}
+
+/// Answer the question picker on binding `b` via `"interactive.v1"` RPC and
+/// record the `approval` entry on the docket's record whenever anything went in.
+pub async fn pick(shared: &Shared, b: BindingId, act: &crate::picker::Act) -> std::result::Result<Value, ApiError> {
+    let (t, _) = rpc_target(&shared.lock(), b)?;
+    let raw_act = serde_json::to_value(act).map_err(|e| refuse(ErrorCode::Malformed, format!("Invalid picker action: {e}")))?;
+    let mut payload = match super::rpc::call(shared, t.binding.worker_id, crate::execution::wire::RpcRequest::Pick { binding: b, act: raw_act }, Duration::from_secs(15)).await {
+        Ok(v) => v,
+        Err(e) if e.code == ErrorCode::Unavailable => {
+            return Err(refuse(ErrorCode::OutcomeUnknown, format!("{} Look at the pane before answering again.", e.message)));
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = payload.as_object_mut().and_then(|o| o.remove("record_meta"));
+    let recorded = if let Some(m) = meta {
+        let mut core = shared.lock();
+        let owner = core.owner.clone();
+        let worker_label: String =
+            core.store.conn().query_row("SELECT label FROM exec_workers WHERE worker_id = ?1", [t.binding.worker_id.hex()], |r| r.get(0)).unwrap_or_default();
+        let body = m["body"].as_str().map(str::to_string);
+        let data = json!({
+            "decision": "answer",
+            "by": owner,
+            "kind": "question",
+            "action": m["action"],
+            "question": m["question"],
+            "choice": m["choice"],
+            "keys": m["keys"],
+            "partial": m["partial"],
+            "block": m["block"],
+            "binding": b,
+            "generation": t.binding.generation,
+            "worker": worker_label,
+        });
+        match core.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            record_outbox::write(tx, s, RunEntry { docket: &t.docket, kind: "approval", body, data, blobs: Vec::new(), run: t.binding.run_id, n: Some(t.binding.n) })?;
+            Ok(())
+        }) {
+            Ok(_) => true,
+            Err(e) => {
+                say!("{}: remote picker answer went in, but wasn't recorded: {e:#}", t.docket);
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if payload["partial"] == true {
+        let msg = payload["error"].as_str().unwrap_or("Only part of that went in. Look at the pane before answering again.");
+        return Err(refuse(ErrorCode::OutcomeUnknown, msg));
+    }
+    if let Some(o) = payload.as_object_mut() {
+        o.insert("recorded".into(), json!(recorded));
+        o.insert("binding".into(), json!(b));
+    }
+    Ok(payload)
+}
+
+/// Focus binding `b`'s pane on its worker's Rex via `"interactive.v1"` RPC.
+pub async fn focus(shared: &Shared, b: BindingId) -> std::result::Result<Value, ApiError> {
+    let (t, _) = rpc_target(&shared.lock(), b)?;
+    let _ = super::rpc::call(shared, t.binding.worker_id, crate::execution::wire::RpcRequest::FocusPane { binding: b }, super::rpc::DEFAULT_TIMEOUT).await?;
+    Ok(json!({ "ok": true, "binding": b }))
 }
 
 // ---- routes ---------------------------------------------------------------------------------
@@ -957,6 +1190,60 @@ pub fn routes() -> Router<Shared> {
         .route("/api/v1/bindings/{binding}/deliveries/{delivery}", get(deliveries_get))
         .route("/api/v1/bindings/{binding}/deliveries/{delivery}/resolve", post(deliveries_resolve))
         .route("/api/v1/bindings/{binding}/answer", post(answer_post))
+        .route("/api/v1/bindings/{binding}/screen", get(screen_get))
+        .route("/api/v1/bindings/{binding}/picker", get(picker_get))
+        .route("/api/v1/bindings/{binding}/pick", post(pick_post))
+        .route("/api/v1/bindings/{binding}/focus", post(focus_post))
+}
+
+#[derive(Deserialize)]
+struct ScreenQuery {
+    #[serde(default)]
+    lines: Option<usize>,
+}
+
+async fn screen_get(State(shared): State<Shared>, Path(binding): Path<String>, Query(q): Query<ScreenQuery>) -> Response {
+    let b = match ids(&binding, None) {
+        Ok((b, _)) => b,
+        Err(e) => return error(e),
+    };
+    match screen(&shared, b, q.lines.unwrap_or(400)).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+async fn picker_get(State(shared): State<Shared>, Path(binding): Path<String>) -> Response {
+    let b = match ids(&binding, None) {
+        Ok((b, _)) => b,
+        Err(e) => return error(e),
+    };
+    match read_picker(&shared, b).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+async fn pick_post(State(shared): State<Shared>, Path(binding): Path<String>, bytes: Bytes) -> Response {
+    let (b, act) = match ids(&binding, None).and_then(|(b, _)| Ok((b, body::<crate::picker::Act>(&bytes)?))) {
+        Ok(r) => r,
+        Err(e) => return error(e),
+    };
+    match pick(&shared, b, &act).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+async fn focus_post(State(shared): State<Shared>, Path(binding): Path<String>) -> Response {
+    let b = match ids(&binding, None) {
+        Ok((b, _)) => b,
+        Err(e) => return error(e),
+    };
+    match focus(&shared, b).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => error(e),
+    }
 }
 
 fn error(e: ApiError) -> Response {

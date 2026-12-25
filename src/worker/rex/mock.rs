@@ -222,6 +222,13 @@ impl MockRex {
             b["label"] = p["label"].clone();
             Ok(json!({ "revision": 1 }))
         });
+        self.on("session.focus_block", |w, p| {
+            let (sid, bid) = (p["session_id"].as_str().unwrap_or_default(), p["block_id"].as_str().unwrap_or_default());
+            block_mut(w, sid, bid).ok_or_else(|| err(ErrorCode::NotFound, 404, "no such block"))?;
+            push(&mut w["focused"], json!({ "session": sid, "block": bid }));
+            Ok(json!({}))
+        });
+        self.on("client.perform", |_w, _p| Ok(json!({})));
         self.on("block.close", |w, p| {
             let (sid, bid) = (p["session_id"].as_str().unwrap_or_default(), p["block_id"].as_str().unwrap_or_default());
             block_mut(w, sid, bid).ok_or_else(|| err(ErrorCode::NotFound, 404, "no such block"))?;

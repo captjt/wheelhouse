@@ -26,6 +26,10 @@ pub struct Delivery {
     /// How long the worker may wait for Ready (a turn ending, startup).
     pub wait_ms: u64,
     pub dismiss_safe_dialogs: bool,
+    /// Type mid-turn into a working agent (Claude Code, Codex, Antigravity)
+    /// rather than waiting for Ready between turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steer: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

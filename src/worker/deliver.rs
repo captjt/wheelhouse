@@ -101,14 +101,50 @@ impl Worker {
 
     /// `control`'s latest launch for `binding`: never another control
     /// plane's, whose binding IDs aren't this one's to name.
-    fn launch_of(&self, control: ControlId, binding: BindingId) -> Option<Launch> {
+    pub(super) fn launch_of(&self, control: ControlId, binding: BindingId) -> Option<Launch> {
         self.read(|t| t.latest_launch(binding)).ok().flatten().filter(|l| l.control == control)
+    }
+
+    /// Resolve `(session, block)` for a live managed launch OR an adopted
+    /// hand-opened pane at `generation` (for `Deliver` and `Answer`).
+    pub(super) fn live_pane_at(&self, control: ControlId, binding: BindingId, generation: BindingGen) -> Option<(String, String)> {
+        if let Some((_, session, block)) = self.live_at(control, binding, generation) {
+            return Some((session, block));
+        }
+        let adopted = self.adopted_of(control, binding).filter(|a| a.generation == generation)?;
+        match self.observe.pane(&adopted.block) {
+            super::observe::Seen::Here(p) => Some((p.session, adopted.block)),
+            _ => None,
+        }
+    }
+
+    /// Resolve `(session, block)` for a live managed launch OR an adopted
+    /// hand-opened pane at its current generation (for interactive RPCs).
+    pub(super) fn live_pane_any(&self, control: ControlId, binding: BindingId) -> Option<(String, String)> {
+        if let Some((_, session, block)) = self.live_any(control, binding) {
+            return Some((session, block));
+        }
+        let adopted = self.adopted_of(control, binding)?;
+        match self.observe.pane(&adopted.block) {
+            super::observe::Seen::Here(p) => Some((p.session, adopted.block)),
+            _ => None,
+        }
     }
 
     /// The launch, live for input at `generation`: its agent ran, it isn't
     /// void or canceled, and it's at that generation. Its session and pane.
-    fn live_at(&self, control: ControlId, binding: BindingId, generation: BindingGen) -> Option<(Launch, String, String)> {
+    pub(super) fn live_at(&self, control: ControlId, binding: BindingId, generation: BindingGen) -> Option<(Launch, String, String)> {
         let l = self.launch_of(control, binding).filter(|l| l.void.is_none() && !l.fenced && l.ran() && l.generation == generation)?;
+        self.live_session_block(l)
+    }
+
+    /// The launch, live at its current generation (for ephemeral RPC reads/focus/pick).
+    pub(super) fn live_any(&self, control: ControlId, binding: BindingId) -> Option<(Launch, String, String)> {
+        let l = self.launch_of(control, binding).filter(|l| l.void.is_none() && !l.fenced && l.ran())?;
+        self.live_session_block(l)
+    }
+
+    fn live_session_block(&self, l: Launch) -> Option<(Launch, String, String)> {
         let block = l.block()?.to_string();
         let session = match l.session() {
             Some(s) => s.to_string(),
@@ -156,7 +192,28 @@ impl Worker {
         let settle = |disp| self.settle_once(control, d.delivery, d.binding, d.generation, disp);
         // Rule 5: an older generation, or a binding that isn't live (or is
         // another control plane's), is stale at once: never kept for later.
-        let Some((_, session, block)) = self.live_at(control, d.binding, d.generation) else { return settle(DeliveryDisposition::Stale) };
+        let Some((session, block)) = self.live_pane_at(control, d.binding, d.generation) else { return settle(DeliveryDisposition::Stale) };
+        if d.steer {
+            // Mid-turn steer: verify the agent supports steering and is not
+            // waiting on a prompt, journal intent before typing, and paste+enter.
+            let records = match self.rex.records(&session, &block).await {
+                Ok(r) => r,
+                Err(e) => return settle(refused(format!("Wheelhouse can't read that pane's status now ({e:#}). Nothing was typed."))),
+            };
+            if let Err(e) = crate::runtime::can_steer(&records) {
+                return settle(refused(format!("{e:#}")));
+            }
+            if !matches!(self.tx(|t| t.put_delivery(control, d.delivery, d.binding, d.generation)), Ok(true)) {
+                return self.seen(control, d.delivery).unwrap_or_else(|| DeliveryDisposition::Duplicate { first: Box::new(in_flight()) });
+            }
+            let disp = match self.rex.steer_text(&session, &block, &d.text).await {
+                super::rex::Typed::Sent => DeliveryDisposition::Delivered { started: true },
+                super::rex::Typed::Maybe(why) => DeliveryDisposition::Uncertain { why },
+                super::rex::Typed::NotSent(why) => DeliveryDisposition::Refused { readiness: InputReadiness::Unknown, screen: vec![why] },
+            };
+            let _ = self.tx(|t| t.set_delivery(control, d.delivery, &disp));
+            return disp;
+        }
         let mut app;
         // Rules 1 and 2: read, classify, type only at Ready.
         let wait = if d.wait_ms == 0 && d.kind == crate::execution::input::DeliveryKind::InitialPrompt { INITIAL_WAIT } else { Duration::from_millis(d.wait_ms) };
@@ -209,7 +266,7 @@ impl Worker {
         if late(a) {
             return settle(DeliveryDisposition::Stale);
         }
-        let Some((_, session, block)) = self.live_at(control, a.binding, a.generation) else { return settle(DeliveryDisposition::Stale) };
+        let Some((session, block)) = self.live_pane_at(control, a.binding, a.generation) else { return settle(DeliveryDisposition::Stale) };
         // One answer per pane at a time (here and the hub's own approve):
         // a second waits for the first, then reads the pane again.
         let until = tokio::time::Instant::now() + PANE_WAIT;
@@ -338,11 +395,9 @@ impl Worker {
 
     /// The agent a pane runs, by its name (`claude-code`, `agy`), as the
     /// mirror shows it: none when it can't tell.
-    fn app_named(&self, block: &str) -> Option<String> {
+    pub(super) fn app_named(&self, block: &str) -> Option<String> {
         match self.observe.pane(block) {
-            super::observe::Seen::Here(p) => {
-                p.records.iter().filter(|r| !r.is_wrapper()).find_map(|r| r.effective_app.clone().or(r.app.clone())).map(|a| crate::mirror::canonical_app(&a).to_string())
-            }
+            super::observe::Seen::Here(p) => super::link::pane_app(&p),
             _ => None,
         }
     }

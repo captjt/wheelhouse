@@ -69,10 +69,39 @@ const HINT_GAP: Duration = Duration::from_millis(250);
 /// capacity, its link and its runtimes as last seen.
 pub type Links = Arc<dyn Fn(&Core) -> Arc<dyn LinkSource + Send + Sync> + Send + Sync>;
 
-/// This build's link facts: the hub's `worker_api::Links`, which
-/// implements `LinkSource`, as the owner routes read them.
+/// Hub-backed `LinkSource` exposing both worker/provider link state and live
+/// remote bindings (`Core::live`) for the `/api/v1/snapshot` & `/api/v1/changes` feed.
+struct HubLinks {
+    workers: super::worker_api::Links,
+    live: super::live::Bindings,
+}
+
+impl LinkSource for HubLinks {
+    fn capacity(&self, w: crate::execution::ids::WorkerId) -> Option<crate::execution::wire::CapacityNow> {
+        self.workers.capacity(w)
+    }
+
+    fn link(&self, w: crate::execution::ids::WorkerId) -> Option<crate::execution::views::LinkView> {
+        self.workers.link(w)
+    }
+
+    fn runtimes(&self, w: crate::execution::ids::WorkerId) -> Option<Vec<views::RuntimeSeen>> {
+        self.workers.runtimes(w)
+    }
+
+    fn provider_link(&self, p: crate::execution::ids::ProviderId) -> Option<crate::execution::views::LinkView> {
+        self.workers.provider_link(p)
+    }
+
+    fn live_bindings(&self) -> Option<super::live::Bindings> {
+        Some(self.live.clone())
+    }
+}
+
+/// This build's link facts: the hub's `worker_api::Links` + `Core::live`,
+/// as the owner routes read them.
 fn hub_links() -> Links {
-    Arc::new(|core: &Core| Arc::new(core.workers.clone()) as Arc<dyn LinkSource + Send + Sync>)
+    Arc::new(|core: &Core| Arc::new(HubLinks { workers: core.workers.clone(), live: core.live.clone() }) as Arc<dyn LinkSource + Send + Sync>)
 }
 
 // ---- routes ----------------------------------------------------------------------------
@@ -135,15 +164,24 @@ fn read<R>(shared: &Shared, mut f: impl FnMut(&Connection) -> Result<R>) -> Resu
     }
 }
 
-/// Every page rechecks its caller. In M3 the feed is the owner's
-/// alone, on the owner's listeners; a run's token, a sandbox's
-/// credential or any other bearer is refused: none has a route here.
+/// Every page rechecks its caller. The feed is the owner's alone, on the
+/// owner's listeners: no Authorization header (local/Tailscale owner) or a
+/// verified `whown1_` owner token passes; a run token (`whrun1_`/`whrt1_`),
+/// sandbox credential, or invalid bearer is refused with 403.
 #[allow(clippy::result_large_err)] // The API's own error body, answered as it is.
-fn owner(h: &HeaderMap) -> std::result::Result<(), ApiError> {
-    match h.get(header::AUTHORIZATION) {
-        None => Ok(()),
-        Some(_) => Err(api_error(ErrorCode::Forbidden, "The change feed is the owner's: a token can't read it.")),
+fn owner(shared: &Shared, h: &HeaderMap, verified: Option<&crate::control::auth::OwnerToken>) -> std::result::Result<(), ApiError> {
+    if h.get(header::AUTHORIZATION).is_none() {
+        return Ok(());
     }
+    if verified.is_some() {
+        return Ok(());
+    }
+    if let Some(tok) = crate::control::auth::parse_bearer(h)
+        && crate::control::auth::verify(shared, tok).is_some()
+    {
+        return Ok(());
+    }
+    Err(api_error(ErrorCode::Forbidden, "The change feed is the owner's: a token can't read it."))
 }
 
 // ---- where the feed stands -------------------------------------------------------------
@@ -297,7 +335,13 @@ fn object(c: &Connection, subject: &Subject, key: &str, links: &dyn LinkSource, 
     let value = |v: Result<Value, serde_json::Error>| v.map_err(|e| anyhow!("{key}'s object: {e}"));
     Ok(match subject {
         Subject::Run { run } => match views::run_object(c, *run)? {
-            Some(o) => Some((value(serde_json::to_value(&o))?, o.run.revision, false)),
+            Some(o) => {
+                let mut val = value(serde_json::to_value(&o))?;
+                if let Some(live) = links.live_bindings() {
+                    views::enrich_run(c, &live, &mut val)?;
+                }
+                Some((val, o.run.revision, false))
+            }
             None => None,
         },
         Subject::Worker { worker } => match views::worker_view(c, *worker, links, now)? {
@@ -465,8 +509,14 @@ fn ids(c: &Connection, kind: &str, f: &Filter, after: Option<&str>, n: usize, no
     }
 }
 
-async fn snapshot(State(shared): State<Shared>, Extension(links): Extension<Links>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if let Err(e) = owner(&headers) {
+async fn snapshot(
+    State(shared): State<Shared>,
+    Extension(links): Extension<Links>,
+    verified: Option<Extension<crate::control::auth::OwnerToken>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(e) = owner(&shared, &headers, verified.as_ref().map(|e| &e.0)) {
         return error(e);
     }
     let f = Filter::of(&q);
@@ -550,8 +600,14 @@ pub async fn follow(changed: &Notify, deadline: Instant, from: u64, mut read: im
     }
 }
 
-async fn changes(State(shared): State<Shared>, Extension(links): Extension<Links>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    if let Err(e) = owner(&headers) {
+async fn changes(
+    State(shared): State<Shared>,
+    Extension(links): Extension<Links>,
+    verified: Option<Extension<crate::control::auth::OwnerToken>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(e) = owner(&shared, &headers, verified.as_ref().map(|e| &e.0)) {
         return error(e);
     }
     let Some(cursor) = q.get("cursor").map(|c| Cursor(c.trim().to_string())) else {

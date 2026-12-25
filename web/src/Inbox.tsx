@@ -8,6 +8,7 @@ import {
   runtimeTitle,
   staleAnswerReason,
   staleReason,
+  type Ask,
   type Attention,
   type Docket,
   type Live,
@@ -59,7 +60,7 @@ import {
   LiveIcon,
   TitleText,
 } from "./icons";
-import { isAnswerableKind } from "./keymap";
+import { isAnswerableKind, remotePromptKey } from "./keymap";
 import { ago, go, lastList, store, useHub } from "./live";
 import {
   InlineMd,
@@ -80,7 +81,7 @@ import { EffectDetail } from "./EffectViews";
 import { effectActionView } from "./effects";
 import type { EffectAction } from "./runs";
 import { PromptCard } from "./Remote";
-import { promptOf } from "./bindings";
+import { promptOf, remotePromptFromAsk, type PromptAsk } from "./bindings";
 import { docketFrom } from "./hubs";
 import { quarantinedPlace, type Action } from "./runs";
 import { NodeChip, StaleChip, usePane } from "./Pane";
@@ -117,6 +118,12 @@ export type Item = {
   fm?: FleetMessage;
   /** A review on another Mac that needs you: read only here. */
   fr?: FleetReview;
+  /** A Fleet v2 remote binding's answerable permission prompt (`POST /api/v1/bindings/{b}/answer`). */
+  rp?: PromptAsk;
+  /** Raw remote prompt attention item when unanswerable/unreachable or on another hub. */
+  rpAtt?: Attention;
+  /** Worker label for a Fleet v2 remote item (`on mbp`). */
+  worker?: string | null;
   key: string;
   live?: Live | null;
   who?: string;
@@ -160,9 +167,103 @@ export function inboxItems(
   messages: Msg[] = [],
   prs: ReviewPr[] = [],
   fleet?: FleetItems | null,
+  attention: Attention[] = [],
+  asks: Ask[] = [],
 ): Item[] {
   const items: Item[] = [];
   const byId = new Map(dockets.map((d) => [d.id, d]));
+  const seenRemote = new Set<string>();
+  // Fleet v2 remote prompts (from `attention` kind="prompt" and `asks` remote=true) live directly
+  // in primary `orderedItems` alongside local asks so shortcuts, filters, grouping, and swipes match.
+  const pushRemotePrompt = (
+    key: string,
+    docketId: string,
+    title: string,
+    worker: string,
+    line: string,
+    at: string | null | undefined,
+    rp: PromptAsk | null,
+    rpAtt: Attention | undefined,
+    opts: { binding?: string | null; run?: string | null; alias?: string | null; generation?: number | null; kind?: string | null; unreachable?: boolean; app?: string | null },
+  ) => {
+    if (seenRemote.has(key)) return;
+    seenRemote.add(key);
+    const d = byId.get(docketId) || placeholder(docketId, title || docketId, at || "");
+    const rl = opts.binding ? d.remote_agents?.find((r) => r.binding === opts.binding) : d.remote_live;
+    const app = opts.app || rl?.app || d.agent?.app || "claude-code";
+    const kind = opts.kind ?? rp?.prompt.kind ?? rl?.prompt?.kind ?? "permission";
+    const unreachable = !!opts.unreachable || !!rl?.unreachable;
+    const answerable = !!rp && !unreachable && !docketFrom(docketId);
+    const pickable = !unreachable && !answerable && kind === "question" && !!(opts.binding || rl?.binding);
+    const live: Item["live"] = {
+      block: opts.binding || rl?.binding || "",
+      runtime: "rex",
+      host: `worker:${worker}`,
+      record: rp?.prompt.record ?? rl?.prompt?.record ?? null,
+      answerable,
+      short: answerable && (rp?.prompt.words ? rp.prompt.words.split("\n").length <= 4 : true),
+      pickable,
+      stale: false,
+      away: unreachable,
+      app,
+      state: "blocked",
+      kind,
+      msg: rp?.prompt.words ?? line,
+      since: at ?? null,
+      rex_session: worker,
+      pane: opts.alias || rl?.alias || docketId,
+      remote: true,
+      worker,
+      binding: opts.binding || rl?.binding,
+      run: opts.run || rp?.run || rl?.run,
+      alias: opts.alias || rp?.alias || rl?.alias,
+      generation: opts.generation ?? rp?.generation ?? rl?.generation ?? 1,
+      unreachable,
+    };
+    items.push({
+      d,
+      kind: "blocked",
+      line,
+      at: at ?? null,
+      rp: answerable ? rp ?? undefined : undefined,
+      rpAtt,
+      worker,
+      key,
+      live,
+      who: opts.alias ? `${opts.alias} on ${worker}` : `on ${worker}`,
+    });
+  };
+  for (const a of attention) {
+    if (a.kind !== "prompt") continue;
+    const docketId = a.docket || a.alias?.split("/")[0] || a.title || "remote";
+    const rp = docketFrom(docketId) ? null : promptOf(a);
+    const worker = a.worker || rp?.worker || "worker";
+    const line = rp?.prompt.words?.trim() || a.prompt?.words?.trim() || a.text || "Waiting on a prompt";
+    pushRemotePrompt(remotePromptKey(a), docketId, a.title, worker, line, a.at ?? rp?.at, rp, a, {
+      binding: a.binding ?? rp?.binding,
+      run: a.run ?? rp?.run,
+      alias: a.alias ?? rp?.alias,
+      generation: a.generation ?? rp?.generation,
+      kind: a.prompt?.kind ?? rp?.prompt.kind,
+      unreachable: !!a.away || (Array.isArray(a.actions) && a.actions.length === 0 && !rp),
+    });
+  }
+  for (const ask of asks) {
+    if (!ask.remote || ask.what !== "blocked") continue;
+    const d = byId.get(ask.docket);
+    const rp = docketFrom(ask.docket) ? null : remotePromptFromAsk(ask, d);
+    const worker = ask.worker || "worker";
+    const line = ask.msg?.trim() || rp?.prompt.words?.trim() || `${appName(ask.app)} needs you`;
+    pushRemotePrompt(remotePromptKey(ask), ask.docket, ask.title || ask.docket, worker, line, ask.updated_at ?? ask.since, rp, undefined, {
+      binding: ask.binding,
+      run: ask.run,
+      alias: ask.alias,
+      generation: ask.generation,
+      kind: ask.kind,
+      unreachable: !!ask.unreachable,
+      app: ask.app,
+    });
+  }
   // The other Macs': read only (a review), or answered through their hub (a message).
   for (const r of fleet?.reviews ?? []) {
     const d =
@@ -608,6 +709,8 @@ export function InboxView() {
         hub.state?.messages ?? [],
         hub.state?.review?.prs ?? [],
         hub.state?.fleet_items,
+        hub.state?.attention ?? [],
+        hub.state?.asks ?? [],
       ),
     [hub.state],
   );
@@ -680,18 +783,17 @@ export function InboxView() {
   );
 
   // Not asks, but worth a look: held, failing, quiet, closed on your word.
+  // Remote prompts (`kind === "prompt"`) now live directly in primary `orderedItems`.
   const att = useMemo(
     () =>
       attentionShown(
         hub.state?.attention,
         allItems.map((i) => ({ docket: i.d.id, kind: i.kind })),
-      ),
+      ).filter((a) => a.kind !== "prompt"),
     [hub.state, allItems],
   );
 
-  // A remote agent's prompt is an ask: it has its own group, above the rest.
-  const prompts = att.filter((a) => a.kind === "prompt");
-  const others = att.filter((a) => a.kind !== "prompt");
+  const others = att;
 
   const selAtt = att.find((a) => attKey(a) === sel);
   const current = selAtt
@@ -898,8 +1000,9 @@ export function InboxView() {
     },
     o: () => {
       const l = current?.live ?? current?.d.live;
-      if (currentId && current?.d.entries && !l?.stale)
-        pane.act(currentId, current?.live?.block);
+      if (!currentId || !current?.d.entries || l?.stale || l?.away) return;
+      if (l && "remote" in l && l.remote) pane.view(currentId, l.binding || l.block);
+      else pane.act(currentId, current?.live?.block);
     },
     e: () => {
       if (current?.kind === "message" && current.m) {
@@ -997,9 +1100,10 @@ export function InboxView() {
   });
 
   // Single canonical count: answerable asks (permissions, questions, messages,
-  // review gates) match the Inbox badge everywhere; failures are shown separately.
+  // review gates, and Fleet v2 remote prompts) match the Inbox badge everywhere;
+  // failures are shown separately.
   const counts = {
-    waiting: activeItems.filter((i) => isAnswerableKind(i.kind)).length + prompts.length,
+    waiting: activeItems.filter((i) => isAnswerableKind(i.kind)).length,
     error: activeItems.filter((i) => i.kind === "error").length,
   };
 
@@ -1055,7 +1159,7 @@ export function InboxView() {
               <IconPR size={14} />
             </span>
           ) : (
-            <AppAvatar app={it.d.agent?.app} size={22} />
+            <AppAvatar app={it.live?.app ?? it.d.agent?.app} size={22} />
           )}
           <span className="inbox-badge">
             <LiveIcon
@@ -1077,9 +1181,14 @@ export function InboxView() {
               node={
                 it.fm?.node ??
                 it.fr?.node ??
-                nodeOfDocket(it.d.id, hub.state?.presence)
+                (it.worker ? undefined : nodeOfDocket(it.d.id, hub.state?.presence))
               }
             />
+            {it.worker && (
+              <span className="node-chip" title={`Running on ${it.worker}`}>
+                on {it.worker}
+              </span>
+            )}
             {(it.fm?.away || it.fr?.away) && (
               <span className="stale-chip">
                 {asleepBadge(it.fm?.node ?? it.fr?.node)}
@@ -1179,11 +1288,18 @@ export function InboxView() {
               )}
             </span>
           )}
-          {isPickable && (
+          {it.rp ? (
+            <PromptCard key={`${it.rp.binding}:${it.rp.generation}`} p={it.rp} row />
+          ) : it.rpAtt && it.d.id && docketFrom(it.d.id) ? (
+            <span className="inbox-stale-note att-run-there">
+              It's on {macName(it.rpAtt.node ?? nodeOfDocket(it.d.id, hub.state?.presence) ?? "")}: answer it there.
+            </span>
+          ) : isPickable ? (
             <span className="inbox-actions inbox-picker-wrap">
               <QuestionPicker
                 d={it.d}
                 live={it.live}
+                binding={it.live?.remote ? it.live.binding || it.live.block : undefined}
                 compact
                 itemKey={it.key}
                 fallback={
@@ -1198,8 +1314,8 @@ export function InboxView() {
                 }
               />
             </span>
-          )}
-          {isLongPrompt && (
+          ) : null}
+          {!it.rp && isLongPrompt && (
             <div className="inbox-long-prompt">
               {l?.msg && (
                 <>
@@ -1244,7 +1360,7 @@ export function InboxView() {
                 words against.
               </span>
             )}
-          {isShortPrompt && (
+          {!it.rp && isShortPrompt && (
             <>
               <span className="inbox-actions">
                 <InboxAnswerButtons
@@ -1679,7 +1795,7 @@ export function InboxView() {
       ) : (
         <div className="split">
           <div className="split-list">
-            {orderedItems.length === 0 && prompts.length === 0 && (
+            {orderedItems.length === 0 && (
               <div className="inbox-none muted small">
                 {hasFilter
                   ? "No items match these filters."
@@ -1750,17 +1866,6 @@ export function InboxView() {
                   );
                 })}
               </div>
-            )}
-            {prompts.length > 0 && (
-              <>
-                <div className="group-head static inbox-group">
-                  <span className="group-label">On other Macs</span>
-                  <span className="view-count">{prompts.length}</span>
-                  <span className="spacer" />
-                  <span className="muted small">Agents waiting on a prompt</span>
-                </div>
-                {prompts.map(attRow)}
-              </>
             )}
             {others.length > 0 && (
               <>

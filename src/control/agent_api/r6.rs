@@ -268,7 +268,7 @@ async fn r6_nits_n4_process_matching_handles_sh_bash_and_pi_interpreters() {
             generation: 1,
             intent_revision: 1,
             ttl_ms: 60_000,
-            launch: Launch { argv: vec!["/bin/sh".into()], env: Default::default(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: true },
+            launch: Launch { argv: vec!["/bin/sh".into()], env: Default::default(), unset: vec![], cwd: "/tmp".into(), then_deliver: None, token: true, disable_codex_mcp: false },
             results: vec![],
             docket: None,
             lineage_generation: None,

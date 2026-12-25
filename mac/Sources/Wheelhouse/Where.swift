@@ -6,11 +6,11 @@ import SwiftUI
 // agent both use it, as the web app's (web/src/Where.tsx) does. The hub
 // lists hosts and folders (GET /api/hosts, /api/hosts/browse; src/hosts.rs).
 
-/// A place an agent can start, as GET /api/hosts lists it.
+/// A place an agent can start, as GET /api/hosts or enrolled Owner host workers list it.
 struct HostInfo: Hashable, Identifiable {
-    /// `local`, `herdr:<machine>` or `rex:<label>`.
+    /// `local`, `worker:<id>`, `herdr:<machine>` or `rex:<label>`.
     let id: String
-    /// `local`, `herdr` or `rex`.
+    /// `local`, `worker`, `herdr` or `rex`.
     let kind: String
     let name: String
     let title: String
@@ -24,7 +24,7 @@ struct HostInfo: Hashable, Identifiable {
     /// One the hub listed: nothing it can't be (a host's id is what the hub
     /// takes back, so an odd one is left out, not sent).
     init?(_ j: JSON) {
-        guard let id = j["id"].str, Where.hostOk(id), let kind = j["kind"].str, ["local", "herdr", "rex"].contains(kind) else { return nil }
+        guard let id = j["id"].str, Where.hostOk(id), let kind = j["kind"].str, ["local", "worker", "herdr", "rex"].contains(kind) else { return nil }
         let name = j["name"].text ?? id
         self.init(id: id, kind: kind, name: Where.shown(name, max: 64), title: Where.shown(j["title"].text ?? name, max: 120), ready: j["ready"].bool, note: j["note"].text.map { Where.shown($0, max: 160) })
     }
@@ -37,15 +37,31 @@ struct HostInfo: Hashable, Identifiable {
     /// being checked, never taken for This Mac.
     static func pending(_ id: String) -> HostInfo {
         let (kind, name) = Where.split(id)
-        return HostInfo(id: id, kind: kind == "rex" ? "rex" : "herdr", name: name, title: name, ready: false, note: "checking")
+        let resolvedKind = kind == "worker" ? "worker" : kind == "rex" ? "rex" : "herdr"
+        return HostInfo(id: id, kind: resolvedKind, name: name, title: name, ready: false, note: "checking")
     }
 
     var isLocal: Bool { kind == "local" }
+    var isWorker: Bool { kind == "worker" }
     /// What the picker calls it: "This Mac", or its name.
     var label: String { isLocal ? "This Mac" : name }
     /// Its runtime, in words.
-    var kindWords: String { kind == "herdr" ? "Herdr machine" : kind == "rex" ? "Rex host" : "this Mac" }
-    var symbol: String { isLocal ? "desktopcomputer" : kind == "rex" ? "server.rack" : "externaldrive.connected.to.line.below" }
+    var kindWords: String {
+        switch kind {
+        case "worker": "Enrolled worker"
+        case "herdr": "Herdr machine"
+        case "rex": "Rex host"
+        default: "this Mac"
+        }
+    }
+    var symbol: String {
+        switch kind {
+        case "local": "desktopcomputer"
+        case "worker": "macmini"
+        case "rex": "server.rack"
+        default: "externaldrive.connected.to.line.below"
+        }
+    }
 }
 
 /// One folder's listing on a host, as GET /api/hosts/browse answers.
@@ -88,12 +104,52 @@ enum Where {
         return (String(id[..<i]), String(id[id.index(after: i)...]))
     }
 
-    /// A host's id as the hub takes it (src/hosts.rs `Host::parse`).
+    /// A host's id as the hub takes it (`src/hosts.rs` `Host::parse`, plus `worker:<id>` for enrolled Owner host workers).
     static func hostOk(_ id: String) -> Bool {
         if id == "local" { return true }
         let (kind, name) = split(id)
-        guard kind == "herdr" || kind == "rex", !name.isEmpty, name.count <= 64, !name.hasPrefix("-") else { return false }
+        guard kind == "herdr" || kind == "rex" || kind == "worker", !name.isEmpty, name.count <= 64, !name.hasPrefix("-") else { return false }
         return name.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || ".-_".unicodeScalars.contains($0)) }
+    }
+
+    /// Active/enrolled Owner-trust host workers eligible for remote folder browsing & pinned runs.
+    static func ownerFolderHosts(workers: [WorkerView]) -> [HostInfo] {
+        workers
+            .filter {
+                $0.kind == .host
+                    && $0.state != .revoked
+                    && $0.grant.trust == "owner"
+                    && ($0.capabilities?.workspace.folder ?? true)
+            }
+            .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
+            .map { w in
+                let unreachable = w.observation.isUnreachable
+                let ready = w.state == .active && !unreachable
+                let note: String? = w.state != .active ? w.state.rawValue : (unreachable ? "unreachable" : nil)
+                let shownLabel = Where.shown(w.label, max: 64)
+                return HostInfo(
+                    id: "worker:\(w.worker)",
+                    kind: "worker",
+                    name: shownLabel,
+                    title: shownLabel,
+                    ready: ready,
+                    note: note
+                )
+            }
+    }
+
+    /// Merge server-listed repos with fallback repo slugs from worker capabilities.
+    static func mergeKnownRepos(_ serverRepos: [PlacementRepoInfo], fallbackSlugs: [String] = []) -> [PlacementRepoInfo] {
+        var bySlug: [String: PlacementRepoInfo] = [:]
+        for r in serverRepos where PlacementState.isValidRepo(r.repo) {
+            bySlug[r.repo] = r
+        }
+        for slug in fallbackSlugs {
+            let s = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard PlacementState.isValidRepo(s), bySlug[s] == nil else { continue }
+            bySlug[s] = PlacementRepoInfo(repo: s)
+        }
+        return bySlug.values.sorted { $0.repo.localizedCaseInsensitiveCompare($1.repo) == .orderedAscending }
     }
 
     /// A folder the hub takes: absolute, or under the home folder.
@@ -177,6 +233,7 @@ enum Where {
     /// Where a new agent's pane opens, in words, for the line beside Start.
     static func words(_ host: HostInfo, runtime: String) -> String {
         switch host.kind {
+        case "worker": "A managed run pinned to \(host.name)'s folder"
         case "herdr": "A new terminal on \(host.name), in Herdr's wheelhouse space"
         case "rex": "A new tab in \(host.name)'s wheelhouse session, in Rex"
         default: "A new tab in \(runtime)'s wheelhouse session"
@@ -185,7 +242,8 @@ enum Where {
 
     /// What an agent on another machine gets instead of `wh`.
     static func elsewhereWords(_ host: HostInfo) -> String? {
-        host.isLocal ? nil : "\(host.name) has no wh: Wheelhouse puts the docket's brief in its first prompt, and it answers messages in its pane."
+        if host.isLocal || host.isWorker { return nil }
+        return "\(host.name) has no wh: Wheelhouse puts the docket's brief in its first prompt, and it answers messages in its pane."
     }
 
     // ---- what's remembered, in this app's defaults ----
@@ -220,11 +278,34 @@ struct WherePicker: View {
     var suggested: [String] = []
     var labelWidth: CGFloat = 52
     @Environment(Store.self) private var store
-    @State private var hosts: [HostInfo] = [.local]
+    @State private var legacyHosts: [HostInfo] = [.local]
     @State private var browsing = false
     @State private var asked = false
 
-    private var current: HostInfo { hosts.first { $0.id == host } ?? .local }
+    private var workerHosts: [HostInfo] {
+        Where.ownerFolderHosts(workers: store.runBook.orderedWorkers)
+    }
+
+    private var hosts: [HostInfo] {
+        var seen = Set<String>()
+        var out: [HostInfo] = []
+        let base = legacyHosts.contains { $0.isLocal } ? legacyHosts : [.local] + legacyHosts
+        for h in base where seen.insert(h.id).inserted { out.append(h) }
+        for w in workerHosts where seen.insert(w.id).inserted { out.append(w) }
+        if host != "local", !seen.contains(host), !asked {
+            out.append(.pending(host))
+        }
+        return out
+    }
+
+    private var current: HostInfo {
+        if let exact = hosts.first(where: { $0.id == host }) { return exact }
+        if host.hasPrefix("worker:") {
+            let suffix = Where.split(host).1
+            if let byLabel = workerHosts.first(where: { $0.name == suffix }) { return byLabel }
+        }
+        return .local
+    }
 
     private var offered: [String] {
         var seen = Set<String>()
@@ -248,10 +329,10 @@ struct WherePicker: View {
                     TextField(current.isLocal ? "~/git/project" : "A folder on \(current.name)", text: $cwd)
                         .textFieldStyle(.roundedBorder)
                         .accessibilityLabel("Folder")
-                    if !offered.isEmpty || current.isLocal {
+                    if !offered.isEmpty || (current.isLocal && store.hub.isLocalHub) {
                         Menu {
                             ForEach(offered, id: \.self) { f in Button(f) { cwd = f } }
-                            if current.isLocal {
+                            if current.isLocal && store.hub.isLocalHub {
                                 if !offered.isEmpty { Divider() }
                                 Button("Choose in Finder…") { choose() }
                             }
@@ -281,8 +362,25 @@ struct WherePicker: View {
         .task {
             guard !asked else { return }
             asked = true
-            if host != "local" { hosts = [.local, .pending(host)] }
             await loadHosts()
+        }
+        .onChange(of: store.runBook.version) { _, _ in
+            reconcileWorkerHost()
+        }
+    }
+
+    private func reconcileWorkerHost() {
+        guard host.hasPrefix("worker:") else { return }
+        let suffix = Where.split(host).1
+        if workerHosts.contains(where: { $0.id == host && $0.ready }) { return }
+        if let byLabel = workerHosts.first(where: { $0.name == suffix && $0.ready }) {
+            host = byLabel.id
+            return
+        }
+        if store.runBook.hasSnapshot {
+            host = "local"
+            cwd = ""
+            browsing = false
         }
     }
 
@@ -328,7 +426,8 @@ struct WherePicker: View {
         }
         var seen = Set<String>()
         let hs = listed.filter { seen.insert($0.id).inserted }
-        hosts = hs.contains { $0.isLocal } ? hs : [.local] + hs
+        legacyHosts = hs.contains { $0.isLocal } ? hs : [.local] + hs
+        reconcileWorkerHost()
         let picked = Where.pick(host, from: hosts)
         if picked != host {
             host = picked
@@ -469,7 +568,13 @@ struct FolderBrowser: View {
         let asked = at
         loading = true
         do {
-            let j = try await store.hub.get(Where.browsePath(host: host.id, path: asked), slow: true)
+            let j: JSON
+            if host.isWorker {
+                let workerId = Where.split(host.id).1
+                j = try await store.runBook.browseWorker(worker: workerId, path: asked)
+            } else {
+                j = try await store.hub.get(Where.browsePath(host: host.id, path: asked), slow: true)
+            }
             guard !Task.isCancelled, asked == at else { return }
             guard let l = FolderListing(j) else { throw HubError(message: "\(host.label) answered with something that isn't a folder") }
             listing = l
@@ -547,6 +652,9 @@ struct PlacementState: Equatable, Sendable {
     var host: String = "local"
     var cwd: String = ""
     var repo: String = ""
+    /// Optional Git branch or ref resolved server-side (empty = repo default branch).
+    var gitRef: String = ""
+    /// Optional explicit 40- or 64-char commit SHA override (takes precedence over `gitRef`).
     var head: String = ""
     var target: TargetChoice = .thisDevice
     var requires: String = ""
@@ -570,6 +678,13 @@ struct PlacementState: Equatable, Sendable {
         return t.unicodeScalars.allSatisfy {
             ($0.value >= 48 && $0.value <= 57) || ($0.value >= 97 && $0.value <= 102)
         }
+    }
+
+    /// Valid Git branch or ref name for server-side resolution (mirrors Rust `valid_git_ref_name`).
+    static func isValidGitRef(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, t.count <= 256, !t.hasPrefix("-"), !t.contains("..") else { return false }
+        return t.unicodeScalars.allSatisfy { !$0.properties.isWhitespace && $0.value >= 0x20 && $0.value != 0x7F }
     }
 
     static func parseRequires(_ s: String) -> [String] {
@@ -673,16 +788,30 @@ struct PlacementState: Equatable, Sendable {
         if r.isEmpty { return "Enter a repository as owner/name." }
         if !Self.isValidRepo(r) { return "A repository is owner/name (for example, acme/api)." }
         let h = head.trimmingCharacters(in: .whitespacesAndNewlines)
-        if h.isEmpty { return "Enter the commit SHA (40 hex digits)." }
-        if !Self.isValidGitOid(h) { return "Head must be a 40- or 64-character hex commit SHA." }
+        if !h.isEmpty {
+            if !Self.isValidGitOid(h) { return "Commit SHA must be 40 or 64 hex characters." }
+            return nil
+        }
+        let ref = gitRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ref.isEmpty, !Self.isValidGitRef(ref) {
+            return "Branch/ref must not contain spaces, .., or start with -."
+        }
         return nil
     }
 
     func buildRawPlacement() -> [String: Any] {
         let reqs = Self.parseRequires(requires)
         if workspace == .folder {
+            if host.hasPrefix("worker:") {
+                let workerId = Where.split(host).1
+                var obj: [String: Any] = ["mode": "pin", "worker": workerId]
+                if !reqs.isEmpty { obj["requires"] = reqs }
+                return obj
+            }
             if host != "local", host.hasPrefix("rex:") {
-                return ["mode": "basic", "host": host]
+                var obj: [String: Any] = ["mode": "basic", "host": host]
+                if !reqs.isEmpty { obj["requires"] = reqs }
+                return obj
             }
             var obj: [String: Any] = ["mode": "this_device"]
             if !reqs.isEmpty { obj["requires"] = reqs }
@@ -709,14 +838,24 @@ struct PlacementState: Equatable, Sendable {
         guard problem == nil else { return nil }
         if workspace == .folder && host.hasPrefix("herdr:") { return nil }
         let targetObj: [String: Any] = docket.map { ["kind": "docket", "docket": $0] } ?? ["kind": "new_docket"]
-        let workspaceObj: [String: Any] = workspace == .git
-            ? [
+        let workspaceObj: [String: Any]
+        if workspace == .git {
+            var git: [String: Any] = [
                 "kind": "git",
                 "repo": repo.trimmingCharacters(in: .whitespacesAndNewlines),
-                "head": head.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                 "mode": "isolated",
             ]
-            : ["kind": "folder", "path": cwd.trimmingCharacters(in: .whitespacesAndNewlines)]
+            let h = head.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let ref = gitRef.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !h.isEmpty {
+                git["head"] = h
+            } else if !ref.isEmpty {
+                git["ref"] = ref
+            }
+            workspaceObj = git
+        } else {
+            workspaceObj = ["kind": "folder", "path": cwd.trimmingCharacters(in: .whitespacesAndNewlines)]
+        }
         var spec: [String: Any] = [
             "v": 1,
             "target": targetObj,
@@ -737,7 +876,7 @@ struct PlacementState: Equatable, Sendable {
 
     /// Stable key driving the 300 ms debounced preview task.
     func previewKey(docket: String?, app: String) -> String {
-        "\(docket ?? "new")|\(app)|\(workspace.rawValue)|\(host)|\(cwd.trimmingCharacters(in: .whitespacesAndNewlines))|\(repo.trimmingCharacters(in: .whitespacesAndNewlines))|\(head.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(target.key)|\(requires.trimmingCharacters(in: .whitespacesAndNewlines))|\(priority.rawValue)"
+        "\(docket ?? "new")|\(app)|\(workspace.rawValue)|\(host)|\(cwd.trimmingCharacters(in: .whitespacesAndNewlines))|\(repo.trimmingCharacters(in: .whitespacesAndNewlines))|\(gitRef.trimmingCharacters(in: .whitespacesAndNewlines))|\(head.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(target.key)|\(requires.trimmingCharacters(in: .whitespacesAndNewlines))|\(priority.rawValue)"
     }
 }
 
@@ -773,6 +912,10 @@ struct PlacementPicker: View {
 
     @Environment(Store.self) private var store
     @State private var targetsResponse: PlacementTargets?
+    @State private var serverRepos: [PlacementRepoInfo] = []
+    @State private var repoRefs: PlacementRepoRefs?
+    @State private var loadingRefs = false
+    @State private var showSha = false
     @State private var preview: Explanation?
     @State private var previewError: String?
     @State private var previewLoading = false
@@ -784,10 +927,22 @@ struct PlacementPicker: View {
         (.background, "Background"),
     ]
 
+    private var knownRepos: [PlacementRepoInfo] {
+        let fallback = store.runBook.orderedWorkers.flatMap { $0.capabilities?.workspace.repos ?? [] }
+        return Where.mergeKnownRepos(serverRepos, fallbackSlugs: fallback)
+    }
+
+    private var pinnedWorkerLabel: String? {
+        guard state.host.hasPrefix("worker:") else { return nil }
+        let wid = Where.split(state.host).1
+        return store.runBook.workers[wid]?.label ?? wid
+    }
+
     var body: some View {
         let allTargets = targetsResponse?.targets ?? []
         let shownTargets = PlacementState.targetsForWorkspace(allTargets, workspace: state.workspace)
         let selectedRow = shownTargets.first { PlacementState.targetKey($0) == state.target.key }
+        let trimmedRepo = state.repo.trimmingCharacters(in: .whitespacesAndNewlines)
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
@@ -817,29 +972,108 @@ struct PlacementPicker: View {
                     Text("Repo")
                         .foregroundStyle(.secondary)
                         .frame(width: labelWidth, alignment: .leading)
-                    TextField("acme/api", text: $state.repo)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12.5, design: .monospaced))
+                    HStack(spacing: 6) {
+                        TextField("acme/api", text: $state.repo)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12.5, design: .monospaced))
+                        if !knownRepos.isEmpty {
+                            Menu {
+                                ForEach(knownRepos) { r in
+                                    Button {
+                                        if state.repo != r.repo {
+                                            state.repo = r.repo
+                                            state.gitRef = r.defaultBranch ?? ""
+                                            state.head = ""
+                                        }
+                                    } label: {
+                                        let suffix = r.defaultBranch.map { " (\($0))" } ?? ""
+                                        if r.repo == trimmedRepo {
+                                            Label(r.repo + suffix, systemImage: "checkmark")
+                                        } else {
+                                            Text(r.repo + suffix)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label("Repos", systemImage: "chevron.down")
+                                    .labelStyle(.iconOnly)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help("Pick a known repository")
+                        }
+                    }
                 }
                 HStack(spacing: 12) {
-                    Text("Head")
+                    Text("Branch")
                         .foregroundStyle(.secondary)
                         .frame(width: labelWidth, alignment: .leading)
-                    TextField("40-character commit SHA", text: $state.head)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
+                    HStack(spacing: 6) {
+                        TextField(repoRefs?.defaultBranch ?? "default branch", text: $state.gitRef)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12.5, design: .monospaced))
+                        if loadingRefs {
+                            ProgressView().controlSize(.mini)
+                        } else if let branches = repoRefs?.branches, !branches.isEmpty {
+                            Menu {
+                                ForEach(branches) { b in
+                                    Button {
+                                        state.gitRef = b.name
+                                        state.head = ""
+                                    } label: {
+                                        let shortSha = String(b.head.prefix(7))
+                                        let label = "\(b.name)  (\(shortSha))"
+                                        if state.gitRef == b.name {
+                                            Label(label, systemImage: "checkmark")
+                                        } else {
+                                            Text(label)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label("Branches", systemImage: "arrow.triangle.branch")
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help("Pick a branch on \(trimmedRepo)")
+                        }
+                    }
                 }
+                DisclosureGroup("Commit SHA (optional)", isExpanded: $showSha) {
+                    HStack(spacing: 12) {
+                        Text("SHA")
+                            .foregroundStyle(.secondary)
+                            .frame(width: labelWidth, alignment: .leading)
+                        TextField("Optional 40-character commit SHA (overrides branch)", text: $state.head)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .padding(.leading, labelWidth + 12)
             }
 
-            if state.workspace == .git || state.host == "local" {
+            if state.workspace == .git || !state.host.hasPrefix("herdr:") {
                 HStack(spacing: 12) {
                     Text("Target")
                         .foregroundStyle(.secondary)
                         .frame(width: labelWidth, alignment: .leading)
                     if state.workspace == .folder {
-                        Text("This Mac (folder runs stay local)")
-                            .font(.system(size: 12))
-                            .foregroundStyle(K.text2)
+                        if let wLabel = pinnedWorkerLabel {
+                            Text("Pinned to \(wLabel) (enrolled worker)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(K.text2)
+                        } else if state.host.hasPrefix("rex:") {
+                            Text("\(Where.split(state.host).1) (Rex host)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(K.text2)
+                        } else {
+                            Text("This Mac (folder runs stay local)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(K.text2)
+                        }
                     } else {
                         Menu {
                             ForEach(shownTargets, id: \.label) { t in
@@ -902,9 +1136,37 @@ struct PlacementPicker: View {
             previewStrip
         }
         .task(id: docket ?? "new") {
-            if let loaded = await store.runBook.fetchPlacementTargets(docket: docket) {
-                targetsResponse = loaded
-                state.applyTargetsDefault(loaded)
+            async let loadedTargets = store.runBook.fetchPlacementTargets(docket: docket)
+            async let loadedRepos = store.runBook.fetchPlacementRepos()
+            let (targets, repos) = await (loadedTargets, loadedRepos)
+            serverRepos = repos
+            if let targets {
+                targetsResponse = targets
+                state.applyTargetsDefault(targets)
+            }
+        }
+        .task(id: "\(state.workspace.rawValue)|\(trimmedRepo)") {
+            guard state.workspace == .git, PlacementState.isValidRepo(trimmedRepo) else {
+                repoRefs = nil
+                loadingRefs = false
+                return
+            }
+            loadingRefs = true
+            let loaded = await store.runBook.fetchPlacementRefs(repo: trimmedRepo)
+            guard !Task.isCancelled else { return }
+            loadingRefs = false
+            repoRefs = loaded
+            if let defBranch = loaded?.defaultBranch,
+               !defBranch.isEmpty,
+               state.head.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               state.gitRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                state.gitRef = defBranch
+            }
+        }
+        .onChange(of: state.head) { _, next in
+            if !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                showSha = true
             }
         }
         .onChange(of: state.workspace) { _, next in

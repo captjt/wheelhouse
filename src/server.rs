@@ -199,6 +199,7 @@ fn router_inner(shared: Shared, compress: bool) -> Router {
         .merge(crate::team::api::routes())
         .merge(crate::fleet::api::app_routes())
         .merge(crate::control::api::routes())
+        .merge(crate::control::auth::routes())
         .merge(crate::control::changes::routes())
         .merge(crate::control::pools::routes())
         .merge(crate::control::providers::routes())
@@ -323,8 +324,13 @@ pub(crate) async fn serve_tailnet(tcp: tokio::net::TcpListener, shared: Shared) 
     crate::peer::serve_http(tcp, tailnet_router(shared)).await
 }
 
-/// The tailnet listener answers only the Mac's own Tailscale user, as
-/// `tailscale serve` reports them. Nothing else is trusted there.
+/// The tailnet listener answers only the Mac's own Tailscale user (or a
+/// cryptographic `whown1_` owner token). When `hub.require_owner_token` is
+/// enabled, ALL `/api/*` requests (and any non-GET/HEAD request) MUST
+/// authenticate with a valid `whown1_` owner token — spoofable browser headers
+/// (`Sec-Fetch-Site`, `X-Wheelhouse: web`, `Accept: text/html`) never bypass
+/// token enforcement. Ambient `tailscale-user-login` fallback is permitted
+/// only for non-`/api/` `GET`/`HEAD` static UI asset requests.
 pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
     // A worker's routes are signed by its enrolled key on every request:
     // a tagged node or a sandbox carries no
@@ -334,6 +340,27 @@ pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, n
     if is_worker_route(req.uri().path()) || crate::control::agent_api::is_route(req.uri().path()) {
         req.extensions_mut().insert(TailnetWorker);
         return next.run(req).await;
+    }
+    if let Some(tok) = crate::control::auth::parse_bearer(req.headers()).map(str::to_string) {
+        if tok.starts_with(crate::control::auth::OWNER_TOKEN_PREFIX) {
+            return match crate::control::auth::verify(&shared, &tok) {
+                Some(owner_tok) => {
+                    req.extensions_mut().insert(owner_tok);
+                    req.extensions_mut().insert(ViaTailnet);
+                    next.run(req).await
+                }
+                None => (StatusCode::UNAUTHORIZED, "Invalid or revoked Wheelhouse owner token").into_response(),
+            };
+        }
+        return (StatusCode::FORBIDDEN, "That token can't access owner routes").into_response();
+    }
+    let auth_cfg = shared.auth_cfg();
+    let path = req.uri().path();
+    let is_fleet_peer = path.starts_with("/fleet/v1/");
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let is_static_ui = !is_api && !is_fleet_peer && matches!(*req.method(), Method::GET | Method::HEAD);
+    if auth_cfg.require_owner_token && !is_static_ui && !is_fleet_peer {
+        return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for API/CLI access on this hub").into_response();
     }
     let login = req.headers().get("tailscale-user-login").and_then(|v| v.to_str().ok()).map(str::to_string);
     let owner = shared.lock().tailnet_owner.clone();
@@ -351,10 +378,10 @@ pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, n
 
 /// Our own host names only (DNS rebinding), and no cross-site writes but
 /// another fleet member's app's (`fleet::web`), on the routes it needs.
-async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Response {
+async fn guard(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
     let via_tailnet = req.extensions().get::<ViaTailnet>().is_some() || req.extensions().get::<TailnetWorker>().is_some();
-    let h = req.headers();
-    if !host_ok(h, via_tailnet) {
+    let auth_cfg = shared.auth_cfg();
+    if !host_ok(req.headers(), via_tailnet, &auth_cfg.allowed_hosts) {
         return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
     }
     // A peer's call is signed by its hub key, checked on every route
@@ -362,6 +389,21 @@ async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Respon
     // `control::worker_api`): never a browser's, so neither carries a site
     // to check.
     let peer = req.uri().path().starts_with("/fleet/v1/") || is_worker_route(req.uri().path()) || crate::control::agent_api::is_route(req.uri().path());
+    // Also verify `whown1_` owner tokens on the HTTP listener (for reverse-proxy
+    // deployments matching `hub.allowed_hosts`); `peer::no_agent_answers` still
+    // enforces local loopback anti-agent checks downstream.
+    if !peer
+        && req.extensions().get::<crate::control::auth::OwnerToken>().is_none()
+        && let Some(tok) = crate::control::auth::parse_bearer(req.headers()).map(str::to_string)
+        && tok.starts_with(crate::control::auth::OWNER_TOKEN_PREFIX)
+    {
+        match crate::control::auth::verify(&shared, &tok) {
+            Some(owner_tok) => {
+                req.extensions_mut().insert(owner_tok);
+            }
+            None => return (StatusCode::UNAUTHORIZED, "Invalid or revoked Wheelhouse owner token").into_response(),
+        }
+    }
     // The phone's one app, at another Mac's address (fleet phase 8): that
     // exact address, as a live member's hello names it, and only on what a
     // docket's page and the Inbox call. Anything else is as it always was.
@@ -373,11 +415,26 @@ async fn guard(State(shared): State<Shared>, req: Request, next: Next) -> Respon
         return preflight(origin);
     }
     let h = req.headers();
-    let writes_ok = same_site(h) || (cross.is_some() && h.get("x-wheelhouse").is_some());
+    let api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
+    let has_owner_token = req.extensions().get::<crate::control::auth::OwnerToken>().is_some();
+    let non_loopback_peer = req.extensions().get::<axum::extract::ConnectInfo<crate::peer::TcpPeer>>().is_some_and(|axum::extract::ConnectInfo(tcp)| !tcp.peer.ip().is_loopback());
+    let is_static_ui = !api && matches!(*req.method(), Method::GET | Method::HEAD);
+    // Non-tailnet requests from a non-loopback TCP peer or admitted via a
+    // non-loopback `hub.allowed_hosts` Host header must carry a verified
+    // `whown1_` owner token for ALL `/api/*` requests (GET/HEAD included),
+    // closing `Host: 127.0.0.1` spoofing on non-loopback `WH_HTTP` binds.
+    if !peer && !via_tailnet && !has_owner_token {
+        if api && (!is_loopback_host(h) || non_loopback_peer) {
+            return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for remote host API access").into_response();
+        }
+        if auth_cfg.require_owner_token && non_loopback_peer && !is_static_ui {
+            return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for remote access on this hub").into_response();
+        }
+    }
+    let writes_ok = same_site(h) || has_owner_token || (cross.is_some() && h.get("x-wheelhouse").is_some());
     if req.method() != Method::GET && req.method() != Method::HEAD && !peer && !writes_ok {
         return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
     }
-    let api = req.uri().path().starts_with("/api/");
     let mut res = next.run(req).await;
     let rh = res.headers_mut();
     if api {
@@ -441,15 +498,25 @@ fn is_worker_route(path: &str) -> bool {
     crate::control::worker_api::is_route(path)
 }
 
-/// Loopback names always; a tailnet name only through the tailnet listener,
-/// which has already checked the caller is the owner (`owner_only`).
-fn host_ok(h: &HeaderMap, via_tailnet: bool) -> bool {
+fn host_name(h: &HeaderMap) -> &str {
     let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let name = match host.rsplit_once(':') {
+    match host.rsplit_once(':') {
         Some((n, port)) if port.chars().all(|c| c.is_ascii_digit()) => n,
         _ => host,
-    };
-    matches!(name, "127.0.0.1" | "localhost" | "[::1]") || (via_tailnet && name.ends_with(".ts.net"))
+    }
+}
+
+fn is_loopback_host(h: &HeaderMap) -> bool {
+    matches!(host_name(h), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Loopback names always; a tailnet name through the tailnet listener;
+/// or any hostname matching `hub.allowed_hosts` (exact or `*.domain`).
+fn host_ok(h: &HeaderMap, via_tailnet: bool, allowed_hosts: &[String]) -> bool {
+    let name = host_name(h);
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+        || (via_tailnet && name.ends_with(".ts.net"))
+        || allowed_hosts.iter().any(|pat| crate::control::auth::host_pattern_matches(name, pat))
 }
 
 /// A write must carry our header (which forces a CORS preflight that's never
@@ -477,6 +544,11 @@ fn fail(status: StatusCode, msg: impl std::fmt::Display) -> (StatusCode, Json<Va
     (status, Json(json!({ "error": msg.to_string() })))
 }
 
+fn api_err(e: crate::execution::codes::ApiError) -> (StatusCode, Json<Value>) {
+    let status = StatusCode::from_u16(e.code.status()).unwrap_or(StatusCode::CONFLICT);
+    (status, Json(json!({ "error": e.message })))
+}
+
 fn internal(e: anyhow::Error) -> (StatusCode, Json<Value>) {
     fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
 }
@@ -484,6 +556,12 @@ fn internal(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// A docket as the apps show it: its state, plus what its agents are doing
 /// now. `live` is its lead's (`agents::lead`); each of `agents` has its own.
 fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
+    let remotes: Vec<crate::control::live::ActiveRemote> =
+        crate::control::live::active_remotes(core.store.conn(), &core.live).unwrap_or_default().into_iter().filter(|r| r.docket == st.id).collect();
+    view_with(core, st, &remotes)
+}
+
+fn view_with(core: &crate::hub::Core, st: &DocketState, remotes: &[crate::control::live::ActiveRemote]) -> Value {
     // Another Mac's docket: its agents as its hub last said (`fleet::answer`).
     let peer = core.pen_away(&st.id).is_some();
     let live_of = |b: &str| if peer { crate::fleet::answer::live_of(core, &st.id, b) } else { agents::live(core, b) };
@@ -509,6 +587,9 @@ fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
     }
     v["live"] = json!(live);
     v["lead"] = json!(lead);
+    let remote_lead = remotes.iter().min_by_key(|r| r.lead_rank());
+    v["remote_live"] = json!(remote_lead.map(crate::control::live::ActiveRemote::docket_json));
+    v["remote_agents"] = json!(remotes.iter().map(crate::control::live::ActiveRemote::docket_json).collect::<Vec<_>>());
     v["agents"] = st
         .agents
         .iter()
@@ -519,6 +600,12 @@ fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
             x["runtime"] = json!(crate::runtime::of(&a.agent.block));
             x["live"] = json!(if here || (peer && a.on()) { live_of(&a.agent.block) } else { None });
             x["addr"] = json!(core.mirror.panes.get(&a.agent.block).filter(|_| here).map(|p| crate::messages::addr_of(core, p)));
+            if a.on()
+                && a.agent.host.starts_with("worker:")
+                && let Some(r) = remotes.iter().find(|r| r.host == a.agent.host && (r.block == a.agent.block || a.agent.block.is_empty()))
+            {
+                x["remote_live"] = r.docket_json();
+            }
             x
         })
         .collect();
@@ -536,8 +623,8 @@ fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
 /// A docket as the lists show it: `view`, with an intent's start, not its
 /// body, no Linear description, and only the agents on it now (a docket's
 /// own page has them whole).
-fn list_view(core: &crate::hub::Core, st: &DocketState) -> Value {
-    let mut v = view(core, st);
+fn list_view_with(core: &crate::hub::Core, st: &DocketState, remotes: &[crate::control::live::ActiveRemote]) -> Value {
+    let mut v = view_with(core, st, remotes);
     if let Some(b) = v["intent"]["body"].as_str()
         && b.chars().count() > 280
     {
@@ -570,10 +657,22 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     // Another Mac's dockets whose agents it said something new of: taken
     // once nothing here can fail before their rows are made again.
     let moved = std::mem::take(&mut core.link.agents_moved);
+    let remotes = crate::control::live::active_remotes(core.store.conn(), &core.live).map_err(internal)?;
+    let mut remotes_by_docket: std::collections::HashMap<&str, Vec<&crate::control::live::ActiveRemote>> = std::collections::HashMap::new();
+    for r in &remotes {
+        remotes_by_docket.entry(r.docket.as_str()).or_default().push(r);
+    }
     // Every client fetches this on every change: a docket's row is made
-    // again only when its state moved, it has agents on it, or another
-    // Mac's hub said what its agents do now.
-    listing.dockets(&revs, |st| st.agents_on().next().is_some() || moved.contains(&st.id), |st| list_view(&core, st));
+    // again only when its state moved, it has agents (local or remote) on it,
+    // or another Mac's hub said what its agents do now.
+    listing.dockets(
+        &revs,
+        |st| st.agents_on().next().is_some() || moved.contains(&st.id) || remotes_by_docket.contains_key(st.id.as_str()),
+        |st| {
+            let rs: Vec<crate::control::live::ActiveRemote> = remotes_by_docket.get(st.id.as_str()).into_iter().flat_map(|v| v.iter().map(|r| (*r).clone())).collect();
+            list_view_with(&core, st, &rs)
+        },
+    );
     let by_id: std::collections::HashMap<&str, &DocketState> = revs.iter().map(|r| (r.st.id.as_str(), &*r.st)).collect();
 
     // What needs you: a blocked or failed agent. One that finished its turn
@@ -599,11 +698,43 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             "stale": l.stale,
         }));
     }
+    // Fleet v2 remote bindings that are blocked on a prompt or failed.
+    for r in &remotes {
+        let what = match r.state.as_str() {
+            "blocked" => "blocked",
+            "error" => "failed",
+            _ => continue,
+        };
+        let title = by_id.get(r.docket.as_str()).map(|s| s.title.as_str());
+        asks.push(json!({
+            "docket": r.docket,
+            "block": r.block,
+            "title": title,
+            "what": what,
+            "kind": r.kind,
+            "msg": r.msg,
+            "since": r.since,
+            "app": r.app,
+            "stale": r.unreachable,
+            "remote": true,
+            "host": r.host,
+            "worker": r.worker,
+            "binding": r.binding.hex(),
+            "run": r.run.hex(),
+            "alias": r.alias,
+            "generation": r.generation,
+            "record": r.record,
+            "updated_at": r.updated_at,
+            "prompt_digest": r.prompt_digest,
+            "unreachable": r.unreachable,
+            "blocked_by": r.blocked_by,
+        }));
+    }
     // Another Mac's agents that need you, on the dockets it serves this one.
     asks.extend(crate::fleet::answer::asks(&core));
     asks.sort_by_key(|a| a["what"] != "blocked");
 
-    let agents_now: Vec<Value> = core
+    let mut agents_now: Vec<Value> = core
         .mirror
         .panes
         .values()
@@ -617,7 +748,12 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             Some(v)
         })
         .collect();
+    for r in &remotes {
+        let title = by_id.get(r.docket.as_str()).map(|s| s.title.as_str());
+        agents_now.push(r.state_agent_json(title));
+    }
 
+    drop(remotes_by_docket);
     drop(by_id);
     drop(core);
     let review = crate::review::watch::status(&shared);
@@ -718,6 +854,46 @@ struct DocketQ {
     /// these. A seq past the docket's last gets the whole page.
     #[serde(default)]
     after: Option<i64>,
+}
+
+pub(crate) fn show_docket_json(core: &mut crate::hub::Core, id: &str, after: Option<i64>) -> Result<Option<Value>> {
+    let Some(st) = core.store.state(id)? else { return Ok(None) };
+    let keys: std::collections::BTreeMap<String, String> = core.store.keys()?.into_iter().collect();
+    let mut entries = Vec::new();
+    let mut read = Vec::new();
+    let stored = core.store.entries(id)?;
+    for s in &stored {
+        let e = s.entry()?;
+        read.push(e.clone());
+        let keyid = s.keyid();
+        entries.push(json!({
+            "seq": s.seq,
+            "id": s.id,
+            "chain": s.chain,
+            "kind": e.kind,
+            "at": e.at,
+            "actor": e.actor,
+            "body": e.body,
+            "data": e.data,
+            "mark": mark(&e),
+            "key": keyid.as_ref().and_then(|k| keys.get(k)),
+        }));
+    }
+    let report = core.verify(id)?;
+    let queued: Vec<Value> = core.store.queued_prompts(Some(id))?.into_iter().map(|(q, _, _, body, at)| json!({ "id": q, "body": body, "at": at })).collect();
+    let decisions: Vec<Value> = crate::decisions::of_stored(&stored).iter().map(crate::decisions::Decision::json).collect();
+    let numbered: Vec<(i64, record::Entry)> = entries.iter().filter_map(|v| v["seq"].as_i64()).zip(read.iter().cloned()).collect();
+    let verify_view = crate::evidence::view(core, &st, &numbered);
+    let head = stored.last().map_or(0, |s| s.seq);
+    let after = after.filter(|a| (0..=head).contains(a));
+    if let Some(a) = after {
+        entries.retain(|v| v["seq"].as_i64().is_some_and(|n| n > a));
+    }
+    let mut page = json!({ "docket": view(core, &st), "entries": entries, "head": head, "verify": report, "queued": queued, "decisions": decisions, "evidence": verify_view });
+    if let Some(a) = after {
+        page["after"] = json!(a);
+    }
+    Ok(Some(page))
 }
 
 async fn docket(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<DocketQ>) -> ApiResult {
@@ -1157,8 +1333,133 @@ fn make_standing_with_hook(shared: &Shared, id: &str, key: &str, before_apply: O
     Ok(Json(json!({ "seq": s.seq, "repo": repo, "rule": rule })))
 }
 
+struct RemoteLineageTarget {
+    lineage: String,
+    repo: String,
+    worker_id: crate::execution::ids::WorkerId,
+    worker_label: String,
+    active_attempt: Option<crate::execution::ids::AttemptRef>,
+    fallback_head: Option<String>,
+}
+
 /// Run a docket's witnessed checks now; the entries say how they went.
+/// When the docket has a live remote Build lineage on another worker, dispatches
+/// `Command::RunChecks` to that worker instead of failing on Studio's local disk.
 async fn run_checks(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
+    let remote_lineage: Option<RemoteLineageTarget> = {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let embedded = crate::control::store::embedded_worker(c).ok().flatten();
+        let row = c
+            .query_row(
+                "SELECT lineage, repo, worker_id, checkpoint, last_writer_run, last_writer_n
+                 FROM exec_lineages
+                 WHERE docket = ?1 AND state = 'live' AND worker_id IS NOT NULL
+                 ORDER BY updated_at DESC LIMIT 1",
+                [&id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<u32>>(5)?,
+                    ))
+                },
+            )
+            .ok();
+        row.and_then(|(lineage, repo, wid_hex, checkpoint, last_run, last_n)| {
+            let wid = crate::execution::ids::WorkerId::parse(&wid_hex).ok()?;
+            if embedded == Some(wid) {
+                return None;
+            }
+            let label: String = c.query_row("SELECT label FROM exec_workers WHERE worker_id = ?1", [&wid_hex], |r| r.get(0)).unwrap_or_else(|_| wid.short());
+            let active_attempt = c
+                .query_row(
+                    "SELECT a.run_id, a.n FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id
+                     WHERE r.docket = ?1 AND r.current_n = a.n AND a.worker_id = ?2 AND a.phase <> 'ended'
+                     ORDER BY a.created_at DESC LIMIT 1",
+                    rusqlite::params![&id, &wid_hex],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
+                )
+                .ok()
+                .and_then(|(rh, n)| Some(crate::execution::ids::AttemptRef { run: crate::execution::ids::RunId::parse(&rh).ok()?, n }))
+                .or_else(|| Some(crate::execution::ids::AttemptRef { run: crate::execution::ids::RunId::parse(last_run.as_deref()?).ok()?, n: last_n? }));
+            let fallback_head: Option<String> = crate::build::get(&core, &id)
+                .ok()
+                .flatten()
+                .and_then(|t| t.built_head.or(t.checked_head).or(t.pushed_head))
+                .or_else(|| checkpoint.as_deref().and_then(|cp| c.query_row("SELECT tip FROM exec_checkpoints WHERE digest = ?1", [cp], |r| r.get::<_, String>(0)).ok()))
+                .or_else(|| {
+                    active_attempt.and_then(|a| {
+                        crate::control::store::run(c, a.run).ok().flatten().and_then(|r| {
+                            r.spec().ok().and_then(|s| match s.workspace {
+                                crate::execution::spec::WorkspaceSpec::Git { head, .. } => Some(head.as_str().to_string()),
+                                _ => None,
+                            })
+                        })
+                    })
+                });
+            Some(RemoteLineageTarget { lineage, repo, worker_id: wid, worker_label: label, active_attempt, fallback_head })
+        })
+    };
+
+    if let Some(RemoteLineageTarget { lineage, repo, worker_id, worker_label, active_attempt, fallback_head }) = remote_lineage {
+        let cfg = crate::build::config(&shared).map_err(bad)?;
+        let specs = cfg.repos.get(&repo).map(|r| r.checks.clone()).unwrap_or_default();
+        if specs.is_empty() {
+            return Err(fail(StatusCode::CONFLICT, format!("{repo} has no checks yet: add them in Settings, under Repos, or in build.lua")));
+        }
+        // Prefer the live HEAD straight off the remote worker's worktree when reachable.
+        let live_head = if let Some(attempt) = active_attempt {
+            let ask = crate::execution::wire::DiffAsk { stat: true, ..Default::default() };
+            crate::control::rpc::call(
+                &shared,
+                worker_id,
+                crate::execution::wire::RpcRequest::GitDiff { attempt, docket: id.clone(), live: Some(true), base: None, ask },
+                crate::control::rpc::DEFAULT_TIMEOUT,
+            )
+            .await
+            .ok()
+            .and_then(|v| v["head"].as_str().map(str::to_string))
+        } else {
+            None
+        };
+        let head_str = live_head.or(fallback_head).ok_or_else(|| fail(StatusCode::CONFLICT, format!("Wheelhouse can't determine {id}'s current commit on {worker_label}.")))?;
+        let head_oid = crate::execution::ids::GitOid::parse(&head_str).map_err(|e| fail(StatusCode::CONFLICT, format!("invalid commit {head_str}: {e}")))?;
+        let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+        let req = {
+            let mut core = shared.lock();
+            let at = crate::time::now_ms();
+            let res =
+                core.store.write(|tx| crate::control::checks::request(tx.conn(), &lineage, &head_oid, &specs, &at)).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+            if let crate::control::checks::Requested::Queued { worker, .. } = &res {
+                core.runs.outbox.notify_waiters();
+                core.workers.poke(&crate::control::store::worker_principal(*worker));
+            }
+            res
+        };
+        match req {
+            crate::control::checks::Requested::Queued { generation, cmd_seq, command, .. } => {
+                return Ok(Json(json!({
+                    "remote": true,
+                    "worker": worker_label,
+                    "lineage": lineage,
+                    "generation": generation,
+                    "head": head_oid,
+                    "command": command,
+                    "cmd_seq": cmd_seq,
+                    "checks": names,
+                })));
+            }
+            crate::control::checks::Requested::UnsupportedFeature { feature, .. } => {
+                return Err(fail(StatusCode::CONFLICT, format!("{worker_label} doesn't support {feature} yet: update Wheelhouse on {worker_label}.")));
+            }
+            crate::control::checks::Requested::Embedded { .. } => {}
+        }
+    }
+
     let t = crate::checks::target(&shared, &id).map_err(bad)?;
     if t.specs.is_empty() {
         return Err(fail(StatusCode::CONFLICT, format!("{} has no checks yet: add them in Settings, under Repos, or in build.lua", t.repo)));
@@ -1171,8 +1472,13 @@ async fn run_checks(State(shared): State<Shared>, Path(id): Path<String>) -> Api
     Ok(Json(json!({ "run": run, "checks": names })))
 }
 
-/// Show the docket's pane in its runtime's app (Rex.app, the Herdr app).
+/// Show the docket's pane in its runtime's app (Rex.app, the Herdr app), or
+/// focus its active Fleet v2 remote binding on the worker's Rex.
 async fn open_in_rex(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<PaneQuery>) -> ApiResult {
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, q.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        return crate::control::bindings::focus(&shared, b.binding_id).await.map(Json).map_err(api_err);
+    }
     let (session, block, window) = {
         let core = shared.lock();
         let (_, b) = pane_of(&core, &id, q.block.as_deref())?;
@@ -1204,8 +1510,12 @@ async fn screen(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
 }
 
 /// A docket's pane's screen now: for this Mac's apps, or a peer's hub that
-/// may answer it.
+/// may answer it. Falls back to the active Fleet v2 remote binding via RPC.
 pub(crate) async fn screen_of(shared: &Shared, id: &str, want: Option<&str>) -> ApiResult {
+    let remote = crate::control::bindings::remote_on(&shared.lock(), id, want).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        return crate::control::bindings::screen(shared, b.binding_id, 400).await.map(Json).map_err(api_err);
+    }
     let (session, block, live) = {
         let core = shared.lock();
         let (s, b) = pane_of(&core, id, want)?;
@@ -1229,15 +1539,111 @@ struct DiffQuery {
     stat: Option<String>,
 }
 
+/// Locate a docket's remote Fleet v2 attempt whose worker can answer `GitDiff`.
+/// When `active_only` is true, only non-ended current attempts are returned;
+/// otherwise falls back to the latest remote attempt (e.g. a retained worktree).
+fn remote_diff_target(
+    core: &crate::hub::Core,
+    docket: &str,
+    active_only: bool,
+) -> Option<(crate::execution::ids::AttemptRef, crate::execution::ids::WorkerId, String, bool, Option<String>)> {
+    let c = core.store.conn();
+    let sql = if active_only {
+        "SELECT a.run_id, a.n, a.worker_id, w.label, r.role_kind
+         FROM exec_attempts a
+         JOIN exec_runs r ON r.run_id = a.run_id
+         JOIN exec_workers w ON w.worker_id = a.worker_id
+         WHERE r.docket = ?1 AND r.current_n = a.n AND a.kind = 'remote' AND a.phase <> 'ended'
+           AND w.state IN ('active', 'draining')
+         ORDER BY a.created_at DESC LIMIT 1"
+    } else {
+        "SELECT a.run_id, a.n, a.worker_id, w.label, r.role_kind
+         FROM exec_attempts a
+         JOIN exec_runs r ON r.run_id = a.run_id
+         JOIN exec_workers w ON w.worker_id = a.worker_id
+         WHERE r.docket = ?1 AND a.kind = 'remote'
+           AND w.state IN ('active', 'draining')
+         ORDER BY a.created_at DESC LIMIT 1"
+    };
+    let (run_hex, n, wid_hex, label, role_kind): (String, u32, String, String, String) =
+        c.query_row(sql, [docket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).ok()?;
+    let run = crate::execution::ids::RunId::parse(&run_hex).ok()?;
+    let worker = crate::execution::ids::WorkerId::parse(&wid_hex).ok()?;
+    if !core.workers.registered(worker) || core.workers.since(worker) >= Duration::from_secs(30) {
+        return None;
+    }
+    let principal = crate::control::store::worker_principal(worker);
+    if !crate::control::store::principal_features(c, &principal).ok()?.contains(crate::execution::wire::INTERACTIVE_FEATURE) {
+        return None;
+    }
+    let live = role_kind != "reviewer";
+    let base = crate::build::get(core, docket).ok().flatten().and_then(|t| t.base_head).or_else(|| {
+        crate::control::store::run(c, run).ok().flatten().and_then(|r| {
+            r.spec().ok().and_then(|s| match s.workspace {
+                crate::execution::spec::WorkspaceSpec::Git { base: Some(b), .. } => Some(b.as_str().to_string()),
+                _ => None,
+            })
+        })
+    });
+    Some((crate::execution::ids::AttemptRef { run, n }, worker, label, live, base))
+}
+
+async fn fetch_remote_diff(
+    shared: &Shared,
+    id: &str,
+    ask: &crate::diffs::Ask,
+    target: (crate::execution::ids::AttemptRef, crate::execution::ids::WorkerId, String, bool, Option<String>),
+) -> Result<Value> {
+    let (attempt, worker, label, live, base) = target;
+    let wire_ask = crate::execution::wire::DiffAsk { from: ask.from.clone(), to: ask.to.clone(), path: ask.path.clone(), old_path: ask.old_path.clone(), stat: ask.stat };
+    let mut v = crate::control::rpc::call(
+        shared,
+        worker,
+        crate::execution::wire::RpcRequest::GitDiff { attempt, docket: id.to_string(), live: Some(live), base, ask: wire_ask },
+        Duration::from_secs(30),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    if let Ok((_, points)) = crate::diffs::locate(shared, id) {
+        crate::diffs::attach_record_points(&mut v, &points);
+    }
+    if let Some(o) = v.as_object_mut() {
+        o.insert("worker".into(), json!(label));
+        o.insert("remote".into(), json!(true));
+    }
+    Ok(v)
+}
+
 /// A docket's code changes: from its base (or any point on its record) to
 /// its HEAD, a later point, or what isn't committed yet (`crate::diffs`).
+/// When the docket's active attempt runs on a remote worker (or no local checkout
+/// matches), fetches the live diff from that worker via `"interactive.v1"` RPC.
 async fn docket_diff(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<DiffQuery>) -> ApiResult {
     if shared.lock().store.state(&id).map_err(internal)?.is_none() {
         return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
     }
     let ask = crate::diffs::Ask { from: q.from, to: q.to, path: q.path, old_path: q.old_path, stat: matches!(q.stat.as_deref(), Some("1" | "true")) };
     ask.check().map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    let mut v = crate::diffs::diff(&shared, &id, &ask).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+
+    let active_remote = remote_diff_target(&shared.lock(), &id, true);
+    let mut v = if let Some(target) = active_remote {
+        match fetch_remote_diff(&shared, &id, &ask, target).await {
+            Ok(v) => v,
+            Err(remote_err) => crate::diffs::diff(&shared, &id, &ask).await.map_err(|_| fail(StatusCode::CONFLICT, format!("{remote_err:#}")))?,
+        }
+    } else {
+        match crate::diffs::diff(&shared, &id, &ask).await {
+            Ok(v) => v,
+            Err(local_err) => {
+                let fallback = remote_diff_target(&shared.lock(), &id, false);
+                if let Some(target) = fallback {
+                    fetch_remote_diff(&shared, &id, &ask, target).await.map_err(|_| fail(StatusCode::CONFLICT, format!("{local_err:#}")))?
+                } else {
+                    return Err(fail(StatusCode::CONFLICT, format!("{local_err:#}")));
+                }
+            }
+        }
+    };
     // Its comments, every version's: the app shows those on what it shows.
     if !ask.stat {
         let core = shared.lock();
@@ -1358,10 +1764,7 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
                 "That agent runs on another Mac's worker: send it from this hub's own Wheelhouse, not one forwarded from another Mac. Nothing was sent.",
             ));
         }
-        if req.steer {
-            return Err(fail(StatusCode::CONFLICT, "An agent on another Mac takes messages between turns only: send it without steering."));
-        }
-        return crate::control::bindings::send(shared, &b, &text, req.nonce.as_deref()).await.map(Json).map_err(|(s, v)| (s, Json(v)));
+        return crate::control::bindings::send_with_steer(shared, &b, &text, req.nonce.as_deref(), req.steer).await.map(Json).map_err(|(s, v)| (s, Json(v)));
     }
     let (session, block, app, agent_session, steer) = {
         let mut core = shared.lock();
@@ -1968,6 +2371,10 @@ async fn picker_now(State(shared): State<Shared>, Path(id): Path<String>, axum::
     if let Some(r) = crate::fleet::answer::forward(&shared, &id, "picker", json!({ "block": q.block })).await {
         return relay(r);
     }
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, q.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        return crate::control::bindings::read_picker(&shared, b.binding_id).await.map(Json).map_err(api_err);
+    }
     crate::picker::current(&shared, &id, q.block.as_deref()).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
 }
 
@@ -1975,6 +2382,10 @@ async fn picker_now(State(shared): State<Shared>, Path(id): Path<String>, axum::
 async fn pick(State(shared): State<Shared>, Path(id): Path<String>, Json(act): Json<crate::picker::Act>) -> ApiResult {
     if let Some(r) = crate::fleet::answer::forward(&shared, &id, "pick", json!({ "act": act })).await {
         return relay(r);
+    }
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, act.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        return crate::control::bindings::pick(&shared, b.binding_id, &act).await.map(Json).map_err(api_err);
     }
     crate::picker::answer(&shared, &id, &act, None).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
 }
@@ -2840,6 +3251,9 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     let v = tokio::task::spawn_blocking(move || {
         let ui_only = patch.as_object().is_some_and(|o| o.contains_key("ui") && o.keys().all(|k| k == "ui" || k == "expect"));
         let outcome = crate::settings::apply_change(&shared, &patch)?;
+        if !ui_only && let Ok(loaded) = crate::settings::load() {
+            shared.reload_auth_cfg(&loaded);
+        }
         if ui_only {
             return Ok(json!({
                 "ok": true,
@@ -3251,6 +3665,10 @@ async fn artifacts_attach(State(shared): State<Shared>, Path(id): Path<String>, 
 /// `artifacts_attach` for a caller already known: a local pane's, or a
 /// remote agent's by its run token (`control::agent_api`).
 pub(crate) fn attach_as(core: &mut crate::hub::Core, id: &str, from: &crate::messages::Caller, req: Attach) -> ApiResult {
+    attach_as_reported(core, id, from, req, None)
+}
+
+pub(crate) fn attach_as_reported(core: &mut crate::hub::Core, id: &str, from: &crate::messages::Caller, req: Attach, reported_by: Option<Value>) -> ApiResult {
     use base64::Engine;
     let id = id.to_string();
     if core.store.state(&id).map_err(internal)?.is_none() {
@@ -3298,6 +3716,9 @@ pub(crate) fn attach_as(core: &mut crate::hub::Core, id: &str, from: &crate::mes
             return Err(fail(StatusCode::BAD_REQUEST, format!("#{n} isn't an image on {id}: `wh images {id}` lists them")));
         }
         extra["against"] = json!(n);
+    }
+    if let Some(rb) = reported_by {
+        extra["reported_by"] = rb;
     }
     let a = crate::artifacts::New { title, name, bytes, url: req.url.clone(), source: source.into(), group: Some("Attached".into()), extra };
     let (seq, new) = crate::artifacts::attach(core, &id, &from.who, a).map_err(bad)?;
@@ -3406,7 +3827,7 @@ async fn hook(State(shared): State<Shared>, crate::worker::local::PeerPid(peer):
     let by = tokio::time::Instant::now() + Duration::from_millis(3_500);
     let mode = crate::memory::Mode::pick(req.memory.as_deref());
     let auto = crate::memory::auto_pick(req.memory_auto);
-    let wanted = crate::memory::wanted(&req.agent, &req.event, mode, auto);
+    let wanted = req.payload["agent_id"].as_str().is_none_or(str::is_empty) && crate::memory::wanted(&req.agent, &req.event, mode, auto);
     // A pane this Mac's worker holds for another
     // control plane (one that lost WH_SOCKET) is never a docket's here: its
     // hook goes to the worker, as a `Hook` event on its run's stream.
@@ -3458,9 +3879,10 @@ async fn hook(State(shared): State<Shared>, crate::worker::local::PeerPid(peer):
             mode,
             auto,
             repo,
+            docket: None,
             block: &req.block,
             prompt: req.payload["prompt"].as_str(),
-            session: req.payload["session_id"].as_str(),
+            session: req.payload["session_id"].as_str().or_else(|| req.payload["thread_id"].as_str()).or_else(|| req.payload["thread-id"].as_str()).filter(|s| !s.is_empty()),
         };
         // Memory never fails a hook: the agent goes on without it.
         let found = if req.event == "UserPromptSubmit" {
@@ -6097,5 +6519,266 @@ mod tests {
         assert!(!Compressible.should_compress(&make(StatusCode::OK, Some("application/json"), &[("content-encoding", "br")], 4096)), "existing content-encoding");
         assert!(!Compressible.should_compress(&make(StatusCode::OK, Some("application/json"), &[("x-wh-control-sig", "abc")], 4096)), "x-wh-control-sig");
         assert!(!Compressible.should_compress(&make(StatusCode::OK, Some("application/json"), &[("x-wh-pair", "abc")], 4096)), "x-wh-pair");
+    }
+
+    #[tokio::test]
+    async fn api_state_and_snapshot_project_remote_fleet_v2_live_state() {
+        use crate::execution::ids::{BindingId, CorrelationId, DeliveryId, Digest, OfferId, RunId, WorkerId};
+        use crate::execution::spec::{AgentApp, AgentProfile, Placement, Priority, Resources, RoleKind, RoleSpec, RunSpec, SPEC_VERSION, Target, WorkspaceSpec};
+        use crate::execution::wire::{CapacityNow, Coverage, Inventory, PaneSeen, PromptSeen, RuntimeInventory};
+        use rusqlite::params;
+        use std::collections::BTreeSet;
+
+        let mut core = crate::hub::test_core();
+        let docket = core.open(&Who::Owner, "Remote Fleet UI", json!({})).unwrap();
+        let now = crate::time::now_ms();
+        let worker = WorkerId(crate::control::store::new_id());
+        let run = RunId(crate::control::store::new_id());
+        let binding = BindingId(crate::control::store::new_id());
+        let del = DeliveryId(crate::control::store::new_id());
+        let spec = RunSpec {
+            v: SPEC_VERSION,
+            target: Target::Docket { docket: docket.clone() },
+            role: RoleSpec { kind: RoleKind::Builder, instance: None, label: Some("builder".into()), round: None },
+            agent: AgentProfile { app: AgentApp::ClaudeCode, model: None, effort: None },
+            prompt: None,
+            workspace: WorkspaceSpec::Folder { path: "/Users/laptop/git/api".into() },
+            placement: Placement::Pin { worker, requires: BTreeSet::new() },
+            resources: Resources { slots: 1 },
+            priority: Priority::Normal,
+            title: None,
+        };
+        let spec_s = serde_json::to_string(&spec).unwrap();
+        {
+            let conn = core.store.conn_for_tests();
+            conn.execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, obs_quality, created_at, updated_at)
+                 VALUES (?1, 'host', 'laptop', 'k1', 1, 'active', '{}', 'current', ?2, ?2)",
+                params![worker.hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, desired, status, revision, current_n, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'builder', ?3, ?4, '{}', 'owner', 'api', 'run', 'running', 1, 1, ?5, ?5)",
+                params![run.hex(), docket, spec_s, Digest::of(spec_s.as_bytes()).as_str(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_attempts (run_id, n, worker_id, enrollment, phase, revision, activation, kind, offer_id, workspace_key, created_at, updated_at)
+                 VALUES (?1, 1, ?2, 1, 'running', 1, 'required', 'remote', ?3, 'folder:/Users/laptop/git/api', ?4, ?4)",
+                params![run.hex(), worker.hex(), OfferId(crate::control::store::new_id()).hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_bindings (binding_id, run_id, n, generation, worker_id, runtime, instance, session, label, activation, correlation, state, block, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 1, ?3, 'rex', 'inst-1', 'wheelhouse', ?4, 'required', ?5, 'live', 'block:42', ?6, ?6)",
+                params![binding.hex(), run.hex(), worker.hex(), docket, CorrelationId(crate::control::store::new_id()).hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_deliveries (delivery_id, binding_id, generation, kind, text_digest, state, text, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'prompt', ?3, 'uncertain', 'check it', ?4, ?4)",
+                params![del.hex(), binding.hex(), Digest::of(b"check it").as_str(), now],
+            )
+            .unwrap();
+        }
+        // Populate live prompt state via worker inventory.
+        let words = "Allow running cargo test?".to_string();
+        let whash = crate::approve::prompt_sha256(&words);
+        let p_digest = crate::approve::prompt_digest("rec-1", &now, Some(&whash));
+        let inv = Inventory {
+            revision: 1,
+            base: None,
+            runtimes: vec![RuntimeInventory {
+                instance: "inst-1".into(),
+                boot: "b1".into(),
+                coverage: Coverage::Complete,
+                panes: vec![PaneSeen {
+                    block: "block:42".into(),
+                    session: "wheelhouse".into(),
+                    label: docket.clone(),
+                    binding: Some((binding, 1)),
+                    correlation: None,
+                    state: Some("blocked".into()),
+                    input: None,
+                    prompt: Some(PromptSeen { kind: "permission".into(), record: "rec-1".into(), updated_at: now.clone(), words: Some(words.clone()), digest: p_digest.clone() }),
+                }],
+                unmanaged: 0,
+                unmanaged_panes: Vec::new(),
+            }],
+            reservations: Vec::new(),
+            launches: Vec::new(),
+            subagents: Vec::new(),
+            capacity: CapacityNow { slots_total: 4, slots_free: 3, unmanaged_agents: 0, disk_free_mb: 10000, draining: false },
+        };
+        core.live.apply_inventory(core.store.conn(), worker, &inv).unwrap();
+
+        let shared = Shared::new(core);
+        let app = router(shared.clone());
+
+        // 1. `/api/state` projects remote binding into top-level `agents`, `asks`, and docket `remote_agents`/`remote_live`.
+        let (st, state_v) = get_json(&app, "/api/state").await;
+        assert_eq!(st, StatusCode::OK, "{state_v}");
+        let agents = state_v["agents"].as_array().unwrap();
+        let ag = agents.iter().find(|a| a["binding"] == binding.hex()).expect("remote binding must appear in /api/state agents");
+        assert_eq!(ag["docket"], docket);
+        assert_eq!(ag["title"], "Remote Fleet UI");
+        assert_eq!(ag["block"], "block:42");
+        assert_eq!(ag["app"], "claude-code");
+        assert_eq!(ag["state"], "blocked");
+        assert_eq!(ag["host"], "worker:laptop");
+        assert_eq!(ag["worker"], "laptop");
+        assert_eq!(ag["run"], run.hex());
+        assert_eq!(ag["alias"], format!("{docket}/r1"));
+        assert_eq!(ag["generation"], 1);
+        assert_eq!(ag["remote"], true);
+        assert_eq!(ag["unreachable"], false);
+        assert_eq!(ag["prompt_digest"], p_digest.as_str());
+        assert_eq!(ag["blocked_by"]["delivery"], del.hex());
+        assert_eq!(ag["blocked_by"]["state"], "uncertain");
+        assert_eq!(ag["short"], true);
+        assert_eq!(ag["plain"], true);
+
+        let asks = state_v["asks"].as_array().unwrap();
+        assert!(asks.iter().any(|a| a["binding"] == binding.hex() && a["what"] == "blocked" && a["remote"] == true), "asks: {asks:?}");
+
+        let d_row = state_v["dockets"].as_array().unwrap().iter().find(|x| x["id"] == docket).unwrap();
+        assert_eq!(d_row["remote_live"]["binding"], binding.hex());
+        assert_eq!(d_row["remote_live"]["state"], "blocked");
+        assert_eq!(d_row["remote_agents"].as_array().unwrap().len(), 1);
+
+        // 2. `/api/v1/snapshot` run object includes `live` (`state`, `state_since`, `prompt`, `seen`) and `blocked_by`.
+        let (st, snap) = get_json(&app, "/api/v1/snapshot?kinds=run").await;
+        assert_eq!(st, StatusCode::OK, "{snap}");
+        let run_item = snap["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["subject"]["kind"] == "run" && i["subject"]["run"] == run.hex())
+            .unwrap_or_else(|| panic!("run in snapshot: {snap}"));
+        let run_obj = &run_item["object"];
+        assert_eq!(run_obj["live"]["state"], "blocked", "{run_obj}");
+        assert!(run_obj["live"]["state_since"].is_string(), "{run_obj}");
+        assert_eq!(run_obj["live"]["prompt"]["digest"], p_digest.as_str(), "{run_obj}");
+        assert_eq!(run_obj["attempts"][0]["binding"]["blocked_by"]["delivery"], del.hex(), "{run_obj}");
+    }
+
+    #[tokio::test]
+    async fn premerge_http_guard_tcp_peer_fleet_owner_only_and_whown1_on_owner_routes() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        let mut core = crate::hub::test_core();
+        core.tailnet_owner = Some("owner@example.com".into());
+        let shared = Shared::new(core);
+        let owner_tok = crate::control::auth::create(&shared, "laptop-cli").unwrap().token;
+        shared.set_auth_cfg(crate::control::auth::HubAuthConfig { allowed_hosts: vec![], require_owner_token: true });
+
+        // 1. Non-loopback TCP peer with spoofed Host: 127.0.0.1:7500 rejected 401 on GET /api/state,
+        //    accepted 200 with valid whown1_ bearer token.
+        let app = router(shared.clone());
+        let non_local = ConnectInfo(crate::peer::TcpPeer { peer: "10.0.0.5:55555".parse::<SocketAddr>().unwrap(), local: "0.0.0.0:7500".parse::<SocketAddr>().unwrap() });
+        let mut req = Request::builder().method("GET").uri("/api/state").header("host", "127.0.0.1:7500").body(Body::empty()).unwrap();
+        req.extensions_mut().insert(non_local);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "non-loopback peer spoofing Host: 127.0.0.1 must get 401");
+
+        let mut req_ok =
+            Request::builder().method("GET").uri("/api/state").header("host", "127.0.0.1:7500").header("authorization", format!("Bearer {owner_tok}")).body(Body::empty()).unwrap();
+        req_ok.extensions_mut().insert(non_local);
+        let resp_ok = app.clone().oneshot(req_ok).await.unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK, "non-loopback peer with valid whown1_ token must pass");
+
+        // 2. Tailnet owner_only lets /fleet/v1/* fall through to tailscale-user-login + fleet signature
+        //    even when require_owner_token=true, and never treats GET /fleet/v1/* as static UI.
+        let tail = tailnet_router(shared.clone());
+        let fleet_post = Request::builder()
+            .method("POST")
+            .uri("/fleet/v1/hello")
+            .header("host", "studio.ts.net:7500")
+            .header("tailscale-user-login", "owner@example.com")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let fp_resp = tail.clone().oneshot(fleet_post).await.unwrap();
+        assert_ne!(fp_resp.status(), StatusCode::UNAUTHORIZED, "POST /fleet/v1/* must not be blocked 401 by require_owner_token");
+
+        let fleet_get_unauth = Request::builder().method("GET").uri("/fleet/v1/status").header("host", "studio.ts.net:7500").body(Body::empty()).unwrap();
+        let fg_resp = tail.clone().oneshot(fleet_get_unauth).await.unwrap();
+        assert_eq!(fg_resp.status(), StatusCode::FORBIDDEN, "GET /fleet/v1/* without tailscale-user-login must return 403, not static UI");
+
+        // 3. Verified whown1_ owner token is accepted (not 403!) on Provider, Effect, and Lineage routes,
+        //    while run tokens (whrun1_) are still refused 403.
+        let fake_id = crate::control::store::new_id().hex();
+        let prov_list = Request::builder()
+            .method("GET")
+            .uri("/api/v1/providers")
+            .header("host", "studio.ts.net:7500")
+            .header("authorization", format!("Bearer {owner_tok}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(tail.clone().oneshot(prov_list).await.unwrap().status(), StatusCode::OK, "whown1_ must work on GET /api/v1/providers");
+
+        let prov_cmd = Request::builder()
+            .method("POST")
+            .uri("/api/v1/providers/yard/commands")
+            .header("host", "studio.ts.net:7500")
+            .header("authorization", format!("Bearer {owner_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"command_id":"{fake_id}","action":"drain","expected_revision":1}}"#)))
+            .unwrap();
+        assert_eq!(tail.clone().oneshot(prov_cmd).await.unwrap().status(), StatusCode::NOT_FOUND, "whown1_ must pass owner check on provider commands");
+
+        let eff_cmd = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/effects/{fake_id}/commands"))
+            .header("host", "studio.ts.net:7500")
+            .header("authorization", format!("Bearer {owner_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"command_id":"{fake_id}","action":"authorize","expected_revision":1}}"#)))
+            .unwrap();
+        assert_eq!(tail.clone().oneshot(eff_cmd).await.unwrap().status(), StatusCode::NOT_FOUND, "whown1_ must pass owner check on effect commands");
+
+        let lin_cmd = Request::builder()
+            .method("POST")
+            .uri("/api/v1/lineages/build:S-999/commands")
+            .header("host", "studio.ts.net:7500")
+            .header("authorization", format!("Bearer {owner_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"command_id":"{fake_id}","action":"preview_move"}}"#)))
+            .unwrap();
+        assert_eq!(tail.clone().oneshot(lin_cmd).await.unwrap().status(), StatusCode::NOT_FOUND, "whown1_ must pass owner check on lineage commands");
+
+        // Run tokens (whrun1_) are still refused 403 on provider, effect, and lineage routes (even on loopback HTTP).
+        let run_prov = Request::builder()
+            .method("GET")
+            .uri("/api/v1/providers")
+            .header("host", "127.0.0.1:7500")
+            .header("authorization", "Bearer whrun1_not_an_owner")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(run_prov).await.unwrap().status(), StatusCode::FORBIDDEN, "whrun1_ must be refused 403 on provider routes");
+
+        let run_eff = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/effects/{fake_id}/commands"))
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "cli")
+            .header("authorization", "Bearer whrun1_not_an_owner")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"command_id":"{fake_id}","action":"authorize","expected_revision":1}}"#)))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(run_eff).await.unwrap().status(), StatusCode::FORBIDDEN, "whrun1_ must be refused 403 on effect commands");
+
+        let run_lin = Request::builder()
+            .method("POST")
+            .uri("/api/v1/lineages/build:S-999/commands")
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "cli")
+            .header("authorization", "Bearer whrun1_not_an_owner")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"command_id":"{fake_id}","action":"preview_move"}}"#)))
+            .unwrap();
+        assert_eq!(app.oneshot(run_lin).await.unwrap().status(), StatusCode::FORBIDDEN, "whrun1_ must be refused 403 on lineage commands");
     }
 }

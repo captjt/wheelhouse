@@ -139,6 +139,30 @@ CREATE TABLE IF NOT EXISTS exec_owner_commands (  -- command-ID idempotency for 
   PRIMARY KEY (principal, command_id)
 );
 
+CREATE TABLE IF NOT EXISTS exec_owner_tokens (  -- cryptographic owner client tokens (SHA-256 hash only)
+  token_id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT,
+  revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS exec_adopted_panes (  -- hand-opened remote Rex panes adopted onto dockets (`unmanaged.v1`)
+  worker_id TEXT NOT NULL REFERENCES exec_workers(worker_id),
+  block TEXT NOT NULL,
+  binding_id TEXT NOT NULL UNIQUE,
+  generation INTEGER NOT NULL DEFAULT 1,
+  docket TEXT NOT NULL,
+  app TEXT NOT NULL,
+  cwd TEXT,
+  label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  ended_at TEXT,
+  PRIMARY KEY (worker_id, block)
+);
+CREATE INDEX IF NOT EXISTS exec_adopted_panes_docket ON exec_adopted_panes(docket) WHERE ended_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS exec_attempts (
   run_id TEXT NOT NULL REFERENCES exec_runs(run_id),
   n INTEGER NOT NULL,
@@ -882,10 +906,34 @@ pub const M5_COLUMNS: &[(&str, &str)] = &[
     ("exec_providers", "features TEXT"),
     ("exec_workers", "owner_revoked INTEGER NOT NULL DEFAULT 0"),
     ("exec_workers", "volume_released_at TEXT"),
+    ("exec_workers", "config_json TEXT NOT NULL DEFAULT '{}'"),
+    ("exec_workers", "config_report_json TEXT"),
 ];
 
-/// M5's indexes for the closed-docket sandbox sweep.
+/// M5's indexes and additive tables (closed-docket sandbox sweep + owner tokens).
 pub const M5_INDEXES: &str = r"
+CREATE TABLE IF NOT EXISTS exec_owner_tokens (
+  token_id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT,
+  revoked_at TEXT
+);
+CREATE TABLE IF NOT EXISTS exec_adopted_panes (
+  worker_id TEXT NOT NULL REFERENCES exec_workers(worker_id),
+  block TEXT NOT NULL,
+  binding_id TEXT NOT NULL UNIQUE,
+  generation INTEGER NOT NULL DEFAULT 1,
+  docket TEXT NOT NULL,
+  app TEXT NOT NULL,
+  cwd TEXT,
+  label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  ended_at TEXT,
+  PRIMARY KEY (worker_id, block)
+);
+CREATE INDEX IF NOT EXISTS exec_adopted_panes_docket ON exec_adopted_panes(docket) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS exec_workers_unreleased_sandbox
   ON exec_workers(worker_id)
   WHERE kind = 'sandbox' AND state <> 'revoked' AND volume_released_at IS NULL;
@@ -925,6 +973,15 @@ CREATE TRIGGER IF NOT EXISTS exec_changes_provider_obs AFTER UPDATE OF obs_quali
    AND OLD.enrollment IS NEW.enrollment AND OLD.pools IS NEW.pools BEGIN
   INSERT INTO exec_changes(subject, revision, op, docket, at)
   VALUES ('provider:' || NEW.provider_id, NEW.revision, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
+END;
+CREATE TRIGGER IF NOT EXISTS exec_changes_worker_config AFTER UPDATE OF config_json, config_report_json ON exec_workers
+  WHEN (OLD.config_json IS NOT NEW.config_json OR OLD.config_report_json IS NOT NEW.config_report_json)
+   AND OLD.state IS NEW.state AND OLD.grant_json IS NEW.grant_json AND OLD.label IS NEW.label
+   AND OLD.enrollment IS NEW.enrollment AND OLD.key IS NEW.key AND OLD.capabilities IS NEW.capabilities
+   AND OLD.obs_quality IS NEW.obs_quality AND OLD.minor IS NEW.minor BEGIN
+  UPDATE exec_workers SET revision = revision + 1 WHERE worker_id = NEW.worker_id;
+  INSERT INTO exec_changes(subject, revision, op, docket, at)
+  VALUES ('worker:' || NEW.worker_id, NEW.revision + 1, CASE NEW.state WHEN 'revoked' THEN 'remove' ELSE 'upsert' END, NULL, NEW.updated_at);
 END;
 ";
 
@@ -1195,6 +1252,24 @@ pub fn worker(c: &Connection, w: WorkerId) -> Result<Option<WorkerRow>> {
         })
         .optional()?;
     row.map(|(w, kind, label, key, enrollment, state)| Ok(WorkerRow { worker_id: id(&w, WorkerId)?, kind, label, key, enrollment, state })).transpose()
+}
+
+/// Read the current `Grant` for `w`, if present.
+pub fn worker_grant(c: &Connection, w: WorkerId) -> Result<Option<crate::execution::worker::Grant>> {
+    let raw: Option<String> = c.query_row("SELECT grant_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| r.get(0)).optional()?;
+    raw.map(|s| serde_json::from_str(&s).map_err(Into::into)).transpose()
+}
+
+/// Read the control-plane managed `WorkerConfig` for `w` (defaulting to revision 0 / empty).
+pub fn worker_config(c: &Connection, w: WorkerId) -> Result<crate::execution::worker::WorkerConfig> {
+    let raw: Option<String> = c.query_row("SELECT config_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| r.get(0)).optional()?;
+    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+}
+
+/// Read the worker's last reported `WorkerConfigReport`, if any.
+pub fn worker_config_report(c: &Connection, w: WorkerId) -> Result<Option<crate::execution::worker::WorkerConfigReport>> {
+    let raw: Option<Option<String>> = c.query_row("SELECT config_report_json FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| r.get(0)).optional()?;
+    Ok(raw.flatten().and_then(|s| serde_json::from_str(&s).ok()))
 }
 
 /// A provider, as `exec_providers` keeps it: the columns the control plane reads.

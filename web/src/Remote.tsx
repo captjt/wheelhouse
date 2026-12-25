@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Docket } from "./api";
 import {
+  mergeRemoteState,
   promptWords,
   readDelivery,
   remoteAgents,
@@ -16,7 +17,7 @@ import {
 import type { Change } from "./follow";
 import { docketFrom } from "./hubs";
 import { useChanges, useData, useHub } from "./live";
-import { fetchV1, since, useDocketRuns } from "./book";
+import { fetchV1, runBook, since, useDocketRuns } from "./book";
 import { currentAttempt, type RunState, type WorkerView } from "./runs";
 import { useToast } from "./ui";
 
@@ -28,17 +29,22 @@ const followRuns = (c: Change) => c.runs.size > 0 || c.changesSeq !== null;
 
 /**
  * A docket's agents that another Mac's worker drives: its live runs bound
- * on a worker that isn't this hub's own, enriched with each run's
- * `control::live` state/prompt/seen and any T11 `blocked_by` from one
- * `GET /api/v1/runs?docket=…&status=live` read (no per-run fan-out
- * and no `placement::explain_on`).
+ * on a worker that isn't this hub's own. Consumes `RunBook` (workers + runs
+ * with `live` and `binding.blocked_by`) merged with `/api/state`'s live
+ * `docket.remote_agents` overlay — eliminating redundant 30s `/api/v1/workers`
+ * and per-SSE `/api/v1/runs` polling whenever the change feed is active.
  */
 export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: RemoteAgent[]; reload: () => void } {
+  const hub = useHub();
   const own = !docketFrom(d.id);
   const { runs } = useDocketRuns(own ? d.id : null);
+  const feedActive = runBook.feedActive;
+  const feedWorkers = runBook.workers();
   const bound = !!runs?.some((r) => r.status !== "ended" && !!currentAttempt(r)?.binding?.binding);
-  const { data } = useData<{ workers: WorkerView[] }>(bound ? "/api/v1/workers" : null, followRuns, { every: 30_000 });
-  const base = useMemo(() => remoteAgents(runs, data?.workers), [runs, data]);
+  // Only fall back to polling `/api/v1/workers` on older hubs without the change feed.
+  const { data: legacyWorkers } = useData<{ workers: WorkerView[] }>(!feedActive && bound ? "/api/v1/workers" : null, followRuns, { every: 30_000 });
+  const workers = feedActive ? feedWorkers : legacyWorkers?.workers;
+  const base = useMemo(() => remoteAgents(runs, workers), [runs, workers]);
   const runIds = useMemo(() => new Set(base.map((r) => r.run)), [base]);
   const idsKey = base
     .map((r) => r.run)
@@ -46,15 +52,21 @@ export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: Remo
     .join(",");
   const [details, setDetails] = useState<Record<string, RunState>>({});
   const [bump, setBump] = useState(0);
-  const reload = useCallback(() => setBump((n) => n + 1), []);
+  const reload = useCallback(() => {
+    if (runBook.feedActive) void runBook.pullChanges().catch(() => {});
+    hub.reload();
+    setBump((n) => n + 1);
+  }, [hub]);
   useChanges((c) => {
-    if (!idsKey) return;
+    if (!idsKey || runBook.feedActive) return;
     if (shouldReloadRemote(c, d.id, runIds)) {
       setBump((n) => n + 1);
     }
   });
   useEffect(() => {
-    if (!idsKey) {
+    // When the change feed is active, `RunBook` + `/api/state`'s `remote_agents` already
+    // carry `live` and `blocked_by`; only do a direct read on older hubs or explicit reload.
+    if (!idsKey || (feedActive && bump === 0)) {
       setDetails((prev) => (Object.keys(prev).length ? {} : prev));
       return;
     }
@@ -74,8 +86,8 @@ export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: Remo
     return () => {
       alive = false;
     };
-  }, [d.id, idsKey, bump]);
-  const merged = useMemo(() => {
+  }, [d.id, idsKey, bump, feedActive]);
+  const mergedRuns = useMemo(() => {
     if (!runs) return runs;
     return runs.map((r) => {
       const det = details[r.run];
@@ -83,7 +95,8 @@ export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: Remo
       return { ...r, live: det.live ?? r.live, attempts: det.attempts ?? r.attempts };
     });
   }, [runs, details]);
-  const remote = useMemo(() => remoteAgents(merged, data?.workers), [merged, data]);
+  const stateRemotes = own ? hub.byId.get(d.id)?.remote_agents : undefined;
+  const remote = useMemo(() => mergeRemoteState(remoteAgents(mergedRuns, workers), stateRemotes), [mergedRuns, workers, stateRemotes]);
   return { remote, reload };
 }
 

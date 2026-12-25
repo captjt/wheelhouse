@@ -403,8 +403,10 @@ pub fn dispatched_reviewer(cfg: &Config, agent: &str, extra_args: &[String], eff
             ]);
         }
         _ => {
+            // Codex MCP-disabling flags are appended by the worker at activation
+            // time (`wire::Launch.disable_codex_mcp`) so Studio never reads its
+            // own `~/.codex/config.toml` for a remote worker.
             argv.extend(args);
-            argv.extend(codex_mcp_off(&program(cfg, agent)));
         }
     }
     argv
@@ -456,8 +458,9 @@ pub fn dispatched_checker(cfg: &Config, effort: Option<&str>, title: &str) -> Ve
             ]);
         }
         _ => {
+            // Codex MCP-disabling flags are appended by the worker at activation
+            // time (`wire::Launch.disable_codex_mcp`).
             argv.extend(args);
-            argv.extend(codex_mcp_off(&program(cfg, agent)));
         }
     }
     argv

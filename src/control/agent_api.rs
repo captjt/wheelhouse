@@ -381,11 +381,18 @@ pub fn is_route(path: &str) -> bool {
 pub fn routes(shared: Shared) -> Router<Shared> {
     Router::new()
         .route("/agent/v1/brief", get(brief))
+        .route("/agent/v1/show", get(show))
+        .route("/agent/v1/intent", post(intent))
+        .route("/agent/v1/set", post(set))
+        .route("/agent/v1/whoami", get(whoami))
         .route("/agent/v1/recall", post(recall))
         .route("/agent/v1/memory", post(memory))
+        .route("/agent/v1/memory/forget", post(memory_forget))
+        .route("/agent/v1/memory/context", post(memory_context))
         .route("/agent/v1/note", post(note))
-        .route("/agent/v1/messages", post(send))
+        .route("/agent/v1/messages", get(messages_list).post(send))
         .route("/agent/v1/messages/wait", get(wait))
+        .route("/agent/v1/messages/{n}", get(messages_read))
         .route("/agent/v1/messages/{n}/reply", post(reply))
         .route("/agent/v1/artifacts", post(attach))
         .route("/agent/v1/images", get(images))
@@ -394,7 +401,7 @@ pub fn routes(shared: Shared) -> Router<Shared> {
         .route("/agent/v1/share", post(share))
         .route("/agent/v1/share/{message}", get(share_state))
         .route("/agent/v1/share/{message}/down", post(share_down))
-        .route("/agent/v1/checks", post(checks))
+        .route("/agent/v1/checks", get(checks_list).post(checks))
         .route_layer(axum::middleware::from_fn_with_state(shared, auth))
         // Nothing else is here: no approve, deny, pick, Settings, pen,
         // start, cancel or publish, and never the web app's page.
@@ -417,7 +424,10 @@ pub fn body_limit(path: &str) -> usize {
 pub const SMALL_BODY: usize = 256 << 10;
 
 async fn not_here() -> Response {
-    error(api_error(ErrorCode::NotFound, "An agent's token reaches brief, recall, memory, note, messages, artifacts, images, hook, share and checks, and nothing else."))
+    error(api_error(
+        ErrorCode::NotFound,
+        "An agent's token reaches brief, show, intent, set, whoami, recall, memory, note, messages, artifacts, images, hook, share and checks, and nothing else.",
+    ))
 }
 
 /// `{"error": ApiError}`, with its status.
@@ -478,6 +488,19 @@ async fn auth(State(shared): State<Shared>, req: axum::extract::Request, next: a
 
 fn grant(ctx: &Ctx, g: AgentGrant) -> std::result::Result<(), Response> {
     ctx.may(g).map_err(error)
+}
+
+fn reported_by(ctx: &Ctx) -> Value {
+    json!({ "worker": ctx.agent.worker.hex(), "label": ctx.agent.worker_label })
+}
+
+fn check_docket_scope(ctx: &Ctx, requested: Option<&str>) -> std::result::Result<(), Response> {
+    if let Some(d) = requested.map(str::trim).filter(|s| !s.is_empty())
+        && d != ctx.agent.docket
+    {
+        return Err(error(api_error(ErrorCode::Forbidden, format!("This run's token is scoped to {} and cannot access {d}.", ctx.agent.docket))));
+    }
+    Ok(())
 }
 
 /// Blind reviewers in a round don't see each other's work.
@@ -577,8 +600,9 @@ fn check_blind_reply(c: &Connection, ctx: &Ctx, m: &crate::store::Message) -> st
     Ok(())
 }
 
-/// `GET /agent/v1/brief`: the brief for the token's docket, as its pane
-/// reads it (the other agents on it are the others).
+/// `GET /agent/v1/brief`: the brief for the token's docket, as its remote pane
+/// reads it (the other agents on it are the others, including active sibling
+/// remote bindings; images list `wh images` without leaking Studio local paths).
 async fn brief(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>) -> Response {
     if let Err(r) = grant(&ctx, AgentGrant::Brief) {
         return r;
@@ -587,10 +611,193 @@ async fn brief(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>) -> 
     if let Err(e) = check_blind_read(core.store.conn(), &ctx) {
         return error(e);
     }
-    match crate::brief::brief(&core, &ctx.agent.docket, Some(&ctx.agent.block)) {
+    let me = live::message_key(ctx.agent.binding);
+    match crate::brief::remote(&core, &ctx.agent.docket, Some(&me)) {
         Ok(t) => ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], t).into_response(),
         Err(e) => error(api_error(ErrorCode::NotFound, format!("{e:#}"))),
     }
+}
+
+#[derive(Deserialize)]
+struct ShowQ {
+    #[serde(default)]
+    docket: Option<String>,
+}
+
+/// `GET /agent/v1/show`: the token's own docket's record and state (`wh show`,
+/// and `wh intent <docket>` read mode). Rejects cross-docket access.
+async fn show(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Query(q): Query<ShowQ>) -> Response {
+    if let Err(r) = grant(&ctx, AgentGrant::Brief) {
+        return r;
+    }
+    if let Err(r) = check_docket_scope(&ctx, q.docket.as_deref()) {
+        return r;
+    }
+    let mut core = shared.lock();
+    if let Err(e) = check_blind_read(core.store.conn(), &ctx) {
+        return error(e);
+    }
+    match crate::server::show_docket_json(&mut core, &ctx.agent.docket, None) {
+        Ok(Some(v)) => (StatusCode::OK, axum::Json(v)).into_response(),
+        Ok(None) => error(api_error(ErrorCode::NotFound, format!("No docket {}.", ctx.agent.docket))),
+        Err(e) => failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct IntentReq {
+    #[serde(default)]
+    docket: Option<String>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    take_linear: bool,
+}
+
+/// `POST /agent/v1/intent`: update the token's own docket's intent (`wh intent`).
+async fn intent(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(r): axum::Json<IntentReq>) -> Response {
+    if let Err(r) = grant(&ctx, AgentGrant::Note) {
+        return r;
+    }
+    if let Err(r) = check_docket_scope(&ctx, r.docket.as_deref()) {
+        return r;
+    }
+    if let Err(ms) = NOTES.take(ctx.agent.binding, "note", 2.0, 30.0) {
+        return slow(ms);
+    }
+    let mut core = shared.lock();
+    if let Err(e) = check_blind_note(core.store.conn(), &ctx) {
+        return error(e);
+    }
+    let id = ctx.agent.docket.clone();
+    let Some(st) = (match core.store.state(&id) {
+        Ok(st) => st,
+        Err(e) => return failed(e),
+    }) else {
+        return error(api_error(ErrorCode::NotFound, format!("No docket {id}.")));
+    };
+    if !crate::team::member::may(&core, &id, "intent") {
+        return error(api_error(ErrorCode::Forbidden, format!("Only an owner (or their agents) changes {id}'s intent.")));
+    }
+    let rb = reported_by(&ctx);
+    if r.take_linear {
+        let Some(l) = st.linear.clone() else {
+            return error(api_error(ErrorCode::InvalidState, format!("{id} has no Linear issue.")));
+        };
+        let body = l.description.clone().unwrap_or_default();
+        let data = json!({ "source": "linear", "key": l.key, "updated_at": l.updated_at, "taken_by": ctx.agent.addr(), "reported_by": rb });
+        return match core.append(&id, "intent", &Who::Hub, Some(body), data) {
+            Ok(s) => (StatusCode::OK, axum::Json(json!({ "seq": s.seq, "docket": id }))).into_response(),
+            Err(e) => bad(e),
+        };
+    }
+    let body = crate::images::without_files(r.body.trim_end(), &core.images_dir);
+    if st.intent.as_ref().is_some_and(|t| t.body == body) {
+        return (StatusCode::OK, axum::Json(json!({ "unchanged": true, "docket": id }))).into_response();
+    }
+    let found = match crate::images::intent_images(&core, &body) {
+        Ok(f) => f,
+        Err(e) => return bad(e),
+    };
+    let who = ctx.agent.who();
+    match core.append_with(&id, "intent", &who, Some(body), json!({ "source": "agent", "reported_by": rb }), found.digests()) {
+        Ok(s) => {
+            if let Err(e) = crate::images::keep_intent(&mut core, &id, &who, found) {
+                return failed(e);
+            }
+            (StatusCode::OK, axum::Json(json!({ "seq": s.seq, "docket": id }))).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetReq {
+    #[serde(default)]
+    docket: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    anyway: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// `POST /agent/v1/set`: update safe agent-writable fields on the token's own
+/// docket (`wh set`). Never allows closing on the owner's word (`anyway`).
+async fn set(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(r): axum::Json<SetReq>) -> Response {
+    if let Err(r) = grant(&ctx, AgentGrant::Note) {
+        return r;
+    }
+    if let Err(r) = check_docket_scope(&ctx, r.docket.as_deref()) {
+        return r;
+    }
+    if r.anyway {
+        return error(api_error(ErrorCode::Forbidden, "An agent can't close a docket on your word; you do."));
+    }
+    let mut data = json!({});
+    if let Some(t) = r.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        data["title"] = json!(t);
+        data["title_source"] = json!("agent");
+    }
+    if let Some(s) = r.status.as_deref() {
+        if !matches!(s, "todo" | "in_progress" | "done" | "dropped") {
+            return error(api_error(ErrorCode::Malformed, format!("Status is todo, in_progress, done or dropped, not {s}.")));
+        }
+        data["status"] = json!(s);
+    }
+    if data.as_object().is_some_and(|o| o.is_empty()) {
+        return error(api_error(ErrorCode::Malformed, "Nothing to set."));
+    }
+    data["reported_by"] = reported_by(&ctx);
+    let mut core = shared.lock();
+    if let Err(e) = check_blind_note(core.store.conn(), &ctx) {
+        return error(e);
+    }
+    let id = ctx.agent.docket.clone();
+    let Some(st) = (match core.store.state(&id) {
+        Ok(st) => st,
+        Err(e) => return failed(e),
+    }) else {
+        return error(api_error(ErrorCode::NotFound, format!("No docket {id}.")));
+    };
+    if r.status.as_deref() == Some("done") && st.status != "done" && crate::evidence::needs(&st) {
+        let entries: Vec<(i64, crate::record::Entry)> = match core.store.entries(&id) {
+            Ok(list) => list.iter().filter_map(|s| Some((s.seq, s.entry().ok()?))).collect(),
+            Err(e) => return failed(e),
+        };
+        if !crate::evidence::of(&st, &entries).iter().any(|e| matches!(e["how"].as_str(), Some("witnessed" | "checkable"))) {
+            return error(api_error(
+                ErrorCode::InvalidState,
+                format!("{id} has acceptance items, and nothing witnessed or checkable says they're met yet: no passing checks, no merged PR."),
+            ));
+        }
+    }
+    let _ = r.reason;
+    match core.append(&id, "set", &ctx.agent.who(), None, data) {
+        Ok(s) => (StatusCode::OK, axum::Json(json!({ "seq": s.seq, "docket": id }))).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+/// `GET /agent/v1/whoami`: the remote agent's address, docket, binding, and worker.
+async fn whoami(Extension(ctx): Extension<Ctx>) -> Response {
+    if let Err(r) = grant(&ctx, AgentGrant::Brief) {
+        return r;
+    }
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "addr": ctx.agent.addr(),
+            "docket": ctx.agent.docket,
+            "agent": true,
+            "binding": ctx.agent.binding.hex(),
+            "worker": ctx.agent.worker_label,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -671,9 +878,10 @@ async fn memory(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, ax
     };
     let mut w = w;
     w.repo = repo;
+    let rb = reported_by(&ctx);
     let done = {
         let mut core = shared.lock();
-        crate::memory::remember(&mut core, &ctx.agent.who(), w)
+        crate::memory::remember_with(&mut core, &ctx.agent.who(), w, Some(rb))
     };
     match done {
         Ok(v) => {
@@ -681,6 +889,125 @@ async fn memory(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, ax
             (StatusCode::OK, axum::Json(v)).into_response()
         }
         Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ForgetReq {
+    id: String,
+    #[serde(default)]
+    why: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+/// `POST /agent/v1/memory/forget`: retire an agent-tier memory in the run's
+/// own repo (`wh forget`). Refuses accepted person memories and cross-repo IDs.
+async fn memory_forget(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(r): axum::Json<ForgetReq>) -> Response {
+    if let Err(r) = grant(&ctx, AgentGrant::Remember) {
+        return r;
+    }
+    let Some(repo) = run_repo(&shared, &ctx, r.repo.as_deref()) else {
+        return error(api_error(ErrorCode::Malformed, "This run's folder isn't a repo Wheelhouse knows: it has no memories to forget."));
+    };
+    let rb = reported_by(&ctx);
+    let done = {
+        let mut core = shared.lock();
+        let belongs = crate::memory::get(core.store.conn(), &r.id).ok().flatten().is_some_and(|m| m.repo == repo);
+        if !belongs {
+            return error(api_error(ErrorCode::NotFound, format!("No memory {} in {repo}.", r.id)));
+        }
+        crate::memory::forget_with(&mut core, &ctx.agent.who(), &r.id, r.why.as_deref(), Some(rb))
+    };
+    match done {
+        Ok(v) => (StatusCode::OK, axum::Json(v)).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MemoryContextReq {
+    event: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    payload: Value,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    memory: Option<String>,
+    #[serde(default)]
+    memory_auto: Option<bool>,
+}
+
+/// Shared centralized memory-context lookup for remote hooks (`POST /agent/v1/memory/context`
+/// and direct-sandbox `POST /agent/v1/hook`). Runs `memory_find::find` off the hub lock.
+#[allow(clippy::too_many_arguments)]
+async fn memory_context_for_hook(
+    shared: &Shared,
+    ctx: &Ctx,
+    event: &str,
+    agent_name: Option<&str>,
+    payload: &Value,
+    body_repo: Option<&str>,
+    memory_mode: Option<&str>,
+    memory_auto: Option<bool>,
+) -> Option<String> {
+    let by = tokio::time::Instant::now() + Duration::from_millis(3_500);
+    let agent = agent_name.filter(|s| !s.is_empty()).unwrap_or(&ctx.agent.app);
+    let mode = crate::memory::Mode::pick(memory_mode);
+    let auto = crate::memory::auto_pick(memory_auto);
+    if !crate::memory::wanted(agent, event, mode, auto) {
+        return None;
+    }
+    let repo = run_repo(shared, ctx, body_repo)?;
+    let p = if payload["payload"].is_object() { &payload["payload"] } else { payload };
+    if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    let block_key = live::message_key(ctx.agent.binding);
+    let prompt = p["prompt"].as_str().or_else(|| p["lastUserInput"].as_str());
+    let session = p["session_id"]
+        .as_str()
+        .or_else(|| p["thread_id"].as_str())
+        .or_else(|| p["thread-id"].as_str())
+        .or_else(|| p["conversationId"].as_str())
+        .filter(|s| !s.is_empty())
+        .or(ctx.agent.session.as_deref());
+    let ask = crate::memory::HookAsk { event, agent, mode, auto, repo: Some(repo.clone()), docket: Some(&ctx.agent.docket), block: &block_key, prompt, session };
+    let found = if event == "UserPromptSubmit" {
+        match prompt.filter(|q| !q.trim().is_empty()) {
+            Some(q) => match crate::memory_find::find(shared, &repo, q, crate::memory::HANDED, true, 3, by).await {
+                Ok(f) => crate::memory::hand_hits(&mut shared.lock(), &ask, &f.hits, &f.how),
+                Err(e) => Err(e),
+            },
+            None => Ok(None),
+        }
+    } else {
+        crate::memory::on_hook(&mut shared.lock(), &ask)
+    };
+    match found {
+        Ok(text) => text,
+        Err(e) => {
+            say!("memory for remote {}: {e:#}", ctx.agent.binding.short());
+            None
+        }
+    }
+}
+
+/// `POST /agent/v1/memory/context`: synchronous centralized memory hand-out for
+/// both Mac workers and direct sandboxes on `SessionStart` / `UserPromptSubmit`.
+async fn memory_context(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(r): axum::Json<MemoryContextReq>) -> Response {
+    if let Err(r) = grant(&ctx, AgentGrant::Hook) {
+        return r;
+    }
+    if let Err(r) = grant(&ctx, AgentGrant::Recall) {
+        return r;
+    }
+    let context = memory_context_for_hook(&shared, &ctx, &r.event, r.agent.as_deref(), &r.payload, r.repo.as_deref(), r.memory.as_deref(), r.memory_auto).await;
+    match context {
+        Some(text) => (StatusCode::OK, axum::Json(json!({ "context": text }))).into_response(),
+        None => (StatusCode::OK, axum::Json(json!({}))).into_response(),
     }
 }
 
@@ -705,7 +1032,7 @@ async fn note(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
     if let Err(e) = check_blind_note(core.store.conn(), &ctx) {
         return error(e);
     }
-    match core.append(&ctx.agent.docket, "note", &ctx.agent.who(), Some(body.to_string()), Value::Null) {
+    match core.append(&ctx.agent.docket, "note", &ctx.agent.who(), Some(body.to_string()), json!({ "reported_by": reported_by(&ctx) })) {
         Ok(s) => (StatusCode::OK, axum::Json(json!({ "seq": s.seq, "id": s.id, "docket": ctx.agent.docket }))).into_response(),
         Err(e) => bad(e),
     }
@@ -832,6 +1159,41 @@ async fn wait(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Quer
     }
 }
 
+/// `GET /agent/v1/messages`: `wh inbox` for the run's agent.
+async fn messages_list(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>) -> Response {
+    if let Err(r) = grant(&ctx, AgentGrant::Wait) {
+        return r;
+    }
+    let core = shared.lock();
+    let who = ctx.agent.caller();
+    match crate::messages::inbox(&core, &who) {
+        Ok(list) => (StatusCode::OK, axum::Json(json!(list.iter().map(|m| crate::messages::view(&core, m)).collect::<Vec<_>>()))).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+/// `GET /agent/v1/messages/{n}`: `wh read N`, only for a message addressed to
+/// or sent by this run's agent.
+async fn messages_read(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Path(n): Path<i64>) -> Response {
+    if let Err(r) = grant(&ctx, AgentGrant::Wait) {
+        return r;
+    }
+    let mut core = shared.lock();
+    let key = live::message_key(ctx.agent.binding);
+    let msg = core.store.message(n).ok().flatten();
+    let Some(msg) = msg.filter(|m| m.to_block.as_deref() == Some(key.as_str()) || m.from_block.as_deref() == Some(key.as_str())) else {
+        return error(api_error(ErrorCode::NotFound, format!("#{n} isn't to or from this run's agent.")));
+    };
+    if let Err(e) = check_blind_reply(core.store.conn(), &ctx, &msg) {
+        return error(e);
+    }
+    let who = ctx.agent.caller();
+    match crate::messages::read(&mut core, &who, n) {
+        Ok(m) => (StatusCode::OK, axum::Json(crate::messages::view(&core, &m))).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
 /// `POST /agent/v1/artifacts`: `wh attach`, kept on the token's docket as
 /// the agent's (an image with `against` is compared with one already there).
 async fn attach(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(mut r): axum::Json<crate::server::Attach>) -> Response {
@@ -843,7 +1205,8 @@ async fn attach(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, ax
     if let Err(e) = check_blind_note(core.store.conn(), &ctx) {
         return error(e);
     }
-    match crate::server::attach_as(&mut core, &ctx.agent.docket, &ctx.agent.caller(), r) {
+    let rb = reported_by(&ctx);
+    match crate::server::attach_as_reported(&mut core, &ctx.agent.docket, &ctx.agent.caller(), r, Some(rb)) {
         Ok(axum::Json(mut v)) => {
             v["docket"] = json!(ctx.agent.docket);
             (StatusCode::OK, axum::Json(v)).into_response()
@@ -901,13 +1264,22 @@ async fn image(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Pat
 struct HookReq {
     event: String,
     #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
     payload: Value,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    memory: Option<String>,
+    #[serde(default)]
+    memory_auto: Option<bool>,
 }
 
 /// `POST /agent/v1/hook`: a hook from an agent that reaches the control
 /// plane directly (a sandbox). Through a worker, hooks come as `Hook`
-/// events on the attempt's stream instead; both apply
-/// through `control::live::hook`.
+/// events on the attempt's stream instead; both apply through
+/// `control::live::hook`. Also computes & returns centralized memory
+/// context for `SessionStart` / `UserPromptSubmit` in one round trip.
 async fn hook(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(r): axum::Json<HookReq>) -> Response {
     if let Err(r) = grant(&ctx, AgentGrant::Hook) {
         return r;
@@ -916,23 +1288,44 @@ async fn hook(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
     if ctx.via.is_some() {
         return error(api_error(ErrorCode::Forbidden, "A worker sends its run's hooks as Hook events, on its exchange."));
     }
-    let mut core = shared.lock();
-    let live = core.live.clone();
-    let session = r.payload["session_id"]
-        .as_str()
-        .or_else(|| r.payload["thread_id"].as_str())
-        .or_else(|| r.payload["thread-id"].as_str())
-        .or_else(|| r.payload["conversationId"].as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| live::hook(tx, s, &live, ctx.agent.attempt, &r.event, session.as_deref(), &r.payload));
-    match res {
-        Ok(_) => {
-            core.live_changed();
-            (StatusCode::OK, axum::Json(json!({ "docket": ctx.agent.docket }))).into_response()
-        }
-        Err(e) => bad(e),
+    if r.payload["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        return (StatusCode::OK, axum::Json(json!({ "docket": ctx.agent.docket }))).into_response();
     }
+    let committed = {
+        let mut core = shared.lock();
+        let live = core.live.clone();
+        let session = r.payload["session_id"]
+            .as_str()
+            .or_else(|| r.payload["thread_id"].as_str())
+            .or_else(|| r.payload["thread-id"].as_str())
+            .or_else(|| r.payload["conversationId"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| live::hook(tx, s, &live, ctx.agent.attempt, &r.event, session.as_deref(), &r.payload));
+        match res {
+            Ok((outcome, _)) => {
+                if let Some(turn) = outcome.turn {
+                    let _ = core.events.send(turn.to_json());
+                }
+                core.live_changed();
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    };
+    if let Err(e) = committed {
+        return bad(e);
+    }
+    let context = if ctx.scope.grants.contains(&AgentGrant::Recall) {
+        memory_context_for_hook(&shared, &ctx, &r.event, r.agent.as_deref(), &r.payload, r.repo.as_deref(), r.memory.as_deref(), r.memory_auto).await
+    } else {
+        None
+    };
+    let mut out = json!({ "docket": ctx.agent.docket });
+    if let Some(text) = context {
+        out["context"] = json!(text);
+    }
+    (StatusCode::OK, axum::Json(out)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1028,6 +1421,31 @@ async fn share_down(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>
     }
 }
 
+#[derive(Deserialize)]
+struct ChecksQ {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+/// `GET /agent/v1/checks`: Studio's configured check specs for the run's repo,
+/// so remote workers run Studio's checks without needing a local `build.lua`.
+async fn checks_list(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, Query(q): Query<ChecksQ>) -> Response {
+    if let Err(r) = grant(&ctx, AgentGrant::Checks) {
+        return r;
+    }
+    let Some(repo) = run_repo(&shared, &ctx, q.repo.as_deref()) else {
+        return error(api_error(ErrorCode::InvalidState, "This run's folder isn't in one of Build's repos, so it has no checks."));
+    };
+    let cfg = match crate::build::config(&shared) {
+        Ok(c) => c,
+        Err(e) => return error(api_error(ErrorCode::InvalidState, format!("Studio's build settings don't read: {e:#}"))),
+    };
+    let Some(r) = cfg.repos.get(&repo) else {
+        return error(api_error(ErrorCode::InvalidState, format!("{repo} isn't in one of Build's repos, so it has no checks.")));
+    };
+    (StatusCode::OK, axum::Json(json!({ "repo": repo, "checks": r.checks }))).into_response()
+}
+
 /// One check the worker ran, as it reports it.
 #[derive(Deserialize)]
 struct CheckReq {
@@ -1097,4 +1515,6 @@ mod r5;
 #[cfg(test)]
 mod r6;
 #[cfg(test)]
-mod tests;
+mod s141_t14;
+#[cfg(test)]
+pub(crate) mod tests;

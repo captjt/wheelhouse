@@ -74,7 +74,7 @@ pub fn target(shared: &Shared, docket: &str) -> Result<Target> {
     }
     let cwd = state.as_ref().and_then(|s| s.home_cwd()).map(crate::paths::expand).ok_or_else(|| anyhow!("{docket} has no worktree or folder to check"))?;
     for (repo, r) in &cfg.repos {
-        if cwd.starts_with(&r.checkout) {
+        if !r.checkout.as_os_str().is_empty() && cwd.starts_with(&r.checkout) {
             return Ok(Target { repo: repo.clone(), dir: cwd, base: None, specs: r.checks.clone(), path: cfg.path_dirs.clone() });
         }
     }
@@ -88,7 +88,7 @@ pub fn target_for_dir(cfg: &crate::build::config::Config, cwd: &Path) -> Result<
     // The same folder by any name it has here (`/var` is `/private/var`).
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     for (repo, r) in &cfg.repos {
-        if cwd.starts_with(&r.checkout) || real(cwd).starts_with(real(&r.checkout)) {
+        if !r.checkout.as_os_str().is_empty() && (cwd.starts_with(&r.checkout) || real(cwd).starts_with(real(&r.checkout))) {
             return Ok(Target { repo: repo.clone(), dir: cwd.to_path_buf(), base: None, specs: r.checks.clone(), path: cfg.path_dirs.clone() });
         }
     }
@@ -666,7 +666,9 @@ async fn repeat_with_optional_run(shared: &Shared, docket: &str, lineage: &str, 
             .ok_or_else(|| anyhow!("no lineage {lineage}"))?
     };
     let r = cfg.repos.get(&repo).ok_or_else(|| anyhow!("{repo} isn't configured in build.lua"))?;
-    repeat_with_run(shared, docket, lineage, &head, &r.checkout, &r.checks, &cfg.path_dirs, &crate::paths::state_dir(), run_id).await
+    let state_dir = crate::paths::state_dir();
+    let clone = crate::control::bundles::resolve_or_ensure_repo_dir(&repo, Some(&r.checkout), &state_dir).await?;
+    repeat_with_run(shared, docket, lineage, &head, &clone, &r.checks, &cfg.path_dirs, &state_dir, run_id).await
 }
 
 /// Testable core of [`repeat`], taking the control plane's clone, check specs,
@@ -766,18 +768,89 @@ async fn repeat_with_run(
     }
     let _scratch_guard = RepeatScratchGuard(scratch.clone());
 
-    // Isolated `git clone --shared --no-checkout` of the publisher's clone:
-    // has its own `.git/config` and never shares config with the publisher's clone.
-    let clone_s = clone.to_string_lossy().into_owned();
-    let scratch_s = scratch.to_string_lossy().into_owned();
-    repeat_git(None, &["clone", "--quiet", "--shared", "--no-checkout", "--", &clone_s, &scratch_s]).await.context("cloning scratch repo for repeat")?;
+    // Isolated `git clone --no-hardlinks --no-checkout` of the control plane's
+    // clone/mirror, serialized under `bundles::clone_lock` so concurrent mirror
+    // fetches or GC never race with cloning or corrupt an active scratch repo
+    // (no `--shared` alternates pointing back at the mirror).
+    let clone_scratch = |src: PathBuf, dst: PathBuf| async move {
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let lock = crate::control::bundles::clone_lock(&src);
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let src_s = src.to_string_lossy().into_owned();
+            let dst_s = dst.to_string_lossy().into_owned();
+            let mut cmd = std::process::Command::new("git");
+            cmd.args(crate::review::rounds::SAFE_GIT)
+                .args([
+                    "-c",
+                    "maintenance.auto=false",
+                    "-c",
+                    "gc.auto=0",
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "core.attributesFile=/dev/null",
+                    "-c",
+                    "core.sshCommand=false",
+                    "-c",
+                    "advice.detachedHead=false",
+                    "clone",
+                    "--quiet",
+                    "--no-hardlinks",
+                    "--no-checkout",
+                    "--",
+                    &src_s,
+                    &dst_s,
+                ])
+                .env("PATH", crate::review::github::command_path())
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .env("LC_ALL", "C")
+                .env_remove("CDPATH")
+                .stdin(std::process::Stdio::null());
+            for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] {
+                cmd.env_remove(v);
+            }
+            let out = cmd.output().context("running git clone for repeat")?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                bail!("{}", if err.is_empty() { format!("git exited with {}", out.status) } else { crate::runtime::redact_secrets(&err) });
+            }
+            Ok(())
+        })
+        .await
+        .context("repeat clone task failed")?
+    };
+
+    clone_scratch(clone.to_path_buf(), scratch.clone()).await.context("cloning scratch repo for repeat")?;
 
     let bundle_file = checks_root.join(format!(".bundle-{docket}-{}.bundle", crate::control::store::new_id().hex()));
     std::fs::write(&bundle_file, &vb.bytes).with_context(|| format!("writing {}", bundle_file.display()))?;
     let bundle_s = bundle_file.to_string_lossy().into_owned();
     let refname = format!("refs/wh/checks/{docket}");
     let refspec = format!("+{src_ref}:{refname}");
-    let fetch_res = repeat_git(Some(&scratch), &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", &bundle_s, &refspec]).await;
+    let mut fetch_res = repeat_git(Some(&scratch), &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", &bundle_s, &refspec]).await;
+    // If cloning from a headless bare mirror lacked a prerequisite commit, lazily
+    // fetch the mirror from origin under `clone_lock`, re-clone scratch, and retry once.
+    if fetch_res.is_err() && crate::control::bundles::is_mirror_dir(state_dir, &vb.repo, clone) {
+        let sd = state_dir.to_path_buf();
+        let repo_s = vb.repo.clone();
+        let settings = crate::control::bundles::current_settings();
+        let refreshed = tokio::task::spawn_blocking(move || {
+            let env = crate::control::bundles::default_mirror_git_env(&sd, &settings.env);
+            crate::control::bundles::ensure_mirror_sync(&sd, &repo_s, &env, true, &settings.git, settings.network_timeout)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+        if refreshed.is_some() {
+            let _ = std::fs::remove_dir_all(&scratch);
+            if clone_scratch(clone.to_path_buf(), scratch.clone()).await.is_ok() {
+                fetch_res = repeat_git(Some(&scratch), &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", &bundle_s, &refspec]).await;
+            }
+        }
+    }
     let _ = std::fs::remove_file(&bundle_file);
     fetch_res.with_context(|| format!("fetching verified bundle for {lineage}"))?;
 

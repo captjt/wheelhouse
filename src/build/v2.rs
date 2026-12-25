@@ -181,7 +181,7 @@ pub fn submit_role(
             role: role_spec,
             agent: RawAgent { app: agent_role.agent.clone(), model: None, effort: effort.clone() },
             prompt: Some(PromptSpec { text: prompt.to_string(), images: Vec::new() }),
-            workspace,
+            workspace: workspace.into(),
             placement: Some(placement),
             resources: None,
             priority: Some(Priority::Normal),
@@ -264,7 +264,7 @@ fn deliver_if_running(shared: &Shared, t: &mut Task, run_id: RunId) {
         return;
     }
     let delivery_id = deterministic_delivery_id(run_id, n, "initial");
-    let req = DeliveryRequest { delivery_id, generation, kind: DeliveryKind::InitialPrompt, text: prompt, wait_ms: 90_000 };
+    let req = DeliveryRequest { delivery_id, generation, kind: DeliveryKind::InitialPrompt, text: prompt, wait_ms: 90_000, steer: false };
     match bindings::deliver(shared, binding_id, &req) {
         Ok(_) => {
             let arr = t.extra.entry("v2_delivered").or_insert_with(|| json!([]));
@@ -299,7 +299,7 @@ fn deliver_followup(shared: &Shared, run_id: RunId, tag: &str, text: &str) -> Re
     };
     let (n, binding_id, generation) = live;
     let delivery_id = deterministic_delivery_id(run_id, n, tag);
-    let req = DeliveryRequest { delivery_id, generation, kind: DeliveryKind::Instruction, text: text.to_string(), wait_ms: 30_000 };
+    let req = DeliveryRequest { delivery_id, generation, kind: DeliveryKind::Instruction, text: text.to_string(), wait_ms: 30_000, steer: false };
     match bindings::deliver(shared, binding_id, &req) {
         Ok(_) => Ok(true),
         Err(e) => {
@@ -395,7 +395,8 @@ fn parked_attention(shared: &Shared, t: &Task) -> Option<Attention> {
 /// Fetch a verified `ReturnBundle` into the control plane's clone off the hub
 /// lock and inspect commit count, `.tmp/` files, commit log, and reply SHAs.
 pub async fn verify_and_inspect_bundle(shared: &Shared, cfg: &Config, t: &Task, rb: &ReturnBundle, from_sha: &str, reply_shas: &[String]) -> Result<BundleCheck> {
-    let checkout = cfg.repos.get(&t.repo).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?.checkout.clone();
+    let configured = cfg.repos.get(&t.repo).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?.checkout.clone();
+    let checkout = crate::control::bundles::resolve_or_ensure_repo_dir(&t.repo, Some(&configured), &crate::paths::state_dir()).await?;
     let bytes = shared.lock().store.blob(rb.digest.hex())?.ok_or_else(|| anyhow!("return bundle blob {} is missing", rb.digest))?;
     if Digest::of(&bytes) != rb.digest {
         bail!("return bundle digest mismatch for {}", rb.digest);
@@ -449,7 +450,7 @@ pub async fn verify_and_inspect_bundle(shared: &Shared, cfg: &Config, t: &Task, 
 /// Remove the temporary control-plane ref `refs/wh/build/<docket>` when a Build ends.
 pub async fn cleanup_control_ref(shared: &Shared, t: &Task) {
     let Ok(cfg) = super::config(shared) else { return };
-    let Some(checkout) = cfg.repos.get(&t.repo).map(|r| r.checkout.clone()) else { return };
+    let Some(checkout) = crate::control::bundles::resolve_repo_dir(&t.repo, cfg.repos.get(&t.repo).map(|r| r.checkout.as_path()), &crate::paths::state_dir()) else { return };
     let docket = t.docket.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let lock = crate::control::bundles::clone_lock(&checkout);
@@ -470,7 +471,7 @@ async fn collect_context_inputs(shared: &Shared, cfg: &Config, t: &Task) -> Resu
         let intent = st
             .as_ref()
             .and_then(|s| s.intent.as_ref())
-            .map(|i| crate::images::intent_for_agent(&core, &core.images_dir, &t.docket, &i.body, &crate::brief::intent_pins(&core, &t.docket, i.seq)))
+            .map(|i| crate::images::intent_for_remote(&core, &t.docket, &i.body, &crate::brief::intent_pins(&core, &t.docket, i.seq)))
             .unwrap_or_default();
         let issue = st
             .as_ref()
@@ -517,8 +518,8 @@ fn role_effort(cfg: &Config, t: &Task, role_kind: &str, reviewer: Option<&Role>)
     cfg.effort(role_kind, &view)
 }
 
-fn render_briefs(cfg: &Config, t: &Task, login: &str, names: &[&'static str]) -> Vec<(&'static str, &'static str, Vec<u8>)> {
-    let v = steps::vars(cfg, t, login);
+fn render_briefs(cfg: &Config, t: &Task, login: &str, names: &[&'static str], extra_briefs: &mut Vec<(String, Vec<u8>)>) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let v = steps::vars_v2(cfg, t, login, extra_briefs);
     names.iter().map(|n| ("brief", *n, crate::review::briefs::render(&steps::brief(n), &v).into_bytes())).collect()
 }
 
@@ -529,14 +530,18 @@ fn render_briefs(cfg: &Config, t: &Task, login: &str, names: &[&'static str]) ->
 pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
     steps::refuse_if_not_intake(shared)?;
     let repo = cfg.repos.get(&t.repo).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?.clone();
-    let checkout = repo.checkout.clone();
+    let checkout = crate::control::bundles::resolve_or_ensure_repo_dir(&t.repo, Some(&repo.checkout), &crate::paths::state_dir()).await?;
     let base = t.base.clone().or(repo.base.clone()).unwrap_or_else(|| "main".into());
     fetch(&checkout, &t.repo, &[format!("+refs/heads/{base}:refs/remotes/origin/{base}")]).await?;
     let branch = t.branch.clone().unwrap_or_else(|| {
         let k = if t.source == "github" { t.key.rsplit('#').next().unwrap_or(&t.key).to_string() } else { t.key.to_lowercase() };
         format!("{}{}-{}", cfg.branch_prefix, k, steps::slug(&t.title, 40)).trim_end_matches('-').to_string()
     });
-    let url = format!("{}/{}.git", std::env::var("WH_GIT_BASE").unwrap_or_else(|_| "https://github.com".into()), t.repo);
+    let base_url = match std::env::var("WH_GIT_BASE") {
+        Ok(b) if !b.trim().is_empty() => b,
+        _ => format!("https://{}", crate::control::publisher::push::git_host().map_err(anyhow::Error::msg)?),
+    };
+    let url = format!("{base_url}/{}.git", t.repo);
     let remote = git(
         &checkout,
         &["-c", "credential.helper=", "-c", &format!("credential.helper=!'{}' auth git-credential", github::gh_bin().display()), "ls-remote", "--heads", &url, &branch],
@@ -585,8 +590,12 @@ pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
 }
 
 async fn submit_plan_builder(shared: &Shared, cfg: &Config, t: &mut Task, login: &str, base_oid: &GitOid, note: Option<&str>) -> Result<RunId> {
-    let mut inputs = collect_context_inputs(shared, cfg, t).await?;
-    inputs.extend(render_briefs(cfg, t, login, &["ground-rules.md", "plan.md", "build.md", "check.md"]));
+    let mut extra_briefs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut inputs: Vec<(&str, &str, Vec<u8>)> = collect_context_inputs(shared, cfg, t).await?;
+    inputs.extend(render_briefs(cfg, t, login, &["ground-rules.md", "plan.md", "build.md", "check.md"], &mut extra_briefs));
+    for (name, bytes) in &extra_briefs {
+        inputs.push(("brief", name.as_str(), bytes.clone()));
+    }
     if let Some(n) = note.filter(|s| !s.trim().is_empty()) {
         inputs.push(("context", "feedback.md", n.as_bytes().to_vec()));
     }
@@ -624,8 +633,12 @@ async fn submit_build_builder(shared: &Shared, cfg: &Config, t: &mut Task, note:
     let base_oid = GitOid::parse(&base_head).map_err(|e| anyhow!("invalid base head {base_head:?}: {e}"))?;
     let head_oid = t.built_head.as_deref().and_then(|s| GitOid::parse(s).ok()).unwrap_or_else(|| base_oid.clone());
     let login = super::github_login(shared).await;
-    let mut inputs = collect_context_inputs(shared, cfg, t).await?;
-    inputs.extend(render_briefs(cfg, t, &login, &["ground-rules.md", "build.md"]));
+    let mut extra_briefs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut inputs: Vec<(&str, &str, Vec<u8>)> = collect_context_inputs(shared, cfg, t).await?;
+    inputs.extend(render_briefs(cfg, t, &login, &["ground-rules.md", "build.md"], &mut extra_briefs));
+    for (name, bytes) in &extra_briefs {
+        inputs.push(("brief", name.as_str(), bytes.clone()));
+    }
     if let Some(p) = &t.plan {
         inputs.push(("context", "plan.md", p.as_bytes().to_vec()));
     }
@@ -680,8 +693,12 @@ pub async fn start_check(shared: &Shared, cfg: &Config, t: &mut Task, rb: &Retur
     t.built_head = Some(head.as_str().to_string());
     let n = t.check_n;
 
-    let mut inputs = collect_context_inputs(shared, cfg, t).await?;
-    inputs.extend(render_briefs(cfg, t, &login, &["ground-rules.md", "check.md"]));
+    let mut extra_briefs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut inputs: Vec<(&str, &str, Vec<u8>)> = collect_context_inputs(shared, cfg, t).await?;
+    inputs.extend(render_briefs(cfg, t, &login, &["ground-rules.md", "check.md"], &mut extra_briefs));
+    for (name, bytes) in &extra_briefs {
+        inputs.push(("brief", name.as_str(), bytes.clone()));
+    }
     if let Some(p) = &t.plan {
         inputs.push(("context", "plan.md", p.as_bytes().to_vec()));
     }
@@ -1372,15 +1389,19 @@ async fn start_prereview(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<
     let ctx_inputs = collect_context_inputs(shared, cfg, t).await?;
     let mut run_map = serde_json::Map::new();
     for (i, name) in names.iter().enumerate() {
-        let mut v = steps::vars(cfg, t, &login);
+        let mut extra_briefs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut v = steps::vars_v2(cfg, t, &login, &mut extra_briefs);
         v.insert("PREREVIEW", n.to_string());
         v.insert("REVIEWER", name.clone());
         v.insert("OUT", format!(".tmp/prereview/{n}"));
         let brief_bytes = crate::review::briefs::render(&steps::brief("prereview.md"), &v).into_bytes();
         let gr_bytes = crate::review::briefs::render(&steps::brief("ground-rules.md"), &v).into_bytes();
-        let mut inputs = ctx_inputs.clone();
+        let mut inputs: Vec<(&str, &str, Vec<u8>)> = ctx_inputs.clone();
         inputs.push(("brief", "ground-rules.md", gr_bytes));
         inputs.push(("brief", "prereview.md", brief_bytes));
+        for (gname, gbytes) in &extra_briefs {
+            inputs.push(("brief", gname.as_str(), gbytes.clone()));
+        }
         if let Some(p) = &t.plan {
             inputs.push(("context", "plan.md", p.as_bytes().to_vec()));
         }
@@ -1672,7 +1693,8 @@ async fn answer(shared: &Shared, cfg: &Config, t: &mut Task, what: &str, r: Repl
 /// Start a v2 address round on the writable lineage.
 pub async fn address_start(shared: &Shared, cfg: &Config, t: &mut Task, o: Open) -> Result<()> {
     steps::refuse_if_not_intake(shared)?;
-    let checkout = cfg.repos.get(&t.repo).map(|r| r.checkout.clone()).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?;
+    let configured = cfg.repos.get(&t.repo).map(|r| r.checkout.clone()).ok_or_else(|| anyhow!("{} isn't one of Build's repos", t.repo))?;
+    let checkout = crate::control::bundles::resolve_or_ensure_repo_dir(&t.repo, Some(&configured), &crate::paths::state_dir()).await?;
     let (branch, base) = (t.branch.clone().unwrap_or_default(), t.base.clone().unwrap_or_else(|| o.base.clone()));
     fetch(&checkout, &t.repo, &[format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"), format!("+refs/heads/{base}:refs/remotes/origin/{base}")]).await?;
     let remote = git(&checkout, &["rev-parse", &format!("origin/{branch}")]).await?.trim().to_string();
@@ -1752,7 +1774,8 @@ async fn submit_address_builder(shared: &Shared, cfg: &Config, t: &mut Task, rem
     let base_head = t.base_head.clone().unwrap_or_else(|| remote_oid.as_str().to_string());
     let base_oid = GitOid::parse(&base_head).unwrap_or_else(|_| remote_oid.clone());
     let login = super::github_login(shared).await;
-    let mut v = steps::vars(cfg, t, &login);
+    let mut extra_briefs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut v = steps::vars_v2(cfg, t, &login, &mut extra_briefs);
     v.insert("ROUND", n.to_string());
     v.insert("PR", t.pr_number.unwrap_or(0).to_string());
     v.insert("PR_URL", t.pr_url.clone().unwrap_or_default());
@@ -1762,6 +1785,9 @@ async fn submit_address_builder(shared: &Shared, cfg: &Config, t: &mut Task, rem
     let open_bytes = serde_json::to_vec_pretty(&o.json())?;
 
     let mut inputs: Vec<(&str, &str, Vec<u8>)> = vec![("brief", "ground-rules.md", gr_brief), ("brief", "address.md", address_brief), ("snapshot", "open.json", open_bytes)];
+    for (gname, gbytes) in &extra_briefs {
+        inputs.push(("brief", gname.as_str(), gbytes.clone()));
+    }
     let mut owned_logs: Vec<(String, Vec<u8>)> = Vec::new();
     if let Some(arr) = t.round.as_ref().and_then(|r| r["ci_logs"].as_array()) {
         for item in arr {

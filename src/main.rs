@@ -95,6 +95,9 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "wh", version, about = "Wheelhouse: every piece of agent work as a docket, on a record you can check")]
 struct Cli {
+    /// Talk directly to this Mac's local Unix socket instead of routing to a remote control plane.
+    #[arg(long, global = true)]
+    local: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -353,10 +356,15 @@ enum Cmd {
         #[command(subcommand)]
         cmd: runs_cli::ProvidersCmd,
     },
-    /// This Mac's worker, as another control plane's: enroll, status, rotate, leave.
+    /// This Mac's worker, as another control plane's: serve, enroll, status, rotate, leave.
     Worker {
         #[command(subcommand)]
         cmd: runs_cli::WorkerCmd,
+    },
+    /// Cryptographic owner client tokens (`wh auth token create|ls|revoke`).
+    Auth {
+        #[command(subcommand)]
+        cmd: runs_cli::AuthCmd,
     },
     /// The hub's store, with the hub stopped: restore a backup, or rotate
     /// after restoring the whole state folder.
@@ -754,6 +762,9 @@ fn main() {
     }
     complete::answer(Cli::command);
     let cli = Cli::parse();
+    if cli.local {
+        client::force_local(true);
+    }
     let result = match cli.cmd {
         Some(Cmd::Serve { workspace: false }) => serve(),
         Some(Cmd::Serve { workspace: true }) => team::workspace::serve(),
@@ -822,6 +833,7 @@ fn main() {
         Some(Cmd::Pools { cmd }) => runs_cli::pools(cmd),
         Some(Cmd::Providers { cmd }) => runs_cli::providers(cmd),
         Some(Cmd::Worker { cmd }) => runs_cli::worker(cmd),
+        Some(Cmd::Auth { cmd }) => runs_cli::auth(cmd),
         Some(Cmd::Store { cmd }) => store_cli::run(cmd),
         Some(Cmd::Effect { cmd }) => runs_cli::effect(cmd),
         Some(Cmd::Lineage { cmd }) => runs_cli::lineage(cmd),
@@ -887,7 +899,27 @@ fn main() {
         Some(Cmd::Join { docket, role }) => {
             let d = normalize(&docket);
             let block = crate::runtime::pane_from_env().ok_or_else(|| anyhow::anyhow!("run this in an agent's Rex pane or Herdr terminal"));
-            block.and_then(|b| client::json("POST", "/api/join", Some(&json!({ "block": b, "docket": d, "role": role })))).map(|v| {
+            block.and_then(|b| {
+                if let Some(remote) = client::remote_control_url() {
+                    let (st, bytes) = client::call_local("GET", "/api/v1/worker/status", &[], None, std::time::Duration::from_secs(5))?;
+                    if !(200..300).contains(&st) {
+                        anyhow::bail!("couldn't read this Mac's local worker status (HTTP {st}); start `wh worker serve` or pass `--local`");
+                    }
+                    let status: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                    let links = status["links"].as_array().cloned().unwrap_or_default();
+                    let target = remote.trim_end_matches('/');
+                    let chosen = links
+                        .iter()
+                        .find(|l| l["endpoint"].as_str().map(|e| e.trim_end_matches('/') == target).unwrap_or(false))
+                        .or_else(|| if links.len() == 1 { links.first() } else { None })
+                        .and_then(|l| l["worker"].as_str())
+                        .ok_or_else(|| anyhow::anyhow!("this Mac's worker isn't enrolled with {remote}; run `wh worker enroll` first"))?;
+                    let v = client::json("POST", &format!("/api/v1/workers/{chosen}/adopt"), Some(&json!({ "block": b, "docket": d })))?;
+                    let wlabel = v["worker_label"].as_str().unwrap_or(chosen);
+                    println!("on {d} (adopted remote pane {b} on {wlabel}). `wh brief` says who they are");
+                    return Ok(());
+                }
+                let v = client::json("POST", "/api/join", Some(&json!({ "block": b, "docket": d, "role": role })))?;
                 let n = v["others"].as_u64().unwrap_or(0);
                 let beside = match n {
                     0 => String::new(),
@@ -899,6 +931,7 @@ fn main() {
                 } else {
                     println!("on {d}{beside}. `wh brief` says who they are");
                 }
+                Ok(())
             })
         }
         Some(Cmd::Leave { reason }) => {
@@ -907,6 +940,9 @@ fn main() {
                 println!("left {}{}", v["left"].as_str().unwrap_or("?"), v["docket"].as_str().map(|d| format!("; this pane is on {d} now")).unwrap_or_default());
             })
         }
+        Some(Cmd::Whoami) if client::run_token().is_some() => client::agent_json("GET", "whoami", None).map(|v| {
+            println!("{}{}", v["addr"].as_str().unwrap_or("?"), v["docket"].as_str().map(|d| format!(" on {d}")).unwrap_or_default());
+        }),
         Some(Cmd::Whoami) => client::json("GET", &format!("/api/whoami{}", block_q("?")), None).map(|v| {
             println!("{}{}", v["addr"].as_str().unwrap_or("?"), v["docket"].as_str().map(|d| format!(" on {d}")).unwrap_or_default());
         }),
@@ -922,6 +958,11 @@ fn main() {
         Some(Cmd::Attach { what, title, docket, against }) => attach(&what, title, docket, against),
         Some(Cmd::Images { docket, json }) => images(docket, json),
         Some(Cmd::Call { file, docket, title, again }) => call(file, docket, title, again),
+        Some(Cmd::Set { docket, title, status, anyway, reason }) if client::run_token().is_some() => {
+            let d = normalize(&docket);
+            client::agent_json("POST", "set", Some(&json!({ "docket": d, "title": title, "status": status, "anyway": anyway, "reason": reason })))
+                .map(|v| println!("{}", placed(v["docket"].as_str().unwrap_or(&d), &v)))
+        }
         Some(Cmd::Set { docket, title, status, anyway, reason }) => {
             let d = normalize(&docket);
             client::json("POST", &format!("/api/dockets/{d}/set"), Some(&json!({ "title": title, "status": status, "anyway": anyway, "reason": reason })))
@@ -1255,6 +1296,13 @@ fn own_prefix() -> String {
     static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PREFIX
         .get_or_init(|| {
+            if client::run_token().is_some()
+                && let Ok(v) = client::agent_json("GET", "whoami", None)
+                && let Some(p) = v["docket"].as_str().and_then(|d| d.split_once('-').map(|(p, _)| p))
+                && fleet::prefix_ok(p)
+            {
+                return p.to_string();
+            }
             client::json("GET", "/api/fleet", None)
                 .ok()
                 .and_then(|v| v["prefix"].as_str().map(str::to_string))
@@ -1981,7 +2029,7 @@ fn msg_reply(n: i64, choice: Option<String>, text: Option<String>) -> Result<()>
 }
 
 fn msg_inbox(as_json: bool) -> Result<()> {
-    let v = client::json("GET", &format!("/api/messages{}", block_q("?")), None)?;
+    let v = if client::run_token().is_some() { client::agent_json("GET", "messages", None)? } else { client::json("GET", &format!("/api/messages{}", block_q("?")), None)? };
     if as_json {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -2034,7 +2082,11 @@ Options: {}",
 }
 
 fn msg_read(n: i64, as_json: bool) -> Result<()> {
-    let v = client::json("GET", &format!("/api/messages/{n}{}", block_q("?")), None)?;
+    let v = if client::run_token().is_some() {
+        client::agent_json("GET", &format!("messages/{n}"), None)?
+    } else {
+        client::json("GET", &format!("/api/messages/{n}{}", block_q("?")), None)?
+    };
     print_msg(&v, as_json)
 }
 
@@ -2075,9 +2127,10 @@ fn new_docket(title: Option<String>, linear: Option<String>) -> Result<()> {
 }
 
 fn intent(d: &str, text: Option<String>) -> Result<()> {
+    let token = client::run_token().is_some();
     match text {
         None => {
-            let v = client::json("GET", &format!("/api/dockets/{d}"), None)?;
+            let v = if token { client::agent_json("GET", &format!("show?docket={}", enc(d)), None)? } else { client::json("GET", &format!("/api/dockets/{d}"), None)? };
             match v["docket"]["intent"]["body"].as_str() {
                 Some(b) => println!("{b}"),
                 None => println!("{d} has no intent yet. Set one: wh intent {d} \"...\" (or - to read it from stdin)"),
@@ -2092,12 +2145,17 @@ fn intent(d: &str, text: Option<String>) -> Result<()> {
             } else {
                 t
             };
-            let block = crate::runtime::pane_from_env();
-            let v = client::json("POST", &format!("/api/dockets/{d}/intent"), Some(&json!({ "body": body, "block": block })))?;
-            if v["unchanged"].as_bool() == Some(true) {
-                println!("{d}: the intent is already that")
+            let v = if token {
+                client::agent_json("POST", "intent", Some(&json!({ "docket": d, "body": body })))?
             } else {
-                println!("{}", placed(d, &v))
+                let block = crate::runtime::pane_from_env();
+                client::json("POST", &format!("/api/dockets/{d}/intent"), Some(&json!({ "body": body, "block": block })))?
+            };
+            let docket = v["docket"].as_str().unwrap_or(d);
+            if v["unchanged"].as_bool() == Some(true) {
+                println!("{docket}: the intent is already that")
+            } else {
+                println!("{}", placed(docket, &v))
             }
             Ok(())
         }
@@ -2353,7 +2411,8 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 fn show(d: &str) -> Result<()> {
-    let v = client::json("GET", &format!("/api/dockets/{d}"), None)?;
+    let v =
+        if client::run_token().is_some() { client::agent_json("GET", &format!("show?docket={}", enc(d)), None)? } else { client::json("GET", &format!("/api/dockets/{d}"), None)? };
     let dk = &v["docket"];
     println!("{d}  {}", dk["title"].as_str().unwrap_or_default());
     println!(

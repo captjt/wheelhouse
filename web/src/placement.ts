@@ -1,7 +1,8 @@
 // Placement targets, previews, explanations and run submission.
 // Pure, so `npm test` runs it.
 import { duration } from "./evidence.ts";
-import { errorOf, newCommandId, runPath, type Fetcher, type Got, type RunState, type RunStatus, type Tone } from "./runs.ts";
+import { workerIdFromHost, type HostInfo } from "./hosts.ts";
+import { errorOf, newCommandId, runPath, type Fetcher, type Got, type RunState, type RunStatus, type Tone, type WorkerView } from "./runs.ts";
 
 export type Priority = "interactive" | "normal" | "background";
 
@@ -95,6 +96,29 @@ export type PlacementTargets = {
   default: PlacementDefault;
 };
 
+/** One repo returned by `GET /api/v1/placement/repos`. */
+export type RepoInfo = {
+  repo: string;
+  configured: boolean;
+  mirror: boolean;
+  workers: string[];
+  default_branch?: string | null;
+};
+
+/** One branch returned by `GET /api/v1/placement/refs?repo=owner/name`. */
+export type BranchRef = {
+  name: string;
+  head: string;
+};
+
+/** Response of `GET /api/v1/placement/refs?repo=owner/name`. */
+export type RepoRefs = {
+  repo: string;
+  default_branch?: string | null;
+  head?: string | null;
+  branches: BranchRef[];
+};
+
 // ---- picker state and validation ----
 
 export type WorkspaceChoice = "folder" | "git";
@@ -107,10 +131,13 @@ export type TargetChoice =
 
 export type WhereValue = {
   workspace: WorkspaceChoice;
-  /** Host for a folder workspace: `local`, `rex:<name>`, or `herdr:<name>`. */
+  /** Host for a folder workspace: `local`, `worker:<workerId>`, `rex:<name>`, or `herdr:<name>`. */
   host: string;
   cwd: string;
   repo: string;
+  /** Optional branch or ref name resolved server-side (empty = repo default branch). */
+  gitRef?: string;
+  /** Optional explicit 40- or 64-char commit SHA override (takes precedence over `gitRef`). */
   head: string;
   target: TargetChoice;
   requires: string;
@@ -122,6 +149,7 @@ export const emptyWhere = (cwd = "", host = "local"): WhereValue => ({
   host: host || "local",
   cwd,
   repo: "",
+  gitRef: "",
   head: "",
   target: { mode: "this_device" },
   requires: "",
@@ -130,14 +158,14 @@ export const emptyWhere = (cwd = "", host = "local"): WhereValue => ({
 
 /**
  * Parse a docket agent's stored `cwd` and `host` into an absolute/home folder
- * path and a host id (`local`, `rex:<name>`, or `herdr:<name>`).
- * Handles prefixed paths such as `rex:mini:/p`, `herdr:dgx:~/w`, and `mini:/p`.
+ * path and a host id (`local`, `worker:<id-or-label>`, `rex:<name>`, or `herdr:<name>`).
+ * Handles prefixed paths such as `rex:mini:/p`, `herdr:dgx:~/w`, `worker:mbp:/p`, and `mini:/p`.
  */
 export function parseAgentWhere(cwd?: string | null, host?: string | null): { host: string; cwd: string } {
   const raw = (cwd ?? "").trim();
   let h = (host ?? "").trim() || "local";
   let path = raw;
-  const full = /^(rex|herdr):([^:/~]+):([/~].*)$/.exec(raw);
+  const full = /^(rex|herdr|worker):([^:/~]+):([/~].*)$/.exec(raw);
   if (full) {
     h = `${full[1]}:${full[2]}`;
     path = full[3];
@@ -209,6 +237,56 @@ export function isValidRepo(s: string): boolean {
 export function isValidGitOid(s: string): boolean {
   const t = s.trim().toLowerCase();
   return /^[0-9a-f]{40}$/.test(t) || /^[0-9a-f]{64}$/.test(t);
+}
+
+/** Valid Git branch/ref name for server-side resolution (mirrors `valid_git_ref_name`). */
+export function isValidGitRef(s: string): boolean {
+  const t = s.trim();
+  if (!t || t.length > 256 || t.startsWith("-") || t.includes("..")) return false;
+  return !/[\s\x00-\x1f\x7f]/.test(t);
+}
+
+/** Enrolled Owner-trust host workers eligible for remote Folder browsing & pinned runs. */
+export function ownerFolderHosts(workers: readonly WorkerView[] | null | undefined): HostInfo[] {
+  if (!workers || workers.length === 0) return [];
+  return workers
+    .filter(
+      (w) =>
+        w.kind === "host" &&
+        w.state !== "revoked" &&
+        w.grant?.trust === "owner" &&
+        w.capabilities?.workspace?.folder !== false,
+    )
+    .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }))
+    .map((w) => {
+      const unreachable = w.observation.quality === "unreachable";
+      const ready = w.state === "active" && !unreachable;
+      const note = w.state !== "active" ? w.state : unreachable ? "unreachable" : null;
+      return {
+        id: `worker:${w.worker}`,
+        kind: "worker" as const,
+        name: w.label,
+        title: w.label,
+        state: w.state,
+        ready,
+        note,
+      };
+    });
+}
+
+/** Merge `GET /api/v1/placement/repos` with any fallback repo slugs from worker capabilities. */
+export function mergeKnownRepos(serverRepos: readonly RepoInfo[], fallbackSlugs: readonly string[] = []): RepoInfo[] {
+  const bySlug = new Map<string, RepoInfo>();
+  for (const r of serverRepos) {
+    if (!isValidRepo(r.repo)) continue;
+    bySlug.set(r.repo, r);
+  }
+  for (const slug of fallbackSlugs) {
+    const s = slug.trim();
+    if (!isValidRepo(s) || bySlug.has(s)) continue;
+    bySlug.set(s, { repo: s, configured: false, mirror: false, workers: [], default_branch: null });
+  }
+  return [...bySlug.values()].sort((a, b) => a.repo.localeCompare(b.repo));
 }
 
 /**
@@ -295,21 +373,33 @@ export function targetSummary(choice: TargetChoice, targets: PlacementTarget[]):
 /** Why the picker cannot submit or preview yet, or null when ready. */
 export function whereProblem(w: WhereValue): string | null {
   if (w.workspace === "folder") {
-    if (!w.cwd.trim()) return w.host === "local" ? "Pick a folder on this Mac." : "Pick a folder on that host.";
+    if (!w.cwd.trim()) {
+      if (w.host === "local") return "Pick a folder on this Mac.";
+      if (workerIdFromHost(w.host)) return "Pick a folder on that worker.";
+      return "Pick a folder on that host.";
+    }
     return null;
   }
   if (!w.repo.trim()) return "Enter a repository as owner/name.";
   if (!isValidRepo(w.repo)) return "A repository is owner/name (for example, acme/api).";
-  if (!w.head.trim()) return "Enter the commit SHA (40 hex digits).";
-  if (!isValidGitOid(w.head)) return "Head must be a 40- or 64-character lowercase hex commit SHA.";
+  if (w.head.trim() && !isValidGitOid(w.head)) {
+    return "Head must be a 40- or 64-character lowercase hex commit SHA.";
+  }
+  if (!w.head.trim() && w.gitRef?.trim() && !isValidGitRef(w.gitRef)) {
+    return "Branch or ref name contains invalid characters.";
+  }
   return null;
 }
 
-/** Build the RawPlacement object for a RawRunSpec. Folder pins to this device or names a Rex basic host. */
+/** Build the RawPlacement object for a RawRunSpec. Folder pins to this device, an enrolled worker, or a Rex basic host. */
 export function buildRawPlacement(w: WhereValue): Record<string, unknown> {
   const reqs = parseRequires(w.requires);
   const extra = reqs.length > 0 ? { requires: reqs } : {};
   if (w.workspace === "folder") {
+    const worker = workerIdFromHost(w.host);
+    if (worker) {
+      return { mode: "pin", worker, ...extra };
+    }
     if (w.host && w.host !== "local" && w.host.startsWith("rex:")) {
       return { mode: "basic", host: w.host };
     }
@@ -337,15 +427,25 @@ export function buildRawRunSpec(opts: {
 }): Record<string, unknown> | null {
   if (whereProblem(opts.where)) return null;
   if (opts.where.workspace === "folder" && opts.where.host.startsWith("herdr:")) return null;
+  let workspace: Record<string, unknown>;
+  if (opts.where.workspace === "git") {
+    const head = opts.where.head.trim().toLowerCase();
+    const gitRef = opts.where.gitRef?.trim() ?? "";
+    workspace = {
+      kind: "git",
+      repo: opts.where.repo.trim(),
+      ...(head ? { head } : gitRef ? { ref: gitRef } : {}),
+      mode: "isolated",
+    };
+  } else {
+    workspace = { kind: "folder", path: opts.where.cwd.trim() };
+  }
   const spec: Record<string, unknown> = {
     v: 1,
     target: opts.docket ? { kind: "docket", docket: opts.docket } : { kind: "new_docket" },
     role: { kind: "agent" },
     agent: { app: opts.app },
-    workspace:
-      opts.where.workspace === "git"
-        ? { kind: "git", repo: opts.where.repo.trim(), head: opts.where.head.trim().toLowerCase(), mode: "isolated" }
-        : { kind: "folder", path: opts.where.cwd.trim() },
+    workspace,
     placement: buildRawPlacement(opts.where),
     priority: opts.where.priority,
   };
@@ -364,6 +464,41 @@ export async function fetchTargets(f: Fetcher, docket?: string | null): Promise<
     return null;
   } catch {
     return null;
+  }
+}
+
+/** `GET /api/v1/placement/repos`: known configured, mirrored, and worker-reported repos. */
+export async function fetchPlacementRepos(f: Fetcher): Promise<RepoInfo[]> {
+  try {
+    const g = await f("/api/v1/placement/repos");
+    if (g.status === 200 && g.body && typeof g.body === "object") {
+      const repos = (g.body as { repos?: RepoInfo[] }).repos;
+      if (Array.isArray(repos)) return repos;
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+export type RepoRefsResult =
+  | { ok: true; refs: RepoRefs }
+  | { ok: false; code: string; message: string };
+
+/** `GET /api/v1/placement/refs?repo=owner/name`: branches and default branch head on Studio. */
+export async function fetchPlacementRefs(f: Fetcher, repo: string): Promise<RepoRefsResult> {
+  if (!isValidRepo(repo)) {
+    return { ok: false, code: "malformed", message: "Repository must be owner/name." };
+  }
+  try {
+    const g = await f(`/api/v1/placement/refs?repo=${encodeURIComponent(repo.trim())}`);
+    if (g.status === 200 && g.body && typeof g.body === "object") {
+      return { ok: true, refs: g.body as RepoRefs };
+    }
+    const err = errorOf(g);
+    return { ok: false, code: err.code, message: err.message };
+  } catch (e) {
+    return { ok: false, code: "unavailable", message: (e as Error).message || "The hub didn't answer." };
   }
 }
 

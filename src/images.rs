@@ -668,6 +668,20 @@ pub fn intent_for_agent(core: &Core, base: &Path, docket: &str, md: &str, pinned
     out
 }
 
+/// The intent for an agent running on a remote worker or sandbox: never
+/// materializes images onto Studio's local `images_dir` and never injects
+/// Studio `(file: /Users/...)` paths. Appends a compact `## Images` listing
+/// pointing to `wh images <docket>` when reference or pinned intent images exist.
+pub fn intent_for_remote(core: &Core, docket: &str, md: &str, pinned: &[String]) -> String {
+    let mut out = md.trim().to_string();
+    if let Ok(section) = brief_section_remote(core, docket, pinned)
+        && !section.is_empty()
+    {
+        out.push_str(&section);
+    }
+    out
+}
+
 /// Markdown for somewhere the hub doesn't serve (a PR description on
 /// GitHub): each image the hub keeps becomes its alt text, said to be on
 /// the docket, rather than a broken image.
@@ -781,18 +795,31 @@ pub fn keep_intent(core: &mut Core, docket: &str, who: &Who, found: IntentImages
 
 /// The References on a docket, for its brief: what you shared and the
 /// intent's, newest first, each written out where an agent can open it.
+/// The References for an agent on a local pane (materializes into `base`).
 pub fn brief_section(core: &Core, base: &Path, docket: &str, intent_pins: &[String]) -> Result<String> {
-    references(core, Some(base), docket, intent_pins)
+    references(core, RefTarget::Local(base), docket, intent_pins)
 }
 
-/// The References for an agent on another machine: named and described,
-/// never written out, since a path on this Mac means nothing there.
+/// The References for a Fleet v2 remote worker or sandbox agent: named and
+/// described, never written to Studio's disk, with instructions to fetch them
+/// locally via `wh images` (which works over `/agent/v1/images`).
+pub fn brief_section_remote(core: &Core, docket: &str, intent_pins: &[String]) -> Result<String> {
+    references(core, RefTarget::Remote, docket, intent_pins)
+}
+
+/// The References for an agent on another machine without `wh`: named and
+/// described, never written out, since a path on this Mac means nothing there.
 pub fn brief_section_elsewhere(core: &Core, docket: &str, intent_pins: &[String]) -> Result<String> {
-    references(core, None, docket, intent_pins)
+    references(core, RefTarget::Elsewhere, docket, intent_pins)
 }
 
-/// `base`: where to write them out for an agent here; none for one elsewhere.
-fn references(core: &Core, base: Option<&Path>, docket: &str, intent_pins: &[String]) -> Result<String> {
+enum RefTarget<'a> {
+    Local(&'a Path),
+    Remote,
+    Elsewhere,
+}
+
+fn references(core: &Core, target: RefTarget<'_>, docket: &str, intent_pins: &[String]) -> Result<String> {
     let mut lines = Vec::new();
     let all = list(core, docket)?;
     // "In the intent" only for what the intent pins now, whoever kept it.
@@ -800,13 +827,15 @@ fn references(core: &Core, base: Option<&Path>, docket: &str, intent_pins: &[Str
     let refs: Vec<&Value> = all.iter().filter(|a| a["image"] == "reference" || (a["image"] == "intent" && in_intent(a))).collect();
     for a in refs.iter().take(12) {
         let (Some(d), Some(n)) = (a["digest"].as_str(), a["name"].as_str()) else { continue };
-        let at = match base.map(|b| materialize_in(core, b, docket, d, n)) {
-            None => safe_name(n),
-            Some(Ok(p)) => p.display().to_string(),
-            Some(Err(e)) => {
-                say!("{docket}: couldn't write out image #{}: {e:#}", a["seq"]);
-                format!("(not on this Mac: `wh images {docket}`)")
-            }
+        let at = match target {
+            RefTarget::Remote | RefTarget::Elsewhere => safe_name(n),
+            RefTarget::Local(b) => match materialize_in(core, b, docket, d, n) {
+                Ok(p) => p.display().to_string(),
+                Err(e) => {
+                    say!("{docket}: couldn't write out image #{}: {e:#}", a["seq"]);
+                    format!("(not on this Mac: `wh images {docket}`)")
+                }
+            },
         };
         let mut l = format!("- {at}");
         if let Some(c) = a["caption"].as_str() {
@@ -828,18 +857,29 @@ fn references(core: &Core, base: Option<&Path>, docket: &str, intent_pins: &[Str
     if lines.is_empty() {
         return Ok(String::new());
     }
-    if base.is_none() {
-        let more = if refs.len() > lines.len() { format!("\n\n{} more on the docket.", refs.len() - lines.len()) } else { String::new() };
-        return Ok(format!(
-            "\n## Images\n\nWhat the work should look like, and what inspired it (newest first). They're on the user's Mac, not on this machine: ask the user if you need to know more than this says.\n\n{}{more}\n",
-            lines.join("\n")
-        ));
+    match target {
+        RefTarget::Elsewhere => {
+            let more = if refs.len() > lines.len() { format!("\n\n{} more on the docket.", refs.len() - lines.len()) } else { String::new() };
+            Ok(format!(
+                "\n## Images\n\nWhat the work should look like, and what inspired it (newest first). They're on the user's Mac, not on this machine: ask the user if you need to know more than this says.\n\n{}{more}\n",
+                lines.join("\n")
+            ))
+        }
+        RefTarget::Remote => {
+            let more = if refs.len() > lines.len() { format!("\n\n{} more on the docket.", refs.len() - lines.len()) } else { String::new() };
+            Ok(format!(
+                "\n## Images\n\nWhat the work should look like, and what inspired it (newest first). Run `wh images {docket}` to fetch them locally and see their paths. To show yours against one, `wh attach shot.png --against <#>`.\n\n{}{more}\n",
+                lines.join("\n")
+            ))
+        }
+        RefTarget::Local(_) => {
+            let more = if refs.len() > lines.len() { format!("\n\n{} more: `wh images {docket}`.", refs.len() - lines.len()) } else { String::new() };
+            Ok(format!(
+                "\n## Images\n\nWhat the work should look like, and what inspired it (newest first). Open each one to see it. To show yours against one, `wh attach shot.png --against <#>`.\n\n{}{more}\n",
+                lines.join("\n")
+            ))
+        }
     }
-    let more = if refs.len() > lines.len() { format!("\n\n{} more: `wh images {docket}`.", refs.len() - lines.len()) } else { String::new() };
-    Ok(format!(
-        "\n## Images\n\nWhat the work should look like, and what inspired it (newest first). Open each one to see it. To show yours against one, `wh attach shot.png --against <#>`.\n\n{}{more}\n",
-        lines.join("\n")
-    ))
 }
 
 /// Who kept an image, from its entry's signer (never its data, which a

@@ -56,6 +56,8 @@ pub struct Core {
     /// waiting exchanges, events held past a hole, when each worker last
     /// exchanged. Cloned out and used off the hub lock.
     pub workers: crate::control::worker_api::Links,
+    /// Transient in-memory broker for `"interactive.v1"` worker RPCs.
+    pub rpc: crate::control::rpc::RpcHub,
     /// Remote bindings' views, fed by their workers' events
     /// (`control::live`); a remote block never enters `agents.by_block`.
     pub live: crate::control::live::Bindings,
@@ -137,17 +139,39 @@ pub struct Shared {
     /// Run admission's token buckets: behind their
     /// own leaf lock, never taken under the hub lock.
     admission: Arc<crate::control::admission::Admission>,
+    /// Live host & owner-token policy (`hub.allowed_hosts`, `hub.require_owner_token`),
+    /// kept behind its own leaf RwLock so HTTP middleware never takes the hub lock.
+    auth_cfg: Arc<std::sync::RwLock<crate::control::auth::HubAuthConfig>>,
 }
 
 impl Shared {
     pub fn new(core: Core) -> Self {
         let admission = Arc::new(crate::control::admission::Admission::new(core.clock.clone()));
-        Shared { core: Arc::new(Mutex::new(core)), admission }
+        let auth_cfg = Arc::new(std::sync::RwLock::new(crate::control::auth::HubAuthConfig::load_disk()));
+        Shared { core: Arc::new(Mutex::new(core)), admission, auth_cfg }
     }
 
     /// Run admission's limits and buckets, taken without the hub lock.
     pub fn admission(&self) -> &crate::control::admission::Admission {
         &self.admission
+    }
+
+    /// Effective host & owner-token auth policy (combining cached `settings.json`
+    /// with any `WH_ALLOWED_HOSTS` / `WH_REQUIRE_OWNER_TOKEN` env overrides).
+    pub fn auth_cfg(&self) -> crate::control::auth::HubAuthConfig {
+        self.auth_cfg.read().unwrap_or_else(|e| e.into_inner()).effective()
+    }
+
+    /// Refresh cached host & owner-token auth policy from parsed `settings.json`.
+    pub fn reload_auth_cfg(&self, settings: &Value) {
+        let next = crate::control::auth::HubAuthConfig::from_settings(settings);
+        *self.auth_cfg.write().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    /// Set host & owner-token auth policy explicitly (tests).
+    #[cfg(test)]
+    pub fn set_auth_cfg(&self, cfg: crate::control::auth::HubAuthConfig) {
+        *self.auth_cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
     }
 
     /// The hub, to itself. Everything waits while it's held (an agent's
@@ -250,6 +274,7 @@ impl Core {
             starting: Default::default(),
             runs: Default::default(),
             workers: crate::control::worker_api::Links::with_clock(clock.clone()),
+            rpc: Default::default(),
             live: Default::default(),
             clock,
             previews: Default::default(),

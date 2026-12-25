@@ -28,6 +28,9 @@ fn facts(core: &Core) -> Facts {
         unreadable: Vec::new(),
         below_floor: 0,
         publisher_alerts: Vec::new(),
+        hub_require_owner_token: false,
+        control_repos: BTreeMap::new(),
+        state_dir: std::path::PathBuf::new(),
     }
 }
 
@@ -523,4 +526,151 @@ fn r1_n3_gh_socket_advice_matches_alert_kind_not_substring() {
     assert_eq!(fx.len(), 1);
     let fix = fx[0].fix.as_deref().unwrap_or("");
     assert!(fix.contains("wh up") && fix.contains("publisher/gh") && !fix.contains("gh config set"), "GhSocket must advise hub restart or publisher/gh dir: {fix}");
+}
+
+/// `wh doctor` providers check flags draining, unreachable, and quarantined providers,
+/// and reports `ok` when all enrolled providers are reporting.
+#[test]
+fn providers_doctor_checks() {
+    let shared = crate::control::worker_api::tests::hub();
+    let core = shared.lock();
+    let pid = |hex: &str| hex.to_string();
+    sql(
+        &core,
+        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, obs_quality, last_seen_at, created_at, updated_at)
+         VALUES (?1, 'yard', 'yard-ok', 'ed25519:11', 1, 'active', '{}', 'current', '2026-12-13T11:59:30.000Z', ?2, ?2)",
+        [pid("11111111111111111111111111111111"), NOW.to_string()],
+    );
+    let found = run(&core, &facts(&core));
+    let p = of(&found, "providers");
+    assert_eq!(p.len(), 1);
+    assert_eq!((p[0].level, p[0].text.as_str()), (Level::Ok, "1 provider reporting"));
+
+    // Add draining, unreachable, and quarantined providers.
+    sql(
+        &core,
+        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, obs_quality, last_seen_at, created_at, updated_at)
+         VALUES (?1, 'yard', 'yard-drain', 'ed25519:22', 1, 'draining', '{}', 'current', '2026-12-13T11:59:00.000Z', ?2, ?2)",
+        [pid("22222222222222222222222222222222"), NOW.to_string()],
+    );
+    sql(
+        &core,
+        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, obs_quality, last_seen_at, created_at, updated_at)
+         VALUES (?1, 'yard', 'yard-down', 'ed25519:33', 1, 'active', '{}', 'unreachable', '2026-12-13T11:40:00.000Z', ?2, ?2)",
+        [pid("33333333333333333333333333333333"), NOW.to_string()],
+    );
+    sql(
+        &core,
+        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, obs_quality, last_seen_at, created_at, updated_at)
+         VALUES (?1, 'yard', 'yard-quar', 'ed25519:44', 1, 'quarantined', '{}', 'current', '2026-12-13T11:59:00.000Z', ?2, ?2)",
+        [pid("44444444444444444444444444444444"), NOW.to_string()],
+    );
+    let found = run(&core, &facts(&core));
+    let p = of(&found, "providers");
+    assert!(p.iter().any(|x| x.level == Level::Note && x.text.contains("yard-drain") && x.text.contains("draining")), "{p:?}");
+    assert!(p.iter().any(|x| x.level == Level::Warn && x.text.contains("yard-down")), "{p:?}");
+    assert!(p.iter().any(|x| x.level == Level::Bad && x.text.contains("yard-quar") && x.text.contains("quarantined")), "{p:?}");
+}
+
+/// `wh doctor` `worker_config` check warns on locked-key drift, `slots_ceiling`
+/// clamping, unsynced revision while online, and missing agent hooks.
+#[test]
+fn worker_config_doctor_checks() {
+    let shared = crate::control::worker_api::tests::hub();
+    let mbp = host(&shared, "mbp", 14);
+    let core = shared.lock();
+    let desired = json!({
+        "revision": 3,
+        "slots": 8,
+        "path_dirs": ["/custom/bin"]
+    })
+    .to_string();
+    let report = json!({
+        "applied_revision": 2,
+        "local": { "path_dirs": ["/local/bin"] },
+        "effective": { "revision": 2, "slots": 4, "path_dirs": ["/local/bin"] },
+        "locked_keys": ["path_dirs"],
+        "slots_ceiling": 4
+    })
+    .to_string();
+    let caps = json!({
+        "agents": [
+            { "app": "claude-code", "hooks": false },
+            { "app": "codex", "hooks": true }
+        ]
+    })
+    .to_string();
+    sql(
+        &core,
+        "UPDATE exec_workers SET obs_quality = 'current', last_seen_at = '2026-12-13T11:59:30.000Z', config_json = ?2, config_report_json = ?3, capabilities = ?4 WHERE worker_id = ?1",
+        [mbp.hex(), desired, report, caps],
+    );
+    let found = run(&core, &facts(&core));
+    let wc = of(&found, "worker_config");
+    assert!(wc.iter().any(|x| x.level == Level::Warn && x.text.contains("locally locked") && x.text.contains("path_dirs")), "{wc:?}");
+    assert!(wc.iter().any(|x| x.level == Level::Warn && x.text.contains("slots_ceiling") && x.text.contains("4")), "{wc:?}");
+    assert!(wc.iter().any(|x| x.level == Level::Warn && x.text.contains("not applied config rev 3")), "{wc:?}");
+    assert!(wc.iter().any(|x| x.level == Level::Warn && x.text.contains("missing Wheelhouse hooks") && x.text.contains("claude-code")), "{wc:?}");
+}
+
+/// `wh doctor` `auth` check reports owner token counts and `hub.require_owner_token` state.
+#[test]
+fn auth_doctor_checks() {
+    let shared = crate::control::worker_api::tests::hub();
+    let core = shared.lock();
+
+    // Default: require_owner_token = false, 0 tokens -> Note.
+    let f0 = facts(&core);
+    let r0 = run(&core, &f0);
+    let a0 = of(&r0, "auth");
+    assert_eq!(a0.len(), 1);
+    assert_eq!(a0[0].level, Level::Note);
+    assert!(a0[0].text.contains("no owner tokens"));
+
+    // require_owner_token = true, 0 tokens -> Bad with fix.
+    let mut f_req = facts(&core);
+    f_req.hub_require_owner_token = true;
+    let r1 = run(&core, &f_req);
+    let a1 = of(&r1, "auth");
+    assert_eq!(a1.len(), 1);
+    assert_eq!(a1[0].level, Level::Bad);
+    assert!(a1[0].fix.as_deref().unwrap_or("").contains("wh auth token create"));
+
+    // Insert 1 active token and 1 revoked token -> counts only active (1), Ok.
+    sql(&core, "INSERT INTO exec_owner_tokens (token_id, label, token_hash, created_at) VALUES ('tok-1', 'laptop', 'h1', ?1)", [NOW]);
+    sql(&core, "INSERT INTO exec_owner_tokens (token_id, label, token_hash, created_at, revoked_at) VALUES ('tok-2', 'old', 'h2', ?1, ?1)", [NOW]);
+    let r2 = run(&core, &f_req);
+    let a2 = of(&r2, "auth");
+    assert_eq!(a2.len(), 1);
+    assert_eq!(a2[0].level, Level::Ok);
+    assert!(a2[0].text.contains("1 active owner token"));
+}
+
+/// `wh doctor` `control_repos` warns when a configured repo has neither local checkout nor
+/// publisher bare mirror, and turns Ok once a publisher bare mirror exists.
+#[test]
+fn control_repos_doctor_checks() {
+    let shared = crate::control::worker_api::tests::hub();
+    let core = shared.lock();
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-doc-repos-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    let mut f = facts(&core);
+    f.state_dir = dir.0.clone();
+    f.control_repos.insert("acme/api".into(), dir.0.join("missing-checkout"));
+    let r1 = run(&core, &f);
+    let cr1 = of(&r1, "control_repos");
+    assert_eq!(cr1.len(), 1);
+    assert_eq!(cr1[0].level, Level::Warn);
+    assert!(cr1[0].text.contains("acme/api"));
+
+    // Create bare mirror HEAD under `<state_dir>/mirrors/acme/api.git` (zero local checkout!).
+    let bare = crate::control::bundles::mirror_path(&dir.0, "acme/api").unwrap();
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let r2 = run(&core, &f);
+    let cr2 = of(&r2, "control_repos");
+    assert_eq!(cr2.len(), 1);
+    assert_eq!(cr2[0].level, Level::Ok);
+    assert!(cr2[0].text.contains("1 control-plane repo ready"));
 }

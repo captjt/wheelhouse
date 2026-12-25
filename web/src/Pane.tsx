@@ -13,6 +13,7 @@ import {
   agentLabel,
   agentsOn,
   appName,
+  effectiveLive,
   get,
   openLabel,
   paneRuntime,
@@ -26,6 +27,18 @@ import {
   type Live,
 } from "./api";
 import {
+  bindingScreenPath,
+  blockWords,
+  canSteerRemote,
+  focusBinding,
+  isUnreachable,
+  remoteAgentFromState,
+  remoteBlockOf,
+  remotePromptAsk,
+  sendRemote,
+} from "./bindings";
+import { fetchV1 } from "./book";
+import {
   AppAvatar,
   IconEye,
   IconTerminal,
@@ -36,6 +49,7 @@ import {
 } from "./icons";
 import { useHub } from "./live";
 import { QuestionPicker } from "./Picker";
+import { DeliveryBlock, PromptCard, useRemoteAgentsWithReload, type Block } from "./Remote";
 import { Kbd, Modal, useToast } from "./ui";
 
 /** Whether this page is open on the Mac the hub (and Rex or Herdr) runs on.
@@ -90,7 +104,7 @@ export function PaneProvider({ children }: { children: ReactNode }) {
 
 export const usePane = () => useContext(Ctx);
 
-/** Quiet stale badge on a pane whose runtime is lost: "Rex lost" or "Herdr lost". */
+/** Quiet stale badge on a pane whose runtime is lost: "Rex lost", "Herdr lost", or "<worker> unreachable". */
 export function StaleChip({ live }: { live?: Live | null }) {
   const hub = useHub();
   const badge = staleBadge(live);
@@ -115,7 +129,7 @@ export function NodeChip({ node }: { node?: string | null }) {
   );
 }
 
-/** The pane button: Open in Rex or Herdr (and a peek) on the Mac, View pane anywhere else. */
+/** The pane button: Open in Rex or Herdr (and a peek) on the Mac, View pane (and Focus) for remote bindings or elsewhere. */
 export function PaneButton({
   id,
   block,
@@ -131,14 +145,46 @@ export function PaneButton({
 }) {
   const hub = useHub();
   const pane = usePane();
+  const toast = useToast();
   const cls = small ? "btn btn-small" : "btn";
   const d = hub.byId.get(id);
   const l =
     live ??
-    (block ? agentsOn(d).find((a) => a.block === block)?.live : d?.live) ??
+    (block ? agentsOn(d).find((a) => a.block === block)?.live : effectiveLive(d)) ??
     null;
+  const isRemote = !!(l && "remote" in l && l.remote);
+  const remoteBinding = isRemote ? l.binding || block || l.block : null;
+  const workerName = isRemote ? l.worker || "worker" : null;
   const reason = staleReason(hub.state, l);
-  const rt = block ? runtimeTitle(runtimeOf(block)) : paneRuntime(d);
+  const rt = isRemote ? "Rex" : block ? runtimeTitle(runtimeOf(block)) : paneRuntime(d);
+  if (isRemote && remoteBinding) {
+    return (
+      <span className="btn-pair">
+        <button
+          className={cls}
+          disabled={!!reason}
+          onClick={() => !reason && pane.view(id, remoteBinding)}
+          title={reason ?? `View ${workerName}'s pane and message it`}
+        >
+          <IconEye size={small ? 13 : 14} /> {label || "View pane"}
+        </button>
+        <button
+          className={`${cls} btn-icon`}
+          disabled={!!reason}
+          onClick={() => {
+            if (reason) return;
+            void focusBinding(fetchV1, remoteBinding).then((r) => {
+              if (r.ok) toast(`Focused pane on ${workerName}`);
+              else toast(r.error, "error");
+            });
+          }}
+          title={reason ?? `Focus pane in Rex on ${workerName}`}
+        >
+          <IconTerminal size={small ? 13 : 14} />
+        </button>
+      </span>
+    );
+  }
   if (!focusHere(d))
     return (
       <button
@@ -221,9 +267,9 @@ export function AnswerButtons({
   );
 }
 
-type Screen = { text: string; live: Live | null; at: string };
+type Screen = { text: string; live: Live | null; at: string; remote?: boolean; binding?: string };
 
-/** A live look at an agent's pane, and a box to message it between turns. */
+/** A live look at an agent's pane (local or remote Fleet v2 binding), and a box to message or steer it. */
 function PaneSheet({
   id,
   block,
@@ -236,22 +282,37 @@ function PaneSheet({
   const hub = useHub();
   const toast = useToast();
   const d = hub.byId.get(id);
+  const { remote: remotes, reload: reloadRemote } = useRemoteAgentsWithReload({ id });
   // The agent shown: the one asked for, or the docket's lead.
   const on = agentsOn(d);
-  // Asked for one agent: that one, even after it leaves (then the sheet says
+  const matchedRemote = block
+    ? remotes.find((r) => r.binding === block || r.block === block) ??
+      (d?.remote_agents?.find((r) => r.binding === block || r.block === block)
+        ? remoteAgentFromState(d.remote_agents.find((r) => r.binding === block || r.block === block)!)
+        : undefined)
+    : !d?.live
+      ? remotes[0] ?? (d?.remote_live ? remoteAgentFromState(d.remote_live) : undefined)
+      : undefined;
+  const isRemote = !!matchedRemote;
+  // Asked for one local agent: that one, even after it leaves (then the sheet says
   // so and sends nothing), never another that happens to be on the docket.
-  const agent = block
-    ? (on.find((a) => a.block === block) ??
-      d?.agents?.find((a) => a.block === block))
-    : (on.find((a) => a.block === d?.lead) ?? d?.agent);
-  const gone = !!block && !!d?.agents && !on.some((a) => a.block === block);
-  const dLive =
-    (block ? on.find((a) => a.block === block)?.live : d?.live) ?? null;
+  const agent = isRemote
+    ? undefined
+    : block
+      ? (on.find((a) => a.block === block) ??
+        d?.agents?.find((a) => a.block === block))
+      : (on.find((a) => a.block === d?.lead) ?? d?.agent);
+  const gone = !isRemote && !!block && !!d?.agents && !on.some((a) => a.block === block);
+  const dLive = isRemote
+    ? null
+    : (block ? on.find((a) => a.block === block)?.live : d?.live) ?? null;
   const q = block ? `?block=${encodeURIComponent(block)}` : "";
+  const screenUrl = matchedRemote ? bindingScreenPath(matchedRemote.binding, 400) : `/api/dockets/${id}/screen${q}`;
   const [screen, setScreen] = useState<Screen | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [t11Block, setT11Block] = useState<Block | null>(null);
   const pre = useRef<HTMLPreElement>(null);
   const stick = useRef(true);
 
@@ -259,7 +320,7 @@ function PaneSheet({
     let live = true;
     let timer: number | undefined;
     const load = () =>
-      get<Screen>(`/api/dockets/${id}/screen${q}`)
+      get<Screen>(screenUrl)
         .then((s) => {
           if (!live) return;
           setScreen(s);
@@ -275,7 +336,7 @@ function PaneSheet({
       live = false;
       window.clearTimeout(timer);
     };
-  }, [id, q]);
+  }, [screenUrl]);
 
   // Follow the bottom, the way a terminal does, unless you've scrolled up.
   useLayoutEffect(() => {
@@ -284,34 +345,72 @@ function PaneSheet({
   }, [screen?.text]);
 
   const activeLive = screen?.live ?? dLive;
-  const state = activeLive?.state;
-  const staleWhy = staleReason(hub.state, activeLive);
-  const app =
-    on.length > 1
+  const remoteUnreachable = !!matchedRemote && isUnreachable(matchedRemote);
+  const remoteBlock = matchedRemote ? t11Block ?? remoteBlockOf(matchedRemote) : null;
+  const state = matchedRemote ? matchedRemote.liveState ?? activeLive?.state : activeLive?.state;
+  const staleWhy = matchedRemote
+    ? remoteUnreachable
+      ? matchedRemote.why
+      : null
+    : staleReason(hub.state, activeLive);
+  const app = matchedRemote
+    ? `${appName(matchedRemote.app ?? d?.agent?.app)} (${matchedRemote.alias})`
+    : on.length > 1
       ? `${appName(agent?.app)} (${agentLabel(agent)})`
       : appName(agent?.app);
-  const rt = agent?.block
-    ? runtimeTitle(runtimeOf(agent.block))
-    : paneRuntime(d);
+  const rt = matchedRemote
+    ? "Rex"
+    : agent?.block
+      ? runtimeTitle(runtimeOf(agent.block))
+      : paneRuntime(d);
   const why =
     staleWhy ??
-    (gone
-      ? `${app} isn't on ${id} any more.`
-      : state === "error"
-        ? `${app} stopped with an error.`
-        : !state
-          ? `The pane isn't open in ${rt}.`
-          : null);
-  const mode = composeMode(state, d ?? {});
-  const queues = mode === "queue";
-  const away = penAway(d ?? {});
+    (matchedRemote
+      ? remoteBlock
+        ? "Resolve the message above to type more."
+        : !matchedRemote.ready
+          ? matchedRemote.why ?? `${app} isn't ready right now.`
+          : state === "error"
+            ? `${app} stopped with an error.`
+            : null
+      : gone
+        ? `${app} isn't on ${id} any more.`
+        : state === "error"
+          ? `${app} stopped with an error.`
+          : !state
+            ? `The pane isn't open in ${rt}.`
+            : null);
+  const mode = matchedRemote ? "send" : composeMode(state, d ?? {});
+  const queues = !matchedRemote && mode === "queue";
+  const away = !matchedRemote && penAway(d ?? {});
+  const remoteAsk = matchedRemote ? remotePromptAsk(id, matchedRemote) : null;
+  const remoteQuestion = !!matchedRemote && !remoteUnreachable && !remoteAsk && (matchedRemote.prompt?.kind === "question" || state === "blocked");
   // While it works: Queue for the turn's end, or Send now to steer it.
-  const canSteer =
-    (state === "working" || state === "starting") && !!activeLive?.steer;
+  const canSteer = matchedRemote
+    ? canSteerRemote(matchedRemote) && !remoteBlock
+    : (state === "working" || state === "starting") && !!activeLive?.steer;
   const send = (steer = false) => {
     const t = text.trim();
     if (!t || busy || why || (steer ? !canSteer : mode === "wait")) return;
     setBusy(true);
+    if (matchedRemote) {
+      void sendRemote(fetchV1, id, matchedRemote, t, pressNonce(), steer).then((r) => {
+        setBusy(false);
+        stick.current = true;
+        if (r.kind === "delivered") {
+          setText("");
+          toast(steer ? `Steered ${matchedRemote.alias} on ${matchedRemote.worker}: reads it at its next step` : `Typed into ${matchedRemote.alias} on ${matchedRemote.worker}`);
+          hub.reload();
+        } else if (r.kind === "refused") {
+          toast(r.words, "error");
+        } else {
+          if (r.kind === "unclear") setText("");
+          setT11Block({ binding: r.binding, delivery: r.delivery, alias: matchedRemote.alias, worker: matchedRemote.worker, words: blockWords(r) });
+          reloadRemote();
+        }
+      });
+      return;
+    }
     post<{ queued?: number; steered?: boolean }>(`/api/dockets/${id}/send`, {
       text: t,
       queue: true,
@@ -342,7 +441,7 @@ function PaneSheet({
   return (
     <Modal onClose={onClose} className="pane-sheet">
       <div className="ps-head">
-        <AppAvatar app={agent?.app} size={20} />
+        <AppAvatar app={matchedRemote?.app ?? agent?.app ?? d?.agent?.app} size={20} />
         <div className="ps-title">
           <div className="ps-name">{d ? <TitleText d={d} /> : id}</div>
           <div className="ps-sub">
@@ -352,31 +451,57 @@ function PaneSheet({
                 <LiveIcon state={state} size={11} /> {liveWord(state)}
               </span>
             )}
-            <StaleChip live={activeLive} />
-            {agent && (
-              <span className="muted">
-                {screen?.live?.rex_session || agent.rex_session} /{" "}
-                {screen?.live?.pane || agent.pane || "pane"}
+            {matchedRemote && (
+              <span className="node-chip" title={`Running on ${matchedRemote.worker}`}>
+                on {matchedRemote.worker}
               </span>
+            )}
+            <StaleChip live={activeLive} />
+            {matchedRemote ? (
+              <span className="muted">{matchedRemote.alias}</span>
+            ) : (
+              agent && (
+                <span className="muted">
+                  {screen?.live?.rex_session || agent.rex_session} /{" "}
+                  {screen?.live?.pane || agent.pane || "pane"}
+                </span>
+              )
             )}
           </div>
         </div>
         <span className="spacer" />
-        {!away && (
-        <button
-          className="btn btn-small"
-          disabled={!!staleWhy}
-          onClick={() => !staleWhy && hub.openInRex(id, agent?.block)}
-          title={
-            staleWhy ??
-            (onThisMac()
-              ? `Bring the pane to the front in ${rt}`
-              : `Bring the pane to the front in ${rt}, on the Mac`)
-          }
-        >
-          <IconTerminal size={13} />{" "}
-          {onThisMac() ? `Open in ${rt}` : "Show on Mac"}
-        </button>
+        {matchedRemote ? (
+          <button
+            className="btn btn-small"
+            disabled={!!staleWhy}
+            onClick={() => {
+              if (staleWhy) return;
+              void focusBinding(fetchV1, matchedRemote.binding).then((r) => {
+                if (r.ok) toast(`Focused pane on ${matchedRemote.worker}`);
+                else toast(r.error, "error");
+              });
+            }}
+            title={staleWhy ?? `Focus pane in Rex on ${matchedRemote.worker}`}
+          >
+            <IconTerminal size={13} /> Focus on {matchedRemote.worker}
+          </button>
+        ) : (
+          !away && (
+            <button
+              className="btn btn-small"
+              disabled={!!staleWhy}
+              onClick={() => !staleWhy && hub.openInRex(id, agent?.block)}
+              title={
+                staleWhy ??
+                (onThisMac()
+                  ? `Bring the pane to the front in ${rt}`
+                  : `Bring the pane to the front in ${rt}, on the Mac`)
+              }
+            >
+              <IconTerminal size={13} />{" "}
+              {onThisMac() ? `Open in ${rt}` : "Show on Mac"}
+            </button>
+          )
         )}
         <button className="icon-btn" onClick={onClose} aria-label="Close">
           <IconX size={15} />
@@ -392,7 +517,24 @@ function PaneSheet({
       >
         {screen ? screen.text || " " : error ? error : "Loading the pane…"}
       </pre>
-      {d && dLive?.pickable && state === "blocked" ? (
+      {remoteAsk ? (
+        <div className="ps-answer ps-question">
+          <PromptCard key={`${remoteAsk.binding}:${remoteAsk.generation}`} p={remoteAsk} />
+        </div>
+      ) : d && matchedRemote && remoteQuestion ? (
+        <div className="ps-answer ps-question">
+          <div className="ps-answer-text">
+            <div className="ps-answer-title">
+              {app} on {matchedRemote.worker} is asking
+            </div>
+            <QuestionPicker
+              d={d}
+              binding={matchedRemote.binding}
+              fallback={matchedRemote.prompt?.words && <div className="ps-answer-msg">{matchedRemote.prompt.words}</div>}
+            />
+          </div>
+        </div>
+      ) : d && dLive?.pickable && state === "blocked" ? (
         <div className="ps-answer ps-question">
           <div className="ps-answer-text">
             <div className="ps-answer-title">{app} is asking</div>
@@ -427,15 +569,28 @@ function PaneSheet({
       ) : (
         <>
           {staleWhy && <div className="ps-stale-bar">{staleWhy}</div>}
+          {remoteBlock && (
+            <DeliveryBlock
+              key={`${remoteBlock.binding}:${remoteBlock.delivery ?? "unnamed"}`}
+              b={remoteBlock}
+              onClear={(words) => {
+                toast(words);
+                setT11Block(null);
+                reloadRemote();
+              }}
+            />
+          )}
           <div className="ps-compose">
             <textarea
               placeholder={
                 why ||
-                (mode === "wait" && away
-                  ? waitsWords(app, away)
-                  : queues
-                    ? `Queue a message for ${app}…`
-                    : `Message ${app}…`)
+                (matchedRemote
+                  ? `Message ${matchedRemote.alias} on ${matchedRemote.worker}…`
+                  : mode === "wait" && away
+                    ? waitsWords(app, away)
+                    : queues
+                      ? `Queue a message for ${app}…`
+                      : `Message ${app}…`)
               }
               value={text}
               disabled={!!why}

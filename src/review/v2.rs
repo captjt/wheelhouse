@@ -219,18 +219,19 @@ pub fn posting_facts_v2(core: &Core, e: &Pr, draft: &Value) -> Value {
 /// Convert any file-path guide (`Read `/path` and follow it.`) into a blob input
 /// so remote workers read it from `.tmp/inputs/brief/guide-<slot>.md`.
 fn resolve_guide_v2(cfg: &Config, repo: &str, slot: &str, reviewer: Option<&str>, entry: &Value, extra_briefs: &mut Vec<(String, Vec<u8>)>) -> Result<Option<String>> {
-    let Some(g) = cfg.guide(repo, slot, reviewer, entry)? else { return Ok(None) };
-    if let Some(rest) = g.strip_prefix("Read `")
-        && let Some(path) = rest.strip_suffix("` and follow it.")
-        && let Ok(bytes) = std::fs::read(path)
-    {
-        let file = format!("guide-{slot}.md");
-        if !extra_briefs.iter().any(|(n, _)| n == &file) {
-            extra_briefs.push((file.clone(), bytes));
+    use crate::review::config::GuideSource;
+    match cfg.guide_source(repo, slot, reviewer, entry)? {
+        None => Ok(None),
+        Some(GuideSource::File(path)) => {
+            let bytes = std::fs::read(&path).with_context(|| format!("reading guides.{slot} ({})", path.display()))?;
+            let file = format!("guide-{slot}.md");
+            if !extra_briefs.iter().any(|(n, _)| n == &file) {
+                extra_briefs.push((file.clone(), bytes));
+            }
+            Ok(Some(format!("Read `.tmp/inputs/brief/{file}` and follow it.")))
         }
-        return Ok(Some(format!("Read `.tmp/inputs/brief/{file}` and follow it.")));
+        Some(GuideSource::Inline(s)) => Ok(Some(s)),
     }
-    Ok(Some(g))
 }
 
 fn vars_v2(cfg: &Config, e: &Pr, round: i64, r: Option<&Reviewer>, rs: &[Reviewer], login: &str, extra_briefs: &mut Vec<(String, Vec<u8>)>) -> Result<Vars> {
@@ -340,7 +341,8 @@ pub async fn prep(shared: &Shared, key: &str) -> Result<()> {
         bail!("{key} is {}", e.state);
     }
     let round = if e.state == "reviewing" { e.round } else { e.round + 1 };
-    let checkout = cfg.repos.get(&e.repo).map(|r| r.checkout.clone()).ok_or_else(|| anyhow!("{} isn't in the review config", e.repo))?;
+    let configured = cfg.repos.get(&e.repo).ok_or_else(|| anyhow!("{} isn't in the review config", e.repo))?.checkout.clone();
+    let checkout = crate::control::bundles::resolve_or_ensure_repo_dir(&e.repo, Some(&configured), &crate::paths::state_dir()).await?;
     let rf = rounds::ref_for(e.pr, round);
     rounds::fetch(&checkout, &e.repo, &[format!("+refs/pull/{}/head:{rf}", e.pr)]).await?;
     let mut base = e.base.clone().unwrap_or_else(|| "main".into());
@@ -503,7 +505,7 @@ fn submit_reviewer_run(
             },
             agent: RawAgent { app: agent_app_name(&r.agent), model: None, effort: r.effort.clone() },
             prompt: Some(PromptSpec { text: prompt_text, images: Vec::new() }),
-            workspace: WorkspaceSpec::Git { repo: e.repo.clone(), base: base_oid, head: head_oid, mode: IsolationMode::Blind, lineage: None },
+            workspace: WorkspaceSpec::Git { repo: e.repo.clone(), base: base_oid, head: head_oid, mode: IsolationMode::Blind, lineage: None }.into(),
             placement: Some(placement),
             resources: Some(Resources { slots: 1 }),
             priority: Some(Priority::Normal),
@@ -523,6 +525,7 @@ fn submit_reviewer_run(
         features: review_features(),
         unset: launch_unset(),
         env: agentcli::dispatched_reviewer_env(&r.agent),
+        disable_codex_mcp: !matches!(r.agent.as_str(), "claude" | "agy" | "pi"),
     };
     let accepted = dispatch::submit(shared, &Submitter::Controller(ControllerKind::Review), req, Origin::Review, policy)
         .map_err(|err| anyhow!("submitting {} reviewer run: {} ({:?})", r.name, err.message, err.code))?;
@@ -987,7 +990,7 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
             },
             agent: RawAgent { app: agent_app_name(&cfg.checker), model: None, effort: e.checker_effort.clone() },
             prompt: Some(PromptSpec { text: CHECKER_PROMPT_V2.into(), images: Vec::new() }),
-            workspace: WorkspaceSpec::Git { repo: e.repo.clone(), base: base_oid, head: head_oid, mode: IsolationMode::Isolated, lineage: None },
+            workspace: WorkspaceSpec::Git { repo: e.repo.clone(), base: base_oid, head: head_oid, mode: IsolationMode::Isolated, lineage: None }.into(),
             placement: Some(placement),
             resources: Some(Resources { slots: 1 }),
             priority: Some(Priority::Normal),
@@ -1007,6 +1010,7 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
         features: review_features(),
         unset: launch_unset(),
         env: agentcli::dispatched_checker_env(&cfg.checker),
+        disable_codex_mcp: !matches!(cfg.checker.as_str(), "claude" | "agy" | "pi"),
     };
     let accepted = dispatch::submit(shared, &Submitter::Controller(ControllerKind::Review), req, Origin::Review, policy)
         .map_err(|err| anyhow!("submitting checker run: {} ({:?})", err.message, err.code))?;
@@ -1116,13 +1120,14 @@ fn stand_down(shared: &Shared, e: &mut Pr, old: &str) -> Result<()> {
 /// or reviewer deltas via `Command::Refresh` + `Deliver`.
 pub async fn follow_head(shared: &Shared, key: &str) -> Result<&'static str> {
     let cfg = super::config(shared)?;
-    let (old, phase, checkout) = {
+    let (old, phase, configured_checkout, repo) = {
         let lock = super::lock(shared, key);
         let _g = lock.lock().await;
         let mut e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
         let old = e.round_head.clone().unwrap_or_default();
         let phase = e.phase().to_string();
         let checkout = cfg.repos.get(&e.repo).map(|r| r.checkout.clone()).ok_or_else(|| anyhow!("{} isn't in the review config", e.repo))?;
+        let repo = e.repo.clone();
         if phase != "reviewer" {
             stand_down(shared, &mut e, &old)?;
         }
@@ -1134,11 +1139,12 @@ pub async fn follow_head(shared: &Shared, key: &str) -> Result<&'static str> {
             }
         }
         super::save(&mut shared.lock(), &mut e)?;
-        (old, phase, checkout)
+        (old, phase, checkout, repo)
     };
 
     // `prep`, `pr_diff`, and `write_push_blobs` run outside `review::lock`.
     prep(shared, key).await?;
+    let checkout = crate::control::bundles::resolve_or_ensure_repo_dir(&repo, Some(&configured_checkout), &crate::paths::state_dir()).await?;
     let mut e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
     let head = e.round_head.clone().unwrap_or_default();
     let base = e.base.clone().unwrap_or_else(|| "main".into());
@@ -1333,7 +1339,7 @@ pub async fn send_deltas(shared: &Shared, key: &str) -> Result<()> {
                  update .tmp/rounds/{round}/review.json and .tmp/rounds/{round}/report.md for {h7}, \
                  and write `READY_TO_POST {h7}` to .tmp/status.txt."
             );
-            let req = DeliveryRequest { delivery_id: DeliveryId(cs::new_id()), generation, kind: DeliveryKind::Message, text, wait_ms: 5_000 };
+            let req = DeliveryRequest { delivery_id: DeliveryId(cs::new_id()), generation, kind: DeliveryKind::Message, text, wait_ms: 5_000, steer: false };
             match bindings::deliver(shared, binding_id, &req) {
                 Ok(_) => {
                     r.head = Some(head.clone());
@@ -2862,7 +2868,7 @@ pub async fn cleanup(shared: &Shared, key: &str) -> Result<()> {
     let cfg = super::config(shared)?;
     let mut e = super::get(&shared.lock(), key)?.ok_or_else(|| anyhow!("{key} isn't tracked"))?;
     close_runs(shared, &e, "PR finished");
-    if let Some(checkout) = cfg.repos.get(&e.repo).map(|r| r.checkout.clone()) {
+    if let Some(checkout) = crate::control::bundles::resolve_repo_dir(&e.repo, cfg.repos.get(&e.repo).map(|r| r.checkout.as_path()), &crate::paths::state_dir()) {
         for ns in ["wheelhouse", "rex-reviewer"] {
             let refs = rounds::git(&checkout, &["for-each-ref", "--format=%(refname)", &format!("refs/{ns}/pr-{}/", e.pr)]).await.unwrap_or_default();
             for r in refs.lines().filter(|l| !l.is_empty()) {

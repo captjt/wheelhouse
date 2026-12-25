@@ -89,7 +89,13 @@ struct QuestionPicker<Fallback: View>: View {
     private func load() async {
         let at = gen
         // The hub out of reach for a moment: keep what's shown.
-        guard let r = await store.picker(id, block: block ?? live.block), busy == nil, at == gen else { return }
+        let r: JSON?
+        if live.remote, let binding = live.binding, !binding.isEmpty {
+            r = await store.runBook.remotePicker(binding: binding)
+        } else {
+            r = await store.picker(id, block: block ?? live.block)
+        }
+        guard let r, busy == nil, at == gen else { return }
         if let p = AgentQuestion(r["picker"]) {
             misses = 0
             picker = p
@@ -105,7 +111,10 @@ struct QuestionPicker<Fallback: View>: View {
         guard busy == nil, !live.stale else { return }
         busy = o.map { "\(action)-\($0.n)" } ?? action
         gen += 1
-        var body: [String: Any] = ["question": p.question, "review": p.review, "action": action, "block": block ?? live.block, "since": since ?? NSNull()]
+        var body: [String: Any] = ["question": p.question, "review": p.review, "action": action, "since": since ?? NSNull()]
+        if !(live.remote && live.binding != nil) {
+            body["block"] = block ?? live.block
+        }
         if let o {
             body["n"] = o.n
             body["label"] = o.label
@@ -113,7 +122,20 @@ struct QuestionPicker<Fallback: View>: View {
             if o.kind == "other" { body["text"] = text }
         }
         Task {
-            if let r = await store.pick(id, body) {
+            let r: JSON?
+            if live.remote, let binding = live.binding, !binding.isEmpty {
+                do {
+                    r = try await store.runBook.remotePick(binding: binding, body: body)
+                    store.reload()
+                } catch {
+                    store.toast(Store.words(error), error: true)
+                    store.reload()
+                    r = nil
+                }
+            } else {
+                r = await store.pick(id, body)
+            }
+            if let r {
                 if o?.kind == "other" { text = "" }
                 if r["cleared"].bool { store.toast(o?.kind == "submit" || !p.submitTab ? "Answered" : r["did"].str ?? "Answered") }
                 else if r["picker"].isNull { store.toast("Sent, but \(r["now"].str ?? "the question didn't change"). Look at the pane.", error: true) }

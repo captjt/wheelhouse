@@ -1,6 +1,7 @@
 // A run's agent on another Mac, reached by its binding: its permission prompt answered from
 // here, once per tap; and what's typed to it from a docket's Chat, with the
 // T11 block when a message may have gone in. Pure: no React, no fetch.
+import type { Ask, Docket, RemoteLive } from "./api.ts";
 import type { Change } from "./follow.ts";
 import { currentAttempt, errorOf, newCommandId, statusWord, type Fetcher, type Got, type Observation, type RunState, type WorkerView } from "./runs.ts";
 
@@ -16,19 +17,113 @@ export type RemoteAgent = {
   worker: string;
   /** The pane's block ID on the worker's Rex, when bound. */
   block?: string | null;
+  /** Agent app id (`claude-code`, `codex`, `agy`, `pi`), when known. */
+  app?: string | null;
+  /** Role label (`Build builder`, `claude reviewer`), when known. */
+  role?: string | null;
   /** It takes a message now: running, its binding live, and reachable. */
   ready: boolean;
   /** Why not, when it doesn't: `S-61/r1 on mbp is uncertain: it takes no messages now`. */
   why: string | null;
   /** What `control::live` says the agent is doing now (`working`, `idle`, `blocked`, …). */
   liveState?: string | null;
+  /** When `liveState` began (`state_since` / `since`). */
+  stateSince?: string | null;
   /** The permission prompt waiting in this binding now, if any (`control::live`). */
   prompt?: PromptSeen | null;
   /** Non-current observation from `live.seen` or the current attempt. */
   observation?: Observation | null;
   /** Structured T11 block from the binding's `blocked_by` field, if an unclear delivery blocks typing. */
   blockedBy?: { delivery: string; state: string } | null;
+  /** Whether the worker advertised `"interactive.v1"` (screen, picker, pick, focus, steer). */
+  interactive?: boolean;
 };
+
+/** Whether a remote agent's app supports mid-turn steering. */
+export const canSteerRemote = (r: Pick<RemoteAgent, "app" | "ready" | "liveState" | "prompt" | "observation" | "interactive">): boolean => {
+  if (!r.ready || isUnreachable(r) || r.prompt || r.liveState === "blocked") return false;
+  if (r.liveState !== "working" && r.liveState !== "starting") return false;
+  if (r.interactive === false) return false;
+  return r.app === "claude-code" || r.app === "claude" || r.app === "codex" || r.app === "agy" || r.app === "antigravity";
+};
+
+/** Build a `RemoteAgent` directly from `/api/state`'s `docket.remote_agents` entry. */
+export function remoteAgentFromState(rl: RemoteLive): RemoteAgent {
+  const unreachable = !!rl.unreachable;
+  const item: RemoteAgent = {
+    run: rl.run,
+    alias: rl.alias,
+    binding: rl.binding,
+    generation: rl.generation ?? 1,
+    worker: rl.worker,
+    app: rl.app,
+    role: rl.role ?? null,
+    ready: !unreachable,
+    why: unreachable ? notHeardWords(rl.worker, rl.since ?? rl.state_since) : null,
+    liveState: rl.state ?? null,
+    stateSince: rl.state_since ?? rl.since ?? null,
+    prompt: rl.prompt
+      ? {
+          record: rl.prompt.record ?? "",
+          updated_at: rl.prompt.updated_at,
+          kind: rl.prompt.kind ?? "permission",
+          words: rl.prompt.words ?? null,
+          digest: rl.prompt.digest,
+        }
+      : null,
+    blockedBy: rl.blocked_by?.delivery ? { delivery: rl.blocked_by.delivery, state: rl.blocked_by.state } : null,
+  };
+  if (rl.block) item.block = rl.block;
+  if (unreachable) item.observation = { quality: "unreachable", since: rl.since ?? rl.state_since ?? undefined };
+  return item;
+}
+
+/** Merge RunBook's `remoteAgents(runs, workers)` with fresh live overlays from `/api/state`'s `docket.remote_agents`. */
+export function mergeRemoteState(base: RemoteAgent[], stateRemotes?: readonly RemoteLive[] | null): RemoteAgent[] {
+  if (!stateRemotes?.length) return base;
+  const byBinding = new Map<string, RemoteLive>();
+  for (const rl of stateRemotes) byBinding.set(rl.binding, rl);
+  const seen = new Set<string>();
+  const out: RemoteAgent[] = [];
+  for (const r of base) {
+    seen.add(r.binding);
+    const rl = byBinding.get(r.binding);
+    if (!rl) {
+      out.push(r);
+      continue;
+    }
+    const unreachable = !!rl.unreachable || isUnreachable(r);
+    const next: RemoteAgent = {
+      ...r,
+      app: rl.app || r.app,
+      role: rl.role ?? r.role,
+      liveState: rl.state ?? r.liveState,
+      stateSince: rl.state_since ?? rl.since ?? r.stateSince,
+      prompt: rl.prompt
+        ? {
+            record: rl.prompt.record ?? "",
+            updated_at: rl.prompt.updated_at,
+            kind: rl.prompt.kind ?? "permission",
+            words: rl.prompt.words ?? null,
+            digest: rl.prompt.digest,
+          }
+        : rl.prompt === null
+          ? null
+          : r.prompt,
+      blockedBy: rl.blocked_by?.delivery ? { delivery: rl.blocked_by.delivery, state: rl.blocked_by.state } : rl.blocked_by === null ? null : r.blockedBy,
+      ready: !unreachable && r.ready,
+      why: unreachable ? notHeardWords(r.worker, (r.observation && "since" in r.observation ? r.observation.since : null) ?? rl.since ?? rl.state_since) : r.why,
+    };
+    if (unreachable && !next.observation) {
+      next.observation = { quality: "unreachable", since: rl.since ?? rl.state_since ?? undefined };
+    }
+    out.push(next);
+  }
+  for (const rl of stateRemotes) {
+    if (!seen.has(rl.binding)) out.push(remoteAgentFromState(rl));
+  }
+  return out;
+}
 
 /** Format an unreachable timestamp as a short readable phrase (`Not heard from mbp since …`). */
 export function notHeardWords(worker: string, sinceIso?: string | null): string {
@@ -50,7 +145,7 @@ export const isUnreachable = (r: Pick<RemoteAgent, "observation">): boolean => r
  * isn't this hub's own (`kind` other than `embedded`). With the workers not
  * read yet, none: a local agent is never taken for a remote one.
  */
-export function remoteAgents(runs: RunState[] | undefined, workers: Pick<WorkerView, "worker" | "kind" | "label">[] | null | undefined): RemoteAgent[] {
+export function remoteAgents(runs: RunState[] | undefined, workers: Pick<WorkerView, "worker" | "kind" | "label" | "capabilities">[] | null | undefined): RemoteAgent[] {
   if (!runs || !workers) return [];
   const out: RemoteAgent[] = [];
   for (const r of runs) {
@@ -73,9 +168,11 @@ export function remoteAgents(runs: RunState[] | undefined, workers: Pick<WorkerV
           : `${r.alias} on ${worker} is still opening its pane: it takes no messages yet`;
     const item: RemoteAgent = { run: r.run, alias: r.alias, binding: b.binding, generation: b.generation ?? 1, worker, ready, why };
     if (b.block) item.block = b.block;
+    if (w.capabilities?.features) item.interactive = w.capabilities.features.includes("interactive.v1");
     if (obs && obs.quality !== "current") item.observation = obs;
     if (r.live) {
       item.liveState = r.live.state ?? null;
+      if (r.live.state_since) item.stateSince = r.live.state_since;
       item.prompt = r.live.prompt
         ? {
             record: r.live.prompt.record ?? "",
@@ -354,6 +451,50 @@ export function runDetailPrompts(r: RunState | undefined, attention: AttentionLi
   return { asks, notices };
 }
 
+/** Build a `PromptAsk` from a remote `Ask` in `/api/state`'s `asks[]` (or return null if unreachable/incomplete). */
+export function remotePromptFromAsk(a: Ask, d?: Pick<Docket, "remote_agents">): PromptAsk | null {
+  if (!a.remote || a.unreachable || !a.binding || !a.run || typeof a.generation !== "number") return null;
+  const fromDocket = d?.remote_agents?.find((r) => r.binding === a.binding);
+  const digest = a.prompt_digest ?? fromDocket?.prompt?.digest ?? null;
+  const updatedAt = a.updated_at ?? fromDocket?.prompt?.updated_at ?? a.since ?? null;
+  if (!digest || !updatedAt) return null;
+  const kind = a.kind ?? fromDocket?.prompt?.kind ?? "permission";
+  if (kind !== "permission") return null;
+  return {
+    docket: a.docket,
+    run: a.run,
+    alias: a.alias || a.docket,
+    binding: a.binding,
+    generation: a.generation,
+    worker: a.worker || "another Mac",
+    prompt: {
+      record: a.record ?? fromDocket?.prompt?.record ?? "",
+      updated_at: updatedAt,
+      kind,
+      words: a.msg ?? fromDocket?.prompt?.words ?? null,
+      digest,
+    },
+    at: updatedAt,
+  };
+}
+
+/** Interactive `"interactive.v1"` binding routes (`src/control/bindings.rs`). */
+export const bindingScreenPath = (binding: string, lines = 400) => `/api/v1/bindings/${encodeURIComponent(binding)}/screen?lines=${encodeURIComponent(String(lines))}`;
+export const bindingPickerPath = (binding: string) => `/api/v1/bindings/${encodeURIComponent(binding)}/picker`;
+export const bindingPickPath = (binding: string) => `/api/v1/bindings/${encodeURIComponent(binding)}/pick`;
+export const bindingFocusPath = (binding: string) => `/api/v1/bindings/${encodeURIComponent(binding)}/focus`;
+
+/** Focus a remote binding's pane in Rex on its worker (`POST /api/v1/bindings/{binding}/focus`). */
+export async function focusBinding(f: Fetcher, binding: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const g = await f(bindingFocusPath(binding), { method: "POST", body: {} });
+    if (g.status >= 200 && g.status < 300) return { ok: true };
+    return { ok: false, error: errorOf(g).message };
+  } catch (e) {
+    return { ok: false, error: (e as Error).message || "The hub didn't answer" };
+  }
+}
+
 /** What a prompt asks, to show: its words, or that it has none (many of Claude Code's permission reports). */
 export const promptWords = (p: PromptAsk) => (p.prompt.words?.trim() ? p.prompt.words.trim() : "A permission prompt with no words: look at its pane before approving.");
 
@@ -475,8 +616,9 @@ export function blockedBy(words: string): string | null {
   return m ? m[1] : null;
 }
 
-/** The send route's body for a remote agent: by its binding, never queued for later. */
-export const remoteSendBody = (a: Pick<RemoteAgent, "binding">, text: string, nonce: string) => ({ text, block: a.binding, nonce, queue: false });
+/** The send route's body for a remote agent: by its binding, never queued for later; `steer: true` types mid-turn. */
+export const remoteSendBody = (a: Pick<RemoteAgent, "binding">, text: string, nonce: string, steer = false) =>
+  steer ? { text, block: a.binding, nonce, queue: false, steer: true } : { text, block: a.binding, nonce, queue: false };
 
 /** Read structured `delivery` and `binding` from a 409/502 error body (top-level on `send`, or inside `error` on `deliver_in`). */
 function structuredBlock(body: unknown): { delivery: string | null; binding: string | null } {
@@ -502,10 +644,10 @@ export function deliveredFrom(g: Got, a: Pick<RemoteAgent, "binding">, nonce: st
 }
 
 /** Send what was typed to a remote agent. Nothing back is unclear: it may have gone in, so it blocks until resolved. */
-export async function sendRemote(f: Fetcher, docket: string, a: RemoteAgent, text: string, nonce: string): Promise<Delivered> {
+export async function sendRemote(f: Fetcher, docket: string, a: RemoteAgent, text: string, nonce: string, steer = false): Promise<Delivered> {
   let g: Got;
   try {
-    g = await f(`/api/dockets/${encodeURIComponent(docket)}/send`, { method: "POST", body: remoteSendBody(a, text, nonce) });
+    g = await f(`/api/dockets/${encodeURIComponent(docket)}/send`, { method: "POST", body: remoteSendBody(a, text, nonce, steer) });
   } catch (e) {
     const err = e as Error;
     const why = err.name === "TimeoutError" ? "The hub didn't answer in 30 s" : err.message || "The hub didn't answer";

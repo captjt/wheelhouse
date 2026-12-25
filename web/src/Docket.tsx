@@ -15,11 +15,13 @@ import {
   agentOfEntry,
   agentsOn,
   appName,
+  effectiveLive,
   wordlessAsk,
   entryBlock,
   liveAgents,
   mateOf,
   paneRuntime,
+  pressNonce,
   runtimeOf,
   runtimeTitle,
   spawnRuntime,
@@ -96,8 +98,21 @@ import { CheckOutput, VerifySection } from "./Verify";
 import { checkState, checkWord, independence, shortSha } from "./evidence";
 import { runAliases, runLine } from "./runs";
 import { docketCrumb } from "./effects";
-import { mostUrgentRemoteAgent, remoteForAgent, remoteInspectorWords, remoteLiveIcon, type RemoteAgent } from "./bindings";
-import { useRemoteAgents } from "./Remote";
+import {
+  blockWords,
+  canSteerRemote,
+  isUnreachable,
+  mostUrgentRemoteAgent,
+  remoteBlockOf,
+  remoteForAgent,
+  remoteInspectorWords,
+  remoteLiveIcon,
+  remotePromptAsk,
+  sendRemote,
+  type RemoteAgent,
+} from "./bindings";
+import { DeliveryBlock, PromptCard, useRemoteAgentsWithReload, type Block } from "./Remote";
+import { fetchV1 } from "./book";
 import { IconAgents, IconPause, IconPlay } from "./icons";
 import { RunsPanel } from "./RunViews";
 import { DocketEffectsPanel } from "./EffectViews";
@@ -274,7 +289,7 @@ export function DocketScreen({
     { docket: id, live: false },
     { paged: true, quiet: QUIET_PAGE },
   );
-  const remote = useRemoteAgents({ id });
+  const { remote, reload: reloadRemote } = useRemoteAgentsWithReload({ id });
   const primaryRemote = mostUrgentRemoteAgent(remote);
   const stateLive = liveKey(hub.byId.get(id));
   const pageLive = liveKey(data?.docket);
@@ -428,7 +443,7 @@ export function DocketScreen({
     );
   };
 
-  const talksNow = !!d && d.protocol === "agent" && !!d.agent;
+  const talksNow = !!d && d.protocol === "agent" && (!!d.agent || remote.length > 0 || !!d.remote_live);
   const viewNow = tab ?? defaultDocketView(d);
   const chattingNow = talksNow && viewNow === "chat";
 
@@ -438,7 +453,10 @@ export function DocketScreen({
       k: () => step(-1),
       Escape: () => go(lastList.path),
       s: openStatus,
-      o: () => d?.live && !d.live.stale && pane.act(d.id),
+      o: () => {
+        if (d?.live && !d.live.stale) pane.act(d.id);
+        else if (d && primaryRemote && !isUnreachable(primaryRemote)) pane.view(d.id, primaryRemote.binding);
+      },
       r: () => {
         if (chattingNow) {
           chatRef.current?.focus();
@@ -479,7 +497,7 @@ export function DocketScreen({
   const { entries, verify } = data;
   const ev = data.evidence;
   const open = d.status === "todo" || d.status === "in_progress";
-  const talks = d.protocol === "agent" && !!d.agent;
+  const talks = d.protocol === "agent" && (!!d.agent || remote.length > 0 || !!d.remote_live);
   const view = tab ?? defaultDocketView(d);
   const chatting = talks && view === "chat";
   const counts = docketTabCounts(data);
@@ -733,7 +751,7 @@ export function DocketScreen({
                 </span>
               )}
             </Prop>
-            <Prop label={paneRuntime(d)}>
+            <Prop label={primaryRemote && !d.live ? "Worker" : paneRuntime(d)}>
               {d.live ? (
                 <button
                   className="prop-btn"
@@ -753,6 +771,19 @@ export function DocketScreen({
                       / {d.live?.pane || d.agent.pane || "pane"}
                       {d.live.stale ? " · lost" : ""}
                     </span>
+                  </span>
+                </button>
+              ) : primaryRemote ? (
+                <button
+                  className="prop-btn"
+                  disabled={isUnreachable(primaryRemote)}
+                  onClick={() => !isUnreachable(primaryRemote) && pane.view(d.id, primaryRemote.binding)}
+                  title={isUnreachable(primaryRemote) ? (primaryRemote.why ?? undefined) : `View ${primaryRemote.alias} on ${primaryRemote.worker} (O)`}
+                >
+                  <IconTerminal size={14} />
+                  <span className="prop-text">
+                    on {primaryRemote.worker}{" "}
+                    <span className="muted">/ {primaryRemote.alias}</span>
                   </span>
                 </button>
               ) : (
@@ -980,9 +1011,15 @@ export function DocketScreen({
           )}
           {seg}
           <span className="spacer" />
-          <StaleChip live={d.live} />
+          <StaleChip live={d.live ?? effectiveLive(d)} />
           {inspectorBtn}
-          {d.live && <PaneButton id={d.id} live={d.live} />}
+          {(d.live || primaryRemote || d.remote_live) && (
+            <PaneButton
+              id={d.id}
+              block={d.live ? undefined : primaryRemote?.binding ?? d.remote_live?.binding}
+              live={d.live ?? effectiveLive(d)}
+            />
+          )}
         </header>
         );
       })()}
@@ -992,10 +1029,17 @@ export function DocketScreen({
             {d.id}
           </a>
           {seg}
-          <StaleChip live={d.live} />
+          <StaleChip live={d.live ?? effectiveLive(d)} />
           <span className="spacer" />
           {inspectorBtn}
-          {d.live && <PaneButton id={d.id} live={d.live} small />}
+          {(d.live || primaryRemote || d.remote_live) && (
+            <PaneButton
+              id={d.id}
+              block={d.live ? undefined : primaryRemote?.binding ?? d.remote_live?.binding}
+              live={d.live ?? effectiveLive(d)}
+              small
+            />
+          )}
           <a className="btn btn-small" href={`#/d/${d.id}`}>
             Open docket
           </a>
@@ -1227,6 +1271,65 @@ export function DocketScreen({
                         </div>
                         {l.msg && <div className="callout-msg">{l.msg}</div>}
                       </div>
+                    </div>
+                  );
+                })}
+              {/* Remote Fleet v2 agents that are blocked on a prompt/question or stopped with an error. */}
+              {remote
+                .filter((r) => !isUnreachable(r) && (!!r.prompt || r.liveState === "blocked" || r.liveState === "error"))
+                .map((r) => {
+                  const ask = remotePromptAsk(d.id, r);
+                  const rLive = {
+                    block: r.binding,
+                    runtime: "rex" as const,
+                    host: `worker:${r.worker}`,
+                    app: r.app ?? d.agent?.app ?? "claude-code",
+                    state: r.liveState ?? "blocked",
+                    rex_session: r.worker,
+                    pane: r.alias,
+                    remote: true,
+                    worker: r.worker,
+                    binding: r.binding,
+                    unreachable: isUnreachable(r),
+                  };
+                  if (r.liveState === "error" && !ask) {
+                    return (
+                      <div key={r.binding} className="callout callout-error">
+                        <LiveIcon state="error" />
+                        <div>
+                          <div className="callout-head-row">
+                            <strong>
+                              {r.alias} on {r.worker} failed
+                            </strong>
+                          </div>
+                        </div>
+                        <span className="spacer" />
+                        <PaneButton id={d.id} block={r.binding} live={rLive} small />
+                      </div>
+                    );
+                  }
+                  const isQuestion = !ask && (r.prompt?.kind === "question" || r.liveState === "blocked");
+                  return (
+                    <div key={r.binding} className="callout callout-blocked">
+                      <LiveIcon state="blocked" />
+                      <div>
+                        <div className="callout-head-row">
+                          <strong>
+                            {r.alias} on {r.worker} is waiting on you
+                            {r.prompt?.kind ? ` · ${r.prompt.kind}` : ""}
+                          </strong>
+                        </div>
+                        {ask && <PromptCard key={`${ask.binding}:${ask.generation}`} p={ask} />}
+                        {isQuestion && (
+                          <QuestionPicker
+                            d={d}
+                            binding={r.binding}
+                            fallback={r.prompt?.words && <div className="callout-msg">{r.prompt.words}</div>}
+                          />
+                        )}
+                      </div>
+                      <span className="spacer" />
+                      <PaneButton id={d.id} block={r.binding} live={rLive} small />
                     </div>
                   );
                 })}
@@ -1573,7 +1676,7 @@ export function DocketScreen({
                           />
                         ))}
                     </div>
-                    <Composer ref={composerRef} d={d} onDone={reload} />
+                    <Composer ref={composerRef} d={d} remote={remote} onReloadRemote={reloadRemote} onDone={reload} />
                   </>
                 )}
                 {!agentsNow && sectionTab === "intent" && d.protocol !== "call" && (
@@ -2984,17 +3087,19 @@ const Title = forwardRef<
   );
 });
 
-/** The note box, and more (src/compose.rs): defaults to messaging the attached agent when one is present, or leaving an explicit note on the record. */
+/** The note box, and more (src/compose.rs): defaults to messaging the attached agent (local or remote) when one is present, or leaving an explicit note on the record. */
 const Composer = forwardRef<
   HTMLTextAreaElement,
-  { d: Docket; onDone: () => void }
->(function Composer({ d, onDone }, ref) {
+  { d: Docket; remote?: RemoteAgent[]; onReloadRemote?: () => void; onDone: () => void }
+>(function Composer({ d, remote = [], onReloadRemote, onDone }, ref) {
   const hub = useHub();
   const toast = useToast();
   const active = liveAgents(d);
   const attached = agentsOn(d);
+  const primaryRemote = mostUrgentRemoteAgent(remote);
+  const remoteDirect = active.length === 0 && !!primaryRemote;
   const hasAgent =
-    active.length > 0 || !!d.agent || (d.agents?.length ?? 0) > 0;
+    active.length > 0 || remote.length > 0 || !!d.agent || (d.agents?.length ?? 0) > 0;
   const leadAgent = active[0] ?? attached[0] ?? d.agents?.[0] ?? null;
   const leadHandle = leadAgent
     ? atName(leadAgent)
@@ -3007,8 +3112,9 @@ const Composer = forwardRef<
           .join("-")
           .toLowerCase()
       : null;
-  const targetName =
-    active.length > 1 && leadAgent
+  const targetName = remoteDirect && primaryRemote
+    ? `${primaryRemote.alias} on ${primaryRemote.worker}`
+    : active.length > 1 && leadAgent
       ? agentLabel(leadAgent)
       : appName(leadAgent?.app ?? d.agent?.app);
   const [mode, setMode] = useState<ComposeMode>(() =>
@@ -3016,6 +3122,7 @@ const Composer = forwardRef<
   );
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [t11Block, setT11Block] = useState<Block | null>(null);
   const [tray, setTray] = useState<TrayItem[]>([]);
   const [dragging, setDragging] = useState(false);
   // On a phone it's one line until you tap it, and again once you leave it empty.
@@ -3032,6 +3139,9 @@ const Composer = forwardRef<
   useEffect(() => {
     setMode(hasAgent ? "agent" : "note");
   }, [d.id, hasAgent]);
+  useEffect(() => {
+    setT11Block(null);
+  }, [d.id]);
   // The tray as it is now, for handlers made on an earlier render.
   const trayNow = useRef(tray);
   trayNow.current = tray;
@@ -3054,6 +3164,9 @@ const Composer = forwardRef<
   }, [d.id]);
   const [pick, setPick] = useState(0);
   const effectiveMode: ComposeMode = hasAgent ? mode : "note";
+  const isDirectRemote = remoteDirect && !!primaryRemote && effectiveMode === "agent" && !text.trim().startsWith("@") && !text.trim().startsWith("/") && tray.length === 0;
+  const remoteBlock = primaryRemote ? t11Block ?? remoteBlockOf(primaryRemote) : null;
+  const remoteCanSteer = isDirectRemote && !!primaryRemote && !remoteBlock && canSteerRemote(primaryRemote);
   const payload = prepareComposePayload(text, effectiveMode, leadHandle);
   const kind = text.trim()
     ? composeKind(payload)
@@ -3069,7 +3182,14 @@ const Composer = forwardRef<
       ? penAway(d)
       : null;
   const warn =
-    (text.trim()
+    (isDirectRemote && primaryRemote
+      ? remoteBlock
+        ? { text: "Resolve the message above to type more.", blocked: true }
+        : !primaryRemote.ready
+          ? { text: primaryRemote.why ?? `${targetName} isn't ready right now.`, blocked: true }
+          : null
+      : null) ??
+    (text.trim() && !isDirectRemote
       ? composeWarning(payload, d, (a) => staleReason(hub.state, a.live))
       : null) ??
     (busyOn ? { text: waitsWords(targetName, busyOn), blocked: true } : null) ??
@@ -3083,7 +3203,27 @@ const Composer = forwardRef<
     return () => window.removeEventListener("wh-task-started", done);
   }, [d.id]);
   const complete = (s: Suggestion) => (setText(s.insert), setPick(0));
-  const send = () => {
+  const send = (steer = false) => {
+    if (isDirectRemote && primaryRemote) {
+      const raw = text.trim();
+      if (!raw || busy || remoteBlock || !primaryRemote.ready || (steer && !remoteCanSteer)) return;
+      setBusy(true);
+      void sendRemote(fetchV1, d.id, primaryRemote, raw, pressNonce(), steer).then((r) => {
+        setBusy(false);
+        if (r.kind === "delivered") {
+          setText("");
+          toast(steer ? `Steered ${targetName}: reads it at its next step` : `Typed into ${targetName}`);
+          onDone();
+        } else if (r.kind === "refused") {
+          toast(r.words, "error");
+        } else {
+          if (r.kind === "unclear") setText("");
+          setT11Block({ binding: r.binding, delivery: r.delivery, alias: primaryRemote.alias, worker: primaryRemote.worker, words: blockWords(r) });
+          onReloadRemote?.();
+        }
+      });
+      return;
+    }
     const t = prepareComposePayload(text, effectiveMode, leadHandle);
     if ((!t && !tray.length) || busy || !trayOk.ok || busyOn) return;
     setBusy(true);
@@ -3129,6 +3269,17 @@ const Composer = forwardRef<
         add(files);
       }}
     >
+      {remoteBlock && (
+        <DeliveryBlock
+          key={`${remoteBlock.binding}:${remoteBlock.delivery ?? "unnamed"}`}
+          b={remoteBlock}
+          onClear={(words) => {
+            toast(words);
+            setT11Block(null);
+            onReloadRemote?.();
+          }}
+        />
+      )}
       {hasAgent && (
         <div className="composer-mode">
           <span
@@ -3209,8 +3360,10 @@ const Composer = forwardRef<
                   sugg.length,
               )
             );
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.shiftKey && remoteCanSteer)
+            return (e.preventDefault(), send(true));
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
-            return (e.preventDefault(), send());
+            return (e.preventDefault(), send(false));
           if (e.key === "Escape")
             return (e.currentTarget.blur(), e.stopPropagation());
           markdownKeys(e);
@@ -3248,11 +3401,25 @@ const Composer = forwardRef<
             trayOk.why ??
             (tray.length
               ? imagesHint(kind, tray.length)
-              : effectiveMode === "agent" && kind === "instruct"
-                ? `Sends to ${targetName}, queued while it works`
-                : composeHint(kind, d.id))}
+              : isDirectRemote
+                ? remoteCanSteer
+                  ? `Delivers between turns to ${targetName} · Send now steers mid-turn`
+                  : `Delivers directly to ${targetName}`
+                : effectiveMode === "agent" && kind === "instruct"
+                  ? `Sends to ${targetName}, queued while it works`
+                  : composeHint(kind, d.id))}
         </span>
         <span className="spacer" />
+        {remoteCanSteer && (
+          <button
+            className="btn btn-small"
+            disabled={!text.trim() || busy || !!warn?.blocked}
+            title={`Steer ${targetName} mid-turn (⌘⇧↩)`}
+            onClick={() => send(true)}
+          >
+            Send now
+          </button>
+        )}
         <button
           className="btn btn-primary btn-small"
           disabled={
@@ -3262,7 +3429,7 @@ const Composer = forwardRef<
             !trayOk.ok
           }
           title={warn?.blocked ? warn.text : undefined}
-          onClick={send}
+          onClick={() => send(false)}
         >
           {composeButton(kind)} <Kbd>⌘↩</Kbd>
         </button>

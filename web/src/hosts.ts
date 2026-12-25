@@ -1,14 +1,32 @@
-// Where an agent starts: a host (this Mac, a Herdr machine, a Rex host) and
-// a folder on it, as GET /api/hosts and /api/hosts/browse answer
-// (src/hosts.rs). Pure, so `npm test` runs it without a browser.
+// Where an agent starts: a host (this Mac, an enrolled worker, a Herdr machine,
+// a Rex host) and a folder on it, as GET /api/hosts, /api/hosts/browse, and
+// /api/v1/workers/{worker}/browse answer. Pure, so `npm test` runs it without a browser.
 
-export type HostKind = "local" | "herdr" | "rex";
+export type HostKind = "local" | "herdr" | "rex" | "worker";
 export type HostInfo = { id: string; kind: HostKind; name: string; title: string; state: string; ready: boolean; note?: string | null };
 export type Dir = { name: string; path: string; repo: boolean };
 export type Listing = { host: string; abs: string; path: string; parent: string | null; home: string; dirs: Dir[]; more: boolean };
 
-/** The address of one folder's listing on a host. */
+/** Whether a host id refers to an enrolled Fleet v2 worker (`worker:<id-or-label>`). */
+export const isWorkerHost = (host: string): boolean => host.startsWith("worker:") && host.length > "worker:".length;
+
+/** Extract the worker identifier from a `worker:<id-or-label>` host string. */
+export const workerIdFromHost = (host: string): string | null =>
+  isWorkerHost(host) ? host.slice("worker:".length).trim() || null : null;
+
+/** The address of one folder's listing on an enrolled owner-trust worker. */
+export function workerBrowsePath(worker: string, path: string): string {
+  const base = `/api/v1/workers/${encodeURIComponent(worker)}/browse`;
+  const trimmed = path.trim();
+  if (!trimmed) return base;
+  const q = new URLSearchParams({ path: trimmed });
+  return `${base}?${q.toString()}`;
+}
+
+/** The address of one folder's listing on a host (local, legacy Rex/Herdr, or enrolled worker). */
 export function browsePath(host: string, path: string): string {
+  const worker = workerIdFromHost(host);
+  if (worker) return workerBrowsePath(worker, path);
   const q = new URLSearchParams({ host, path });
   return `/api/hosts/browse?${q.toString()}`;
 }
@@ -36,9 +54,9 @@ export function hostLabel(h: Pick<HostInfo, "kind" | "name">): string {
   return h.kind === "local" ? "This Mac" : h.name;
 }
 
-/** The runtime that holds a host's agents, in words: "Herdr machine", "Rex host". */
+/** The runtime that holds a host's agents, in words: "enrolled worker", "Herdr machine", "Rex host". */
 export function hostKind(h: Pick<HostInfo, "kind">): string {
-  return h.kind === "herdr" ? "Herdr machine" : h.kind === "rex" ? "Rex host" : "this Mac";
+  return h.kind === "worker" ? "enrolled worker" : h.kind === "herdr" ? "Herdr machine" : h.kind === "rex" ? "Rex host" : "this Mac";
 }
 
 /** The folders used last on each host, newest first, at most `max`. */

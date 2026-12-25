@@ -10,7 +10,7 @@ use super::ids::{AttemptRef, ConnectionGen, Digest, EnrollmentGen, GitOid, Provi
 use super::spec::RoleKind;
 use super::state::{AttemptPhase, Observation};
 use super::wire::{CapacityNow, Coverage, PoolOffer};
-use super::worker::{Capabilities, Grant, ProviderKind, WorkerKind, WorkerState};
+use super::worker::{Capabilities, Grant, ProviderKind, WorkerConfig, WorkerConfigReport, WorkerKind, WorkerState};
 use super::workspace::Excluded;
 
 /// A worker, complete: every field present, `null` when unknown.
@@ -34,6 +34,12 @@ pub struct WorkerView {
     pub attempts: Vec<AttemptBrief>,       // live and held: {attempt, alias, phase, observation, held}
     pub quarantine_reason: Option<String>, // why, when state is quarantined: "duplicate Rex mini (host_id …)", "cloned key"
     pub last_seen_at: Option<String>,
+    /// Control-plane managed worker configuration overrides (`config.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<WorkerConfig>,
+    /// Last config/telemetry report sent by the worker (`config.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_report: Option<WorkerConfigReport>,
 }
 
 /// One of a worker's runtimes (`RuntimeCap`), as a client shows it.

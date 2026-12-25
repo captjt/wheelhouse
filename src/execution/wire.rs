@@ -16,7 +16,7 @@ use super::input::{Answer, Delivery, DeliveryDisposition, InputReadiness};
 use super::journal::{JournalLaunch, JournalReservation};
 use super::spec::{AgentProfile, Resources, ResultSpec, RoleSpec, WorkspaceSpec};
 use super::state::WakePolicy;
-use super::worker::{Affinity, Capabilities, Grant};
+use super::worker::{Affinity, Capabilities, Grant, WorkerConfig, WorkerConfigReport};
 use super::workspace::{CodeSource, ReturnBundle, WorkspaceKey};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
@@ -24,6 +24,27 @@ pub const PROTOCOL_MINOR: u16 = 1;
 
 /// Features added by protocol minor 1 (M4+).
 pub const MINOR_1_FEATURES: [&str; 8] = ["inputs.v1", "results.v1", "checkpoints.v1", "refresh.v1", "checks.v1", "lineages.v1", "finish.v1", "subagents.v1"];
+
+/// Optional minor-1 feature for worker transcript/token usage telemetry over `Lane::Telemetry`.
+pub const TELEMETRY_FEATURE: &str = "telemetry.v1";
+
+/// Optional minor-1 feature for transient interactive worker RPCs (screen capture,
+/// question picker read/pick, pane focus, owner folder browse, live git diff)
+/// and mid-turn steering deliveries.
+pub const INTERACTIVE_FEATURE: &str = "interactive.v1";
+
+/// Optional minor-1 feature for live control-plane-managed worker configuration
+/// (`Welcome.config`, `ExchangeResponse.config`, `Register.config_report`,
+/// `ExchangeRequest.config_report`, and live `ExchangeRequest.capabilities`).
+pub const CONFIG_FEATURE: &str = "config.v1";
+
+/// Optional minor-1 feature for reporting hand-opened local Rex agent panes
+/// (`RuntimeInventory.unmanaged_panes`) and adopting them onto control-plane
+/// dockets (`Command::AdoptPane` / `Command::ReleaseAdopted`).
+pub const UNMANAGED_FEATURE: &str = "unmanaged.v1";
+
+/// Maximum usage rows carried in a single `UsageReported` telemetry event.
+pub const MAX_USAGE_ROWS: usize = 256;
 
 /// The protocol minor that introduces a feature: minor 0's are
 /// `activation.exec_gate` and `activation.delivery_gate`; minor 1's are M4's
@@ -85,6 +106,9 @@ pub struct Register {
     pub pools: Vec<PoolOffer>,
     pub inventory: Inventory, // always a full snapshot here
     pub cursors: Cursors,
+    /// Worker local/effective config and runtime telemetry report (`config.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_report: Option<WorkerConfigReport>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -113,6 +137,9 @@ pub struct Welcome {
     pub features: BTreeSet<String>, // the negotiated intersection
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Grant>,
+    /// Control-plane managed worker configuration (`config.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<WorkerConfig>,
     pub tuning: Tuning,
     pub acks: Vec<StreamCursor>,    // committed cursors, per stream it reported
     pub resume: Vec<ResumeVerdict>, // one per attempt in its inventory
@@ -213,6 +240,15 @@ pub struct ExchangeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<Inventory>, // a delta (base set) or a snapshot
     pub wait_ms: u32, // ≤ tuning.max_wait_ms; 0 answers at once
+    /// Replies to transient `RpcCommand`s received in a prior `ExchangeResponse`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rpc_replies: Vec<RpcReply>,
+    /// Updated worker config provenance & health report (`config.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_report: Option<WorkerConfigReport>,
+    /// Updated worker capabilities (`config.v1`), sent whenever slots/repos/tools/agents change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -229,6 +265,83 @@ pub struct ExchangeResponse {
     /// (M3) The worker's grant, from the first reply after it changed until its next Register.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Grant>,
+    /// Control-plane managed worker configuration (`config.v1`), pushed whenever revision advances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<WorkerConfig>,
+    /// Transient interactive RPCs to execute off-lock and answer via `ExchangeRequest.rpc_replies`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rpcs: Vec<RpcCommand>,
+}
+
+/// An ephemeral interactive RPC dispatched to a worker over `/worker/v1/exchange`
+/// when `"interactive.v1"` was negotiated. Never stored in `exec_outbox`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcCommand {
+    pub rpc_id: CommandId,
+    /// Unix epoch milliseconds after which the worker should skip execution.
+    pub expires_ms: i64,
+    pub req: RpcRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RpcRequest {
+    CaptureScreen {
+        binding: BindingId,
+        lines: usize,
+    },
+    ReadPicker {
+        binding: BindingId,
+    },
+    Pick {
+        binding: BindingId,
+        act: serde_json::Value,
+    },
+    FocusPane {
+        binding: BindingId,
+    },
+    BrowseFolders {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    GitDiff {
+        attempt: AttemptRef,
+        #[serde(default)]
+        docket: String,
+        #[serde(default)]
+        live: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        ask: DiffAsk,
+    },
+}
+
+/// Self-contained diff query carried by [`RpcRequest::GitDiff`] (matching the
+/// JSON shape of the hub's diff request while keeping the execution protocol isolated).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffAsk {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    #[serde(default)]
+    pub stat: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcReply {
+    pub rpc_id: CommandId,
+    pub ok: bool,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<super::codes::ErrorCode>,
 }
 
 /// Served in this order.
@@ -305,6 +418,9 @@ pub enum Command {
     RunChecks(RunChecks),           // run lane
     ReleaseLineage(ReleaseLineage), // control lane
     Finish(Finish),                 // control lane
+    // Sprint 4 (`unmanaged.v1`), protocol minor 1 optional feature
+    AdoptPane(AdoptPane),           // control lane
+    ReleaseAdopted(ReleaseAdopted), // control lane
 }
 
 impl Command {
@@ -316,11 +432,13 @@ impl Command {
             Command::RunChecks(_) => Some("checks.v1"),
             Command::ReleaseLineage(_) => Some("lineages.v1"),
             Command::Finish(_) => Some("finish.v1"),
+            Command::AdoptPane(_) | Command::ReleaseAdopted(_) => Some(UNMANAGED_FEATURE),
             Command::Prepare(p) if p.checkpoint.is_some() => Some("checkpoints.v1"),
             Command::Prepare(p) if p.lineage_generation.is_some() => Some("lineages.v1"),
             Command::Activate(a) if !a.results.is_empty() => Some("results.v1"),
             Command::Activate(a) if a.lineage_generation.is_some() => Some("lineages.v1"),
             Command::Activate(a) if a.docket.is_some() => Some("checkpoints.v1"),
+            Command::Deliver(d) if d.steer => Some(INTERACTIVE_FEATURE),
             _ => None,
         }
     }
@@ -344,6 +462,22 @@ pub struct ReleaseLineage {
 pub struct Finish {
     pub attempt: AttemptRef,
     pub generation: BindingGen,
+}
+
+/// Adopt an already-running hand-opened local Rex pane onto a control-plane
+/// docket without restarting or closing it (`unmanaged.v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptPane {
+    pub block: String,
+    pub docket: String,
+    pub binding: BindingId,
+    pub generation: BindingGen,
+}
+
+/// Release a previously adopted pane hold on the worker (`unmanaged.v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAdopted {
+    pub binding: BindingId,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -464,6 +598,11 @@ pub struct Launch {
     pub then_deliver: Option<Delivery>, // a prompt pasted once Ready (M2 onward; Review and Build from M4)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub token: bool, // claim a run token before exec
+    /// Append the worker's own Codex MCP-disabling flags (`codex_mcp_off`)
+    /// at activation time so the control plane never reads its own
+    /// `~/.codex/config.toml` for a remote worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_codex_mcp: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -679,6 +818,10 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<ReasonCode>,
     },
+    // telemetry (optional feature `telemetry.v1`, emitted on `Lane::Telemetry`)
+    UsageReported {
+        rows: Vec<UsageRow>,
+    },
 }
 
 impl EventBody {
@@ -692,9 +835,28 @@ impl EventBody {
             EventBody::Refreshed { .. } => Some("refresh.v1"),
             EventBody::Subagents { .. } => Some("subagents.v1"),
             EventBody::ChecksReported { .. } => Some("checks.v1"),
+            EventBody::UsageReported { .. } => Some(TELEMETRY_FEATURE),
             _ => None,
         }
     }
+}
+
+fn is_zero_i64(n: &i64) -> bool {
+    *n == 0
+}
+
+/// One minute of one transcript's model calls, reported by a worker to the
+/// control plane (`EventBody::UsageReported`) so Studio's Recap includes
+/// remote worker token spend without reading remote disks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRow {
+    pub file: String,
+    pub minute: i64,
+    pub provider: String,
+    pub model: String,
+    pub tokens: [i64; 4],
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub write_1h: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -760,15 +922,37 @@ pub struct Inventory {
     pub subagents: Vec<AttemptSubagents>,
 }
 
+/// A hand-opened local Rex agent pane reported by an owner-class worker
+/// when `"unmanaged.v1"` is negotiated and `report_unmanaged` is enabled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnmanagedPane {
+    pub block: String,
+    pub session: String,
+    pub session_label: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptSeen>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuntimeInventory {
     pub instance: String,
     pub boot: String, // Rex's instance_id when read
     pub coverage: Coverage,
-    /// Managed panes and wrapper candidates only. Unmanaged panes stay the
-    /// owner's local business: counted, never listed.
+    /// Managed and adopted panes.
     pub panes: Vec<PaneSeen>,
     pub unmanaged: u32,
+    /// Hand-opened local agent panes reported when `"unmanaged.v1"` is active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmanaged_panes: Vec<UnmanagedPane>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -889,7 +1073,7 @@ mod tests {
         .unwrap();
         assert!(!r.snapshot_wanted);
         assert!(!serde_json::to_string(&r).unwrap().contains("snapshot_wanted"));
-        let l = Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/x".into(), then_deliver: None, token: false };
+        let l = Launch { argv: vec!["claude".into()], env: BTreeMap::new(), unset: vec![], cwd: "/x".into(), then_deliver: None, token: false, disable_codex_mcp: false };
         assert_eq!(serde_json::to_string(&l).unwrap(), r#"{"argv":["claude"],"cwd":"/x"}"#);
     }
 

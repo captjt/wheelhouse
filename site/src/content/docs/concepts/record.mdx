@@ -16,14 +16,17 @@ the entries, and can be rebuilt from them at any time.
 ## What's on it
 
 One entry per thing that happened: an agent opening, a prompt you gave it, the
-end of each turn with its last message, a note, a question and its answer, an
-approval, a status change, a check the hub ran, a checker's verdict, a file the
-work kept. Each entry names who wrote it:
+end of each turn with its last message, persisted subagent activity, a note, a
+question and its answer, an approval, a status change, a check the hub ran, a
+worker-reported observation (`check-report` or `adopted_pane`), a checker's
+verdict, a file the work kept. Each entry names who wrote it:
 
 - **You**, for what you say: notes, titles, prompts you give an agent, approvals.
 - **The hub**, for what it saw: an agent opening, a turn ending, a pane
-  closing, a check it ran.
-- **An agent**, for what it says through `wh`: notes, messages, files it keeps.
+  closing, a check it ran, local subagent runs.
+- **An agent or worker**, for what it says through `wh` or reports to the
+  Studio: notes, messages, files it keeps, remote subagent runs, and worker
+  `observed` reports (which carry `reported_by`).
 
 ## How each entry is known
 
@@ -38,6 +41,19 @@ Every entry carries a mark, worked out from who wrote it and what it is:
 That's why a docket with acceptance boxes can't close on an agent saying "tests
 pass": that's *said*. A check the hub ran itself is *witnessed*. See
 [Verify](/features/verify/).
+
+### Subagents and worker reports
+
+- **`subagents` entries:** when Claude Code, Codex, Antigravity, or Pi spawns
+  subagents, the hub persists unfolded `subagents` entries on the docket's
+  record, chunked at 48 KiB per entry so long transcripts stay bounded.
+  Subagents synced from a remote worker over `subagents.v1` carry `reported_by`
+  and are marked **said**.
+- **Worker-reported `observed` entries:** a remote worker reports remote check
+  runs (`check-report`) and adopted hand-opened panes (`adopted_pane`) as
+  `observed` entries carrying `reported_by`. Because the control plane did not
+  observe them directly, they are marked **said** and never overwrite or
+  downgrade a control-plane **witnessed** check.
 
 ## Signed and chained
 
