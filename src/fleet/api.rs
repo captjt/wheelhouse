@@ -24,7 +24,8 @@ use super::store as fs;
 use super::wire::{self, Refusal, Req};
 use crate::hub::{Shared, Who};
 
-pub fn routes() -> Router<Shared> {
+/// Signed peer routes (`/fleet/v1/*`) called by other hubs.
+pub fn peer_routes() -> Router<Shared> {
     Router::new()
         .route("/fleet/v1/hello", get(hello))
         .route("/fleet/v1/changes", get(changes))
@@ -46,6 +47,11 @@ pub fn routes() -> Router<Shared> {
         .route("/fleet/v1/controllers/{name}/taken", post(controller_taken))
         .route("/fleet/v1/pair/keys", post(pair_keys))
         .route("/fleet/v1/pair/log", post(pair_log))
+}
+
+/// Owner API routes (`/api/fleet/*`) for the apps and CLI.
+pub fn app_routes() -> Router<Shared> {
+    Router::new()
         .route("/api/fleet/init", post(init))
         .route("/api/fleet/join", post(join))
         .route("/api/fleet/add/fetch", post(add_fetch))
@@ -57,6 +63,11 @@ pub fn routes() -> Router<Shared> {
         .route("/api/fleet/reply", post(reply_there))
         .route("/api/fleet/repos", get(repos))
         .route("/api/fleet/controllers", get(controllers_status))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn routes() -> Router<Shared> {
+    peer_routes().merge(app_routes())
 }
 
 type Answer = std::result::Result<Response, Bad>;
