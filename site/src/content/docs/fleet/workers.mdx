@@ -15,11 +15,22 @@ Macs awake.
 
 ## Before you start
 
-- **Wheelhouse on both Macs, with their hubs up** (`wh up`), on the same
-  build. The laptop's worker runs inside its own hub.
-- **Tailscale on both, signed in as you.** The Studio takes the laptop's
-  requests as yours because the laptop is your own device: a tagged device
-  can enroll, but the runs you start from it are refused.
+- **Wheelhouse on both Macs, on the same build.** Run `wh up` on the Studio.
+  On the laptop, run either the lightweight thin worker daemon
+  (`wh worker serve`, with no local `wheelhouse.db`, no local control plane,
+  and no `:7500` Web UI) or a full hub (`wh up`).
+- **Tailscale on both, signed in as you (or a `whown1_` owner token).**
+  On the Studio, mint an owner token if you want remote CLI access with
+  `hub.require_owner_token` or a reverse-proxy hostname in
+  `hub.allowed_hosts`:
+
+  ```sh
+  wh auth token create --label laptop --save   # writes ~/.config/wheelhouse/owner.token (0600)
+  ```
+
+  Copy that `0600` file (or export `WH_OWNER_TOKEN` / `WH_OWNER_TOKEN_FILE`)
+  on the laptop. Manage tokens with `wh auth token ls` and `wh auth token
+  revoke <id>`.
 - **The Studio's web app published.** On the Studio, run `wh web --publish`
   and note the address, such as `https://studio.<tailnet>.ts.net:7500`.
 - **A letter for the Studio's dockets.** The laptop keeps its own `D-`
@@ -54,7 +65,8 @@ Macs awake.
 
    <Shot name="fleet-invite" alt="Settings, Workers, on the Mac Studio, with Invite a Mac open: its name, as runs will say it, mini; the projects it may run, acme/*; of the roles reviewer, checker, builder and helper, only agent ticked; the host pool mac ticked; no labels; the slot limit left at its default of 4; and the code working for 15 minutes. Cancel and Make the invite at its foot, and below it the workers mbp and studio, both active, each with 1 live run" />
 
-2. **Enroll**, on the MacBook Pro, with the address the invite named:
+2. **Enroll**, on the MacBook Pro, with the address the invite named (or
+   use Wheelhouse.app's Settings → **Setup & Hub** **Enroll** card):
 
    ```sh
    wh worker enroll --server https://studio.<tailnet>.ts.net:7500
@@ -118,19 +130,27 @@ In Wheelhouse.app, it's the **Workers** tab of Settings:
 
 ## What changes on the laptop
 
+- **Remote-first CLI.** On a thin worker Mac (`wh worker serve`), when
+  `WH_CONTROL` is set, or when no local hub socket runs and
+  `execution.control` points at the Studio, `wh` talks straight to the
+  Studio over HTTP/HTTPS (with automatic gzip decoding and `whown1_` bearer
+  auth when saved). Pass `--local` or set `WH_LOCAL=1` to hit the local
+  Unix socket; local worker admin and `/api/hook` calls always stay local.
+- **Hand-opened Rex panes (`unmanaged.v1`).** Thin workers default
+  `report_unmanaged` to `true`: an agent opened by hand in Rex on the laptop
+  gets a docket on the Studio automatically, forwards prompts to your Inbox
+  and phone, and can be moved onto an existing Studio docket with
+  `wh join S-12`. Full dual-brain hubs default `report_unmanaged` to `false`
+  so they never open duplicate dockets; toggle it any time with
+  `wh workers config mbp --report-unmanaged true|false`.
 - **New work is the Studio's.** A new docket, `wh start`, or `wh run start`
   without a `--docket` the laptop writes: each is made on the Studio, and,
   unless you place it elsewhere, runs here on the laptop. So a docket you
   start on the laptop is `S-13`, not `D-13`.
-- **Its own dockets stay its own.** A run on a `D-` docket the laptop writes
-  stays with the laptop's own hub, as before.
+- **Its own dockets stay its own.** On a full-hub laptop, a run on a `D-`
+  docket the laptop writes stays with the laptop's own hub, as before.
 - **New work needs the Studio.** While the laptop can't reach the Studio, a
   new docket or a start is refused, and nothing starts on the laptop alone.
-  Its own dockets keep working.
-- **The Studio's runs here show here.** `wh run ls` lists them under "Placed
-  on this Mac by another control plane". `wh run show` and `wh run cancel`
-  reach the Studio for them. Their dockets are on the Studio: open its app
-  to see them whole.
 - **Review and Build take new work on the Studio.** On the laptop, `wh review
   on` and `wh build resume` are refused: "Review and Build take new work on
   the Studio (studio): turn them on there". See [Review and Build in a
@@ -138,6 +158,46 @@ In Wheelhouse.app, it's the **Workers** tab of Settings:
 - **One driver per Rex.** The laptop's worker drives the laptop's Rex. The
   Studio doesn't follow it as a [Rex host](/concepts/runtimes/#agents-on-other-hosts)
   any more, and refuses to start an agent there that way: use the worker.
+
+## Configure a worker live
+
+Every worker resolves settings in strict order: system defaults, its local
+`~/.config/wheelhouse/worker.json` (or `WH_WORKER_CONFIG`, falling back to
+`settings.json`), and control-plane overrides pushed over `config.v1`
+without restarting.
+
+```sh
+wh workers config mbp                                      # desired, local, locked, effective
+wh workers config mbp --slots 6 --rex auto --keep-awake true
+wh workers config mbp --checkout acme/api=~/git/acme-api --allowed-folder ~/git
+wh workers config mbp --report-unmanaged true --clear min_disk_mb
+```
+
+In both Web and Wheelhouse.app, Settings → **Workers** shows each worker's
+live configuration editor (with per-key provenance badges for `Locked`,
+`Control plane`, `Worker local`, and `Default`), sync status (`Applied rev
+N` or `Pending sync`), and probed capabilities (installed Claude Code,
+Codex, Antigravity, and Pi binaries, real Wheelhouse hook status including
+Codex `~/.codex/hooks.json`, and developer tools).
+
+On a worker Mac, `~/.config/wheelhouse/worker.json` can protect local
+guardrails that the control plane cannot override:
+
+```json
+{
+  "slots_ceiling": 4,
+  "locked_keys": ["path_dirs", "allowed_folders"],
+  "allowed_folders": ["~/git"],
+  "checkouts": { "acme/api": "~/git/acme-api" }
+}
+```
+
+- `locked_keys` keeps named keys under local control.
+- `slots_ceiling` caps effective concurrency (even if the control plane
+  sets unlimited `0`).
+- `allowed_folders` restricts Folder runs to explicit directory roots.
+- `checkouts` declares local Git clones on that worker independent of
+  Review/Build config.
 
 ## What a worker may run
 
@@ -210,8 +270,10 @@ On the Studio:
 | `wh workers show mbp` | One worker, with its live runs |
 | `wh workers invite NAME [--projects P] [--roles R] [--slots N] [--pool P] [--label L] [--ttl 15m]` | A one-use code for a Mac to enroll as NAME |
 | `wh workers grant NAME [--projects P] [--roles R] [--slots N] [--pools P] [--labels L] [--reason "…"]` | Change what it may run |
+| `wh workers config NAME [--slots N] [--min-disk MB] [--register-deadline S] [--rex auto\|api\|cli] [--keep-awake B] [--on-battery B] [--report-unmanaged B] [--checkout REPO=PATH] [--unset-checkout REPO] [--allowed-folder DIR] [--path-dir DIR] [--clear KEY]` | Show or live-update a worker's managed configuration (`config.v1`) |
 | `wh workers drain NAME`, `wh workers undrain NAME` | Stop sending it runs, or start again |
 | `wh workers revoke NAME --reason "…"` | Revoke it: its key stops working |
+| `wh auth token create [--label NAME] [--save]`, `ls`, `revoke ID` | Mint, list, or revoke `whown1_` owner bearer tokens |
 | `wh pools ls`, `wh pools show NAME` | The pools: host pools with their members, and any provider's pools |
 | `wh pools set NAME [--description D] [--projects P] [--roles R]`, `wh pools rm NAME` | Make or change a pool, or remove one |
 
@@ -219,6 +281,7 @@ On the worker:
 
 | Command | Does |
 | --- | --- |
+| `wh worker serve` | Run the lightweight thin worker daemon (no local `wheelhouse.db`, no `:7500` Web UI) |
 | `wh worker enroll --server URL [--name NAME]` | Enroll with the Studio. It asks for the code; `--code -` reads it from stdin |
 | `wh worker status` | Its link to the Studio, its Rex backend and why, what it holds and runs |
 | `wh worker rotate` | Take a new key, with a code from `wh workers invite NAME --rotate` |

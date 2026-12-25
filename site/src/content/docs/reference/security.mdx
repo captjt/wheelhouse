@@ -20,10 +20,27 @@ prompts are still the real line of defense.
 ### The app answers only you
 
 - **On this Mac,** it listens on 127.0.0.1 only. A request must name one of
-  Wheelhouse's own hosts, which stops DNS rebinding.
-- **On your tailnet,** `wh web --publish` serves it through `tailscale serve`.
-  Every request must carry your Tailscale login. Anyone else on the tailnet
-  gets a 403.
+  Wheelhouse's own hosts (loopback, `*.ts.net`, or a hostname/wildcard in
+  `hub.allowed_hosts` / `WH_ALLOWED_HOSTS`), which stops DNS rebinding.
+  Non-tailnet requests admitted via a non-loopback `hub.allowed_hosts` entry
+  must present a verified `whown1_` owner token for every `/api/*` request
+  (`GET`/`HEAD` reads and writes alike).
+- **On your tailnet,** `wh web --publish` serves it through `tailscale serve`
+  with gzip compression on eligible API JSON and static assets (skipping
+  `/api/events` SSE and signed `/fleet/v1/*`, `/worker/v1/*`, and
+  `/agent/v1/*` routes). Every request must carry your Tailscale login or a
+  valid `Authorization: Bearer whown1_...` owner token; anyone else on the
+  tailnet gets a 403. When `hub.require_owner_token`
+  (`WH_REQUIRE_OWNER_TOKEN`) is on, all tailnet `/api/*` and non-GET/HEAD
+  requests must carry a valid `whown1_` bearer token (401 otherwise), ignoring
+  spoofable browser headers (`Sec-Fetch-Site`, `X-Wheelhouse`, `Accept`);
+  `tailscale-user-login` stays only for non-`/api/` static UI GET/HEAD assets.
+- **Owner bearer tokens (`whown1_`):** Minted with `wh auth token create
+  [--label NAME] [--save]` (256-bit CSPRNG). Only the SHA-256 hash is kept in
+  `exec_owner_tokens` and verified in constant time; `--save` writes
+  `~/.config/wheelhouse/owner.token` with mode `0600`. `wh` reads
+  `WH_OWNER_TOKEN` or `WH_OWNER_TOKEN_FILE`, and `wh auth token ls|revoke`
+  inspects or revokes tokens immediately. Logs redact `whown1_` tokens.
 - **Not through another website.** Writes must carry a header a browser can't
   send cross-site without a preflight, and the hub refuses preflights. Another
   site can't act through your browser.
@@ -78,15 +95,20 @@ the share sheet can. See [Images](/features/images/).
 - Messages go in only between an agent's turns, only into an agent, and only
   while the hub can see the pane's runtime. The pane is read just before, so
   text never goes into a shell an agent left behind.
-- The one exception is yours: **Send now** in Chat types into Claude Code or
-  Codex while it works, and never while it, or a subagent of it, waits on a
-  prompt.
+- The one exception is yours: **Send now** in Chat types into Claude Code,
+  Codex or Antigravity while it works (locally or on a remote Fleet v2 worker),
+  and never while it, or a subagent of it, waits on a prompt.
 - A message can't pass for another or for you. Its options are picked by
   number, so an option's words never go inside a command an agent is told to
   run. One sender can have at most 20 messages waiting for one agent.
 
 ### Only the hub writes to GitHub, and only what you approved
 
+- **Publisher binary pinning.** The outward publisher resolves `git` and `gh`
+  from fixed standard system paths (never arbitrary `PATH` lookup) or strictly
+  validated absolute executable overrides (`WH_PUBLISHER_GIT`,
+  `WH_PUBLISHER_GH`), and validates `WH_GIT_HOST` strictly for GitHub
+  Enterprise Server deployments.
 - **Review's and Build's panes aren't set up to push.** The panes they start have
   no Linear key and no SSH agent, and a GitHub token that works nowhere. Every
   `git push` is rewritten to a URL that fails. Build's Claude Code,
@@ -172,10 +194,14 @@ show those buttons disabled with the reason.
 
 Any agent on this Mac can join an open docket that isn't on hold with
 `wh join`. That's the same trust any agent already has to note on any docket,
-since the hub holds every key on this Mac. The hub can't tell which pane a
-local call came from, so an agent could also move another agent's pane, or
-take it off a docket. What catches that is the record: every join and leave is
-on it, so you can see who joined and when. Review's and Build's dockets refuse joins: their panes are the
+since the hub holds every key on this Mac. On an enrolled Fleet v2 worker Mac,
+`wh join S-12` adopts a hand-opened Rex pane onto a Studio docket through the
+owner-gated `POST /api/v1/workers/{worker}/adopt` endpoint (requiring your
+owner session or `whown1_` token), recorded as an `observed` entry with
+`what: "adopted_pane"`. The hub can't tell which pane a local call came from,
+so an agent could also move another agent's pane, or take it off a docket. What
+catches that is the record: every join and leave is on it, so you can see who
+joined and when. Review's and Build's dockets refuse joins: their panes are the
 protocol's. A message from another agent carries no more authority than any
 other text, and the agents' instructions say so.
 
@@ -190,8 +216,11 @@ to:
   you do.");
 - change Settings, in any section;
 - authorize, deny or settle a GitHub write, move a Build's working copy,
-  change pools, invite, grant, drain or revoke a worker, or type into another
-  Mac's agent;
+  change pools, invite, grant, drain, revoke, live-configure, browse folders
+  on, or adopt panes from a worker (`/api/v1/workers/{worker}/{adopt,config,browse}`),
+  manage sandbox providers (`/api/v1/providers/{provider}/commands`), manage
+  owner tokens (`/api/v1/auth/tokens*`), pick or focus a remote binding
+  (`/api/v1/bindings/{binding}/{pick,focus}`), or type into another Mac's agent;
 - stop the hub, change Setup, push subscriptions or a team, pair or unpair a
   Mac, or enroll this Mac's worker or take it out;
 - reply to a message addressed to you, or decide for you in the composer.
@@ -219,6 +248,12 @@ decides and the workers run:
   worker, with a token for that run alone. It can't approve, change
   Settings, or start or cancel other runs, and what it reports (its checks,
   what it did) is marked said, not witnessed.
+- **Worker-local guardrails (`worker.json`).** On an enrolled worker Mac,
+  `~/.config/wheelhouse/worker.json` (`WH_WORKER_CONFIG`) enforces local
+  limits the Studio cannot override: `locked_keys` locks named config keys
+  against remote `config.v1` edits, `slots_ceiling` clamps concurrency
+  (including unlimited `0`), and `allowed_folders` restricts Folder runs to
+  explicit directory roots.
 - **A worker's checks don't open a gate.** The Studio runs them again itself.
 
 See [How it stays correct](/fleet/correct/).
@@ -274,10 +309,12 @@ A Mac you name in `fleet.answer` can do to your agents what you can from
 this Mac's app: approve, deny, and type to them. Who pressed is that Mac's
 word. Name only a Mac you'd let sit at this one.
 
-The same goes for a fleet's workers: anything on your tailnet signed in as
-you counts as you on the Studio. Enroll only your own Macs. A worker runs
-the agents the Studio gives it, as you, with your files: an agent on it can
-do there what an agent can do on any Mac.
+The same goes for a fleet's workers: unless `hub.require_owner_token` is on,
+anything on your tailnet signed in as you counts as you on the Studio. Turn on
+`hub.require_owner_token` (`WH_REQUIRE_OWNER_TOKEN`) to require a `whown1_`
+bearer token on all tailnet `/api/*` and non-GET/HEAD requests. Enroll only
+your own Macs. A worker runs the agents the Studio gives it, as you, with your
+files: an agent on it can do there what an agent can do on any Mac.
 
 Two narrow gaps remain in what the hub itself does:
 

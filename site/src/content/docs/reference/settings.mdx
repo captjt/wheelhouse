@@ -65,8 +65,9 @@ sentence worked out from your config:
 | **Standing orders** | What Wheelhouse does on its own, as sentences: Review's and Build's switches, and who posts a checked review for every repo (Ask, Auto, or When… a rule holds) |
 | **Gates** | Each of Build's gates: ask you, or go ahead |
 | **Runtimes** | Where new agents open (Rex or Herdr) and whether each runtime is followed. Agents already running stay where they are. In Wheelhouse.app, this sits under **Agents** |
-| **Workers** | The Macs that run this hub's agents <Experimental of="fleet" tag />: each one's state, when it was last heard, its slots, pools and Rex backend; **Invite a Mac**; and drain, grant or revoke. See [Add a Mac as a worker](/fleet/workers/) |
+| **Workers** | The Macs that run this hub's agents <Experimental of="fleet" tag />: each one's state, when it was last heard, its slots, pools, Rex backend, probed agents/hooks/tools, and usage telemetry; **Invite a Mac**; live worker config (`config.v1` + `worker.json` local locks/ceilings); and drain, grant or revoke. See [Add a Mac as a worker](/fleet/workers/) |
 | **Pools** | Named groups of workers a run, or a repo's Review and Build roles, can be placed in <Experimental of="fleet" tag /> |
+| **Providers** | Enrolled sandbox providers <Experimental of="fleet" tag />: each provider's link health, offered pools, grants, and drain, undrain, or revoke controls |
 | **Agents** | Build's builder, checker, pre-reviewers, fix rounds, draft PRs, and merge or rebase; Review's reviewers, checker, effort, and model pins; and how runs are placed and how this Mac drives Rex ([below](#runs-and-workers)) |
 | **Repos** | Notes for agents, base branch, how much of the plan goes on the PR, witnessed checks, posting rules, effort, and review or style guides |
 | **Build**, **Review** | Limits, polling intervals, branch prefix, Linear and GitHub sources, protocol options, and where each repo's roles run in a fleet |
@@ -74,10 +75,10 @@ sentence worked out from your config:
 | **Memory** | Session mode (`recall`, `index`, `digest`, `off`), auto hand-outs, budgets, meaning floor, picker timeout, and the embedding model and Anthropic key |
 | **Notifications** | Turn Mac notifications and Web Push on or off, inspect subscribed phones, and (on the Mac) pick a sound pack |
 | **Costs** | Custom token prices for Recap, in US dollars per million tokens |
-| **Setup** | Linear and Anthropic keys in the Keychain, Claude Code and Antigravity hooks, the agent skill, Tailscale publishing, and live agent panes. In Wheelhouse.app, this is **Setup & Hub** |
+| **Setup** | Linear and Anthropic keys in the Keychain, Claude Code, Codex, and Antigravity hooks, Pi's extension, the agent skill, Tailscale publishing, and live agent panes. In Wheelhouse.app, this is **Setup & Hub**, adding remote Studio control-plane mode and the Enroll/Leave card |
 | **Lua & files** | Read-only viewer for `review.lua` and `build.lua`, backup history and restore, and the one-time move from `review.lua` to `settings.json` |
-| **Hub** | This Mac's place among [paired hubs](#paired-hubs) <Experimental of="fleet" tag />, and read-only environment settings for the hub process (`WH_HTTP`, `WH_TAILNET`, `WH_SOCKET`, paths, and tool paths) |
-| **Display** | Per-device defaults for layout, grouping, ordering, density, font size, visible row fields, landing view, and phone tabs |
+| **Hub** | Host guard and owner token controls (`hub.allowed_hosts`, `hub.require_owner_token`), this Mac's place among [paired hubs](#paired-hubs) <Experimental of="fleet" tag />, and read-only environment settings for the hub process (`WH_HTTP`, `WH_TAILNET`, `WH_SOCKET`, `WH_CONTROL`, `WH_LOCAL`, `WH_WORKER_CONFIG`, `WH_GIT_HOST`, `WH_PUBLISHER_GIT`, `WH_PUBLISHER_GH`, paths, and tool paths) |
+| **Display** | Per-device defaults for layout, grouping, ordering, density, font size, visible row fields, landing view, sidebar items (including **Traffic** and **Effects**), saved views (including the **Worker** filter), and phone tabs |
 
 ### Runs and workers
 
@@ -88,16 +89,16 @@ the Studio's settings place runs; a worker's own `execution.rex` and
 
 | Key | Label | Default | What it does |
 | --- | --- | --- | --- |
-| `execution.rex` | Worker drives Rex by | `auto` | How this Mac drives its own Rex. `auto` uses Rex's API when Rex answers on it, and the `rex` command otherwise, or when `WH_REX` is set. After 3 failed reconnects to the API, it goes back to the command. `cli` always runs the command; `api` uses the API with no fallback. `wh worker status` and `wh workers ls` show which is in use. Takes effect when the hub starts again |
-| `execution.slots` | Runs at once on this Mac | `0`, no limit | How many runs this Mac's worker takes at once. Set it to have Wheelhouse queue work fairly across projects. An enrolled worker's limit is its grant's. Takes effect when the hub starts again |
-| `execution.accounts` | Agent accounts | `[]` | Accounts whose agents are limited, such as a Claude subscription: each a name, the apps it covers, the workers, and how many agents at once. A run that would go over waits |
+| `execution.rex` | Worker drives Rex by | `auto` | How this Mac drives its own Rex. `auto` uses Rex's API when Rex answers on it, and the `rex` command otherwise, or when `WH_REX` is set. After 3 failed reconnects to the API, it goes back to the command. `cli` always runs the command; `api` uses the API with no fallback. `wh worker status` and `wh workers ls` show which is in use. Hot-reloads live without restarting the hub |
+| `execution.slots` | Runs at once on this Mac | `0`, no limit | How many runs this Mac's worker takes at once. Set it to have Wheelhouse queue work fairly across projects. An enrolled worker's limit is its grant's (clamped by `worker.json` `slots_ceiling`). Hot-reloads live without restarting the hub |
+| `execution.accounts` | Agent accounts | `[]` | Accounts whose agents are limited, such as a Claude subscription: each a name, the apps it covers, the workers, and how many agents at once. A run that would go over waits. Editable in the structured editor in both apps |
 | `execution.interactive_reserve` | Slots kept for interactive work | `1` | How many of each worker's slots other work leaves free for interactive runs |
-| `execution.aging` | Waiting runs move up after | `{"normal": "10m", "background": "30m"}` | How long a normal run waits before it counts as interactive, and a background run before it counts as normal |
+| `execution.aging` | Waiting runs move up after | `{"normal": "10m", "background": "30m"}` | How long a normal run waits before it counts as interactive, and a background run before it counts as normal. Editable in the structured editor in both apps |
 | `execution.project_max_active` | Live runs per project | unset, no limit | The most runs one project has live at once |
 | `execution.min_disk` | Free disk a worker needs, in MB | `2048` | A worker with less free takes no new run |
 | `execution.max_preparing` | Runs preparing at once per worker | `4` | So a burst never takes every worker's preparation |
-| `execution.max_offers_per_pass`, `execution.admission` | Runs placed per pass, New run limits | `64`; 20 a second, bursts of 100, 1,000 waiting, 200 per project | Limits that keep a flood of starts in check |
-| `execution.register_deadline` | Wrapper register deadline | `60` | How long a run's new pane has to start. Past it, the pane closes and the try ends not started. Takes effect when the hub starts again |
+| `execution.max_offers_per_pass`, `execution.admission` | Runs placed per pass, New run limits | `64`; 20 a second, bursts of 100, 1,000 waiting, 200 per project | Limits that keep a flood of starts in check. `execution.admission` has a structured editor in both apps |
+| `execution.register_deadline` | Wrapper register deadline | `60` | How long a run's new pane has to start. Past it, the pane closes and the try ends not started. Hot-reloads live without restarting the hub |
 | `execution.starting_stall` | Stalled start after | `600` | How long a start may make no progress before it's quarantined for you. Takes effect when the hub starts again |
 | `execution.unknown_stall` | Uncertain run quarantined after | `1800` | How long a run may stay uncertain before it's quarantined for you. Takes effect when the hub starts again |
 | `execution.withdraw_after` | Take back an offer after | `120` | How long past its 30 seconds unheard a worker may stay quiet before a run it was offered, and never started, goes to another |
@@ -186,8 +187,11 @@ web app and **Setup & Hub** in Wheelhouse.app:
 
 - **Linear and Anthropic keys**, saved to the macOS Keychain (never shown
   again once saved; an environment variable takes precedence).
-- **Agent hooks** (Claude Code, Antigravity, Pi) and the **Wheelhouse skill**:
+- **Agent hooks** (Claude Code, Codex, Antigravity, Pi) and the **Wheelhouse skill**:
   install or remove in one click.
+- **Remote hub & worker enrollment (Wheelhouse.app):** in **Setup & Hub**,
+  switch Wheelhouse.app between a local hub and a remote Studio control plane
+  (`Remote · <host>`), or enroll/leave this Mac as a worker.
 - **Tailnet access**: publish or unpublish the app over `tailscale serve`, with
   its phone URL.
 - **Keep this Mac awake** (`power.keep_awake`, and `power.on_battery` for
@@ -276,12 +280,15 @@ your phone and desktop don't step on each other:
 
 - **`ui.desktop`** is shared by the web app on desktop and Wheelhouse.app on
   the Mac: list or board layout, grouping, ordering, density, font size,
-  visible row fields, opening view, sidebar order and hidden items, docket tab
-  order and hidden tabs, and whether the inspector is open.
-- **`ui.phone`** belongs to the phone web app: your 2 to 4 primary tabs,
-  opening view, density, font size, and row fields.
+  visible row fields, opening view, sidebar order and hidden items (including
+  **Traffic** and **Effects**), docket tab order and hidden tabs, and whether
+  the inspector is open.
+- **`ui.phone`** belongs to the phone web app: your 2 to 4 primary tabs
+  (including **Traffic** and **Effects**), opening view, density, font size,
+  and row fields.
 - **`ui.views`** stores your saved views (the five starter views plus any you
-  save or pin to the sidebar), shared across devices.
+  save or pin to the sidebar, including filtering by **Worker**), shared across
+  devices.
 
 See [Web and phone](/apps/web-phone/#make-it-yours) and
 [Wheelhouse.app](/apps/mac/#display-and-saved-views).

@@ -65,13 +65,18 @@ An image comes with this (open it to see it: Read in Claude Code, view_image in 
 ```
 
 Claude Code opens it with Read, Codex with view_image, and Pi with read. An
-agent that joins later finds the docket's images in
-its brief, and `wh images` writes them all out:
+agent that joins later finds the docket's images in its brief, and
+`wh images` writes them all out:
 
 ```sh
 wh images            # this pane's docket: each image, who shared it, and its file
 wh images D-9 --json
 ```
+
+On a remote Fleet v2 worker or sandbox, briefs and prompts never include
+Studio local disk paths: they list each image's name, caption, and pin
+notes, and the agent runs `wh images` (`/agent/v1/images` and
+`/agent/v1/images/{digest}`) to fetch the files locally on its own machine.
 
 ## In the intent
 

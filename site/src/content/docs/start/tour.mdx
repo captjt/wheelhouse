@@ -33,22 +33,26 @@ rates the merge risk. You get a notification for the checked review, with
 
 ## You type `claude` in a pane
 
-A docket appears, named by your prompt. You don't open it, and you don't need
-to. When you do open it, it lands on **Chat** with the agent; switch to
-**Docket** for tabbed Activity, Intent, Calls, Decisions, Verify, and
-Artifacts. When the agent finishes, its last message is on the docket as its
-turn. You mark it done, or give it an intent and make it a Build.
+Type `claude`, `codex`, `agy` or `pi` in a Rex pane (on this Mac or in a
+hand-opened pane on an enrolled laptop worker), and a docket appears, named by
+your prompt. You don't open it, and you don't need to. When you do open it, it
+lands on **Chat** with the agent; switch to **Docket** for tabbed Activity,
+Intent, Calls, Decisions, Verify, and Artifacts, plus Subagents, Runs, and
+Effects when present. When the agent finishes, its last message and any
+subagent work go on the docket. You mark it done, or give it an intent and make
+it a Build.
 
 <Shot name="mac-chat" alt="Chat with an agent: your prompt, its plan with a table, the files it kept, and a box to queue the next message while it works" />
 
 ## It already knows the repo
 
-You ask a new agent why the release build fails on a fresh clone. Before it
-reads a file, its prompt comes with a memory an agent kept last week: the
-build needs `protoc`, and where to get it. It checks the note against the repo
-and goes on from there. When it learns something the next session should
-know, it keeps that too. Later you open Memory and see every docket the note
-was handed to. See [Memory](/features/memory/).
+You ask a new Claude Code or Codex agent (locally or on a remote worker) why
+the release build fails on a fresh clone. Before it reads a file, its prompt
+comes with a memory an agent kept last week: the build needs `protoc`, and
+where to get it. It checks the note against the repo and goes on from there.
+When it learns something the next session should know, it keeps that too. Later
+you open Memory and see every docket the note was handed to. See
+[Memory](/features/memory/).
 
 ## An agent hits a prompt
 
@@ -70,10 +74,12 @@ pane between turns.
 
 ## You're away from your desk
 
-You open the agent's docket on your phone and tell it to cover the 4xx case too.
-It's mid-turn, so the message waits and goes in when the turn ends, even if
-it left a dev server running in the background. Its reply comes back as a
-push.
+You open the agent's docket on your phone (served over Tailscale with gzip
+compression so mobile sync stays fast) and tell it to cover the 4xx case too.
+It's mid-turn, so the message waits and goes in when the turn ends (or press
+**Send now** to steer a Claude Code, Codex, or Antigravity agent mid-turn,
+locally or on a remote worker), even if it left a dev server running in the
+background. Its reply comes back as a push.
 
 ## Before you close a docket
 
@@ -85,8 +91,9 @@ pass" isn't enough. See [Verify](/features/verify/).
 
 You open Recap for the week: reviews posted and their verdicts, PRs your agents
 opened and merged, the decisions you made and what you chose, and the
-tokens it all took and what they cost, by provider and model. **Copy as Markdown** makes it a
-standup note.
+tokens it all took and what they cost across local sessions, enrolled remote
+workers (including subagents and ephemeral sandboxes), and the Calls Listener,
+by provider and model. **Copy as Markdown** makes it a standup note.
 
 <Shot name="recap" alt="Recap: what happened this week, with reviews, PRs, decisions, and tokens and their cost by provider and model" />
 

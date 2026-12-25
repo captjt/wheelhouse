@@ -28,9 +28,13 @@ agent that has stopped for you comes first.
 | **A failure** | An agent stopped with an error. Shown separately from the waiting-on-you count. | Open it, or mark the docket done |
 | **A finished turn** | An agent finished and is waiting for your next word. Its last message is the line you see. | Reply, or mark it done |
 
-On a docket with several agents, each agent that's asking is its own row, by
-name. Filter the Inbox by **Repo**, **Session**, or **Runtime**, or **Snooze**
-an item for 30 minutes to clear it temporarily.
+On a docket with several agents, each local or remote Fleet v2 worker agent
+that's asking is its own row, by name and worker. Filter the Inbox by
+**Repo**, **Session**, or **Runtime**, or **Snooze** an item for 30 minutes
+to clear it temporarily. Remote worker prompts, Claude Code trust dialogs
+and multi-choice pickers, failures, and finished-turn pushes all land in
+the same primary Inbox, Menu bar, Mac notifications, Web Push, and ⌥⌘K
+palette.
 
 <Shot name="mac-inbox" alt="Wheelhouse.app's Inbox: three items waiting on you, Approve and Deny on permission prompts, a question with two answers as buttons, a failed migration, and a finished turn; beside it the selected docket" />
 
@@ -93,9 +97,11 @@ runtime. If the agent has moved on, or it's now a different prompt, your old
 answer goes nowhere.
 
 <Aside type="note">
-Claude Code's permission prompts and multi-choice questions are answered from
-the apps today. Codex's and Antigravity's prompts show in the Inbox; to answer
-one, **Open in Rex** (or **Open in Herdr**) takes you to its pane.
+Claude Code's permission prompts, trust dialogs, and multi-choice pickers,
+plus Antigravity's permission prompts, can be answered directly from both
+apps (locally and on remote Fleet v2 workers). Codex's and Pi's prompts
+show in the Inbox; **Open in Rex** (or **Focus on `&lt;worker&gt;`** /
+**Open in Herdr**) takes you to the pane.
 </Aside>
 
 ### Keys
@@ -120,13 +126,17 @@ and what you chose, the files it kept, and what it's doing now. Switch to
 
 ### Sending while it works
 
-- **Idle:** what you send goes straight into its pane.
+- **Idle:** what you send goes straight into its pane (locally or as a
+  fenced delivery to a remote Fleet v2 worker binding).
 - **Working (queued):** normal Send (`↩`) queues your message while the agent
   works. Everything queued goes in together as one prompt when the turn ends
   and the pane settles. Until then, each queued message shows under the
-  conversation with **Take back**.
+  conversation with **Take back**. On a remote worker, if a delivery's fate
+  is uncertain after a disconnect, Chat shows a `DeliveryBlock` recovery
+  card until you confirm whether it landed.
 - **Working (Send now):** **Send now** (⌘⇧↩) steers the running turn without
-  waiting for it to end, so Claude Code, Codex, or Antigravity reads it at its
+  waiting for it to end (locally and on remote Fleet v2 workers via durable
+  `steer` deliveries), so Claude Code, Codex, or Antigravity reads it at its
   next step (Pi always waits for the turn to end).
 
 `↩` sends (or queues), and `⇧↩` is a new line. On a phone, the buttons send.
@@ -156,8 +166,9 @@ Otherwise it waits for the next time the turn ends. A new, resumed, or cleared
 session hasn't ended a turn yet, and neither has a hub that just restarted: it
 waits for the runtime to say idle, or for the next Stop.
 
-When an agent replies to something you sent from Chat, the reply comes to your
-phone as a push, so you can put it down and walk away.
+When an agent (local or on a remote Fleet v2 worker) replies to something
+you sent from Chat, the reply comes to your Mac and your phone as a push,
+so you can put it down and walk away.
 
 <Shot name="phone-chat" alt="Chat on the phone: your prompt, the agent's plan with a table, the files it kept, and the agent working, with a box to queue the next message" />
 

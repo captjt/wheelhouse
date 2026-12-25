@@ -20,12 +20,18 @@ Review is off until you set it up. With the hub running:
 
 <Steps>
 
-1. Sign in to GitHub with `gh auth login`. Reviews post from your account.
+1. Sign in to GitHub with `gh auth login`. Reviews post from your account
+   (and honor `WH_GIT_HOST`, `WH_PUBLISHER_GIT`, and `WH_PUBLISHER_GH` for
+   custom Git hosts or binary paths).
 
-2. Add your repos and checkouts in **Settings → Repos** (in either app, or with
-   `wh settings`). You can also start from a Lua config if you want dynamic
-   `effort` or `post` functions or outward settings (`agents.*`, `path`,
-   `caches`), which need LuaJIT (`brew install luajit`):
+2. Add your repos in **Settings → Repos** (in either app, or with
+   `wh settings`). On a Fleet v2 control plane, `checkout` is optional:
+   Review falls back to the publisher's bare mirror under
+   `<state_dir>/publisher/<owner>/<name>.git` while workers configure their
+   own clones via `worker.json` or `config.v1`. You can also start from a
+   Lua config if you want dynamic `effort` or `post` functions or outward
+   settings (`agents.*`, `path`, `caches`), which need LuaJIT
+   (`brew install luajit`):
 
    ```sh
    mkdir -p ~/.config/wheelhouse
@@ -98,11 +104,15 @@ PATH. Claude Code is the one most tested in live rounds so far.
 2. **Reviewers.** One to four agents, each blind to the others, each in its own
    pane of the `wheelhouse-reviews` session (a tab per PR, in Rex, or in Herdr
    if you [open new agents there](/concepts/runtimes/#where-new-agents-open)).
-   `gh` is signed out in their panes. Each writes a draft review and a report.
+   `gh` is signed out in their panes, Codex walls its MCP servers on the
+   worker's own machine, and custom guide files are uploaded as content
+   blobs for remote workers. Each writes a draft review and a report.
 
 3. **Checker.** A fresh agent merges the drafts, checks every finding, notes
    which reviewers found each one, and rates the **merge risk**: low, medium or
-   high.
+   high. Subagents spawned by reviewers or checkers (across Claude Code,
+   Codex, Antigravity, Pi, and remote workers via `subagents.v1`) are
+   tracked live and recorded on the docket.
 
 4. **Post.** With `post = "ask"`, the round waits for you: **Post**,
    **Preview** or **Dismiss**, in the Inbox, on Reviews, on the docket, or in a
@@ -183,7 +193,8 @@ Only you, the PR's own checker in `auto` mode, or the hub when your rule holds,
 can post. Only you can dismiss.
 
 Each post, and each reply and reviewer request, is an **effect**: kept before
-it's sent, sent once, and listed under **Effects** in the sidebar. If GitHub
+it's sent, sent once, and listed under **Effects** in the sidebar (`G` then
+`E`) with a live **Payload preview** before you authorize. If GitHub
 doesn't answer, Wheelhouse looks for it there before it would ever send it
 again. In a [fleet](/fleet/controllers/) <Experimental of="fleet" tag />, the
 reviewers can run on any Mac, and the Studio posts.

@@ -23,9 +23,11 @@ watching panes.
 
 With a [fleet](/fleet/overview/) <Experimental of="fleet" tag />, such as a
 Mac Studio and a laptop, the Studio keeps the dockets and starts each agent
-on whichever Mac you choose, or wherever it fits. You answer them all from
-one Inbox, on any Mac or your phone, and a laptop that sleeps mid-run picks
-up where it was.
+on whichever Mac you choose, or wherever it fits. Worker Macs can run a full
+hub or the thin worker daemon (`wh worker serve`, with no local database or web
+UI), and Wheelhouse.app connects directly to a remote Studio control plane over
+Tailscale. You answer every worker from one Inbox, on any Mac or your phone,
+and a laptop that sleeps mid-run picks up where it was.
 
 With [Teams](/teams/overview/), several of those developers share the dockets
 they choose, and their agents work together across Macs.
@@ -34,8 +36,9 @@ they choose, and their agents work together across Macs.
 
 - **A docket for every agent.** Every agent in a Rex pane gets one, and so
   does every agent in a [Herdr](/concepts/runtimes/#herdr) terminal <Experimental of="herdr" tag />: when it worked and when it waited on you, the files it made, and how
-  it ended. For Claude Code, Antigravity and Pi, also what you asked and what
-  the agent answered.
+  it ended. For Claude Code, Codex, Antigravity and Pi, hooks or extensions
+  also record your prompts, each turn's reply, and subagents (including
+  subagents synced from remote workers over `subagents.v1`).
 - **Inbox first.** Both apps open on your Inbox, with one canonical needs-you
   count across every screen, the menu bar, and the Dock. Answer permission
   prompts, Claude Code's questions, Build gates, and checked reviews in place,
@@ -60,11 +63,13 @@ they choose, and their agents work together across Macs.
   run by the hub at the commit, recorded as witnessed.
 - **Memory.** What later work on a repo should know (conventions, decisions
   and their reasons, gotchas), kept on the record and shared by every agent.
-  Each Claude Code prompt gets the few memories that fit it. You see what
-  your agents know and what they were given, and accept or retire it. See
+  Each Claude Code and Codex prompt gets the few memories that fit it, both
+  locally and on enrolled remote workers. You see what your agents know and
+  what they were given, and accept or retire it. See
   [Memory](/features/memory/).
 - **Recap.** What happened today, this week or in 30 days, as a standup note,
-  and the tokens it took and what they cost.
+  and the tokens it took and what they cost across local agents, enrolled
+  remote workers (`telemetry.v1`), and the Calls Listener.
 
 ## The ideas it rests on
 
@@ -103,17 +108,22 @@ they choose, and their agents work together across Macs.
 ## How it fits together
 
 The **hub** runs at login on your Mac. It follows Rex's events (and Herdr's,
-when it's installed), mirrors their sessions and panes, and gives each agent a docket. Claude Code's
-and Antigravity's hooks, and Pi's extension, add your prompts and their turns.
+when it's installed), mirrors their sessions and panes, and gives each agent a
+docket. Claude Code's, Codex's and Antigravity's hooks, and Pi's extension, add
+your prompts, turns, and subagents. On an enrolled worker Mac, the thin
+`wh worker serve` daemon connects directly to the Studio control plane without
+needing a local database or web UI.
 
 The **record** is a local SQLite database: one signed, chained entry per thing
 that happened. Keys are Ed25519, one per signer, on your Mac.
 
-The **apps** are Wheelhouse.app on the Mac and the same app in a browser at
-`http://127.0.0.1:7500`, or on your phone over Tailscale. Agents use the `wh`
-CLI from their panes to read their brief, message you and each other, and keep
-files on their docket, and to recall and remember what they learn about a
-repo.
+The **apps** are Wheelhouse.app on the Mac (connecting to a local hub or a
+remote Studio control plane) and the same app in a browser at
+`http://127.0.0.1:7500`, or on your phone over Tailscale (with gzip compression
+on API JSON and static assets, bypassing SSE and signed fleet routes). Agents
+use the `wh` CLI from their panes to read their brief, message you and each
+other, keep files on their docket, and recall and remember what they learn
+about a repo.
 
 Start with [dockets](/concepts/dockets/): a docket's intent, status,
 acceptance, and the files it keeps.

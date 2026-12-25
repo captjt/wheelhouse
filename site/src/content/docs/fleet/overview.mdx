@@ -29,30 +29,46 @@ Studio: it's the Mac that stays on. It keeps:
 - your approvals, and every write to GitHub. No other Mac writes to GitHub
   for the fleet.
 
-Each Mac's hub has a **worker**, which starts agents in that Mac's own Rex
-and reports on them. The Studio's worker is part of its hub. Another Mac's
-worker **enrolls** with the Studio once, with a one-use code. From then on it
-connects out to the Studio over Tailscale, signed with its own key, and runs
-what the Studio places on it.
+Each Mac runs a **worker**, which starts agents in that Mac's own Rex and
+reports on them. The Studio's worker is part of its hub. On another Mac,
+run either a lightweight **thin worker daemon** (`wh worker serve`, with no
+local `wheelhouse.db` or Web UI) or a full hub (`wh up`), then **enroll**
+with the Studio once using a one-use code. From then on it connects out to
+the Studio over Tailscale, signed with its own key, and runs what the Studio
+places on it.
 
-The laptop keeps its own hub and its own dockets. What it started before it
-enrolled finishes there. A new docket started on the laptop is the Studio's
-from then on.
+On a thin worker Mac, `wh` talks directly to the Studio over HTTPS
+(remote-first CLI, authenticated with a `whown1_` owner token or your
+Tailscale user), and hand-opened Rex panes can appear automatically on the
+Studio (`unmanaged.v1`). A laptop keeping a full hub finishes any older
+`D-` dockets locally while new dockets start on the Studio.
 
 ## What you get
 
-- **An agent on any Mac.** `wh run start --on mbp`, or pick the Mac in the
-  web app's start sheet for a Git repo. Or leave it to the Studio. See
-  [Start runs on any Mac](/fleet/runs/).
-- **One place to answer.** The Studio's app, on the Studio, the laptop or
-  your phone, shows every run on every Mac. Approve a permission prompt,
-  answer a question, message the agent, or cancel it, wherever it runs.
+- **An agent on any Mac.** Pick any worker in Web, Wheelhouse.app, or your
+  phone for a Folder workspace (with remote folder browsing) or a Git repo
+  (with branch/ref picking, no 40-char SHA needed), or run `wh run start
+  --on mbp`. See [Start runs on any Mac](/fleet/runs/).
+- **One place to answer.** Both Wheelhouse.app (including first-class
+  remote control-plane mode pointed straight at the Studio) and the web app
+  / phone show every run on every Mac. Approve prompts, answer Claude Code
+  pickers, steer mid-turn with **Send now**, capture live screens, inspect
+  live git diffs, and focus panes wherever they run.
+- **Centralized live worker config.** Update slots, Rex backend, disk
+  floors, checkouts, allowed folders, power settings, and unmanaged pane
+  reporting live from Settings → **Workers** or `wh workers config`, with
+  local `worker.json` guardrails on each Mac.
+- **Unified Recap and Subagents.** Remote worker transcript usage
+  (`telemetry.v1`) flows into Studio **Recap**, and remote subagents
+  (`subagents.v1`) merge live and persistently into each docket's
+  **Subagents** view.
 - **A closed lid is a pause.** The run shows as unreachable after about 30
   seconds, keeps running, and goes on where it was when the lid opens. See
   [When a Mac sleeps](/fleet/asleep/).
-- **Review and Build for every Mac.** The Studio takes in the PRs and issues,
-  places each role on a worker that can run it, and is the one Mac that
-  posts and pushes. See [Review and Build in a fleet](/fleet/controllers/).
+- **Review and Build for every Mac.** The Studio takes in PRs and issues
+  (falling back to bare mirrors when no local checkout exists), places each
+  role on a worker that can run it, and is the one Mac that posts and
+  pushes. See [Review and Build in a fleet](/fleet/controllers/).
 
 <Shot name="fleet-run-inbox" alt="The Inbox on the Mac Studio, under On other Macs: S-6/r1 on mbp asks to run Bash: pnpm test --filter webhooks, with Approve and Deny, and beside it the docket's Chat, with a box to message the agent on mbp" />
 
@@ -81,9 +97,12 @@ them. See [Pair two hubs](/fleet/pair/) if you have paired Macs today.
 
 ## What you need
 
-- Wheelhouse on each Mac, each with its hub running (`wh up`), on the same
-  build.
+- Wheelhouse on each Mac, running `wh up` on the Studio and either
+  `wh worker serve` (thin worker daemon, recommended for worker-only
+  laptops) or `wh up` on each worker Mac, on the same build.
 - Rex on each Mac. A fleet runs agents in Rex only: an agent you start in
   Herdr starts as it always has, on the Mac you start it from.
-- Tailscale on each Mac, signed in as you, with the Studio's web app
-  published (`wh web --publish`). Your phone uses that app.
+- Tailscale on each Mac, signed in as you (or a `whown1_` owner bearer
+  token for strict API auth or reverse-proxy hosts), with the Studio's web
+  app published (`wh web --publish`). Your phone and remote Wheelhouse.app
+  use that address.

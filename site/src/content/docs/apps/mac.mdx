@@ -9,23 +9,44 @@ import Shots from "../../../components/Shots.astro";
 import Experimental from "../../../components/Experimental.astro";
 
 On the Mac, Wheelhouse is a native app, written in SwiftUI. It opens on your
-**Inbox** by default and follows the hub on this Mac, so everything you do in
-it shares the same record, settings, and display preferences as the web app,
-your phone, and `wh`.
+**Inbox** by default and follows either the local hub on this Mac or a
+remote control plane (such as a Mac Studio over Tailscale), sharing the
+same record, settings, and display preferences as the web app, your phone,
+and `wh`.
 
 `just setup` puts it in `~/Applications`. See [Install](/start/install/).
 
 <Shot name="mac-docket" alt="Wheelhouse.app: the sidebar with built-in places and saved views, the Active list grouped by what needs you, and a docket beside it with tabbed sections and properties in the inspector" />
 
+## Remote control-plane mode
+
+On a laptop enrolled with a Studio (or running only the thin worker daemon
+`wh worker serve`), point Wheelhouse.app directly at your Studio under
+Settings → **Setup & Hub** (or `WH_APP_HUB=https://studio.<tailnet>.ts.net:7500`).
+
+- **Hub switching.** Switching between the local hub and a remote control
+  plane resets cached state cleanly, reconnects SSE and the RunBook change
+  feed, and shows a `Remote · <host>` banner (with a **Retry** button if
+  disconnected).
+- **Scoped controls.** Local-only hub actions (such as **Start the Hub** or
+  local disk log viewers) are disabled with a clear explanation while
+  viewing a remote control plane.
+- **Notifications.** Wheelhouse.app registers `?client=mac` only on
+  loopback hubs so remote Mac clients never silence the Studio's own hub
+  notifications.
+
 ## The window
 
 - **A sidebar** with your places in one unified order: **Inbox**, **Reviews**,
   **Builds**, **Active**, **All dockets**, **Done**, **Agents**, **Traffic**,
-  **Team** (when in a workspace), **Memory**, **Recap**, and **Effects**, the
-  GitHub writes Review and Build make (see [Only the Studio writes to
-  GitHub](/fleet/controllers/#only-the-studio-writes-to-github)). ⌘1 to ⌘9 jump to
-  each except Traffic (⌘8 is Memory, ⌘9 is Recap); `G` then `F` opens Traffic. Below those sit your **Views** (saved views) and your
-  Rex sessions (and Herdr's, if you run it), with **Customize Sidebar…** at the bottom.
+  **Effects** (the GitHub writes Review and Build make; see [Only the Studio
+  writes to GitHub](/fleet/controllers/#only-the-studio-writes-to-github)),
+  **Team** (when in a workspace), **Memory**, and **Recap**. ⌘1 to ⌘9 jump
+  to each except Traffic and Effects (⌘8 is Memory, ⌘9 is Recap); `G` then
+  `F` opens Traffic, and `G` then `E` opens Effects. Below those sit your
+  **Views** (saved views, including filtering by **Worker**) and your Rex
+  sessions (and Herdr's, if you run it), with **Customize Sidebar…** at the
+  bottom.
 - **Each list beside its docket,** as Mail does. Pick a row and its docket
   opens to the right, with properties in a collapsible inspector (`I` toggles
   it).
@@ -54,8 +75,8 @@ defaults**.
 
 Every choice writes to `ui.desktop` in `settings.json`, so Wheelhouse.app and
 the desktop web app stay in sync automatically. Saved views (the five starter
-views plus any custom filter you save or pin) live under **Views** in the
-sidebar and sync through `ui.views`.
+views plus any custom filter you save or pin, including by **Worker**) live
+under **Views** in the sidebar and sync through `ui.views`.
 
 <Shots>
   <Shot name="mac-display" alt="Wheelhouse.app's native Display popover open over Active: Layout, Grouping, Ordering, Density, Font size, Row fields, and Reset to defaults" />
@@ -149,21 +170,41 @@ none of its own.
 - **The menus** have every command, with its keys. See
   [Keyboard shortcuts](/apps/shortcuts/).
 
+## Fleet v2 parity
+
+Wheelhouse.app matches the web app across every remote Fleet v2 workflow:
+
+- **Inbox, Menu bar, Notifications, and ⌥⌘K:** Approve or deny remote
+  worker permission prompts and Claude Code trust dialogs (`PromptCard`),
+  answer Claude Code interactive question pickers remotely
+  (`QuestionPicker`), and see remote failures and finished turns with each
+  worker's label.
+- **Chat and Docket:** See T11 delivery recovery (`DeliveryBlock`) when a
+  delivery's fate is uncertain, steer mid-turn with **Send now** (`⌘⇧↩`),
+  click **Focus on `<worker>`** to focus Rex on the remote Mac, inspect
+  live screens (**Peek**), browse live remote git diffs (**Changes**),
+  preview outward **Effects** payloads before authorizing, and download
+  admitted run result files from the **Runs** panel.
+- **Start an agent:** Pick any enrolled Owner worker for a Folder workspace
+  (with live remote folder browsing) or choose a Git repo and branch/ref
+  (with optional commit SHA override) for placement across workers and pools.
+
 ## The Docket menu
 
-These act on the docket in front of you, in the main window or its own.
+These act on the docket in front of you, in the main window or its own (on
+both local panes and remote Fleet v2 worker agents).
 
 | Command | Keys | What it does |
 | --- | --- | --- |
-| Open in Rex, or Open in Herdr | `O` or ⇧⌘O | Takes you to the agent's pane |
-| Peek at Pane | ⇧⌘P | Shows the pane's screen without leaving Wheelhouse |
+| Open in Rex, Focus on `<worker>`, or Open in Herdr | `O` or ⇧⌘O | Takes you to the agent's pane (or focuses Rex on the worker Mac) |
+| Peek at Pane | ⇧⌘P | Shows the local or remote pane's screen without leaving Wheelhouse |
 | Read the Record | ⇧⌘R | Every entry, who signed it, and how it's known |
-| View Changes | `D` or ⇧⌘D | The docket's code diff against its base, or between rounds |
+| View Changes | `D` or ⇧⌘D | The docket's live code diff (local or via remote `GitDiff` RPC) |
 | Status | `S`, or ⌥⌘1 to ⌥⌘4 | To do, In progress, Done, Dropped |
 | Mark Done | `E` | Marks the docket Done (with 5-second Undo) |
 | Reply / Composer | `R` | Focuses the reply or composer box (`⇧R` renames the docket) |
 | Toggle Inspector | `I` | Shows or hides the right-hand inspector |
-| Run Checks | ⇧⌘U | Its repo's witnessed checks, now |
+| Run Checks | ⇧⌘U | Runs the repo's checks (local witnessed or remote Build lineage) |
 | Hold, or Resume | ⇧⌘H | Pause its protocol, with a reason on the record |
 | Start an Agent, or Add an Agent | ⇧⌘A | An agent on this docket, beside any already there |
 | Link a Linear Issue… | | Tie an issue to it |
@@ -185,13 +226,14 @@ the web app, `wh settings`, or disk:
 | **General** | Appearance (System, Light, or Dark), menu bar icon, ⌥⌘K, open at login, and custom model prices |
 | **Standing Orders** | Review's and Build's switches, Review posting rules, and Build gates |
 | **Agents** | Runtimes (Rex or Herdr), Build and Review agents, model pins, limits, and protocol options |
-| **Workers** | This hub's workers, **Invite a Mac**, and drain, grant or revoke <Experimental of="fleet" tag />. See [Add a Mac as a worker](/fleet/workers/) |
-| **Pools** | Named groups of workers, for placing runs <Experimental of="fleet" tag /> |
-| **Repos** | Per-repo notes, base branch, plan on PR, witnessed checks, posting rules, effort, and guides |
+| **Workers** | This hub's workers, **Invite a Mac**, live `config.v1` editor (slots, disk floor, Rex backend, power, checkouts, allowed folders, extra PATH, `report_unmanaged`, provenance & sync badges), probed agents/hooks/tools telemetry, and drain, grant or revoke <Experimental of="fleet" tag />. See [Add a Mac as a worker](/fleet/workers/) |
+| **Providers** | Enrolled sandbox providers, invite a provider, pools, grant editor, drain/undrain, and revoke <Experimental of="fleet" tag /> |
+| **Pools** | Named groups of workers (host pools and read-only provider pools), for placing runs <Experimental of="fleet" tag /> |
+| **Repos** | Per-repo notes, optional checkout path (falls back to bare mirrors on a headless control plane), base branch, plan on PR, witnessed checks, posting rules, effort, and guides |
 | **Guides & Briefs** | Edit guides and briefs with **Compare with Built-in**, history, and **Reset** |
 | **Memory** | Session mode, auto hand-outs, budgets, embedding model, and Anthropic API key |
 | **Notifications** | Hub notifications switch, macOS notification permission, **Send a Test**, and sound packs |
-| **Setup & Hub** | Hub address and status (**Start the Hub**, **Show the Log**, **Verify Every Record**), Linear key, agent hooks, Wheelhouse skill, Tailnet publish/unpublish, Lua viewer (**Open in your editor**), and Lua migration |
+| **Setup & Hub** | Hub switcher (local hub or **Remote control-plane mode**), **Enroll / Leave** worker card, hub status (**Start the Hub**, **Show the Log**, **Verify Every Record**), Linear key, agent hooks (Claude Code, Codex, Antigravity, Pi), Wheelhouse skill, Tailnet publish/unpublish, Lua viewer (**Open in your editor**), and Lua migration |
 
 <Shot name="mac-settings-setup" alt="Wheelhouse.app Settings, Setup and Hub: hub address and status, Linear integration and API key lock, agent hooks, Wheelhouse skill, Tailnet access, and live agent panes" />
 

@@ -17,11 +17,13 @@ happens to a docket is an entry on its [record](/concepts/record/).
 ## How a docket opens
 
 - **You start an agent.** Type `claude`, `codex`, `agy` or `pi` in a Rex pane (or
-  a Herdr terminal), and a docket appears. Claude Code's and Antigravity's hooks
-  and Pi's extension name it from your first prompt and add your prompts and
-  their turns; a Codex is followed by its pane only, so its docket keeps the
-  pane's title (unless `wh start --codex` started it, with its prompt). `/clear`
-  in Claude Code (or `/new` in Pi) starts a new docket for the same pane.
+  a Herdr terminal), and a docket appears. Claude Code's, Codex's and
+  Antigravity's hooks and Pi's extension name it from your first prompt and add
+  your prompts, turns and subagents. `/clear` in Claude Code (or `/new` in Pi)
+  starts a new docket for the same pane. On an enrolled Fleet v2 worker
+  (including a thin `wh worker serve` laptop), hand-opened Rex panes report over
+  `unmanaged.v1` and open a Studio docket automatically, or attach to an
+  existing docket with `wh join`.
 - **Wheelhouse starts one.** `wh start "Fix the flaky retry test"` opens a pane
   with Claude Code (or `--codex`, `--agy`, `--pi`) in a folder (`-C DIR`), on a
   new docket, with your prompt.
@@ -41,12 +43,13 @@ customize button.
 | --- | --- |
 | **Title and status** | Status is To do, In progress, Done, or Dropped. An agent's docket starts In progress. |
 | **Intent** | The docket's living spec: what must be true when it's done, acceptance boxes, and what's out of scope. Agents read it in their brief and keep it current. |
-| **Activity** | Every entry, in order: your prompts, each turn's last message, notes, questions and answers, approvals, checks, and files. Each says how it's known. The [composer](#the-composer) sits with it. On a phone, the newest come first, [by day](/apps/web-phone/#a-long-docket). |
+| **Activity** | Every entry, in order: your prompts, each turn's last message, persisted subagent activity, notes, questions and answers, approvals, checks, and files. Each says how it's known. The [composer](#the-composer) sits with it. On a phone, the newest come first, [by day](/apps/web-phone/#a-long-docket). |
 | **Calls** <Experimental of="calls" tag /> | Transcripts added to the docket and the Listener's proposals. |
 | **Decisions** | What's been decided on it, yours and the agents' answered questions. The newest for a subject stands, and every agent's brief carries it. |
 | **Verify** | Its checks, their results at each commit, and whether its record is intact. |
 | **Artifacts** | What the work made and you'll want later: a plan, a report, a screenshot, a link to a Claude artifact. Each is pinned by its hash. |
-| **Inspector** | Properties beside the docket (`I` toggles it): status, repo, Links (Linear issue or GitHub PR), Changes, Agents in Rex or Herdr, Memory handed to agents, and the Record check. |
+| **Subagents, Runs, Effects** | Shown on dockets that have them: live and persisted subagents across all four harnesses (and remote workers via `subagents.v1`), Fleet v2 runs and attempts, and outward GitHub effects with payload previews. |
+| **Inspector** | Properties beside the docket (`I` toggles it): status, repo, Links (Linear issue or GitHub PR), Changes, Agents (local and remote workers), Memory handed to agents, and the Record check. |
 
 ## The intent
 
@@ -104,9 +107,11 @@ the repo's notes, so every later brief there carries it.
 
 ## Changes
 
-A docket with code on this Mac shows what it changed: **+N −M** on its page,
-and the whole diff in **Changes** (`D` on the docket in either app, or ⇧⌘D in
-Wheelhouse.app). Compare from the base, or any point on its record such as a
+A docket with code on this Mac or on an enrolled Fleet v2 worker shows what it
+changed: **+N −M** on its page, and the whole diff in **Changes** (`D` on the
+docket in either app, or ⇧⌘D in Wheelhouse.app). For a remote worker run, the
+Studio fetches the live diff over `interactive.v1` (`GitDiff`) and labels it
+`on <worker>`. Compare from the base, or any point on its record such as a
 round's head or a checked commit, to HEAD, a later point, or what isn't
 committed yet. It's split or unified, highlighted, with the files listed beside
 it.
@@ -178,9 +183,11 @@ The app's lists are views of the same dockets:
 - **Active:** what's in flight, grouped by attention (or by status, session,
   repo, or none). As a list, or as a board you drag cards across.
 - **Views:** five starter saved views (**Waiting on me**, **Building**,
-  **Reviewing**, **Stalled**, **By repo**), plus any filtered view you save.
+  **Reviewing**, **Stalled**, **By repo**), plus any filtered view you save
+  (including filtering by **Worker**).
 - **All** and **Done:** everything, and what's closed.
-- **Agents:** every pane, in each runtime, under its session or docket.
+- **Agents:** every pane on this Mac and on enrolled Fleet v2 workers, in each
+  runtime, under its session, worker, or docket.
 
 From a terminal, `wh` shows what needs you and what's in flight,
 `wh ls --all` lists every docket, and `wh show D-12` prints one docket's record.

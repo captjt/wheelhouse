@@ -15,6 +15,8 @@ running a second hub, tests, and odd setups.
 
 - ~/.config/wheelhouse/ your config
   - settings.json all everyday settings, display profiles, saved views, and prices
+  - worker.json optional worker-local config and guardrails (`locked_keys`, `slots_ceiling`, `allowed_folders`, checkouts)
+  - owner.token optional `whown1_` bearer token saved by `wh auth token create --save` (0600)
   - review.lua optional Lua functions and outward Review settings (agents, PATH, caches)
   - build.lua optional Lua functions and outward Build settings (agents, PATH, caches, wall.mcp)
   - guides/ your guides, replacing built-in ones of the same name
@@ -24,6 +26,10 @@ running a second hub, tests, and odd setups.
   - .history/ whatever a save in Settings replaced, stamped with the time
 - ~/.local/state/wheelhouse/ the record, keys, kept files and socket (0700)
   - wh.sock the CLI's and the hooks' socket
+  - worker/
+    - journal.db worker link, run, and config journal
+    - worker.pid PID file for the thin `wh worker serve` daemon
+  - publisher/ bare Git mirrors (`<owner>/<name>.git`) used when a repo has no local `checkout`
   - models/ the embedding model memory is found by meaning with (`wh memory model`)
 - ~/.local/share/wheelhouse/
   - review/ each PR's working state
@@ -37,7 +43,10 @@ running a second hub, tests, and odd setups.
 `wh settings`: repos, notes, checks, agents, model pins, gates, posting rules,
 limits, sources, guides, memory, notifications, prices, display profiles
 (`ui.desktop`, `ui.phone`), and saved views (`ui.views`). Values in
-`settings.json` override `review.lua` and `build.lua`.
+`settings.json` override `review.lua` and `build.lua`. On a Fleet v2 control
+plane, a repo's local `checkout` is optional: when omitted, Review, Build,
+bundles, checkpoints, and outward pushes fall back to bare Git mirrors under
+`~/.local/state/wheelhouse/publisher/<owner>/<name>.git`.
 
 `review.lua` and `build.lua` are optional Lua files that return a table, read
 with LuaJIT (`brew install luajit`). Keep them for what Settings won't edit:
@@ -88,6 +97,11 @@ a Linear key from the Keychain.)
 | `WH_REVIEW_CONFIG` | `$WH_CONFIG/review.lua` | Review's config |
 | `WH_BUILD_CONFIG` | `$WH_CONFIG/build.lua` | Build's config |
 | `WH_SETTINGS` | `$WH_CONFIG/settings.json` | What Settings changed, laid over the Lua |
+| `WH_WORKER_CONFIG` | `$WH_CONFIG/worker.json` | Worker-local config and guardrails (`locked_keys`, `slots_ceiling`, `allowed_folders`, local checkouts) |
+| `WH_CONTROL` | unset | Studio control-plane URL targeted by the remote-first `wh` CLI (overrides `execution.control` unless `--local` or `WH_LOCAL` is set) |
+| `WH_LOCAL` | unset | Set to `1` or `true` to force the `wh` CLI to talk to the local Unix socket instead of a remote control plane (same as `--local`) |
+| `WH_OWNER_TOKEN` | unset | `whown1_` owner bearer token sent by `wh` for remote CLI and API calls |
+| `WH_OWNER_TOKEN_FILE` | `$WH_CONFIG/owner.token` | File containing a `whown1_` owner bearer token (written with mode `0600` by `wh auth token create --save`) |
 | `WH_REVIEW_DATA` | `~/.local/share/wheelhouse/review` | Review's working state, per PR |
 | `WH_BUILD_DATA` | `~/.local/share/wheelhouse/build` | Build's working state, per docket |
 | `WH_REVIEW_CACHE` | `~/.cache/wheelhouse` | Shared caches the agents write to (Cargo's, so far) |
@@ -98,6 +112,8 @@ a Linear key from the Keychain.)
 | --- | --- | --- |
 | `WH_HTTP` | `127.0.0.1:7500` | The app. `off` for none |
 | `WH_TAILNET` | `127.0.0.1:7501` | The listener `wh web --publish` serves on your tailnet. `off` for none |
+| `WH_ALLOWED_HOSTS` | unset | Comma-separated extra hostnames or `*.domain` patterns accepted by the Host guard alongside loopback and `*.ts.net` (overrides `hub.allowed_hosts`) |
+| `WH_REQUIRE_OWNER_TOKEN` | `false` | When `true`, all tailnet `/api/*` and non-GET/HEAD requests require a valid `whown1_` bearer token (overrides `hub.require_owner_token`) |
 | `WH_WORKSPACE_HTTP` | `127.0.0.1:7700` | A workspace hub's listener (`wh serve --workspace`). See [Start a workspace](/teams/start/) |
 
 ### What it runs
@@ -109,6 +125,9 @@ a Linear key from the Keychain.)
 | `WH_HC` | `hc` on PATH, or `~/.local/bin/hc` | Herdr's CLI |
 | `WH_HERDR_APP` | `herdr-app` on PATH, or `~/.local/bin/herdr-app` | Herdr's app |
 | `WH_GH` | `gh` on PATH | The GitHub CLI |
+| `WH_GIT_HOST` | `github.com` | Git hostname used by the outward publisher for push remotes and GitHub Enterprise Server |
+| `WH_PUBLISHER_GIT` | standard system paths | Explicit absolute path to `git` for the outward publisher |
+| `WH_PUBLISHER_GH` | standard system paths | Explicit absolute path to `gh` for the outward publisher |
 | `WH_LUAJIT` | `luajit` on PATH | LuaJIT, to read the configs. `wh serve` only |
 | `WH_TAILSCALE` | `tailscale` on PATH | Tailscale's CLI |
 | `WH_REVIEW_SESSION` | `wheelhouse-reviews` | The session Review's panes open in |
@@ -135,7 +154,7 @@ any session's.
 
 | Variable | Default | What it is |
 | --- | --- | --- |
-| `WH_MEMORY_MODE` | `recall` | What a Claude Code session gets when it starts: `recall`, a line on how many memories the repo has and how to look; `index`, a line on each memory; `digest`, the memories that fit the docket best, whole; `off`, no memory at all. A value it doesn't know is `off` |
+| `WH_MEMORY_MODE` | `recall` | What a Claude Code or Codex session gets when it starts: `recall`, a line on how many memories the repo has and how to look; `index`, a line on each memory; `digest`, the memories that fit the docket best, whole; `off`, no memory at all. A value it doesn't know is `off` |
 | `WH_MEMORY_AUTO` | on | Each prompt also gets the few memories closest to it. `0` or `off`: none, though agents can still `wh recall` |
 | `WH_MEMORY_AUTO_BUDGET` | `2000` | The most characters a prompt's memories take |
 | `WH_MEMORY_INDEX_BUDGET` | `6000` | The most characters `index` takes |
@@ -180,8 +199,9 @@ Wheelhouse.app at it in Settings → Setup & Hub.
 <Aside type="caution">
 A second hub (any hub with a non-default `WH_STATE`) refuses outward Setup
 actions against your real machine: it will not change your Tailscale serve
-config, your real `~/.claude` hooks or skill, or your real Keychain unless
-pointed at stand-ins (`WH_TAILSCALE`, a non-real `HOME` or `CLAUDE_CONFIG_DIR`,
-`WH_TEST_KEYCHAIN_DIR`). It still follows the same Rex and Herdr unless you
-point `WH_REX` and `WH_HC` at stand-ins too.
+config, your real `~/.claude` or `~/.codex` hooks or skill, or your real
+Keychain unless pointed at stand-ins (`WH_TAILSCALE`, a non-real `HOME`,
+`CLAUDE_CONFIG_DIR`, or `CODEX_HOME`, `WH_TEST_KEYCHAIN_DIR`). It still
+follows the same Rex and Herdr unless you point `WH_REX` and `WH_HC` at
+stand-ins too.
 </Aside>

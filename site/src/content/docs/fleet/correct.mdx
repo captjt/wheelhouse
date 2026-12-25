@@ -45,7 +45,27 @@ fleet command in [the wh CLI](/reference/cli/#fleet).
 - **No GitHub credentials leave the Studio.** Only the Studio's publisher
   writes to GitHub, with its own login. A worker's agents have the tokens
   taken out of their environment.
-- **An agent can't act as you.** Inviting, enrolling, revoking, pools,
+- **Owner bearer tokens and strict remote auth.** `whown1_` owner tokens
+  (`wh auth token create`) are 256-bit random tokens stored only as SHA-256
+  hashes and checked in constant time. With `hub.require_owner_token` on,
+  every tailnet `/api/*` call requires a bearer token (ignoring spoofable
+  browser headers); non-loopback `hub.allowed_hosts` requests require a
+  bearer token on all `/api/*` reads and writes.
+- **Worker-local guardrails (`worker.json`).** Each Mac can lock keys
+  (`locked_keys`), cap concurrency (`slots_ceiling`), and confine Folder
+  runs to explicit roots (`allowed_folders`) that the control plane cannot
+  override.
+- **Transient interactive RPCs (`interactive.v1`).** Live screen captures,
+  Claude Code picker reads/picks, pane focus, owner folder browse, and live
+  git diffs run off-lock with strict ownership checks and bounded payload
+  sizes, leaving no extra outbox rows behind.
+- **Owner-gated adoption (`unmanaged.v1`) and centralized memory.**
+  Adopting a hand-opened laptop Rex pane (`POST
+  /api/v1/workers/{worker}/adopt`) is owner-gated, and remote Claude Code
+  and Codex memory hand-outs run synchronously on the Studio
+  (`/agent/v1/memory/context`) under the run's scoped token.
+- **An agent can't act as you.** Inviting, enrolling, revoking, live worker
+  config, remote browse, pane adoption, pools, providers, owner tokens,
   effects and lineages are yours: an agent asking for them is refused, on
   every Mac.
 
@@ -192,18 +212,17 @@ first (`wh pen ask`, `wh pen give`), or revoke a Mac that's gone.
 ### Workers
 
 - **One control plane, and no stand-in.** While the Studio is off, an
-  enrolled laptop starts nothing new: a new docket or a start is refused, and
-  its own dockets keep working. Nothing moves the control plane to another
-  Mac.
-- **The start sheet offers workers only for a Git repo.** A folder run from
-  the web app or your phone runs on the Studio ("This Mac"). From a shell,
-  `wh run start --on mbp -C DIR` puts a folder run on another Mac.
-- **`--on` from the laptop** names only the laptop's own workers. Use
-  `--auto`, or start the run on the Studio.
-- **A question Claude Code asks in its pane**, on a worker, is answered in
-  that pane. Its permission prompts are answered from anywhere.
-- **Wheelhouse.app** starts agents on its own Mac or a Rex host, as before.
-  It shows runs, workers, pools and effects.
+  enrolled laptop starts nothing new: remote-first CLI calls fail to
+  connect, and a full-hub laptop's own `D-` dockets keep working. Nothing
+  moves the control plane to another Mac.
+- **CLI `--head` vs app branch picker.** Web, Wheelhouse.app, phone, and
+  `POST /api/v1/runs` resolve branch names or the default branch
+  server-side; `wh run start --repo OWNER/NAME` on the CLI still requires
+  `--head <40-char SHA>`.
+- **Codex and Pi prompts stay in-pane.** Claude Code permission prompts,
+  trust dialogs, and question pickers, plus Antigravity permission prompts,
+  work remotely in both apps; Codex and Pi interactive prompts stay in
+  their pane.
 - **Rex only.** Herdr agents don't run on workers.
 
 ### Paired hubs (legacy)

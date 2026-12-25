@@ -8,8 +8,8 @@ import Shot from "../../../components/Shot.astro";
 import Experimental from "../../../components/Experimental.astro";
 
 Your agents run in terminals, and a **runtime** is the terminal multiplexer that
-holds them. Wheelhouse is built around [Rex](https://www.superlogical.com/rex):
-it's the runtime we recommend, and the one these docs show. Wheelhouse also
+holds them. Wheelhouse is built around [Rex](https://www.superlogical.com/rex),
+the recommended runtime and the one these docs show. Wheelhouse also
 follows [Herdr](https://herdr.dev) ([herdr-core](https://herdr.dev/core/), with
 the Herdr app and its [phone app](https://herdr.dev/mobile/)), as a
 [second runtime](#herdr) <Experimental of="herdr" tag />. With both installed, it follows both at
@@ -62,28 +62,33 @@ whatever the setting says now.
 
 ## Agents on other hosts
 
-An agent can run on another machine: a Rex host in `rex hosts`, or a Herdr
-machine you added with `hc machine add`. **New docket** (Agent) and **Start an
-agent** list them beside This Mac; pick one, then browse its folders or type a
-path there. Wheelhouse doesn't add hosts: set them up in Rex or Herdr, and they
-appear.
+An agent can run on another machine: an enrolled [Fleet v2 worker](/fleet/workers/)
+<Experimental of="fleet" tag />, a Rex host in `rex hosts`, or a Herdr machine
+you added with `hc machine add`. **New docket** (Agent) and **Start an agent**
+list them beside This Mac; pick one, then browse its folders (including remote
+folder browsing on enrolled workers) or pick a Git repo and branch (resolved
+server-side without typing a 40-char SHA). Wheelhouse doesn't add raw Rex or
+Herdr hosts: set them up in Rex or Herdr, and they appear.
 
+- **An enrolled Fleet v2 worker:** runs either a full hub or the thin worker
+  daemon (`wh worker serve`, with no local `wheelhouse.db` or `:7500` web UI).
+  It starts and watches agents in its own Rex, reports hand-opened Rex panes
+  over `unmanaged.v1` (with `wh join` adopting a pane onto an existing Studio
+  docket), syncs subagents (`subagents.v1`) and usage (`telemetry.v1`), and
+  proxies remote-first `wh` CLI calls to the Studio. A worker's Rex is its own:
+  the Studio doesn't follow it as a raw Rex host. A fleet runs agents in Rex
+  only.
 - **A Rex host:** the agent opens on that host's Rex server, and the hub follows
   that server beside your own. Messages, keys and approvals go to the agent's
   own server.
 - **A Herdr machine:** the agent opens with `hc run --on`, and herdr-core
   streams its terminal with the rest.
 
-An agent on another machine starts through that machine's login shell, so it
-gets that machine's PATH. Its docket follows its status, and you approve,
-message and read it from Wheelhouse; for the agent to run `wh brief` itself,
-`wh` and its hooks have to be on that machine too.
-
-A Rex host is a terminal server the hub follows. A Mac that runs its own
-Wheelhouse can be more: enrolled as a [worker](/fleet/workers/)
-<Experimental of="fleet" tag />, it starts and watches the agents itself, in
-its own Rex, and the Studio places runs on it. A worker's Rex is its own:
-the Studio doesn't follow it as a Rex host. A fleet runs agents in Rex only.
+An agent on a raw Rex host or Herdr machine starts through that machine's login
+shell, so it gets that machine's PATH. Its docket follows its status, and you
+approve, message and read it from Wheelhouse; for the agent to run `wh brief`
+itself, `wh` and its hooks (`wh hooks install`, covering Claude Code, Codex,
+Antigravity and Pi) have to be on that machine too.
 
 ## How Wheelhouse drives Rex
 
@@ -96,8 +101,11 @@ command. `execution.rex`, in Settings → **Agents**, picks:
 | `cli` | Always the `rex` command |
 | `api` | Always the API, with no fallback |
 
-It takes effect when the hub starts again. `wh worker status` says which is
-in use, and why; `wh workers ls` shows it for each worker.
+Changes hot-reload live without restarting the hub. On an enrolled worker,
+`execution.rex` and other worker settings can also be changed centrally from
+the Studio over `config.v1` (`wh workers config` or Settings → **Workers**) or
+pinned locally in `~/.config/wheelhouse/worker.json`. `wh worker status` says
+which backend is in use, and why; `wh workers ls` shows it for each worker.
 
 ## Addresses
 
@@ -122,7 +130,7 @@ names each match.
 ## Herdr
 
 <Experimental of="herdr">
-  <p>Rex is the runtime we recommend. Herdr support is newer, and has had less use than Rex.</p>
+  <p>Rex is the recommended runtime. Herdr support is newer, and has had less use than Rex.</p>
 </Experimental>
 
 An agent you start yourself in a Herdr terminal gets a docket once it reports
