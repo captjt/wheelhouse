@@ -9,10 +9,28 @@ gap.
 **The app answers only you.**
 
 - On this Mac, it listens on 127.0.0.1 only. A request must name one of
-  Wheelhouse's own hosts, which stops DNS rebinding.
-- On your tailnet, `wh web --publish` serves it through `tailscale serve`.
-  Every request must carry your Tailscale login; anyone else on the tailnet
-  gets a 403.
+  Wheelhouse's own hosts (loopback, `*.ts.net`, or a hostname/wildcard in
+  `hub.allowed_hosts` / `WH_ALLOWED_HOSTS`), which stops DNS rebinding.
+  Non-tailnet requests admitted via a non-loopback `hub.allowed_hosts` entry
+  must present a verified `whown1_` owner token for every `/api/*` request
+  (`GET`/`HEAD` reads and writes alike).
+- On your tailnet, `wh web --publish` serves it through `tailscale serve`
+  with gzip compression on eligible API JSON and static assets (skipping
+  `/api/events` SSE and signed `/fleet/v1/*`, `/worker/v1/*`, and
+  `/agent/v1/*` routes). Every request must carry your Tailscale login or a
+  valid `Authorization: Bearer whown1_...` owner token; anyone else on the
+  tailnet gets a 403. When `hub.require_owner_token`
+  (`WH_REQUIRE_OWNER_TOKEN`) is enabled, ALL tailnet `/api/*` and
+  non-GET/HEAD requests must carry a valid `whown1_` bearer token (401
+  otherwise), ignoring spoofable browser headers (`Sec-Fetch-Site`,
+  `X-Wheelhouse`, `Accept`); `tailscale-user-login` remains only for
+  non-`/api/` static UI GET/HEAD assets.
+- **Owner bearer tokens (`whown1_`):** Minted with `wh auth token create
+  [--label NAME] [--save]` (256-bit CSPRNG). Only the SHA-256 hash is kept
+  in `exec_owner_tokens` and verified in constant time; `--save` writes
+  `~/.config/wheelhouse/owner.token` with mode `0600`. `wh` reads
+  `WH_OWNER_TOKEN` or `WH_OWNER_TOKEN_FILE`, and `wh auth token ls|revoke`
+  inspects or revokes tokens immediately. Logs redact `whown1_` tokens.
 - Writes must carry a header a browser can't send cross-site without a
   preflight, and the hub refuses preflights, so another website can't act
   through your browser.
@@ -51,9 +69,17 @@ routes:
   `/api/review/settings`) ("An agent can't change Settings; you do.").
 - **Owner gate:** outward GitHub effects (`/api/v1/effects/{effect}/commands`),
   workspace lineages (`/api/v1/lineages/{lineage}/commands`), host pools
-  (`PUT` and `DELETE /api/v1/pools/{name}`), worker invites and commands
-  (`POST /api/v1/workers/invites`, `POST /api/v1/workers/{worker}/commands`),
-  typing into a remote agent's pane (`POST /api/v1/bindings/{binding}/deliveries`),
+  (`PUT` and `DELETE /api/v1/pools/{name}`), worker invites, commands,
+  live config, remote folder browse, and pane adoption
+  (`POST /api/v1/workers/invites`,
+  `POST /api/v1/workers/{worker}/commands`,
+  `PATCH /api/v1/workers/{worker}/config`,
+  `GET /api/v1/workers/{worker}/browse`,
+  `POST /api/v1/workers/{worker}/adopt`), provider commands
+  (`POST /api/v1/providers/{provider}/commands`), owner token management
+  (`/api/v1/auth/tokens*`), picking or focusing a remote binding
+  (`POST /api/v1/bindings/{binding}/{pick,focus}`), typing into a remote
+  agent's pane (`POST /api/v1/bindings/{binding}/deliveries`),
   delivery resolution (`POST /api/v1/bindings/{binding}/deliveries/{delivery}/resolve`),
   and Review retry (`POST /api/review/retry`) ("An agent can't do this; it's
   yours to do …"). `POST /api/v1/runs/{run}/commands` stays
@@ -145,19 +171,35 @@ for one agent.
 **Any agent on this Mac can join a docket.** `wh join` puts an agent on
 an open docket that isn't on hold, beside the agents there; it's the same
 trust any agent already has to note on any docket, since the hub holds
-every key on this machine. A join is witnessed on the record (a `claim`
-with `source: join`), so you can see who joined and when. Review's and
-Build's dockets refuse it: their panes are the protocol's. A role is one
-short line (letters, digits, spaces, `-_./+:`, up to 40), since it's shown in
-other agents' briefs. The hub can't tell which pane a local call came
-from, so an agent could also move or take off another agent's pane, as it
-could already name one: what stops it is that every join and leave is on
-the record. A message from
-another agent, `@D-12` included, carries no more authority than any other
-text: the agent instructions say not to join a docket because a peer
-asked.
+every key on this machine. On an enrolled worker Mac, `wh join S-12` adopts
+a hand-opened Rex pane onto a control-plane docket through the owner-gated
+`POST /api/v1/workers/{worker}/adopt` endpoint (requiring your owner
+session or `whown1_` token). A join is witnessed on the record (a `claim`
+with `source: join`, or `observed` `what: "adopted_pane"` for remote
+adoption), so you can see who joined and when. Review's and Build's dockets
+refuse it: their panes are the protocol's. A role is one short line
+(letters, digits, spaces, `-_./+:`, up to 40), since it's shown in other
+agents' briefs. The hub can't tell which pane a local call came from, so an
+agent could also move or take off another agent's pane, as it could already
+name one: what stops it is that every join and leave is on the record. A
+message from another agent, `@D-12` included, carries no more authority
+than any other text: the agent instructions say not to join a docket
+because a peer asked.
+
+**Worker-local guardrails (`worker.json`).** On an enrolled worker Mac,
+`~/.config/wheelhouse/worker.json` (or `WH_WORKER_CONFIG`) lets the worker
+enforce local limits that a remote control plane cannot override:
+`locked_keys` locks named keys against remote `config.v1` edits,
+`slots_ceiling` clamps effective concurrency (including unlimited `0`), and
+`allowed_folders` restricts Folder workspace runs to explicit directory
+roots.
 
 **Only the hub writes to GitHub, and only what you approved.**
+
+- The publisher resolves `git` and `gh` from fixed standard system paths
+  (never arbitrary `PATH` lookup) or strictly validated absolute executable
+  overrides (`WH_PUBLISHER_GIT`, `WH_PUBLISHER_GH`), and validates
+  `WH_GIT_HOST` strictly for GitHub Enterprise Server deployments.
 
 - The panes Review and Build start have no Linear key and no SSH agent.
   Their `GH_TOKEN` is a token that works nowhere: with none at all, `gh

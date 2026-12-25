@@ -44,11 +44,20 @@ memory's text changes.
 
 ## Across Macs
 
-In a fleet ([fleet.md](fleet.md)) each Mac writes only its own memory
-dockets: `D-` on one, `S-` on another, one per repo per Mac. What's written
-on a Mac (a memory, a newer version, a forget, an accept) goes on that
-Mac's memory docket, even when the memory it names came from another
-Mac's: a forget there is an entry here naming it.
+In a Fleet v2 control-plane setup ([fleet.md](fleet.md)), the Studio holds
+the single central memory store for every repo. Remote worker agents use
+their scoped run token (`whrun1_`) through the worker socket to call
+`wh recall`, `wh remember`, and `wh forget` (`/agent/v1/recall`,
+`/agent/v1/memory`, `/agent/v1/memory/forget`), and Claude Code and Codex
+hooks fetch centralized memory synchronously on `SessionStart` and
+`UserPromptSubmit` via `POST /agent/v1/memory/context`. Entries written by
+remote worker agents carry `reported_by {worker, label}` attribution.
+
+In a legacy paired-hub fleet ([fleet.md](fleet.md)) each Mac writes only
+its own memory dockets: `D-` on one, `S-` on another, one per repo per Mac.
+What's written on a Mac (a memory, a newer version, a forget, an accept)
+goes on that Mac's memory docket, even when the memory it names came from
+another Mac's: a forget there is an entry here naming it.
 
 Each Mac's memory is one fold over every memory entry it holds, from every
 Mac, by repo. The same entries make the same table in any order they
@@ -128,9 +137,10 @@ owner/name`. Ids can be shortened to their first 12 hex digits.
 
 ## How agents get it
 
-Through Claude Code's hooks (`wh hooks install`), for a session in a Rex
-pane or a Herdr terminal. Other agents (Codex, Antigravity, Pi) aren't
-handed memory; they can `wh recall` and `wh remember` like any agent.
+Through Claude Code's and Codex's hooks (`wh hooks install`), for a session
+in a Rex pane, a Herdr terminal, or a remote Fleet v2 worker (via
+`/agent/v1/memory/context`). Other agents (Antigravity, Pi) aren't handed
+memory automatically; they can `wh recall` and `wh remember` like any agent.
 
 - **At session start**, by `WH_MEMORY_MODE`:
   - `recall` (the default): one line, how many memories the repo has and
@@ -204,7 +214,7 @@ your own shell, an agent's when it runs in an agent's pane.
 ## In the app
 
 A **Memory** place, in the web app, on the phone (under More) and in
-Wheelhouse.app (⌘9), per repo:
+Wheelhouse.app (⌘8), per repo:
 
 - **The list**, newest first, by kind, with filters: all, yours, agents',
   waiting, and new this week. Each row shows how often agents were handed

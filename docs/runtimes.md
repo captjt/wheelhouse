@@ -83,11 +83,23 @@ home folder instead.
 
 ## Agents on other hosts
 
-An agent can run on another machine: a **Herdr machine** (one you added
-with `hc machine add`) or a **Rex host** (one in `rex hosts`). New
-docket's Agent mode and Start an agent list them beside This Mac, and
-let you browse that host's folders or type a path there. Wheelhouse
-doesn't add hosts; set them up in Rex or Herdr, and they appear.
+There are two ways to run agents on another machine:
+
+- **Enrolled Fleet v2 workers (recommended for Rex):** Run a thin worker
+  daemon (`wh worker serve`) or full hub on the remote Mac and enroll it
+  with `wh worker enroll` ([fleet.md](fleet.md)). The worker drives its
+  own local Rex (switching between Rex API and `cli` live via `config.v1`
+  without restarting), proxies full `/agent/v1/*` CLI parity (including
+  centralized Claude Code and Codex memory hand-outs), streams live
+  subagents (`subagents.v1`), reports transcript usage (`telemetry.v1`),
+  answers interactive RPCs (`interactive.v1`), and reports hand-opened Rex
+  panes (`unmanaged.v1`, adoptable with `wh join`).
+- **Basic hosts (`--host rex:` / `--host herdr:`):** A **Herdr machine**
+  (added with `hc machine add`) or an unenrolled **Rex host** (in
+  `rex hosts`). New docket's Agent mode and Start an agent list them beside
+  This Mac and enrolled Owner workers, and let you browse that host's
+  folders or type a path there. Wheelhouse doesn't add basic hosts; set
+  them up in Rex or Herdr, and they appear.
 
 | | Herdr machine | Rex host |
 | --- | --- | --- |
@@ -187,7 +199,9 @@ is set.
 - herdr-core starts programs in its own environment. Wheelhouse gives
   each agent it starts your shell's PATH, as it does in Rex.
 - An agent too old to report its status never counts as ready: check
-  which Claude Code or Codex is first on that PATH.
+  which Claude Code or Codex is first on that PATH. `wh hooks install`
+  installs hooks for all four agents (Claude Code, Codex, Antigravity, and
+  Pi).
 - Approvals work as in Rex: the hub reads the prompt from herdr-core
   again (`hc get`) and sends a key only if it's the one you saw.
 - `wh doctor` checks each runtime that's installed; the one new agents

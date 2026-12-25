@@ -10,9 +10,13 @@ With the hub running (`wh up`; [README.md](../README.md) has the steps):
 
 1. Install LuaJIT (`brew install luajit`). The config is a Lua file.
 2. Sign in to GitHub with `gh auth login`. Reviews post from your account.
-3. Copy [examples/review.lua](../examples/review.lua) to
-   `~/.config/wheelhouse/review.lua`, and list your repos with the path to
-   your clone of each.
+3. Add your repos in **Settings → Repos** (or copy
+   [examples/review.lua](../examples/review.lua) to
+   `~/.config/wheelhouse/review.lua`). On a Fleet v2 control plane,
+   `checkout` is optional: when omitted, Review falls back to the
+   publisher's bare mirror under `<WH_STATE>/publisher/<owner>/<name>.git`.
+   For custom Git hosts or non-standard paths, set `WH_GIT_HOST`,
+   `WH_PUBLISHER_GIT`, or `WH_PUBLISHER_GH`.
 4. Turn Review on. It starts paused, so nothing runs until you resume it:
 
    ```sh
@@ -51,7 +55,12 @@ A PR is `OWNER/NAME N` or `OWNER/NAME#N`, such as `acme/api 341`.
    panes. Each writes `review.json` and `report.md`, then `READY_TO_POST`.
 3. **Checker.** A fresh agent in the primary's worktree merges the drafts,
    checks every finding, sets `found_by`, and has a subagent rate the merge
-   risk. It previews with `wh review preview OWNER/NAME N`.
+   risk. Subagents spawned by Claude Code, Codex, Antigravity, or Pi
+   reviewers and checkers are tracked live (including across remote workers
+   via `subagents.v1`) and persisted as `subagents` entries on the docket
+   record. On remote Fleet v2 runs, custom guide files are uploaded as
+   content blobs and Codex MCP servers are walled on the worker's own
+   machine. The checker previews with `wh review preview OWNER/NAME N`.
 4. **Post.** With `post = "ask"`, the round waits for you: **Post**,
    **Preview** or **Dismiss** in the app (Reviews, the Inbox, or the
    docket), or `wh review post|dismiss`. With `auto`, the checker posts.
@@ -138,7 +147,7 @@ points the hub at another file.
 
 | Key | What | Default |
 | --- | --- | --- |
-| `repos["owner/name"]` | `checkout` (required), `notes` for the briefs, `guides`, `effort`, `post` | |
+| `repos["owner/name"]` | `checkout` (optional on a Fleet v2 control plane, which falls back to `<WH_STATE>/publisher/<owner>/<name>.git`), `notes` for the briefs, `guides`, `effort`, `post` | |
 | `reviewers` | one to four: `"claude"`, `"codex"`, `"agy"`, `"pi"`, or `{ name, agent, extra_args, guides, effort }` | `{ "codex" }` |
 | `checker` | `"claude"`, `"codex"`, `"agy"`, `"pi"`, or `{ agent, extra_args, effort }` | `"claude"` |
 | `post` | `"ask"` (you post), `"auto"` (the checker posts), a rule `{ auto = { … } }`, or a function ([Who posts](#who-posts)) | `"ask"` |

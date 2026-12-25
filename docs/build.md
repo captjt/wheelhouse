@@ -17,15 +17,15 @@ everything on the docket's record.
 
 With the hub running (`wh up`; [README.md](../README.md) has the steps):
 
-1. Have a review config, or a build config, that lists your repos. Both
-   are Lua, read with LuaJIT (`brew install luajit`). Build uses the
-   repos in `~/.config/wheelhouse/review.lua`
-   ([examples/review.lua](../examples/review.lua)). To change something for
-   Build, or to build in a repo you don't review, copy
-   [examples/build.lua](../examples/build.lua) to
-   `~/.config/wheelhouse/build.lua` and edit it.
+1. List your repos in Settings → Repos (or in
+   `~/.config/wheelhouse/review.lua` / `~/.config/wheelhouse/build.lua`,
+   read with LuaJIT (`brew install luajit`)). On a Fleet v2 control plane,
+   `checkout` is optional: when omitted, Build, bundles, checkpoints,
+   lineages, and checks fall back to the publisher's bare mirror under
+   `<WH_STATE>/publisher/<owner>/<name>.git`.
 2. Sign in to GitHub with `gh auth login`. The hub opens PRs with your
-   `gh` login.
+   `gh` login (or `WH_PUBLISHER_GIT` / `WH_PUBLISHER_GH` overrides, and
+   `WH_GIT_HOST` for GitHub Enterprise Server).
 3. For Linear issues, run `wh setup-linear` once to store a Linear API key.
 
 Build is on from the start (`wh build pause` stops new Builds). `wh build`
@@ -91,9 +91,11 @@ Builders and checkers can't reach outward. In their panes:
 - Claude Code is denied `git push`, `gh`, and `wh send|share|reply`, and runs
   with no MCP servers (`--strict-mcp-config`), so a tracker or GitHub
   connector can't route around the wall. Antigravity is denied the same,
-  and so is Pi, by Wheelhouse's wall extension (Pi has no permission
-  prompts), with `--no-mcp`, no other extensions, and none of the repo's
-  own `.pi/`.
+  Codex disables each configured MCP server on the worker's own machine
+  before launch, and Pi is walled by Wheelhouse's wall extension (Pi has
+  no permission prompts), with `--no-mcp`, no other extensions, and none
+  of the repo's own `.pi/`. Custom guide files are uploaded as content
+  blobs so remote workers never depend on control-plane disk paths.
 
 Only the hub writes outward, with your sign-ins, and only after your
 approval. Opening refuses when:
@@ -133,7 +135,7 @@ the hub at another file. Settings, in the apps, changes what isn't code
 
 | Key | What | Default |
 | --- | --- | --- |
-| `repos["owner/name"]` | `checkout`, `notes`, `base`, `plan` (`"full"`, `"summary"`, `false`), and `checks`: witnessed checks the hub runs itself ([verify.md](verify.md)). A repo in `review.lua` is already listed; `checkout` is required only for one that isn't. | `review.lua`'s repos |
+| `repos["owner/name"]` | `checkout` (optional on a Fleet v2 control plane, which falls back to `<WH_STATE>/publisher/<owner>/<name>.git`), `notes`, `base`, `plan` (`"full"`, `"summary"`, `false`), and `checks`: witnessed checks the hub runs itself ([verify.md](verify.md)). Repos can also be managed in Settings → Repos. | `review.lua`'s repos |
 | `sources.github` | `{ label = "agent" }`: open issues assigned to you, in Build's repos, with the label start a Build | off |
 | `sources.linear` | `{ teams, label, cycle, skip_label }`: Linear issues assigned to you start a Build or are offered one (below) | off |
 | `builder`, `checker` | `"claude"`, `"codex"`, `"agy"`, `"pi"`, or `{ agent, extra_args, effort }` | `"claude"`, `"claude"` |

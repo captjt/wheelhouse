@@ -44,7 +44,13 @@ Each check becomes a `check` entry, written by the hub, so it's
 
 Run them by hand with `wh check D-12` (`--wait` prints the results and
 exits non-zero when a required one fails), or **Run checks** on the
-docket.
+docket. On a remote Fleet v2 Build lineage, `wh check` and
+`POST /api/dockets/{id}/check` resolve the remote worktree's live HEAD via
+`interactive.v1` and dispatch `Command::RunChecks` (`checks.v1`) to the
+worker. Worker-reported results appear on the docket's **Verify** section
+as `observed` (`what: "check-report"`) entries marked **said**, alongside
+any **witnessed** `check` entries run by the Studio; a reported check never
+overwrites or satisfies a witnessed check gate.
 
 ### With teeth
 
@@ -101,8 +107,8 @@ Inbox):
 | Build, Review | A protocol stopped and needs you: an error, a stall, a refusal |
 | Failing | A required check fails on an open docket |
 | Held | On hold, with the reason |
-| Long | An agent has worked over an hour without finishing a turn |
-| Quiet | Nothing for a week, and no agent on it |
+| Long | An agent (local or on a remote Fleet v2 worker, naming the worker) has worked over an hour without finishing a turn |
+| Quiet | Nothing for a week, and no local or remote agent active on it |
 | Your word | Closed on your word, in the last week |
 
 ## In the API
