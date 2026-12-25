@@ -1278,6 +1278,7 @@ async fn premerge_agent_proxy_hook_ignores_spoofed_payload_cwd() {
     let sleep_bin = bin.join("sleep");
     std::os::unix::fs::symlink("/bin/sleep", &sleep_bin).unwrap();
     let hook_out = dir.0.join("hook_resp.json");
+    let hook_status = dir.0.join("hook_status.txt");
     let agent = bin.join("claude");
     let spoof_payload = json!({
         "event": "SessionStart",
@@ -1290,9 +1291,10 @@ async fn premerge_agent_proxy_hook_ignores_spoofed_payload_cwd() {
     std::fs::write(
         &agent,
         format!(
-            "#!/bin/sh\ncurl -sS --unix-socket \"$WH_SOCKET\" -H 'content-type: application/json' -H \"x-wh-run-token: $WH_RUN_TOKEN\" -d @'{}' http://localhost/agent/v1/hook > '{}' 2>&1\nexec '{}' 600\n",
-            payload_file.display(),
+            "#!/bin/sh\ncurl -sS -o '{}' -w '%{{http_code}}' --unix-socket \"$WH_SOCKET\" -H 'content-type: application/json' -H \"Authorization: Bearer $(cat \"$WH_RUN_TOKEN_FILE\")\" -d @'{}' http://localhost/agent/v1/hook > '{}' 2>&1\nexec '{}' 600\n",
             hook_out.display(),
+            payload_file.display(),
+            hook_status.display(),
             sleep_bin.display()
         ),
     )
@@ -1333,12 +1335,14 @@ async fn premerge_agent_proxy_hook_ignores_spoofed_payload_cwd() {
     // Run in `safe_folder` (NOT a git repo) and wait for agent hook response.
     let _run = a.submit(pin.worker, &safe_folder, "work in safe folder");
     for _ in 0..300 {
-        if hook_out.is_file() && !std::fs::read_to_string(&hook_out).unwrap_or_default().is_empty() {
+        if hook_status.is_file() && !std::fs::read_to_string(&hook_status).unwrap_or_default().is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let resp_text = std::fs::read_to_string(&hook_out).unwrap();
+    let status_text = std::fs::read_to_string(&hook_status).unwrap_or_default();
+    let resp_text = std::fs::read_to_string(&hook_out).unwrap_or_default();
+    assert_eq!(status_text.trim(), "200", "authenticated /agent/v1/hook must return 200 (body={resp_text})");
     assert!(!resp_text.contains("SUPER_SECRET_MEMORY_BODY_MARKER"), "spoofed payload.cwd must never leak memories from another repo: {resp_text}");
     assert!(!resp_text.contains("acme/secret"), "spoofed payload.cwd must not resolve acme/secret: {resp_text}");
 

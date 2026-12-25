@@ -381,10 +381,12 @@ start_js=$(
   await sleep(700);
   [...document.querySelectorAll(".where-ws-seg button")].find(b => b.textContent.trim() === "Git repo")?.click();
   await sleep(400);
-  const setv = (el, v) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, v); el.dispatchEvent(new Event("input", { bubbles: true })); };
-  setv(document.getElementById("where-repo"), "acme/storefront");
-  setv(document.getElementById("where-head"), "$SHA_S");
+  const setv = (el, v) => { if (!el) return; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, v); el.dispatchEvent(new Event("input", { bubbles: true })); };
+  const repoChip = [...document.querySelectorAll(".where-chip")].find(b => b.textContent.trim() === "acme/storefront");
+  if (repoChip) { repoChip.click(); } else { setv(document.getElementById("where-repo"), "acme/storefront"); }
   await sleep(600);
+  if (document.getElementById("where-head")) setv(document.getElementById("where-head"), "$SHA_S");
+  await sleep(300);
   const sheet = document.querySelector(".where-sheet-trigger");
   if (sheet) { sheet.click(); await sleep(500); }
   [...document.querySelectorAll(".where-target-list [role=radio]")].find(b => b.textContent.includes("mbp"))?.click();
