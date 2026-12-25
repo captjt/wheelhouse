@@ -373,6 +373,14 @@ struct ActivityRow: View {
             // Who writes the docket from here on (docs/record.md, `pen`).
             let said = penSaid(data)
             return said.hub ? sys(.hub, [.b("Wheelhouse"), .t(" \(said.text)")]) : sys(you, [.b(youName), .t(" \(said.text)")])
+        case "subagents":
+            let lbl = data["label"].text ?? agent
+            let appRaw = data["app"].str.map { $0 == "claude" ? "claude-code" : $0 }
+            let av: Avatar = appRaw.map { .app($0) } ?? app
+            let worker = data["reported_by"]["label"].text.map { " on \($0)" } ?? ""
+            let count = data["subagents"].array.count
+            let text = e.body ?? "\(count) subagent\(count == 1 ? "" : "s") finished"
+            return sys(av, [.b(lbl), .t("\(worker): \(text)")])
         default:
             return sys(.hub, [.t("\(e.kind)\(e.body.map { ": \($0)" } ?? "")")])
         }

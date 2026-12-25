@@ -2247,8 +2247,11 @@ fn status() -> Result<()> {
         println!("  {:<8} {}", r["title"].as_str().unwrap_or("?"), runtime_line(r));
     }
     println!("  agents   {} · dockets {} open, {} in all", v["agents"], v["dockets"]["open"], v["dockets"]["all"]);
-    let on: Vec<&str> =
-        [("claude-code", "Claude Code"), ("agy", "Antigravity"), ("pi", "Pi")].into_iter().filter(|(app, _)| hooks::installed_for(app)).map(|(_, name)| name).collect();
+    let on: Vec<&str> = [("claude-code", "Claude Code"), ("codex", "Codex"), ("agy", "Antigravity"), ("pi", "Pi")]
+        .into_iter()
+        .filter(|(app, _)| hooks::installed_for(app))
+        .map(|(_, name)| name)
+        .collect();
     println!("  hooks    {}", if on.is_empty() { "off: wh hooks install".to_string() } else { format!("{} on", on.join(", ")) });
     match v["tailnet"]["url"].as_str() {
         Some(u) => println!("  tailnet  {u} (answers {}) · publish with wh web --publish", v["tailnet"]["owner"].as_str().unwrap_or("?")),

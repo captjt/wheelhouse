@@ -483,7 +483,7 @@ export function DocketScreen({
   const view = tab ?? defaultDocketView(d);
   const chatting = talks && view === "chat";
   const counts = docketTabCounts(data);
-  const agentsHere = (d.agents?.length ?? 0) > 0 || !!d.agent;
+  const agentsHere = (d.agents?.length ?? 0) > 0 || !!d.agent || entries.some((e) => e.kind === "subagents");
   const agentsNow = phone && onAgents && agentsHere;
   const seg = talks && (
     <span className="seg seg-text docket-seg" role="tablist">
@@ -2842,6 +2842,21 @@ function ActivityLine({
       return said.hub
         ? sys(hubA, <><b>Wheelhouse</b> {said.text}</>)
         : sys(you, <><b>{youName}</b> {said.text}</>);
+    }
+    case "subagents": {
+      const lbl = (typeof data.label === "string" && data.label.trim()) || agent;
+      const appRaw = typeof data.app === "string" ? (data.app === "claude" ? "claude-code" : data.app) : undefined;
+      const av = appRaw ? <AppAvatar app={appRaw} size={16} /> : app;
+      const worker = typeof data.reported_by?.label === "string" && data.reported_by.label ? ` on ${data.reported_by.label}` : "";
+      const count = Array.isArray(data.subagents) ? data.subagents.length : 0;
+      const text = e.body || `${count} subagent${count === 1 ? "" : "s"} finished`;
+      return sys(
+        av,
+        <>
+          <b>{lbl}</b>
+          {worker}: {text}
+        </>,
+      );
     }
     default:
       return sys(

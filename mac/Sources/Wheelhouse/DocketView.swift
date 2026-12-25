@@ -552,9 +552,9 @@ struct DocketBody: View {
             ReviewPanel(d: d)
             BuildPanel(d: d)
             LineagesSection(d: d)
-            SubagentsSection(d: d)
             RunsSection(d: d)
             EffectsSection(d: d)
+            SubagentsSection(d: d)
             if !d.isCall { AgentsSection(d: d) }
 
             // Segmented tab strip for secondary sections, synced to ui.desktop.docket_tabs.

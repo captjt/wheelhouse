@@ -25,6 +25,7 @@ function isKey(e: EntryView): boolean {
     case "turn":
     case "claim":
     case "release":
+    case "subagents":
       return false;
     case "note":
       // A note on the record, or a message to you; not a prompt, nor agents talking among themselves.

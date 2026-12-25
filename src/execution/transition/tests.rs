@@ -587,6 +587,7 @@ fn bodies() -> Vec<EventBody> {
         serde_json::json!({"type": "result_ready", "name": "draft", "version": 1, "marker": "READY", "files": []}),
         serde_json::json!({"type": "checkpoint_ready", "checkpoint": "sha256:0000000000000000000000000000000000000000000000000000000000000000"}),
         serde_json::json!({"type": "refreshed", "head": "1111111111111111111111111111111111111111"}),
+        serde_json::json!({"type": "subagents", "app": "claude", "session": "s-1", "subagents": []}),
         serde_json::json!({"type": "checks_reported", "lineage": "build:D-1", "generation": 1, "head": "1111111111111111111111111111111111111111", "dirty": false, "reports": []}),
     ]
     .into_iter()
@@ -604,7 +605,7 @@ fn every_wire_event_is_a_transition_or_handled_beside() {
             Classified::Beside(x) => assert!(beside.insert(x), "{x:?} twice"),
         }
     }
-    assert_eq!(transitions.len() + beside.len(), 36, "one of each EventBody variant");
+    assert_eq!(transitions.len() + beside.len(), 37, "one of each EventBody variant");
     let listed: HashSet<Beside> = NOT_TRANSITIONS.iter().map(|(b, _, _)| *b).collect();
     assert_eq!(listed.len(), NOT_TRANSITIONS.len());
     assert_eq!(beside, listed, "the table of events that aren't transitions is exactly the ones handled beside");

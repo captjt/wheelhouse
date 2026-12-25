@@ -404,6 +404,7 @@ impl SimSandbox {
             reservations,
             launches,
             capacity: CapacityNow { slots_total: 1, slots_free: 1u32.saturating_sub(used), unmanaged_agents: 0, disk_free_mb: 32_768, draining: false },
+            subagents: vec![],
         }
     }
 }
@@ -633,6 +634,7 @@ impl SimProvider {
                 reservations,
                 launches: vec![],
                 capacity: CapacityNow { slots_total: 0, slots_free: 0, unmanaged_agents: 0, disk_free_mb: 0, draining: false },
+                subagents: vec![],
             },
             cursors: Cursors {
                 commands_acked: self.cmd_acked,
@@ -2188,6 +2190,7 @@ mod tests {
                     reservations: vec![],
                     launches: vec![],
                     capacity: CapacityNow { slots_total: 1, slots_free: 1, unmanaged_agents: 0, disk_free_mb: 32_768, draining: false },
+                    subagents: vec![],
                 },
                 cursors: Cursors { commands_acked: 0, written: vec![] },
             };
@@ -2577,6 +2580,7 @@ mod tests {
                 reservations: vec![],
                 launches: vec![],
                 capacity: CapacityNow { slots_total: 1, slots_free: 1, unmanaged_agents: 0, disk_free_mb: 32_768, draining: false },
+                subagents: vec![],
             },
             cursors: Cursors { commands_acked: 99, written: vec![] },
         };
@@ -2793,6 +2797,7 @@ mod tests {
                     reservations: vec![],
                     launches: vec![],
                     capacity: CapacityNow { slots_total: 1, slots_free: 1, unmanaged_agents: 0, disk_free_mb: 32_768, draining: false },
+                    subagents: vec![],
                 },
                 cursors: Cursors { commands_acked: 0, written: vec![] },
             };
@@ -2858,6 +2863,7 @@ mod tests {
                 reservations: vec![],
                 launches: vec![],
                 capacity: CapacityNow { slots_total: 1, slots_free: 1, unmanaged_agents: 0, disk_free_mb: 32_768, draining: false },
+                subagents: vec![],
             },
             cursors: Cursors { commands_acked: 0, written: vec![] },
         };
@@ -3122,6 +3128,7 @@ mod tests {
                 reservations: vec![],
                 launches: vec![],
                 capacity: CapacityNow { slots_free: 1, slots_total: 1, unmanaged_agents: 0, disk_free_mb: 32768, draining: false },
+                subagents: vec![],
             },
             cursors: Cursors { commands_acked: 0, written: vec![] },
         };
@@ -3178,6 +3185,7 @@ mod tests {
                 reservations: vec![],
                 launches: vec![],
                 capacity: CapacityNow { slots_free: 1, slots_total: 1, unmanaged_agents: 0, disk_free_mb: 32768, draining: false },
+                subagents: vec![],
             },
             cursors: Cursors { commands_acked: 0, written: vec![] },
         };

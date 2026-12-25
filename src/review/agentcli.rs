@@ -965,10 +965,11 @@ fn agy_workspace_blob(db: &Path) -> Option<Vec<u8>> {
         .or_else(|| rusqlite::Connection::open_with_flags(format!("file:{}?immutable=1", db.display()), ro).ok().and_then(q))
 }
 
-/// The caller of a subagent conversation, from its first transcript step.
-fn agy_parent(root: &Path, id: &str) -> Option<String> {
-    let f = std::fs::File::open(agy_transcript(root, id)).ok()?;
-    let first = std::io::BufReader::new(f).lines().next()?.ok()?;
+/// The caller of a subagent conversation, from line 1 of its transcript file.
+fn agy_parent_of_file(path: &Path) -> Option<String> {
+    let f = std::fs::File::open(path).ok()?;
+    let mut first = String::new();
+    let _ = std::io::BufReader::new(f.take(1 << 20)).read_line(&mut first);
     let v: Value = serde_json::from_str(&first).ok()?;
     if v["type"] != "SYSTEM_MESSAGE" {
         return None;
@@ -977,6 +978,71 @@ fn agy_parent(root: &Path, id: &str) -> Option<String> {
     let at = c.find("[Message] ")?;
     let sender = c[at..].split_whitespace().find_map(|w| w.strip_prefix("sender="))?;
     Some(sender.to_string())
+}
+
+/// The caller of a subagent conversation, from its first transcript step.
+fn agy_parent(root: &Path, id: &str) -> Option<String> {
+    agy_parent_of_file(&agy_transcript(root, id))
+}
+
+type AgyParentStamp = (Option<std::time::SystemTime>, u64, Option<String>);
+
+fn agy_parent_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, AgyParentStamp>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, AgyParentStamp>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// Created and updated epochs for an Antigravity conversation, preferring its
+/// `.db` (plus `-wal`) timestamps and falling back to its transcript metadata.
+fn agy_conversation_times(root: &Path, id: &str, transcript_meta: &std::fs::Metadata) -> (i64, i64) {
+    let db = root.join("conversations").join(format!("{id}.db"));
+    if let Ok(meta) = std::fs::metadata(&db) {
+        let wal = std::fs::metadata(db.with_extension("db-wal")).ok().and_then(|m| epoch_of(m.modified()));
+        let updated = epoch_of(meta.modified()).max(wal).unwrap_or(0);
+        let created = epoch_of(meta.created()).unwrap_or(updated);
+        return (created, updated);
+    }
+    let updated = epoch_of(transcript_meta.modified()).unwrap_or(0);
+    let created = epoch_of(transcript_meta.created()).unwrap_or(updated);
+    (created, updated)
+}
+
+/// Cross-folder parent -> children index across all Antigravity transcripts under
+/// `root/brain`, reading only line 1 of each transcript and caching by `(mtime, len)`.
+pub fn agy_children_index(root: &Path) -> std::collections::HashMap<String, Vec<AgyConversation>> {
+    let brain = root.join("brain");
+    let mut by_parent: std::collections::HashMap<String, Vec<AgyConversation>> = std::collections::HashMap::new();
+    let mut listed = std::collections::HashSet::new();
+    let cache = agy_parent_cache();
+    for e in std::fs::read_dir(&brain).into_iter().flatten().flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(id) = p.file_name().and_then(|n| n.to_str()).filter(|n| !n.starts_with('.')).map(str::to_string) else { continue };
+        let tpath = agy_transcript(root, &id);
+        let Ok(tmeta) = std::fs::metadata(&tpath) else { continue };
+        listed.insert(tpath.clone());
+        let (mtime, len) = (tmeta.modified().ok(), tmeta.len());
+        let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&tpath).filter(|(m, l, _)| *m == mtime && *l == len).map(|(_, _, p)| p.clone());
+        let parent = match cached {
+            Some(p) => p,
+            None => {
+                let p = agy_parent_of_file(&tpath);
+                cache.lock().unwrap_or_else(|e| e.into_inner()).insert(tpath, (mtime, len, p.clone()));
+                p
+            }
+        };
+        if let Some(parent_id) = parent {
+            let (created, updated) = agy_conversation_times(root, &id, &tmeta);
+            by_parent.entry(parent_id.clone()).or_default().push(AgyConversation { id, created, updated, parent: Some(parent_id) });
+        }
+    }
+    cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(&brain) || listed.contains(k));
+    for kids in by_parent.values_mut() {
+        kids.sort_by_key(|c| c.created);
+    }
+    by_parent
 }
 
 /// What a conversation's files said while they're unchanged: its metadata
@@ -1081,8 +1147,9 @@ pub fn agy_conversation(cwd: &Path, since: i64) -> Option<String> {
 
 /// What an Antigravity transcript says: model and effort last run with,
 /// tokens (`[input, cache_read, cache_write, output]`), last words, when it
-/// began and last moved, whether its last step finished its turn, and the
-/// subagents it invoked (`Prompt` → (`Role`, `TypeName`)).
+/// began and last moved, whether its last step finished or stopped, the
+/// subagents it invoked (`Prompt` -> (`Role`, `TypeName`)), and any
+/// `send_message` calls (`Recipient` -> `Message`).
 #[derive(Debug, Default)]
 pub struct AgyRead {
     pub model: Option<String>,
@@ -1092,7 +1159,9 @@ pub struct AgyRead {
     pub first: Option<String>,
     pub last: Option<String>,
     pub finished: bool,
+    pub stopped: bool,
     pub invoked: Vec<(String, Option<String>, Option<String>)>,
+    pub sent_messages: Vec<(String, String)>,
 }
 
 pub fn agy_read(root: &Path, session: &str) -> AgyRead {
@@ -1109,6 +1178,7 @@ pub fn agy_read(root: &Path, session: &str) -> AgyRead {
         }
         if v["type"] != "PLANNER_RESPONSE" {
             r.finished = false;
+            r.stopped = false;
             continue;
         }
         if let Some(m) = v["model"].as_str().filter(|m| !m.is_empty()) {
@@ -1125,12 +1195,26 @@ pub fn agy_read(root: &Path, session: &str) -> AgyRead {
             r.words = Some(t.to_string());
         }
         let calls = v["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
-        for c in calls.iter().filter(|c| c["name"] == "invoke_subagent") {
-            if let Some(p) = arg(&c["args"]["Prompt"]) {
-                r.invoked.push((p, arg(&c["args"]["Role"]), arg(&c["args"]["TypeName"])));
+        for c in calls {
+            match c["name"].as_str() {
+                Some("invoke_subagent") => {
+                    if let Some(p) = arg(&c["args"]["Prompt"]) {
+                        r.invoked.push((p, arg(&c["args"]["Role"]), arg(&c["args"]["TypeName"])));
+                    }
+                }
+                Some("send_message") => {
+                    if let (Some(to), Some(msg)) = (arg(&c["args"]["Recipient"]), arg(&c["args"]["Message"]))
+                        && !msg.trim().is_empty()
+                    {
+                        r.sent_messages.push((to, msg));
+                    }
+                }
+                _ => {}
             }
         }
-        r.finished = calls.is_empty() && v["status"] == "DONE";
+        let status = v["status"].as_str().unwrap_or("");
+        r.stopped = status.eq_ignore_ascii_case("ERROR") || status.eq_ignore_ascii_case("CANCELLED") || status.eq_ignore_ascii_case("CANCELED");
+        r.finished = calls.is_empty() && status.eq_ignore_ascii_case("DONE");
     }
     r
 }

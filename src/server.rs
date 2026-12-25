@@ -772,15 +772,38 @@ async fn docket(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
     Ok(Json(page))
 }
 
-/// What the docket's agents spawned, read live from their own files.
+/// What the docket's agents spawned: persisted finished subagents merged with
+/// live local scans and live remote-worker caches (`subagents.v1`).
 async fn docket_subagents(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
-    let entries: Vec<record::Entry> = {
+    let (entries, local_worker, live_panes, live_remote) = {
         let core = shared.lock();
-        core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
-        core.store.entries(&id).map_err(internal)?.iter().filter_map(|s| s.entry().ok()).filter(|e| matches!(e.kind.as_str(), "open" | "claim" | "release")).collect()
+        let st = core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
+        let entries: Vec<record::Entry> = core
+            .store
+            .entries(&id)
+            .map_err(internal)?
+            .iter()
+            .filter_map(|s| s.entry().ok())
+            .filter(|e| matches!(e.kind.as_str(), "open" | "claim" | "release" | "subagents"))
+            .collect();
+        let local_worker = crate::subagents::local_worker_label(core.store.conn());
+        let mut live_panes = std::collections::HashMap::new();
+        for a in st.agents_on() {
+            if let Some(live) = agents::live(&core, &a.agent.block) {
+                live_panes.insert(a.agent.block.clone(), live.state);
+            }
+        }
+        let live_remote = core.live.subagents_for_docket(&id);
+        (entries, local_worker, live_panes, live_remote)
     };
-    let claims = crate::subagents::claims(&entries);
-    let v = tokio::task::spawn_blocking(move || crate::subagents::of(&claims)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    let v = tokio::task::spawn_blocking(move || {
+        let persisted = crate::subagents::persisted_from_entries(&entries);
+        let claims = crate::subagents::claims(&entries);
+        let live_local = crate::subagents::of_with(&claims, local_worker.as_deref(), &live_panes);
+        crate::subagents::merge(persisted, live_local, &live_remote)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
     Ok(Json(v))
 }
 
@@ -3410,6 +3433,16 @@ async fn hook(State(shared): State<Shared>, crate::worker::local::PeerPid(peer):
     }
     // The hook's own work first: memory can't hold it up.
     let mut v = agents::hook(&mut shared.lock(), &req.event, &req.agent, &req.block, &req.payload).map_err(internal)?;
+    if req.event == "Stop"
+        && req.payload["agent_id"].as_str().is_none_or(str::is_empty)
+        && let Some(docket) = v["docket"].as_str().filter(|d| !d.is_empty()).map(str::to_string)
+    {
+        let sh = shared.clone();
+        let blk = req.block.clone();
+        tokio::spawn(async move {
+            crate::subagents::capture_local_async(sh, docket, Some(blk)).await;
+        });
+    }
     // Which repo: git, off the lock, with a deadline (the client waits 2s).
     let repo = match req.payload["cwd"].as_str().filter(|_| wanted) {
         Some(cwd) => {

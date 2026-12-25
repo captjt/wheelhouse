@@ -50,6 +50,15 @@
 .sa-line:hover {
   background: var(--hover);
 }
+.sa-nest {
+  flex: none;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1;
+}
+.sa-note {
+  padding: 8px 11px;
+}
 .sa-name {
   font-weight: 500;
   white-space: nowrap;

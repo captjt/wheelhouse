@@ -918,7 +918,13 @@ async fn hook(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
     }
     let mut core = shared.lock();
     let live = core.live.clone();
-    let session = r.payload["session_id"].as_str().map(str::to_string);
+    let session = r.payload["session_id"]
+        .as_str()
+        .or_else(|| r.payload["thread_id"].as_str())
+        .or_else(|| r.payload["thread-id"].as_str())
+        .or_else(|| r.payload["conversationId"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let res = core.commit(&[Who::Hub, Who::Owner], |tx, s| live::hook(tx, s, &live, ctx.agent.attempt, &r.event, session.as_deref(), &r.payload));
     match res {
         Ok(_) => {

@@ -86,6 +86,7 @@ pub(crate) fn inventory(revision: u64, base: Option<u64>, instance: &str) -> Inv
         reservations: vec![],
         launches: vec![],
         capacity: CapacityNow { slots_free: 4, slots_total: 4, unmanaged_agents: 0, disk_free_mb: 100_000, draining: false },
+        subagents: vec![],
     }
 }
 
@@ -1007,4 +1008,324 @@ async fn r2_nit2_principal_features_fallback_and_register_none_capabilities() {
         cs::outbox_superseded(conn, &principal, cs::SUPERSEDED_FEATURE).unwrap().is_empty(),
         "capabilities: None must not supersede pending commands for already-negotiated features"
     );
+}
+
+#[tokio::test]
+async fn subagents_v1_negotiation_live_inventory_durable_finish_outbox_and_wrong_worker() {
+    use crate::execution::binding::{Binding, BindingState};
+    use crate::execution::ids::{ActivationId, BindingId, CorrelationId};
+    use crate::execution::wire::{AttemptSubagents, PaneSeen};
+    use crate::execution::worker::RuntimeKind;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-subagents-v1-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (mut core, studio_key) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+    core.ready_control_key().unwrap();
+    let shared = Shared::new(core);
+    let c = Caller::new(&shared, "mbp", laptop_key());
+    let other_worker = WorkerId(cs::new_id());
+    let base_caps: crate::execution::worker::Capabilities = serde_json::from_value(fixture("wire/register-welcome.json")["register"]["capabilities"].clone()).unwrap();
+    let boot = BootId(cs::new_id());
+
+    // 1. Empty Inventory.subagents omits the JSON key for backwards compatibility with older peers.
+    let empty_inv = inventory(1, None, "host-mbp");
+    let inv_json = serde_json::to_string(&empty_inv).unwrap();
+    assert!(!inv_json.contains("\"subagents\""), "empty subagents must not appear on wire: {inv_json}");
+
+    // 2. Minor-0 registration does not negotiate `subagents.v1`.
+    let mut r0 = c.register_body(boot, "host-mbp");
+    r0.minor_max = 0;
+    let (st, _, b0) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r0).unwrap())).await;
+    assert_eq!(st, StatusCode::OK);
+    let w0: Welcome = serde_json::from_slice(&b0).unwrap();
+    assert!(!w0.features.contains("subagents.v1"));
+
+    // Worker-side gating: without `subagents.v1`, worker emits 0 durable subagent events.
+    let wdir = crate::worker::journal::temp_dir("subagents-v1");
+    let settings = crate::worker::Settings::new("/bin/wh".into(), wdir.0.join("w.sock"));
+    let worker = crate::worker::Worker::open(
+        &wdir.0.join("worker"),
+        settings,
+        std::sync::Arc::new(crate::worker::observe::Later::default()),
+        crate::worker::rex::RexAdapter::open(Default::default()),
+    )
+    .unwrap();
+    assert!(worker.capabilities().features.contains("subagents.v1"));
+    assert_eq!(crate::worker::subagents::infer_app_from_argv(&["env".into(), "-u".into(), "FOO".into(), "A=1".into(), "/usr/local/bin/claude".into()]), Some("claude"));
+    assert_eq!(crate::worker::subagents::infer_app_from_argv(&["codex".into(), "-C".into(), "/w".into()]), Some("codex"));
+    assert_eq!(crate::worker::subagents::infer_app_from_argv(&["pi".into(), "--no-mcp".into()]), Some("pi"));
+    let scan_sample = crate::subagents::AttemptScan {
+        app: "claude".into(),
+        session: Some("sess-mbp".into()),
+        cwd: "~/acme".into(),
+        tracking: None,
+        tracking_note: None,
+        subagents: vec![json!({ "id": "s1", "state": "done", "tokens": 100, "words": "Done.", "depth": 1, "parent": "sess-mbp" })],
+    };
+    let fake_attempt = AttemptRef { run: RunId(cs::new_id()), n: 1 };
+    assert_eq!(worker.emit_finished_from_scan(w0.header.control, fake_attempt, &scan_sample), 0, "worker must not emit EventBody::Subagents before subagents.v1 is negotiated");
+
+    // 3. Minor-1 registration with `subagents.v1` negotiates it cleanly.
+    let mut r1 = c.register_body(boot, "host-mbp");
+    r1.minor_max = wire::PROTOCOL_MINOR;
+    let mut caps = base_caps;
+    for f in wire::MINOR_1_FEATURES {
+        caps.features.insert(f.into());
+    }
+    r1.capabilities = Some(caps);
+    let (st, _, b1) = send(&shared, c.request("POST", "/worker/v1/register", &serde_json::to_vec(&r1).unwrap())).await;
+    assert_eq!(st, StatusCode::OK);
+    let w1: Welcome = serde_json::from_slice(&b1).unwrap();
+    assert!(w1.features.contains("subagents.v1"));
+
+    // Place a pinned remote run on `mbp` and advance it to Running with a live binding.
+    let me = pinned(&shared, c.worker);
+    let docket = cs::run(shared.lock().store.conn(), me.run).unwrap().unwrap().docket;
+    let binding_id = BindingId(cs::new_id());
+    let activation_id = ActivationId(cs::new_id());
+    let correlation_id = CorrelationId(cs::new_id());
+    {
+        let core = shared.lock();
+        let at = crate::time::now_ms();
+        let conn = core.store.conn();
+        conn.execute("UPDATE exec_attempts SET phase = 'running', updated_at = ?3 WHERE run_id = ?1 AND n = ?2", rusqlite::params![me.run.hex(), me.n, at]).unwrap();
+        conn.execute(
+            "INSERT INTO exec_bindings (binding_id, run_id, n, generation, worker_id, runtime, instance, session, block, label, agent_session, activation, correlation, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 1, ?4, 'rex', 'host-mbp', 'session:wh', 'block:mbp-1', 'mbp-lead', 'sess-mbp', 'required', ?5, 'live', ?6, ?6)",
+            rusqlite::params![binding_id.hex(), me.run.hex(), me.n, c.worker.hex(), correlation_id.hex(), at],
+        )
+        .unwrap();
+        let _ = (
+            Binding {
+                binding: binding_id,
+                attempt: me,
+                generation: 1,
+                worker: c.worker,
+                runtime: RuntimeKind::Rex,
+                instance: "host-mbp".into(),
+                session: "session:wh".into(),
+                window: None,
+                block: "block:mbp-1".into(),
+                label: "mbp-lead".into(),
+                agent_session: Some("sess-mbp".into()),
+                correlation: Some(correlation_id),
+                state: BindingState::Live,
+            },
+            activation_id,
+        );
+        core.live_changed();
+    }
+
+    // 4. Live sync: Inventory.subagents updates Core.live and appears in GET /api/dockets/{id}/subagents with worker: "mbp".
+    let mut inv_live = inventory(2, Some(1), "host-mbp");
+    inv_live.runtimes[0].panes.push(PaneSeen {
+        block: "block:mbp-1".into(),
+        session: "session:wh".into(),
+        label: "mbp-lead".into(),
+        binding: Some((binding_id, 1)),
+        correlation: Some(correlation_id),
+        state: Some("working".into()),
+        input: None,
+        prompt: None,
+    });
+    inv_live.subagents = vec![AttemptSubagents {
+        attempt: me,
+        app: "claude".into(),
+        session: Some("sess-mbp".into()),
+        cwd: Some("~/acme".into()),
+        tracking: None,
+        tracking_note: None,
+        subagents: vec![json!({
+            "id": "sub-live",
+            "name": "research",
+            "task": "Audit remote worker",
+            "model": "Opus 5.5",
+            "state": "running",
+            "tokens": 300,
+            "started_at": "2026-12-20T10:00:05Z",
+            "words": "Scanning repo on mbp...",
+            "depth": 1,
+            "parent": "sess-mbp"
+        })],
+    }];
+    let ex_live = ExchangeRequest { header: w1.header.clone(), ack_commands: 0, events: vec![], inventory: Some(inv_live), wait_ms: 0 };
+    let (st, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_live).unwrap())).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let get_subagents = |sh: &Shared, d: &str| {
+        let app = crate::server::router(sh.clone());
+        let uri = format!("/api/dockets/{d}/subagents");
+        async move {
+            let r = app.oneshot(axum::http::Request::builder().uri(uri).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    };
+    let v_live = get_subagents(&shared, &docket).await;
+    assert_eq!((v_live["running"].as_u64(), v_live["total"].as_u64(), v_live["tokens"].as_i64()), (Some(1), Some(1), Some(300)));
+    assert_eq!(v_live["agents"][0]["worker"], json!("mbp"));
+    assert_eq!(v_live["agents"][0]["subagents"][0]["id"], json!("sub-live"));
+    assert_eq!(v_live["agents"][0]["subagents"][0]["state"], json!("running"));
+
+    // 5. Durable finish via EventBody::Subagents writes `kind: "subagents"` with `reported_by` (mark "said") and merges cleanly without duplicates.
+    let ev_body = EventBody::Subagents {
+        app: "claude".into(),
+        session: "sess-mbp".into(),
+        cwd: Some("~/acme".into()),
+        subagents: vec![
+            json!({
+                "id": "sub-live",
+                "name": "research",
+                "task": "Audit remote worker",
+                "model": "Opus 5.5",
+                "state": "done",
+                "tokens": 550,
+                "started_at": "2026-12-20T10:00:05Z",
+                "last_at": "2026-12-20T10:00:40Z",
+                "words": "Found 2 bugs on mbp.",
+                "depth": 1,
+                "parent": "sess-mbp"
+            }),
+            json!({
+                "id": "sub-two",
+                "name": "Explore",
+                "task": "Check logs",
+                "model": "Sonnet 4.5",
+                "state": "stopped",
+                "tokens": 120,
+                "started_at": "2026-12-20T10:00:10Z",
+                "last_at": "2026-12-20T10:00:20Z",
+                "words": "Stopped early.",
+                "depth": 2,
+                "parent": "sub-live"
+            }),
+        ],
+    };
+    let mk_ev = |seq: u64, stream: Stream, body: &EventBody| {
+        let bytes = serde_json::to_string(body).unwrap();
+        WireEvent { stream, seq, event: EventId(cs::new_id()), lane: Lane::Telemetry, digest: Digest::of(bytes.as_bytes()), bytes }
+    };
+    let ev1 = mk_ev(1, Stream::Attempt { attempt: me }, &ev_body);
+    let ex_done = ExchangeRequest { header: w1.header.clone(), ack_commands: 0, events: vec![ev1], inventory: None, wait_ms: 0 };
+    let (st, _, b_done) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_done).unwrap())).await;
+    assert_eq!(st, StatusCode::OK);
+    let resp_done: ExchangeResponse = serde_json::from_slice(&b_done).unwrap();
+    assert!(resp_done.acks.iter().any(|a| a.stream == Stream::Attempt { attempt: me } && a.seq == 1));
+
+    // Check signed record entry: reported_by present, mark == "said", wh verify passes.
+    {
+        let mut core = shared.lock();
+        let report = core.verify(&docket).unwrap();
+        assert!(report.ok, "verify failed: {:?}", report.problems);
+        let stored = core.store.entries(&docket).unwrap();
+        let sub_entries: Vec<_> = stored.iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "subagents").collect();
+        assert_eq!(sub_entries.len(), 1);
+        assert_eq!(crate::record::mark(&sub_entries[0]), "said");
+        assert_eq!(sub_entries[0].data["reported_by"]["label"], json!("mbp"));
+        assert_eq!(sub_entries[0].body.as_deref(), Some("2 subagents finished"));
+    }
+
+    // Resending the exact same finished items on seq 2 dedupes and writes 0 new record entries.
+    let ev2 = mk_ev(2, Stream::Attempt { attempt: me }, &ev_body);
+    let ex_dup = ExchangeRequest { header: w1.header.clone(), ack_commands: 0, events: vec![ev2], inventory: None, wait_ms: 0 };
+    let (st, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_dup).unwrap())).await;
+    assert_eq!(st, StatusCode::OK);
+    {
+        let core = shared.lock();
+        let count = core.store.entries(&docket).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "subagents").count();
+        assert_eq!(count, 1, "identical finished subagents must not append a duplicate record entry");
+    }
+
+    // Live + persisted both present: GET /api/dockets/{id}/subagents merges with zero double-counting.
+    let v_both = get_subagents(&shared, &docket).await;
+    assert_eq!((v_both["running"].as_u64(), v_both["total"].as_u64(), v_both["tokens"].as_i64()), (Some(0), Some(2), Some(670)));
+
+    // 6. Survives worker disconnect / sleep (`clear_worker` clears Core.live): persisted record still serves both subagents.
+    {
+        let core = shared.lock();
+        let cleared = core.live.clear_worker(c.worker);
+        assert!(cleared.contains(&docket));
+        assert!(core.live.subagents_for_docket(&docket).is_empty());
+    }
+    let v_after = get_subagents(&shared, &docket).await;
+    assert_eq!((v_after["running"].as_u64(), v_after["total"].as_u64(), v_after["tokens"].as_i64()), (Some(0), Some(2), Some(670)));
+    assert_eq!(v_after["agents"][0]["worker"], json!("mbp"));
+    assert_eq!(v_after["agents"][0]["subagents"][0]["words"], json!("Found 2 bugs on mbp."));
+    assert_eq!(v_after["agents"][0]["subagents"][1]["parent"], json!("sub-live"));
+    assert_eq!(v_after["agents"][0]["subagents"][1]["depth"], json!(2));
+
+    // 7. Pen away: EventBody::Subagents queues in `exec_record_outbox`, dedupes while queued, and drains cleanly on pen return.
+    {
+        let mut core = shared.lock();
+        crate::hub::fleet_tests::pen_to_studio(&mut core, &docket);
+    }
+    let ev_body_pen = EventBody::Subagents {
+        app: "claude".into(),
+        session: "sess-mbp".into(),
+        cwd: Some("~/acme".into()),
+        subagents: vec![json!({
+            "id": "sub-three",
+            "name": "research",
+            "task": "Check pen outbox",
+            "model": "Opus 5.5",
+            "state": "done",
+            "tokens": 90,
+            "started_at": "2026-12-20T10:01:00Z",
+            "last_at": "2026-12-20T10:01:10Z",
+            "words": "Queued while pen away.",
+            "depth": 1,
+            "parent": "sess-mbp"
+        })],
+    };
+    let ev3 = mk_ev(3, Stream::Attempt { attempt: me }, &ev_body_pen);
+    let ev4 = mk_ev(4, Stream::Attempt { attempt: me }, &ev_body_pen);
+    let ex_pen = ExchangeRequest { header: w1.header.clone(), ack_commands: 0, events: vec![ev3, ev4], inventory: None, wait_ms: 0 };
+    let (st, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_pen).unwrap())).await;
+    assert_eq!(st, StatusCode::OK);
+    let back = {
+        let core = shared.lock();
+        let queued = crate::control::record_outbox::queued(core.store.conn(), &docket).unwrap();
+        assert_eq!(queued.len(), 1, "pen away queues once and dedupes repeat while queued: {queued:?}");
+        assert_eq!(queued[0].kind, "subagents");
+        assert_eq!(queued[0].data["reported_by"]["label"], json!("mbp"));
+        let head = core.store.state(&docket).unwrap().unwrap();
+        let mut e = crate::record::Entry::new(&docket, "pen", "2026-12-20T10:02:00.000Z", crate::record::entry::Actor::new("hub", "hub@studio"));
+        e.data = json!({ "to": "mbp", "request": { "by": "you", "on": "studio", "how": "give" } });
+        let env = crate::record::Envelope::sign(&e.to_bytes(), &studio_key).to_string_compact();
+        let chain =
+            crate::record::hex::encode(&crate::record::chain::next(&crate::record::chain::parse_chain(&head.head).unwrap(), &crate::record::chain::entry_id(env.as_bytes())));
+        crate::fleet::store::Wire { journal: 1, docket: docket.clone(), node: "studio".into(), seq: head.entries + 1, chain, envelope: env }
+    };
+    crate::fleet::follow::take(&shared, "studio", vec![back]).await.unwrap();
+    {
+        let mut core = shared.lock();
+        assert!(crate::control::record_outbox::queued(core.store.conn(), &docket).unwrap().is_empty(), "pen return drained record_outbox");
+        let report = core.verify(&docket).unwrap();
+        assert!(report.ok, "verify failed after pen return drain: {:?}", report.problems);
+        let sub_entries: Vec<_> = core.store.entries(&docket).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "subagents").collect();
+        assert_eq!(sub_entries.len(), 2);
+        assert_eq!(crate::record::mark(&sub_entries[1]), "said");
+        assert_eq!(sub_entries[1].data["subagents"][0]["id"], json!("sub-three"));
+    }
+
+    // 8. Wrong-worker EventBody::Subagents is refused with IdentityConflict, and Stream::Principal is refused with NoEdge.
+    {
+        let mut core = shared.lock();
+        let live = core.live.clone();
+        let at = crate::time::now_ms();
+        let bad_ev = mk_ev(5, Stream::Attempt { attempt: me }, &ev_body_pen);
+        let (res, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| crate::control::admit::admit_one_for_test(tx, s, &live, other_worker, &bad_ev, &at)).unwrap();
+        assert_eq!((res.0, res.1), (crate::control::admit::Disposition::Refused, Some(ReasonCode::IdentityConflict)));
+
+        let principal_ev = mk_ev(1, Stream::Principal, &ev_body_pen);
+        let b_prin = crate::control::admit::batch(&mut core, &Principal::Worker { worker: c.worker, enrollment: 1 }, &[principal_ev]).unwrap();
+        assert_eq!((b_prin.taken[0].disposition, b_prin.taken[0].reason), (crate::control::admit::Disposition::Refused, Some(ReasonCode::NoEdge)));
+
+        // Wrong worker on admit::batch is dropped before touching the docket.
+        let b_wrong = crate::control::admit::batch(&mut core, &Principal::Worker { worker: other_worker, enrollment: 1 }, &[bad_ev]).unwrap();
+        assert_eq!(b_wrong.dropped.len(), 1);
+    }
 }

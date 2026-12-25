@@ -231,6 +231,9 @@ pub struct Tracker {
     /// kept for one `GRACE` so a `block_closed` arriving right before
     /// `adopt` isn't dropped on the next tick.
     gone_seen: BTreeMap<String, Instant>,
+    /// Local `(docket, block)` pairs released by `release_why`, drained by
+    /// `tick_loop` to capture finished subagents off the hub lock.
+    released_subagents: Vec<(String, String)>,
 }
 
 /// Pick up the dockets agents held when the hub last stopped: open, with
@@ -564,7 +567,17 @@ pub async fn tick_loop(shared: crate::hub::Shared) {
     let mut t = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         t.tick().await;
-        tick(&mut shared.lock());
+        let released = {
+            let mut core = shared.lock();
+            tick(&mut core);
+            std::mem::take(&mut core.agents.released_subagents)
+        };
+        for (docket, block) in released {
+            let sh = shared.clone();
+            tokio::spawn(async move {
+                crate::subagents::capture_local_async(sh, docket, Some(block)).await;
+            });
+        }
     }
 }
 
@@ -1313,6 +1326,9 @@ fn release_why(core: &mut Core, block: &str, reason: &str, why: ReasonCode, stat
     core.mirror.gone.remove(block);
     core.agents.gone_seen.remove(block);
     let_go(core, &t.docket, block, reason, why, status, false)?;
+    if core.agents.released_subagents.len() < 64 {
+        core.agents.released_subagents.push((t.docket.clone(), block.to_string()));
+    }
     Ok(Some(t.docket))
 }
 
@@ -1948,7 +1964,11 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
     if let Some(h) = served_elsewhere(core, block) {
         return Ok(json!({ "worker": true, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n }));
     }
-    let session = p["session_id"].as_str().or_else(|| p["conversationId"].as_str()).filter(|s| !s.is_empty());
+    if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        return Ok(json!({}));
+    }
+    let session =
+        p["session_id"].as_str().or_else(|| p["thread_id"].as_str()).or_else(|| p["thread-id"].as_str()).or_else(|| p["conversationId"].as_str()).filter(|s| !s.is_empty());
     let cwd = p["cwd"].as_str();
     // Antigravity doesn't say it resumed (`agy --conversation`, `-c`): a
     // conversation another docket has, seen in this pane for the first
@@ -2108,7 +2128,12 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             {
                 t.turn_ended = Some(crate::time::now_ms());
             }
-            let msg = p["last_assistant_message"].as_str().map(str::to_string).filter(|s| !s.trim().is_empty()).or_else(|| p["transcriptPath"].as_str().and_then(agy_last_message));
+            let msg = p["last_assistant_message"]
+                .as_str()
+                .or_else(|| p["last-assistant-message"].as_str())
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| p["transcriptPath"].as_str().and_then(agy_last_message));
             if let Some(msg) = msg {
                 turn_message(core, block, &msg)?;
             }

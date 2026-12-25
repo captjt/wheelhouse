@@ -40,6 +40,7 @@ pub mod rotate;
 pub mod safe_fs;
 pub mod signer;
 pub mod status;
+pub mod subagents;
 #[cfg(test)]
 mod tests;
 pub mod workspace;
@@ -211,6 +212,14 @@ struct Memory {
     /// Last seen `(binding, state, prompt)` per remote control plane, so a
     /// prompt or status change wakes the link's waiting exchange promptly.
     remote_seen: HashMap<ControlId, Vec<RemotePaneSeen>>,
+    /// Agent app per active attempt, remembered from Offer for `subagents.v1`.
+    attempt_apps: HashMap<(ControlId, AttemptRef), String>,
+    /// Cached live `AttemptSubagents` snapshots per remote control plane (`subagents.v1`).
+    subagents: HashMap<ControlId, Vec<crate::execution::wire::AttemptSubagents>>,
+    /// When `subagents` was last refreshed for each remote control plane.
+    subagents_at: HashMap<ControlId, Instant>,
+    /// Fingerprints already emitted via `EventBody::Subagents` for `(control, attempt, session, id)`.
+    subagents_emitted: HashMap<(ControlId, AttemptRef, String, String), crate::subagents::SubagentFingerprint>,
     draining: bool,
     revoked: bool,
 }

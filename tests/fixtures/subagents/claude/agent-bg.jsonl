@@ -1,0 +1,2 @@
+{"type":"user","timestamp":"2026-12-20T10:01:05Z","message":{"role":"user","content":"Watch logs"}}
+{"type":"assistant","timestamp":"2026-12-20T10:01:15Z","message":{"id":"msg-b1","model":"claude-haiku-4-5-20251001","content":[{"type":"text","text":"Watching logs."}],"usage":{"input_tokens":8,"output_tokens":4}}}

@@ -376,8 +376,10 @@ impl Worker {
         if launches.is_empty() {
             if only.is_none() {
                 let had = self.mem(|m| {
-                    let had = !m.remote_seen.is_empty();
+                    let had = !m.remote_seen.is_empty() || !m.subagents.is_empty();
                     m.remote_seen.clear();
+                    m.subagents.clear();
+                    m.subagents_at.clear();
                     had
                 });
                 if had {
@@ -388,6 +390,7 @@ impl Worker {
         }
         let (panes, complete) = (self.observe.panes(), self.observe.coverage() == Coverage::Complete);
         self.notify_remote_panes(&launches, &panes, only);
+        self.refresh_remote_subagents(&launches, &panes, only).await;
         let mut out = Vec::new();
         for l in launches {
             let ev = self.settle_launch(&l, &panes, complete, pass).await;
