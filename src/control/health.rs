@@ -722,9 +722,13 @@ fn auth(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
     let active: i64 = c.query_row("SELECT COUNT(*) FROM exec_owner_tokens WHERE revoked_at IS NULL", [], |r| r.get(0)).unwrap_or(0);
     let plural = if active == 1 { "" } else { "s" };
     match (f.hub_require_owner_token, active) {
-        (true, 0) => out.push(Check::new("auth", Level::Bad, "hub.require_owner_token is on, but no active owner tokens exist", Some("wh auth token create --name laptop".into()))),
+        (true, 0) => {
+            out.push(Check::new("auth", Level::Bad, "hub.require_owner_token is on, but no active owner tokens exist", Some("wh auth token create --label laptop --save".into())))
+        }
         (true, n) => out.push(Check::new("auth", Level::Ok, format!("{n} active owner token{plural}; remote owner API requires bearer auth"), None)),
-        (false, 0) => out.push(Check::new("auth", Level::Note, "no owner tokens issued yet (hub.require_owner_token is off)", Some("wh auth token create --name laptop".into()))),
+        (false, 0) => {
+            out.push(Check::new("auth", Level::Note, "no owner tokens issued yet (hub.require_owner_token is off)", Some("wh auth token create --label laptop --save".into())))
+        }
         (false, n) => out.push(Check::new("auth", Level::Ok, format!("{n} active owner token{plural} (hub.require_owner_token is off)"), None)),
     }
     Ok(())

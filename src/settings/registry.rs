@@ -150,7 +150,7 @@ pub const REGISTRY: &[Setting] = &[
         help: "How long a run's new pane has for its wrapper to start and register with this Mac's worker, in seconds. Past it, the worker closes the pane and that try of the run ends not started.",
         section: "Agents",
         access: Access::Edit,
-        restart: true,
+        restart: false,
         env: None,
     },
     // ---- Fleet v2's control plane: the stall sweep ----
@@ -187,7 +187,7 @@ pub const REGISTRY: &[Setting] = &[
         help: "How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. auto (the default) uses Rex's own API when Rex answers on it, and the rex command otherwise or when WH_REX is set. api uses the API, with no fallback. cli runs the rex command for each.",
         section: "Agents",
         access: Access::Edit,
-        restart: true,
+        restart: false,
         env: None,
     },
     // ---- Fleet v2's placement: this Mac's worker ----
@@ -200,7 +200,7 @@ pub const REGISTRY: &[Setting] = &[
         help: "How many runs this Mac's worker takes at once. 0, the default, is no limit. Set it to have Wheelhouse queue work fairly across projects.",
         section: "Agents",
         access: Access::Edit,
-        restart: true,
+        restart: false,
         env: None,
     },
     // ---- Fleet v2's placement: the control plane ----
