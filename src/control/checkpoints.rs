@@ -295,9 +295,23 @@ fn mark_refused(shared: &Shared, digest: &Digest, reason: ReasonCode) -> Result<
 /// Off-lock verification: fetch bundle into control-plane clone, verify tip &
 /// ancestry, apply tar/deletes/exclusions in a scratch worktree, recompute tree.
 fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, bundle_bytes: &[u8], tar_bytes: Option<&[u8]>) -> std::result::Result<(), ReasonCode> {
-    let Some(clone) = settings.resolve_clone(&cp.repo) else {
-        say!("checkpoints: no control-plane clone for {} to verify {digest_hex}", cp.repo);
-        return Err(ReasonCode::CheckpointIncomplete);
+    let state_dir = crate::paths::state_dir();
+    let clone = match settings.resolve_clone(&cp.repo) {
+        Some(c) => c,
+        None if settings.clones.is_none() => {
+            let env = bundles::default_mirror_git_env(&state_dir, &settings.env);
+            match bundles::ensure_mirror_sync(&state_dir, &cp.repo, &env, false, &settings.git, settings.network_timeout) {
+                Ok(m) => m,
+                Err(e) => {
+                    say!("checkpoints: mirroring {} failed to verify {digest_hex}: {e:#}", cp.repo);
+                    return Err(ReasonCode::CheckpointIncomplete);
+                }
+            }
+        }
+        None => {
+            say!("checkpoints: no control-plane clone for {} to verify {digest_hex}", cp.repo);
+            return Err(ReasonCode::CheckpointIncomplete);
+        }
     };
     let lock = bundles::clone_lock(&clone);
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -308,11 +322,11 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
     // overridden, keep it under `temp_dir` so live `~/.local/state/wheelhouse`
     // is never touched.
     let base_dir = if std::env::var_os("WH_STATE").is_some() {
-        crate::paths::state_dir().join("checkpoints")
+        state_dir.join("checkpoints")
     } else if cfg!(test) {
         std::env::temp_dir().join("wh-test-checkpoints")
     } else {
-        crate::paths::state_dir().join("checkpoints")
+        state_dir.join("checkpoints")
     };
     let tmp_dir = base_dir.join(digest_hex);
     if tmp_dir.exists() {
@@ -321,38 +335,82 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
     if std::fs::create_dir_all(&tmp_dir).is_err() {
         return Err(ReasonCode::CheckpointIncomplete);
     }
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+
     let bundle_file = tmp_dir.join("cp.bundle");
     if std::fs::write(&bundle_file, bundle_bytes).is_err() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(ReasonCode::CheckpointIncomplete);
     }
 
     let Some((src_ref, _)) = cp.bundle.refs.iter().next() else {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(ReasonCode::CheckpointIncomplete);
     };
     let target_ref = format!("refs/wh/checkpoints/{digest_hex}");
     let refspec = format!("+{src_ref}:{target_ref}");
     let bundle_str = bundle_file.to_string_lossy().into_owned();
 
+    // Always delete the temporary checkpoint ref on both success and failure
+    // before releasing `clone_lock` so untrusted objects never stay pinned.
+    struct DeleteCheckpointRef<'a> {
+        git: &'a std::path::Path,
+        env: &'a [(String, String)],
+        clone: &'a std::path::Path,
+        ref_name: &'a str,
+    }
+    impl Drop for DeleteCheckpointRef<'_> {
+        fn drop(&mut self) {
+            let _ = bundles::run_git(self.git, self.env, self.clone, &["update-ref", "-d", self.ref_name]);
+        }
+    }
+    let _ref_guard = DeleteCheckpointRef { git: &settings.git, env: &settings.env, clone: &clone, ref_name: &target_ref };
+
+    let is_headless_mirror = settings.clones.is_none() && bundles::is_mirror_dir(&state_dir, &cp.repo, &clone);
+    let mut fetched_mirror = false;
+
     // `git fetch <bundle>` verifies the bundle against the clone's objects.
+    // On a headless bare mirror lacking a prerequisite commit, fetch from origin once and retry.
     if let Err(e) = bundles::run_git(&settings.git, &settings.env, &clone, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", &bundle_str, &refspec]) {
-        say!("checkpoints: bundle fetch failed for {digest_hex}: {e:#}");
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(ReasonCode::CheckpointIncomplete);
+        if is_headless_mirror {
+            fetched_mirror = true;
+            let env = bundles::default_mirror_git_env(&state_dir, &settings.env);
+            if bundles::ensure_mirror_locked(&clone, &cp.repo, &env, true, &settings.git, settings.network_timeout).is_ok()
+                && bundles::run_git(&settings.git, &settings.env, &clone, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", &bundle_str, &refspec]).is_ok()
+            {
+                // Retried cleanly after fetching missing mirror commits.
+            } else {
+                say!("checkpoints: bundle fetch failed for {digest_hex}: {e:#}");
+                return Err(ReasonCode::CheckpointIncomplete);
+            }
+        } else {
+            say!("checkpoints: bundle fetch failed for {digest_hex}: {e:#}");
+            return Err(ReasonCode::CheckpointIncomplete);
+        }
     }
 
     // Verify fetched ref equals `cp.tip` and descends from `cp.base`.
     let got_tip = bundles::run_git(&settings.git, &settings.env, &clone, &["rev-parse", &target_ref]).map(|s| s.trim().to_string()).unwrap_or_default();
     if got_tip != cp.tip.as_str() {
         say!("checkpoints: bundle tip {got_tip} != manifest tip {} for {digest_hex}", cp.tip);
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(ReasonCode::CheckpointMismatch);
     }
     if bundles::run_git(&settings.git, &settings.env, &clone, &["merge-base", "--is-ancestor", cp.base.as_str(), cp.tip.as_str()]).is_err() {
-        say!("checkpoints: tip {} does not descend from base {} for {digest_hex}", cp.tip, cp.base);
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(ReasonCode::CheckpointMismatch);
+        let retry_ok = if is_headless_mirror && !fetched_mirror {
+            let env = bundles::default_mirror_git_env(&state_dir, &settings.env);
+            bundles::ensure_mirror_locked(&clone, &cp.repo, &env, true, &settings.git, settings.network_timeout).is_ok()
+                && bundles::run_git(&settings.git, &settings.env, &clone, &["merge-base", "--is-ancestor", cp.base.as_str(), cp.tip.as_str()]).is_ok()
+        } else {
+            false
+        };
+        if !retry_ok {
+            say!("checkpoints: tip {} does not descend from base {} for {digest_hex}", cp.tip, cp.base);
+            return Err(ReasonCode::CheckpointMismatch);
+        }
     }
 
     // Scratch worktree at `cp.tip` to recompute tree digest (LFS smudge disabled).
@@ -379,16 +437,16 @@ fn verify_git_and_tree(settings: &Settings, digest_hex: &str, cp: &Checkpoint, b
     ];
     if let Err(e) = bundles::run_git(&settings.git, &checkout_env, &clone, &add) {
         say!("checkpoints: scratch worktree failed for {digest_hex}: {e:#}");
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(ReasonCode::CheckpointIncomplete);
     }
 
     let verified = crate::worker::checkpoint::apply_and_verify(&wt, cp, tar_bytes);
 
-    // Clean up scratch worktree and prune stale admin entries before returning.
+    // Clean up scratch worktree, temp dir, and checkpoint ref before releasing `clone_lock`.
     let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "remove", "-f", "-f", &wt_str]);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    drop(_tmp_guard);
     let _ = bundles::run_git(&settings.git, &settings.env, &clone, &["worktree", "prune"]);
+    drop(_ref_guard);
 
     match verified {
         Ok(_) => Ok(()),
@@ -644,10 +702,15 @@ pub fn pinned_blobs(c: &Connection) -> Result<BTreeSet<String>> {
 
     // 7. Pending worker commands carrying bundle/input/checkpoint digests and
     //    pending record entries queued while a docket's pen is away.
+    //    `exec_outbox.body` stores a serialized `wire::WireCommand` (`{cmd_seq, ..., body}`),
+    //    with fallback to bare `wire::Command` for legacy/test rows.
     let mut st = c.prepare("SELECT body FROM exec_outbox WHERE state = 'pending'")?;
     let outbox_bodies: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     for body_json in outbox_bodies {
-        if let Ok(cmd) = serde_json::from_str::<crate::execution::wire::Command>(&body_json) {
+        let cmd = serde_json::from_str::<crate::execution::wire::WireCommand>(&body_json)
+            .map(|wc| wc.body)
+            .or_else(|_| serde_json::from_str::<crate::execution::wire::Command>(&body_json));
+        if let Ok(cmd) = cmd {
             match cmd {
                 crate::execution::wire::Command::Prepare(p) => {
                     if let Some(src) = &p.source {
@@ -721,16 +784,24 @@ pub fn pinned_blobs(c: &Connection) -> Result<BTreeSet<String>> {
 /// checkpoint manifest) and any blob referenced by record entries.
 pub fn gc_blobs(c: &Connection, older_than: &str) -> Result<usize> {
     let mut pinned = pinned_blobs(c)?;
-    // Also preserve blobs referenced by record entries.
-    let mut st = c.prepare("SELECT envelope FROM entries")?;
-    for env_str in st.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-        if let Ok(env) = serde_json::from_str::<crate::record::Envelope>(&env_str)
+    let pin_envelope = |env_str: &str, pinned: &mut BTreeSet<String>| {
+        if let Ok(env) = serde_json::from_str::<crate::record::Envelope>(env_str)
             && let Ok(bytes) = env.payload_bytes()
             && let Ok(e) = serde_json::from_slice::<crate::record::Entry>(&bytes)
         {
             for b in e.blobs {
                 pinned.insert(b.trim_start_matches("sha256:").to_ascii_lowercase());
             }
+        }
+    };
+    // Preserve blobs referenced by record entries and queued/held Teams outbox entries.
+    let mut st = c.prepare("SELECT envelope FROM entries")?;
+    for env_str in st.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+        pin_envelope(&env_str, &mut pinned);
+    }
+    if let Ok(mut st) = c.prepare("SELECT envelope FROM team_outbox") {
+        for env_str in st.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+            pin_envelope(&env_str, &mut pinned);
         }
     }
     let mut st = c.prepare("SELECT digest FROM blobs WHERE added_at < ?1")?;
@@ -1219,29 +1290,56 @@ mod tests {
             git_ref: "refs/wh/round-head".into(),
         });
 
+        let team_blob = put_blob(&mut store, b"queued team image attachment", OLD_AT);
+        let team_entry = crate::record::Entry {
+            v: 1,
+            docket: "ACME-1".into(),
+            kind: "note".into(),
+            at: OLD_AT.into(),
+            actor: crate::record::entry::Actor::new("person", "owner"),
+            body: Some("attached".into()),
+            data: serde_json::json!({}),
+            blobs: vec![team_blob.as_str().to_string()],
+            replaces: None,
+        };
+        let key = crate::record::keys::Key::generate("owner");
+        let team_env = crate::record::Envelope::sign(&serde_json::to_vec(&team_entry).unwrap(), &key);
+
+        let worker = WorkerId(cs::new_id());
+        let principal = cs::worker_principal(worker);
         {
             let c = store.conn_for_tests();
-            for (seq, cmd, state) in [(1, &prep_cmd, "pending"), (2, &refresh_cmd, "pending"), (3, &acked_cmd, "acked")] {
-                c.execute(
-                    "INSERT INTO exec_outbox (principal, cmd_seq, command_id, lane, run_id, n, body, state, created_at)
-                     VALUES ('worker:1', ?1, ?2, 'run', ?3, 1, ?4, ?5, ?6)",
-                    params![seq, cs::new_id().hex(), run.hex(), serde_json::to_string(cmd).unwrap(), state, OLD_AT],
-                )
-                .unwrap();
-            }
+            c.execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, features, created_at, updated_at)
+                 VALUES (?1, 'host', 'w1', 'k1', 1, 'active', '{}', '[\"refresh.v1\"]', ?2, ?2)",
+                params![worker.hex(), OLD_AT],
+            )
+            .unwrap();
+            // Push real outbox rows via `cs::outbox_push`, which serializes `wire::WireCommand`.
+            cs::outbox_push(c, &principal, crate::execution::wire::Lane::Run, Some(attempt), Some(1), prep_cmd, OLD_AT).unwrap();
+            cs::outbox_push(c, &principal, crate::execution::wire::Lane::Run, Some(attempt), Some(1), refresh_cmd, OLD_AT).unwrap();
+            let acked_wc = cs::outbox_push(c, &principal, crate::execution::wire::Lane::Run, Some(attempt), Some(1), acked_cmd, OLD_AT).unwrap();
+            c.execute("UPDATE exec_outbox SET state = 'acked' WHERE principal = ?1 AND cmd_seq = ?2", params![principal, acked_wc.cmd_seq as i64]).unwrap();
             c.execute(
                 "INSERT INTO exec_record_outbox (seq, docket, kind, data, blobs, run_id, queued_at)
                  VALUES (1, 'S-1', 'observed', '{}', ?1, ?2, ?3)",
                 params![serde_json::to_string(&vec![rec_outbox_blob.as_str()]).unwrap(), run.hex(), OLD_AT],
             )
             .unwrap();
+            c.execute(
+                "INSERT INTO team_outbox (docket, id, envelope, status, created_at)
+                 VALUES ('ACME-1', 'sha256:team1', ?1, 'queued', ?2)",
+                params![serde_json::to_string(&team_env).unwrap(), OLD_AT],
+            )
+            .unwrap();
         }
 
         let removed = gc_blobs(store.conn(), CUTOFF).unwrap();
         assert_eq!(removed, 1, "only the acked outbox bundle should be collected");
-        assert!(store.has_blob(prep_bundle.hex()).unwrap());
-        assert!(store.has_blob(refresh_bundle.hex()).unwrap());
-        assert!(store.has_blob(rec_outbox_blob.hex()).unwrap());
-        assert!(!store.has_blob(acked_bundle.hex()).unwrap());
+        assert!(store.has_blob(prep_bundle.hex()).unwrap(), "pending WireCommand::Prepare bundle preserved");
+        assert!(store.has_blob(refresh_bundle.hex()).unwrap(), "pending WireCommand::Refresh bundle preserved");
+        assert!(store.has_blob(rec_outbox_blob.hex()).unwrap(), "exec_record_outbox blob preserved");
+        assert!(store.has_blob(team_blob.hex()).unwrap(), "team_outbox envelope blob preserved");
+        assert!(!store.has_blob(acked_bundle.hex()).unwrap(), "acked outbox bundle collected");
     }
 }

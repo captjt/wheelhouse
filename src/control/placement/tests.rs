@@ -35,7 +35,7 @@ async fn s141_t23_refs_repos_and_git_ref_resolution() {
     let settings_path = tmp.join("settings.json");
     let build_lua = cfg_dir.join("build.lua");
     let repo_dir = tmp.join("repos/api");
-    let mirror_dir = state_dir.join("publisher/acme/mirror-only.git");
+    let mirror_dir = state_dir.join("mirrors/acme/mirror-only.git");
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::create_dir_all(&repo_dir).unwrap();

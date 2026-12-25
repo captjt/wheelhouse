@@ -153,8 +153,8 @@ just setup
 
 Add your repos in **Settings → Repos** (in either app, or with `wh settings`).
 On a single Mac, set each repo's local checkout path; on a Fleet v2 control
-plane, `checkout` is optional and falls back to a bare Git mirror under
-`~/.local/state/wheelhouse/publisher/<owner>/<name>.git`. Review is off until
+plane, `checkout` is optional and falls back to an isolated bare Git mirror under
+`~/.local/state/wheelhouse/mirrors/<owner>/<name>.git`. Review is off until
 you turn it on; Build is on as soon as a repo is configured:
 
 - **Review:** add your repos in **Settings → Repos**, then turn Review on in

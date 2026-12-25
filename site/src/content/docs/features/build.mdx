@@ -23,8 +23,8 @@ before it posts.
 
 1. Add your repos in **Settings → Repos** (in either app, or with
    `wh settings`). On a Fleet v2 control plane, `checkout` is optional:
-   Build, bundles, checkpoints, lineages, and checks fall back to the
-   publisher's bare mirror under `<state_dir>/publisher/<owner>/<name>.git`
+   Build, bundles, checkpoints, lineages, and checks fall back to an isolated
+   bare mirror under `<state_dir>/mirrors/<owner>/<name>.git`
    (while workers declare their own local clones in `worker.json` or
    `config.v1`). Build shares the repos you set up for Review. If you want
    Lua functions (`effort`) or outward settings (`agents.*`, `path`,
@@ -228,7 +228,7 @@ again.
 
 | Key | What | Default |
 | --- | --- | --- |
-| `repos["owner/name"]` | `checkout` (optional on a Fleet v2 control plane, falling back to `<state_dir>/publisher/<owner>/<name>.git`), `notes`, `base`, `plan` (`"full"`, `"summary"`, `false`), and `checks` ([Verify](/features/verify/)) | `review.lua`'s repos |
+| `repos["owner/name"]` | `checkout` (optional on a Fleet v2 control plane, falling back to `<state_dir>/mirrors/<owner>/<name>.git`), `notes`, `base`, `plan` (`"full"`, `"summary"`, `false`), and `checks` ([Verify](/features/verify/)) | `review.lua`'s repos |
 | `sources.github` | `{ label = "agent" }`: labeled issues assigned to you start a Build | off |
 | `sources.linear` | `{ teams, label, cycle, skip_label }` | off |
 | `builder`, `checker` | `"claude"`, `"codex"`, `"agy"`, `"pi"`, or `{ agent, extra_args, effort }` | `"claude"` |

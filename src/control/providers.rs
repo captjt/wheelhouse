@@ -15,7 +15,7 @@
 use anyhow::{Result, anyhow};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -85,15 +85,21 @@ pub fn provider_named(c: &Connection, name: &str) -> Result<Option<ProviderId>> 
 }
 
 #[allow(clippy::result_large_err)]
-fn owner(h: &HeaderMap) -> std::result::Result<(), ApiError> {
-    match h.get(header::AUTHORIZATION) {
-        None => Ok(()),
-        Some(_) => Err(api_error(ErrorCode::Forbidden, "Provider routes are the owner's: an agent token can't use them.")),
+fn owner(shared: &Shared, h: &HeaderMap, verified_owner: Option<&crate::control::auth::OwnerToken>) -> std::result::Result<(), ApiError> {
+    let Some(_) = h.get(header::AUTHORIZATION) else {
+        return Ok(());
+    };
+    if let Some(tok) = crate::control::auth::parse_bearer(h)
+        && tok.starts_with(crate::control::auth::OWNER_TOKEN_PREFIX)
+        && (verified_owner.is_some() || crate::control::auth::verify(shared, tok).is_some())
+    {
+        return Ok(());
     }
+    Err(api_error(ErrorCode::Forbidden, "Provider routes are the owner's: an agent token can't use them."))
 }
 
-async fn list_route(State(shared): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(e) = owner(&headers) {
+async fn list_route(State(shared): State<Shared>, owner_tok: Option<Extension<crate::control::auth::OwnerToken>>, headers: HeaderMap) -> Response {
+    if let Err(e) = owner(&shared, &headers, owner_tok.as_deref()) {
         return error(e);
     }
     let sh = shared.clone();
@@ -129,8 +135,8 @@ pub fn list(shared: &Shared) -> Result<Value> {
     Ok(json!({ "providers": providers }))
 }
 
-async fn one_route(State(shared): State<Shared>, Path(name): Path<String>, headers: HeaderMap) -> Response {
-    if let Err(e) = owner(&headers) {
+async fn one_route(State(shared): State<Shared>, Path(name): Path<String>, owner_tok: Option<Extension<crate::control::auth::OwnerToken>>, headers: HeaderMap) -> Response {
+    if let Err(e) = owner(&shared, &headers, owner_tok.as_deref()) {
         return error(e);
     }
     let sh = shared.clone();
@@ -172,8 +178,14 @@ pub struct ProviderCommand {
     pub grant: Option<GrantChange>,
 }
 
-async fn command_route(State(shared): State<Shared>, Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(e) = owner(&headers) {
+async fn command_route(
+    State(shared): State<Shared>,
+    Path(name): Path<String>,
+    owner_tok: Option<Extension<crate::control::auth::OwnerToken>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = owner(&shared, &headers, owner_tok.as_deref()) {
         return error(e);
     }
     let cmd: ProviderCommand = match serde_json::from_slice(&body) {

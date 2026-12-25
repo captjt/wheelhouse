@@ -247,6 +247,9 @@ impl Worker {
     /// and recovery again whenever Rex's `instance_id` changes, read each time
     /// the hub's follower reconnects.
     pub async fn run(&self) {
+        if self.settings.probe {
+            let _ = self.path_env().await;
+        }
         let started = Instant::now();
         let mut was_connected = false;
         let mut booted = false;

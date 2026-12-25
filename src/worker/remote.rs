@@ -517,6 +517,9 @@ impl Worker {
                 "{who} names its dockets {p}-, as this hub does: one name would mean two dockets. Give one hub another prefix first (on the Studio, as a new fleet node: fleet.prefix S). Nothing was sent, and the code is still good"
             );
         }
+        if self.settings.probe {
+            let _ = self.path_env().await;
+        }
         let key = self.signer.keyid();
         let label = name.map(str::to_string).unwrap_or_else(default_label);
         let req = Enroll { v: 1, code: code.to_string(), kind: EnrollKind::Host, key: key.clone(), label: label.clone(), capabilities: Some(self.capabilities()), prior: None };
@@ -655,7 +658,16 @@ impl Worker {
                 ),
             }
         }
-        self.journal(|j| j.forget_meta(&format!("{META}{}.", pin.control)))?;
+        let control_hex = pin.control.hex();
+        self.journal(|j| {
+            j.tx(|t| {
+                t.forget_meta(&format!("{META}{}.", pin.control))?;
+                t.forget_meta(&format!("{}{control_hex}", super::config::META_CONFIG_PREFIX))?;
+                t.forget_meta(&format!("{}{control_hex}.", super::META_ADOPTED_PREFIX))?;
+                Ok(())
+            })
+        })?;
+        self.clear_control_state(pin.control);
         // Still another control plane's, pinned or not.
         lock(&self.remote.known).remove(&pin.control);
         lock(&self.remote.links).remove(&pin.control);

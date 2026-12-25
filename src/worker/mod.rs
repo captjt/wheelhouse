@@ -548,6 +548,25 @@ impl Worker {
 
     /// Record an adopted hand-opened pane from `control` without disturbing the pane.
     pub fn adopt_pane(&self, control: ControlId, a: &crate::execution::wire::AdoptPane) -> Result<()> {
+        if (self.is_remote(control) || self.admit.get().is_none()) && !self.grant(control).is_some_and(|g| g.trust == crate::execution::worker::TrustClass::Owner) {
+            anyhow::bail!("control plane {} lacks Owner trust to adopt local panes", control.short());
+        }
+        let locked_off = self.live_config.read().unwrap_or_else(|e| e.into_inner()).locked_keys.contains("report_unmanaged") && !self.effective_report_unmanaged();
+        if locked_off {
+            anyhow::bail!("report_unmanaged is locally locked off on this worker");
+        }
+        match self.observe.pane(&a.block) {
+            observe::Seen::Here(p) if p.is_agent() => {}
+            observe::Seen::Here(_) => anyhow::bail!("pane {} is not running an agent", a.block),
+            _ => anyhow::bail!("pane {} is not present on this worker", a.block),
+        }
+        let managed_open = self.read(|t| Ok(open_launches(t)?.iter().any(|l| l.block() == Some(a.block.as_str()))))?;
+        if managed_open {
+            anyhow::bail!("pane {} is already held by an open managed launch", a.block);
+        }
+        if self.partition.contains(&a.block) && self.partition.holder(&a.block).is_none_or(|h| h.control != control) {
+            anyhow::bail!("pane {} is already held by another control plane", a.block);
+        }
         let entry = AdoptedPane { control, block: a.block.clone(), docket: a.docket.clone(), binding: a.binding, generation: a.generation };
         let key = format!("{META_ADOPTED_PREFIX}{}.{}", control.hex(), a.binding.hex());
         let json = serde_json::to_string(&entry)?;
@@ -581,7 +600,8 @@ impl Worker {
         let _ = self.journal(|j| j.forget_meta(&key));
         if let Some(a) = removed {
             let still_held = self.mem(|m| m.adopted.values().any(|x| x.block == a.block));
-            if !still_held {
+            let managed_open = self.read(|t| Ok(open_launches(t)?.iter().any(|l| l.block() == Some(a.block.as_str())))).unwrap_or(true);
+            if !still_held && !managed_open {
                 self.partition.remove(&a.block);
             }
             self.events.notify_waiters();
@@ -667,6 +687,50 @@ impl Worker {
         }
         self.sync_rex_setting();
         self.sync_power_override(power_ov);
+        self.events.notify_waiters();
+    }
+
+    /// Clear in-memory remote config, adopted pane holds, and cached state for `control`
+    /// when leaving it (`wh worker leave`), recomputing effective config/Rex/power/probes.
+    pub(super) fn clear_control_state(&self, control: ControlId) {
+        let power_ov = {
+            let mut lc = self.live_config.write().unwrap_or_else(|e| e.into_inner());
+            lc.remote_by_control.remove(&control);
+            lc.applied_revision.remove(&control);
+            lc.recompute();
+            (lc.effective.power_keep_awake, lc.effective.power_on_battery)
+        };
+        probe::invalidate();
+        self.sync_rex_setting();
+        self.sync_power_override(power_ov);
+        let dropped_blocks: Vec<String> = self.mem(|m| {
+            let mut blocks = Vec::new();
+            m.adopted.retain(|(c, _), a| {
+                if *c == control {
+                    blocks.push(a.block.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            m.features.remove(&control);
+            m.remote_seen.remove(&control);
+            m.unmanaged_seen.remove(&control);
+            m.rpc_replies.remove(&control);
+            blocks
+        });
+        let open_blocks: BTreeSet<String> = self.read(open_launches).map(|v| v.into_iter().filter_map(|l| l.block().map(str::to_string)).collect()).unwrap_or_default();
+        for blk in dropped_blocks {
+            let still_adopted = self.mem(|m| m.adopted.values().any(|x| x.block == blk));
+            if !still_adopted && !open_blocks.contains(&blk) {
+                self.partition.remove(&blk);
+            }
+        }
+        for (blk, h) in self.partition.remotes() {
+            if h.control == control && !open_blocks.contains(&blk) && !self.mem(|m| m.adopted.values().any(|x| x.block == blk)) {
+                self.partition.remove(&blk);
+            }
+        }
         self.events.notify_waiters();
     }
 
@@ -912,6 +976,9 @@ pub async fn run_embedded(shared: crate::hub::Shared) {
             say!("worker: recovering pending checkpoints: {e:#}");
         }
     });
+    if w.settings.probe {
+        let _ = w.path_env().await;
+    }
     w.run().await;
 }
 

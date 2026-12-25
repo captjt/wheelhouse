@@ -21,8 +21,8 @@ With the hub running (`wh up`; [README.md](../README.md) has the steps):
    `~/.config/wheelhouse/review.lua` / `~/.config/wheelhouse/build.lua`,
    read with LuaJIT (`brew install luajit`)). On a Fleet v2 control plane,
    `checkout` is optional: when omitted, Build, bundles, checkpoints,
-   lineages, and checks fall back to the publisher's bare mirror under
-   `<WH_STATE>/publisher/<owner>/<name>.git`.
+   lineages, and checks fall back to an isolated bare mirror under
+   `<WH_STATE>/mirrors/<owner>/<name>.git`.
 2. Sign in to GitHub with `gh auth login`. The hub opens PRs with your
    `gh` login (or `WH_PUBLISHER_GIT` / `WH_PUBLISHER_GH` overrides, and
    `WH_GIT_HOST` for GitHub Enterprise Server).
@@ -135,7 +135,7 @@ the hub at another file. Settings, in the apps, changes what isn't code
 
 | Key | What | Default |
 | --- | --- | --- |
-| `repos["owner/name"]` | `checkout` (optional on a Fleet v2 control plane, which falls back to `<WH_STATE>/publisher/<owner>/<name>.git`), `notes`, `base`, `plan` (`"full"`, `"summary"`, `false`), and `checks`: witnessed checks the hub runs itself ([verify.md](verify.md)). Repos can also be managed in Settings → Repos. | `review.lua`'s repos |
+| `repos["owner/name"]` | `checkout` (optional on a Fleet v2 control plane, which falls back to `<WH_STATE>/mirrors/<owner>/<name>.git`), `notes`, `base`, `plan` (`"full"`, `"summary"`, `false`), and `checks`: witnessed checks the hub runs itself ([verify.md](verify.md)). Repos can also be managed in Settings → Repos. | `review.lua`'s repos |
 | `sources.github` | `{ label = "agent" }`: open issues assigned to you, in Build's repos, with the label start a Build | off |
 | `sources.linear` | `{ teams, label, cycle, skip_label }`: Linear issues assigned to you start a Build or are offered one (below) | off |
 | `builder`, `checker` | `"claude"`, `"codex"`, `"agy"`, `"pi"`, or `{ agent, extra_args, effort }` | `"claude"`, `"claude"` |

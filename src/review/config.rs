@@ -185,7 +185,7 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
         }
         let checkout = match r["checkout"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => crate::paths::expand(p),
-            None => crate::control::publisher::push::bare_clone_path(&crate::paths::state_dir(), slug).unwrap_or_default(),
+            None => crate::control::bundles::mirror_path(&crate::paths::state_dir(), slug).unwrap_or_default(),
         };
         let post = posting::parse(&r["post"], &format!("repos[\"{slug}\"].post"))?;
         let placement = match r["placement"].as_str() {

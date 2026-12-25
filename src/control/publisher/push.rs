@@ -84,8 +84,11 @@ pub fn validated_bin_override(env_var: &str) -> std::result::Result<Option<PathB
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err(format!("{env_var} contains control characters"));
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '*' | '?' | '[' | ']' | '!' | '#' | '~'))
+    {
+        return Err(format!("{env_var} contains disallowed characters"));
     }
     let p = PathBuf::from(trimmed);
     if !p.is_absolute() {
@@ -118,11 +121,11 @@ pub fn validate_git_host(raw: &str) -> std::result::Result<String, String> {
 }
 
 /// Configured Git host from `WH_GIT_HOST` (default `"github.com"`).
-/// Invalid values are rejected and fall back to `"github.com"`.
-pub fn git_host() -> String {
+/// Fails closed if `WH_GIT_HOST` is set to a non-empty invalid hostname.
+pub fn git_host() -> std::result::Result<String, String> {
     match std::env::var("WH_GIT_HOST") {
-        Ok(raw) if !raw.trim().is_empty() => validate_git_host(&raw).unwrap_or_else(|_| "github.com".to_string()),
-        _ => "github.com".to_string(),
+        Ok(raw) if !raw.trim().is_empty() => validate_git_host(&raw),
+        _ => Ok("github.com".to_string()),
     }
 }
 
@@ -184,42 +187,44 @@ pub struct GitEnv {
 }
 
 impl GitEnv {
-    /// Effective Git host for this environment: `extra_env`'s `WH_GIT_HOST` (when valid),
-    /// else `git_host()` (`WH_GIT_HOST` env var or `"github.com"`).
-    pub fn effective_host(&self) -> String {
+    /// Effective Git host for this environment: `extra_env`'s `WH_GIT_HOST` (fail-closed
+    /// when non-empty), else `git_host()` (`WH_GIT_HOST` env var or `"github.com"`).
+    pub fn effective_host(&self) -> std::result::Result<String, String> {
         if let Some((_, raw)) = self.extra_env.iter().find(|(k, _)| k == "WH_GIT_HOST")
-            && let Ok(h) = validate_git_host(raw)
+            && !raw.trim().is_empty()
         {
-            return h;
+            return validate_git_host(raw);
         }
         git_host()
     }
 
     /// Canonical git remote URL for `repo`. Outside test and fault builds, always HTTPS on the configured Git host.
-    pub fn remote_url(&self, repo: &str) -> String {
+    pub fn remote_url(&self, repo: &str) -> std::result::Result<String, String> {
         let lower = repo.trim().to_ascii_lowercase();
         #[cfg(any(test, feature = "faults"))]
         {
             if let Some((_, base)) = self.extra_env.iter().find(|(k, _)| k == "WH_GIT_BASE") {
-                return if base.ends_with(".git") { base.clone() } else { format!("{}/{lower}.git", base.trim_end_matches('/')) };
+                return Ok(if base.ends_with(".git") { base.clone() } else { format!("{}/{lower}.git", base.trim_end_matches('/')) });
             }
             if let Ok(base) = std::env::var("WH_GIT_BASE")
                 && !base.is_empty()
             {
-                return if base.ends_with(".git") { base } else { format!("{}/{lower}.git", base.trim_end_matches('/')) };
+                return Ok(if base.ends_with(".git") { base } else { format!("{}/{lower}.git", base.trim_end_matches('/')) });
             }
         }
-        format!("https://{}/{lower}.git", self.effective_host())
+        Ok(format!("https://{}/{lower}.git", self.effective_host()?))
     }
 
-    /// The credential helper argument using the fixed absolute `gh` binary (never `PATH`).
+    /// The credential helper argument using the fixed absolute `gh` binary (never `PATH`),
+    /// with POSIX single-quote escaping as defense in depth.
     pub fn credential_helper_arg(&self) -> std::result::Result<String, String> {
         let bin: PathBuf = match &self.gh_bin {
             Some(p) if p.is_absolute() => p.clone(),
             Some(p) => return Err(format!("gh override path {} must be absolute", p.display())),
             None => resolve_gh_bin_path()?,
         };
-        Ok(format!("credential.helper=!'{}' auth git-credential", bin.display()))
+        let escaped = bin.to_string_lossy().replace('\'', "'\\''");
+        Ok(format!("credential.helper=!'{}' auth git-credential", escaped))
     }
 }
 
@@ -280,7 +285,8 @@ pub fn parse_owner_host(hosts_yml: &str, host: &str) -> Option<(String, String)>
 /// Extract ONLY the configured Git host's (`WH_GIT_HOST`, default `github.com`)
 /// `user` and `git_protocol` from an owner `hosts.yml`.
 pub fn parse_owner_github_host(hosts_yml: &str) -> Option<(String, String)> {
-    parse_owner_host(hosts_yml, &git_host())
+    let host = git_host().ok()?;
+    parse_owner_host(hosts_yml, &host)
 }
 
 /// Ensure `<state_dir>/publisher/gh` exists as a `0700` owned non-symlink directory,
@@ -288,7 +294,8 @@ pub fn parse_owner_github_host(hosts_yml: &str) -> Option<(String, String)> {
 /// no host overrides), and optionally refresh `hosts.yml` with ONLY the configured Git host's
 /// `user` and `git_protocol` copied from the owner's `gh` config dir.
 pub fn ensure_gh_config_dir(gh_dir: &Path, owner_gh_dir: Option<&Path>, refresh_hosts: bool) -> std::result::Result<(), String> {
-    ensure_gh_config_dir_for_host(gh_dir, owner_gh_dir, refresh_hosts, &git_host())
+    let host = git_host()?;
+    ensure_gh_config_dir_for_host(gh_dir, owner_gh_dir, refresh_hosts, &host)
 }
 
 /// Like [`ensure_gh_config_dir`], targeting an explicit Git host name.
@@ -406,7 +413,7 @@ impl std::fmt::Display for PushError {
 }
 
 /// Git remote URL for `repo` (GitHub HTTPS; `WH_GIT_BASE` only in test/fault builds).
-pub fn remote_url(repo: &str) -> String {
+pub fn remote_url(repo: &str) -> std::result::Result<String, String> {
     GitEnv::default().remote_url(repo)
 }
 
@@ -478,7 +485,8 @@ async fn run_git_in(dir: Option<&Path>, args: &[&str], env: &GitEnv, require_cre
         Err(_) => None,
     };
     if require_cred_helper && let Some(ref gh_cfg) = env.gh_config_dir {
-        ensure_gh_config_dir_for_host(gh_cfg, None, false, &env.effective_host()).map_err(GitRunError::Spawn)?;
+        let host = env.effective_host().map_err(GitRunError::Spawn)?;
+        ensure_gh_config_dir_for_host(gh_cfg, None, false, &host).map_err(GitRunError::Spawn)?;
     }
 
     let mut cmd = Command::new(&git_path);
@@ -734,22 +742,11 @@ enum CloneError {
     Local(String),
 }
 
-/// Ensure the publisher's bare mirror at `<state_dir>/publisher/<owner>/<name>.git`
-/// exists, has valid permissions and canonical origin config, and return its path.
-pub async fn ensure_bare_mirror(state_dir: &Path, repo: &str, env: &GitEnv) -> anyhow::Result<PathBuf> {
-    let clone_dir = bare_clone_path(state_dir, repo).map_err(anyhow::Error::msg)?;
-    ensure_bare_clone(&clone_dir, repo, env).await.map_err(|e| match e {
-        CloneError::AuthExpired(s) => anyhow::anyhow!("git authentication failed mirroring {repo}: {s}"),
-        CloneError::Local(s) => anyhow::anyhow!("{s}"),
-    })?;
-    Ok(clone_dir)
-}
-
 /// Ensure the publisher's own bare clone exists at `clone_dir` (checking symlinks, uid, and
 /// `0700` permissions on every component under `<WH_STATE>/publisher/`), rewrite its config
 /// whole from the fixed template, and verify its resolved remote URL.
 async fn ensure_bare_clone(clone_dir: &Path, repo: &str, env: &GitEnv) -> std::result::Result<(), CloneError> {
-    let canonical = env.remote_url(repo);
+    let canonical = env.remote_url(repo).map_err(CloneError::Local)?;
     check_publisher_chain_existing(clone_dir).map_err(CloneError::Local)?;
 
     if clone_dir.join("HEAD").exists() {
@@ -882,7 +879,7 @@ fn is_malformed_bundle_stderr(stderr: &str) -> bool {
 /// git/credential environment without touching the publisher's bare clone
 /// (avoids racing with an in-flight push on `<state_dir>/publisher/...`).
 pub async fn ls_remote_stateless_with(repo: &str, branch: &str, env: &GitEnv) -> std::result::Result<Option<GitOid>, ProviderError> {
-    let url = env.remote_url(repo);
+    let url = env.remote_url(repo).map_err(ProviderError::Local)?;
     let full_ref = format!("refs/heads/{branch}");
     let out = run_git_net(None, &["ls-remote", "--end-of-options", &url, &full_ref], env).await.map_err(|e| match e {
         GitRunError::Spawn(s) => ProviderError::Local(s),
@@ -977,7 +974,7 @@ pub async fn prepare_bundle_ref(
     }
 
     // 3. First fetch from origin so the publisher's bare clone has current remote commits.
-    let url = env.remote_url(repo);
+    let url = env.remote_url(repo).map_err(BundleCheckError::Local)?;
     let origin_out = run_git_net(Some(clone_dir), &["fetch", "--no-tags", "--quiet", "--end-of-options", &url, "+refs/heads/*:refs/remotes/origin/*"], env)
         .await
         .map_err(|e| BundleCheckError::Local(e.to_string()))?;
@@ -1151,7 +1148,7 @@ pub async fn git_push_with(clone_dir: &Path, repo: &str, branch: &str, local_ref
     if !clone_dir.join("HEAD").exists() {
         return Err(PushError::Local(format!("publisher bare clone {} does not exist", clone_dir.display())));
     }
-    let url = env.remote_url(repo);
+    let url = env.remote_url(repo).map_err(PushError::Local)?;
     if let Err(why) = rewrite_clone_config(clone_dir, &url) {
         return Err(PushError::Local(why));
     }
@@ -1236,9 +1233,16 @@ mod r5_tests {
         assert!(super::validate_git_host("bad..host").is_err());
         assert!(super::validate_git_host("bad host").is_err());
 
-        // GitEnv::remote_url respects custom WH_GIT_HOST.
+        // GitEnv::remote_url respects custom WH_GIT_HOST and fails closed on invalid hosts.
         let env = super::GitEnv { extra_env: vec![("WH_GIT_HOST".into(), "git.acme.internal".into())], ..Default::default() };
-        assert_eq!(env.remote_url("Acme/App"), "https://git.acme.internal/acme/app.git");
+        assert_eq!(env.remote_url("Acme/App").unwrap(), "https://git.acme.internal/acme/app.git");
+        let bad_env = super::GitEnv { extra_env: vec![("WH_GIT_HOST".into(), "https://evil.example/path".into())], ..Default::default() };
+        assert!(bad_env.effective_host().is_err(), "invalid extra_env WH_GIT_HOST must fail closed");
+        assert!(bad_env.remote_url("Acme/App").is_err(), "invalid WH_GIT_HOST must not fall back to github.com");
+        {
+            let _g = crate::settings::EnvGuard::set(&[("WH_GIT_HOST", Some(std::path::Path::new("bad host!")))]);
+            assert!(super::git_host().is_err(), "invalid WH_GIT_HOST env var must fail closed");
+        }
 
         // parse_owner_host + ensure_gh_config_dir_for_host isolate custom host cleanly.
         let hosts_yml =
@@ -1271,6 +1275,14 @@ mod r5_tests {
             let _g = crate::settings::EnvGuard::set(&[("WH_PUBLISHER_GH", Some(fake_exec.as_path()))]);
             assert_eq!(super::resolve_gh_bin_path().unwrap(), fake_exec);
         }
+        // Reject single quotes and shell metacharacters in WH_PUBLISHER_GH / WH_PUBLISHER_GIT.
+        for bad in ["/tmp/o'evil/gh", "/tmp/a;b/gh", "/tmp/$(id)/gh", "/tmp/a|b/gh"] {
+            let _g = crate::settings::EnvGuard::set(&[("WH_PUBLISHER_GH", Some(std::path::Path::new(bad)))]);
+            assert!(super::validated_bin_override("WH_PUBLISHER_GH").is_err(), "disallowed path {bad:?} must be rejected");
+        }
+        // Defense in depth: credential_helper_arg POSIX-escapes single quotes in gh_bin.
+        let quoted_env = super::GitEnv { gh_bin: Some(std::path::PathBuf::from("/tmp/o'reilly/gh")), ..Default::default() };
+        assert_eq!(quoted_env.credential_helper_arg().unwrap(), "credential.helper=!'/tmp/o'\\''reilly/gh' auth git-credential");
 
         // Dynamic node name in auth-expired alerts (no hardcoded "studio").
         let store = crate::store::Store::in_memory().unwrap();

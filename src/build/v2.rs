@@ -537,7 +537,11 @@ pub async fn start(shared: &Shared, cfg: &Config, t: &mut Task) -> Result<()> {
         let k = if t.source == "github" { t.key.rsplit('#').next().unwrap_or(&t.key).to_string() } else { t.key.to_lowercase() };
         format!("{}{}-{}", cfg.branch_prefix, k, steps::slug(&t.title, 40)).trim_end_matches('-').to_string()
     });
-    let url = format!("{}/{}.git", std::env::var("WH_GIT_BASE").unwrap_or_else(|_| format!("https://{}", crate::control::publisher::push::git_host())), t.repo);
+    let base_url = match std::env::var("WH_GIT_BASE") {
+        Ok(b) if !b.trim().is_empty() => b,
+        _ => format!("https://{}", crate::control::publisher::push::git_host().map_err(anyhow::Error::msg)?),
+    };
+    let url = format!("{base_url}/{}.git", t.repo);
     let remote = git(
         &checkout,
         &["-c", "credential.helper=", "-c", &format!("credential.helper=!'{}' auth git-credential", github::gh_bin().display()), "ls-remote", "--heads", &url, &branch],

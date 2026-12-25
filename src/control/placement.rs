@@ -498,7 +498,7 @@ fn configured_repo_entries() -> BTreeMap<String, (PathBuf, Option<String>)> {
 }
 
 /// Find Studio's local git directory for `repo`: configured checkout first,
-/// else the publisher's bare mirror `<WH_STATE>/publisher/<owner>/<name>.git`.
+/// else the headless bare mirror `<WH_STATE>/mirrors/<owner>/<name>.git`.
 /// Also returns any configured default base branch name.
 pub fn repo_git_dir(repo: &str) -> Option<(PathBuf, Option<String>)> {
     if !valid_repo_slug(repo) {
@@ -511,8 +511,9 @@ pub fn repo_git_dir(repo: &str) -> Option<(PathBuf, Option<String>)> {
     {
         return Some((checkout.clone(), base.clone()));
     }
-    let mirror = crate::paths::state_dir().join("publisher").join(format!("{repo}.git"));
-    if mirror.is_dir() {
+    if let Ok(mirror) = crate::control::bundles::mirror_path(&crate::paths::state_dir(), repo)
+        && mirror.is_dir()
+    {
         return Some((mirror, cfg_base));
     }
     None
@@ -585,7 +586,7 @@ pub fn resolve_git_ref(repo: &str, git_ref: Option<&str>) -> std::result::Result
         return Err(api_error(ErrorCode::InvalidSpec, format!("Git ref {r:?} isn't a valid branch or ref name.")));
     }
     let Some((dir, cfg_base)) = repo_git_dir(repo) else {
-        return Err(api_error(ErrorCode::InvalidSpec, format!("Repo {repo} has no configured clone or publisher mirror on this hub: pass an explicit 40-char commit head.")));
+        return Err(api_error(ErrorCode::InvalidSpec, format!("Repo {repo} has no configured clone or bare mirror on this hub: pass an explicit 40-char commit head.")));
     };
     if let Some(r) = trimmed {
         let mut candidates = Vec::new();
@@ -624,7 +625,7 @@ async fn refs_route(Query(q): Query<RefsQuery>) -> Response {
     }
     let res = tokio::task::spawn_blocking(move || -> std::result::Result<RepoRefs, Box<ApiError>> {
         let Some((dir, cfg_base)) = repo_git_dir(&repo) else {
-            return Err(Box::new(api_error(ErrorCode::NotFound, format!("Repo {repo} has no configured clone or publisher mirror on this hub."))));
+            return Err(Box::new(api_error(ErrorCode::NotFound, format!("Repo {repo} has no configured clone or bare mirror on this hub."))));
         };
         git_refs_in(&dir, &repo, cfg_base.as_deref()).map_err(|e| Box::new(api_error(ErrorCode::Unavailable, format!("Couldn't read refs for {repo}: {e:#}"))))
     })
@@ -636,10 +637,10 @@ async fn refs_route(Query(q): Query<RefsQuery>) -> Response {
     }
 }
 
-/// Scan `<WH_STATE>/publisher/<owner>/<name>.git` bare mirrors (non-symlink directories only).
+/// Scan `<WH_STATE>/mirrors/<owner>/<name>.git` bare mirrors (non-symlink directories only).
 fn publisher_mirror_repos() -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    let root = crate::paths::state_dir().join("publisher");
+    let root = crate::paths::state_dir().join("mirrors");
     let Ok(owners) = std::fs::read_dir(&root) else { return out };
     for owner_entry in owners.flatten() {
         let Ok(ft) = owner_entry.file_type() else { continue };
@@ -647,7 +648,7 @@ fn publisher_mirror_repos() -> BTreeSet<String> {
             continue;
         }
         let owner = owner_entry.file_name().to_string_lossy().into_owned();
-        if owner == "gh" || owner.starts_with('.') {
+        if owner.starts_with('.') {
             continue;
         }
         let Ok(repos) = std::fs::read_dir(owner_entry.path()) else { continue };
@@ -724,12 +725,12 @@ async fn repos_route(State(shared): State<Shared>) -> Response {
                 entry.default_branch = base.or_else(|| exists.then(|| head_branch_fast(&checkout)).flatten());
             }
         }
-        let pub_root = crate::paths::state_dir().join("publisher");
+        let mirrors_root = crate::paths::state_dir().join("mirrors");
         for slug in publisher_mirror_repos() {
             let entry = by_repo.entry(slug.clone()).or_insert_with(|| RepoInfo { repo: slug.clone(), configured: false, mirror: false, workers: Vec::new(), default_branch: None });
             entry.mirror = true;
             if entry.default_branch.is_none() {
-                entry.default_branch = head_branch_fast(&pub_root.join(format!("{slug}.git")));
+                entry.default_branch = head_branch_fast(&mirrors_root.join(format!("{slug}.git")));
             }
         }
         for (label, repos) in worker_repos {

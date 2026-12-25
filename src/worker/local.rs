@@ -1255,11 +1255,7 @@ impl Agents {
         let Some(pin) = pin else {
             return (StatusCode::OK, Json(json!({}))).into_response();
         };
-        let cwd = v["payload"]["cwd"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| l.activation.as_ref().and_then(|a| a.activate.as_ref()).map(|a| std::path::PathBuf::from(&a.launch.cwd)));
+        let cwd = l.activation.as_ref().and_then(|a| a.activate.as_ref()).map(|a| std::path::PathBuf::from(&a.launch.cwd));
         let repo = match cwd {
             Some(c) => tokio::time::timeout(std::time::Duration::from_millis(500), tokio::task::spawn_blocking(move || crate::memory::repo_of_dir(&c)))
                 .await

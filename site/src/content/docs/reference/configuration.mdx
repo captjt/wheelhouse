@@ -29,7 +29,8 @@ running a second hub, tests, and odd setups.
   - worker/
     - journal.db worker link, run, and config journal
     - worker.pid PID file for the thin `wh worker serve` daemon
-  - publisher/ bare Git mirrors (`<owner>/<name>.git`) used when a repo has no local `checkout`
+  - mirrors/ headless bare Git mirrors (`<owner>/<name>.git`) used when a repo has no local `checkout`
+  - publisher/ isolated bare clones and `gh` config used exclusively by the outward publisher
   - models/ the embedding model memory is found by meaning with (`wh memory model`)
 - ~/.local/share/wheelhouse/
   - review/ each PR's working state
@@ -45,8 +46,9 @@ limits, sources, guides, memory, notifications, prices, display profiles
 (`ui.desktop`, `ui.phone`), and saved views (`ui.views`). Values in
 `settings.json` override `review.lua` and `build.lua`. On a Fleet v2 control
 plane, a repo's local `checkout` is optional: when omitted, Review, Build,
-bundles, checkpoints, and outward pushes fall back to bare Git mirrors under
-`~/.local/state/wheelhouse/publisher/<owner>/<name>.git`.
+bundles, checkpoints, and witnessed check repeats fall back to isolated bare
+Git mirrors under `~/.local/state/wheelhouse/mirrors/<owner>/<name>.git`
+(separate from the outward publisher's clones under `publisher/`).
 
 `review.lua` and `build.lua` are optional Lua files that return a table, read
 with LuaJIT (`brew install luajit`). Keep them for what Settings won't edit:

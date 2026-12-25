@@ -295,12 +295,20 @@ impl Worker {
     pub fn capabilities(&self) -> crate::execution::worker::Capabilities {
         use crate::execution::spec::IsolationMode;
         use crate::execution::worker::{Capabilities, Limits, ProtocolRange, WorkspaceCaps};
-        let (agents, tools) = if self.settings.probe {
+        let (mut agents, tools) = if self.settings.probe {
             let p = super::probe::probe_cached(&self.effective_path_sync());
             (p.agents, p.tools)
         } else {
             (super::probe::default_agents(), Default::default())
         };
+        if std::env::var_os("WH_REX").is_some_and(|v| !v.is_empty()) {
+            use crate::execution::spec::AgentApp;
+            for app in [AgentApp::ClaudeCode, AgentApp::Codex, AgentApp::Agy, AgentApp::Pi] {
+                if !agents.iter().any(|a| a.app == app) {
+                    agents.push(crate::execution::worker::AgentCap { app, version: None, hooks: true, models: vec![] });
+                }
+            }
+        }
         Capabilities {
             protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: crate::execution::wire::PROTOCOL_MINOR },
             features: [

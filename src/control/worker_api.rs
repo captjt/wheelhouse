@@ -2889,11 +2889,25 @@ fn reconcile_unmanaged_panes(core: &mut crate::hub::Core, worker: WorkerId, inv:
                 present_blocks.insert(&u.block);
             }
         }
+        let pending_adopt_bindings: BTreeSet<String> = {
+            let mut st = core.store.conn().prepare("SELECT body FROM exec_outbox WHERE principal = ?1 AND state = 'pending'")?;
+            let bodies: Vec<String> = st.query_map([&principal], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let mut out = BTreeSet::new();
+            for raw in bodies {
+                if let Ok(wc) = serde_json::from_str::<wire::WireCommand>(&raw)
+                    && let wire::Command::AdoptPane(a) = wc.body
+                {
+                    out.insert(a.binding.hex());
+                }
+            }
+            out
+        };
         let active_rows: Vec<(String, String, String)> = {
             let mut st = core.store.conn().prepare("SELECT block, binding_id, docket FROM exec_adopted_panes WHERE worker_id = ?1 AND ended_at IS NULL")?;
             st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
         };
-        let gone: Vec<(String, String, String)> = active_rows.into_iter().filter(|(blk, _, _)| !present_blocks.contains(blk.as_str())).collect();
+        let gone: Vec<(String, String, String)> =
+            active_rows.into_iter().filter(|(blk, bid_s, _)| !present_blocks.contains(blk.as_str()) && !pending_adopt_bindings.contains(bid_s.as_str())).collect();
         if !gone.is_empty() {
             core.store.write(|tx| {
                 for (blk, _, _) in &gone {

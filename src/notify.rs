@@ -139,13 +139,22 @@ pub fn still_due(shared: &Shared, ev: &Value) -> Option<Note> {
             if !matches!(agent.phase, AttemptPhase::Running | AttemptPhase::Waiting) {
                 return None;
             }
-            let run = crate::control::store::run(c, agent.run).ok()??;
-            if run.current_n != Some(agent.attempt.n) {
-                return None;
-            }
-            let row = crate::control::store::binding(c, binding).ok()??;
-            if row.state == BindingState::Released {
-                return None;
+            match (crate::control::store::run(c, agent.run).ok()?, crate::control::store::binding(c, binding).ok()?) {
+                (Some(run), Some(row)) => {
+                    if run.current_n != Some(agent.attempt.n) || row.state == BindingState::Released {
+                        return None;
+                    }
+                }
+                _ => {
+                    // Adopted remote hand-opened panes (`unmanaged.v1`) live in
+                    // `exec_adopted_panes` with `attempt.n == 0` and no `exec_runs` /
+                    // `exec_bindings` rows.
+                    let active_adopted: bool =
+                        c.query_row("SELECT EXISTS(SELECT 1 FROM exec_adopted_panes WHERE binding_id = ?1 AND ended_at IS NULL)", [binding.hex()], |r| r.get(0)).unwrap_or(false);
+                    if !active_adopted {
+                        return None;
+                    }
+                }
             }
             let w = crate::control::store::worker(c, agent.worker).ok()??;
             if !matches!(w.state.as_str(), "active" | "draining") {
@@ -760,5 +769,77 @@ mod tests {
         assert_eq!(lines[0]["note"]["url"], format!("/#/d/{docket}"));
         assert_eq!(lines[1]["note"]["title"], "Claude Code on laptop replied");
         assert!(lines[1]["note"]["body"].as_str().unwrap().contains("All tests pass."));
+    }
+
+    #[test]
+    fn premerge_still_due_supports_adopted_remote_panes() {
+        use crate::execution::ids::{BindingId, WorkerId};
+        use crate::execution::wire::{CapacityNow, Coverage, Inventory, PaneSeen, RuntimeInventory};
+
+        let mut c = crate::hub::test_core();
+        let docket = c.open(&crate::hub::Who::Owner, "Laptop hand pane", serde_json::json!({})).unwrap();
+        let worker = WorkerId(crate::control::store::new_id());
+        let binding = BindingId(crate::control::store::new_id());
+        let now = "2026-12-25T12:00:00.000Z";
+        {
+            let conn = c.store.conn_for_tests();
+            conn.execute(
+                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, obs_quality, created_at, updated_at)
+                 VALUES (?1, 'host', 'mbp', 'k1', 1, 'active', '{}', 'current', ?2, ?2)",
+                rusqlite::params![worker.hex(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec_adopted_panes (worker_id, block, binding_id, generation, docket, app, cwd, label, created_at, ended_at)
+                 VALUES (?1, 'block:hand-9', ?2, 1, ?3, 'claude-code', '/tmp', 'hand', ?4, NULL)",
+                rusqlite::params![worker.hex(), binding.hex(), docket, now],
+            )
+            .unwrap();
+        }
+        let prompt = crate::control::live::tests::valid_test_prompt("perm-adopt-1", now, "Allow git status?");
+        let inv = Inventory {
+            revision: 1,
+            base: None,
+            runtimes: vec![RuntimeInventory {
+                instance: "rex".into(),
+                boot: "b1".into(),
+                coverage: Coverage::Complete,
+                panes: vec![PaneSeen {
+                    block: "block:hand-9".into(),
+                    session: "hand".into(),
+                    label: "hand".into(),
+                    binding: Some((binding, 1)),
+                    correlation: None,
+                    state: Some("blocked".into()),
+                    input: None,
+                    prompt: Some(prompt),
+                }],
+                unmanaged: 0,
+                unmanaged_panes: Vec::new(),
+            }],
+            reservations: Vec::new(),
+            launches: Vec::new(),
+            subagents: Vec::new(),
+            capacity: CapacityNow { slots_free: 1, slots_total: 2, unmanaged_agents: 0, disk_free_mb: 1000, draining: false },
+        };
+        c.live.apply_inventory(c.store.conn(), worker, &inv).unwrap();
+        let shared = Shared::new(c);
+        let ev = serde_json::json!({
+            "type": "needs",
+            "docket": docket,
+            "binding": binding.hex(),
+            "worker": "mbp",
+            "what": "blocked",
+            "updated_at": now,
+        });
+
+        let note = still_due(&shared, &ev).expect("adopted remote pane prompt must produce notification");
+        assert_eq!(note.title, "Claude Code on mbp waits on you (permission)");
+        assert_eq!(note.body, "Allow git status?");
+        assert_eq!(note.seen["binding"], binding.hex());
+
+        // Ending the adopted pane stops further notifications.
+        shared.lock().store.conn_for_tests().execute("UPDATE exec_adopted_panes SET ended_at = ?2 WHERE binding_id = ?1", rusqlite::params![binding.hex(), now]).unwrap();
+        assert!(still_due(&shared, &ev).is_none(), "ended adopted pane must not produce notifications");
     }
 }

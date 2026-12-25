@@ -204,7 +204,7 @@ pub fn from_value(path: Option<PathBuf>, raw: Value, review: Option<&crate::revi
             .filter(|s| !s.is_empty())
             .map(crate::paths::expand)
             .or_else(|| prev.as_ref().map(|p| p.checkout.clone()))
-            .unwrap_or_else(|| crate::control::publisher::push::bare_clone_path(&crate::paths::state_dir(), slug).unwrap_or_default());
+            .unwrap_or_else(|| crate::control::bundles::mirror_path(&crate::paths::state_dir(), slug).unwrap_or_default());
         let plan = match &r["plan"] {
             Value::String(s) if s == "full" || s == "summary" || s == "off" => Some(s.clone()),
             Value::Bool(false) => Some("off".into()),
@@ -409,10 +409,10 @@ mod tests {
         assert!(from_value(None, json!({ "gates": { "plan": "maybe" } }), Some(&rc)).is_err());
 
         // Headless control plane: Review and Build accept repos with omitted `checkout`
-        // (falling back to the publisher bare mirror path under `<state_dir>/publisher/<owner>/<name>.git`).
+        // (falling back to the headless bare mirror path under `<state_dir>/mirrors/<owner>/<name>.git`).
         let headless_rc = crate::review::config::from_value("/x".into(), json!({ "repos": { "acme/headless": { "notes": "No checkout here." } } })).unwrap();
-        assert!(headless_rc.repos["acme/headless"].checkout.ends_with("publisher/acme/headless.git"));
+        assert!(headless_rc.repos["acme/headless"].checkout.ends_with("mirrors/acme/headless.git"));
         let headless_bc = from_value(None, json!({ "repos": { "acme/headless": { "base": "main" } } }), None).unwrap();
-        assert!(headless_bc.repos["acme/headless"].checkout.ends_with("publisher/acme/headless.git"));
+        assert!(headless_bc.repos["acme/headless"].checkout.ends_with("mirrors/acme/headless.git"));
     }
 }

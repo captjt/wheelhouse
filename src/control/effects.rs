@@ -1454,16 +1454,22 @@ fn read<R>(shared: &Shared, mut f: impl FnMut(&Connection) -> Result<R>) -> Resu
 /// Refuse an effect or lineage command carrying a run token or arriving from
 /// an agent pane (resolved server-side via `agents.by_block`, worker-held
 /// blocks, or `mirror.panes` `is_agent()`, matching `server::asker`).
-/// The owner's plain shell in a Rex or Herdr pane passes.
+/// Verified `whown1_` owner tokens are permitted; run tokens and invalid bearers
+/// are refused. The owner's plain shell in a Rex or Herdr pane passes.
 pub(crate) fn caller_is_agent_or_token(shared: &Shared, headers: &HeaderMap, block: Option<&str>) -> bool {
+    caller_is_agent_or_token_with_owner(shared, headers, None, block)
+}
+
+pub(crate) fn caller_is_agent_or_token_with_owner(shared: &Shared, headers: &HeaderMap, verified_owner: Option<&crate::control::auth::OwnerToken>, block: Option<&str>) -> bool {
     if headers.get("x-wh-run-token").and_then(|v| v.to_str().ok()).is_some_and(|t| !t.trim().is_empty()) {
         return true;
     }
-    if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).is_some_and(|a| {
-        let s = a.trim_start();
-        s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer ")
-    }) {
-        return true;
+    if headers.get(header::AUTHORIZATION).is_some() {
+        let valid_owner = crate::control::auth::parse_bearer(headers)
+            .is_some_and(|tok| tok.starts_with(crate::control::auth::OWNER_TOKEN_PREFIX) && (verified_owner.is_some() || crate::control::auth::verify(shared, tok).is_some()));
+        if !valid_owner {
+            return true;
+        }
     }
     let body_block = block.map(str::trim).filter(|b| !b.is_empty());
     let hdr_block = headers.get("x-wh-block").and_then(|v| v.to_str().ok()).map(str::trim).filter(|b| !b.is_empty());
@@ -1657,19 +1663,25 @@ fn store_owner_cmd(c: &Connection, command: CommandId, subject: &str, digest: &s
     Ok(())
 }
 
-async fn command_route(State(shared): State<Shared>, Path(raw_id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+async fn command_route(
+    State(shared): State<Shared>,
+    Path(raw_id): Path<String>,
+    owner_tok: Option<axum::Extension<crate::control::auth::OwnerToken>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let id = match EffectId::parse(&raw_id) {
         Ok(id) => id,
         Err(_) => return error_resp(api_error(ErrorCode::Malformed, format!("{raw_id:?} isn't an effect ID."))),
     };
-    if caller_is_agent_or_token(&shared, &headers, None) {
+    if caller_is_agent_or_token_with_owner(&shared, &headers, owner_tok.as_deref(), None) {
         return error_resp(api_error(ErrorCode::Forbidden, crate::peer::AGENT_OWNER_GATE));
     }
     let req: EffectCommand = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error_resp(api_error(ErrorCode::Malformed, format!("That isn't an effect command: {e}."))),
     };
-    if caller_is_agent_or_token(&shared, &headers, req.block.as_deref()) {
+    if caller_is_agent_or_token_with_owner(&shared, &headers, owner_tok.as_deref(), req.block.as_deref()) {
         return error_resp(api_error(ErrorCode::Forbidden, crate::peer::AGENT_OWNER_GATE));
     }
     let sh = shared.clone();

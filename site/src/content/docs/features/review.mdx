@@ -26,8 +26,8 @@ Review is off until you set it up. With the hub running:
 
 2. Add your repos in **Settings → Repos** (in either app, or with
    `wh settings`). On a Fleet v2 control plane, `checkout` is optional:
-   Review falls back to the publisher's bare mirror under
-   `<state_dir>/publisher/<owner>/<name>.git` while workers configure their
+   Review falls back to an isolated bare mirror under
+   `<state_dir>/mirrors/<owner>/<name>.git` while workers configure their
    own clones via `worker.json` or `config.v1`. You can also start from a
    Lua config if you want dynamic `effort` or `post` functions or outward
    settings (`agents.*`, `path`, `caches`), which need LuaJIT

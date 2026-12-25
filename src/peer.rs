@@ -437,7 +437,7 @@ fn run_brief(program: &str, args: &[&str]) -> anyhow::Result<String> {
 }
 
 /// The process table, pid to parent pid and command, from `ps` (a second at most).
-fn processes() -> anyhow::Result<BTreeMap<u32, Proc>> {
+pub(crate) fn processes() -> anyhow::Result<BTreeMap<u32, Proc>> {
     Ok(table(&run_brief("ps", &["-A", "-o", "pid=,ppid=,comm="])?))
 }
 
@@ -491,7 +491,7 @@ pub enum PeerCheck {
 
 /// Check whether `pid` descends from an agent pane, returning the matching
 /// [`AgentProc`] when it does.
-fn descends_agent(pid: u32, procs: &BTreeMap<u32, Proc>, agents: &BTreeMap<u32, AgentProc>) -> Option<Result<AgentProc, ()>> {
+pub(crate) fn descends_agent(pid: u32, procs: &BTreeMap<u32, Proc>, agents: &BTreeMap<u32, AgentProc>) -> Option<Result<AgentProc, ()>> {
     if pid == 0 || !procs.contains_key(&pid) {
         return Some(Err(()));
     }
@@ -689,7 +689,7 @@ fn check_loopback_agent_with(
 
 /// The refusal, in the route's own shape: the owner API's `{"error":
 /// ApiError}` for `/api/v1/*`, the legacy `{"error": text, "code"}` else.
-fn refuse(path: &str, message: &str) -> Response {
+pub(crate) fn refuse(path: &str, message: &str) -> Response {
     if path.starts_with("/api/v1/") {
         let e = crate::control::accept::api_error(crate::execution::codes::ErrorCode::Forbidden, message);
         return (StatusCode::FORBIDDEN, Json(json!({ "error": e }))).into_response();

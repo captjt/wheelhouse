@@ -735,7 +735,7 @@ fn auth(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
 }
 
 /// Control-plane repos: warns if any configured Review/Build repo has neither
-/// a local checkout nor a publisher bare mirror on this control plane yet.
+/// a local checkout nor a headless bare mirror on this control plane yet.
 fn control_repos(f: &Facts, out: &mut Vec<Check>) {
     if f.control_repos.is_empty() {
         return;
@@ -748,8 +748,8 @@ fn control_repos(f: &Facts, out: &mut Vec<Check>) {
             out.push(Check::new(
                 "control_repos",
                 Level::Warn,
-                format!("{repo} has no local checkout or publisher bare mirror on this control plane yet"),
-                Some(format!("configure a checkout or let the control plane mirror {repo} on first Review/Build/publish")),
+                format!("{repo} has no local checkout or bare mirror on this control plane yet"),
+                Some(format!("configure a checkout or let the control plane mirror {repo} under mirrors/ on first Review/Build")),
             ));
         }
     }

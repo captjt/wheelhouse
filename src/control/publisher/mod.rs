@@ -233,7 +233,7 @@ impl GhCredential {
         if let Some(ref gh_cfg) = self.gh_config_dir {
             cmd.env("GH_CONFIG_DIR", gh_cfg);
         }
-        let host = push::git_host();
+        let host = push::git_host().map_err(ProviderError::Local)?;
         if host != "github.com" {
             cmd.env("GH_HOST", &host);
         }
@@ -253,7 +253,7 @@ impl GhCredential {
     /// Defense-in-depth check: verify both top-level and configured host's
     /// `http_unix_socket` are empty before EVERY `gh` call, failing closed on any non-zero exit.
     async fn check_gh_socket_inner(&self) -> std::result::Result<(), ProviderError> {
-        let host = push::git_host();
+        let host = push::git_host().map_err(ProviderError::Local)?;
         let host_args = ["config", "get", "-h", host.as_str(), "http_unix_socket"];
         for args in [&["config", "get", "http_unix_socket"][..], &host_args[..]] {
             let (ok, stdout, stderr) = self.run_gh_raw(args, None).await?;

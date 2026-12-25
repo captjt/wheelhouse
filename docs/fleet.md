@@ -790,9 +790,10 @@ from a bare clone of its own per repo
 (`<WH_STATE>/publisher/<owner>/<name>.git`), never a worker's workspace or
 a checkout an agent can reach. Every launch takes the GitHub tokens and the
 SSH agent out of the agent's environment, and a worker's own `gh` is never
-used for fleet work. Nothing in Wheelhouse merges. Review, Build, bundles,
-checkpoints, lineages, and checks fall back cleanly to those bare mirrors
-when a control plane has no local working checkout.
+used for fleet work. Nothing in Wheelhouse merges. Review, Build, bundles, checkpoints, lineages, and checks fall back cleanly
+to isolated headless bare mirrors under `<WH_STATE>/mirrors/<owner>/<name>.git`
+when a control plane has no local working checkout, keeping the publisher's
+own `<WH_STATE>/publisher/<owner>/<name>.git` clones completely isolated.
 
 Effect payloads can be previewed before authorizing (`GET
 /api/v1/effects/{effect}/payload`), and admitted run result files can be
@@ -1056,7 +1057,7 @@ with its fix:
 | providers | A provider unreachable, quarantined, or failing offers |
 | worker_config | A worker whose managed `config.v1` revision has not applied, or whose probed agent CLI is missing Wheelhouse hooks |
 | auth | `hub.require_owner_token` enabled with zero active `whown1_` owner tokens (or count of active tokens) |
-| control_repos | A configured Review/Build repo that has neither a local checkout nor a publisher bare mirror on the control plane yet |
+| control_repos | A configured Review/Build repo that has neither a local checkout nor a bare mirror on the control plane yet |
 
 The bad ones that need you show in the Inbox's Attention too.
 

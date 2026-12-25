@@ -664,8 +664,8 @@ fn control_repos_doctor_checks() {
     assert_eq!(cr1[0].level, Level::Warn);
     assert!(cr1[0].text.contains("acme/api"));
 
-    // Create bare mirror HEAD under `<state_dir>/publisher/acme/api.git` (zero local checkout!).
-    let bare = crate::control::publisher::push::bare_clone_path(&dir.0, "acme/api").unwrap();
+    // Create bare mirror HEAD under `<state_dir>/mirrors/acme/api.git` (zero local checkout!).
+    let bare = crate::control::bundles::mirror_path(&dir.0, "acme/api").unwrap();
     std::fs::create_dir_all(&bare).unwrap();
     std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     let r2 = run(&core, &f);

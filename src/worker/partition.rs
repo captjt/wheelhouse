@@ -82,6 +82,11 @@ impl Partition {
         self.write().insert(block.to_string(), Some(held));
     }
 
+    /// Whom `block` is held for (remote or embedded), when placed.
+    pub fn holder(&self, block: &str) -> Option<Held> {
+        self.read().get(block).copied().flatten()
+    }
+
     /// Whom `block` is held for, when it's a remote control plane.
     pub fn remote(&self, block: &str) -> Option<Held> {
         self.read().get(block).copied().flatten().filter(|h| h.remote)

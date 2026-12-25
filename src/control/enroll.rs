@@ -1591,8 +1591,19 @@ pub fn adopt_pane(shared: &Shared, name: &str, req: &AdoptPaneRequest) -> std::r
     }
     let mut core = shared.lock();
     let at = crate::time::now_ms();
-    if core.store.state(&docket).map_err(|e| unavailable("reading docket", &e))?.is_none() {
+    let Some(st) = core.store.state(&docket).map_err(|e| unavailable("reading docket", &e))? else {
         return Err(api_error(ErrorCode::NotFound, format!("There's no docket {docket}.")));
+    };
+    if !st.is_open() {
+        return Err(api_error(ErrorCode::InvalidState, format!("{docket} is {}: reopen it first.", st.status.replace('_', " "))));
+    }
+    if let Some(h) = &st.hold {
+        return Err(api_error(ErrorCode::InvalidState, format!("{docket} is on hold ({h}): resume it first.")));
+    }
+    let is_build_task = core.store.build_task(&docket).map_err(|e| unavailable("reading build task", &e))?.is_some();
+    if is_build_task || matches!(st.protocol.as_str(), "build" | "review") {
+        let proto = if is_build_task || st.protocol == "build" { "Build" } else { "Review" };
+        return Err(api_error(ErrorCode::InvalidState, format!("{docket} is {proto}'s: {proto} puts its own agents on it.")));
     }
     let res = core.store.write(|tx| {
         let c = tx.conn();

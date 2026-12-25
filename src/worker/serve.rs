@@ -9,12 +9,19 @@
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -54,11 +61,28 @@ impl Options {
     }
 }
 
-/// RAII guard for `<state_dir>/worker.pid`, refusing to run beside a live
-/// `wh serve` or another `wh worker serve` sharing the same state dir/socket.
+#[cfg(unix)]
+fn file_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_dev_ino(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// RAII `flock`-backed guard for `<state_dir>/worker.pid`, refusing to run
+/// beside a live `wh serve` or another `wh worker serve` sharing the same
+/// state dir/socket. Keeping the locked file open ensures crashes, `SIGKILL`,
+/// and PID reuse never permanently lock out restarts, and `(dev, ino)` checks
+/// guarantee Drop never unlinks a pidfile or socket owned by another instance.
 struct PidLock {
+    _file: std::fs::File,
+    pid_id: Option<(u64, u64)>,
     path: PathBuf,
     socket: PathBuf,
+    socket_id: Option<(u64, u64)>,
 }
 
 impl PidLock {
@@ -69,34 +93,50 @@ impl PidLock {
         std::fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700));
         }
         let path = state_dir.join("worker.pid");
-        if let Ok(raw) = std::fs::read_to_string(&path)
-            && let Ok(pid) = raw.trim().parse::<i32>()
-            && pid > 0
-            && pid != std::process::id() as i32
-            && pid_alive(pid)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&path).with_context(|| format!("opening {}", path.display()))?;
+        #[cfg(unix)]
         {
-            bail!("another `wh worker serve` (pid {pid}) already owns {}", crate::paths::tilde(&path.to_string_lossy()));
+            // SAFETY: `file` holds a valid open file descriptor for the lock lifetime.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let mut raw = String::new();
+                let _ = file.read_to_string(&mut raw);
+                let holder = raw.trim().parse::<u32>().map(|p| format!(" (pid {p})")).unwrap_or_default();
+                bail!("another `wh worker serve`{holder} already owns {}", crate::paths::tilde(&path.to_string_lossy()));
+            }
         }
-        std::fs::write(&path, format!("{}\n", std::process::id())).with_context(|| format!("writing {}", path.display()))?;
-        Ok(PidLock { path, socket: socket.to_path_buf() })
+        file.set_len(0).with_context(|| format!("truncating {}", path.display()))?;
+        file.seek(SeekFrom::Start(0)).with_context(|| format!("seeking {}", path.display()))?;
+        writeln!(file, "{}", std::process::id()).with_context(|| format!("writing {}", path.display()))?;
+        file.flush().with_context(|| format!("flushing {}", path.display()))?;
+        #[cfg(unix)]
+        let pid_id = file.metadata().ok().map(|m| (m.dev(), m.ino()));
+        #[cfg(not(unix))]
+        let pid_id = None;
+        Ok(PidLock { _file: file, pid_id, path, socket: socket.to_path_buf(), socket_id: None })
+    }
+
+    fn claim_socket(&mut self) {
+        self.socket_id = file_dev_ino(&self.socket);
     }
 }
 
 impl Drop for PidLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_file(&self.socket);
+        if self.socket_id.is_some() && file_dev_ino(&self.socket) == self.socket_id {
+            let _ = std::fs::remove_file(&self.socket);
+        }
+        if self.pid_id.is_some() && file_dev_ino(&self.path) == self.pid_id {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
-}
-
-fn pid_alive(pid: i32) -> bool {
-    // kill(pid, 0) checks process existence without sending a signal.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// CLI entry point for `wh worker serve`.
@@ -136,21 +176,27 @@ impl Drop for Running {
 /// Start the thin worker daemon background tasks & Unix socket listener,
 /// returning a handle (used directly by tests and awaited by [`serve`]).
 pub async fn start(opts: Options) -> Result<Running> {
-    let lock = PidLock::acquire(&opts.state_dir, &opts.socket)?;
+    let mut lock = PidLock::acquire(&opts.state_dir, &opts.socket)?;
     let mirror = Arc::new(Mutex::new(Mirror::default()));
     let observe = Arc::new(StandaloneMirrorObserve(mirror.clone()));
     let rex = RexAdapter::open(opts.rex);
     let worker_dir = opts.state_dir.join("worker");
     let w = Worker::open(&worker_dir, opts.settings, observe, rex)?;
     let _ = w.rex.refresh().await;
+    if w.settings.probe {
+        let _ = w.path_env().await;
+    }
 
     let _ = std::fs::remove_file(&opts.socket);
     let listener = tokio::net::UnixListener::bind(&opts.socket).with_context(|| format!("binding {}", opts.socket.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&opts.socket, std::fs::Permissions::from_mode(0o600));
+        if let Err(e) = std::fs::set_permissions(&opts.socket, std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(&opts.socket);
+            return Err(e).with_context(|| format!("setting 0600 permissions on {}", opts.socket.display()));
+        }
     }
+    lock.claim_socket();
 
     let shutdown = Arc::new(Notify::new());
     let app = router(w.clone(), shutdown.clone());
@@ -199,9 +245,21 @@ pub async fn start(opts: Options) -> Result<Running> {
 pub async fn serve(opts: Options) -> Result<()> {
     let running = start(opts).await?;
     let sd = running.shutdown.clone();
-    tokio::select! {
-        _ = sd.notified() => {}
-        _ = tokio::signal::ctrl_c() => {}
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).context("installing SIGTERM handler")?;
+        tokio::select! {
+            _ = sd.notified() => {}
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            _ = sd.notified() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
     }
     running.stop();
     Ok(())
@@ -215,7 +273,77 @@ struct AppState {
     shutdown: Arc<Notify>,
 }
 
-fn router(w: Worker, shutdown: Arc<Notify>) -> Router {
+/// Collect PIDs belonging to agent panes on this worker (observed agent panes,
+/// partition-held blocks, and open managed launches), matching `peer::agent_pids`.
+fn worker_agent_pids(w: &Worker) -> BTreeMap<u32, crate::peer::AgentProc> {
+    let held = w.partition.blocks();
+    let open = w.read(super::open_launches).unwrap_or_default();
+    let open_blocks: std::collections::BTreeSet<String> = open.iter().filter_map(|l| l.block().map(str::to_string)).collect();
+    let mut out = BTreeMap::new();
+    for p in w.observe.panes() {
+        if !(p.is_agent() || held.contains(&p.block) || open_blocks.contains(&p.block)) {
+            continue;
+        }
+        let label = if p.label.is_empty() { p.block.clone() } else { p.label.clone() };
+        if let Some(pid) = p.pid {
+            out.insert(pid, crate::peer::AgentProc { pane: label.clone(), block: p.block.clone(), name: None });
+        }
+        for r in &p.records {
+            if let Some(o) = &r.owner {
+                let name = (!o.name.is_empty()).then(|| o.name.clone());
+                out.entry(o.pid).or_insert_with(|| crate::peer::AgentProc { pane: label.clone(), block: p.block.clone(), name });
+            }
+        }
+    }
+    for l in open {
+        if let Some(ref reg) = l.registered {
+            let block = l.block().map(str::to_string).unwrap_or_else(|| reg.block.clone());
+            let label = l.label.clone().unwrap_or_else(|| block.clone());
+            out.entry(reg.pid).or_insert_with(|| crate::peer::AgentProc { pane: label, block, name: None });
+        }
+    }
+    out
+}
+
+/// Fail-closed Unix socket peer guard for thin-worker admin routes
+/// (`/api/v1/worker/{enroll,leave,rotate}`, `/api/hub/stop`): refuses any
+/// caller descending from an agent pane or missing kernel `Peer` credentials.
+async fn no_agent_admin(State(w): State<Worker>, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    if !crate::peer::acts_on_admin(req.method(), &path) {
+        return next.run(req).await;
+    }
+    let on_socket = req.extensions().get::<crate::peer::OnSocket>().is_some();
+    let unix_peer = req.extensions().get::<ConnectInfo<crate::peer::Peer>>().map(|ConnectInfo(p)| *p);
+    let Some(peer) = unix_peer else {
+        if on_socket {
+            return crate::peer::refuse(&path, "Wheelhouse can't tell which process is asking on its socket, so it doesn't take this request: use the app.");
+        }
+        return next.run(req).await;
+    };
+    let Some(pid) = peer.pid.and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0) else {
+        return crate::peer::refuse(&path, "Wheelhouse can't tell which process is asking on its socket, so it doesn't take this request: use the app.");
+    };
+    let agents = worker_agent_pids(&w);
+    let found = tokio::task::spawn_blocking(move || crate::peer::processes().map(|t| crate::peer::descends_agent(pid, &t, &agents))).await;
+    match found {
+        Ok(Ok(None)) => next.run(req).await,
+        Ok(Ok(Some(Ok(_)))) => crate::peer::refuse(&path, crate::peer::AGENT_ADMIN),
+        Ok(Ok(Some(Err(())))) => {
+            crate::peer::refuse(&path, "Wheelhouse can't find the process that connected on its socket, so it doesn't take this request: try again, or use the app.")
+        }
+        Ok(Err(e)) => {
+            say!("worker: couldn't read processes to check socket peer: {e:#}");
+            crate::peer::refuse(&path, "Wheelhouse couldn't tell whether an agent is asking, so it doesn't take this request: try again, or use the app.")
+        }
+        Err(e) => {
+            say!("worker: socket peer check stopped: {e}");
+            crate::peer::refuse(&path, "Wheelhouse couldn't tell whether an agent is asking, so it doesn't take this request: try again, or use the app.")
+        }
+    }
+}
+
+pub(crate) fn router(w: Worker, shutdown: Arc<Notify>) -> Router {
     let state = AppState { worker: w.clone(), shutdown };
     let admin = Router::new()
         .route("/api/v1/worker", get(status_m2_route))
@@ -226,6 +354,7 @@ fn router(w: Worker, shutdown: Arc<Notify>) -> Router {
         .route("/api/v1/worker/rotate", post(rotate_route))
         .route("/api/hook", post(hook_route))
         .route("/api/hub/stop", post(stop_route))
+        .layer(middleware::from_fn_with_state(w.clone(), no_agent_admin))
         .with_state(state);
     super::local::router(w).merge(admin)
 }
@@ -333,7 +462,10 @@ async fn rotate_route(State(st): State<AppState>, axum::Json(b): axum::Json<Rota
     }
 }
 
-async fn hook_route(State(st): State<AppState>, body: axum::body::Bytes) -> Response {
+async fn hook_route(State(st): State<AppState>, exts: axum::http::Extensions, body: axum::body::Bytes) -> Response {
+    let Some(pid) = exts.get::<ConnectInfo<crate::peer::Peer>>().and_then(|ConnectInfo(p)| p.pid).filter(|&p| p > 0) else {
+        return fail(StatusCode::FORBIDDEN, "A hook for a pane must come from that pane over the local socket");
+    };
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
     let (Some(event), Some(block)) = (v["event"].as_str(), v["block"].as_str()) else {
         return axum::Json(json!({})).into_response();
@@ -342,8 +474,41 @@ async fn hook_route(State(st): State<AppState>, body: axum::body::Bytes) -> Resp
     if payload["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
         return axum::Json(json!({})).into_response();
     }
+    let agent = v["agent"].as_str().unwrap_or("agent");
+    // Managed remote run without WH_SOCKET/run token: verify pane ancestry and route to its attempt stream.
+    if st.worker.partition.remote(block).is_some() && st.worker.adopted_by_block(block).is_none() {
+        return match st.worker.remote_hook(block, pid, event, agent, &payload).await {
+            Ok(_) => axum::Json(json!({ "worker": true })).into_response(),
+            Err(e) => fail(StatusCode::FORBIDDEN, format!("{e:#}")),
+        };
+    }
+    // Verify caller PID belongs to `block`'s pane ancestry before accepting any hook.
+    let pane = match st.worker.observe.pane(block) {
+        super::observe::Seen::Here(p) => p,
+        _ => return fail(StatusCode::FORBIDDEN, "This process isn't in that pane: a hook for a pane comes from that pane"),
+    };
+    let mut pane_pids = BTreeMap::new();
+    let label = if pane.label.is_empty() { pane.block.clone() } else { pane.label.clone() };
+    if let Some(fg) = pane.pid {
+        pane_pids.insert(fg, crate::peer::AgentProc { pane: label.clone(), block: pane.block.clone(), name: None });
+    }
+    for r in &pane.records {
+        if let Some(o) = &r.owner {
+            let name = (!o.name.is_empty()).then(|| o.name.clone());
+            pane_pids.entry(o.pid).or_insert_with(|| crate::peer::AgentProc { pane: label.clone(), block: pane.block.clone(), name });
+        }
+    }
+    if pane_pids.is_empty() {
+        return fail(StatusCode::FORBIDDEN, "This process isn't in that pane: a hook for a pane comes from that pane");
+    }
+    let caller_ok =
+        tokio::task::spawn_blocking(move || crate::peer::processes().ok().is_some_and(|procs| matches!(crate::peer::descends_agent(pid as u32, &procs, &pane_pids), Some(Ok(_)))))
+            .await
+            .unwrap_or(false);
+    if !caller_ok {
+        return fail(StatusCode::FORBIDDEN, "This process isn't in that pane: a hook for a pane comes from that pane");
+    }
     if let Some(adopted) = st.worker.adopted_by_block(block) {
-        let agent = v["agent"].as_str().unwrap_or("agent");
         let mut data = super::local::hook_data(agent, &payload);
         if let Some(obj) = data.as_object_mut() {
             obj.insert("binding".into(), json!(adopted.binding));
@@ -417,4 +582,232 @@ async fn keep_awake_loop(w: Worker) {
 #[cfg(target_os = "macos")]
 fn on_ac_power() -> bool {
     std::process::Command::new("/usr/bin/pmset").args(["-g", "batt"]).output().ok().is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("AC Power"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::ids::{BindingId, RunId};
+    use crate::execution::spec::AgentApp;
+    use crate::execution::wire::{AdoptPane, Lane, Stream};
+    use crate::execution::worker::{Grant, TrustClass};
+    use crate::worker::observe::{Observe, PaneView, Seen};
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    struct StaticObserve(Mutex<Vec<PaneView>>);
+
+    impl Observe for StaticObserve {
+        fn connected(&self) -> bool {
+            true
+        }
+
+        fn coverage(&self) -> crate::mirror::Coverage {
+            crate::mirror::Coverage::Complete
+        }
+
+        fn panes(&self) -> Vec<PaneView> {
+            self.0.lock().unwrap().clone()
+        }
+
+        fn pane(&self, block: &str) -> Seen {
+            let found = self.0.lock().unwrap().iter().find(|p| p.block == block).cloned();
+            match found {
+                Some(p) => Seen::Here(p),
+                None => Seen::Gone,
+            }
+        }
+    }
+
+    fn make_grant(trust: TrustClass) -> Grant {
+        Grant { revision: 1, projects: Default::default(), roles: Default::default(), pools: Default::default(), max_slots: 0, trust, labels: Default::default() }
+    }
+
+    fn agent_pane(block: &str, pid: Option<u32>, is_agent: bool) -> PaneView {
+        PaneView {
+            block: block.into(),
+            session: "session:1".into(),
+            session_label: "work".into(),
+            window: None,
+            label: "pane".into(),
+            process: Some(if is_agent { "claude" } else { "zsh" }.into()),
+            pid,
+            cwd: Some("/tmp".into()),
+            current: true,
+            records: if is_agent {
+                vec![crate::mirror::Record {
+                    id: "r1".into(),
+                    state: "idle".into(),
+                    kind: None,
+                    app: Some("claude-code".into()),
+                    effective_app: Some("claude-code".into()),
+                    title: None,
+                    msg: None,
+                    updated_at: Some("2026-12-25T12:00:00.000Z".into()),
+                    owner: None,
+                }]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn premerge_wh_rex_advertises_all_four_agents_and_warmed_path_env_is_used() {
+        let _env_lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-premerge-probe-{}", crate::control::store::new_id().short())));
+        let bin = dir.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let claude = bin.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let obs = Arc::new(StaticObserve(Mutex::new(Vec::new())));
+        let mut settings = Settings::new(PathBuf::from("/usr/bin/true"), dir.0.join("w.sock"));
+        settings.probe = true;
+        settings.path = Some(bin.to_string_lossy().into_owned());
+        let w = Worker::open(&dir.0.join("worker"), settings, obs.clone(), RexAdapter::open(RexSetting::Cli)).unwrap();
+        super::super::probe::invalidate();
+
+        // Without WH_REX: only claude (installed in bin) is advertised, not Pi.
+        {
+            let _g = crate::settings::EnvGuard::set(&[("WH_REX", None), ("WH_CLAUDE", None)]);
+            let caps = w.capabilities();
+            assert!(caps.agents.iter().any(|a| a.app == AgentApp::ClaudeCode));
+            assert!(!caps.agents.iter().any(|a| a.app == AgentApp::Pi), "without WH_REX, uninstalled Pi must not be advertised");
+        }
+
+        // With WH_REX stand-in set: all 4 agents are advertised, keeping simulated Pi with hooks=true.
+        {
+            let _g = crate::settings::EnvGuard::set(&[("WH_REX", Some(Path::new("/tmp/fake-rex"))), ("WH_CLAUDE", None)]);
+            let caps = w.capabilities();
+            for app in [AgentApp::ClaudeCode, AgentApp::Codex, AgentApp::Agy, AgentApp::Pi] {
+                assert!(caps.agents.iter().any(|a| a.app == app), "WH_REX stand-in must advertise {app:?}");
+            }
+            let pi = caps.agents.iter().find(|a| a.app == AgentApp::Pi).unwrap();
+            assert!(pi.hooks, "simulated WH_REX agent should advertise hooks=true");
+        }
+
+        // Warming path_env() populates OnceLock so effective_path_sync() returns the login-shell PATH.
+        let mut settings2 = Settings::new(PathBuf::from("/usr/bin/true"), dir.0.join("w2.sock"));
+        settings2.probe = true;
+        settings2.path = None;
+        let w2 = Worker::open(&dir.0.join("worker2"), settings2, obs, RexAdapter::open(RexSetting::Cli)).unwrap();
+        let warmed = w2.path_env().await;
+        assert_eq!(w2.effective_path_sync(), warmed, "effective_path_sync must use warmed login-shell PATH");
+    }
+
+    #[tokio::test]
+    async fn premerge_thin_worker_socket_guards_and_pidlock_flock() {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-premerge-serve-{}", crate::control::store::new_id().short())));
+        let sock = dir.0.join("w.sock");
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        // 1. PidLock flock prevents concurrent acquisition and releases cleanly on Drop.
+        {
+            let lock1 = PidLock::acquire(&dir.0, &sock).unwrap();
+            assert!(PidLock::acquire(&dir.0, &sock).is_err(), "second flock acquire must fail while held");
+            drop(lock1);
+            let _lock2 = PidLock::acquire(&dir.0, &sock).unwrap();
+        }
+
+        // 2. Socket anti-agent guard on admin routes and PeerPid check on /api/hook.
+        let our_pid = std::process::id();
+        let obs = Arc::new(StaticObserve(Mutex::new(vec![agent_pane("block:agent-1", Some(our_pid), true)])));
+        let settings = Settings::new(PathBuf::from("/usr/bin/true"), sock.clone());
+        let w = Worker::open(&dir.0.join("worker"), settings, obs.clone(), RexAdapter::open(RexSetting::Cli)).unwrap();
+        let control = ControlId(crate::worker::journal::random_id());
+        w.set_grant(control, 1, make_grant(TrustClass::Owner));
+        let binding = BindingId(crate::worker::journal::random_id());
+        w.adopt_pane(control, &AdoptPane { block: "block:agent-1".into(), docket: "S-1".into(), binding, generation: 1 }).unwrap();
+
+        let app = router(w.clone(), Arc::new(Notify::new())).layer(axum::Extension(crate::peer::OnSocket));
+
+        // Admin routes with OnSocket but NO Peer fail closed (403).
+        for path in ["/api/v1/worker/enroll", "/api/v1/worker/leave", "/api/v1/worker/rotate", "/api/hub/stop"] {
+            let req = Request::builder().method("POST").uri(path).header("content-type", "application/json").body(Body::from("{}")).unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path} without Peer on socket must fail closed 403");
+        }
+
+        // Admin routes from an agent pane PID return 403.
+        for path in ["/api/v1/worker/enroll", "/api/v1/worker/leave", "/api/v1/worker/rotate", "/api/hub/stop"] {
+            let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json").body(Body::from("{}")).unwrap();
+            req.extensions_mut().insert(ConnectInfo(crate::peer::Peer { pid: Some(our_pid as i32), uid: None }));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path} from agent pane PID must return 403");
+        }
+
+        // /api/hook without Peer returns 403.
+        let hook_body = json!({ "event": "Stop", "block": "block:agent-1", "agent": "claude-code", "payload": { "session_id": "s1" } }).to_string();
+        let req = Request::builder().method("POST").uri("/api/hook").header("content-type", "application/json").body(Body::from(hook_body.clone())).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "/api/hook without Peer must fail closed 403");
+
+        // /api/hook with mismatched pane block returns 403.
+        let bad_hook = json!({ "event": "Stop", "block": "block:other", "agent": "claude-code", "payload": {} }).to_string();
+        let mut req = Request::builder().method("POST").uri("/api/hook").header("content-type", "application/json").body(Body::from(bad_hook)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(crate::peer::Peer { pid: Some(our_pid as i32), uid: None }));
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "/api/hook for foreign block must return 403");
+
+        // /api/hook from matching pane PID succeeds and journals Hook event on adopted control stream.
+        let mut req = Request::builder().method("POST").uri("/api/hook").header("content-type", "application/json").body(Body::from(hook_body)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(crate::peer::Peer { pid: Some(our_pid as i32), uid: None }));
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK, "/api/hook from matching pane PID must succeed");
+        let events = w.journal(|j| j.unacked(control)).unwrap();
+        assert!(events.iter().any(|e| matches!(e.stream, Stream::Principal) && e.lane == Lane::Run), "adopted hook must journal on Principal stream");
+
+        // Once caller is no longer in an agent pane, /api/hub/stop succeeds (200).
+        obs.0.lock().unwrap().clear();
+        let mut req = Request::builder().method("POST").uri("/api/hub/stop").body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnectInfo(crate::peer::Peer { pid: Some(our_pid as i32), uid: None }));
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK, "non-agent owner caller on socket may stop daemon");
+    }
+
+    #[test]
+    fn premerge_worker_adopt_pane_trust_lock_agent_and_partition_guards() {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-premerge-adopt-{}", crate::control::store::new_id().short())));
+        let obs = Arc::new(StaticObserve(Mutex::new(vec![agent_pane("block:shell", Some(111), false), agent_pane("block:claude", Some(222), true)])));
+        let mut settings = Settings::new(PathBuf::from("/usr/bin/true"), dir.0.join("w.sock"));
+        let mut locked = std::collections::BTreeSet::new();
+        locked.insert("report_unmanaged".to_string());
+        settings.initial_local_config = Some(crate::worker::config::LocalWorkerFile {
+            config: crate::execution::worker::WorkerConfig { report_unmanaged: Some(false), ..Default::default() },
+            locked_keys: locked,
+            slots_ceiling: None,
+        });
+        let w_locked = Worker::open(&dir.0.join("w-locked"), settings, obs.clone(), RexAdapter::open(RexSetting::Cli)).unwrap();
+        let c1 = ControlId(crate::worker::journal::random_id());
+        let c2 = ControlId(crate::worker::journal::random_id());
+        w_locked.set_grant(c1, 1, make_grant(TrustClass::Owner));
+        let req = AdoptPane { block: "block:claude".into(), docket: "S-1".into(), binding: BindingId(crate::worker::journal::random_id()), generation: 1 };
+        assert!(w_locked.adopt_pane(c1, &req).is_err(), "locked report_unmanaged=false must refuse adopt_pane");
+
+        // Normal unlocked worker tests trust, non-agent shell, missing pane, and partition collision.
+        let w = Worker::open(&dir.0.join("w"), Settings::new(PathBuf::from("/usr/bin/true"), dir.0.join("w2.sock")), obs, RexAdapter::open(RexSetting::Cli)).unwrap();
+        // 1. Non-Owner (Sandbox) remote trust refused.
+        w.set_grant(c1, 1, make_grant(TrustClass::Sandbox));
+        assert!(w.adopt_pane(c1, &req).is_err(), "non-Owner trust control plane must be refused");
+
+        // 2. Owner trust allowed on agent pane, refused on shell pane and missing pane.
+        w.set_grant(c1, 1, make_grant(TrustClass::Owner));
+        let shell_req = AdoptPane { block: "block:shell".into(), docket: "S-1".into(), binding: BindingId(crate::worker::journal::random_id()), generation: 1 };
+        assert!(w.adopt_pane(c1, &shell_req).is_err(), "non-agent shell pane must never be adopted");
+        let missing_req = AdoptPane { block: "block:missing".into(), docket: "S-1".into(), binding: BindingId(crate::worker::journal::random_id()), generation: 1 };
+        assert!(w.adopt_pane(c1, &missing_req).is_err(), "absent pane must not be adopted");
+
+        // 3. Adopted pane held by c1 cannot be hijacked by c2.
+        w.adopt_pane(c1, &req).unwrap();
+        w.set_grant(c2, 1, make_grant(TrustClass::Owner));
+        let hijack = AdoptPane { block: "block:claude".into(), docket: "S-2".into(), binding: BindingId(crate::worker::journal::random_id()), generation: 1 };
+        assert!(w.adopt_pane(c2, &hijack).is_err(), "block already held by c1 must not be overwritten by c2");
+        assert_eq!(w.partition.holder("block:claude").map(|h| h.control), Some(c1));
+
+        // 4. Block held by another control in partition cannot be adopted.
+        let run_attempt = crate::execution::ids::AttemptRef { run: RunId(crate::worker::journal::random_id()), n: 1 };
+        w.release_adopted(c1, req.binding).unwrap();
+        w.partition.hold("block:claude", crate::worker::partition::Held { control: c2, attempt: run_attempt, remote: true });
+        assert!(w.adopt_pane(c1, &req).is_err(), "partition hold belonging to c2 must block adoption by c1");
+    }
 }

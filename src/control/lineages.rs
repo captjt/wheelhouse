@@ -848,9 +848,15 @@ async fn get_route(State(shared): State<Shared>, Path(lineage): Path<String>) ->
     }
 }
 
-async fn command_route(State(shared): State<Shared>, Path(lineage): Path<String>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn command_route(
+    State(shared): State<Shared>,
+    Path(lineage): Path<String>,
+    owner_tok: Option<axum::Extension<crate::control::auth::OwnerToken>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     let settings = bundles::current_settings();
-    handle_command_with_headers(&shared, &settings, &lineage, &headers, &body).await
+    handle_command_with_headers_and_owner(&shared, &settings, &lineage, &headers, owner_tok.as_deref(), &body).await
 }
 
 /// Execute `POST /api/v1/lineages/{lineage}/commands` with explicit clone settings.
@@ -873,14 +879,25 @@ fn cmd_digest(cmd: &LineageCommandBody) -> Digest {
 
 /// Execute `POST /api/v1/lineages/{lineage}/commands` with explicit clone settings and request headers.
 pub async fn handle_command_with_headers(shared: &Shared, settings: &BundleSettings, lineage: &str, headers: &HeaderMap, body: &[u8]) -> Response {
-    if super::effects::caller_is_agent_or_token(shared, headers, None) {
+    handle_command_with_headers_and_owner(shared, settings, lineage, headers, None, body).await
+}
+
+async fn handle_command_with_headers_and_owner(
+    shared: &Shared,
+    settings: &BundleSettings,
+    lineage: &str,
+    headers: &HeaderMap,
+    verified_owner: Option<&crate::control::auth::OwnerToken>,
+    body: &[u8],
+) -> Response {
+    if super::effects::caller_is_agent_or_token_with_owner(shared, headers, verified_owner, None) {
         return api_err_resp(api_error(ErrorCode::Forbidden, crate::peer::AGENT_OWNER_GATE));
     }
     let cmd: LineageCommandBody = match serde_json::from_slice(body) {
         Ok(c) => c,
         Err(e) => return api_err_resp(api_error(ErrorCode::Malformed, format!("That isn't a lineage command: {e}."))),
     };
-    if super::effects::caller_is_agent_or_token(shared, headers, cmd.block.as_deref()) {
+    if super::effects::caller_is_agent_or_token_with_owner(shared, headers, verified_owner, cmd.block.as_deref()) {
         return api_err_resp(api_error(ErrorCode::Forbidden, crate::peer::AGENT_OWNER_GATE));
     }
     let subject = format!("lineage:{lineage}");

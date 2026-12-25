@@ -465,3 +465,75 @@ async fn worker_config_get_patch_cas_validation_null_clear_and_agent_guard() {
     let (status, _, _) = send(&shared, req).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[test]
+fn premerge_adopt_pane_rejects_closed_held_protocol_dockets_and_preserves_pending_adopt() {
+    use crate::execution::wire::{CapacityNow, Coverage, Inventory, RuntimeInventory};
+
+    let mut core = crate::hub::test_core();
+    let open_docket = core.open(&crate::hub::Who::Owner, "Open work", json!({})).unwrap();
+    let closed_docket = core.open(&crate::hub::Who::Owner, "Closed work", json!({})).unwrap();
+    core.append(&closed_docket, "set", &crate::hub::Who::Owner, None, json!({ "status": "done" })).unwrap();
+    let held_docket = core.open(&crate::hub::Who::Owner, "Held work", json!({})).unwrap();
+    core.append(&held_docket, "set", &crate::hub::Who::Owner, None, json!({ "hold": "paused" })).unwrap();
+    let review_docket = core.open(&crate::hub::Who::Owner, "Review PR", json!({ "protocol": "review" })).unwrap();
+    let build_docket = core.open(&crate::hub::Who::Owner, "Build PR", json!({ "protocol": "build" })).unwrap();
+
+    let worker = WorkerId(cs::new_id());
+    let now = crate::time::now_ms();
+    let grant = serde_json::to_string(&Grant {
+        revision: 1,
+        projects: Default::default(),
+        roles: Default::default(),
+        pools: Default::default(),
+        max_slots: 0,
+        trust: crate::execution::worker::TrustClass::Owner,
+        labels: Default::default(),
+    })
+    .unwrap();
+    core.store
+        .conn_for_tests()
+        .execute(
+            "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, features, created_at, updated_at)
+             VALUES (?1, 'host', 'mbp', 'k1', 1, 'active', ?2, '[\"unmanaged.v1\"]', ?3, ?3)",
+            rusqlite::params![worker.hex(), grant, now],
+        )
+        .unwrap();
+    let shared = Shared::new(core);
+
+    for target in [&closed_docket, &held_docket, &review_docket, &build_docket] {
+        let req = AdoptPaneRequest { block: "block:hand-1".into(), docket: target.clone(), app: Some("claude-code".into()), label: None };
+        let err = adopt_pane(&shared, "mbp", &req).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidState, "adopt_pane must refuse {target}");
+    }
+
+    // Adopting onto open docket succeeds and queues Command::AdoptPane in exec_outbox.
+    let ok_req = AdoptPaneRequest { block: "block:hand-1".into(), docket: open_docket.clone(), app: Some("claude-code".into()), label: Some("hand".into()) };
+    let adopted = adopt_pane(&shared, "mbp", &ok_req).unwrap();
+    let bid_s = adopted["binding"].as_str().unwrap().to_string();
+
+    // A Complete inventory arriving before the worker applies Command::AdoptPane
+    // (when report_unmanaged=false, so block:hand-1 is not in unmanaged_panes yet)
+    // must NOT prematurely mark exec_adopted_panes ended!
+    let empty_complete = Inventory {
+        revision: 1,
+        base: None,
+        runtimes: vec![RuntimeInventory { instance: "rex".into(), boot: "b1".into(), coverage: Coverage::Complete, panes: Vec::new(), unmanaged: 0, unmanaged_panes: Vec::new() }],
+        reservations: Vec::new(),
+        launches: Vec::new(),
+        subagents: Vec::new(),
+        capacity: CapacityNow { slots_free: 4, slots_total: 4, unmanaged_agents: 0, disk_free_mb: 1000, draining: false },
+    };
+    {
+        let mut core = shared.lock();
+        crate::control::worker_api::apply_inventory_live(&mut core, worker, &empty_complete);
+        let ended: Option<String> = core.store.conn().query_row("SELECT ended_at FROM exec_adopted_panes WHERE binding_id = ?1", [&bid_s], |r| r.get(0)).unwrap();
+        assert!(ended.is_none(), "pending AdoptPane in exec_outbox must prevent premature expiration");
+
+        // Once Command::AdoptPane is acked and block is still absent from Complete inventory, it expires cleanly.
+        core.store.conn_for_tests().execute("UPDATE exec_outbox SET state = 'acked' WHERE principal = ?1", [cs::worker_principal(worker)]).unwrap();
+        crate::control::worker_api::apply_inventory_live(&mut core, worker, &empty_complete);
+        let ended_after: Option<String> = core.store.conn().query_row("SELECT ended_at FROM exec_adopted_panes WHERE binding_id = ?1", [&bid_s], |r| r.get(0)).unwrap();
+        assert!(ended_after.is_some(), "after AdoptPane is acked, missing pane must expire");
+    }
+}

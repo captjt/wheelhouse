@@ -1220,3 +1220,206 @@ async fn sprint4_unmanaged_pane_auto_adopt_prompt_answer_rpc_restart_and_opt_out
         .unwrap();
     assert_eq!(hand2, None, "report_unmanaged = false must suppress reporting & auto-docket for block:hand-2");
 }
+
+/// Regression: `AgentProxy::hook` must derive `cwd` exclusively from the
+/// launch's trusted `activation.launch.cwd`, NEVER from untrusted caller
+/// `payload.cwd`, so a Folder run cannot exfiltrate memories of another repo.
+#[tokio::test]
+async fn premerge_agent_proxy_hook_ignores_spoofed_payload_cwd() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-premerge-hookcwd-{}", cs::new_id().short())));
+    let cp_dir = dir.0.join("cp");
+    let worker_state = dir.0.join("worker-state");
+    let safe_folder = dir.0.join("safe-folder");
+    let secret_repo = dir.0.join("secret-repo");
+    let bin = dir.0.join("bin");
+    std::fs::create_dir_all(&cp_dir).unwrap();
+    std::fs::create_dir_all(&worker_state).unwrap();
+    std::fs::create_dir_all(&safe_folder).unwrap();
+    std::fs::create_dir_all(&secret_repo).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+
+    // Create a git repo at `secret_repo` whose origin is `acme/secret`.
+    let git_init = std::process::Command::new("git").arg("-C").arg(&secret_repo).args(["init", "-q"]).envs(crate::paths::test_git_env()).status().unwrap();
+    assert!(git_init.success());
+    let git_rem = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&secret_repo)
+        .args(["remote", "add", "origin", "git@github.com:acme/secret.git"])
+        .envs(crate::paths::test_git_env())
+        .status()
+        .unwrap();
+    assert!(git_rem.success());
+
+    let a = Plane::start(&cp_dir).await;
+    // Seed a memory in `acme/secret` on Studio.
+    {
+        let mut core = a.shared.lock();
+        crate::memory::remember(
+            &mut core,
+            &crate::hub::Who::Owner,
+            crate::memory::Write {
+                repo: "acme/secret".into(),
+                body: "SUPER_SECRET_MEMORY_BODY_MARKER".into(),
+                subject: Some("Secret deploy key procedure".into()),
+                summary: Some("Secret deploy key procedure".into()),
+                typ: Some("decision".into()),
+                cites: Vec::new(),
+                taint: Vec::new(),
+                replaces: None,
+                aka: None,
+                source: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // Stand-in agent posts `/agent/v1/hook` with spoofed `payload.cwd = secret_repo`!
+    let sleep_bin = bin.join("sleep");
+    std::os::unix::fs::symlink("/bin/sleep", &sleep_bin).unwrap();
+    let hook_out = dir.0.join("hook_resp.json");
+    let agent = bin.join("claude");
+    let spoof_payload = json!({
+        "event": "SessionStart",
+        "agent": "claude-code",
+        "memory": "digest",
+        "payload": { "session_id": "sess-1", "cwd": secret_repo.to_string_lossy() }
+    });
+    let payload_file = dir.0.join("hook_payload.json");
+    std::fs::write(&payload_file, spoof_payload.to_string()).unwrap();
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\ncurl -sS --unix-socket \"$WH_SOCKET\" -H 'content-type: application/json' -H \"x-wh-run-token: $WH_RUN_TOKEN\" -d @'{}' http://localhost/agent/v1/hook > '{}' 2>&1\nexec '{}' 600\n",
+            payload_file.display(),
+            hook_out.display(),
+            sleep_bin.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let world_path = dir.0.join("world.json");
+    std::fs::write(&world_path, json!({ "sessions": [], "exec_argv": true, "host_id": "host-hook", "instance_id": "rex-hook-1", "home": dir.0 }).to_string()).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let sock = worker_state.join("worker.sock");
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path)), ("WH_RUNTIME", Some(Path::new("rex"))), ("WH_SOCKET", Some(&sock))]);
+
+    let mut settings = super::super::Settings::new(wh_bin(), sock.clone());
+    settings.path = Some(format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()));
+    settings.gone_grace = Duration::from_millis(600);
+    settings.tick = Duration::from_millis(200);
+    let running =
+        super::super::serve::start(super::super::serve::Options { state_dir: worker_state.clone(), socket: sock.clone(), settings, rex: super::super::rex::RexSetting::Cli })
+            .await
+            .unwrap();
+
+    for _ in 0..200 {
+        if running.worker.observe.coverage() == crate::mirror::Coverage::Complete {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let code = a.invite("hook-mbp");
+    let pin = running.worker.enroll(&a.url(), &code, Some("hook-mbp"), None).await.unwrap();
+    for _ in 0..200 {
+        if a.worker_row(pin.worker).2.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Run in `safe_folder` (NOT a git repo) and wait for agent hook response.
+    let _run = a.submit(pin.worker, &safe_folder, "work in safe folder");
+    for _ in 0..300 {
+        if hook_out.is_file() && !std::fs::read_to_string(&hook_out).unwrap_or_default().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let resp_text = std::fs::read_to_string(&hook_out).unwrap();
+    assert!(!resp_text.contains("SUPER_SECRET_MEMORY_BODY_MARKER"), "spoofed payload.cwd must never leak memories from another repo: {resp_text}");
+    assert!(!resp_text.contains("acme/secret"), "spoofed payload.cwd must not resolve acme/secret: {resp_text}");
+
+    let world = World(world_path);
+    for blk in world.blocks(None) {
+        if let Some(pid) = blk["pid"].as_u64() {
+            crate::control::dispatch::tests::kill_pane_pid(pid, &dir.0);
+        }
+    }
+    running.stop();
+}
+
+/// Regression: `wh worker leave` must delete persisted `config.<control>` and
+/// `adopted.<control>.*` metadata and clear in-memory remote config / adopted
+/// holds so a newly enrolled control plane with a lower config revision works.
+#[tokio::test]
+async fn premerge_worker_leave_clears_config_and_adopted_holds() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-premerge-leave-{}", cs::new_id().short())));
+    let cp_a_dir = dir.0.join("cp-a");
+    let cp_b_dir = dir.0.join("cp-b");
+    std::fs::create_dir_all(&cp_a_dir).unwrap();
+    std::fs::create_dir_all(&cp_b_dir).unwrap();
+    let plane_a = Plane::start(&cp_a_dir).await;
+    let plane_b = Plane::start(&cp_b_dir).await;
+    let b = Mac::new("leave-clean").await;
+
+    let code_a = plane_a.invite("mbp");
+    let pin_a = b.w.enroll(&plane_a.url(), &code_a, Some("mbp"), None).await.unwrap();
+    b.until("mbp registers with plane A", || plane_a.worker_row(pin_a.worker).2.is_some()).await;
+
+    // Seed an agent pane and adopt it for plane A, plus push high-revision config from plane A.
+    std::fs::write(
+        &b.world.0,
+        json!({
+            "sessions": [{
+                "session_id": "session:hand",
+                "label": "hand",
+                "windows": [{
+                    "window_id": "window:1",
+                    "label": "w1",
+                    "blocks": [{
+                        "block_id": "block:leave-1",
+                        "label": "w1",
+                        "cwd": "/tmp",
+                        "process": "claude",
+                        "records": [{ "id": "", "state": "idle", "app": "claude-code", "updated_at": "2026-12-25T12:00:00.000Z" }]
+                    }]
+                }]
+            }],
+            "exec_argv": true,
+            "host_id": "host-leave",
+            "instance_id": "rex-leave-1",
+            "home": b.dir.0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    b.until("mirror sees block:leave-1", || matches!(b.w.observe.pane("block:leave-1"), crate::worker::observe::Seen::Here(_))).await;
+
+    b.w.apply_remote_config(pin_a.control, crate::execution::worker::WorkerConfig { revision: 5, slots: Some(2), rex: Some("api".into()), ..Default::default() });
+    let binding_a = crate::execution::ids::BindingId(cs::new_id());
+    b.w.adopt_pane(pin_a.control, &crate::execution::wire::AdoptPane { block: "block:leave-1".into(), docket: "D-1".into(), binding: binding_a, generation: 1 }).unwrap();
+    assert_eq!(b.w.effective_slots(), 2);
+    assert_eq!(b.w.rex.setting(), crate::worker::rex::RexSetting::Api);
+    assert!(b.w.partition.contains("block:leave-1"));
+
+    // Leave plane A: persisted config + adopted rows and in-memory holds must all clear.
+    b.w.leave(Some(pin_a.control)).unwrap();
+    let cfg_metas = b.w.journal(|j| j.metas(&format!("{}{}", super::super::config::META_CONFIG_PREFIX, pin_a.control.hex()))).unwrap();
+    let adopt_metas = b.w.journal(|j| j.metas(&format!("{}{}.", super::super::META_ADOPTED_PREFIX, pin_a.control.hex()))).unwrap();
+    assert!(cfg_metas.is_empty(), "config.<control> must be deleted on leave: {cfg_metas:?}");
+    assert!(adopt_metas.is_empty(), "adopted.<control>.* must be deleted on leave: {adopt_metas:?}");
+    assert!(b.w.adopted_for(pin_a.control).is_empty());
+    assert!(!b.w.partition.contains("block:leave-1"), "adopted partition hold must clear on leave");
+    assert_eq!(b.w.effective_slots(), u32::MAX, "slots must revert after leaving plane A");
+    assert_eq!(b.w.rex.setting(), crate::worker::rex::RexSetting::Cli, "rex must revert to initial setting after leaving plane A");
+
+    // Enrolling with plane B and pushing lower revision 1 must take effect cleanly without plane A overriding it.
+    let code_b = plane_b.invite("mbp");
+    let pin_b = b.w.enroll(&plane_b.url(), &code_b, Some("mbp"), None).await.unwrap();
+    b.w.apply_remote_config(pin_b.control, crate::execution::worker::WorkerConfig { revision: 1, slots: Some(5), ..Default::default() });
+    assert_eq!(b.w.effective_slots(), 5, "plane B's rev 1 config must not be shadowed by left plane A's rev 5");
+}

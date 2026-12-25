@@ -356,9 +356,10 @@ pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, n
     }
     let auth_cfg = shared.auth_cfg();
     let path = req.uri().path();
+    let is_fleet_peer = path.starts_with("/fleet/v1/");
     let is_api = path == "/api" || path.starts_with("/api/");
-    let is_static_ui = !is_api && matches!(*req.method(), Method::GET | Method::HEAD);
-    if auth_cfg.require_owner_token && !is_static_ui {
+    let is_static_ui = !is_api && !is_fleet_peer && matches!(*req.method(), Method::GET | Method::HEAD);
+    if auth_cfg.require_owner_token && !is_static_ui && !is_fleet_peer {
         return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for API/CLI access on this hub").into_response();
     }
     let login = req.headers().get("tailscale-user-login").and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -416,11 +417,19 @@ async fn guard(State(shared): State<Shared>, mut req: Request, next: Next) -> Re
     let h = req.headers();
     let api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
     let has_owner_token = req.extensions().get::<crate::control::auth::OwnerToken>().is_some();
-    // Non-tailnet requests admitted solely via `hub.allowed_hosts` (non-loopback
-    // Host) must carry a verified `whown1_` owner token for ALL `/api/*` requests
-    // (including GET/HEAD), never relying on Host allowlisting alone.
-    if api && !peer && !via_tailnet && !is_loopback_host(h) && !has_owner_token {
-        return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for remote host API access").into_response();
+    let non_loopback_peer = req.extensions().get::<axum::extract::ConnectInfo<crate::peer::TcpPeer>>().is_some_and(|axum::extract::ConnectInfo(tcp)| !tcp.peer.ip().is_loopback());
+    let is_static_ui = !api && matches!(*req.method(), Method::GET | Method::HEAD);
+    // Non-tailnet requests from a non-loopback TCP peer or admitted via a
+    // non-loopback `hub.allowed_hosts` Host header must carry a verified
+    // `whown1_` owner token for ALL `/api/*` requests (GET/HEAD included),
+    // closing `Host: 127.0.0.1` spoofing on non-loopback `WH_HTTP` binds.
+    if !peer && !via_tailnet && !has_owner_token {
+        if api && (!is_loopback_host(h) || non_loopback_peer) {
+            return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for remote host API access").into_response();
+        }
+        if auth_cfg.require_owner_token && non_loopback_peer && !is_static_ui {
+            return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for remote access on this hub").into_response();
+        }
     }
     let writes_ok = same_site(h) || has_owner_token || (cross.is_some() && h.get("x-wheelhouse").is_some());
     if req.method() != Method::GET && req.method() != Method::HEAD && !peer && !writes_ok {
@@ -6652,5 +6661,124 @@ mod tests {
         assert!(run_obj["live"]["state_since"].is_string(), "{run_obj}");
         assert_eq!(run_obj["live"]["prompt"]["digest"], p_digest.as_str(), "{run_obj}");
         assert_eq!(run_obj["attempts"][0]["binding"]["blocked_by"]["delivery"], del.hex(), "{run_obj}");
+    }
+
+    #[tokio::test]
+    async fn premerge_http_guard_tcp_peer_fleet_owner_only_and_whown1_on_owner_routes() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        let mut core = crate::hub::test_core();
+        core.tailnet_owner = Some("owner@example.com".into());
+        let shared = Shared::new(core);
+        let owner_tok = crate::control::auth::create(&shared, "laptop-cli").unwrap().token;
+        shared.set_auth_cfg(crate::control::auth::HubAuthConfig { allowed_hosts: vec![], require_owner_token: true });
+
+        // 1. Non-loopback TCP peer with spoofed Host: 127.0.0.1:7500 rejected 401 on GET /api/state,
+        //    accepted 200 with valid whown1_ bearer token.
+        let app = router(shared.clone());
+        let non_local = ConnectInfo(crate::peer::TcpPeer { peer: "10.0.0.5:55555".parse::<SocketAddr>().unwrap(), local: "0.0.0.0:7500".parse::<SocketAddr>().unwrap() });
+        let mut req = Request::builder().method("GET").uri("/api/state").header("host", "127.0.0.1:7500").body(Body::empty()).unwrap();
+        req.extensions_mut().insert(non_local);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "non-loopback peer spoofing Host: 127.0.0.1 must get 401");
+
+        let mut req_ok =
+            Request::builder().method("GET").uri("/api/state").header("host", "127.0.0.1:7500").header("authorization", format!("Bearer {owner_tok}")).body(Body::empty()).unwrap();
+        req_ok.extensions_mut().insert(non_local);
+        let resp_ok = app.clone().oneshot(req_ok).await.unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK, "non-loopback peer with valid whown1_ token must pass");
+
+        // 2. Tailnet owner_only lets /fleet/v1/* fall through to tailscale-user-login + fleet signature
+        //    even when require_owner_token=true, and never treats GET /fleet/v1/* as static UI.
+        let tail = tailnet_router(shared.clone());
+        let fleet_post = Request::builder()
+            .method("POST")
+            .uri("/fleet/v1/hello")
+            .header("host", "studio.ts.net:7500")
+            .header("tailscale-user-login", "owner@example.com")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let fp_resp = tail.clone().oneshot(fleet_post).await.unwrap();
+        assert_ne!(fp_resp.status(), StatusCode::UNAUTHORIZED, "POST /fleet/v1/* must not be blocked 401 by require_owner_token");
+
+        let fleet_get_unauth = Request::builder().method("GET").uri("/fleet/v1/status").header("host", "studio.ts.net:7500").body(Body::empty()).unwrap();
+        let fg_resp = tail.clone().oneshot(fleet_get_unauth).await.unwrap();
+        assert_eq!(fg_resp.status(), StatusCode::FORBIDDEN, "GET /fleet/v1/* without tailscale-user-login must return 403, not static UI");
+
+        // 3. Verified whown1_ owner token is accepted (not 403!) on Provider, Effect, and Lineage routes,
+        //    while run tokens (whrun1_) are still refused 403.
+        let fake_id = crate::control::store::new_id().hex();
+        let prov_list = Request::builder()
+            .method("GET")
+            .uri("/api/v1/providers")
+            .header("host", "studio.ts.net:7500")
+            .header("authorization", format!("Bearer {owner_tok}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(tail.clone().oneshot(prov_list).await.unwrap().status(), StatusCode::OK, "whown1_ must work on GET /api/v1/providers");
+
+        let prov_cmd = Request::builder()
+            .method("POST")
+            .uri("/api/v1/providers/yard/commands")
+            .header("host", "studio.ts.net:7500")
+            .header("authorization", format!("Bearer {owner_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"command_id":"{fake_id}","action":"drain","expected_revision":1}}"#)))
+            .unwrap();
+        assert_eq!(tail.clone().oneshot(prov_cmd).await.unwrap().status(), StatusCode::NOT_FOUND, "whown1_ must pass owner check on provider commands");
+
+        let eff_cmd = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/effects/{fake_id}/commands"))
+            .header("host", "studio.ts.net:7500")
+            .header("authorization", format!("Bearer {owner_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"command_id":"{fake_id}","action":"authorize","expected_revision":1}}"#)))
+            .unwrap();
+        assert_eq!(tail.clone().oneshot(eff_cmd).await.unwrap().status(), StatusCode::NOT_FOUND, "whown1_ must pass owner check on effect commands");
+
+        let lin_cmd = Request::builder()
+            .method("POST")
+            .uri("/api/v1/lineages/build:S-999/commands")
+            .header("host", "studio.ts.net:7500")
+            .header("authorization", format!("Bearer {owner_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"command_id":"{fake_id}","action":"preview_move"}}"#)))
+            .unwrap();
+        assert_eq!(tail.clone().oneshot(lin_cmd).await.unwrap().status(), StatusCode::NOT_FOUND, "whown1_ must pass owner check on lineage commands");
+
+        // Run tokens (whrun1_) are still refused 403 on provider, effect, and lineage routes (even on loopback HTTP).
+        let run_prov = Request::builder()
+            .method("GET")
+            .uri("/api/v1/providers")
+            .header("host", "127.0.0.1:7500")
+            .header("authorization", "Bearer whrun1_not_an_owner")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(run_prov).await.unwrap().status(), StatusCode::FORBIDDEN, "whrun1_ must be refused 403 on provider routes");
+
+        let run_eff = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/effects/{fake_id}/commands"))
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "cli")
+            .header("authorization", "Bearer whrun1_not_an_owner")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"command_id":"{fake_id}","action":"authorize","expected_revision":1}}"#)))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(run_eff).await.unwrap().status(), StatusCode::FORBIDDEN, "whrun1_ must be refused 403 on effect commands");
+
+        let run_lin = Request::builder()
+            .method("POST")
+            .uri("/api/v1/lineages/build:S-999/commands")
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "cli")
+            .header("authorization", "Bearer whrun1_not_an_owner")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"command_id":"{fake_id}","action":"preview_move"}}"#)))
+            .unwrap();
+        assert_eq!(app.oneshot(run_lin).await.unwrap().status(), StatusCode::FORBIDDEN, "whrun1_ must be refused 403 on lineage commands");
     }
 }

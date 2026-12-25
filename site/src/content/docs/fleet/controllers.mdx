@@ -50,9 +50,11 @@ says it's waiting for a worker: `wh run why` says why.
   the drafts the reviewers handed back.
 - **Headless control plane.** A working `checkout` path on the Studio is
   optional: Review, Build, bundles, checkpoints, lineages, and checks fall
-  back cleanly to the publisher's bare mirror under
-  `<state_dir>/publisher/<owner>/<name>.git`. Custom Git hosts and binary
-  paths honor `WH_GIT_HOST`, `WH_PUBLISHER_GIT`, and `WH_PUBLISHER_GH`.
+  back cleanly to isolated bare mirrors under
+  `<state_dir>/mirrors/<owner>/<name>.git` (separate from the publisher's own
+  bare clones under `<state_dir>/publisher/<owner>/<name>.git`). Custom Git
+  hosts and binary paths honor `WH_GIT_HOST`, `WH_PUBLISHER_GIT`, and
+  `WH_PUBLISHER_GH`.
 - **What a role hands back** (a draft, a plan, a verdict) goes to the Studio
   when its marker says it's ready, read twice to be sure it isn't half
   written. Admitted result files can be downloaded directly from the
