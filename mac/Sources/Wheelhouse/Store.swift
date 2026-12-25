@@ -101,6 +101,14 @@ final class Store {
     init() {
         runBook = RunBook(transport: hub)
     }
+
+    func applyStateForTest(_ next: HubState) {
+        current = next
+        state = next
+        hasState = true
+        publish(next)
+        inbox = Self.inbox(next)
+    }
     /// The whole of /api/state. A view that reads it draws again whenever
     /// anything in it changes: a docket's page reads the pieces below, and
     /// `docket(_:)`, which change only when they do.

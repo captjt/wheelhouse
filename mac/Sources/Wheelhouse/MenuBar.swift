@@ -338,10 +338,44 @@ private struct NotificationSettings: View {
     }
 }
 
+/// Draft state for HubSettings address editing, decoupled from live
+/// `UserDefaults("hubAddress")` so background polls never hit half-typed URLs.
+struct HubAddressDraft: Equatable {
+    var persisted: String
+    var draft: String
+
+    init(persisted: String = HubClient.defaultAddress) {
+        self.persisted = persisted
+        self.draft = persisted
+    }
+
+    static func normalized(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        return trimmed.isEmpty ? HubClient.defaultAddress : trimmed
+    }
+
+    mutating func syncFromPersisted(_ value: String) {
+        persisted = value
+        draft = value
+    }
+
+    func canConnect(currentBase: String) -> Bool {
+        Self.normalized(draft) != Self.normalized(currentBase)
+    }
+
+    mutating func commit() -> String {
+        let next = Self.normalized(draft)
+        persisted = next
+        draft = next
+        return next
+    }
+}
+
 private struct HubSettings: View {
     @Environment(Store.self) private var store
     @Environment(SettingsModel.self) private var model
     @AppStorage("hubAddress") private var address = HubClient.defaultAddress
+    @State private var draftAddress = ""
 
     private var controlPlaneURL: String? {
         let candidate = model.schemaEntry("execution.control")?["value"].text
@@ -389,13 +423,13 @@ private struct HubSettings: View {
                 }
 
                 HStack(spacing: 8) {
-                    TextField("Address", text: $address, prompt: Text(HubClient.defaultAddress))
+                    TextField("Address", text: $draftAddress, prompt: Text(HubClient.defaultAddress))
                         .disabled(envOverride != nil)
-                        .onSubmit { applyAddress(address) }
+                        .onSubmit { applyAddress(draftAddress) }
                     if envOverride == nil {
-                        Button("Connect") { applyAddress(address) }
+                        Button("Connect") { applyAddress(draftAddress) }
                             .controlSize(.small)
-                            .disabled(address.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) == currentBase)
+                            .disabled(HubAddressDraft.normalized(draftAddress) == HubAddressDraft.normalized(currentBase))
                     }
                 }
 
@@ -455,12 +489,14 @@ private struct HubSettings: View {
         }
         .formStyle(.grouped)
         .frame(width: 680, height: 680)
+        .onAppear { draftAddress = address }
+        .onChange(of: address) { _, newValue in draftAddress = newValue }
         .task { await model.load() }
     }
 
     private func applyAddress(_ raw: String) {
-        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        let next = trimmed.isEmpty ? HubClient.defaultAddress : trimmed
+        let next = HubAddressDraft.normalized(raw)
+        draftAddress = next
         address = next
         UserDefaults.standard.set(next, forKey: "hubAddress")
         store.switchHub()

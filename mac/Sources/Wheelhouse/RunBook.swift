@@ -325,6 +325,7 @@ final class RunBook {
     private func runLoop() async {
         var backoff = 1.0
         while !Task.isCancelled {
+            let gen = generation
             do {
                 if cursor == nil {
                     try await takeSnapshot()
@@ -335,13 +336,15 @@ final class RunBook {
                     if more { continue }
                 }
             } catch is CancellationError {
-                break
+                return
             } catch FeedSyncError.cursorExpired {
+                if Task.isCancelled || gen != generation { return }
                 clearForResnapshot()
                 backoff = 1.0
                 // Loop immediately takes a fresh snapshot.
                 continue
             } catch {
+                if Task.isCancelled || gen != generation { return }
                 self.error = Self.errorMessage(error)
                 let retryAfterMs: UInt64?
                 if case let FeedSyncError.http(status, _, ms) = error, status == 503 || status == 429 {
@@ -351,6 +354,7 @@ final class RunBook {
                 }
                 let wait = Self.backoffSeconds(base: backoff, retryAfterMs: retryAfterMs, jitterUnit: Double.random(in: 0 ... 1))
                 await sleepOrWake(seconds: wait)
+                if Task.isCancelled || gen != generation { return }
                 backoff = min(backoff * 2, 10.0)
             }
         }

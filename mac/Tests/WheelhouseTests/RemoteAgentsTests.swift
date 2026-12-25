@@ -392,3 +392,186 @@ private func object(_ x: some Encodable) throws -> Any { try JSONSerialization.j
     #expect(store.runBook.cursor == nil)
     #expect(store.runBook.resnapshotting == true)
 }
+
+@Test func hubAddressDraftIsolatesTypingFromPersistedAddressAndEnablesConnect() {
+    var state = HubAddressDraft(persisted: HubClient.defaultAddress)
+    #expect(state.draft == HubClient.defaultAddress)
+    #expect(!state.canConnect(currentBase: HubClient.defaultAddress))
+
+    // Typing a half-typed remote URL modifies only `draft`, leaving `persisted` untouched and enabling Connect.
+    state.draft = "https://studio.tailnet.ts.net/"
+    #expect(state.persisted == HubClient.defaultAddress)
+    #expect(state.canConnect(currentBase: HubClient.defaultAddress))
+    #expect(HubAddressDraft.normalized(state.draft) == "https://studio.tailnet.ts.net")
+
+    // Committing normalizes and updates `persisted`, disabling Connect once `currentBase` matches.
+    let committed = state.commit()
+    #expect(committed == "https://studio.tailnet.ts.net")
+    #expect(state.persisted == "https://studio.tailnet.ts.net")
+    #expect(!state.canConnect(currentBase: "https://studio.tailnet.ts.net/"))
+
+    // Clearing draft falls back to the local default address and enables Connect when currently remote.
+    state.draft = "   "
+    #expect(HubAddressDraft.normalized(state.draft) == HubClient.defaultAddress)
+    #expect(state.canConnect(currentBase: "https://studio.tailnet.ts.net"))
+}
+
+private final class SwitchingTransport: RunFeedTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var callCount = 0
+    private var firstStarted: CheckedContinuation<Void, Never>?
+    private var firstGate: CheckedContinuation<Void, Never>?
+    private var firstHasStarted = false
+    private var gateReleased = false
+    private let snapshotData: Data
+
+    init() throws {
+        let snap: [String: Any] = ["cursor": "c1.new.1", "items": [Any]()]
+        snapshotData = try JSONSerialization.data(withJSONObject: snap)
+    }
+
+    func waitForFirstCall() async {
+        await withCheckedContinuation { cont in
+            let ready = lock.withLock { () -> Bool in
+                if firstHasStarted { return true }
+                firstStarted = cont
+                return false
+            }
+            if ready { cont.resume() }
+        }
+    }
+
+    func releaseFirstCallWithCancelledError() {
+        let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            gateReleased = true
+            let c = firstGate
+            firstGate = nil
+            return c
+        }
+        cont?.resume()
+    }
+
+    func get(_ path: String, longPoll _: Bool) async throws -> HubClient.RawResponse {
+        let idx = lock.withLock { () -> Int in
+            callCount += 1
+            return callCount
+        }
+        if idx == 1 {
+            // Simulate an in-flight old-hub request that fails with URLError(.cancelled) after hub switch.
+            let notify = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                firstHasStarted = true
+                let c = firstStarted
+                firstStarted = nil
+                return c
+            }
+            notify?.resume()
+            await withCheckedContinuation { cont in
+                let already = lock.withLock { () -> Bool in
+                    if gateReleased { return true }
+                    firstGate = cont
+                    return false
+                }
+                if already { cont.resume() }
+            }
+            throw URLError(.cancelled)
+        }
+        if path.contains("/snapshot") {
+            return .init(status: 200, data: snapshotData, etag: nil)
+        }
+        try await Task.sleep(for: .seconds(60))
+        return .init(status: 200, data: Data("{\"cursor\":\"c1.new.1\",\"items\":[],\"more\":false}".utf8), etag: nil)
+    }
+
+    func post(_: String, body _: [String: Any], timeout _: TimeInterval) async throws -> HubClient.RawResponse {
+        .init(status: 200, data: Data(), etag: nil)
+    }
+}
+
+@Test @MainActor func runBookCancelledOldHubErrorDoesNotClobberNewHubState() async throws {
+    let transport = try SwitchingTransport()
+    let book = RunBook(transport: transport)
+    book.start()
+    await transport.waitForFirstCall()
+
+    // Switch hub while the old request is in flight: bumps generation, cancels old loop, starts new loop.
+    book.resetAndResnapshot()
+    for _ in 0 ..< 100 where book.cursor == nil {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(book.cursor == "c1.new.1")
+    #expect(book.error == nil)
+
+    // Now let the old cancelled request throw URLError(.cancelled): must NOT overwrite book.error!
+    transport.releaseFirstCallWithCancelledError()
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(book.error == nil)
+    #expect(book.cursor == "c1.new.1")
+    book.stop()
+}
+
+@Test @MainActor func paletteDeduplicatesRemoteBindingIDsWhenOpenDocketHasActivePrompt() throws {
+    let remoteLive: [String: Any] = [
+        "binding": "b-remote-1",
+        "generation": 1,
+        "run": "r-1",
+        "alias": "S-1/r1",
+        "worker": "laptop",
+        "app": "claude-code",
+        "block": "block:42",
+        "state": "blocked",
+        "msg": "Allow cargo test?",
+        "record": "rec-1",
+        "updated_at": "2026-12-25T12:00:00Z",
+        "prompt_digest": "sha256:abc",
+        "short": true,
+        "plain": true,
+        "remote": true,
+        "unreachable": false,
+    ]
+    let stateObj: [String: Any] = [
+        "dockets": [[
+            "id": "S-1",
+            "title": "Remote Fleet UI",
+            "status": "in_progress",
+            "protocol": "agent",
+            "remote_live": remoteLive,
+            "remote_agents": [remoteLive],
+        ]],
+        "asks": [[
+            "docket": "S-1",
+            "title": "Remote Fleet UI",
+            "binding": "b-remote-1",
+            "generation": 1,
+            "run": "r-1",
+            "alias": "S-1/r1",
+            "worker": "laptop",
+            "app": "claude-code",
+            "what": "blocked",
+            "msg": "Allow cargo test?",
+            "record": "rec-1",
+            "updated_at": "2026-12-25T12:00:00Z",
+            "prompt_digest": "sha256:abc",
+            "short": true,
+            "plain": true,
+            "remote": true,
+            "unreachable": false,
+        ]],
+    ]
+    let bytes = try JSONSerialization.data(withJSONObject: stateObj)
+    let hubState = try HubState(JSON.parse(bytes))
+    let store = Store()
+    store.applyStateForTest(hubState)
+
+    // Precondition: inbox has the remote prompt AND the open docket has the same remote agent binding.
+    #expect(store.inbox.contains(where: { $0.remotePrompt?.binding == "b-remote-1" }))
+    let nav = Nav()
+    nav.current = "S-1"
+
+    let cmds = PaletteOverlay.buildCommands(store: store, nav: nav, floating: false)
+    let ids = cmds.map(\.id)
+    #expect(Set(ids).count == ids.count, "Palette must never emit duplicate Command IDs: \(ids)")
+    #expect(ids.filter { $0 == "rap-b-remote-1" }.count == 1)
+    #expect(ids.filter { $0 == "rdn-b-remote-1" }.count == 1)
+    #expect(ids.contains("rfocus-b-remote-1"))
+    #expect(ids.contains("rpeek-b-remote-1"))
+}

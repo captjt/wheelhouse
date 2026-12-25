@@ -47,10 +47,33 @@ struct PaletteOverlay: View {
     }
 
     private var commands: [Command] {
+        Self.buildCommands(
+            store: store,
+            nav: nav,
+            floating: floating,
+            reveal: reveal,
+            openDocketWindow: { id in openWindow(id: "docket", value: id) },
+            openChangesWindow: { id in openWindow(id: "changes", value: id) },
+            openSettingsTab: { tab in openSettingsTab(tab) }
+        )
+    }
+
+    @MainActor
+    static func buildCommands(
+        store: Store,
+        nav: Nav,
+        floating: Bool,
+        reveal: @escaping () -> Void = {},
+        openDocketWindow: @escaping (String) -> Void = { _ in },
+        openChangesWindow: @escaping (String) -> Void = { _ in },
+        openSettingsTab: @escaping (String) -> Void = { _ in }
+    ) -> [Command] {
         var out: [Command] = []
+        var seenBindings = Set<String>()
         // What needs you, answerable right here.
         for it in store.inbox {
             if let rp = it.remotePrompt {
+                guard seenBindings.insert(rp.binding).inserted else { continue }
                 out.append(Command(id: "rap-\(rp.binding)", group: "Needs you", label: "Approve \(rp.alias) on \(rp.worker): \(rp.wordsText)", symbol: "checkmark.circle", keywords: "approve permission yes remote \(rp.docket) \(rp.worker)") {
                     let nonce = Store.pressNonce()
                     Task {
@@ -115,7 +138,7 @@ struct PaletteOverlay: View {
             for r in store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents) where !r.unreachable {
                 out.append(Command(id: "rfocus-\(r.binding)", group: d.id, label: "Focus \(r.alias) on \(r.worker)", symbol: "terminal", keywords: "focus open rex remote \(r.worker)") { store.focusRemote(binding: r.binding, worker: r.worker) })
                 out.append(Command(id: "rpeek-\(r.binding)", group: d.id, label: "Peek at \(r.alias) on \(r.worker)", symbol: "eye", keywords: "screen terminal message send remote \(r.worker)") { reveal(); nav.peek(d.id, block: r.binding) })
-                if let rp = r.promptAsk(docket: d.id) {
+                if let rp = r.promptAsk(docket: d.id), seenBindings.insert(r.binding).inserted {
                     out.append(Command(id: "rap-\(r.binding)", group: d.id, label: "Approve \(r.alias) on \(r.worker): \(rp.wordsText)", symbol: "checkmark.circle", keywords: "permission yes allow remote \(r.worker)") {
                         let nonce = Store.pressNonce()
                         Task {
@@ -151,9 +174,9 @@ struct PaletteOverlay: View {
             for s in Status.allCases where s != d.status {
                 out.append(Command(id: "st-\(s.rawValue)", group: d.id, label: "Move to \(s.label)", status: s, keywords: "status") { store.setStatus(d.id, s, undo: d.status) })
             }
-            out.append(Command(id: "win", group: d.id, label: "Open in new window", symbol: "macwindow") { openWindow(id: "docket", value: d.id) })
+            out.append(Command(id: "win", group: d.id, label: "Open in new window", symbol: "macwindow") { openDocketWindow(d.id) })
             if d.sharedFrom == nil {
-                out.append(Command(id: "changes", group: d.id, label: "View changes", symbol: "plus.forwardslash.minus", hint: "⇧⌘D", keywords: "diff code files commits patch") { openWindow(id: "changes", value: d.id) })
+                out.append(Command(id: "changes", group: d.id, label: "View changes", symbol: "plus.forwardslash.minus", hint: "⇧⌘D", keywords: "diff code files commits patch") { openChangesWindow(d.id) })
             }
             out.append(Command(id: "rec", group: d.id, label: "Read the record", symbol: "checkmark.shield", keywords: "verify signed chain") { reveal(); nav.record = d.id })
         }
