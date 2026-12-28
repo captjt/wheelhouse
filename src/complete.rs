@@ -770,14 +770,13 @@ mod tests {
     }
 
     #[test]
-    fn addresses_in_rex_and_herdr_name_their_runtime_when_both_have_the_session() {
+    fn addresses_list_rex_agents() {
         let w = json!({ "agents": [
             { "block": "block:aaaa-111111", "runtime": "rex", "rex_session": "wheelhouse", "pane": "D-1", "app": "claude-code", "state": "idle" },
-            { "block": "herdr:t5", "runtime": "herdr", "rex_session": "wheelhouse", "pane": "D-1", "app": "codex", "state": "idle" },
-            { "block": "herdr:t6", "runtime": "herdr", "rex_session": "web", "pane": "reviewer", "app": "claude-code", "state": "working" },
-            { "block": "herdr:t7", "runtime": "herdr", "rex_session": "web", "pane": "", "app": "claude-code", "state": "idle" },
+            { "block": "block:bbbb-222222", "runtime": "rex", "rex_session": "web", "pane": "reviewer", "app": "claude-code", "state": "working" },
+            { "block": "block:cccc-333333", "runtime": "rex", "rex_session": "web", "pane": "", "app": "claude-code", "state": "idle" },
         ]});
-        assert_eq!(values(&address_candidates(&w, None)), ["rex:wheelhouse/D-1", "herdr:wheelhouse/D-1", "web/reviewer", "web/t7"]);
+        assert_eq!(values(&address_candidates(&w, None)), ["wheelhouse/D-1", "web/reviewer", "web/333333"]);
     }
 
     #[test]

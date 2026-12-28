@@ -666,7 +666,7 @@ mod tests {
         assert_eq!(parse_cli_value("true"), json!(true));
         assert_eq!(parse_cli_value("null"), Value::Null);
         assert_eq!(parse_cli_value("[\"claude\",\"codex\"]"), json!(["claude", "codex"]));
-        assert_eq!(parse_cli_value("herdr"), json!("herdr"));
+        assert_eq!(parse_cli_value("rex"), json!("rex"));
         assert_eq!(parse_cli_value("hello world"), json!("hello world"));
     }
 
@@ -680,21 +680,21 @@ mod tests {
     #[test]
     fn build_edit_patch_computes_added_changed_and_removed_keys_with_expect() {
         let orig = json!({ "review": { "max_rounds": 4 }, "build": { "fix_loops": 2 } });
-        let edited = json!({ "review": { "max_rounds": 6 }, "runtime": "herdr" });
+        let edited = json!({ "review": { "max_rounds": 6 }, "memory": { "mode": "digest" } });
         let schema = json!({
             "settings": [
                 { "key": "review.max_rounds", "value": 4 },
                 { "key": "build.fix_loops", "value": 2 },
-                { "key": "runtime", "value": "rex" },
+                { "key": "memory.mode", "value": "recall" },
             ]
         });
         let (patch, expect) = build_edit_patch(&orig, &edited, &schema);
         assert_eq!(patch["review"]["max_rounds"], json!(6));
         assert_eq!(patch["build"]["fix_loops"], Value::Null);
-        assert_eq!(patch["runtime"], json!("herdr"));
+        assert_eq!(patch["memory"]["mode"], json!("digest"));
         assert_eq!(expect["review.max_rounds"], json!(4));
         assert_eq!(expect["build.fix_loops"], json!(2));
-        assert_eq!(expect["runtime"], json!("rex"));
+        assert_eq!(expect["memory.mode"], json!("recall"));
     }
 
     #[cfg(unix)]

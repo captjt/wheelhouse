@@ -227,7 +227,7 @@ async fn a_burst_over_the_bucket_gets_429s_with_their_waits() {
 /// answers as it did, even while the bucket is empty.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_legacy_route_answers_429_in_its_own_shape() {
-    // Scratch sets WH_REX, WH_WORLD and WH_RUNTIME: hold the lock every
+    // Scratch sets WH_REX and WH_WORLD: hold the lock every
     // test that sets them holds, or a two-hub test running alongside reads
     // this test's world (r2_b1's flake).
     let _env = crate::settings::ENV_LOCK.lock().await;

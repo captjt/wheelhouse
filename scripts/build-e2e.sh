@@ -1,17 +1,14 @@
 #!/usr/bin/env bash
 # Build, end to end, on a scratch hub with stand-ins: a made-up Rex
-# (scripts/fake-rex) and herdr-core (scripts/fake-hc), a made-up gh
-# (scripts/fake-gh), and a local origin.
-# On Rex, Build runs on the Fleet v2 dispatcher (writable lineage, isolated
-# checker and blind pre-reviewers from verified ReturnBundles, outward writes
-# through the publisher with drop-after-write recovery on PR open, and
-# Refresh on base updates). On Herdr, Build runs on the legacy path.
-# This script plays the builder and the checker (writing their files, as
-# the briefs ask) and you (answering each ask through the API). Nothing
-# touches your Rex, your Herdr, GitHub, Linear, or ~/.config.
+# (scripts/fake-rex), a made-up gh (scripts/fake-gh), and a local origin.
+# Build runs on the Fleet v2 dispatcher (writable lineage, isolated checker
+# and blind pre-reviewers from verified ReturnBundles, outward writes through
+# the publisher with drop-after-write recovery on PR open, and Refresh on base
+# updates). This script plays the builder and the checker (writing their files,
+# as the briefs ask) and you (answering each ask through the API). Nothing
+# touches your Rex, GitHub, Linear, or ~/.config.
 #
 #   scripts/build-e2e.sh           # run it; exits non-zero on the first failure
-#   scripts/build-e2e.sh herdr     # the same, with the agents' panes in Herdr
 #   KEEP=1 scripts/build-e2e.sh    # keep the scratch directory to look at
 #
 # It goes: plan → approve → build → check → a witnessed check that fails
@@ -26,8 +23,7 @@
 # hold, the attention list, and settings and guides changed through the API.
 set -euo pipefail
 
-runtime=${1:-rex}
-case $runtime in rex | herdr) ;; *) echo "usage: $0 [rex|herdr]" >&2; exit 2 ;; esac
+runtime=rex
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 t=$(mktemp -d)
@@ -104,11 +100,10 @@ linear=$!
 export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$t/wh.sock" WH_HTTP="127.0.0.1:$port" \
   WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_KEY=test WH_LINEAR_ENDPOINT="http://127.0.0.1:$lport/graphql" \
   WH_REX="$here/fake-rex" WH_WORLD="$t/world.json" \
-  WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP=/usr/bin/true WH_RUNTIME="$runtime" \
   WH_GH="$here/fake-gh" WH_FAKE_GH="$t/gh" WH_GIT_BASE="$t/origin" WH_BUILD_CONFIG="$t/build.lua" \
   WH_REVIEW_CONFIG="$t/none.lua" WH_BUILD_DATA="$t/build" WH_BUILD_POLL_SECONDS=2 \
   WH_LOOP_STEP_MS=250 # Build steps every 250 ms, not every 5 s; the waits here assume it
-unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS WH_LINEAR_OFF LINEAR_API_KEY
+unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK WH_SETTINGS WH_LINEAR_OFF LINEAR_API_KEY
 "$wh" serve >"$t/hub.log" 2>&1 &
 hub=$!
 
@@ -184,22 +179,9 @@ api -X POST "$base/api/dockets" -d '{"title": "Retry failed webhook deliveries"}
 api -X POST "$base/api/dockets/D-1/intent" -d '{"body": "Failed deliveries retry with backoff.\n\n## Acceptance\n- [ ] A 5xx is retried up to 3 times"}' >/dev/null
 api -X POST "$base/api/build/start" -d '{"from": "D-1", "repo": "acme/api"}' >/dev/null
 until_ "the builder starts planning" '.state == "active" and .phase == "planning"'
-if is_v2; then
-  task | jq -e '.engine == "v2"' >/dev/null || fail "Rex Build did not start on engine v2"
-  wt=$(wait_role_cwd builder "builder" ".tmp/inputs/brief/plan.md")
-  ok "v2 builder is planning in its writable lineage ($wt)"
-else
-  task | jq -e '.engine == "legacy"' >/dev/null || fail "Herdr Build did not stay on legacy engine"
-  ok "the builder is planning in its own pane"
-fi
-if [ "$runtime" = herdr ]; then
-  jq -e '[.terminals[] | select(.labels["wh.session"] == "wheelhouse-builds" and .labels["wh.pane"] == "d-1")] | length == 1' "$t/hc.json" >/dev/null ||
-    fail "the builder isn't a Herdr terminal in wheelhouse-builds: $(jq -c .terminals "$t/hc.json")"
-  jq -e '[.sent[] | select(.text | contains("plan"))] | length >= 1' "$t/hc.json" >/dev/null || fail "the builder's prompt wasn't sent with hc"
-  api "$base/api/state" | jq -e '[.runtimes[] | select(.name == "herdr" and .connected and .spawn)] | length == 1' >/dev/null || fail "the hub doesn't follow Herdr"
-  [ "$(jq '.sessions | length' "$t/world.json")" = 0 ] || fail "a pane opened in Rex too"
-  ok "in Herdr: its own terminal, labelled, its prompt sent with hc, and nothing in Rex"
-fi
+task | jq -e '.engine == "v2"' >/dev/null || fail "Build did not start on engine v2"
+wt=$(wait_role_cwd builder "builder" ".tmp/inputs/brief/plan.md")
+ok "v2 builder is planning in its writable lineage ($wt)"
 
 step "the plan, and your approval"
 cat >"$wt/.tmp/plan.md" <<'EOF'
@@ -578,18 +560,8 @@ fi
 step "the PR merges"
 pr_json MERGED '[]' '[]' '[]' "$passing" CLEAN "$main2"
 until_ "the Build ends" '.state == "merged"'
-if is_v2; then
-  api "$base/api/v1/lineages/build:D-1" | jq -e '.state == "ended"' >/dev/null || fail "v2 lineage build:D-1 did not transition to ended"
-  ok "merged; lineage build:D-1 ended"
-else
-  [ ! -d "$wt" ] || fail "the worktree is still there"
-  ok "merged; the worktree is gone"
-fi
-if [ "$runtime" = herdr ]; then
-  for _ in $(seq 20); do [ "$(jq '[.terminals[] | select(.labels["wh.session"] == "wheelhouse-builds")] | length' "$t/hc.json")" = 0 ] && break; sleep 0.5; done
-  [ "$(jq '[.terminals[] | select(.labels["wh.session"] == "wheelhouse-builds")] | length' "$t/hc.json")" = 0 ] || fail "Build's Herdr terminals are still open: $(jq -c '[.terminals[].labels["wh.pane"]]' "$t/hc.json")"
-  ok "its Herdr terminals are closed"
-fi
+api "$base/api/v1/lineages/build:D-1" | jq -e '.state == "ended"' >/dev/null || fail "v2 lineage build:D-1 did not transition to ended"
+ok "merged; lineage build:D-1 ended"
 
 # --- Linear intake -------------------------------------------------------------
 

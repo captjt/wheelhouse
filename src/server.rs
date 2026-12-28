@@ -1472,7 +1472,7 @@ async fn run_checks(State(shared): State<Shared>, Path(id): Path<String>) -> Api
     Ok(Json(json!({ "run": run, "checks": names })))
 }
 
-/// Show the docket's pane in its runtime's app (Rex.app, the Herdr app), or
+/// Show the docket's pane in Rex.app, or
 /// focus its active Fleet v2 remote binding on the worker's Rex.
 async fn open_in_rex(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<PaneQuery>) -> ApiResult {
     let remote = crate::control::bindings::remote_on(&shared.lock(), &id, q.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
@@ -2895,7 +2895,7 @@ async fn folders_list(State(shared): State<Shared>, axum::extract::Query(q): axu
     crate::start::folders(&shared, q.docket.as_deref()).await.map(Json).map_err(internal)
 }
 
-/// Where an agent can start: this Mac, each Herdr machine and each Rex host.
+/// Where an agent can start: this Mac and each Rex host.
 async fn hosts_list(State(shared): State<Shared>) -> ApiResult {
     Ok(Json(crate::hosts::list(&shared).await))
 }
@@ -3433,7 +3433,7 @@ async fn review_pickup(State(shared): State<Shared>, Json(req): Json<PickupReq>)
 struct ReviewAct {
     /// `owner/name#n`.
     key: String,
-    /// The pane asking, from `wh` (`$REX_BLOCK`, `$HC_TERMINAL_ID`); none from the app.
+    /// The pane asking, from `wh` (`$REX_BLOCK`); none from the app.
     #[serde(default)]
     block: Option<String>,
     /// The digest of the draft the asker saw: a post refuses a changed one.
@@ -3827,7 +3827,7 @@ async fn hook(State(shared): State<Shared>, crate::worker::local::PeerPid(peer):
     let by = tokio::time::Instant::now() + Duration::from_millis(3_500);
     let mode = crate::memory::Mode::pick(req.memory.as_deref());
     let auto = crate::memory::auto_pick(req.memory_auto);
-    let wanted = req.payload["agent_id"].as_str().is_none_or(str::is_empty) && crate::memory::wanted(&req.agent, &req.event, mode, auto);
+    let wanted = !crate::memory::skip_hook(&req.event, &req.payload) && crate::memory::wanted(&req.agent, &req.event, mode, auto);
     // A pane this Mac's worker holds for another
     // control plane (one that lost WH_SOCKET) is never a docket's here: its
     // hook goes to the worker, as a `Hook` event on its run's stream.
@@ -3865,7 +3865,7 @@ async fn hook(State(shared): State<Shared>, crate::worker::local::PeerPid(peer):
         });
     }
     // Which repo: git, off the lock, with a deadline (the client waits 2s).
-    let repo = match req.payload["cwd"].as_str().filter(|_| wanted) {
+    let repo = match crate::memory::hook_cwd(&req.payload).filter(|_| wanted) {
         Some(cwd) => {
             let cwd = std::path::PathBuf::from(cwd);
             tokio::time::timeout(Duration::from_millis(1_200), tokio::task::spawn_blocking(move || crate::memory::repo_of_dir(&cwd))).await.ok().and_then(Result::ok).flatten()
@@ -3881,13 +3881,18 @@ async fn hook(State(shared): State<Shared>, crate::worker::local::PeerPid(peer):
             repo,
             docket: None,
             block: &req.block,
-            prompt: req.payload["prompt"].as_str(),
-            session: req.payload["session_id"].as_str().or_else(|| req.payload["thread_id"].as_str()).or_else(|| req.payload["thread-id"].as_str()).filter(|s| !s.is_empty()),
+            prompt: req.payload["prompt"].as_str().or_else(|| req.payload["lastUserInput"].as_str()),
+            session: req.payload["session_id"]
+                .as_str()
+                .or_else(|| req.payload["thread_id"].as_str())
+                .or_else(|| req.payload["thread-id"].as_str())
+                .or_else(|| req.payload["conversationId"].as_str())
+                .filter(|s| !s.is_empty()),
         };
         // Memory never fails a hook: the agent goes on without it.
-        let found = if req.event == "UserPromptSubmit" {
+        let found = if crate::memory::is_prompt_event(&req.event) {
             // Found in two steps (crate::memory_find), off the lock.
-            match (ask.repo.as_deref(), ask.prompt.filter(|p| !p.trim().is_empty())) {
+            match (ask.repo.as_deref(), ask.prompt.filter(|p| !p.trim().is_empty() && !crate::agents::from_the_harness(p))) {
                 (Some(repo), Some(q)) => match crate::memory_find::find(&shared, repo, q, crate::memory::HANDED, true, 3, by).await {
                     Ok(f) => crate::memory::hand_hits(&mut shared.lock(), &ask, &f.hits, &f.how),
                     Err(e) => Err(e),
@@ -4400,12 +4405,58 @@ mod tests {
         }
         let (st, v) = (st, post_json(&app, "/api/hook", hook(Some("off"))).await.1);
         assert_eq!((st, v.get("context")), (StatusCode::OK, None), "off: {v}");
-        // An agent whose hook can't add context gets none, whatever it asks.
-        let mut agy = hook(Some("index"));
-        agy["agent"] = json!("agy");
-        agy["block"] = json!("b-agy");
-        let (st, v) = post_json(&app, "/api/hook", agy).await;
+        // An unknown agent whose hook can't add context gets none, whatever it asks.
+        let mut unknown = hook(Some("index"));
+        unknown["agent"] = json!("unknown-agent");
+        unknown["block"] = json!("b-unknown");
+        let (st, v) = post_json(&app, "/api/hook", unknown).await;
         assert_eq!((st, v.get("context")), (StatusCode::OK, None), "{v}");
+        // Antigravity gets SessionStart (via workspacePaths too) and PreInvocation on invocation 0,
+        // and skips follow-up model calls (`invocationNum > 0`).
+        let agy_start = json!({
+            "event": "SessionStart",
+            "agent": "agy",
+            "block": "b-agy",
+            "payload": { "conversationId": "conv-1", "workspacePaths": [here] },
+            "memory": "index",
+        });
+        let (st, v) = post_json(&app, "/api/hook", agy_start).await;
+        assert_eq!(st, StatusCode::OK);
+        if repo.is_some() {
+            assert!(v["context"].as_str().is_some_and(|c| c.contains("just check")), "agy SessionStart: {v}");
+        }
+        let agy_pre0 = json!({
+            "event": "PreInvocation",
+            "agent": "agy",
+            "block": "b-agy",
+            "payload": { "conversationId": "conv-1", "cwd": here, "lastUserInput": "What should I run before a push?" },
+            "memory": "recall",
+            "memory_auto": true,
+        });
+        let (st, v) = post_json(&app, "/api/hook", agy_pre0).await;
+        assert_eq!(st, StatusCode::OK);
+        if repo.is_some() {
+            assert!(v["context"].as_str().is_some_and(|c| c.contains("just check")), "agy PreInvocation(0): {v}");
+        }
+        let agy_pre1 = json!({
+            "event": "PreInvocation",
+            "agent": "agy",
+            "block": "b-agy",
+            "payload": { "conversationId": "conv-1", "cwd": here, "invocationNum": 1, "lastUserInput": "What should I run before a push?" },
+            "memory": "recall",
+            "memory_auto": true,
+        });
+        let (st, v) = post_json(&app, "/api/hook", agy_pre1).await;
+        assert_eq!((st, v.get("context")), (StatusCode::OK, None), "agy PreInvocation(>0) skips: {v}");
+        // Pi gets SessionStart and UserPromptSubmit context automatically too.
+        let mut pi = hook(Some("index"));
+        pi["agent"] = json!("pi");
+        pi["block"] = json!("b-pi");
+        let (st, v) = post_json(&app, "/api/hook", pi).await;
+        assert_eq!(st, StatusCode::OK);
+        if repo.is_some() {
+            assert!(v["context"].as_str().is_some_and(|c| c.contains("just check")), "pi SessionStart: {v}");
+        }
         let (st, v) = post_json(&app, "/api/hook", hook(Some("index"))).await;
         assert_eq!(st, StatusCode::OK);
         if repo.is_some() {
@@ -6262,7 +6313,7 @@ mod tests {
 
         let shared = tailnet_shared();
         let tailnet = tailnet_router(shared.clone());
-        let c = Caller::new(&shared, "mbp", laptop_key());
+        let mut c = Caller::new(&shared, "mbp", laptop_key());
         let control_key_id = enroll::control_key(&mut shared.lock()).unwrap().keyid();
 
         // Worker routes enter tailnet_router with a tailnet Host and no Tailscale login.
@@ -6325,6 +6376,7 @@ mod tests {
         assert!(h.get(header::CONTENT_ENCODING).is_none(), "worker blob 200 must not compress");
         assert_eq!(got, blob_bytes);
 
+        c.skew_ms += 1;
         let mut range_req = c.request("GET", &blob_q, b"");
         range_req.headers_mut().insert(header::RANGE, header::HeaderValue::from_static("bytes=0-2047"));
         let (st, h, partial) = send_worker(range_req, true).await;

@@ -30,7 +30,7 @@ agent that has stopped for you comes first.
 
 On a docket with several agents, each local or remote Fleet v2 worker agent
 that's asking is its own row, by name and worker. Filter the Inbox by
-**Repo**, **Session**, or **Runtime**, or **Snooze** an item for 30 minutes
+**Repo** or **Session**, or **Snooze** an item for 30 minutes
 to clear it temporarily. Remote worker prompts, Claude Code trust dialogs
 and multi-choice pickers, failures, and finished-turn pushes all land in
 the same primary Inbox, Menu bar, Mac notifications, Web Push, and ⌥⌘K
@@ -92,16 +92,16 @@ everywhere:
   <Shot name="phone-inbox" alt="The Inbox on the phone: three waiting on you, one failed, Priority and Docket toggle, Filter button, Approve and Deny buttons, and the solid bottom tab bar" />
 </Shots>
 
-Before a key goes into a pane, the hub reads the prompt again from its own
-runtime. If the agent has moved on, or it's now a different prompt, your old
-answer goes nowhere.
+Before a key goes into a pane, the hub reads the prompt again from Rex. If
+the agent has moved on, or it's now a different prompt, your old answer goes
+nowhere.
 
 <Aside type="note">
 Claude Code's permission prompts, trust dialogs, and multi-choice pickers,
 plus Antigravity's permission prompts, can be answered directly from both
 apps (locally and on remote Fleet v2 workers). Codex's and Pi's prompts
-show in the Inbox; **Open in Rex** (or **Focus on `&lt;worker&gt;`** /
-**Open in Herdr**) takes you to the pane.
+show in the Inbox; **Open in Rex** (or **Focus on `&lt;worker&gt;`**) takes
+you to the pane.
 </Aside>
 
 ### Keys
@@ -148,7 +148,7 @@ agents'), goes in once its turn has ended and its pane has settled for a
 couple of seconds. Messages go one per turn, oldest first; what you queued
 goes in together, as one prompt.
 
-The runtime says when an agent is idle. Claude Code keeps saying it's working
+Rex says when an agent is idle. Claude Code keeps saying it's working
 for as long as a background task runs, such as a dev server or a watcher it
 started, even after its turn ended. So for Claude Code, the hub also takes the
 word of its own hooks: a turn ended when its Stop hook said so, from the
@@ -164,7 +164,7 @@ when all of these hold:
 
 Otherwise it waits for the next time the turn ends. A new, resumed, or cleared
 session hasn't ended a turn yet, and neither has a hub that just restarted: it
-waits for the runtime to say idle, or for the next Stop.
+waits for Rex to say idle, or for the next Stop.
 
 When an agent (local or on a remote Fleet v2 worker) replies to something
 you sent from Chat, the reply comes to your Mac and your phone as a push,
@@ -175,7 +175,7 @@ so you can put it down and walk away.
 ### Several agents on one docket
 
 When a docket has more than one agent, Chat says which one wrote each message,
-and a menu beside the box picks which agent you're sending to, with its runtime.
+and a menu beside the box picks which agent you're sending to.
 See [Agents on a docket](/concepts/agents/).
 
 ### From the Docket view

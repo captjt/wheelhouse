@@ -1,6 +1,6 @@
 //! Keeping the Mac awake for its agents (`power.keep_awake`).
 //!
-//! Locking the screen stops nothing: the hub, Rex, Herdr, the agents in
+//! Locking the screen stops nothing: the hub, Rex, the agents in
 //! their panes and Tailscale all keep running. Sleep stops them. A locked
 //! Mac turns its display off, and once the display is off macOS sleeps it
 //! after its idle timer, so nothing can come in from your phone, no

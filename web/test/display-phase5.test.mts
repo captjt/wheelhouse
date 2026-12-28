@@ -29,8 +29,8 @@ import {
 } from "../src/uiPrefs.ts";
 
 const mkLive = (o: Partial<Live> = {}): Live => ({
-  block: "herdr:pane-1",
-  runtime: "herdr",
+  block: "block:pane-1",
+  runtime: "rex",
   app: "claude-code",
   state: "working",
   rex_session: "wheelhouse",
@@ -301,11 +301,11 @@ test("matchesSavedView evaluates all 5 built-in starter views accurately", () =>
 // ---- matchesSavedView: custom filters ----
 
 test("matchesSavedView handles custom repo, session, runtime, protocol, status, needs_me, and stalled filters", () => {
-  const dHerdr = mkDocket("D-20", {
+  const dBuild = mkDocket("D-20", {
     status: "in_progress",
     protocol: "build",
-    agent: { app: "claude-code", host: "local", block: "herdr:b1", rex_session: "alpha", pane: "p1", cwd: "/tmp/acme/api" },
-    live: mkLive({ block: "herdr:b1", runtime: "herdr", rex_session: "alpha", state: "working", cwd: "/tmp/acme/api" }),
+    agent: { app: "claude-code", host: "local", block: "block:b1", rex_session: "alpha", pane: "p1", cwd: "/tmp/acme/api" },
+    live: mkLive({ block: "block:b1", runtime: "rex", rex_session: "alpha", state: "working", cwd: "/tmp/acme/api" }),
   });
   const dRexError = mkDocket("D-21", {
     status: "todo",
@@ -316,10 +316,14 @@ test("matchesSavedView handles custom repo, session, runtime, protocol, status, 
   const dDone = mkDocket("D-22", {
     status: "done",
     protocol: "none",
-    agent: { app: "claude-code", host: "local", block: "herdr:b2", rex_session: "alpha", pane: "p3", cwd: "/tmp/acme/api" },
+    agent: { app: "claude-code", host: "local", block: "block:b2", rex_session: "alpha", pane: "p3", cwd: "/tmp/acme/api" },
+  });
+  const dNoAgent = mkDocket("D-23", {
+    status: "todo",
+    protocol: "call",
   });
   const state = mkState();
-  const dockets = [dHerdr, dRexError, dDone];
+  const dockets = [dBuild, dRexError, dDone, dNoAgent];
 
   assert.deepEqual(
     dockets.filter((d) => matchesSavedView(d, mkView({ repo: "acme/api" }), state)).map((d) => d.id),
@@ -330,12 +334,8 @@ test("matchesSavedView handles custom repo, session, runtime, protocol, status, 
     ["D-21"],
   );
   assert.deepEqual(
-    dockets.filter((d) => matchesSavedView(d, mkView({ runtime: "herdr" }), state)).map((d) => d.id),
-    ["D-20", "D-22"],
-  );
-  assert.deepEqual(
     dockets.filter((d) => matchesSavedView(d, mkView({ runtime: "rex" }), state)).map((d) => d.id),
-    ["D-21"],
+    ["D-20", "D-21", "D-22"],
   );
   assert.deepEqual(
     dockets.filter((d) => matchesSavedView(d, mkView({ protocol: "none" }), state)).map((d) => d.id),
@@ -355,7 +355,7 @@ test("matchesSavedView handles custom repo, session, runtime, protocol, status, 
       .filter((d) =>
         matchesSavedView(
           d,
-          mkView({ repo: "acme/api", session: "alpha", runtime: "herdr", protocol: "build", status: ["in_progress"] }),
+          mkView({ repo: "acme/api", session: "alpha", runtime: "rex", protocol: "build", status: ["in_progress"] }),
           state,
         ),
       )

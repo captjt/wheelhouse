@@ -51,7 +51,7 @@ prompts are still the real line of defense.
 
 ### An approval answers only the prompt you saw
 
-Before a key goes in, the hub reads the prompt from its runtime again. It sends
+Before a key goes in, the hub reads the prompt from Rex again. It sends
 nothing if the prompt changed, if it can't tell it from a later one, or if it
 isn't the only prompt waiting in that pane (a subagent's included).
 
@@ -93,7 +93,7 @@ the share sheet can. See [Images](/features/images/).
   included, except newlines and tabs, before they're pasted. One agent can't
   type keys into another.
 - Messages go in only between an agent's turns, only into an agent, and only
-  while the hub can see the pane's runtime. The pane is read just before, so
+  while the hub can see Rex. The pane is read just before, so
   text never goes into a shell an agent left behind.
 - The one exception is yours: **Send now** in Chat types into Claude Code,
   Codex or Antigravity while it works (locally or on a remote Fleet v2 worker),
@@ -294,7 +294,7 @@ reviews. Running as you, an agent can:
   Settings: a background job an agent left running, for example, or one in a
   fresh pane it opened with `rex`. If the hub can't look up the caller on its
   local listeners, it lets the call through, and logs that once, so the app
-  is never locked out. Herdr's agents aren't traced. Settings refuses what
+  is never locked out. Settings refuses what
   reaches outside the wall, whoever asks: agents' programs and args, any extra argument to an agent
   other than a model (`--model X` or `-m X`), `PATH`, `caches`, `extra_caches`,
   `wall.mcp`, Lua functions, and writing or restoring `review.lua` or
@@ -318,7 +318,7 @@ files: an agent on it can do there what an agent can do on any Mac.
 
 Two narrow gaps remain in what the hub itself does:
 
-- A runtime can't check a prompt and send a key in one step. Between the
+- Rex can't check a prompt and send a key in one step. Between the
   hub's last read and its key (a few milliseconds), a prompt answered in the
   pane could be replaced by the next one.
 - Messages waiting for a pane are delivered to whichever agent is next in it,

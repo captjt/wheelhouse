@@ -42,7 +42,7 @@ fn hub(dir: &Path) -> PathBuf {
                     200,
                     r#"{"version": 1, "settings": [
                         {"key": "review.max_rounds", "label": "Most review rounds", "access": "edit", "value": 3, "source": "default"},
-                        {"key": "runtime", "label": "New agents open in", "access": "edit", "value": "herdr", "source": "default"}]}"#,
+                        {"key": "memory.mode", "label": "Memory hand-outs", "access": "edit", "value": "recall", "source": "default"}]}"#,
                 ),
                 "/api/settings/history" => (200, r#"[{"id": "settings.json.2026-12-06T12-00-00-000Z", "file": "settings.json", "at": "2026-12-06T12:00:00.000Z", "bytes": 42}]"#),
                 "/api/v1/effects" => {
@@ -161,7 +161,7 @@ fn zsh_and_bash_complete_from_the_hub() {
             [d("done", "on evidence, or --anyway --reason"), d("dropped", "")].map(|s| s.trim_end_matches(':').to_string()),
             "{sh}"
         );
-        assert_eq!(words(&["wh", "settings", "get", ""]), [d("review.max_rounds", "Most review rounds"), d("runtime", "New agents open in")], "{sh}");
+        assert_eq!(words(&["wh", "settings", "get", ""]), [d("review.max_rounds", "Most review rounds"), d("memory.mode", "Memory hand-outs")], "{sh}");
         assert_eq!(words(&["wh", "settings", "restore", ""]), [d("settings.json.2026-12-06T12-00-00-000Z", "2026-12-06T12:00:00.000Z")], "{sh}");
         assert_eq!(
             words(&["wh", "effect", "show", ""]),

@@ -109,7 +109,7 @@ Enrolling sets `execution.control` on the laptop to the Studio's address.
 
 In Wheelhouse.app, it's the **Workers** tab of Settings:
 
-<Shot name="mac-fleet-workers" alt="Wheelhouse.app's Settings window, on its Workers tab: 2 workers and Invite a Mac. studio, this Mac's own, active; mbp, active, in the pool mac, open to show the same as the web app, its kind, slots, pool, projects acme/*, role agent, link, runtimes, what it runs on and when it was last heard, its attempt S-6/r1.1 running, and Edit grant, Rotate key, Drain and Revoke" />
+<Shot name="mac-fleet-workers" alt="Wheelhouse.app's Settings window, on its Workers tab: 2 workers and Invite a Mac. studio, this Mac's own, active; mbp, active, in the pool mac, open to show the same as the web app, its kind, slots, pool, projects acme/*, role agent, link, Rex runtime, what it runs on and when it was last heard, its attempt S-6/r1.1 running, and Edit grant, Rotate key, Drain and Revoke" />
 
 - On the laptop, `wh worker status`:
 
@@ -139,10 +139,11 @@ In Wheelhouse.app, it's the **Workers** tab of Settings:
 - **Hand-opened Rex panes (`unmanaged.v1`).** Thin workers default
   `report_unmanaged` to `true`: an agent opened by hand in Rex on the laptop
   gets a docket on the Studio automatically, forwards prompts to your Inbox
-  and phone, and can be moved onto an existing Studio docket with
-  `wh join S-12`. Full dual-brain hubs default `report_unmanaged` to `false`
-  so they never open duplicate dockets; toggle it any time with
-  `wh workers config mbp --report-unmanaged true|false`.
+  and phone, fetches centralized Studio memory in Claude Code and Codex hooks
+  over `POST /worker/v1/memory/context`, and can be moved onto an existing
+  Studio docket with `wh join S-12`. Full dual-brain hubs default
+  `report_unmanaged` to `false` so they never open duplicate dockets; toggle
+  it any time with `wh workers config mbp --report-unmanaged true|false`.
 - **New work is the Studio's.** A new docket, `wh start`, or `wh run start`
   without a `--docket` the laptop writes: each is made on the Studio, and,
   unless you place it elsewhere, runs here on the laptop. So a docket you

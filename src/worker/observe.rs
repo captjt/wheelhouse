@@ -1,7 +1,7 @@
 //! What the worker sees of its Rex: `Observe`, over
 //! the hub's mirror, which the hub's own Rex follower keeps current. The
 //! embedded worker never starts a second follower, and it sees only the
-//! local Rex server's panes: never a Rex host's, never a Herdr terminal.
+//! local Rex server's panes: never a Rex host's.
 
 use std::sync::{Arc, OnceLock};
 

@@ -1,7 +1,6 @@
-//! A live picture of every runtime the hub follows (Rex, Herdr): their
-//! sessions, windows (tabs), panes, and every pane's program status records
-//! (OSC 7501). Each runtime's follower keeps its own part current
-//! (src/runtime/). Ported from rex-inbox.
+//! A live picture of Rex: its sessions, windows (tabs), panes, and every
+//! pane's program status records (OSC 7501). Its follower keeps it current
+//! (src/runtime/rex.rs). Ported from rex-inbox.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -147,8 +146,7 @@ pub fn app_name(app: &str) -> &str {
 #[derive(Clone, Debug, Serialize)]
 pub struct Pane {
     pub runtime: Kind,
-    /// The machine it runs on, `None` for this Mac: a Rex host's label, or a
-    /// Herdr machine's name (`dgx` in `herdr:dgx/t7`).
+    /// The machine it runs on, `None` for this Mac: a Rex host's label.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     pub session_id: String,
@@ -179,10 +177,7 @@ pub struct Pane {
 impl Pane {
     pub fn new(session_id: &str, block_id: &str) -> Self {
         let runtime = crate::runtime::of(block_id);
-        let host = match runtime {
-            Kind::Rex => crate::runtime::rex::host_of(block_id).or_else(|| crate::runtime::rex::host_of(session_id)),
-            Kind::Herdr => crate::runtime::herdr::machine_of(block_id).map(str::to_string),
-        };
+        let host = crate::runtime::rex::host_of(block_id).or_else(|| crate::runtime::rex::host_of(session_id));
         Pane {
             runtime,
             host,
@@ -260,8 +255,7 @@ pub struct Session {
     pub session_id: String,
     pub label: String,
     pub windows: Vec<Window>,
-    /// The Rex host it's on, `None` for the local server (a Herdr space
-    /// holds every machine's terminals).
+    /// The Rex host it's on, `None` for the local server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// `failed` when its layout couldn't be read: its panes are as last
@@ -510,16 +504,9 @@ impl Mirror {
         c
     }
 
-    /// Put `fresh` in place of everything this mirror holds for runtime
-    /// `k`, keeping the other runtimes' parts. The panes that came, went or
-    /// changed.
-    pub fn replace(&mut self, k: Kind, fresh: Mirror) -> BTreeSet<String> {
-        self.replace_on(k, None, fresh)
-    }
-
-    /// As [`Mirror::replace`], for one of runtime `k`'s servers: a Rex
-    /// host's (`server`) or the local one's, keeping the others'. Herdr has
-    /// one server, here, for every machine.
+    /// Put `fresh` in place of everything this mirror holds for one of
+    /// runtime `k`'s servers: a Rex host's (`server`) or the local one's,
+    /// keeping the others'. The panes that came, went or changed.
     pub fn replace_on(&mut self, k: Kind, server: Option<&str>, fresh: Mirror) -> BTreeSet<String> {
         let as_json = |p: &Pane| serde_json::to_value(p).ok();
         let old: BTreeMap<String, Pane> = {
@@ -751,14 +738,6 @@ mod tests {
     }
 
     #[test]
-    fn a_herdr_terminal_on_a_machine_says_which() {
-        assert_eq!(Pane::new("herdr:space:x", "herdr:dgx/t7").host.as_deref(), Some("dgx"));
-        assert_eq!(Pane::new("herdr:space:x", "herdr:t7").host, None);
-        assert_eq!(crate::runtime::host_id("herdr:dgx/t7"), "herdr:dgx");
-        assert_eq!(crate::runtime::host_id("herdr:t7"), "local");
-    }
-
-    #[test]
     fn osc7_paths() {
         assert_eq!(path_of("file://localhost/Users/j/code/acme-api"), "/Users/j/code/acme-api");
         assert_eq!(path_of("file://mac.local/Users/j/My%20Code"), "/Users/j/My Code");
@@ -837,14 +816,14 @@ mod tests {
     #[test]
     fn pi_is_an_agent_though_its_process_is_node() {
         let mut m = Mirror::default();
-        // Before it reports: Rex names the process `node`, started as `pi`;
-        // Herdr gives its argv.
+        // Before it reports: Rex names the process `node`, started as `pi`,
+        // or passes its argv.
         let rex = json!({ "foreground": { "name": "node", "argv0": "pi", "cwd": "/w" } });
-        let herdr = json!({ "foreground": { "name": "node", "argv": ["/Users/you/.local/bin/pi", ""], "cwd": "/w" } });
+        let argv = json!({ "foreground": { "name": "node", "argv": ["/Users/you/.local/bin/pi", ""], "cwd": "/w" } });
         let server = json!({ "foreground": { "name": "node", "argv0": "node", "argv": ["node", "server.js"], "cwd": "/w" } });
         let impostor = json!({ "foreground": { "name": "zsh", "argv0": "pi", "cwd": "/w" } });
         m.apply_pane_status("s", "a", vec![], Some(&rex), None);
-        m.apply_pane_status("s", "b", vec![], Some(&herdr), None);
+        m.apply_pane_status("s", "b", vec![], Some(&argv), None);
         m.apply_pane_status("s", "c", vec![], Some(&server), None);
         m.apply_pane_status("s", "d", vec![], Some(&impostor), None);
         assert_eq!(m.panes["a"].app(), Some("pi"));

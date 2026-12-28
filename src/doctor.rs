@@ -79,24 +79,17 @@ pub fn run() -> Result<()> {
     fleet(&mut r);
 
     println!("\nAgents");
-    // Every runtime that's on this Mac should be followed; the one new
-    // agents open in must be.
+    // Rex should be installed and followed.
     for rt in status["runtimes"].as_array().into_iter().flatten() {
         let (name, title) = (rt["name"].as_str().unwrap_or("?"), rt["title"].as_str().unwrap_or("?"));
-        let spawn = rt["spawn"] == true;
-        let hint = match name {
-            "herdr" => "is herdr-core running? hc server status",
-            _ => "is Rex running? rex whoami says which server it's on",
-        };
+        let hint = "is Rex running? rex whoami says which server it's on";
         if rt["connected"] == true {
-            r.ok(name, &format!("following your {}{}", if name == "herdr" { "terminals" } else { "panes" }, if spawn { "; new agents open here" } else { "" }));
+            r.ok(name, "following your panes");
         } else if rt["installed"] != true {
-            if spawn {
-                r.bad(name, &format!("{title} isn't installed, and new agents open in it"), "install it, or set runtime in Settings");
-            }
+            r.bad(name, &format!("{title} isn't installed"), "install Rex");
         } else {
             let msg = format!("not connected: {}", rt["error"].as_str().unwrap_or("connecting"));
-            if spawn { r.bad(name, &msg, hint) } else { r.warn(name, &msg, hint) }
+            r.bad(name, &msg, hint);
         }
     }
     if status["hooks"] == true {

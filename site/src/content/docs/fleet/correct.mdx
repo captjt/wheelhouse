@@ -62,8 +62,10 @@ fleet command in [the wh CLI](/reference/cli/#fleet).
 - **Owner-gated adoption (`unmanaged.v1`) and centralized memory.**
   Adopting a hand-opened laptop Rex pane (`POST
   /api/v1/workers/{worker}/adopt`) is owner-gated, and remote Claude Code
-  and Codex memory hand-outs run synchronously on the Studio
-  (`/agent/v1/memory/context`) under the run's scoped token.
+  and Codex memory hand-outs run synchronously on the Studio for both
+  managed runs (`/agent/v1/memory/context`, under the run's scoped token)
+  and hand-opened Rex panes on a thin worker (`/worker/v1/memory/context`,
+  under the worker's signed session).
 - **An agent can't act as you.** Inviting, enrolling, revoking, live worker
   config, remote browse, pane adoption, pools, providers, owner tokens,
   effects and lineages are yours: an agent asking for them is refused, on
@@ -223,7 +225,6 @@ first (`wh pen ask`, `wh pen give`), or revoke a Mac that's gone.
   trust dialogs, and question pickers, plus Antigravity permission prompts,
   work remotely in both apps; Codex and Pi interactive prompts stay in
   their pane.
-- **Rex only.** Herdr agents don't run on workers.
 
 ### Paired hubs (legacy)
 

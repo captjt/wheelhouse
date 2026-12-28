@@ -39,7 +39,7 @@ gap.
 - The app's content security policy runs only its own scripts.
 
 **An approval answers only the prompt you saw.** Before a key goes in,
-the hub reads the prompt from its runtime again, and sends nothing if it
+the hub reads the prompt from Rex again, and sends nothing if it
 changed, has no time to tell it from a later one, or isn't the only
 prompt waiting in that pane (a subagent's included). Antigravity's keys
 depend on its prompt, so its screen is read too, and nothing is sent
@@ -154,8 +154,8 @@ message headers lose every control character (escape sequences included)
 except newlines and tabs before they're pasted, so one agent can't type
 keys into another. Pane names are letters, digits, `.`, `_` and `-`.
 Messages go in only between an agent's turns, only into an agent, and
-only while the hub can see the pane's runtime (Rex or Herdr): the pane is
-read from its runtime just before, so text never goes into a shell an
+only while the hub can see Rex: the pane is read from Rex just before, so
+text never goes into a shell an
 agent left behind. The one exception is yours: **Send now** in Chat types
 into Claude Code, Codex or Antigravity while it works (it reads it at its
 next step; Antigravity queues it, and Alt+M goes in only once its screen
@@ -277,8 +277,7 @@ reviews. Running as you, an agent can:
     a worker Mac or remote caller with that login passes as the owner;
   - on loopback and the tailnet listener, a failed port-to-process lookup logs
     once and lets the request through;
-  - an agent running a command in a fresh pane through `rex` or `hc`;
-  - Herdr terminals (Herdr records carry no pid; Herdr is being dropped).
+  - an agent running a command in a fresh pane through `rex`.
   When a Settings write does get through (docs/settings.md), Settings
   still refuses what reaches outside the wall: agents'
   programs and args, any extra argument to an agent but a model (`--model
@@ -291,7 +290,7 @@ reviews. Running as you, an agent can:
   replaces in `~/.config/wheelhouse/.history`, but it can't tell such a
   call from yours.
 
-Two narrow gaps remain in what the hub itself does. A runtime can't check
+Two narrow gaps remain in what the hub itself does. Rex can't check
 a prompt and send a key in one step, so between the hub's last read and
 its key (a few milliseconds) a prompt answered in the pane could be
 replaced by the next one. And messages waiting for a pane are delivered to
@@ -314,7 +313,7 @@ harmless; it can't make a hostile agent harmless.
   with `--dangerously-skip-permissions`, or with blanket allow rules for
   `curl`, `security` or `git push`.
 - **For untrusted code, isolate the agents:** Claude Code's sandbox with
-  network limits, or a separate macOS user with its own Rex or Herdr. Real isolation
+  network limits, or a separate macOS user with its own Rex. Real isolation
   between agents and the hub is on the [roadmap](roadmap.md).
 
 ## Reporting a problem

@@ -158,7 +158,7 @@ fn apply(shared: &Shared, o: &rules::Obs, intake_override: Option<bool>) -> Resu
         return Ok(());
     }
     if before.is_none() || starting_new_round {
-        after.engine = Some(crate::control::store::effective_engine(None, crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr).to_string());
+        after.engine = Some(crate::control::store::effective_engine(None).to_string());
     }
     let changed = before.as_ref().is_none_or(|b| serde_json::to_value(b).ok() != serde_json::to_value(&after).ok());
     if changed {

@@ -491,14 +491,13 @@ fn sample_verified_json(verdict: &str, with_reply: bool) -> String {
 }
 
 /// `effective_engine` resolves explicit legacy/v2 and defaults missing to
-/// v2 on Rex / legacy on Herdr; a legacy PR finishes on M1's worktree + `legacy_run`
-/// path on a Rex hub while new PRs default to v2.
+/// v2; a legacy PR finishes on M1's worktree + `legacy_run` path while new
+/// PRs default to v2.
 #[tokio::test]
 async fn engine_selection_and_legacy_pr_finishes_on_m1_path() {
     let _env_lock = crate::settings::ENV_LOCK.lock().await;
     let mut p = Pr::new("acme/api", 1);
-    assert_eq!(cs::effective_engine(p.engine.as_deref(), false), "v2");
-    assert_eq!(cs::effective_engine(p.engine.as_deref(), true), "legacy");
+    assert_eq!(cs::effective_engine(p.engine.as_deref()), "v2");
     p.engine = Some("legacy".into());
     assert!(!p.is_v2());
     p.engine = Some("v2".into());
@@ -1911,7 +1910,6 @@ async fn r1_n2_on_review_post_records_payload_head() {
 async fn r1_n4_reopened_and_rerequested_legacy_pr_stamped_v2_and_refused_when_linked() {
     let _env_lock = crate::settings::ENV_LOCK.lock().await;
     let h = ReviewHarness::new("r1-n4-reopen", json!({}));
-    let _rt = EnvGuard::set(&[("WH_RUNTIME".into(), "rex".into())]);
 
     // 1. Finished (`cleaned`) legacy PR reopened and requested again.
     let mut cleaned = Pr::new("acme/api", 71);

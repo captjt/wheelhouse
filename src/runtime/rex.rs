@@ -2018,10 +2018,9 @@ mod tests {
         assert_eq!(r.server_for(&["run", "-s", "session:rt-a"]), None, "forgotten");
         // An agent the record says is on a host is that host's before its follower has it.
         crate::runtime::note_host("block:rt-c", "rex:rt-studio");
-        crate::runtime::note_host("herdr:dgx/t1", "herdr:dgx");
         assert_eq!(host_of("block:rt-c").as_deref(), Some("rt-studio"));
         assert!(mine("block:rt-c", Some("rt-studio")) && !mine("block:rt-c", None), "the local server never releases it");
-        assert!(mine("block:rt-d", None) && !mine("herdr:t1", None));
+        assert!(mine("block:rt-d", None));
     }
 
     #[test]

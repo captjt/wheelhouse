@@ -65,7 +65,7 @@ export type Settings = {
   orders: Order[];
   docs: SettingsDoc[];
   history: string;
-  /** Where new agents open, and every runtime. Older hubs leave it out. */
+  /** Runtime status (Rex). Older hubs leave it out. */
   runtime?: { value: import("./api").RuntimeName; env?: string | null; runtimes: import("./api").RuntimeLink[] };
 };
 

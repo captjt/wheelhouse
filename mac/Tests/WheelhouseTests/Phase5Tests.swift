@@ -56,7 +56,7 @@ import Testing
         {"id": "reviewing", "name": "Reviewing", "builtin": true, "filters": {"protocol": "review", "status": ["todo", "in_progress"], "needs_me": false, "stalled": false}, "group_by": "attention", "order_by": "updated", "layout": "list"},
         {"id": "stalled", "name": "Stalled", "builtin": true, "filters": {"status": ["todo", "in_progress"], "needs_me": false, "stalled": true}, "group_by": "attention", "order_by": "updated", "layout": "list"},
         {"id": "by-repo", "name": "By repo", "builtin": true, "filters": {"status": ["todo", "in_progress"], "needs_me": false, "stalled": false}, "group_by": "repo", "order_by": "updated", "layout": "list"},
-        {"id": "my-api", "name": "API work", "builtin": false, "filters": {"repo": "acme/api", "session": "wheelhouse", "runtime": "herdr", "protocol": "agent", "status": ["todo", "in_progress"], "needs_me": false, "stalled": false}, "group_by": "repo", "order_by": "priority", "layout": "board"}
+        {"id": "my-api", "name": "API work", "builtin": false, "filters": {"repo": "acme/api", "session": "wheelhouse", "runtime": "rex", "protocol": "agent", "status": ["todo", "in_progress"], "needs_me": false, "stalled": false}, "group_by": "repo", "order_by": "priority", "layout": "board"}
       ]
     }
     """.utf8))
@@ -85,7 +85,7 @@ import Testing
     #expect(custom.builtin == false)
     #expect(custom.filters.repo == "acme/api")
     #expect(custom.filters.session == "wheelhouse")
-    #expect(custom.filters.runtime == "herdr")
+    #expect(custom.filters.runtime == "rex")
     #expect(custom.filters.protocolName == "agent")
     #expect(custom.filters.status == ["todo", "in_progress"])
     #expect(custom.groupBy == .repo)
@@ -115,8 +115,8 @@ import Testing
           "title": "Blocked API task",
           "status": "in_progress",
           "protocol": "agent",
-          "agent": {"app": "claude-code", "block": "herdr:t1", "rex_session": "wheelhouse", "cwd": "/Users/dev/acme/api"},
-          "live": {"state": "blocked", "block": "herdr:t1", "runtime": "herdr", "msg": "Bash: cargo test"}
+          "agent": {"app": "claude-code", "block": "block:t1", "rex_session": "wheelhouse", "cwd": "/Users/dev/acme/api"},
+          "live": {"state": "blocked", "block": "block:t1", "runtime": "rex", "msg": "Bash: cargo test"}
         },
         {
           "id": "D-2",
@@ -139,7 +139,7 @@ import Testing
           "status": "todo",
           "protocol": "agent",
           "hold": "Waiting on design",
-          "agent": {"app": "claude-code", "block": "herdr:t2", "rex_session": "design", "cwd": "/Users/dev/acme/docs"}
+          "agent": {"app": "claude-code", "block": "block:t2", "rex_session": "design", "cwd": "/Users/dev/acme/docs"}
         },
         {
           "id": "D-5",
@@ -154,7 +154,7 @@ import Testing
           "title": "Completed task",
           "status": "done",
           "protocol": "build",
-          "agent": {"app": "codex", "block": "herdr:t9", "rex_session": "wheelhouse", "cwd": "/Users/dev/acme/api"}
+          "agent": {"app": "codex", "block": "block:t9", "rex_session": "wheelhouse", "cwd": "/Users/dev/acme/api"}
         }
       ],
       "build": {
@@ -227,7 +227,19 @@ import Testing
         orderBy: .updated,
         layout: .list
     )
-    #expect(matchedIds(rexAgents) == ["D-5"])
+    #expect(matchedIds(rexAgents) == ["D-1", "D-4", "D-5"])
+
+    // Custom filter: runtime = rex excludes dockets without an agent (D-3).
+    let anyRex = SavedView(
+        id: "any-rex",
+        name: "Any Rex",
+        builtin: false,
+        filters: SavedViewFilters(runtime: "rex"),
+        groupBy: .attention,
+        orderBy: .updated,
+        layout: .list
+    )
+    #expect(matchedIds(anyRex) == ["D-1", "D-2", "D-4", "D-5", "D-6"])
 
     // Grouping by repo and none.
     let openDockets = state.dockets.filter(\.isOpen)

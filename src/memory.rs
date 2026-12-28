@@ -20,9 +20,10 @@
 //! agent's change to a memory a person accepted, and `quarantined`, written
 //! after reading untrusted input. `wh recall --all` shows those too.
 //!
-//! Claude Code sessions get memory one of three ways, picked per session by
-//! `WH_MEMORY_MODE` (the agent's own environment, through `wh hook`, else
-//! the hub's; `recall` when neither says):
+//! Sessions of every supported agent (Claude Code, Codex, Antigravity, Pi) get
+//! memory one of three ways, picked per session by `WH_MEMORY_MODE` (the
+//! agent's own environment, through `wh hook`, else the hub's; `recall` when
+//! neither says):
 //! - `index`: one line per memory at session start, as Claude Code's
 //!   MEMORY.md does, up to a budget.
 //! - `digest`: the memories that fit the docket best, whole, up to a budget.
@@ -1824,7 +1825,28 @@ pub struct HookAsk<'a> {
 
 /// The agents whose hooks can add context. Others get nothing, and no work
 /// is done for them.
-const READS_CONTEXT: &[&str] = &["claude-code", "codex"];
+const READS_CONTEXT: &[&str] = &["claude-code", "codex", "agy", "pi"];
+
+/// Whether a hook event carries a prompt turn (`UserPromptSubmit`, or
+/// Antigravity's `PreInvocation`).
+pub fn is_prompt_event(event: &str) -> bool {
+    matches!(event, "UserPromptSubmit" | "PreInvocation")
+}
+
+/// Whether a hook payload should skip automatic memory (subagent hook, or
+/// Antigravity's follow-up model calls within the same turn).
+pub fn skip_hook(event: &str, payload: &Value) -> bool {
+    if payload["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        return true;
+    }
+    event == "PreInvocation" && payload["invocationNum"].as_i64().is_some_and(|n| n > 0)
+}
+
+/// Working folder from a hook payload: `cwd`, else Antigravity's first
+/// `workspacePaths` entry.
+pub fn hook_cwd(payload: &Value) -> Option<&str> {
+    payload["cwd"].as_str().filter(|s| !s.is_empty()).or_else(|| payload["workspacePaths"].as_array()?.first()?.as_str().filter(|s| !s.is_empty()))
+}
 
 /// Whether a hook needs memory at all: decided before any git runs.
 pub fn wanted(agent: &str, event: &str, mode: Mode, auto: bool) -> bool {
@@ -1833,7 +1855,7 @@ pub fn wanted(agent: &str, event: &str, mode: Mode, auto: bool) -> bool {
     }
     match event {
         "SessionStart" => mode != Mode::Off,
-        "UserPromptSubmit" => mode != Mode::Off && auto,
+        "UserPromptSubmit" | "PreInvocation" => mode != Mode::Off && auto,
         _ => false,
     }
 }
@@ -1915,7 +1937,8 @@ pub fn hand_hits(core: &mut Core, ask: &HookAsk, hits: &[(Mem, String)], how: &s
     let q = ask.prompt.unwrap_or_default();
     let Some((text, ids)) = fitted(repo, q, hits) else { return Ok(None) };
     let docket = ask.docket.map(str::to_string).or_else(|| core.agents.by_block.get(ask.block).map(|t| t.docket.clone()));
-    if let Err(e) = log(core.store.conn(), ask.event, ask.mode, Some(repo), docket.as_deref(), Some(ask.block), ask.session, text.len(), &ids, Some(how)) {
+    let event = if is_prompt_event(ask.event) { "UserPromptSubmit" } else { ask.event };
+    if let Err(e) = log(core.store.conn(), event, ask.mode, Some(repo), docket.as_deref(), Some(ask.block), ask.session, text.len(), &ids, Some(how)) {
         say!("memory: not logged: {e:#}");
     }
     Ok(Some(text))
@@ -2335,9 +2358,17 @@ mod tests {
         assert!(wanted("codex", "SessionStart", Mode::Digest, false));
         assert!(wanted("codex", "UserPromptSubmit", Mode::Recall, true));
         assert!(!wanted("codex", "Stop", Mode::Digest, true));
-        // Agents whose hooks can't add context get no work done for them.
-        assert!(!wanted("agy", "SessionStart", Mode::Digest, true));
-        assert!(!wanted("pi", "UserPromptSubmit", Mode::Recall, true));
+        // Antigravity and Pi also inject automatic memory on session start and each prompt.
+        assert!(wanted("agy", "SessionStart", Mode::Digest, false));
+        assert!(wanted("agy", "PreInvocation", Mode::Recall, true));
+        assert!(!wanted("agy", "PreInvocation", Mode::Recall, false));
+        assert!(!wanted("agy", "Stop", Mode::Digest, true));
+        assert!(wanted("pi", "SessionStart", Mode::Digest, false));
+        assert!(wanted("pi", "UserPromptSubmit", Mode::Recall, true));
+        assert!(!wanted("pi", "Stop", Mode::Digest, true));
+        // Unknown agents whose hooks can't add context get no work done for them.
+        assert!(!wanted("unknown", "SessionStart", Mode::Digest, true));
+        assert!(!wanted("unknown", "UserPromptSubmit", Mode::Recall, true));
     }
 
     #[test]

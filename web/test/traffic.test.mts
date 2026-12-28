@@ -129,7 +129,7 @@ test("names: the address agents used, else the live pane's, else the block's tai
   assert.equal(addrs.get("block:worker"), "s/worker-renamed");
   assert.equal(nameOf("block:worker", addrs.get("block:worker"), undefined), "s/worker-renamed");
   assert.equal(nameOf("block:x", undefined, { block: "block:x", rex_session: "guardian", pane: "lead" }), "guardian/lead");
-  assert.equal(nameOf("herdr:t2n", undefined, { block: "herdr:t2n", pane: "audit-lead" }), "audit-lead");
+  assert.equal(nameOf("block:t2n", undefined, { block: "block:t2n", pane: "audit-lead" }), "audit-lead");
   assert.equal(nameOf("block:01a2516b-89f2", undefined, undefined), "01a2516b");
   assert.equal(nameOf("me", undefined, undefined), "You");
   // @D-12 rows (only teammates' agents) never name a pane.

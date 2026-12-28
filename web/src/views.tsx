@@ -397,7 +397,6 @@ const PROTOCOL_OPTIONS: readonly { id: string; label: string }[] = [
 const RUNTIME_OPTIONS: readonly { id: string; label: string }[] = [
   { id: "", label: "All runtimes" },
   { id: "rex", label: "Rex" },
-  { id: "herdr", label: "Herdr" },
 ];
 
 function filtersEqual(a: SavedViewFilters, b: SavedViewFilters): boolean {

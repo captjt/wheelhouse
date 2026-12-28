@@ -82,7 +82,6 @@ enum K {
     }
 }
 
-/// Quiet amber stale badge ("Herdr lost" or "Rex lost") for a pane whose runtime is disconnected.
 /// Which Mac an item is on, when it's another Mac's: neutral, never orange.
 struct NodeChip: View {
     let node: String?
@@ -117,6 +116,7 @@ struct AsleepChip: View {
     }
 }
 
+/// Quiet amber stale badge ("Rex lost" or "<worker> unreachable") for a pane whose runtime is disconnected.
 struct StaleChip: View {
     let live: Live?
     var reason: String? = nil
@@ -400,7 +400,7 @@ struct DevBadge: View {
     }
 }
 
-/// A session (a Rex session, a Herdr space): its first letter, in a hue of its own.
+/// A Rex session: its first letter, in a hue of its own.
 struct SessionIcon: View {
     let name: String
     var size: CGFloat = 16
@@ -860,14 +860,7 @@ final class UiPrefs {
             return false
         }
         if let rt = f.runtime, !rt.isEmpty {
-            let docketRt: String?
-            if let l = d.live {
-                docketRt = l.runtimeName
-            } else if let a = d.agent {
-                docketRt = a.j["runtime"].str ?? (a.block.isEmpty || a.block.hasPrefix("herdr:") ? "herdr" : "rex")
-            } else {
-                docketRt = nil
-            }
+            let docketRt: String? = (d.live != nil || d.agent != nil) ? "rex" : nil
             if docketRt?.lowercased() != rt.lowercased() { return false }
         }
         if let repo = f.repo, !repo.isEmpty {

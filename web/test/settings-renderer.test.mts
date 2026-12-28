@@ -228,7 +228,7 @@ test("unhandledSchemaEntries and renderableSections pick up any unknown new key 
         restart: false,
       },
       // Existing handled key
-      mkEntry({ key: "runtime", section: "Agents", type: { kind: "choice", options: ["herdr", "rex"] }, value: "herdr" }),
+      mkEntry({ key: "build.builder", section: "Agents", type: { kind: "agent", options: ["claude", "codex", "agy", "pi"] }, value: "claude" }),
       // Brand new key added to an existing section in Rust REGISTRY
       mkEntry({ key: "build.brand_new_knob", section: "Build", type: { kind: "int", min: 1, max: 50 }, value: 12 }),
       // Brand new key in a brand new section in Rust REGISTRY
@@ -238,7 +238,7 @@ test("unhandledSchemaEntries and renderableSections pick up any unknown new key 
     ],
   };
 
-  const handled = new Set(["runtime"]);
+  const handled = new Set(["build.builder"]);
   const buildUnhandled = unhandledSchemaEntries(schema, handled, "Build");
   assert.deepEqual(
     buildUnhandled.map((e) => e.key),

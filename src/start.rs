@@ -1,6 +1,5 @@
 //! Starting an agent on a docket: Claude Code, Codex, Antigravity or Pi, in a new tab of the
-//! `wheelhouse` session on the spawn runtime (Rex, or Herdr), in a folder,
-//! with your prompt. The docket comes
+//! `wheelhouse` session in Rex, in a folder, with your prompt. The docket comes
 //! first, and the pane is named after it (`wheelhouse/D-12`), so others can
 //! message it.
 //!
@@ -9,8 +8,8 @@
 //! accepts and places it, and the answer waits for its pane with
 //! `until_bound`. A start on this Mac runs through the embedded worker and
 //! its wrapper; one on a Rex host (`rex:<h>`) is a basic placement the hub
-//! drives itself ([`basic`]). A Herdr start, a start on a shared docket, and
-//! any start on a hub with no worker keep M0's body, [`legacy`].
+//! drives itself ([`basic`]). A start on a shared docket and any start on a
+//! hub with no worker keep M0's body, [`legacy`].
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -114,8 +113,7 @@ fn admits(core: &crate::hub::Core, docket: &str) -> Result<()> {
 
 /// `docket`: an existing docket to work on, instead of a new one. It must be
 /// open; agents already on it stay, and this one joins them. `host`: where
-/// (crate::hosts), this Mac when `None`. On a Herdr machine it opens in
-/// Herdr, on a Rex host in Rex, whichever runtime new agents open in.
+/// (crate::hosts), this Mac when `None`.
 ///
 /// Everything that can refuse it is checked before the runtime is asked for
 /// anything, and checked again, under the same lock, as its ticket is taken
@@ -123,8 +121,8 @@ fn admits(core: &crate::hub::Core, docket: &str) -> Result<()> {
 /// created, and the pane goes on the record; not created, and a docket made
 /// for it is dropped; or unknown, and the docket stays open, saying so.
 ///
-/// M0's start, kept for what stays outside the run model: Herdr
-/// hosts and Herdr Macs, shared dockets, and a hub with no worker.
+/// M0's start, kept for what stays outside the run model: shared dockets
+/// and a hub with no worker.
 pub async fn legacy(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>, title: Option<&str>, docket: Option<&str>, host: Option<&str>) -> Result<Value> {
     let (bin, app) = program(app)?;
     let host = crate::hosts::Host::parse(host.unwrap_or(""))?;
@@ -216,24 +214,19 @@ pub async fn legacy(shared: &Shared, app: &str, cwd: &str, prompt: Option<&str>,
 /// Open `bin` (as `app`) in a new pane named `name` in the `wheelhouse`
 /// session on `host`, in `cwd`, with its first prompt `sent`.
 async fn open(host: &Host, bin: &str, app: &str, session: Option<&str>, name: &str, cwd: &str, sent: Option<&str>) -> Result<crate::runtime::Created> {
-    // A runtime starts the agent from its own server, with its short login
-    // PATH (`rex run` from Rex Server, `hc run` from herdr-core): no nvm,
-    // pyenv or the rest `.zshrc` adds, so hooks that run `node` fail. It gets your shell's PATH, as Build's and Review's do.
+    // Rex starts the agent from its own server, with its short login
+    // PATH (`rex run` from Rex Server): no nvm, pyenv or the rest `.zshrc`
+    // adds, so hooks that run `node` fail. It gets your shell's PATH, as
+    // Build's and Review's do.
     let rt = runtime_for(host).get();
     let opened = async {
         let mut argv = match host {
             Host::Local => {
                 let path = tokio::task::spawn_blocking(|| crate::review::agentcli::agent_path(&[])).await.context("reading your shell's PATH")?;
                 let mut v = vec!["env".to_string()];
-                // Strip the other runtime's pane variables so a leaked environment
-                // from one multiplexer never confuses hooks inside the other.
-                let unset: &[&str] = match rt.kind() {
-                    crate::runtime::Kind::Herdr => &["REX_BLOCK", "REX_SESSION", "REX_CLIENT", "REX_SERVER"],
-                    crate::runtime::Kind::Rex => &REX_UNSET,
-                };
-                for k in unset {
+                for k in REX_UNSET {
                     v.push("-u".into());
-                    v.push((*k).into());
+                    v.push(k.into());
                 }
                 v.push(format!("PATH={path}"));
                 v.push(bin.to_string());
@@ -256,7 +249,7 @@ pub(crate) struct Started {
     /// The docket was made for this start.
     pub made: bool,
     pub app: &'static str,
-    /// `Host::id`: `local`, `rex:studio`, `herdr:dgx`.
+    /// `Host::id`: `local` or `rex:studio`.
     pub host: String,
     /// The runtime it opens in, on that host.
     pub runtime: crate::runtime::Kind,
@@ -411,23 +404,17 @@ fn strip_image_paths(task: &str) -> String {
     out.join("\n")
 }
 
-/// The runtime an agent on `host` opens in: a Herdr machine's is Herdr, a
-/// Rex host's Rex, and this Mac's the one new agents open in.
-fn runtime_for(host: &Host) -> crate::runtime::Kind {
-    match host {
-        Host::Local => crate::runtime::spawn_kind(),
-        Host::Herdr(_) => crate::runtime::Kind::Herdr,
-        Host::Rex(_) => crate::runtime::Kind::Rex,
-    }
+/// The runtime an agent on `host` opens in: Rex.
+fn runtime_for(_host: &Host) -> crate::runtime::Kind {
+    crate::runtime::Kind::Rex
 }
 
 /// The `host` a session in the mirror carries for this host: a Rex host's
-/// label, and none for this Mac or a Herdr machine (herdr-core here holds
-/// every machine's terminals).
+/// label, and none for this Mac.
 fn host_of_session(host: &Host) -> Option<&str> {
     match host {
         Host::Rex(h) => Some(h),
-        _ => None,
+        Host::Local => None,
     }
 }
 
@@ -441,10 +428,9 @@ fn remote_argv(bin: &str) -> Vec<String> {
 
 const REMOTE_SH: &str = r#"exec "${SHELL:-/bin/sh}" -i -l -c 'exec "$@"' sh "$@""#;
 
-/// Herdr's pane variables, unset in a Rex pane's agent, so a leaked
-/// environment from one multiplexer never confuses hooks inside the other
-/// (a dispatched run's `Launch.unset`, too).
-pub const REX_UNSET: [&str; 3] = ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"];
+/// Environment variables unset in a Rex pane's agent (a dispatched run's
+/// `Launch.unset`, too).
+pub const REX_UNSET: [&str; 0] = [];
 
 /// The words after the program that give it its first prompt.
 pub(crate) fn prompt_args(app: &str, p: &str) -> Vec<String> {
@@ -614,7 +600,7 @@ pub(crate) async fn request_within(
     {
         use crate::control::forward::{self, Route};
         let raw = crate::control::normalize::raw_of_legacy(b);
-        let there_ok = host == Host::Local && crate::runtime::spawn_kind() != crate::runtime::Kind::Herdr;
+        let there_ok = host == Host::Local;
         match forward::route(shared, request, there_ok, &raw.target, raw.placement.as_ref()) {
             Route::Here => {}
             Route::There(s) => {
@@ -632,21 +618,16 @@ pub(crate) async fn request_within(
     }
     // As M0 took it: an empty docket is refused as one that isn't there.
     let docket = b.docket.as_deref();
-    // Outside the run model: Herdr, a shared docket; and, as the
+    // Outside the run model: a shared docket; and, as the
     // hub ran before M1, a hub whose worker isn't there or whose link hasn't
     // registered yet (its boot pass).
-    let herdr_here = host == Host::Local && crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
     let outside = {
         let core = shared.lock();
         let unlinked = core.runs.worker.is_some() && !core.runs.linked();
         if unlinked {
             say!("runs: the worker's link hasn't registered yet: this start takes M0's path");
         }
-        matches!(host, Host::Herdr(_))
-            || herdr_here
-            || docket.is_some_and(|d| core.team.as_ref().is_some_and(|t| t.shares(d) || t.aliases.contains_key(d)))
-            || core.runs.worker.is_none()
-            || unlinked
+        docket.is_some_and(|d| core.team.as_ref().is_some_and(|t| t.shares(d) || t.aliases.contains_key(d))) || core.runs.worker.is_none() || unlinked
     };
     if outside {
         return legacy(shared, &b.app, &b.cwd, b.prompt.as_deref(), b.title.as_deref(), docket, b.host.as_deref()).await.map_err(Answer::plain);
@@ -1417,11 +1398,11 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_on_a_host_opens_in_that_host_s_runtime() {
-        assert_eq!(runtime_for(&Host::Herdr("dgx".into())), crate::runtime::Kind::Herdr);
+    fn an_agent_on_a_host_opens_in_rex() {
+        assert_eq!(runtime_for(&Host::Local), crate::runtime::Kind::Rex);
         assert_eq!(runtime_for(&Host::Rex("studio".into())), crate::runtime::Kind::Rex);
         assert_eq!(host_of_session(&Host::Rex("studio".into())), Some("studio"));
-        assert_eq!(host_of_session(&Host::Herdr("dgx".into())), None, "one Herdr space holds every machine's terminals");
+        assert_eq!(host_of_session(&Host::Local), None);
     }
 
     #[test]

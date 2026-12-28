@@ -351,7 +351,7 @@ struct DocketsScreen: View {
     }
 
     private var emptyText: String {
-        section == .active ? "Start an agent in Rex or Herdr, or press ⌘N." : section == .done ? "Dockets you finish or drop land here." : "Every agent in Rex or Herdr gets a docket."
+        section == .active ? "Start an agent in Rex, or press ⌘N." : section == .done ? "Dockets you finish or drop land here." : "Every agent in Rex gets a docket."
     }
 }
 
@@ -574,18 +574,16 @@ struct SavedViewScreen: View {
                 Menu {
                     Button("Any runtime") { filters.runtime = nil }
                     Divider()
-                    ForEach([("rex", "Rex"), ("herdr", "Herdr")], id: \.0) { raw, label in
-                        Button {
-                            filters.runtime = raw
-                        } label: {
-                            HStack {
-                                Text(label)
-                                if filters.runtime == raw { Image(systemName: "checkmark") }
-                            }
+                    Button {
+                        filters.runtime = "rex"
+                    } label: {
+                        HStack {
+                            Text("Rex")
+                            if filters.runtime == "rex" { Image(systemName: "checkmark") }
                         }
                     }
                 } label: {
-                    let rtLabel = filters.runtime == "herdr" ? "Herdr" : filters.runtime == "rex" ? "Rex" : "Runtime"
+                    let rtLabel = filters.runtime == "rex" ? "Rex" : (filters.runtime ?? "Runtime")
                     filterChip(title: rtLabel, active: filters.runtime != nil, icon: "terminal")
                 }
                 .menuStyle(.borderlessButton)
@@ -1292,7 +1290,7 @@ struct AgentsScreen: View {
                 Text(s).font(.system(size: 12, weight: .semibold)).foregroundStyle(K.text)
             }
             Text("\(agents.count)").font(.system(size: 11.5)).foregroundStyle(.tertiary)
-            // Which runtime the session's agents are in: Rex, Herdr, or Worker.
+            // Which runtime the session's agents are in: Rex or Worker.
             if isWorkerGroup {
                 Text("Worker").font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
                     .padding(.horizontal, 6).padding(.vertical, 1)

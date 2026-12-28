@@ -90,7 +90,6 @@ async fn s141_t23_refs_repos_and_git_ref_resolution() {
         ("WH_CONFIG", Some(cfg_dir.as_path())),
         ("WH_SETTINGS", Some(settings_path.as_path())),
         ("WH_BUILD_CONFIG", Some(build_lua.as_path())),
-        ("WH_RUNTIME", Some(FsPath::new("rex"))),
     ]);
 
     let core = crate::hub::test_core();

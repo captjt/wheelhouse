@@ -4,7 +4,6 @@ description: What Wheelhouse needs, how to build and run the hub, and the first 
 ---
 
 import { Aside, Steps, CardGrid, LinkCard } from "@astrojs/starlight/components";
-import Experimental from "../../../components/Experimental.astro";
 
 Wheelhouse runs on your Mac. You build it from source, and one command sets
 up the rest: the hub at login, your agents' hooks and skill, and
@@ -19,9 +18,7 @@ own.
 ## Requirements
 
 - macOS, and [Rex](https://www.superlogical.com/rex) with the `rex` CLI.
-  Wheelhouse can follow [Herdr](https://herdr.dev) too
-  ([herdr-core](https://herdr.dev/core/) 0.1.20 or later, with the `hc` CLI),
-  beside Rex or instead of it <Experimental of="herdr" tag />. See [Rex and Herdr](/concepts/runtimes/).
+  See [Rex](/concepts/runtimes/).
 - [Rust](https://rustup.rs) 1.88 or later, [Node](https://nodejs.org) 22.18 or
   later, and [just](https://github.com/casey/just) (`brew install just`).
 - Xcode 26 (Swift 6.2), for Wheelhouse.app.
@@ -126,14 +123,14 @@ Optional:
 ## Check it
 
 `wh doctor` says what's set up, what isn't, and what to do about each: the hub
-and whether it starts at login, each runtime, the agents' hooks (Claude Code,
+and whether it starts at login, Rex, the agents' hooks (Claude Code,
 Codex, Antigravity, Pi), `gh`, LuaJIT and Tailscale, Review and Build and each
 repo's checks, Linear, fleet checks (sandbox providers, worker config, owner
 auth tokens, and control-plane repo mirrors), the Mac app, and tab completion.
 
 ```sh
 wh doctor     # what's set up, and what to do about the rest
-wh status     # whether the hub runs, and what it sees in each runtime
+wh status     # whether the hub runs, and what it sees in Rex
 wh            # what needs you, and what's in flight
 ```
 

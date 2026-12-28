@@ -14,8 +14,8 @@
 //! agent left" for a run's pane. A pane bound to a run (dispatched,
 //! basic, or attached by `wh join`, Review and Build) is on its run's
 //! docket, never one of its own, and each release of it ends its
-//! attempt in the same commit (A19t), through `control::agent_tx`. Herdr
-//! terminals and shared dockets stay on M0's path, with no run.
+//! attempt in the same commit (A19t), through `control::agent_tx`. Shared
+//! dockets stay on M0's path, with no run.
 
 use anyhow::Result;
 use serde::Serialize;
@@ -1635,7 +1635,7 @@ pub fn join(core: &mut Core, block: &str, docket: &str, role: Option<&str>) -> R
     // Attaches, never allocates (A32): an `origin: join` run born Running,
     // with a binding of this pane, in the commit of its claim. And the old
     // docket's release, with its join run's end (`joined_elsewhere`),
-    // in that same commit. A Herdr terminal's join makes no run.
+    // in that same commit.
     let x = attach_of(&p, docket, "join", "owner", role_spec(crate::execution::spec::RoleKind::Agent, None, role.map(str::to_string)), session.as_deref());
     let x = x.as_ref().map(Attaching::as_attach);
     // Not when the shared side's release went first, above.
@@ -1698,9 +1698,9 @@ pub struct Opened<'a> {
 /// run (origin `review` or `build`, born Running, `activation:
 /// not_required`) and the run's fields on the claim, in one commit
 /// (A32). A run that held the role instance gives it up there (`holds_role
-/// = 0`), and ends when the tracker lets its pane go. A Herdr pane,
-/// an app runs don't know, or a shared docket: the claim alone, as M0
-/// writes it. Track the pane first (`adopt`).
+/// = 0`), and ends when the tracker lets its pane go. An app runs don't know
+/// or a shared docket keeps the claim alone, as M0 writes it. Track the pane
+/// first (`adopt`).
 pub fn claim_opened(core: &mut Core, o: Opened<'_>) -> Result<Option<agent_tx::Attached>> {
     let app = cs::parse::<crate::execution::spec::AgentApp>(&o.agent.app).ok();
     let rex = crate::runtime::of(&o.created.block_id) == crate::runtime::Kind::Rex;
@@ -1750,8 +1750,7 @@ fn role_spec(kind: crate::execution::spec::RoleKind, instance: Option<String>, l
 
 /// What an attached run (A32) records of a pane that's already there: a
 /// Rex pane on this Mac's Rex or a Rex host, running an agent app runs know.
-/// None for a Herdr terminal or another app: the pane is tracked as
-/// M0 tracks it, with no run.
+/// None for another app: the pane is tracked as M0 tracks it, with no run.
 pub(crate) fn attach_of<'a>(
     p: &'a Pane,
     docket: &'a str,
@@ -1969,7 +1968,7 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
     }
     let session =
         p["session_id"].as_str().or_else(|| p["thread_id"].as_str()).or_else(|| p["thread-id"].as_str()).or_else(|| p["conversationId"].as_str()).filter(|s| !s.is_empty());
-    let cwd = p["cwd"].as_str();
+    let cwd = crate::memory::hook_cwd(p);
     // Antigravity doesn't say it resumed (`agy --conversation`, `-c`): a
     // conversation another docket has, seen in this pane for the first
     // time, is one resumed here. Its first hook may be the prompt's.
@@ -2347,9 +2346,9 @@ pub fn summarize(text: &str) -> Option<String> {
 #[derive(Debug, Clone, Serialize)]
 pub struct Live {
     pub block: String,
-    /// The runtime the pane is in: `rex`, `herdr`.
+    /// The runtime the pane is in: `rex`.
     pub runtime: crate::runtime::Kind,
-    /// The machine it runs on (a Rex host, a Herdr machine), none for this Mac.
+    /// The machine it runs on (a Rex host), none for this Mac.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// The record that the state comes from, for answering its prompt.
@@ -2632,32 +2631,30 @@ mod tests {
     }
 
     #[test]
-    fn agents_in_rex_and_herdr_are_tracked_side_by_side() {
+    fn agents_in_rex_are_tracked_and_grace_holds_when_rex_is_lost() {
         let mut core = test_core();
         agent_pane(&mut core, "block:1", Some("idle"));
         let fg = json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/web" } });
         let rec = vec![Record { state: "blocked".into(), kind: Some("permission".into()), app: Some("claude-code".into()), ..Default::default() }];
-        core.mirror.apply_pane_status("herdr:space:wheelhouse", "herdr:t2h", rec, Some(&fg), None);
-        reconcile(&mut core, ["block:1".to_string(), "herdr:t2h".to_string()]);
-        let rex = docket_of(&core, "block:1").expect("Rex's agent has a docket");
-        let herdr = docket_of(&core, "herdr:t2h").expect("Herdr's agent has a docket");
-        assert_ne!(rex, herdr);
-        let l = live(&core, "herdr:t2h").unwrap();
-        assert_eq!(l.runtime, crate::runtime::Kind::Herdr);
+        core.mirror.apply_pane_status("session:wheelhouse", "block:2", rec, Some(&fg), None);
+        reconcile(&mut core, ["block:1".to_string(), "block:2".to_string()]);
+        let d1 = docket_of(&core, "block:1").expect("first agent has a docket");
+        let d2 = docket_of(&core, "block:2").expect("second agent has a docket");
+        assert_ne!(d1, d2);
+        let l = live(&core, "block:2").unwrap();
+        assert_eq!(l.runtime, crate::runtime::Kind::Rex);
         assert!(l.answerable);
-        assert_eq!(can_send(&core.mirror.panes["herdr:t2h"]).unwrap_err(), "Claude Code is waiting on a prompt in its pane. Answer that in Herdr first.");
+        assert_eq!(can_send(&core.mirror.panes["block:2"]).unwrap_err(), "Claude Code is waiting on a prompt in its pane. Answer that in Rex first.");
 
-        // Herdr's snapshot no longer has its terminal: its agent is shown
-        // gone, Rex's isn't.
-        core.mirror.set_link(crate::runtime::Kind::Herdr, true, None, true);
-        let changed = core.mirror.replace(crate::runtime::Kind::Herdr, crate::mirror::Mirror::default());
+        // Snapshot no longer has block:2: its agent is shown gone.
+        core.mirror.set_link(crate::runtime::Kind::Rex, true, None, true);
+        let changed = core.mirror.replace_on(crate::runtime::Kind::Rex, None, crate::mirror::Mirror::default());
         reconcile(&mut core, changed);
-        assert!(core.agents.by_block["herdr:t2h"].missing.as_ref().is_some_and(|g| g.since.is_some()));
-        assert!(core.agents.by_block["block:1"].missing.is_none());
-        // Herdr lost: the grace holds.
-        core.mirror.set_link(crate::runtime::Kind::Herdr, false, None, true);
+        assert!(core.agents.by_block["block:2"].missing.as_ref().is_some_and(|g| g.since.is_some()));
+        // Rex lost: the grace holds.
+        core.mirror.set_link(crate::runtime::Kind::Rex, false, None, true);
         tick(&mut core);
-        assert!(core.agents.by_block["herdr:t2h"].missing.as_ref().is_some_and(|g| g.since.is_none()));
+        assert!(core.agents.by_block["block:2"].missing.as_ref().is_some_and(|g| g.since.is_none()));
     }
 
     #[test]
@@ -2850,56 +2847,55 @@ mod tests {
         tick(core);
     }
 
-    /// The runtimes' followers connected, each with its server read in full.
+    /// Rex's follower connected, with its server read in full.
     fn followed(core: &mut Core) {
         core.mirror.set_link(crate::runtime::Kind::Rex, true, None, true);
-        core.mirror.set_link(crate::runtime::Kind::Herdr, true, None, true);
     }
 
     #[test]
-    fn several_agents_in_rex_and_herdr_share_a_docket_until_the_last_leaves() {
+    fn several_agents_in_rex_share_a_docket_until_the_last_leaves() {
         let mut core = test_core();
         let d = core.open(&Who::Owner, "Shared dockets", json!({ "protocol": "none" })).unwrap();
-        // Two agents in Rex, one in Herdr, each on a docket of its own first.
+        // Three agents in Rex, each on a docket of its own first.
         agent_pane(&mut core, "block:1", Some("idle"));
         agent_pane(&mut core, "block:2", Some("idle"));
         let fg = json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/web" } });
         let rec = vec![Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }];
-        core.mirror.apply_pane_status("herdr:space:web", "herdr:t3", rec, Some(&fg), None);
-        reconcile(&mut core, ["block:1".to_string(), "block:2".to_string(), "herdr:t3".to_string()]);
+        core.mirror.apply_pane_status("session:web", "block:3", rec, Some(&fg), None);
+        reconcile(&mut core, ["block:1".to_string(), "block:2".to_string(), "block:3".to_string()]);
         let own2 = docket_of(&core, "block:2").unwrap();
         hook(&mut core, "SessionStart", "claude-code", "block:2", &json!({ "session_id": "s-2", "source": "startup" })).unwrap();
         hook(&mut core, "UserPromptSubmit", "claude-code", "block:2", &json!({ "session_id": "s-2", "prompt": "Look at the fold" })).unwrap();
 
-        for b in ["block:1", "block:2", "herdr:t3"] {
-            join(&mut core, b, &d, (b == "herdr:t3").then_some("reviewer")).unwrap();
+        for b in ["block:1", "block:2", "block:3"] {
+            join(&mut core, b, &d, (b == "block:3").then_some("reviewer")).unwrap();
         }
         assert!(join(&mut core, "block:1", &d, None).unwrap()["already"] == true);
         let st = core.store.state(&d).unwrap().unwrap();
         assert_eq!(st.status, "in_progress");
         let on: Vec<&str> = st.agents_on().map(|a| a.agent.block.as_str()).collect();
-        assert_eq!(on, ["block:1", "block:2", "herdr:t3"]);
+        assert_eq!(on, ["block:1", "block:2", "block:3"]);
         assert_eq!(st.agents[2].role.as_deref(), Some("reviewer"));
         assert_eq!(st.agents[1].session.as_deref(), Some("s-2"), "it keeps its session");
         // The docket each was on: dropped when nothing was on it, done when it had work.
         assert_eq!(core.store.state(&own2).unwrap().unwrap().status, "done");
 
         // Each pane's prompts and turns land on the shared docket.
-        hook(&mut core, "UserPromptSubmit", "claude-code", "herdr:t3", &json!({ "session_id": "s-3", "prompt": "Review the fold" })).unwrap();
+        hook(&mut core, "UserPromptSubmit", "claude-code", "block:3", &json!({ "session_id": "s-3", "prompt": "Review the fold" })).unwrap();
         assert_eq!(core.store.state(&d).unwrap().unwrap().prompts, 1);
 
         // A restart finds all three.
         core.agents.by_block.clear();
         load(&mut core).unwrap();
-        for b in ["block:1", "block:2", "herdr:t3"] {
+        for b in ["block:1", "block:2", "block:3"] {
             assert_eq!(docket_of(&core, b).as_deref(), Some(d.as_str()), "{b}");
         }
 
         // One leaves: the docket stays held, and the pane gets one of its own.
-        let v = leave(&mut core, "herdr:t3", None).unwrap();
+        let v = leave(&mut core, "block:3", None).unwrap();
         let own3 = v["docket"].as_str().unwrap().to_string();
         assert_ne!(own3, d);
-        assert_eq!(docket_of(&core, "herdr:t3").as_deref(), Some(own3.as_str()));
+        assert_eq!(docket_of(&core, "block:3").as_deref(), Some(own3.as_str()));
         let st = core.store.state(&d).unwrap().unwrap();
         assert!(st.released.is_none());
         assert_eq!(st.status, "in_progress");
@@ -3384,11 +3380,11 @@ mod tests {
     fn live_marks_panes_stale_when_runtime_is_lost() {
         let mut core = test_core();
         let rec = vec![Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }];
-        core.mirror.apply_pane_status("herdr:space:w", "herdr:t1", rec, None, None);
-        core.mirror.set_link(crate::runtime::Kind::Herdr, true, None, true);
-        assert!(!live(&core, "herdr:t1").unwrap().stale);
-        core.mirror.set_link(crate::runtime::Kind::Herdr, false, Some("Lost connection to Herdr".into()), true);
-        assert!(live(&core, "herdr:t1").unwrap().stale);
+        core.mirror.apply_pane_status("session:w", "block:t1", rec, None, None);
+        core.mirror.set_link(crate::runtime::Kind::Rex, true, None, true);
+        assert!(!live(&core, "block:t1").unwrap().stale);
+        core.mirror.set_link(crate::runtime::Kind::Rex, false, Some("Lost connection to Rex".into()), true);
+        assert!(live(&core, "block:t1").unwrap().stale);
     }
 }
 

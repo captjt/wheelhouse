@@ -77,7 +77,7 @@ wh start [--codex|--agy|--pi] [-C DIR] [--title T] [--docket D-4] "prompt"
 Starts Claude Code (or Codex, Antigravity, or Pi) in a new pane, on a new
 docket, in `DIR` (the current folder by default), with your prompt. With
 `--docket`, it works on that docket instead, beside any agents already on it.
-It opens in Rex, or in Herdr when Settings says so (Runtimes in the web app, Agents in Wheelhouse.app).
+It opens in Rex.
 `--host rex:HOST` starts it on another [Rex host](/concepts/runtimes/#agents-on-other-hosts).
 
 Each start is a [run](/fleet/runs/), such as `D-12/r1`. To choose the Mac
@@ -115,7 +115,6 @@ from a shell, where the messages are yours.
 | `me` | You, in the Inbox, the menu bar, a notification, your phone |
 | `reviewer` | The pane named `reviewer` |
 | `api/builder` | The pane named `builder` in the `api` session |
-| `herdr:wheelhouse/D-12` | A pane in Herdr, when both runtimes have a session of that name |
 | `@D-12` | Every agent on D-12 but the sender |
 | `@ACME-12` | Every agent on a shared docket, your teammates' included |
 
@@ -335,7 +334,7 @@ following (a fork) again. See [How it stays correct](/fleet/correct/#for-trouble
 | --- | --- |
 | `wh up` | Run the hub in the background, at login (a LaunchAgent) |
 | `wh down` | Stop it |
-| `wh status` | Whether the hub runs, and what it sees, Rex and Herdr each |
+| `wh status` | Whether the hub runs, and what it sees in Rex |
 | `wh logs [-n LINES]` | The background hub's log. The last 60 lines by default |
 | `wh doctor` | What's set up, what isn't, and what to do about each |
 | `wh web` | The app's address on your tailnet |

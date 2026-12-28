@@ -695,10 +695,9 @@ async fn run_listener(prompt: &str) -> Result<Value> {
         .args(["--json-schema", &schema, "--system-prompt", SYSTEM])
         .current_dir(&dir)
         .env("PATH", &path)
-        // Not an agent in a pane: none of Rex's or Herdr's.
+        // Not an agent in a pane.
         .env_remove("REX_SESSION")
         .env_remove("REX_BLOCK")
-        .env_remove("HC_TERMINAL_ID")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

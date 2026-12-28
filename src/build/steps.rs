@@ -87,8 +87,7 @@ pub(crate) fn insert_queued_build_locked(core: &mut crate::hub::Core, t: &mut Ta
         bail!("{} already has a Build ({})", t.docket, old.state);
     }
     t.state = "queued".into();
-    let herdr_spawn = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
-    t.engine = Some(crate::control::store::effective_engine(None, herdr_spawn).to_string());
+    t.engine = Some(crate::control::store::effective_engine(None).to_string());
     t.created_at = Some(now());
     super::save(core, t)?;
     super::event(core, &t.docket, "queued", format!("Build queued: {} into {}.", t.key, t.repo), json!({ "repo": t.repo }))?;

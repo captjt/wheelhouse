@@ -47,7 +47,7 @@ function pendingHost(id: string): HostInfo {
   const [kind, name] = id.split(/:(.*)/s);
   return {
     id,
-    kind: kind === "rex" ? "rex" : kind === "worker" ? "worker" : "herdr",
+    kind: kind === "worker" ? "worker" : kind === "local" ? "local" : "rex",
     name: name || id,
     title: name || id,
     state: "checking",
@@ -164,7 +164,7 @@ export function WherePicker(p: {
     }
   }, [workers, workerHosts]);
 
-  // Load folder hosts (This Mac, Rex hosts, Herdr machines) from GET /api/hosts.
+  // Load folder hosts (This Mac, Rex hosts) from GET /api/hosts.
   useEffect(() => {
     let live = true;
     const fallBack = () => {
@@ -316,7 +316,6 @@ export function WherePicker(p: {
   };
 
   const showRequires = p.value.workspace === "git" || p.value.host === "local" || isWorkerHost(p.value.host);
-  const showPriority = p.value.workspace === "git" || !p.value.host.startsWith("herdr:");
   const activeRefs = refsState.repo === trimmedRepo && refsState.state === "ok" ? refsState.refs : undefined;
   const branches = activeRefs?.branches ?? [];
   const selectedRef = (p.value.gitRef ?? "").trim();
@@ -586,25 +585,23 @@ export function WherePicker(p: {
         </div>
       )}
 
-      {showPriority && (
-        <div className="nd-row where-row">
-          <label className="nd-label">Priority</label>
-          <div className="seg where-priority-seg" role="radiogroup" aria-label="Priority">
-            {PRIORITIES.map((pr) => (
-              <button
-                type="button"
-                key={pr.value}
-                role="radio"
-                aria-checked={p.value.priority === pr.value}
-                className={p.value.priority === pr.value ? "on" : ""}
-                onClick={() => set({ priority: pr.value })}
-              >
-                {pr.label}
-              </button>
-            ))}
-          </div>
+      <div className="nd-row where-row">
+        <label className="nd-label">Priority</label>
+        <div className="seg where-priority-seg" role="radiogroup" aria-label="Priority">
+          {PRIORITIES.map((pr) => (
+            <button
+              type="button"
+              key={pr.value}
+              role="radio"
+              aria-checked={p.value.priority === pr.value}
+              className={p.value.priority === pr.value ? "on" : ""}
+              onClick={() => set({ priority: pr.value })}
+            >
+              {pr.label}
+            </button>
+          ))}
         </div>
-      )}
+      </div>
 
       {preview.state !== "idle" && (
         <div

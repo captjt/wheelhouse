@@ -9,27 +9,28 @@ import Testing
 private func json(_ s: String) throws -> JSON { try JSON.parse(Data(s.utf8)) }
 
 @Test func aHostIsTakenOnlyAsTheHubWouldTakeIt() throws {
-    for ok in ["local", "rex:studio", "herdr:dgx", "rex:studio-2.lan", "herdr:a_b"] { #expect(Where.hostOk(ok), "\(ok)") }
-    for bad in ["", "studio", "rex:", "rex:-S", "rex:a b", "rex:a/b", "rex:$(x)", "tmux:x", "herdr:../x", "rex:\u{202E}oiduts", "rex:é", "rex:" + String(repeating: "a", count: 65)] {
+    for ok in ["local", "rex:studio", "rex:studio-2.lan", "rex:a_b"] { #expect(Where.hostOk(ok), "\(ok)") }
+    for bad in ["", "studio", "rex:", "rex:-S", "rex:a b", "rex:a/b", "rex:$(x)", "tmux:x", "herdr:dgx", "herdr:a_b", "rex:\u{202E}oiduts", "rex:é", "rex:" + String(repeating: "a", count: 65)] {
         #expect(!Where.hostOk(bad), "\(bad)")
     }
     let hosts = try json("""
     [{"id": "local", "kind": "local", "name": "This Mac", "title": "This Mac", "state": "connected", "ready": true},
      {"id": "rex:studio", "kind": "rex", "name": "studio", "title": "studio", "state": "connected", "ready": true},
-     {"id": "herdr:dgx", "kind": "herdr", "name": "dgx", "title": "dgx (dgx.lan)", "ready": false, "note": "not\\nreached\\u202e"},
+     {"id": "rex:dgx", "kind": "rex", "name": "dgx", "title": "dgx (dgx.lan)", "ready": false, "note": "not\\nreached\\u202e"},
+     {"id": "herdr:dgx", "kind": "herdr", "name": "dgx", "title": "dgx", "ready": true},
      {"id": "rex:-rf", "kind": "rex", "name": "-rf", "ready": true},
      {"id": "rex:x", "kind": "tmux", "name": "x", "ready": true},
-     {"id": "herdr", "kind": "herdr", "name": "Herdr", "ready": false, "note": "hc isn't answering"}]
+     {"id": "rex", "kind": "rex", "name": "Rex", "ready": false, "note": "rex isn't answering"}]
     """).array.compactMap(HostInfo.init)
-    #expect(hosts.map(\.id) == ["local", "rex:studio", "herdr:dgx"], "a flag, an unknown kind and a runtime's error row are left out")
+    #expect(hosts.map(\.id) == ["local", "rex:studio", "rex:dgx"], "unsupported kinds, a flag and a runtime's error row are left out")
     #expect(hosts[2].note == "not reached", "one line, nothing hidden")
     #expect(!hosts[2].ready)
 }
 
 @Test func theHostPickedFallsBackToThisMacWhenItIsntReady() {
-    let hosts = [HostInfo.local, HostInfo(id: "rex:studio", kind: "rex", name: "studio", title: "studio", ready: true, note: nil), HostInfo(id: "herdr:dgx", kind: "herdr", name: "dgx", title: "dgx", ready: false, note: "away")]
+    let hosts = [HostInfo.local, HostInfo(id: "rex:studio", kind: "rex", name: "studio", title: "studio", ready: true, note: nil), HostInfo(id: "rex:dgx", kind: "rex", name: "dgx", title: "dgx", ready: false, note: "away")]
     #expect(Where.pick("rex:studio", from: hosts) == "rex:studio")
-    #expect(Where.pick("herdr:dgx", from: hosts) == "local", "not ready")
+    #expect(Where.pick("rex:dgx", from: hosts) == "local", "not ready")
     #expect(Where.pick("rex:gone", from: hosts) == "local", "not listed")
     #expect(Where.pick("rex:studio", from: []) == "local", "the hub didn't answer")
     #expect(HostInfo.pending("rex:studio").ready == false && HostInfo.pending("rex:studio").label == "studio")
@@ -96,7 +97,7 @@ private func json(_ s: String) throws -> JSON { try JSON.parse(Data(s.utf8)) }
 
 @Test func aDocketsAgentFolderIsTakenOnItsOwnHost() {
     #expect(Where.folder(ofAgent: "studio:/Users/jt/git/app", host: "rex:studio") == "/Users/jt/git/app")
-    #expect(Where.folder(ofAgent: "/srv/app", host: "herdr:dgx") == "/srv/app")
+    #expect(Where.folder(ofAgent: "/srv/app", host: "rex:dgx") == "/srv/app")
     #expect(Where.folder(ofAgent: nil, host: "rex:studio") == "")
     #expect(Where.folder(ofAgent: NSHomeDirectory() + "/git", host: "local") == "~/git")
     #expect(Where.folder(ofAgent: NSHomeDirectory() + "/git", host: nil) == "~/git")
@@ -106,7 +107,7 @@ private func json(_ s: String) throws -> JSON { try JSON.parse(Data(s.utf8)) }
 }
 
 @Test func gitRefWithoutShaAndEnrolledOwnerWorkerFolderPlacement() throws {
-    // Worker hosts are valid host IDs alongside local/rex/herdr
+    // Worker hosts are valid host IDs alongside local/rex
     #expect(Where.hostOk("worker:w-studio"))
     #expect(Where.hostOk("worker:mbp_1.lan"))
     #expect(!Where.hostOk("worker:"))

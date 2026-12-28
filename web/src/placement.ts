@@ -131,7 +131,7 @@ export type TargetChoice =
 
 export type WhereValue = {
   workspace: WorkspaceChoice;
-  /** Host for a folder workspace: `local`, `worker:<workerId>`, `rex:<name>`, or `herdr:<name>`. */
+  /** Host for a folder workspace: `local`, `worker:<workerId>`, or `rex:<name>`. */
   host: string;
   cwd: string;
   repo: string;
@@ -158,14 +158,14 @@ export const emptyWhere = (cwd = "", host = "local"): WhereValue => ({
 
 /**
  * Parse a docket agent's stored `cwd` and `host` into an absolute/home folder
- * path and a host id (`local`, `worker:<id-or-label>`, `rex:<name>`, or `herdr:<name>`).
- * Handles prefixed paths such as `rex:mini:/p`, `herdr:dgx:~/w`, `worker:mbp:/p`, and `mini:/p`.
+ * path and a host id (`local`, `worker:<id-or-label>`, or `rex:<name>`).
+ * Handles prefixed paths such as `rex:mini:/p`, `worker:mbp:/p`, and `mini:/p`.
  */
 export function parseAgentWhere(cwd?: string | null, host?: string | null): { host: string; cwd: string } {
   const raw = (cwd ?? "").trim();
   let h = (host ?? "").trim() || "local";
   let path = raw;
-  const full = /^(rex|herdr|worker):([^:/~]+):([/~].*)$/.exec(raw);
+  const full = /^(rex|worker):([^:/~]+):([/~].*)$/.exec(raw);
   if (full) {
     h = `${full[1]}:${full[2]}`;
     path = full[3];
@@ -417,7 +417,7 @@ export function buildRawPlacement(w: WhereValue): Record<string, unknown> {
   }
 }
 
-/** Build a RawRunSpec for `/api/v1/placement/preview` or `/api/v1/runs`. Returns null when incomplete or for a Herdr host. */
+/** Build a RawRunSpec for `/api/v1/placement/preview` or `/api/v1/runs`. Returns null when incomplete or when the folder host is unsupported. */
 export function buildRawRunSpec(opts: {
   docket?: string | null;
   app: string;
@@ -426,7 +426,15 @@ export function buildRawRunSpec(opts: {
   where: WhereValue;
 }): Record<string, unknown> | null {
   if (whereProblem(opts.where)) return null;
-  if (opts.where.workspace === "folder" && opts.where.host.startsWith("herdr:")) return null;
+  if (
+    opts.where.workspace === "folder" &&
+    opts.where.host &&
+    opts.where.host !== "local" &&
+    !workerIdFromHost(opts.where.host) &&
+    !opts.where.host.startsWith("rex:")
+  ) {
+    return null;
+  }
   let workspace: Record<string, unknown>;
   if (opts.where.workspace === "git") {
     const head = opts.where.head.trim().toLowerCase();

@@ -100,7 +100,7 @@ export function howWords(how?: string | null): string {
   return failed ? `${w}, the pick failed` : w;
 }
 
-const eventWords = (e: string) => (e === "UserPromptSubmit" ? "With a prompt" : e === "recall" ? "wh recall" : e === "SessionStart" ? "At session start" : e);
+const eventWords = (e: string) => (e === "UserPromptSubmit" || e === "PreInvocation" ? "With a prompt" : e === "recall" ? "wh recall" : e === "SessionStart" ? "At session start" : e);
 
 const typeLabel = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 

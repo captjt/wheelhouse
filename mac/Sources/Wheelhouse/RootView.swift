@@ -814,7 +814,7 @@ struct ShortcutsSheet: View {
             ("Create", [("⌘N  or  C", "New docket"), ("⇧⌘N", "Start an agent on a new docket")]),
             ("Inbox", Keymap.entries(in: .inbox).map { ($0.key, $0.description) }),
             ("A docket", Keymap.entries(in: .docket).map { ($0.key, $0.description) } + [
-                ("⇧⌘O", "Open the pane in Rex or Herdr"),
+                ("⇧⌘O", "Open the pane in Rex"),
                 ("⇧⌘P", "Peek at the pane"),
                 ("⇧⌘R", "Read the record"),
                 ("⌥⌘1 … ⌥⌘4", "To do, In progress, Done, Dropped"),

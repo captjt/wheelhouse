@@ -14,7 +14,7 @@ import { routed } from "./hubs.ts";
 import { patientText } from "./patience.ts";
 
 /** A terminal multiplexer Wheelhouse's agents run in. See docs/runtimes.md. */
-export type RuntimeName = "rex" | "herdr";
+export type RuntimeName = "rex";
 
 /** A runtime as the hub follows it: `runtimes` in /api/state. */
 export type RuntimeLink = {
@@ -27,21 +27,19 @@ export type RuntimeLink = {
   spawn: boolean;
 };
 
-/** The runtime a pane id is in: Herdr's start `herdr:`, Rex's are its own. Fallback with no pane is Herdr. */
-export const runtimeOf = (block?: string | null): RuntimeName =>
-  !block || block.startsWith("herdr:") ? "herdr" : "rex";
-export const runtimeTitle = (r: RuntimeName): string =>
-  r === "herdr" ? "Herdr" : "Rex";
+/** The runtime a pane id is in. Rex is the sole runtime. */
+export const runtimeOf = (_block?: string | null): RuntimeName => "rex";
+export const runtimeTitle = (_r?: RuntimeName | string | null): string => "Rex";
 
-/** Put Rex first, then Herdr, wherever runtimes are listed. */
-export function orderRuntimes<T extends { name: RuntimeName }>(
+/** Put Rex first wherever runtimes are listed. */
+export function orderRuntimes<T extends { name: string }>(
   rs: readonly T[],
 ): T[] {
-  const rank = (n: RuntimeName) => (n === "rex" ? 0 : n === "herdr" ? 1 : 2);
+  const rank = (n: string) => (n === "rex" ? 0 : 1);
   return [...rs].sort((a, b) => rank(a.name) - rank(b.name));
 }
 
-/** Where a docket's agent runs, for people: "Rex", "Herdr". Fallback with no pane is Rex, the default. */
+/** Where a docket's agent runs, for people: "Rex". */
 export const paneRuntime = (
   d?: { live?: Live | null; agent?: AgentRef | null } | null,
 ): string => {
@@ -50,7 +48,7 @@ export const paneRuntime = (
   return block ? runtimeTitle(runtimeOf(block)) : "Rex";
 };
 
-/** The Open button's label for a pane, following its runtime; Herdr when there's no pane. */
+/** The Open button's label for a pane: "Open in Rex". */
 export const openLabel = (
   d?: { live?: Live | null; agent?: AgentRef | null } | null,
   block?: string | null,
@@ -132,7 +130,7 @@ export function effectiveLive(d?: Pick<Docket, "live" | "remote_live"> | null): 
   };
 }
 
-/** The quiet badge on a stale pane ("Herdr lost" or "Rex lost"), or null when live. */
+/** The quiet badge on a stale pane ("Rex lost" or "<worker> unreachable"), or null when live. */
 export const staleBadge = (
   live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> & { unreachable?: boolean; worker?: string | null } | null,
 ): string | null =>
@@ -161,6 +159,7 @@ export function staleReason(
   const title = runtimeTitle(name);
   const err =
     s?.runtimes?.find((r) => r.name === name)?.error?.trim() ||
+    s?.runtimes?.find((r) => r.name === "rex")?.error?.trim() ||
     `${title} isn't running`;
   return err.endsWith("isn't running")
     ? `${err}: actions come back when it does`
@@ -183,6 +182,7 @@ export function staleAnswerReason(
   const title = runtimeTitle(name);
   const err =
     s?.runtimes?.find((r) => r.name === name)?.error?.trim() ||
+    s?.runtimes?.find((r) => r.name === "rex")?.error?.trim() ||
     `${title} isn't running`;
   return `${err}: you can answer once it's back.`;
 }
@@ -355,7 +355,7 @@ export function wordlessAsk(
   return `${l.host ? `${macName(l.host)}'s agent` : appName(app ?? l.app)} asks permission; it didn't say for what`;
 }
 
-/** The runtimes the hub follows now, for people: "Rex and Herdr". */
+/** The runtime the hub follows now, for people: "Rex". */
 export const followedRuntimes = (
   s?: { runtimes?: RuntimeLink[] } | null,
 ): string => {
@@ -364,7 +364,7 @@ export const followedRuntimes = (
         .filter((r) => r.connected)
         .map((r) => r.title)
     : ["Rex"];
-  return on.length ? on.join(" and ") : "Rex or Herdr";
+  return on.length ? on.join(" and ") : "Rex";
 };
 
 /** Where new agents open, for people. */
@@ -375,7 +375,7 @@ export type Live = {
   block: string;
   /** The runtime the pane is in (older hubs leave it out: Rex). */
   runtime?: RuntimeName;
-  /** The machine it runs on (a Rex host, a Herdr machine), none for this Mac. */
+  /** The machine it runs on (a Rex host or worker), none for this Mac. */
   host?: string | null;
   record?: string | null;
   /** Wheelhouse can answer this prompt with a key (a Claude Code permission). */
@@ -1233,8 +1233,8 @@ export function actorName(
   return whose + "Wheelhouse";
 }
 
-/** Every lost runtime (installed, disconnected) that still has agents, Herdr first.
- * `text` fits one sidebar line ("Herdr lost · 2 agents"); `detail` carries the full reason. */
+/** Every lost runtime (installed, disconnected) that still has agents.
+ * `text` fits one sidebar line ("Rex lost · 2 agents"); `detail` carries the full reason. */
 export function lostRuntimes(
   s?: Pick<HubState, "runtimes"> | null,
 ): {
@@ -1315,7 +1315,7 @@ export function connLine(s: Pick<HubState, "rex" | "runtimes">): {
       text: `${spawnRuntime(s)} isn't installed`,
       title: "Open Settings › Runtime",
     };
-  // Two fit the sidebar's footer as "Rex · Herdr"; the title says it whole.
+  // Normally a single runtime ("Following Rex"); multiple still fit compactly if ever returned.
   return {
     ok: true,
     text: on.length > 1 ? on.join(" · ") : `Following ${on[0]}`,

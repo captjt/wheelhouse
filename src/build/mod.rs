@@ -185,11 +185,9 @@ impl Task {
     }
 
     /// The effective execution engine for this Build (`"legacy"` or `"v2"`):
-    /// missing `engine` reads as `v2`, except `legacy` when the hub's spawn
-    /// runtime is Herdr.
+    /// missing `engine` reads as `v2`.
     pub fn effective_engine(&self) -> &'static str {
-        let herdr_spawn = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
-        crate::control::store::effective_engine(self.engine.as_deref(), herdr_spawn)
+        crate::control::store::effective_engine(self.engine.as_deref())
     }
 
     /// True when this Build runs on the M4 v2 engine (dispatched roles,

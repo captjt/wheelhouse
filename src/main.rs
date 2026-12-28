@@ -329,7 +329,7 @@ enum Cmd {
         dir: String,
         #[arg(long)]
         title: Option<String>,
-        /// Where: `local` (this Mac), `rex:<host>` or `herdr:<machine>`, as
+        /// Where: `local` (this Mac) or `rex:<host>`, as
         /// GET /api/hosts lists them. On another host, -C is a folder there.
         #[arg(long)]
         host: Option<String>,
@@ -891,14 +891,14 @@ fn main() {
         Some(Cmd::Read { n, json }) => msg_read(n, json),
         Some(Cmd::Wait { thread, timeout, json }) => msg_wait(thread, timeout, json),
         Some(Cmd::Name { name }) => {
-            let block = crate::runtime::pane_from_env().ok_or_else(|| anyhow::anyhow!("run this in a Rex pane or a Herdr terminal"));
+            let block = crate::runtime::pane_from_env().ok_or_else(|| anyhow::anyhow!("run this in a Rex pane"));
             block.and_then(|b| client::json("POST", "/api/panes/name", Some(&json!({ "block": b, "name": name })))).map(|v| {
                 println!("this pane is {}", v["addr"].as_str().unwrap_or("?"));
             })
         }
         Some(Cmd::Join { docket, role }) => {
             let d = normalize(&docket);
-            let block = crate::runtime::pane_from_env().ok_or_else(|| anyhow::anyhow!("run this in an agent's Rex pane or Herdr terminal"));
+            let block = crate::runtime::pane_from_env().ok_or_else(|| anyhow::anyhow!("run this in an agent's Rex pane"));
             block.and_then(|b| {
                 if let Some(remote) = client::remote_control_url() {
                     let (st, bytes) = client::call_local("GET", "/api/v1/worker/status", &[], None, std::time::Duration::from_secs(5))?;
@@ -935,7 +935,7 @@ fn main() {
             })
         }
         Some(Cmd::Leave { reason }) => {
-            let block = crate::runtime::pane_from_env().ok_or_else(|| anyhow::anyhow!("run this in an agent's Rex pane or Herdr terminal"));
+            let block = crate::runtime::pane_from_env().ok_or_else(|| anyhow::anyhow!("run this in an agent's Rex pane"));
             block.and_then(|b| client::json("POST", "/api/leave", Some(&json!({ "block": b, "reason": reason })))).map(|v| {
                 println!("left {}{}", v["left"].as_str().unwrap_or("?"), v["docket"].as_str().map(|d| format!("; this pane is on {d} now")).unwrap_or_default());
             })
@@ -1313,8 +1313,7 @@ fn own_prefix() -> String {
 }
 
 /// Percent-encode a value for a URL's path segment or query: everything
-/// but RFC 3986's unreserved characters, and `:` (pane ids are `block:…`,
-/// `herdr:…`).
+/// but RFC 3986's unreserved characters, and `:` (pane ids are `block:…`).
 fn enc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -1583,7 +1582,6 @@ fn serve() -> Result<()> {
         supervise("settings watch", shared.clone(), watch::run);
         supervise("the Rex mirror", shared.clone(), runtime::rex::follow);
         supervise("Rex hosts", shared.clone(), runtime::rex::follow_hosts);
-        supervise("the Herdr mirror", shared.clone(), runtime::herdr::follow);
         supervise("agents", shared.clone(), agents::tick_loop);
         supervise("the worker", shared.clone(), worker::run_embedded);
         supervise("the dispatcher", shared.clone(), control::dispatch::run);
@@ -2584,7 +2582,6 @@ mod cli_tests {
         assert_eq!(normalize("../hub/stop"), "..%2Fhub%2Fstop");
         assert_eq!(normalize("D-1?x=1#y"), "D-1%3Fx%3D1%23y");
         assert_eq!(enc("block:01a2-7806"), "block:01a2-7806");
-        assert_eq!(enc("herdr:t2h"), "herdr:t2h");
         assert_eq!(enc("b&docket=D-1"), "b%26docket%3DD-1");
         assert_eq!(enc("é"), "%C3%A9");
     }

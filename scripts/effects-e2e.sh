@@ -187,9 +187,9 @@ return {
 EOF
 
   export HOME="$g/home" USER=you WH_STATE="$g/state" WH_SOCKET="$sock_a" WH_HTTP="127.0.0.1:$port_a" \
-    WH_SETTINGS="$g/settings-a.json" WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_RUNTIME=rex \
-    WH_REX="$here/fake-rex" WH_WORLD="$g/rex-a.json" WH_HC="$here/fake-hc" WH_HC_WORLD="$g/hc.json" \
-    WH_HERDR_APP=/usr/bin/true WH_GH="$here/fake-gh" WH_FAKE_GH="$g/gh" WH_GIT_BASE="$g/origin" \
+    WH_SETTINGS="$g/settings-a.json" WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 \
+    WH_REX="$here/fake-rex" WH_WORLD="$g/rex-a.json" \
+    WH_GH="$here/fake-gh" WH_FAKE_GH="$g/gh" WH_GIT_BASE="$g/origin" \
     WH_BUILD_CONFIG="$g/build.lua" WH_REVIEW_CONFIG="$g/none.lua" WH_BUILD_DATA="$g/build" \
     WH_BUILD_POLL_SECONDS=2 WH_LOOP_STEP_MS=250
 
@@ -730,9 +730,9 @@ EOF
   echo '{"fleet": {"node": "studior", "prefix": "D"}, "execution": {"slots": 1}}' >"$g/settings-a.json"
 
   export HOME="$g/home" USER=you WH_STATE="$g/state" WH_SOCKET="$sock_a" WH_HTTP="127.0.0.1:$port_a" \
-    WH_SETTINGS="$g/settings-a.json" WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_RUNTIME=rex \
-    WH_REX="$here/fake-rex" WH_WORLD="$g/rex-a.json" WH_HC="$here/fake-hc" WH_HC_WORLD="$g/hc.json" \
-    WH_HERDR_APP=/usr/bin/true WH_GH="$g/gh/gh" WH_FAKE_GH="$g/fake-gh" WH_GH_DIR="$g/gh" \
+    WH_SETTINGS="$g/settings-a.json" WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 \
+    WH_REX="$here/fake-rex" WH_WORLD="$g/rex-a.json" \
+    WH_GH="$g/gh/gh" WH_FAKE_GH="$g/fake-gh" WH_GH_DIR="$g/gh" \
     ORIGIN="$origin_api" WH_GIT_BASE="$g/origin" WH_REVIEW_CONFIG="$g/review.lua" WH_REVIEW_DATA="$g/review" \
     WH_REVIEW_SETTLE=2 WH_BUILD_CONFIG="$g/none.lua" WH_BUILD_DATA="$g/build" WH_LOOP_STEP_MS=250
 
@@ -1097,9 +1097,9 @@ return {
 EOF
 
   export HOME="$g/home" USER=you WH_STATE="$g/state" WH_SOCKET="$sock_c" WH_HTTP="127.0.0.1:$port_c" \
-    WH_SETTINGS="$g/settings.json" WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_RUNTIME=rex \
-    WH_REX="$here/fake-rex" WH_WORLD="$g/rex.json" WH_HC="$here/fake-hc" WH_HC_WORLD="$g/hc.json" \
-    WH_HERDR_APP=/usr/bin/true WH_GH="$here/fake-gh" WH_FAKE_GH="$g/gh" WH_GIT_BASE="$g/origin" \
+    WH_SETTINGS="$g/settings.json" WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 \
+    WH_REX="$here/fake-rex" WH_WORLD="$g/rex.json" \
+    WH_GH="$here/fake-gh" WH_FAKE_GH="$g/gh" WH_GIT_BASE="$g/origin" \
     WH_BUILD_CONFIG="$g/build.lua" WH_REVIEW_CONFIG="$g/none.lua" WH_BUILD_DATA="$g/build" \
     WH_BUILD_POLL_SECONDS=2 WH_LOOP_STEP_MS=250
 
@@ -1284,9 +1284,9 @@ return {
 EOF
 
   export HOME="$g/home" USER=you WH_STATE="$g/state" WH_SOCKET="$sock_c" WH_HTTP="127.0.0.1:$port_c" \
-    WH_SETTINGS="$g/settings.json" WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_RUNTIME=rex \
-    WH_REX="$here/fake-rex" WH_WORLD="$g/rex.json" WH_HC="$here/fake-hc" WH_HC_WORLD="$g/hc.json" \
-    WH_HERDR_APP=/usr/bin/true WH_GH="$here/fake-gh" WH_FAKE_GH="$g/gh" WH_GIT_BASE="$g/origin" \
+    WH_SETTINGS="$g/settings.json" WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 \
+    WH_REX="$here/fake-rex" WH_WORLD="$g/rex.json" \
+    WH_GH="$here/fake-gh" WH_FAKE_GH="$g/gh" WH_GIT_BASE="$g/origin" \
     WH_BUILD_CONFIG="$g/build.lua" WH_REVIEW_CONFIG="$g/none.lua" WH_BUILD_DATA="$g/build" \
     WH_BUILD_POLL_SECONDS=2 WH_LOOP_STEP_MS=250
 

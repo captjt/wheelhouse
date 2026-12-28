@@ -4,7 +4,7 @@
 // pages and the landing page. Set a feature to false and every label of it
 // comes off; a name not listed here fails the build.
 
-/** @type {Record<"calls" | "fleet" | "composer" | "herdr", boolean>} */
+/** @type {Record<"calls" | "fleet" | "composer", boolean>} */
 export const experimental = {
   // Calls: a call's transcript, and what the Listener proposes from it.
   calls: true,
@@ -14,8 +14,6 @@ export const experimental = {
   // The composer's commands: @agent and @all, /ask, /decide and /task.
   // Plain messages and notes in the composer aren't experimental.
   composer: true,
-  // Herdr as a runtime. Rex is the one the site recommends and shows first.
-  herdr: true,
 };
 
 export const label = "Experimental";

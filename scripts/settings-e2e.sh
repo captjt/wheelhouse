@@ -1,7 +1,7 @@
 #!/bin/bash
 # Settings live watch, compare-and-set, parse guard, history, and lock budget,
 # end to end on a scratch hub with stand-ins. Nothing touches ~/.config, Rex,
-# Herdr, GitHub, or Linear.
+# GitHub, or Linear.
 #
 #   scripts/settings-e2e.sh           # exits non-zero on the first failure
 #   KEEP=1 scripts/settings-e2e.sh    # leaves the temp dir behind
@@ -57,9 +57,8 @@ export HOME="$t/home" USER=you WH_STATE="$t/state" WH_SOCKET="$sock" WH_HTTP="12
   WH_REVIEW_CONFIG="$t/cfg/review.lua" WH_BUILD_CONFIG="$t/cfg/build.lua" \
   WH_BUILD_DATA="$t/build" WH_REVIEW_DATA="$t/review" \
   WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false \
-  WH_REX="$here/fake-rex" WH_WORLD="$t/rex.json" \
-  WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP="$here/fake-herdr-app"
-unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_RUNTIME
+  WH_REX="$here/fake-rex" WH_WORLD="$t/rex.json"
+unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT WH_RUNTIME
 
 api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@"; }
 now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }

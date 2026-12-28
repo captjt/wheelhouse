@@ -157,8 +157,8 @@ private func waitUntil(
           "title": "Auth refactor",
           "status": "in_progress",
           "protocol": "agent",
-          "agent": {"app": "claude-code", "block": "herdr:t1", "rex_session": "wheelhouse", "pane": "D-1", "cwd": "/Users/dev/acme-api"},
-          "live": {"state": "blocked", "block": "herdr:t1", "runtime": "herdr", "rex_session": "wheelhouse", "cwd": "/Users/dev/acme-api", "msg": "Bash: cargo test", "since": "2026-11-17T10:00:00Z"}
+          "agent": {"app": "claude-code", "block": "block:01a1", "rex_session": "wheelhouse", "pane": "D-1", "cwd": "/Users/dev/acme-api"},
+          "live": {"state": "blocked", "block": "block:01a1", "runtime": "rex", "rex_session": "wheelhouse", "cwd": "/Users/dev/acme-api", "msg": "Bash: cargo test", "since": "2026-11-17T10:00:00Z"}
         },
         {
           "id": "D-2",
@@ -196,7 +196,7 @@ private func waitUntil(
     let facets = InboxFilter.facets(from: items, tasks: state.tasks)
     #expect(facets.repos == ["acme-api", "acme-web"])
     #expect(facets.sessions == ["frontend", "wheelhouse"])
-    #expect(facets.runtimes == ["Rex", "Herdr"])
+    #expect(facets.runtimes == ["Rex"])
 
     let byRepo = InboxFilter(repo: "acme-api").apply(items)
     #expect(byRepo.map(\.id) == ["D-1", "m9"])
@@ -205,9 +205,9 @@ private func waitUntil(
     #expect(bySession.map(\.id) == ["D-2"])
 
     let byRuntime = InboxFilter(runtime: "Rex").apply(items)
-    #expect(byRuntime.map(\.id) == ["D-2"])
+    #expect(byRuntime.map(\.id) == ["D-1", "m9", "D-2"])
 
-    let combinedMiss = InboxFilter(repo: "acme-api", runtime: "Rex").apply(items)
+    let combinedMiss = InboxFilter(repo: "acme-api", session: "frontend").apply(items)
     #expect(combinedMiss.isEmpty)
 }
 
@@ -218,9 +218,9 @@ private func waitUntil(
       "title": "Fix retries",
       "status": "in_progress",
       "protocol": "agent",
-      "agent": {"app": "claude-code", "block": "herdr:t1", "rex_session": "wheelhouse", "pane": "D-10"},
-      "agents": [{"app": "claude-code", "block": "herdr:t1", "rex_session": "wheelhouse", "pane": "D-10", "on": true, "live": {"state": "done", "block": "herdr:t1"}}],
-      "live": {"state": "done", "block": "herdr:t1"}
+      "agent": {"app": "claude-code", "block": "block:t1", "rex_session": "wheelhouse", "pane": "D-10"},
+      "agents": [{"app": "claude-code", "block": "block:t1", "rex_session": "wheelhouse", "pane": "D-10", "on": true, "live": {"state": "done", "block": "block:t1"}}],
+      "live": {"state": "done", "block": "block:t1"}
     }
     """.utf8)))
     let manualDocket = Docket(j: try JSON.parse(Data("""
@@ -243,7 +243,7 @@ private func waitUntil(
     // Plain text in .agent mode routes directly to store.send; explicit /commands & .note route to /compose.
     #expect(
         resolveComposerSubmission(text: "Please add a unit test too", target: .agent, docket: agentDocket)
-            == .sendToAgent(text: "Please add a unit test too", block: "herdr:t1")
+            == .sendToAgent(text: "Please add a unit test too", block: "block:t1")
     )
     #expect(
         resolveComposerSubmission(text: "/decide Storage: SQLite", target: .agent, docket: agentDocket)

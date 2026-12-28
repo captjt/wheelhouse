@@ -140,7 +140,7 @@ function RouteView({ route }: { route: string[] }) {
   }
   const v = (route[1] as keyof typeof FILTERS) || "active";
   const meta = {
-    active: { title: "Active", icon: <IconActive size={15} />, group: "attention" as const, empty: "No open dockets. Start an agent in Rex or Herdr, or press C." },
+    active: { title: "Active", icon: <IconActive size={15} />, group: "attention" as const, empty: "No open dockets. Start an agent in Rex, or press C." },
     all: { title: "All dockets", icon: <IconLayers size={15} />, group: "status" as const, empty: "No dockets yet." },
     done: { title: "Done", icon: <IconDone size={15} />, group: "status" as const, empty: "Nothing done yet." },
   }[v] ?? { title: "Active", icon: <IconActive size={15} />, group: "attention" as const, empty: "" };

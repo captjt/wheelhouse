@@ -80,10 +80,9 @@ done
 sock_a=$(mktemp -u /tmp/wh-wa.XXXX).sock
 sock_b=$(mktemp -u /tmp/wh-wb.XXXX).sock
 export HOME="$t/home" USER=you WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false \
-  WH_REX="$here/fake-rex" WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP=/usr/bin/true \
+  WH_REX="$here/fake-rex" \
   WH_REVIEW_CONFIG="$t/none.lua" WH_BUILD_CONFIG="$t/none.lua"
-unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT REX_SERVER HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS WH_RUNTIME
-jq -n '{terminals: [], sent: [], keys: [], focused: [], restarts: 0, n: 0, machines: []}' >"$t/hc.json"
+unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT REX_SERVER WH_SETTINGS
 
 # Each hub its own settings: A is the Studio (node studio, dockets S-),
 # B the laptop (D-), as on the two Macs.

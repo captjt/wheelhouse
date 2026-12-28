@@ -37,16 +37,12 @@ enum LiveState: String {
     }
 }
 
-/// The runtime a pane id is in, for people: Herdr's ids start `herdr:`,
-/// Rex's are its own (docs/runtimes.md). Fallback with no pane is Rex, the default.
-func runtimeTitle(block: String?) -> String {
-    guard let block, !block.isEmpty else { return "Rex" }
-    return block.hasPrefix("herdr:") ? "Herdr" : "Rex"
-}
+/// The runtime a pane runs in, for people: Rex (docs/runtimes.md).
+func runtimeTitle(block _: String?) -> String { "Rex" }
 
-/// Put Rex first, then Herdr, wherever runtimes are listed.
+/// Put Rex first wherever runtimes are listed.
 func orderRuntimes(_ rs: [RuntimeLink]) -> [RuntimeLink] {
-    let rank: (String) -> Int = { $0 == "rex" ? 0 : $0 == "herdr" ? 1 : 2 }
+    let rank: (String) -> Int = { $0 == "rex" ? 0 : 1 }
     return rs.sorted { rank($0.name) < rank($1.name) }
 }
 
@@ -154,7 +150,7 @@ struct Live: Hashable {
         guard state == .blocked, kind == "permission", (msg ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return "\(host.map { "\(macName($0))'s agent" } ?? appName(app ?? self.app)) asks permission; it didn't say for what"
     }
-    /// The machine it runs on (a Rex host, a Herdr machine, another Mac, or `worker:<label>`),
+    /// The machine it runs on (a Rex host, another Mac, or `worker:<label>`),
     /// none for this Mac.
     var host: String? { j["host"].text }
     var app: String { j["app"].str ?? "" }
@@ -162,11 +158,11 @@ struct Live: Hashable {
     var kind: String? { j["kind"].text ?? j["prompt"]["kind"].text }
     var msg: String? { j["msg"].text ?? j["prompt"]["words"].text }
     var since: String? { j["since"].text ?? j["state_since"].text }
-    /// The runtime key ("herdr" or "rex").
-    var runtimeName: String { j["runtime"].str ?? (block.isEmpty || block.hasPrefix("herdr:") ? "herdr" : "rex") }
-    /// Where it runs, for people: "Herdr", "Rex".
-    var runtime: String { runtimeName == "herdr" ? "Herdr" : "Rex" }
-    /// Quiet stale badge ("Herdr lost", "Rex lost", or "<worker> unreachable"), or nil when live.
+    /// The runtime key ("rex").
+    var runtimeName: String { "rex" }
+    /// Where it runs, for people: "Rex".
+    var runtime: String { "Rex" }
+    /// Quiet stale badge ("Rex lost" or "<worker> unreachable"), or nil when live.
     var staleBadge: String? {
         if unreachable { return "\(worker ?? "worker") unreachable" }
         if away {
@@ -242,8 +238,8 @@ struct Ask: Hashable {
 /// `agent`, and `Docket.crew` stands one in for it.
 struct DocketAgent: Hashable, Identifiable {
     let j: JSON
-    /// Its pane, and on a shared docket whose it is: two Macs can each have
-    /// a `herdr:t1` on one docket.
+    /// Its pane, and on a shared docket whose it is: two Macs can share a
+    /// pane id on one docket.
     var id: String { member.map { "\($0)/\(block)" } ?? block }
     /// On a shared docket, the workspace member whose agent it is.
     var member: String? { j["member"].text }
@@ -270,14 +266,8 @@ struct DocketAgent: Hashable, Identifiable {
     var effectiveLive: Live? { live ?? remoteLive }
     /// Its message address, for `wh send`.
     var addr: String? { j["addr"].text }
-    /// Where it runs, for people: "Rex", "Herdr".
-    var runtime: String {
-        switch j["runtime"].str {
-        case "herdr": "Herdr"
-        case "rex": "Rex"
-        default: live?.runtime ?? runtimeTitle(block: block)
-        }
-    }
+    /// Where it runs, for people: "Rex".
+    var runtime: String { "Rex" }
 
     /// What to call it among the others: its role, else its pane, else its app.
     var label: String { role ?? (pane.isEmpty ? nil : pane) ?? appName(app) }
@@ -289,11 +279,11 @@ struct AgentRef: Hashable {
     let j: JSON
     var app: String { j["app"].str ?? "" }
     var block: String { j["block"].str ?? "" }
-    var runtime: String { runtimeTitle(block: block) }
+    var runtime: String { "Rex" }
     var rexSession: String { j["rex_session"].str ?? "" }
     var pane: String { j["pane"].str ?? "" }
     var cwd: String? { j["cwd"].text }
-    /// Where it runs: `local`, `rex:<host>` or `herdr:<machine>` (none from an older hub: this Mac).
+    /// Where it runs: `local`, `rex:<host>`, or `worker:<label>` (none from an older hub: this Mac).
     var host: String? { j["host"].text }
     var isLocal: Bool { host == nil || host == "local" }
 }
@@ -338,9 +328,9 @@ struct Docket: Hashable, Identifiable {
     var status: Status { Status(rawValue: j["status"].str ?? "") ?? .todo }
     var proto: String { j["protocol"].str ?? "none" }
     var agent: AgentRef? { j["agent"].object == nil ? nil : AgentRef(j: j["agent"]) }
-    /// Where its agent runs, for people: "Rex", "Herdr". Fallback with no pane is Rex.
+    /// Where its agent runs, for people: "Rex".
     var runtime: String { live?.runtime ?? agent?.runtime ?? "Rex" }
-    /// The Open button's label, following the pane's runtime (Rex fallback).
+    /// The Open button's label ("Open in Rex").
     static func openTitle(for docket: Docket?, block: String? = nil) -> String {
         if let block, !block.isEmpty { return "Open in \(runtimeTitle(block: block))" }
         return "Open in \(docket?.runtime ?? "Rex")"
@@ -860,10 +850,10 @@ struct HubState: Hashable {
     }
     /// Where new agents open, for people.
     var spawnRuntime: String { runtimes.first { $0.spawn }?.title ?? "Rex" }
-    /// The runtimes followed now: "Rex and Herdr".
+    /// The runtimes followed now (e.g. "Rex").
     var followed: String {
         let on = orderRuntimes(runtimes).filter(\.connected).map(\.title)
-        return on.isEmpty ? "Rex or Herdr" : on.joined(separator: " and ")
+        return on.isEmpty ? "Rex" : on.joined(separator: " and ")
     }
     /// Plain-text reason actions are disabled on a stale pane, from `runtimes[].error`.
     func staleReason(for live: Live?) -> String? {
@@ -918,8 +908,8 @@ struct HubState: Hashable {
             canOpen: live != nil && !stale,
         )
     }
-    /// Every lost runtime (installed, disconnected) that still has agents, Herdr first.
-    /// `text` fits one sidebar line ("Herdr lost · 2 agents"); `detail` carries the full reason.
+    /// Every lost runtime (installed, disconnected) that still has agents.
+    /// `text` fits one sidebar line ("Rex lost · 2 agents"); `detail` carries the full reason.
     var lostRuntimes: [(name: String, title: String, agents: Int, text: String, detail: String)] {
         orderRuntimes(runtimes)
             .filter { $0.installed && !$0.connected && $0.agents > 0 }
@@ -946,7 +936,6 @@ struct HubState: Hashable {
             return (false, "\(down.title): \(err ?? "connecting")")
         }
         let on = rs.filter(\.connected).map(\.title)
-        // Two fit the sidebar's footer as "Rex · Herdr".
         return on.isEmpty ? (false, "\(spawnRuntime) isn't installed") : (true, on.count > 1 ? on.joined(separator: " · ") : "Following \(on[0])")
     }
     var agents: [Live] { j["agents"].array.map(Live.init) }

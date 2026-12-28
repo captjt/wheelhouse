@@ -27,7 +27,7 @@ async function load(name: string, wh: string, env: Record<string, string | undef
   const file = join(dir, `${name}.ts`);
   assert.ok(source.includes('"__WH__"'));
   writeFileSync(file, source.replace('"__WH__"', JSON.stringify(wh)));
-  const saved = { REX_BLOCK: process.env.REX_BLOCK, HC_TERMINAL_ID: process.env.HC_TERMINAL_ID };
+  const saved = { REX_BLOCK: process.env.REX_BLOCK, WH_RUN_TOKEN_FILE: process.env.WH_RUN_TOKEN_FILE };
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
@@ -51,7 +51,7 @@ const print = { ...tui, mode: "print" };
 const assistant = (text: string, stopReason = "stop") => ({ message: { role: "assistant", stopReason, content: [{ type: "thinking", thinking: "hmm" }, { type: "text", text }] } });
 
 async function lines(log: string, n: number): Promise<{ event: string; payload: any }[]> {
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 200; i++) {
     const got = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : [];
     if (got.length >= n) {
       return got.map((l) => {
@@ -66,7 +66,7 @@ async function lines(log: string, n: number): Promise<{ event: string; payload: 
 
 test("a session, a prompt and its answer reach the hub in order, as Claude Code's hooks do", async () => {
   const { wh, log } = fakeWh("order");
-  const pi = await load("order", wh, { REX_BLOCK: "block:1", HC_TERMINAL_ID: undefined });
+  const pi = await load("order", wh, { REX_BLOCK: "block:1" });
   pi.emit("session_start", { reason: "resume" });
   pi.emit("input", { text: "  Add Pi support ", source: "interactive" });
   pi.emit("agent_start");
@@ -86,7 +86,7 @@ test("a session, a prompt and its answer reach the hub in order, as Claude Code'
 
 test("Pi's reasons a session starts are the record's", async () => {
   const { wh, log } = fakeWh("reasons");
-  const pi = await load("reasons", wh, { REX_BLOCK: undefined, HC_TERMINAL_ID: "t2y" });
+  const pi = await load("reasons", wh, { REX_BLOCK: "block:2" });
   for (const reason of ["startup", "reload", "new", "resume", "fork", "something-new"]) pi.emit("session_start", { reason });
   // `pi -c`: started with a conversation already in the session.
   const had = (entries: unknown) => ({ ...tui, sessionManager: { ...session, getEntries: () => entries } });
@@ -131,11 +131,58 @@ test("a stopped or failed turn, another extension's text, and a run without Pi's
   assert.equal(got[0].payload.prompt, "Now this");
 });
 
-test("outside a Rex pane or a Herdr terminal it does nothing at all", async () => {
+test("outside a Rex pane or Wheelhouse run it does nothing at all", async () => {
   const { wh, log } = fakeWh("outside");
-  const pi = await load("outside", wh, { REX_BLOCK: "  ", HC_TERMINAL_ID: undefined });
+  const pi = await load("outside", wh, { REX_BLOCK: "  ", WH_RUN_TOKEN_FILE: undefined });
   assert.equal(pi.handlers.size, 0);
   assert.equal(existsSync(log), false);
+});
+
+test("injects SessionStart and UserPromptSubmit memory context via before_agent_start", async () => {
+  const { wh, log } = fakeWh(
+    "memory",
+    [
+      'printf "%s %s\\n" "$4" "$(cat)" >> "$LOG"',
+      `if [ "$4" = "SessionStart" ]; then printf '%s\\n' '{"context":"## Memory for o/api\\n\\nPointer note."}'; fi`,
+      `if [ "$4" = "UserPromptSubmit" ]; then printf '%s\\n' '{"context":"## Memory for o/api: lock\\n\\n- Never hold lock across git."}'; fi`,
+    ].join("\n"),
+  );
+  const pi = await load("memory", wh, { REX_BLOCK: "block:1", WH_RUN_TOKEN_FILE: undefined });
+  pi.emit("session_start", { reason: "startup" });
+  pi.emit("input", { text: "Can we hold the lock around git?", source: "interactive" });
+  const first: any = await pi.emit("before_agent_start", { prompt: "Can we hold the lock around git?" });
+  assert.equal(first?.message?.customType, "wheelhouse-memory");
+  assert.equal(first?.message?.display, false);
+  assert.match(first?.message?.content, /Pointer note\./);
+  assert.match(first?.message?.content, /Never hold lock across git\./);
+
+  // Turn 2: SessionStart pointer is not repeated; only the new prompt's memory is injected.
+  pi.emit("input", { text: "Check retries", source: "interactive" });
+  const second: any = await pi.emit("before_agent_start", { prompt: "Check retries" });
+  assert.equal(second?.message?.customType, "wheelhouse-memory");
+  assert.doesNotMatch(second?.message?.content, /Pointer note\./);
+  assert.match(second?.message?.content, /Never hold lock across git\./);
+
+  // An extension-triggered turn with a different prompt does not consume an unrelated interactive prompt's context.
+  pi.emit("input", { text: "Real user prompt", source: "interactive" });
+  const extTurn = await pi.emit("before_agent_start", { prompt: "Unrelated extension prompt" });
+  assert.equal(extTurn, undefined);
+  const realTurn: any = await pi.emit("before_agent_start", { prompt: "Real user prompt" });
+  assert.match(realTurn?.message?.content, /Never hold lock across git\./);
+
+  // Non-interactive mode never injects context.
+  assert.equal(await pi.emit("before_agent_start", { prompt: "Print run" }, print), undefined);
+  await lines(log, 4);
+});
+
+test("activates in a managed remote run via WH_RUN_TOKEN_FILE without REX_BLOCK", async () => {
+  const { wh, log } = fakeWh("remote", 'printf "%s %s\\n" "$4" "$(cat)" >> "$LOG"\nprintf \'{"context":"Remote memory hit."}\\n\'');
+  const pi = await load("remote", wh, { REX_BLOCK: undefined, WH_RUN_TOKEN_FILE: "/tmp/wh-run-token" });
+  pi.emit("session_start", { reason: "startup" });
+  const res: any = await pi.emit("before_agent_start", { prompt: "hello" });
+  assert.equal(res?.message?.content, "Remote memory hit.");
+  assert.equal(res?.message?.display, false);
+  await lines(log, 1);
 });
 
 test("reports wait their turn, at most 32 of them, and handlers never wait for wh", async () => {

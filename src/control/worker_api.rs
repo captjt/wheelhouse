@@ -49,7 +49,7 @@ use super::store as cs;
 use super::views::{LinkSource, RuntimeSeen};
 use crate::clock::Clock;
 use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
-use crate::execution::ids::{AttemptRef, BootId, ControlId, Digest, EnrollmentGen, ProviderId, SessionId, WorkerId};
+use crate::execution::ids::{AttemptRef, BindingId, BootId, ControlId, Digest, EnrollmentGen, ProviderId, SessionId, WorkerId};
 use crate::execution::state::AttemptPhase;
 use crate::execution::transition::{self as tr, Actor, Event, Evidence};
 use crate::execution::views::LinkView;
@@ -1556,6 +1556,7 @@ pub fn routes(shared: Shared) -> Router<Shared> {
         .route("/worker/v1/blobs/{digest}", get(blob_get).put(blob_put).layer(DefaultBodyLimit::max(crate::artifacts::MAX)))
         .route("/worker/v1/blobs/{digest}/chunks/{index}", axum::routing::put(blob_put_chunk).layer(DefaultBodyLimit::max(crate::artifacts::MAX)))
         .route("/worker/v1/tokens/claim", post(tokens_claim_route).layer(DefaultBodyLimit::max(4096)))
+        .route("/worker/v1/memory/context", post(memory_context_route).layer(DefaultBodyLimit::max(64 * 1024)))
         .route_layer(axum::middleware::from_fn_with_state(shared.clone(), pre_check))
         // Outside the check: its refusals are signed too.
         .route_layer(axum::middleware::from_fn_with_state(shared.clone(), sign_refusals));
@@ -1572,7 +1573,7 @@ pub fn routes(shared: Shared) -> Router<Shared> {
 /// listener and the site check let through unchecked.
 pub fn is_route(path: &str) -> bool {
     match path {
-        "/worker/v1/enroll" | "/worker/v1/register" | "/worker/v1/exchange" | "/worker/v1/tokens/claim" => true,
+        "/worker/v1/enroll" | "/worker/v1/register" | "/worker/v1/exchange" | "/worker/v1/tokens/claim" | "/worker/v1/memory/context" => true,
         p => {
             let Some(rest) = p.strip_prefix("/worker/v1/blobs/") else { return false };
             if Digest::parse(rest).is_ok() {
@@ -1665,6 +1666,101 @@ async fn tokens_claim_route(State(shared): State<Shared>, Extension(who): Extens
         },
         Ok(Err(e)) => error(e),
         Err(e) => deny(unavailable("claiming a token", &e).into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerMemoryContextReq {
+    event: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    payload: serde_json::Value,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    binding: Option<BindingId>,
+    #[serde(default)]
+    block: Option<String>,
+    #[serde(default)]
+    memory: Option<String>,
+    #[serde(default)]
+    memory_auto: Option<bool>,
+}
+
+/// `POST /worker/v1/memory/context`: synchronous centralized memory hand-out for
+/// hand-opened (adopted or newly started unmanaged) Rex panes on a host worker.
+async fn memory_context_route(State(shared): State<Shared>, Extension(who): Extension<Authed>, Extension(named): Extension<BodyHash>, body: Bytes) -> Response {
+    if !matches!(who.kind, AuthedKind::Host) {
+        return error(api_error(ErrorCode::Forbidden, "Only host workers request pane memory context."));
+    }
+    if let Err(r) = body_ok(&named, &body) {
+        return r;
+    }
+    let req: WorkerMemoryContextReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a memory context request: {e}."))),
+    };
+    let links = shared.lock().workers.clone();
+    let Some(session) = links.session_of(who.worker) else {
+        return deny(unauthenticated("Register first: memory context is requested in a session.").into());
+    };
+    let (docket, block_key, key) = {
+        let mut core = shared.lock();
+        let resolved = if let Some(bid) = req.binding {
+            match core
+                .store
+                .conn()
+                .query_row("SELECT docket FROM exec_adopted_panes WHERE binding_id = ?1 AND worker_id = ?2 AND ended_at IS NULL", params![bid.hex(), who.worker.hex()], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+            {
+                Ok(Some(d)) => (Some(d), super::live::message_key(bid)),
+                Ok(None) => return error(api_error(ErrorCode::Forbidden, "That binding isn't an active adopted pane on this worker.")),
+                Err(e) => return deny(unavailable("reading adopted pane", &e.into()).into()),
+            }
+        } else if let Some(blk) = req.block.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match core
+                .store
+                .conn()
+                .query_row("SELECT binding_id, docket FROM exec_adopted_panes WHERE worker_id = ?1 AND block = ?2 AND ended_at IS NULL", params![who.worker.hex(), blk], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()
+            {
+                Ok(Some((bid_s, d))) => {
+                    let bk = BindingId::parse(&bid_s).map(super::live::message_key).unwrap_or_else(|_| format!("worker:{}:{blk}", who.worker.short()));
+                    (Some(d), bk)
+                }
+                Ok(None) => (None, format!("worker:{}:{blk}", who.worker.short())),
+                Err(e) => return deny(unavailable("reading adopted pane", &e.into()).into()),
+            }
+        } else {
+            (None, format!("worker:{}", who.worker.short()))
+        };
+        let key = match enroll::control_key(&mut core) {
+            Ok(k) => k,
+            Err(e) => return deny(unavailable("the control key", &e).into()),
+        };
+        (resolved.0, resolved.1, key)
+    };
+    let repo = req.repo.as_deref().map(str::trim).filter(|r| crate::memory::valid_repo(r));
+    let context = match repo {
+        Some(repo) => {
+            let agent = req.agent.as_deref().filter(|s| !s.is_empty()).unwrap_or("agent");
+            super::agent_api::memory_context_lookup(&shared, &req.event, agent, &req.payload, repo, docket.as_deref(), &block_key, None, req.memory.as_deref(), req.memory_auto)
+                .await
+        }
+        None => None,
+    };
+    let reply = match context {
+        Some(text) => json!({ "context": text }),
+        None => json!({}),
+    };
+    match serde_json::to_vec(&reply) {
+        Ok(bytes) => signed(StatusCode::OK, &key, who.control, session, bytes),
+        Err(e) => deny(unavailable("a memory context reply", &e.into()).into()),
     }
 }
 

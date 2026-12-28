@@ -163,7 +163,7 @@ private func live(_ o: [String: Any]) -> Live { Live(j: json(o)) }
     #expect(addrs["block:worker"] == "s/worker-renamed")
     #expect(TrafficData.nameOf("block:worker", addr: addrs["block:worker"], agent: nil) == "s/worker-renamed")
     #expect(TrafficData.nameOf("block:x", addr: nil, agent: live(["block": "block:x", "rex_session": "guardian", "pane": "lead"])) == "guardian/lead")
-    #expect(TrafficData.nameOf("herdr:t2n", addr: nil, agent: live(["block": "herdr:t2n", "pane": "audit-lead"])) == "audit-lead")
+    #expect(TrafficData.nameOf("block:t2n", addr: nil, agent: live(["block": "block:t2n", "pane": "audit-lead"])) == "audit-lead")
     #expect(TrafficData.nameOf("block:01a2516b-89f2", addr: nil, agent: nil) == "01a2516b")
     #expect(TrafficData.nameOf("me", addr: nil, agent: nil) == "You")
     // @D-12 rows (only teammates' agents) never name a pane.

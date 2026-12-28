@@ -3994,10 +3994,9 @@ pub(crate) mod fleet_tests {
             (shut, held)
         };
         let (bin, log) = recorder(&dr);
-        let prev: Vec<(&str, Option<std::ffi::OsString>)> = ["WH_REX", "WH_RUNTIME"].iter().map(|k| (*k, std::env::var_os(k))).collect();
+        let prev: Vec<(&str, Option<std::ffi::OsString>)> = ["WH_REX"].iter().map(|k| (*k, std::env::var_os(k))).collect();
         unsafe {
             std::env::set_var("WH_REX", &bin);
-            std::env::set_var("WH_RUNTIME", "rex");
         }
         let cwd = dr.to_string_lossy().to_string();
         let mut refused = Vec::new();

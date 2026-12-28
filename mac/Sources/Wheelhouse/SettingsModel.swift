@@ -606,7 +606,7 @@ enum SettingsLive {
     }
 
     static func handledAgentKeys(buildExists: Bool, reviewExists: Bool) -> Set<String> {
-        var keys: Set<String> = ["runtime"]
+        var keys: Set<String> = []
         if buildExists {
             keys.formUnion(["build.builder", "build.checker", "build.prereview.reviewers"])
         }

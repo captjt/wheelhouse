@@ -52,7 +52,7 @@ pub struct Legacy {
     /// Work on this docket instead of opening a new one.
     #[serde(default)]
     pub docket: Option<String>,
-    /// Where: `local`, `herdr:<machine>` or `rex:<host>` (`crate::hosts`).
+    /// Where: `local` or `rex:<host>` (`crate::hosts`).
     #[serde(default)]
     pub host: Option<String>,
 }
@@ -226,7 +226,6 @@ fn placement(p: Option<RawPlacement>, ctx: &Ctx) -> Result<Placement, ApiError> 
                 Some(worker) => Placement::Pin { worker, requires: BTreeSet::new() },
                 None => return Err(invalid("This device has no worker to run an agent on.")),
             },
-            Ok(crate::hosts::Host::Herdr(_)) => return Err(invalid("A fleet runs agents in Rex only.")),
             Err(e) => return Err(invalid(format!("{e:#}."))),
         },
     })
@@ -553,12 +552,12 @@ mod tests {
         let s = spec(raw, &ctx).unwrap();
         assert_eq!(s.placement, Placement::Pool { pool: "yard".into(), requires: ["a".to_string()].into() });
         assert_eq!(s.priority, Priority::Normal);
-        // A Herdr host as a basic placement is refused: Fleet v2 is Rex only.
+        // A Herdr host as a basic placement is refused: only Rex hosts exist.
         let raw: RawRunSpec = serde_json::from_value(serde_json::json!({
             "v": 1, "target": {"kind": "new_docket"}, "role": {"kind": "agent"}, "agent": {"app": ""},
             "workspace": {"kind": "folder", "path": "/abs"}, "placement": {"mode": "basic", "host": "herdr:dgx"}
         }))
         .unwrap();
-        assert!(spec(raw, &ctx).unwrap_err().message.contains("Rex only"));
+        assert!(spec(raw, &ctx).unwrap_err().message.contains("isn't a host"));
     }
 }

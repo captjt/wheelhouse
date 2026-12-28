@@ -67,8 +67,8 @@ pub fn addr_of(core: &Core, p: &Pane) -> String {
     if shared { format!("{}:{session}/{pane}", p.runtime.name()) } else { format!("{session}/{pane}") }
 }
 
-/// An address that names its runtime (`herdr:wheelhouse/D-12`, `rex:D-12`):
-/// the runtime, and the address in it. A pane id (`herdr:t2h`) isn't one.
+/// An address that names its runtime (`rex:wheelhouse/D-12`, `rex:D-12`):
+/// the runtime, and the address in it.
 fn qualified<'a>(core: &Core, addr: &'a str) -> (Option<crate::runtime::Kind>, &'a str) {
     match addr.split_once(':') {
         Some((k, rest)) if !rest.is_empty() && !core.mirror.panes.contains_key(addr) => match crate::runtime::Kind::parse(k) {
@@ -79,12 +79,8 @@ fn qualified<'a>(core: &Core, addr: &'a str) -> (Option<crate::runtime::Kind>, &
     }
 }
 
-/// The end of an id, to tell unnamed panes apart: a Herdr terminal's own
-/// address (`herdr:t5` → `t5`), else an id's last six characters.
+/// The end of an id, to tell unnamed panes apart: an id's last six characters.
 pub(crate) fn short(id: &str) -> String {
-    if let Some(rest) = id.strip_prefix(crate::runtime::herdr::PREFIX) {
-        return rest.rsplit(':').next().unwrap_or(rest).to_string();
-    }
     let tail: String = id.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
     tail
 }
@@ -111,7 +107,7 @@ pub fn resolve<'a>(core: &'a Core, addr: &str, near: Option<&str>) -> Result<&'a
             None => (None, addr),
         };
         let session_ok = session.is_none_or(|s| core.mirror.session_label(&p.session_id) == s || p.session_id.ends_with(s));
-        let pane_ok = p.label == pane || (pane.len() >= 4 && p.block_id.ends_with(pane)) || (p.runtime == crate::runtime::Kind::Herdr && short(&p.block_id) == pane);
+        let pane_ok = p.label == pane || (pane.len() >= 4 && p.block_id.ends_with(pane));
         session_ok && pane_ok
     };
     let mut found: Vec<&Pane> = all.into_iter().filter(matches).collect();
@@ -1057,12 +1053,9 @@ mod tests {
         agents::reconcile(core, [block.to_string()]);
     }
 
-    /// An agent in `session` (a label) of runtime `kind`, settled long enough to take a message.
+    /// An agent in `session` (a label) in Rex, settled long enough to take a message.
     fn agent_in(core: &mut Core, kind: crate::runtime::Kind, session: &str, block: &str, label: &str) {
-        let sid = match kind {
-            crate::runtime::Kind::Rex => format!("session:{session}"),
-            crate::runtime::Kind::Herdr => format!("herdr:space:{session}"),
-        };
+        let sid = format!("session:{session}");
         core.mirror.sessions.insert(
             sid.clone(),
             crate::mirror::Session { runtime: kind, session_id: sid.clone(), label: session.into(), windows: vec![], host: None, coverage: crate::mirror::Coverage::Complete },
@@ -1076,57 +1069,40 @@ mod tests {
     }
 
     #[test]
-    fn agents_in_rex_and_herdr_message_each_other() {
-        use crate::runtime::Kind::{Herdr, Rex};
+    fn agents_across_rex_sessions_message_each_other() {
+        use crate::runtime::Kind::Rex;
         let mut core = test_core();
         agent_in(&mut core, Rex, "wheelhouse", "block:r1", "D-1");
         agent_in(&mut core, Rex, "api", "block:r2", "builder");
-        agent_in(&mut core, Herdr, "wheelhouse", "herdr:t5", "D-1");
-        agent_in(&mut core, Herdr, "web", "herdr:t6", "reviewer");
+        agent_in(&mut core, Rex, "web", "block:r3", "reviewer");
 
-        // A session name both runtimes have: its addresses name the runtime.
-        assert_eq!(addr_of(&core, &core.mirror.panes["block:r1"]), "rex:wheelhouse/D-1");
-        assert_eq!(addr_of(&core, &core.mirror.panes["herdr:t5"]), "herdr:wheelhouse/D-1");
-        // A name only one has doesn't.
-        assert_eq!(addr_of(&core, &core.mirror.panes["herdr:t6"]), "web/reviewer");
+        assert_eq!(addr_of(&core, &core.mirror.panes["block:r1"]), "wheelhouse/D-1");
+        assert_eq!(addr_of(&core, &core.mirror.panes["block:r3"]), "web/reviewer");
         assert_eq!(addr_of(&core, &core.mirror.panes["block:r2"]), "api/builder");
 
         let to = |addr: &str, near: Option<&str>| resolve(&core, addr, near).map(|p| p.block_id.clone()).map_err(|e| e.to_string());
-        assert_eq!(to("herdr:wheelhouse/D-1", None).unwrap(), "herdr:t5");
         assert_eq!(to("rex:wheelhouse/D-1", None).unwrap(), "block:r1");
-        assert_eq!(to("herdr:D-1", None).unwrap(), "herdr:t5");
-        assert_eq!(to("herdr:t5", None).unwrap(), "herdr:t5", "a pane id");
         assert_eq!(to("block:r1", None).unwrap(), "block:r1");
-        assert_eq!(to("reviewer", None).unwrap(), "herdr:t6", "a name only Herdr has, from Rex");
-        assert_eq!(to("builder", Some("herdr:space:web")).unwrap(), "block:r2", "a name only Rex has, from Herdr");
-        // The same name in both: the sender's own session wins, else say which.
-        assert_eq!(to("wheelhouse/D-1", Some("herdr:space:wheelhouse")).unwrap(), "herdr:t5");
+        assert_eq!(to("reviewer", None).unwrap(), "block:r3");
+        assert_eq!(to("builder", Some("session:web")).unwrap(), "block:r2");
         assert_eq!(to("D-1", Some("session:wheelhouse")).unwrap(), "block:r1");
-        let e = to("wheelhouse/D-1", None).unwrap_err();
-        assert!(e.contains("rex:wheelhouse/D-1") && e.contains("herdr:wheelhouse/D-1"), "{e}");
-        // From a third session, D-1 is in both runtimes: say which.
-        assert!(to("D-1", Some("session:api")).unwrap_err().contains("herdr:wheelhouse/D-1"));
-        assert!(to("rex:reviewer", None).is_err(), "reviewer isn't in Rex");
-        assert!(to("herdr:t99", None).is_err());
-        assert_eq!(to("web/t6", None).unwrap(), "herdr:t6", "an unnamed terminal by its address");
-        assert_eq!(short("herdr:t6"), "t6");
+        assert!(to("block:missing", None).is_err());
         assert_eq!(short("block:01a20af7-41b2-7806"), "2-7806");
 
-        // Rex to Herdr and back, each delivered to its pane in its own runtime.
-        let from_rex = caller(&core, Some("block:r2"));
-        let m = send(&mut core, &from_rex, "reviewer", None, "Can you look at #12?", vec![]).unwrap();
-        assert_eq!((m.to_addr.as_str(), m.to_block.as_deref()), ("web/reviewer", Some("herdr:t6")));
+        let from_api = caller(&core, Some("block:r2"));
+        let m = send(&mut core, &from_api, "reviewer", None, "Can you look at #12?", vec![]).unwrap();
+        assert_eq!((m.to_addr.as_str(), m.to_block.as_deref()), ("web/reviewer", Some("block:r3")));
         assert_eq!(m.from_addr, "api/builder");
-        let from_herdr = caller(&core, Some("herdr:t6"));
-        let r = send(&mut core, &from_herdr, &m.from_addr, None, "On it.", vec![]).unwrap();
+        let from_web = caller(&core, Some("block:r3"));
+        let r = send(&mut core, &from_web, &m.from_addr, None, "On it.", vec![]).unwrap();
         assert_eq!(r.to_block.as_deref(), Some("block:r2"));
         let due: Vec<String> = plan(&core, &Default::default()).into_iter().map(|d| d.2).collect();
-        assert!(due.contains(&"herdr:t6".to_string()) && due.contains(&"block:r2".to_string()), "{due:?}");
+        assert!(due.contains(&"block:r3".to_string()) && due.contains(&"block:r2".to_string()), "{due:?}");
 
-        // A runtime that's lost: nothing goes into its panes, the other's still do.
-        core.mirror.set_link(Herdr, false, Some("gone".into()), true);
+        // Rex lost: nothing goes into its panes.
+        core.mirror.set_link(Rex, false, Some("gone".into()), true);
         let due: Vec<String> = plan(&core, &Default::default()).into_iter().map(|d| d.2).collect();
-        assert_eq!(due, ["block:r2"]);
+        assert!(due.is_empty());
     }
 
     #[test]
@@ -1247,9 +1223,10 @@ mod tests {
         core.mirror.panes.get_mut("b2").unwrap().host = Some("studio".into());
         assert_eq!(crate::hosts::elsewhere(&core, "b2").as_deref(), Some("studio"));
         assert_eq!(crate::hosts::elsewhere(&core, "b1"), None);
-        // Not in the mirror: by its id.
-        assert_eq!(crate::hosts::elsewhere(&core, "herdr:dgx/t7").as_deref(), Some("dgx"));
-        assert_eq!(crate::hosts::elsewhere(&core, "herdr:t7"), None);
+        // Not in the mirror: by its remembered Rex host.
+        crate::runtime::rex::remember("block:elsewhere-1", Some("mini"));
+        assert_eq!(crate::hosts::elsewhere(&core, "block:elsewhere-1").as_deref(), Some("mini"));
+        assert_eq!(crate::hosts::elsewhere(&core, "block:local-only"), None);
     }
 
     #[test]

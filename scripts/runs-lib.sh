@@ -6,7 +6,7 @@
 # link named claude, so its process is named claude), never the real one. The hub's PATH and
 # its login shell's (a stand-in SHELL, which the worker reads its agents'
 # PATH from) hold only the stand-ins and the system's folders. Nothing
-# here touches your Rex, Herdr, GitHub, Linear or ~/.config.
+# here touches your Rex, GitHub, Linear or ~/.config.
 #
 # The caller sets `here` (scripts/) before sourcing it.
 # shellcheck shell=bash
@@ -49,11 +49,11 @@ as_hub() { # dir command...
   local d=$1
   shift
   ${hub_exec:+exec} env -u CLAUDE_CONFIG_DIR -u CODEX_HOME -u REX_SESSION -u REX_BLOCK -u REX_CLIENT -u REX_SERVER \
-    -u HC_TERMINAL_ID -u HC_SCOPE -u HC_TERMINAL_SOCKET -u WH_FAULT \
+    -u WH_FAULT \
     HOME="$d/home" USER=you SHELL="$d/bin/shell" PATH="$d/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
     WH_STATE="$d/state" WH_SOCKET="$(cat "$d/sock")" WH_HTTP="127.0.0.1:$(cat "$d/port")" WH_SETTINGS="$d/settings.json" \
-    WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false WH_RUNTIME=rex \
-    WH_REX="$here/fake-rex" WH_WORLD="$d/rex.json" WH_HC="$here/fake-hc" WH_HC_WORLD="$d/hc.json" WH_HERDR_APP=/usr/bin/true \
+    WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false \
+    WH_REX="$here/fake-rex" WH_WORLD="$d/rex.json" \
     WH_REVIEW_CONFIG="$d/none.lua" WH_BUILD_CONFIG="$d/none.lua" WH_BUILD_DATA="$d/build" WH_REVIEW_DATA="$d/review" \
     "$@"
 }

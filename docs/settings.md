@@ -24,7 +24,7 @@ They're worked out from the config, so they always say what will happen.
 
 | Where | What |
 | --- | --- |
-| Runtimes | Where new agents open: Rex or Herdr (`"runtime"` in settings.json; `WH_RUNTIME` overrides it), and whether each runtime is followed ([runtimes.md](runtimes.md)) |
+| Runtimes | Whether Rex is installed and followed ([runtimes.md](runtimes.md)) |
 | Gates | Each of Build's gates: ask, or go ahead (`start`, `start_cycle`, `plan`, `preview`, `open`, `address`, `push`) |
 | Agents | Build's builder, checker and pre-reviewers; fix rounds; Review's reviewers and checker |
 | Repos | Notes for agents (the repo's rules), the base branch, how much of the plan goes on the PR, witnessed checks ([verify.md](verify.md)), and the repo's review guide |
@@ -202,7 +202,6 @@ its trust boundary (docs/security.md).
 
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
-| `runtime` | `rex` \| `herdr` | `"rex"` | `WH_RUNTIME` | Where wh start, Build and Review open new panes: Rex by default, or Herdr when Rex isn't installed. Agents already running stay where they are. |
 | `execution.register_deadline` | seconds (10..600) | `60` | none | How long a run's new pane has for its wrapper to start and register with this Mac's worker, in seconds. Past it, the worker closes the pane and that try of the run ends not started. |
 | `execution.starting_stall` | seconds (60..3600) | `600` | none | How long a run's try may stay starting with no progress, in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost. It's read as at least the wrapper register deadline plus 60 s, so a wrapper still inside its deadline is never quarantined. (restart required) |
 | `execution.unknown_stall` | seconds (60..86400) | `1800` | none | How long a run's try may stay uncertain (it may be running, and nothing says so), in seconds. Past it, Wheelhouse checks it once more, and if that can't settle it, quarantines it for you to retry, resolve or mark lost. (restart required) |
@@ -418,8 +417,6 @@ its trust boundary (docs/security.md).
 | `hub.owner` | text | none | `WH_OWNER` | Overrides the Tailscale login allowed over the tailnet. (read-only) (restart required) |
 | `hub.workspace_http` | text | none | `WH_WORKSPACE_HTTP` | Listen address when running a shared team workspace hub. (read-only) (restart required) |
 | `hub.rex` | file path | `"rex"` | `WH_REX` | Program path used for the Rex runtime. (read-only) (restart required) |
-| `hub.hc` | file path | `"hc"` | `WH_HC` | Program path used for herdr-core (hc). (read-only) (restart required) |
-| `hub.herdr_app` | file path | `"herdr"` | `WH_HERDR_APP` | Program path used to focus and name Herdr app tabs. (read-only) (restart required) |
 | `hub.gh` | file path | `"gh"` | `WH_GH` | Program path used for GitHub API calls. (read-only) (restart required) |
 | `hub.hook_any_agent` | boolean | `false` | `WH_HOOK_ANY_AGENT` | Set in a pane, its hooks reach the hub even from an agent that isn't the pane's own (one its agent runs as a tool). For tests that play an agent from a script. (read-only) |
 | `hub.claude` | file path | `"claude"` | `WH_CLAUDE` | Program path used for local Claude Code calls. (read-only) (restart required) |

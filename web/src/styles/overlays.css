@@ -50,9 +50,6 @@
 .where-dot.k-worker {
   background: var(--working);
 }
-.where-dot.k-herdr {
-  background: var(--focus);
-}
 .where-select {
   appearance: auto;
 }

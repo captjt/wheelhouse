@@ -84,7 +84,6 @@ export type RegistryCtx = {
 
 function labelForOption(opt: string): string {
   const known: Record<string, string> = {
-    herdr: "Herdr",
     rex: "Rex",
     merge: "Merge",
     rebase: "Rebase",

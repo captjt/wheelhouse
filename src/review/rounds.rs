@@ -2302,7 +2302,7 @@ pub async fn pickup(shared: &Shared, repo: &str, n: i64) -> Result<Value> {
         let msg = crate::control::role::linked_refusal(&core).unwrap_or_else(|| "Review and Build cannot take new work on a linked hub".into());
         bail!("{msg}");
     }
-    let default_engine = crate::control::store::effective_engine(None, crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr).to_string();
+    let default_engine = crate::control::store::effective_engine(None).to_string();
     let mut e = super::get(&core, &key)?.unwrap_or_else(|| {
         let mut p = Pr::new(repo, n);
         p.created_at = Some(now());
