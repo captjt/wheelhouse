@@ -100,10 +100,11 @@ pub fn up() -> Result<()> {
         }
         println!("stopped the hub that was running by hand");
     }
-    // A LaunchAgent's PATH is short: add rex, Homebrew, cargo, Tailscale.
+    // A LaunchAgent's PATH is short: add rex, Homebrew, ~/.local/bin, cargo, Tailscale.
     let rex_dir = crate::runtime::rex::rex_bin().parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let local_bin = home().join(".local/bin").display().to_string();
     let cargo = home().join(".cargo/bin").display().to_string();
-    let path = [rex_dir.as_str(), "/opt/homebrew/bin", "/usr/local/bin", &cargo, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");
+    let path = [rex_dir.as_str(), "/opt/homebrew/bin", "/usr/local/bin", &local_bin, &cargo, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");
     let mut env = format!("    <key>PATH</key><string>{}</string>\n", xml(&path));
     // SHELL too: agents get your interactive shell's PATH, from the shell you use.
     // And what makes a second hub one: its label, config and what it leaves alone.
