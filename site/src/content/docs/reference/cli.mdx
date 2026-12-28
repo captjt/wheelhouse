@@ -333,9 +333,10 @@ following (a fork) again. See [How it stays correct](/fleet/correct/#for-trouble
 | Command | What it does |
 | --- | --- |
 | `wh up` | Run the hub in the background, at login (a LaunchAgent) |
-| `wh down` | Stop it |
+| `wh up --worker`, `wh down --worker` | Run or stop the thin worker daemon (`wh worker serve`) at login (`dev.wheelhouse.worker`) |
+| `wh down` | Stop the background hub (or thin worker) |
 | `wh status` | Whether the hub runs, and what it sees in Rex |
-| `wh logs [-n LINES]` | The background hub's log. The last 60 lines by default |
+| `wh logs [-n LINES] [--worker]` | The background hub's or thin worker's log. The last 60 lines by default |
 | `wh doctor` | What's set up, what isn't, and what to do about each |
 | `wh web` | The app's address on your tailnet |
 | `wh web --publish` | Serve it there, to your Tailscale user only |

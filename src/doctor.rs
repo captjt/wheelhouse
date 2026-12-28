@@ -60,8 +60,10 @@ pub fn run() -> Result<()> {
     }
     if crate::paths::home().join(format!("Library/LaunchAgents/{}.plist", crate::service::label())).exists() {
         r.ok("login", "starts at login (a LaunchAgent)");
+    } else if crate::paths::home().join(format!("Library/LaunchAgents/{}.plist", crate::service::WORKER_LABEL)).exists() {
+        r.ok("login", "thin worker starts at login (dev.wheelhouse.worker)");
     } else {
-        r.note("login", "runs only while its terminal does", "wh up keeps it running, and starts it at login");
+        r.note("login", "runs only while its terminal does", "wh up (or wh up --worker) keeps it running at login");
     }
     let state_dir = crate::paths::state_dir();
     {

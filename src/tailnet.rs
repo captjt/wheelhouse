@@ -54,7 +54,16 @@ pub struct Output {
 pub fn call(bin: &std::path::Path, args: &[&str], timeout: Duration) -> Result<Output> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let spawn = || Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let spawn = || {
+        let mut cmd = Command::new(bin);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).env_remove("XPC_SERVICE_NAME");
+        // Tailscale.app treats a launch without TERM (such as from launchd) as
+        // a GUI launch and fails when the menu bar app is already running.
+        if std::env::var_os("TERM").is_none_or(|v| v.is_empty()) {
+            cmd.env("TERM", "dumb");
+        }
+        cmd.spawn()
+    };
     // "Text file busy": the file was being written a moment ago (an update
     // of Tailscale, or a test's stand-in): a moment later it runs.
     let mut child = spawn();
@@ -156,6 +165,7 @@ where
     B: Fn() -> Option<PathBuf> + Clone + Send + 'static,
 {
     let mut told_hang = false;
+    let mut told_bad = false;
     loop {
         let bin = bin.clone();
         let read = tokio::task::spawn_blocking(move || bin().map(|b| call(&b, &["status", "--json"], timeout)));
@@ -167,7 +177,16 @@ where
         let status = match tokio::time::timeout(timeout + Duration::from_secs(5), read).await {
             Ok(Ok(Some(Ok(out)))) => {
                 told_hang = false;
-                Some(out.ok.then(|| serde_json::from_slice::<Value>(&out.stdout).ok()).flatten())
+                let parsed = out.ok.then(|| serde_json::from_slice::<Value>(&out.stdout).ok()).flatten();
+                if parsed.is_some() {
+                    told_bad = false;
+                } else if !told_bad {
+                    let detail = String::from_utf8_lossy(if out.stderr.is_empty() { &out.stdout } else { &out.stderr });
+                    let line = detail.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("non-JSON output");
+                    say!("tailnet: tailscale status didn't return JSON ({line}); reading it again in {} s", unknown.as_secs());
+                    told_bad = true;
+                }
+                Some(parsed)
             }
             Ok(Ok(Some(Err(e)))) => {
                 if !told_hang {
@@ -405,5 +424,20 @@ mod tests {
         watching.abort();
         assert!(std::fs::read_to_string(d.0.join("hung")).unwrap().lines().count() >= 2, "it hung twice");
         assert_eq!(owner.as_deref(), Some("you@example.com"), "kept through the hangs");
+    }
+
+    #[tokio::test]
+    async fn call_sets_term_and_clears_xpc_under_launchd() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let _env = crate::settings::EnvGuard::set(&[("TERM", None), ("XPC_SERVICE_NAME", Some(std::path::Path::new("dev.wheelhouse.hub")))]);
+        let d = scratch("launchd-env");
+        std::fs::create_dir_all(&d.0).unwrap();
+        let p = d.0.join("tailscale");
+        std::fs::write(&p, "#!/bin/sh\nprintf '{\"term\":\"%s\",\"xpc\":\"%s\"}\\n' \"${TERM:-}\" \"${XPC_SERVICE_NAME:-}\"\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let v = json_from(&p, &["status", "--json"], Duration::from_secs(5)).expect("valid JSON");
+        assert_eq!(v["term"], "dumb", "TERM must be set when parent has none");
+        assert_eq!(v["xpc"], "", "XPC_SERVICE_NAME must be cleared");
     }
 }
