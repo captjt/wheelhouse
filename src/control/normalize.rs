@@ -22,6 +22,15 @@ use crate::execution::spec::{
     WorkspaceSpec,
 };
 
+/// `owner/name`, as GitHub names a repo.
+pub fn repo_ok(r: &str) -> bool {
+    let words_ok = |s: &str, max: usize| !s.is_empty() && s.len() <= max;
+    r.len() <= 200
+        && r.split_once('/').is_some_and(|(o, n)| {
+            [o, n].iter().all(|p| words_ok(p, 100) && *p != "." && *p != ".." && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        })
+}
+
 /// The submitting endpoint: its worker (none for a phone) and its home
 /// folder. Never read from the request.
 #[derive(Clone, Debug)]
@@ -185,7 +194,7 @@ pub fn spec_under(raw: RawRunSpec, ctx: &Ctx, rules: Rules) -> Result<RunSpec, A
 #[allow(clippy::result_large_err)]
 fn docket_id(d: &str) -> Result<String, ApiError> {
     let id = d.trim().to_ascii_uppercase();
-    if crate::fleet::DocketId::parse(&id).is_some_and(|x| x.n >= 1) { Ok(id) } else { Err(invalid(format!("{:?} isn't a docket.", d.trim()))) }
+    if crate::identity::DocketId::parse(&id).is_some_and(|x| x.n >= 1) { Ok(id) } else { Err(invalid(format!("{:?} isn't a docket.", d.trim()))) }
 }
 
 /// The app names `start::program` takes, as `AgentApp`.

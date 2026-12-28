@@ -219,9 +219,9 @@ impl SimLink {
 
     /// Wall time for signing requests: real system wall ms + configured skew
     /// offset (matches `worker_api::authenticate`, which checks `x-wh-time`
-    /// against `fleet::link::now_ms()`).
+    /// against `time::unix_ms()`).
     fn sign_time_ms(&self) -> i64 {
-        crate::fleet::link::now_ms() + self.offset_ms.load(Ordering::SeqCst)
+        crate::time::unix_ms() + self.offset_ms.load(Ordering::SeqCst)
     }
 
     pub async fn post_signed(&self, path: &str, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>)> {
@@ -1209,7 +1209,7 @@ impl SimWorld {
     fn open_control(db_path: &std::path::Path, keys_dir: &std::path::Path, clock: Arc<FakeClock>) -> Shared {
         let store = Store::open(db_path).unwrap();
         let keys = Keyring::open(keys_dir).unwrap();
-        let mut core = Core::new_as(store, keys, "sim-owner", crate::fleet::Identity::default()).unwrap();
+        let mut core = Core::new_as(store, keys, "sim-owner", crate::identity::Identity::default()).unwrap();
         core.workers = Links::with_clock(clock.clone());
         core.clock = clock;
         Shared::new(core)

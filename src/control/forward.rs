@@ -53,14 +53,6 @@ pub fn studio(shared: &Shared) -> Option<Studio> {
     Some(Studio { name: pin.name(), url, control: pin.control, worker: pin.worker })
 }
 
-/// Set (or, with None, clear) `execution.control` (`wh worker enroll` and
-/// `wh worker leave`).
-pub fn set_control(shared: &Shared, url: Option<&str>) -> anyhow::Result<()> {
-    let v = url.and_then(crate::settings::registry::control_url).map_or(Value::Null, Value::String);
-    crate::settings::apply_change(shared, &json!({ "execution": { "control": v } })).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(())
-}
-
 /// Whether a start for `target` is the Studio's: anything but a
 /// docket this hub writes, or one of its own names it doesn't have. A
 /// basic host's start, a shared docket's and a Herdr one's stay here.

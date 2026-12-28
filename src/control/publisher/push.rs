@@ -32,9 +32,9 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use super::ProviderError;
+use crate::control::normalize::repo_ok;
 use crate::control::store as cs;
 use crate::execution::ids::{Digest, EffectId, GitOid};
-use crate::fleet::controllers::repo_ok;
 use crate::review::rounds;
 
 /// Deadline for every git subprocess the publisher runs (60 s).
@@ -1286,8 +1286,8 @@ mod r5_tests {
 
         // Dynamic node name in auth-expired alerts (no hardcoded "studio").
         let store = crate::store::Store::in_memory().unwrap();
-        let fs = crate::fleet::Settings { node: Some("hqlinux".into()), prefix: Some("H".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
-        let id = crate::fleet::resolve(&fs, &store.fleet_recorded().unwrap()).unwrap();
+        let fs = crate::identity::Settings { node: Some("hqlinux".into()), prefix: Some("H".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+        let id = crate::identity::resolve(&fs, &store.fleet_recorded().unwrap()).unwrap();
         let core = crate::hub::Core::new_as(store, crate::record::Keyring::open(&dir.0.join("keys")).unwrap(), "you", id).unwrap();
         let shared = crate::hub::Shared::new(core);
         let host = super::super::control_plane_host_name(&shared);

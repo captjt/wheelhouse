@@ -7,15 +7,92 @@
 //! - On a hub with `execution.control` set, `wh review on` and `wh build resume`
 //!   are refused; its in-flight work keeps going.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::fleet::controllers::{self, Ctl};
+use crate::fleet::controllers;
 use crate::hub::{Core, Shared};
 use crate::settings::registry;
+
+/// The outward-acting controller loops (Review and Build intake).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Ctl {
+    Review,
+    Build,
+}
+
+impl Ctl {
+    pub const ALL: [Ctl; 2] = [Ctl::Review, Ctl::Build];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Ctl::Review => "review",
+            Ctl::Build => "build",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Ctl> {
+        Ctl::ALL.into_iter().find(|c| c.key() == s)
+    }
+
+    /// As people say it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Ctl::Review => "Review",
+            Ctl::Build => "Build intake",
+        }
+    }
+
+    pub fn off_cmd(self) -> &'static str {
+        match self {
+            Ctl::Review => "wh review off",
+            Ctl::Build => "wh build pause",
+        }
+    }
+
+    pub fn on_cmd(self) -> &'static str {
+        match self {
+            Ctl::Review => "wh review on",
+            Ctl::Build => "wh build resume",
+        }
+    }
+}
+
+/// What Build's intake takes in under `cfg`: the repos whose issues with
+/// its GitHub label start a Build, and the Linear teams. Neither: it has no
+/// intake (its repos alone, as Review's, take nothing in).
+pub fn build_intake(cfg: &crate::build::config::Config) -> (BTreeSet<String>, BTreeSet<String>) {
+    let repos = if cfg.github_label.is_some() { cfg.repos.keys().cloned().collect() } else { BTreeSet::new() };
+    let teams = cfg.linear.iter().flat_map(|l| l.teams.keys().cloned()).collect();
+    (repos, teams)
+}
+
+/// Whether Build has an intake to run here, by the config last read.
+pub fn build_configured(core: &Core) -> bool {
+    core.build.config.as_ref().is_some_and(|(c, ..)| {
+        let (r, t) = build_intake(c);
+        !r.is_empty() || !t.is_empty()
+    })
+}
+
+/// Whether `c`'s switch is on in this hub's settings.
+pub fn switch(core: &Core, c: Ctl) -> bool {
+    match c {
+        Ctl::Review => crate::review::enabled(core),
+        Ctl::Build => !crate::build::paused(core) && build_configured(core),
+    }
+}
+
+/// Set (or, with None, clear) `execution.control` (`wh worker enroll` and
+/// `wh worker leave`).
+pub fn set_control(shared: &Shared, url: Option<&str>) -> anyhow::Result<()> {
+    let v = url.and_then(registry::control_url).map_or(Value::Null, Value::String);
+    crate::settings::apply_change(shared, &json!({ "execution": { "control": v } })).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
 
 /// The `execution.control` URL configured in settings, if any.
 pub fn control_url() -> Option<String> {
@@ -259,7 +336,7 @@ pub fn refuse_restored_settings(core: &Core, id: &str, current: Option<&Value>, 
         return Ok(());
     };
     let turns_on_in_doc = restored.pointer("/review/enabled").and_then(Value::as_bool) == Some(true) || restored.pointer("/build/paused").and_then(Value::as_bool) == Some(false);
-    let on_in_meta = controllers::on(core, Ctl::Review) || (controllers::build_configured(core) && controllers::on(core, Ctl::Build));
+    let on_in_meta = controllers::on(core, Ctl::Review) || (build_configured(core) && controllers::on(core, Ctl::Build));
     if turns_on_in_doc || on_in_meta {
         anyhow::bail!("{msg}");
     }

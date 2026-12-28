@@ -151,7 +151,7 @@ pub struct PenRef {
 /// entry that names no well-formed node passes nothing). The one reading
 /// of a `pen` entry: the fold, the store and admission all use it.
 pub fn pen_to(e: &Entry) -> Option<&str> {
-    (e.kind == PEN).then(|| e.data["to"].as_str()).flatten().filter(|n| crate::fleet::node_ok(n))
+    (e.kind == PEN).then(|| e.data["to"].as_str()).flatten().filter(|n| crate::identity::node_ok(n))
 }
 
 /// The kind of entry that passes a docket's pen.
@@ -268,7 +268,7 @@ impl DocketAgent {
 /// `S-3`), where what follows `@` is a node (`hub@local`, `hub@studio`),
 /// never a member: the fold reads the id's shape, not this hub's settings.
 pub fn member_of(e: &Entry) -> Option<String> {
-    if crate::fleet::is_fleet(&e.docket) {
+    if crate::identity::is_fleet(&e.docket) {
         return None;
     }
     // On a shared docket, anything a person wrote is theirs too: never

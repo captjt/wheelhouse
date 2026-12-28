@@ -297,7 +297,7 @@ impl Worker {
     async fn send_rotation(&self, p: &Pending, pin: &Pin) -> Result<std::result::Result<Enrolled, Refused>> {
         let body = serde_json::to_vec(&p.enroll)?;
         let path = "/worker/v1/enroll";
-        let now = crate::fleet::link::now_ms();
+        let now = crate::time::unix_ms();
         let signed = crate::control::worker_api::sign_request(&self.signer.key(), pin.control, pin.worker, pin.enrollment, "POST", path, &body, now);
         let request_sig = signed.iter().find(|(k, _)| *k == "x-wh-sig").map(|(_, v)| v.clone()).unwrap_or_default();
         let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).connect_timeout(Duration::from_secs(10)).build()?;

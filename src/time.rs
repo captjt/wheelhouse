@@ -8,6 +8,11 @@ pub fn now_ms() -> String {
     at_ms(OffsetDateTime::now_utc())
 }
 
+/// Now, as Unix time in milliseconds.
+pub fn unix_ms() -> i64 {
+    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
 /// `secs` seconds ago, as `now_ms` writes it (so they compare as text).
 pub fn ms_ago(secs: i64) -> String {
     at_ms(OffsetDateTime::now_utc() - time::Duration::seconds(secs))

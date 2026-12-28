@@ -22,13 +22,10 @@ use anyhow::{Result, anyhow, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use sha2::Digest;
-use std::collections::HashMap;
 
 use super::roster::Roster;
+pub use crate::control::wire::{Refusal, Seen, WINDOW_MS, skew_words};
 use crate::record::{Key, hex, keys};
-
-/// How far a request's time may be from the receiver's.
-pub const WINDOW_MS: i64 = 5 * 60 * 1000;
 
 /// The wire's version: a hub refuses to follow a peer on another.
 pub const PROTOCOL: u32 = 1;
@@ -54,71 +51,10 @@ pub struct Req<'a> {
     pub sig: Option<&'a str>,
 }
 
-/// Why a request was refused.
-#[derive(Debug)]
-pub enum Refusal {
-    /// Its time is this far from the receiver's (theirs less mine): the
-    /// caller shows it ("studio's clock is 7 min ahead").
-    Skew(i64),
-    Other(anyhow::Error),
-}
-
-impl std::fmt::Display for Refusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Refusal::Skew(ms) => write!(f, "the request's clock is {} off this hub's: more than 5 minutes", skew_words(*ms)),
-            Refusal::Other(e) => write!(f, "{e:#}"),
-        }
-    }
-}
-
-impl From<anyhow::Error> for Refusal {
-    fn from(e: anyhow::Error) -> Self {
-        Refusal::Other(e)
-    }
-}
-
-/// A clock difference in words: `7 min ahead`, `42 s behind`.
-pub fn skew_words(ms: i64) -> String {
-    let way = if ms >= 0 { "ahead" } else { "behind" };
-    let s = ms.unsigned_abs() / 1000;
-    if s >= 120 { format!("{} min {way}", (s + 30) / 60) } else { format!("{s} s {way}") }
-}
-
-/// Requests accepted lately, so each is accepted once. Only a request
-/// that checked is remembered: nobody off the roster can fill it up.
-#[derive(Default)]
-pub struct Seen {
-    seen: HashMap<String, i64>,
-    pruned_at: i64,
-}
-
 /// A request that checked: who sent it, and what it's remembered by.
 pub struct Checked {
     pub node: String,
     pub what: String,
-}
-
-impl Seen {
-    /// Check a request to `me` against `roster` at `now_ms`: the node that
-    /// sent it. It's remembered, so the same request is refused after.
-    #[cfg(test)]
-    pub fn check(&mut self, roster: &Roster, me: &str, req: &Req, now_ms: i64) -> std::result::Result<String, Refusal> {
-        let c = verify(roster, me, req, now_ms)?;
-        self.remember(&c.what, now_ms)?;
-        Ok(c.node)
-    }
-
-    /// Remember a request that checked; a second time, it's refused.
-    pub fn remember(&mut self, what: &str, now_ms: i64) -> Result<()> {
-        if now_ms - self.pruned_at > WINDOW_MS || self.seen.len() >= 100_000 {
-            self.seen.retain(|_, at| now_ms - *at <= 2 * WINDOW_MS);
-            self.pruned_at = now_ms;
-        }
-        ensure!(self.seen.len() < 100_000, "too many requests");
-        ensure!(self.seen.insert(what.to_string(), now_ms).is_none(), "a request sent twice");
-        Ok(())
-    }
 }
 
 /// Check a request to `me` against `roster` at `now_ms`, without
@@ -175,14 +111,20 @@ mod tests {
         Req { method: "GET", path, body, key: Some(&h[0].1), time: Some(&h[1].1), sig: Some(&h[2].1) }
     }
 
+    fn check_seen(seen: &mut Seen, roster: &Roster, me: &str, req: &Req, now_ms: i64) -> std::result::Result<String, Refusal> {
+        let c = verify(roster, me, req, now_ms)?;
+        seen.remember(&c.what, now_ms)?;
+        Ok(c.node)
+    }
+
     #[test]
     fn a_peers_request_checks_once() {
         let (log, _, s_hub) = fleet();
         let now = 1_800_000_000_000;
         let h = sign(&s_hub, &log.roster.id, "mbp", "GET", "/fleet/v1/changes?after=3", b"", now);
         let mut seen = Seen::default();
-        assert_eq!(seen.check(&log.roster, "mbp", &req(&h, "/fleet/v1/changes?after=3", b""), now + 1000).unwrap(), "studio");
-        let again = seen.check(&log.roster, "mbp", &req(&h, "/fleet/v1/changes?after=3", b""), now + 2000).unwrap_err().to_string();
+        assert_eq!(check_seen(&mut seen, &log.roster, "mbp", &req(&h, "/fleet/v1/changes?after=3", b""), now + 1000).unwrap(), "studio");
+        let again = check_seen(&mut seen, &log.roster, "mbp", &req(&h, "/fleet/v1/changes?after=3", b""), now + 2000).unwrap_err().to_string();
         assert!(again.contains("sent twice"), "{again}");
     }
 
@@ -192,7 +134,7 @@ mod tests {
         let now = 1_800_000_000_000;
         let fid = log.roster.id.clone();
         let check = |roster: &Roster, h: &[(&'static str, String); 3], me: &str, path: &str, body: &[u8], at: i64| {
-            Seen::default().check(roster, me, &req(h, path, body), at).map_err(|e| e.to_string())
+            check_seen(&mut Seen::default(), roster, me, &req(h, path, body), at).map_err(|e| e.to_string())
         };
         let h = sign(&s_hub, &fid, "mbp", "GET", "/p", b"", now);
         // Another path, body, destination, fleet; the wrong time; its own key.
@@ -205,7 +147,7 @@ mod tests {
         assert!(check(&log.roster, &to_studio, "mbp", "/p", b"", now).unwrap_err().contains("doesn't match"));
         let mine = sign(&m_hub, &fid, "mbp", "GET", "/p", b"", now);
         assert!(check(&log.roster, &mine, "mbp", "/p", b"", now).unwrap_err().contains("own key"));
-        match Seen::default().check(&log.roster, "mbp", &req(&h, "/p", b""), now - 7 * 60_000) {
+        match check_seen(&mut Seen::default(), &log.roster, "mbp", &req(&h, "/p", b""), now - 7 * 60_000) {
             Err(Refusal::Skew(ms)) => assert_eq!(skew_words(ms), "7 min ahead"),
             other => panic!("{:?}", other.map_err(|e| e.to_string())),
         }
@@ -222,7 +164,7 @@ mod tests {
         let stranger = Key::generate("hub");
         assert!(check(&log.roster, &sign(&stranger, &fid, "mbp", "GET", "/p", b"", now), "mbp", "/p", b"", now).unwrap_err().contains("isn't a live hub key"));
         let unsigned = Req { method: "GET", path: "/p", body: b"", key: None, time: None, sig: None };
-        assert!(Seen::default().check(&log.roster, "mbp", &unsigned, now).unwrap_err().to_string().contains("unsigned"));
+        assert!(check_seen(&mut Seen::default(), &log.roster, "mbp", &unsigned, now).unwrap_err().to_string().contains("unsigned"));
         // Revoked: refused from then on.
         log.push("revoke", json!({ "keyid": s_hub.keyid(), "reason": "rotated" })).unwrap();
         assert!(check(&log.roster, &h, "mbp", "/p", b"", now).unwrap_err().contains("isn't a live hub key"));

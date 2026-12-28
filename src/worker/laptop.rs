@@ -291,7 +291,7 @@ async fn an_enrolled_workers_rex_isnt_followed_as_a_basic_host() {
                 Ok(())
             })
             .unwrap();
-        core.link.foreign_changed.notify_one();
+        core.rex_hosts_changed.notify_one();
     }
     h.until("mini is let go: its worker drives it", || !h.shared.lock().mirror.host_links.contains_key("mini")).await;
     let (status, v) = h.post_start(serde_json::json!({ "app": "claude", "host": "rex:mini", "cwd": "/srv/app", "prompt": "One driver" }), None).await;
@@ -300,7 +300,7 @@ async fn an_enrolled_workers_rex_isnt_followed_as_a_basic_host() {
     {
         let mut core = h.shared.lock();
         core.store.write(|tx| tx.conn().execute("UPDATE exec_workers SET state = 'revoked' WHERE worker_id = ?1", [worker]).map(|_| ()).map_err(Into::into)).unwrap();
-        core.link.foreign_changed.notify_one();
+        core.rex_hosts_changed.notify_one();
     }
     h.until("mini is followed again", || followed(&h)).await;
 }

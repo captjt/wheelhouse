@@ -118,7 +118,7 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
     // here (`S-12`), before a Linear key of the same shape.
     let own = {
         let core = shared.lock();
-        core.fleet.owns(spec) || (crate::fleet::is_fleet(spec) && core.writable(spec) && core.store.state_arc(spec).ok().flatten().is_some())
+        core.fleet.owns(spec) || (crate::identity::is_fleet(spec) && core.writable(spec) && core.store.state_arc(spec).ok().flatten().is_some())
     };
     if let Some(d) = own.then(|| spec.to_string()) {
         let mut core = shared.lock();

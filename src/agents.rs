@@ -1903,7 +1903,7 @@ pub fn leave(core: &mut Core, block: &str, reason: Option<&str>) -> Result<Value
 /// the last of those. Never a dropped docket, and not one where another live
 /// pane is in that same session (resumed twice at once): that pane keeps it.
 fn resumed_docket(core: &Core, block: &str, session: &str) -> Result<Option<crate::record::fold::DocketState>> {
-    let n = |id: &str| if core.fleet.owns(id) { crate::fleet::number(id) } else { 0 };
+    let n = |id: &str| if core.fleet.owns(id) { crate::identity::number(id) } else { 0 };
     // States come newest first.
     let states: Vec<_> = core.store.states()?.into_iter().filter(|st| st.status != "dropped").collect();
     let ours = |st: &crate::record::fold::DocketState| st.agents.iter().filter(|a| a.session.as_deref() == Some(session)).cloned().collect::<Vec<_>>();
@@ -2262,7 +2262,7 @@ pub fn note_prompt(core: &mut Core, docket: &str, prompt: &str, session: Option<
 /// The store failing doesn't fail the prompt: it's logged, and the prompt
 /// is yours as it would be with no other Mac.
 fn from_another_mac(core: &Core, block: &str, prompt: &str, session: Option<&str>) -> (Option<Value>, Vec<i64>) {
-    let lately = match crate::fleet::store::typed_lately(core.store.conn(), block, crate::fleet::link::now_ms()) {
+    let lately = match crate::fleet::store::typed_lately(core.store.conn(), block, crate::time::unix_ms()) {
         Ok(v) => v,
         Err(e) => {
             say!("{block}: messages from another Mac couldn't be read: {e:#}");
@@ -2627,7 +2627,7 @@ mod tests {
         };
         let typed = |core: &mut Core, text: &str, note: Option<&str>| {
             let via = json!({ "from": "fleet", "node": "mbp", "sent_by": { "type": "person" }, "steer": false });
-            let n = crate::fleet::store::typed_put(core.store.conn(), "b1", text, &via, crate::fleet::link::now_ms()).unwrap().unwrap();
+            let n = crate::fleet::store::typed_put(core.store.conn(), "b1", text, &via, crate::time::unix_ms()).unwrap().unwrap();
             if let Some(id) = note {
                 crate::fleet::store::typed_noted(core.store.conn(), n, id).unwrap();
             }

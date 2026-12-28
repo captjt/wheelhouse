@@ -416,9 +416,9 @@ pub(crate) fn check_for_patch(s: &Value, patch: &Value) -> Result<()> {
 /// It takes effect when the hub starts again.
 fn check_fleet(shared: &Shared, after: &Value) -> Result<(), SettingsError> {
     let bad = |e: anyhow::Error| SettingsError::Bad { error: format!("{e:#}"), key: Some("fleet".into()) };
-    let s = crate::fleet::Settings::from_json(after).map_err(bad)?;
+    let s = crate::identity::Settings::from_json(after).map_err(bad)?;
     let recorded = shared.lock().fleet_recorded().map_err(SettingsError::Internal)?;
-    crate::fleet::check_change(&s, &recorded).map_err(bad)
+    crate::identity::check_change(&s, &recorded).map_err(bad)
 }
 
 /// Check that any repo checkout path set in `patch` is an existing git checkout.
@@ -496,7 +496,7 @@ pub struct MetaChange {
 }
 
 /// What turning controllers on takes from the other Mac, by controller.
-pub type Handover = std::sync::Arc<Vec<(crate::fleet::controllers::Ctl, crate::fleet::controllers::Taking)>>;
+pub type Handover = std::sync::Arc<Vec<(crate::control::role::Ctl, crate::fleet::controllers::Taking)>>;
 
 impl MetaChange {
     pub fn is_empty(&self) -> bool {
@@ -574,21 +574,21 @@ pub fn patch_switches(patch: &Value) -> MetaChange {
 
 /// Whether `change` carries the other Mac's word on `c`: asked, and its
 /// hand-over read, for that controller itself.
-fn asked_for(change: &MetaChange, c: crate::fleet::controllers::Ctl) -> bool {
+fn asked_for(change: &MetaChange, c: crate::control::role::Ctl) -> bool {
     change.handover.as_ref().is_some_and(|h| h.iter().any(|(hc, _)| *hc == c))
 }
 
 /// The controllers `change` turns on that aren't on now: Review off, Build
 /// paused, or either yielded to the other Mac.
-pub fn turns_on(core: &crate::hub::Core, change: &MetaChange) -> Vec<crate::fleet::controllers::Ctl> {
-    use crate::fleet::controllers::Ctl;
+pub fn turns_on(core: &crate::hub::Core, change: &MetaChange) -> Vec<crate::control::role::Ctl> {
+    use crate::control::role::Ctl;
     let mut out = Vec::new();
     if change.review_enabled == Some(true) && !crate::fleet::controllers::on(core, Ctl::Review) {
         out.push(Ctl::Review);
     }
     // Resuming Build turns a controller on only where it has an intake: a
     // Mac with none runs its own Builds and takes nothing in.
-    if change.build_paused == Some(false) && crate::fleet::controllers::build_configured(core) && !crate::fleet::controllers::on(core, Ctl::Build) {
+    if change.build_paused == Some(false) && crate::control::role::build_configured(core) && !crate::fleet::controllers::on(core, Ctl::Build) {
         out.push(Ctl::Build);
     }
     out
@@ -615,10 +615,10 @@ fn write_meta_locked(core: &mut crate::hub::Core, change: &MetaChange) -> Result
     // A switch written (on or off): what it yielded or held for before is
     // past; its next step decides.
     if change.review_enabled.is_some() {
-        crate::fleet::controllers::switched(core, crate::fleet::controllers::Ctl::Review).map_err(SettingsError::Internal)?;
+        crate::fleet::controllers::switched(core, crate::control::role::Ctl::Review).map_err(SettingsError::Internal)?;
     }
     if change.build_paused.is_some() {
-        crate::fleet::controllers::switched(core, crate::fleet::controllers::Ctl::Build).map_err(SettingsError::Internal)?;
+        crate::fleet::controllers::switched(core, crate::control::role::Ctl::Build).map_err(SettingsError::Internal)?;
     }
     if let Some(p) = change.build_paused {
         core.store.meta_set("build.paused", if p { "1" } else { "0" }).map_err(SettingsError::Internal)?;
@@ -1502,7 +1502,7 @@ pub fn read_lua(file: &str) -> Result<Value, SettingsError> {
 pub fn schema(shared: &Shared) -> Value {
     let mut broken: Vec<Value> = Vec::new();
     // Once the store keeps a node id, the fleet's settings are for life:
-    // shown, not offered for editing (`fleet::resolve` refuses a change).
+    // shown, not offered for editing (`identity::resolve` refuses a change).
     let fleet_written = {
         let core = shared.lock();
         core.store.fleet_node().ok().flatten().map(|n| format!("This hub has signed as node {n} (prefix {}): a node id and prefix are for life", core.fleet.prefix()))
@@ -2796,7 +2796,7 @@ mod tests {
         apply_change(&shared, &json!({ "build": { "fix_loops": 5 } })).unwrap();
         apply_change(&shared, &json!({ "fleet": { "node": "mbp", "prefix": "D" } })).unwrap();
         // The hub started again under it, and kept it.
-        shared.lock().store.record_fleet(&crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+        shared.lock().store.record_fleet(&crate::identity::Identity::new("mbp", "D").unwrap()).unwrap();
         let hist = history::list(Some("settings.json")).unwrap();
         let before = hist.iter().find(|h| history::read(&h.id).unwrap().contains("fix_loops")).expect("a version with no node id");
         let cur_hash = sha256_bytes(&std::fs::read(path()).unwrap());

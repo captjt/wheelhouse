@@ -1783,7 +1783,7 @@ pub async fn follow_hosts(shared: Shared) {
                 remember(b, None);
             }
         }
-        let changed = shared.lock().link.foreign_changed.clone();
+        let changed = shared.lock().rex_hosts_changed.clone();
         tokio::select! {
             _ = sleep(wait) => {}
             _ = changed.notified() => {}
@@ -2826,12 +2826,12 @@ mod tests {
         assert!(connected(), "host must be followed first");
 
         // Point WH_REX at a missing path (simulating a Rex reinstall) and
-        // trigger more than HOST_MISSES listings via foreign_changed.
+        // trigger more than HOST_MISSES listings via rex_hosts_changed.
         let missing = world.dir.join("no-such-rex");
         unsafe { std::env::set_var("WH_REX", &missing) };
         let err = Rex::default().hosts().await;
         for _ in 0..4 {
-            shared.lock().link.foreign_changed.notify_one();
+            shared.lock().rex_hosts_changed.notify_one();
             sleep(Duration::from_millis(120)).await;
         }
         let still_followed = shared.lock().mirror.host_links.contains_key(host);

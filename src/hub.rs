@@ -23,10 +23,10 @@ pub struct Core {
     pub events: broadcast::Sender<Value>,
     pub owner: String,
     /// Who this hub is in the fleet: its node id and docket prefix
-    /// (`fleet::resolve`, at start). Fixed while it runs.
-    pub fleet: crate::fleet::Identity,
+    /// (`identity::resolve`, at start). Fixed while it runs.
+    pub fleet: crate::identity::Identity,
     /// The prefix settings saved since it started name, when it isn't the
-    /// one it runs under (`fleet::held`): until it starts again under it,
+    /// one it runs under (`identity::held`): until it starts again under it,
     /// this hub opens no docket.
     pub fleet_held: Option<String>,
     /// The Mac's Tailscale user: the only one the tailnet listener answers.
@@ -100,6 +100,9 @@ pub struct Core {
     verified: std::collections::HashMap<String, (String, verify::Report)>,
     /// The workspace this hub is a member of, if any (docs/teams.md).
     pub team: Option<crate::team::member::Team>,
+    /// Woken when the set of Rex hosts this hub should follow or ignore
+    /// changes (worker enrollment, worker revocation, or peer server updates).
+    pub rex_hosts_changed: Arc<tokio::sync::Notify>,
     /// This hub's fleet: its roster, peers, pairing (docs/fleet.md).
     pub link: crate::fleet::link::Link,
     /// Where images are written out for agents to open (`crate::images`).
@@ -245,16 +248,19 @@ pub enum Who {
 impl Core {
     #[cfg(test)]
     pub fn new(store: Store, keys: Keyring, owner: &str) -> Result<Self> {
-        Self::new_as(store, keys, owner, crate::fleet::Identity::default())
+        Self::new_as(store, keys, owner, crate::identity::Identity::default())
     }
 
-    /// A hub under a fleet identity `fleet::resolve` gave it from its
+    /// A hub under a fleet identity `identity::resolve` gave it from its
     /// settings and this store. A node id is kept in the store the first
     /// time, so a later start under another one is refused.
-    pub fn new_as(store: Store, keys: Keyring, owner: &str, fleet: crate::fleet::Identity) -> Result<Self> {
+    pub fn new_as(store: Store, keys: Keyring, owner: &str, fleet: crate::identity::Identity) -> Result<Self> {
         let (events, _) = broadcast::channel(256);
         // One clock for every Fleet v2 timer: the links read it too.
         let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::SystemClock);
+        let rex_hosts_changed = Arc::new(tokio::sync::Notify::new());
+        let mut link = crate::fleet::link::Link::default();
+        link.foreign_changed = rex_hosts_changed.clone();
         let mut core = Core {
             store,
             keys,
@@ -291,7 +297,8 @@ impl Core {
             mac_apps: Default::default(),
             verified: Default::default(),
             team: None,
-            link: Default::default(),
+            link,
+            rex_hosts_changed,
             images_dir: crate::paths::state_dir().join("images"),
             #[cfg(test)]
             test_dir: None,
@@ -337,7 +344,7 @@ impl Core {
         let saved = if cfg!(test) && std::env::var_os("WH_SETTINGS").is_none() {
             None
         } else {
-            crate::settings::load_checked().ok().and_then(|v| crate::fleet::Settings::from_json(&v).ok())
+            crate::settings::load_checked().ok().and_then(|v| crate::identity::Settings::from_json(&v).ok())
         };
         core.link.serve = saved.as_ref().map(|s| s.serve.clone()).unwrap_or_default();
         core.link.repos = crate::fleet::link::load_repos(&core.store);
@@ -347,8 +354,8 @@ impl Core {
     }
 
     /// What this hub's store says about whose it is, with its Teams
-    /// roster's handles (`fleet::resolve`).
-    pub fn fleet_recorded(&self) -> Result<crate::fleet::Recorded> {
+    /// roster's handles (`identity::resolve`).
+    pub fn fleet_recorded(&self) -> Result<crate::identity::Recorded> {
         let handles = self.team.iter().flat_map(|t| t.roster.members.keys().cloned()).collect::<Vec<_>>();
         Ok(self.store.fleet_recorded()?.with_handles(handles))
     }
@@ -366,14 +373,14 @@ impl Core {
         let fresh: std::collections::HashSet<String> = self.store.states()?.into_iter().filter(|s| s.fold == VERSION).map(|s| s.id.clone()).collect();
         // The fleet log is folded as a roster (`link::load`), never a docket;
         // a state one made before is dropped.
-        self.store.drop_state(crate::fleet::roster::LOG)?;
-        let stale: Vec<String> = self.store.docket_ids()?.into_iter().filter(|id| !fresh.contains(id) && id != crate::fleet::roster::LOG).collect();
+        self.store.drop_state(crate::record::fleet_log::LOG)?;
+        let stale: Vec<String> = self.store.docket_ids()?.into_iter().filter(|id| !fresh.contains(id) && id != crate::record::fleet_log::LOG).collect();
         self.refold_these(&stale)
     }
 
     /// Fold every docket again: its entries' strand changed name.
     fn refold_all(&mut self) -> Result<()> {
-        let all: Vec<String> = self.store.docket_ids()?.into_iter().filter(|id| id != crate::fleet::roster::LOG).collect();
+        let all: Vec<String> = self.store.docket_ids()?.into_iter().filter(|id| id != crate::record::fleet_log::LOG).collect();
         self.refold_these(&all)
     }
 
@@ -421,7 +428,7 @@ impl Core {
     /// copy. What looks for a docket to write to (a PR's review, a Linear
     /// issue's, a call's proposals) looks only at these.
     pub fn writable(&self, docket: &str) -> bool {
-        docket != crate::fleet::roster::LOG && self.pen_away(docket).is_none()
+        docket != crate::record::fleet_log::LOG && self.pen_away(docket).is_none()
     }
 
     /// Why this hub can't write `docket` now, as `append` would refuse it,
@@ -435,7 +442,7 @@ impl Core {
         if let Some(t) = self.team.as_ref().filter(|t| t.shares(docket)) {
             return t.halted.get(docket).map(|why| format!("{docket} isn't followed: {why}"));
         }
-        if docket == crate::fleet::roster::LOG {
+        if docket == crate::record::fleet_log::LOG {
             return Some(format!("{docket} is the fleet's log, not a docket to work on"));
         }
         if let Some(holder) = self.pen_away(docket) {
@@ -697,7 +704,7 @@ impl Core {
     /// this hub number under another prefix hold it from opening a docket
     /// until it starts again; ones it can't read leave it as it was.
     fn recheck_fleet_settings(&mut self) {
-        let saved = crate::settings::load_checked().map_err(|e| format!("{e:#}")).and_then(|v| crate::fleet::Settings::from_json(&v).map_err(|e| format!("{e:#}")));
+        let saved = crate::settings::load_checked().map_err(|e| format!("{e:#}")).and_then(|v| crate::identity::Settings::from_json(&v).map_err(|e| format!("{e:#}")));
         let saved = match saved {
             Ok(s) => s,
             Err(e) => {
@@ -737,7 +744,7 @@ impl Core {
             self.link.answer = saved.answer.clone();
             let _ = self.events.send(serde_json::json!({ "type": "fleet" }));
         }
-        let held = crate::fleet::held(&self.fleet, &saved);
+        let held = crate::identity::held(&self.fleet, &saved);
         if held != self.fleet_held {
             match &held {
                 Some(p) => say!("fleet: settings now say dockets {p}-; this hub opens none until it starts again"),
@@ -797,10 +804,10 @@ impl Core {
             // log names, and every entry against the rules, again.
             Some(t) if t.owns_id(docket) => crate::team::member::verify(t, docket, &entries),
             // The fleet log checks against its own rules, from entry 1.
-            _ if docket == crate::fleet::roster::LOG => {
+            _ if docket == crate::record::fleet_log::LOG => {
                 let root = self.link.roster.as_ref().map(|r| r.root.clone()).unwrap_or_default();
                 let mut r = verify::verify(docket, &entries, |k| k == root);
-                if let Err(e) = crate::fleet::roster::Roster::fold(&entries) {
+                if let Err(e) = crate::record::fleet_log::Roster::fold(&entries) {
                     r.problems.push(format!("{e:#}"));
                 }
                 r
@@ -810,7 +817,7 @@ impl Core {
             // signed by a key of the node holding the pen at its place, from
             // its home on (fleet phase 6). Another Mac's has its files
             // fetched behind it: they aren't checked here.
-            _ if crate::fleet::is_fleet(docket) && self.link.roster.as_ref().is_some_and(|r| r.home_of(docket).is_some()) => {
+            _ if crate::identity::is_fleet(docket) && self.link.roster.as_ref().is_some_and(|r| r.home_of(docket).is_some()) => {
                 let r = self.link.roster.as_ref().expect("checked");
                 let home = r.home_of(docket).map(|n| n.node.clone()).unwrap_or_default();
                 let me = self.fleet.node().map(str::to_string);
@@ -913,7 +920,7 @@ fn via_of(who: &Who) -> &'static str {
 }
 
 /// The actor an entry is signed as, and the name of the key that signs it.
-fn actor_of(fleet: &crate::fleet::Identity, owner: &str, who: &Who) -> (Actor, String) {
+fn actor_of(fleet: &crate::identity::Identity, owner: &str, who: &Who) -> (Actor, String) {
     match who {
         Who::Hub => (Actor::new("hub", &fleet.hub_actor()), "hub".into()),
         Who::Owner => (Actor::new("person", owner), "owner".into()),
@@ -930,7 +937,7 @@ fn actor_of(fleet: &crate::fleet::Identity, owner: &str, who: &Who) -> (Actor, S
 /// The Mac writing `docket` now, when it isn't this one, given where its
 /// pen was last passed (`pen`): that Mac, or else its home. None: this hub
 /// writes it.
-fn pen_away(fleet: &crate::fleet::Identity, link: &crate::fleet::link::Link, pen: Option<String>, docket: &str) -> Option<String> {
+fn pen_away(fleet: &crate::identity::Identity, link: &crate::fleet::link::Link, pen: Option<String>, docket: &str) -> Option<String> {
     let me = fleet.node();
     match pen {
         // Passed: whoever has it, this hub or not. A hub with no node
@@ -942,13 +949,13 @@ fn pen_away(fleet: &crate::fleet::Identity, link: &crate::fleet::link::Link, pen
 
 /// This hub's own docket (its prefix's), or a fleet docket whose pen was
 /// passed to it on the record (`held`).
-fn owns_or_holds(fleet: &crate::fleet::Identity, docket: &str, held: impl FnOnce() -> bool) -> bool {
-    fleet.owns(docket) || (crate::fleet::is_fleet(docket) && held())
+fn owns_or_holds(fleet: &crate::identity::Identity, docket: &str, held: impl FnOnce() -> bool) -> bool {
+    fleet.owns(docket) || (crate::identity::is_fleet(docket) && held())
 }
 
 /// Whether `data` is this hub, `docket`'s home, taking its pen back from
 /// `holder`, a node the fleet log revoked (`fleet::pen::reclaim`).
-fn reclaims(fleet: &crate::fleet::Identity, link: &crate::fleet::link::Link, docket: &str, holder: &str, data: &Value) -> bool {
+fn reclaims(fleet: &crate::identity::Identity, link: &crate::fleet::link::Link, docket: &str, holder: &str, data: &Value) -> bool {
     let me = fleet.node();
     let revoked = link.roster.as_ref().and_then(|r| r.nodes.get(holder)).is_some_and(|n| n.revoked_at.is_some());
     data["request"]["how"] == "reclaim" && data["request"]["revoked"].as_str() == Some(holder) && data["to"].as_str() == me && fleet.owns(docket) && revoked
@@ -958,14 +965,14 @@ fn reclaims(fleet: &crate::fleet::Identity, link: &crate::fleet::link::Link, doc
 /// another live node of the fleet's, for a person's request. Who asked is
 /// said in `request`; the hub signs it. `away`: the docket's holder now,
 /// when it isn't this hub.
-fn pen_ok(fleet: &crate::fleet::Identity, link: &crate::fleet::link::Link, away: Option<String>, docket: &str, who: &Who, data: &Value) -> Result<()> {
+fn pen_ok(fleet: &crate::identity::Identity, link: &crate::fleet::link::Link, away: Option<String>, docket: &str, who: &Who, data: &Value) -> Result<()> {
     anyhow::ensure!(matches!(who, Who::Hub), "a pen is passed by the hub, for a person");
     if data["request"]["how"] == "reclaim" {
         let holder = away.unwrap_or_default();
         anyhow::ensure!(reclaims(fleet, link, docket, &holder, data), "{docket}'s pen is taken back only by its home, from a node the fleet log revoked");
         return Ok(());
     }
-    anyhow::ensure!(crate::fleet::is_fleet(docket), "{docket} has no pen: it's no fleet docket");
+    anyhow::ensure!(crate::identity::is_fleet(docket), "{docket} has no pen: it's no fleet docket");
     let r = link.roster.as_ref().ok_or_else(|| anyhow::anyhow!("this hub isn't in a fleet: {docket} has no pen to pass"))?;
     let e = crate::record::Entry { data: data.clone(), ..crate::record::Entry::new(docket, crate::record::fold::PEN, "", crate::record::entry::Actor::new("hub", "hub")) };
     let to = crate::record::fold::pen_to(&e).ok_or_else(|| anyhow::anyhow!("a pen names the node it goes to"))?;
@@ -1010,7 +1017,7 @@ impl std::fmt::Display for Unwritable {
         match self {
             Unwritable::PenAway { docket, holder } => f.write_str(&away(docket, holder)),
             Unwritable::Shared { docket } => write!(f, "{docket} is shared through a Teams workspace: its entries go through the workspace"),
-            Unwritable::FleetLog => write!(f, "{} is the fleet's log, not a docket to work on", crate::fleet::roster::LOG),
+            Unwritable::FleetLog => write!(f, "{} is the fleet's log, not a docket to work on", crate::record::fleet_log::LOG),
             Unwritable::NotOurs { docket } => write!(f, "{docket} isn't one of this hub's dockets"),
         }
     }
@@ -1038,7 +1045,7 @@ pub struct Staged {
 #[allow(dead_code)] // Until Fleet v2's control plane (src/control/) signs with it.
 pub struct Signer<'a> {
     keys: &'a mut Keyring,
-    fleet: &'a crate::fleet::Identity,
+    fleet: &'a crate::identity::Identity,
     fleet_held: &'a Option<String>,
     owner: &'a str,
     team: Option<&'a crate::team::member::Team>,
@@ -1121,7 +1128,7 @@ impl Signer<'_> {
         if self.team.is_some_and(|t| t.shares(&docket)) {
             return Err(Unwritable::Shared { docket });
         }
-        if docket == crate::fleet::roster::LOG {
+        if docket == crate::record::fleet_log::LOG {
             return Err(Unwritable::FleetLog);
         }
         let st = tx.state(&docket).ok().flatten();
@@ -1157,7 +1164,7 @@ impl Signer<'_> {
     }
 
     /// Who this hub is in the fleet.
-    pub fn fleet(&self) -> &crate::fleet::Identity {
+    pub fn fleet(&self) -> &crate::identity::Identity {
         self.fleet
     }
 

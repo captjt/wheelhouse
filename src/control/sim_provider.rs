@@ -493,8 +493,7 @@ impl SimProvider {
     }
 
     pub fn mint_credential_with_key(&self, sandbox: &str, boot: BootId, receipt_key: &str, ttl_s: i64) -> String {
-        let now_s =
-            crate::time::parse(&self.clock.wall()).map(|t| (t.unix_timestamp_nanos() / 1_000_000_000) as i64).unwrap_or_else(|| crate::fleet::link::now_ms().div_euclid(1000));
+        let now_s = crate::time::parse(&self.clock.wall()).map(|t| (t.unix_timestamp_nanos() / 1_000_000_000) as i64).unwrap_or_else(|| crate::time::unix_ms().div_euclid(1000));
         let worker = enroll::sandbox_worker(self.provider_id, sandbox);
         let rk = enroll::receipt_key_fingerprint(receipt_key);
         enroll::sandbox_credential(
@@ -597,7 +596,7 @@ impl SimProvider {
     }
 
     async fn post_provider_signed(&self, path: &str, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>)> {
-        let now = crate::fleet::link::now_ms() + self.sign_offset_ms;
+        let now = crate::time::unix_ms() + self.sign_offset_ms;
         let hdrs: Vec<(String, String)> =
             sign_provider_request(&self.key, self.control, self.provider_id, self.enrollment, "POST", path, &body, now).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         post_raw(self.shared.clone(), path, hdrs, body).await
@@ -1329,7 +1328,7 @@ mod tests {
         let pid = world.providers[pidx].provider_id;
         let pkey = world.providers[pidx].key.clone();
         let control = world.control;
-        let now = crate::fleet::link::now_ms();
+        let now = crate::time::unix_ms();
         let body = serde_json::to_vec(&ExchangeRequest {
             header: world.providers[pidx].header.clone().unwrap(),
             ack_commands: 0,

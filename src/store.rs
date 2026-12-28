@@ -242,7 +242,7 @@ fn docket_n(id: &str) -> i64 {
     id.rsplit_once('-').and_then(|(_, n)| n.parse().ok()).unwrap_or(0)
 }
 
-/// The meta key a store keeps its node id under (`fleet::Recorded`).
+/// The meta key a store keeps its node id under (`identity::Recorded`).
 const FLEET_NODE: &str = "fleet_node";
 const FLEET_PREFIX: &str = "fleet_prefix";
 
@@ -494,7 +494,7 @@ fn stored_row(r: &rusqlite::Row) -> rusqlite::Result<Stored> {
 
 /// The strand label of a store's own entries: its node id, or `local` on a
 /// hub that has none (`Store::own`).
-pub const LOCAL_STRAND: &str = crate::fleet::LOCAL;
+pub const LOCAL_STRAND: &str = crate::identity::LOCAL;
 
 /// A store from before strands, its entries keyed (docket, seq): made again
 /// keyed (docket, node, seq), each entry on this store's own strand (its
@@ -657,6 +657,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(ENTRIES_PEN).context("two entries stand at one place on a docket: wh verify names it")?;
     // A store made with strands has its journal's id from the start.
     conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('journal_id', ?1)", [crate::record::hex::encode(&crate::record::keys::random32()[..16])])?;
+    conn.execute_batch(crate::control::wire::SEEN_SCHEMA)?;
     conn.execute_batch(crate::fleet::store::SCHEMA)?;
     crate::fleet::store::upgrade(conn)?;
     // Fleet v2's control plane: its own tables, in
@@ -814,7 +815,7 @@ impl Tx<'_> {
     }
 
     /// `Store::next_docket`, in this transaction.
-    pub fn next_docket(&mut self, fleet: &crate::fleet::Identity) -> Result<(String, i64)> {
+    pub fn next_docket(&mut self, fleet: &crate::identity::Identity) -> Result<(String, i64)> {
         let tx = &self.tx;
         let count: String = tx.query_row("SELECT v FROM meta WHERE k = 'docket_n'", [], |r| r.get(0)).optional()?.unwrap_or_else(|| "0".into());
         let mut n: i64 = count.parse().map_err(|_| anyhow::anyhow!("the store's docket count ({count:?}) isn't a number"))?;
@@ -1280,9 +1281,9 @@ impl Store {
 
     /// The next docket number, under this hub's prefix (`D-n`, `S-n`).
     /// One count per store: a store's prefix is for life
-    /// (`fleet::resolve`). A number already used, by a count that fell
+    /// (`identity::resolve`). A number already used, by a count that fell
     /// behind (a store copied back, a hand edit), is skipped, never reused.
-    pub fn next_docket(&mut self, fleet: &crate::fleet::Identity) -> Result<(String, i64)> {
+    pub fn next_docket(&mut self, fleet: &crate::identity::Identity) -> Result<(String, i64)> {
         self.write(|tx| tx.next_docket(fleet))
     }
 
@@ -1296,23 +1297,23 @@ impl Store {
     /// (those it opened: a peer's dockets it holds a copy of aren't its,
     /// nor one it wrote while the peer passed it the pen). Only a docket's
     /// home writes its #1.
-    pub fn fleet_recorded(&self) -> Result<crate::fleet::Recorded> {
+    pub fn fleet_recorded(&self) -> Result<crate::identity::Recorded> {
         let own = own_strand(&self.conn)?;
         let mut st = self.conn.prepare("SELECT DISTINCT docket FROM entries WHERE seq = 1 AND node IN (?1, ?2)")?;
         let ids: Vec<String> = st.query_map(params![own, LOCAL_STRAND], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         let peers: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM fleet_peers)", [], |r| r.get(0))?;
-        Ok(crate::fleet::Recorded { peers, ..crate::fleet::Recorded::of(self.meta_get(FLEET_NODE)?, self.meta_get(FLEET_PREFIX)?, ids) })
+        Ok(crate::identity::Recorded { peers, ..crate::identity::Recorded::of(self.meta_get(FLEET_NODE)?, self.meta_get(FLEET_PREFIX)?, ids) })
     }
 
     /// Keep the node id and prefix this store is run under, the first time:
-    /// they're checked at every start after (`fleet::resolve`). A hub with
+    /// they're checked at every start after (`identity::resolve`). A hub with
     /// no node id keeps nothing, as before the fleet.
     ///
     /// The first time, the entries it wrote as `local` go on its node's
     /// strand: they were always this node's. True when that moved any, as
     /// a docket's agents are keyed by their strand's node (the caller folds
     /// them again).
-    pub fn record_fleet(&mut self, fleet: &crate::fleet::Identity) -> Result<bool> {
+    pub fn record_fleet(&mut self, fleet: &crate::identity::Identity) -> Result<bool> {
         let Some(node) = fleet.node() else { return Ok(false) };
         let tx = self.conn.transaction()?;
         for (k, v) in [(FLEET_NODE, node), (FLEET_PREFIX, fleet.prefix())] {
@@ -2016,8 +2017,8 @@ mod tests {
     fn a_store_with_the_older_memory_table_takes_its_node_id() {
         let mut store = Store::in_memory().unwrap();
         store.conn_for_tests().execute_batch("ALTER TABLE memory DROP COLUMN node; ALTER TABLE memory_entry DROP COLUMN node;").unwrap();
-        let s = crate::fleet::Settings { node: Some("mbp".into()), prefix: Some("D".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
-        let id = crate::fleet::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
+        let s = crate::identity::Settings { node: Some("mbp".into()), prefix: Some("D".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+        let id = crate::identity::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
         store.record_fleet(&id).unwrap();
         assert_eq!(store.own(), "mbp");
     }
@@ -2767,12 +2768,12 @@ mod tests {
         store_before_strands(&path, None, &recs.iter().flatten().map(|(x, _)| x).collect::<Vec<_>>());
         let mut s = Store::open(&path).unwrap();
         assert_eq!((s.own(), table(&s, "SELECT DISTINCT node FROM entries")), ("local", vec!["local".to_string()]));
-        let mbp = crate::fleet::Identity::new("mbp", "D").unwrap();
+        let mbp = crate::identity::Identity::new("mbp", "D").unwrap();
         assert!(s.record_fleet(&mbp).unwrap(), "its entries moved");
         assert_eq!((s.own(), table(&s, "SELECT DISTINCT node FROM entries")), ("mbp", vec!["mbp".to_string()]));
         assert!(!s.record_fleet(&mbp).unwrap(), "once");
         // A hub with no node id keeps `local`.
-        assert!(!Store::in_memory().unwrap().record_fleet(&crate::fleet::Identity::default()).unwrap());
+        assert!(!Store::in_memory().unwrap().record_fleet(&crate::identity::Identity::default()).unwrap());
     }
 
     /// After a rollback, a build from before strands appends as it always
@@ -2848,7 +2849,7 @@ mod tests {
 
     fn mbp() -> Store {
         let mut s = Store::in_memory().unwrap();
-        s.record_fleet(&crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+        s.record_fleet(&crate::identity::Identity::new("mbp", "D").unwrap()).unwrap();
         s
     }
 
@@ -2865,7 +2866,7 @@ mod tests {
         let d = penned("S-1", &[("studio", "open", None), ("studio", "pen", Some("mbp")), ("mbp", "note", None)]);
         {
             let mut s = Store::open(&path).unwrap();
-            s.record_fleet(&crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+            s.record_fleet(&crate::identity::Identity::new("mbp", "D").unwrap()).unwrap();
             let b = s.insert_ordered_batch(Some("studio"), &d[..2], opened, fold_in).unwrap();
             assert!(b.stopped.is_none());
             // As the bridge build left it.
@@ -2955,8 +2956,8 @@ mod tests {
         for seed in 1..=1000u64 {
             let mut rnd = Rnd(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
             let mut stores = [Store::in_memory().unwrap(), Store::in_memory().unwrap()];
-            stores[0].record_fleet(&crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
-            stores[1].record_fleet(&crate::fleet::Identity::new("studio", "S").unwrap()).unwrap();
+            stores[0].record_fleet(&crate::identity::Identity::new("mbp", "D").unwrap()).unwrap();
+            stores[1].record_fleet(&crate::identity::Identity::new("studio", "S").unwrap()).unwrap();
             // Each docket: its id, home, the true chain, who holds its pen, how long it gets.
             let count = 1 + rnd.n(3);
             let mut dockets: Vec<(String, usize, Vec<Stored>, usize, usize)> = (0..count)

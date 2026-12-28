@@ -223,7 +223,7 @@ pub fn tell(core: &mut Core, docket: &str, subject: &str, body: &str, seq: i64, 
 
 /// The docket an `@D-12` address names, if it's one: `@12` is this hub's
 /// own number 12 (`D-12`, or `S-12` on a hub with prefix S).
-pub(crate) fn docket_addr(to: &str, fleet: &crate::fleet::Identity) -> Option<String> {
+pub(crate) fn docket_addr(to: &str, fleet: &crate::identity::Identity) -> Option<String> {
     let d = to.trim().strip_prefix('@')?.trim().to_ascii_uppercase();
     Some(if !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()) { format!("{}-{d}", fleet.prefix()) } else { d })
 }
@@ -1012,7 +1012,7 @@ pub fn view(core: &Core, m: &Message) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use crate::fleet::Identity;
+    use crate::identity::Identity;
 
     #[test]
     fn a_docket_address_is_the_hubs_own_number() {

@@ -951,7 +951,7 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                     generation: req.generation,
                     prompt: req.prompt.clone(),
                     choice: req.choice,
-                    issued_at_ms: crate::fleet::link::now_ms().max(0) as u64,
+                    issued_at_ms: crate::time::unix_ms().max(0) as u64,
                     ttl_ms: ANSWER_TTL_MS,
                 };
                 let at = crate::time::now_ms();

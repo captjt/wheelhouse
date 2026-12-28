@@ -306,8 +306,8 @@ async fn an_exchange_admits_events_and_waits_for_commands() {
 /// A file-backed hub at `dir`, as `wh serve` opens one: mbp's.
 fn reopen(dir: &std::path::Path) -> crate::hub::Core {
     let store = crate::store::Store::open(&dir.join("wheelhouse.db")).unwrap();
-    let s = crate::fleet::Settings { node: Some("mbp".into()), prefix: Some("D".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
-    let id = crate::fleet::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
+    let s = crate::identity::Settings { node: Some("mbp".into()), prefix: Some("D".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+    let id = crate::identity::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
     crate::hub::Core::new_as(store, crate::record::Keyring::open(&dir.join("keys")).unwrap(), "you", id).unwrap()
 }
 

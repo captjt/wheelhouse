@@ -794,7 +794,7 @@ fn use_of_name(name: &str) -> &'static str {
 /// repo again when the log moves (`head`).
 #[derive(Clone, Default)]
 pub struct Signers {
-    roster: std::sync::Arc<crate::fleet::roster::Roster>,
+    roster: std::sync::Arc<crate::record::fleet_log::Roster>,
     /// key id → use, this hub's own keys.
     own: HashMap<String, String>,
     /// This store's own strand.
@@ -804,7 +804,7 @@ pub struct Signers {
 }
 
 /// The roster, by the fleet log's head: folded again only when the log moves.
-type RosterAt = (String, std::sync::Arc<crate::fleet::roster::Roster>);
+type RosterAt = (String, std::sync::Arc<crate::record::fleet_log::Roster>);
 static ROSTER: Mutex<Option<RosterAt>> = Mutex::new(None);
 
 impl Signers {
@@ -814,7 +814,7 @@ impl Signers {
     pub fn load(store: &crate::store::Store) -> Signers {
         let conn = store.conn();
         let head: Option<String> =
-            conn.query_row("SELECT chain FROM entries WHERE docket = ?1 ORDER BY seq DESC LIMIT 1", [crate::fleet::roster::LOG], |r| r.get(0)).optional().unwrap_or_else(|e| {
+            conn.query_row("SELECT chain FROM entries WHERE docket = ?1 ORDER BY seq DESC LIMIT 1", [crate::record::fleet_log::LOG], |r| r.get(0)).optional().unwrap_or_else(|e| {
                 say!("memory: the fleet log didn't read, so only this Mac's own keys are known: {e:#}");
                 None
             });
@@ -826,7 +826,7 @@ impl Signers {
                 match cached {
                     Some(r) => r,
                     None => {
-                        match store.entries(crate::fleet::roster::LOG).and_then(|es| crate::fleet::roster::Roster::fold(&es)) {
+                        match store.entries(crate::record::fleet_log::LOG).and_then(|es| crate::record::fleet_log::Roster::fold(&es)) {
                             Ok(r) => {
                                 let r = std::sync::Arc::new(r);
                                 if let Ok(mut g) = ROSTER.lock() {
@@ -878,10 +878,10 @@ impl Signers {
     /// A roster of `(key, node, use)`, and this hub's own `(key, use)`.
     #[cfg(test)]
     pub fn of(roster: &[(&str, &str, &str)], own: &[(&str, &str)], me: &str) -> Signers {
-        let mut r = crate::fleet::roster::Roster::default();
+        let mut r = crate::record::fleet_log::Roster::default();
         for (k, n, u) in roster {
-            r.nodes.entry(n.to_string()).or_insert_with(|| crate::fleet::roster::Node { node: n.to_string(), ..Default::default() });
-            r.keys.insert(k.to_string(), crate::fleet::roster::KeyInfo { node: n.to_string(), use_: u.to_string(), ..Default::default() });
+            r.nodes.entry(n.to_string()).or_insert_with(|| crate::record::fleet_log::Node { node: n.to_string(), ..Default::default() });
+            r.keys.insert(k.to_string(), crate::record::fleet_log::KeyInfo { node: n.to_string(), use_: u.to_string(), ..Default::default() });
         }
         let head = sha256_hex(format!("{roster:?}").as_bytes());
         Signers { roster: std::sync::Arc::new(r), own: own.iter().map(|(k, u)| (k.to_string(), u.to_string())).collect(), me: me.to_string(), head }
@@ -3054,11 +3054,11 @@ mod across {
         agent: Key,
         signers: Signers,
         seq: i64,
-        log: crate::fleet::roster::tests::Log,
+        log: crate::record::fleet_log::tests::Log,
     }
 
     fn two() -> Two {
-        use crate::fleet::roster::tests::{Log, key_data};
+        use crate::record::fleet_log::tests::{Log, key_data};
         let mut core = test_core();
         let (owner, agent) = (Key::generate("owner"), Key::generate("agent-codex@local"));
         // The fleet log names studio and its keys, as a follower holds it.
@@ -3137,7 +3137,7 @@ mod across {
         let at = |t: &Two| (row(t, &id).signer, row(t, &id).tier);
         assert_eq!(at(&t), ("unknown".to_string(), "quarantined".to_string()));
         // Named on the log: decided again, with no other memory written.
-        let d = crate::fleet::roster::tests::key_data(&t.log.roster.id, "studio", "agent", &late);
+        let d = crate::record::fleet_log::tests::key_data(&t.log.roster.id, "studio", "agent", &late);
         t.log_moves("key", d);
         assert_eq!(at(&t), ("agent".to_string(), "agent".to_string()));
         // Revoked before it signed this: it counts for nothing again.

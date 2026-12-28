@@ -494,7 +494,7 @@ fn skew(ws: &[WorkerRow], f: &Facts, out: &mut Vec<Check>) {
             Check::new(
                 "clock_skew",
                 Level::Warn,
-                format!("{label}'s clock is {} this one's: its requests are refused", crate::fleet::wire::skew_words(*off)),
+                format!("{label}'s clock is {} this one's: its requests are refused", crate::control::wire::skew_words(*off)),
                 Some(format!("fix its clock (System Settings › General › Date & Time, or sntp -sS time.apple.com on {label})")),
             )
             .about(format!("worker:{}", w.hex())),

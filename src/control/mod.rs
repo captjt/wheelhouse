@@ -88,4 +88,5 @@ pub mod sim;
 pub mod sim_provider;
 pub mod store;
 pub mod views;
+pub mod wire;
 pub mod worker_api;

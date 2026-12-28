@@ -282,7 +282,7 @@ pub fn verify_sandbox(bearer: &str, c: &SandboxCheck<'_>) -> Result<SandboxClaim
     anyhow::ensure!(rk_ok(&claim.rk), "the credential's receipt key fingerprint isn't valid");
     anyhow::ensure!(!c.gone, "the sandbox is gone");
     let now_s = c.now_ms.div_euclid(1000);
-    let allowance = crate::fleet::wire::WINDOW_MS / 1000;
+    let allowance = crate::control::wire::WINDOW_MS / 1000;
     anyhow::ensure!(claim.exp.saturating_add(allowance) >= now_s, "the credential expired");
     anyhow::ensure!(claim.exp <= now_s.saturating_add(SANDBOX_MAX_S), "the credential lasts longer than 10 minutes");
     Ok(claim)
@@ -818,7 +818,7 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
         Err(e) => return Err(NotEnrolled::Bad(unavailable("enrolling a worker", &e))),
     };
     // The host follower looks again: an enrolled worker's Rex isn't its.
-    core.link.foreign_changed.notify_one();
+    core.rex_hosts_changed.notify_one();
     let links = core.workers.clone();
     if done.rotated {
         core.runs.outbox.notify_waiters();
@@ -1198,7 +1198,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 // The host follower looks again: a revoked worker's Rex is a
                 // basic host once its attempts have ended.
                 if cmd.action == WorkerAction::Revoke {
-                    core.link.foreign_changed.notify_one();
+                    core.rex_hosts_changed.notify_one();
                     let cleared = core.live.clear_worker(worker);
                     if !cleared.is_empty() {
                         core.live_changed_for(&cleared);

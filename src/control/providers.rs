@@ -978,7 +978,7 @@ mod tests {
 
     fn r2_signed_provider(pkey: &Key, control: ControlId, provider: ProviderId, enrollment: u32, path: &str, body: &[u8]) -> Vec<(String, String)> {
         static NEXT_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-        let now = crate::fleet::link::now_ms();
+        let now = crate::time::unix_ms();
         let t = NEXT_MS.fetch_max(now, std::sync::atomic::Ordering::SeqCst).max(now) + 1;
         NEXT_MS.store(t, std::sync::atomic::Ordering::SeqCst);
         crate::control::worker_api::sign_provider_request(pkey, control, provider, enrollment, "POST", path, body, t).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
@@ -1275,7 +1275,7 @@ mod tests {
         use base64::Engine;
         let (shared, control) = r2_test_hub();
         let (provider, pkey) = r2_enroll_provider(&shared, "yard", 77);
-        let now_ms = crate::fleet::link::now_ms();
+        let now_ms = crate::time::unix_ms();
         let now_s = now_ms / 1000;
         let check = enroll::SandboxCheck { control, provider, provider_key: &pkey.keyid(), gone: false, now_ms };
 

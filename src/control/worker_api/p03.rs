@@ -29,7 +29,7 @@ struct Sim {
 
 impl Sim {
     async fn post(&self, path: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
-        let now = crate::fleet::link::now_ms() + self.offset_ms;
+        let now = crate::time::unix_ms() + self.offset_ms;
         let mut rb = self.client.post(format!("{}{path}", self.base)).header("content-type", "application/json").body(body.clone());
         for (k, v) in sign_request(&self.key, self.control, self.worker, self.enrollment, "POST", path, &body, now) {
             rb = rb.header(k, v);

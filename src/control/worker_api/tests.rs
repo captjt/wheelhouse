@@ -48,7 +48,7 @@ impl Caller {
     }
 
     pub(crate) fn request(&self, method: &str, path: &str, body: &[u8]) -> axum::http::Request<Body> {
-        let now = crate::fleet::link::now_ms() + self.skew_ms;
+        let now = crate::time::unix_ms() + self.skew_ms;
         let mut r = axum::http::Request::builder().method(method).uri(path).header("host", "127.0.0.1:7500").header("content-type", "application/json");
         for (k, v) in sign_request(&self.key, self.control, self.worker, self.enrollment, method, path, body, now) {
             r = r.header(k, v);

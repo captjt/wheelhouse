@@ -301,7 +301,7 @@ async fn put_check_output(w: &Worker, control: ControlId, lineage: &str, generat
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
         }
-        let now = crate::fleet::link::now_ms();
+        let now = crate::time::unix_ms();
         let headers = crate::control::worker_api::sign_request(&w.signer.key(), pin.control, pin.worker, pin.enrollment, "PUT", &path, bytes, now);
         let mut rb = client.put(&url).header("content-type", "application/octet-stream").body(bytes.to_vec());
         for (k, v) in headers {

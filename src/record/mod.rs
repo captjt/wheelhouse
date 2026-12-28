@@ -4,6 +4,7 @@
 pub mod chain;
 pub mod entry;
 pub mod envelope;
+pub mod fleet_log;
 pub mod fold;
 pub mod hex;
 pub mod keys;

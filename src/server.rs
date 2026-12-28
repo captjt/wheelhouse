@@ -618,7 +618,7 @@ fn view_with(core: &crate::hub::Core, st: &DocketState, remotes: &[crate::contro
     v["short_head"] = json!(st.short_head());
     // Which Mac writes it now (its pen's, fleet phase 6): editing is
     // there. Only in a fleet, for a fleet docket.
-    if core.link.in_fleet() && crate::fleet::is_fleet(&st.id) {
+    if core.link.in_fleet() && crate::identity::is_fleet(&st.id) {
         v["writer"] = json!(crate::fleet::pen::holder(core, &st.id));
         v["written_here"] = json!(!peer);
     }
@@ -2187,7 +2187,7 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
             if crate::hooks::installed_for(&app) && !agents::from_the_harness(text.trim()) {
                 let mut said = json!({ "steer": steer });
                 v.mark(&mut said);
-                let put = crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), &said, crate::fleet::link::now_ms()).map_err(internal)?;
+                let put = crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), &said, crate::time::unix_ms()).map_err(internal)?;
                 Some(put.ok_or_else(|| fail(StatusCode::CONFLICT, "Too many messages from another Mac are still to come in for that agent. Nothing was sent."))?)
             } else {
                 None
@@ -2585,7 +2585,7 @@ struct ProposalAct {
 /// Calls are kept on your own dockets, never one shared with a team: its
 /// record goes to the workspace.
 fn own_calls(core: &crate::hub::Core, id: &str, st: &crate::record::fold::DocketState) -> Result<(), (StatusCode, Json<Value>)> {
-    if st.shared_as.is_some() || !crate::fleet::is_fleet(id) {
+    if st.shared_as.is_some() || !crate::identity::is_fleet(id) {
         return Err(fail(StatusCode::BAD_REQUEST, format!("{id} is shared with your team: calls stay on your own dockets")));
     }
     if let Some(h) = core.pen_away(id) {
@@ -3029,7 +3029,7 @@ fn sent_to_peer(shared: &Shared, node: &str, v: &Value, from: &crate::messages::
     let core = shared.lock();
     // The docket its pane is on now: a reply reaches the pane only while it still is.
     let docket = from.block.as_deref().and_then(|b| crate::agents::docket_of(&core, b));
-    if let Err(e) = crate::fleet::store::sent_put(core.store.conn(), node, entry, &from.addr, from.block.as_deref(), docket.as_deref(), crate::fleet::link::now_ms()) {
+    if let Err(e) = crate::fleet::store::sent_put(core.store.conn(), node, entry, &from.addr, from.block.as_deref(), docket.as_deref(), crate::time::unix_ms()) {
         say!("fleet: a reply from {node} to that message won't find its way back: {e:#}");
     }
 }
@@ -3991,7 +3991,7 @@ async fn verify_all(State(shared): State<Shared>) -> ApiResult {
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
     .map_err(internal)?;
     let mut reports: Vec<_> = reports;
-    reports.sort_by_key(|r| (crate::fleet::DocketId::parse(&r.docket).map(|d| d.prefix.to_string()), crate::fleet::number(&r.docket)));
+    reports.sort_by_key(|r| (crate::identity::DocketId::parse(&r.docket).map(|d| d.prefix.to_string()), crate::identity::number(&r.docket)));
     Ok(Json(json!({ "ok": reports.iter().all(|r| r.ok), "dockets": reports })))
 }
 
@@ -6185,8 +6185,8 @@ mod tests {
         let mut core = crate::hub::test_core();
         core.tailnet_owner = Some("you@example.com".into());
         core.tailnet_host = Some("studio.tail1.ts.net".into());
-        let me = crate::fleet::Settings { node: Some("studio".into()), prefix: Some("S".into()), ..Default::default() };
-        core.fleet = crate::fleet::resolve(&me, &crate::fleet::Recorded::default()).unwrap();
+        let me = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()), ..Default::default() };
+        core.fleet = crate::identity::resolve(&me, &crate::identity::Recorded::default()).unwrap();
         // This hub pushes through mbp: mbp's app, the phone's one, is answered here.
         core.link.phone_origin = Some("mbp".into());
         let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
@@ -6849,8 +6849,8 @@ mod tests {
         // 5. /fleet/v1/pair/keys and /fleet/v1/pair/log on tailnet_router: uncompressed and valid x-wh-pair MAC.
         let mut join_core = crate::hub::test_core();
         join_core.tailnet_owner = Some("you@example.com".into());
-        let me_cfg = crate::fleet::Settings { node: Some("studio".into()), prefix: Some("S".into()), ..Default::default() };
-        join_core.fleet = crate::fleet::resolve(&me_cfg, &crate::fleet::Recorded::default()).unwrap();
+        let me_cfg = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()), ..Default::default() };
+        join_core.fleet = crate::identity::resolve(&me_cfg, &crate::identity::Recorded::default()).unwrap();
         let joined = crate::fleet::link::join(&mut join_core, "https://studio.tail1.ts.net:7500").unwrap();
         let (secret, _) = words::parse_code(joined["code"].as_str().unwrap()).unwrap();
         let (mut log, _root) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);

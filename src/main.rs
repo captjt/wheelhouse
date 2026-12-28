@@ -42,6 +42,7 @@ mod compose;
 mod hooks;
 mod hosts;
 mod hub;
+mod identity;
 mod images;
 mod linear;
 mod listing;
@@ -1292,7 +1293,7 @@ fn normalize_as(d: &str, prefix: impl FnOnce() -> String) -> String {
     };
     if let Some(n) = number(n) {
         let id = format!("{}-{n}", p.to_ascii_uppercase());
-        if fleet::DocketId::parse(&id).is_some() && (t.contains('-') || p.bytes().all(|b| b.is_ascii_alphabetic())) {
+        if identity::DocketId::parse(&id).is_some() && (t.contains('-') || p.bytes().all(|b| b.is_ascii_alphabetic())) {
             return id;
         }
     }
@@ -1308,15 +1309,15 @@ fn own_prefix() -> String {
             if client::run_token().is_some()
                 && let Ok(v) = client::agent_json("GET", "whoami", None)
                 && let Some(p) = v["docket"].as_str().and_then(|d| d.split_once('-').map(|(p, _)| p))
-                && fleet::prefix_ok(p)
+                && identity::prefix_ok(p)
             {
                 return p.to_string();
             }
             client::json("GET", "/api/fleet", None)
                 .ok()
                 .and_then(|v| v["prefix"].as_str().map(str::to_string))
-                .filter(|p| fleet::prefix_ok(p))
-                .unwrap_or_else(|| fleet::DEFAULT_PREFIX.to_string())
+                .filter(|p| identity::prefix_ok(p))
+                .unwrap_or_else(|| identity::DEFAULT_PREFIX.to_string())
         })
         .clone()
 }
@@ -1538,20 +1539,20 @@ fn serve() -> Result<()> {
         let identity = {
             let recorded = store.fleet_recorded()?;
             let s = match settings::load_checked() {
-                Ok(set) => fleet::Settings::from_json(&set)?,
+                Ok(set) => identity::Settings::from_json(&set)?,
                 // A hand edit half done: a hub from before the fleet starts as
                 // it always has. One with a node id, or a new one (whose first
                 // docket would fix its prefix for life), can't tell which.
                 Err(e) if recorded.node.is_none() && !recorded.prefixes.is_empty() => {
                     say!("settings.json doesn't read ({e}): starting with no node id, as before the fleet");
-                    fleet::Settings::default()
+                    identity::Settings::default()
                 }
                 Err(e) => match &recorded.node {
                     Some(n) => anyhow::bail!("settings.json doesn't read ({e}), and this hub runs as node {n}: fix it and start again"),
                     None => anyhow::bail!("settings.json doesn't read ({e}), and this hub has no dockets yet, so it can't tell its prefix: fix it and start again"),
                 },
             };
-            fleet::resolve(&s, &recorded).context("this hub can't start under its fleet settings")?
+            identity::resolve(&s, &recorded).context("this hub can't start under its fleet settings")?
         };
         let keys = record::Keyring::open(&paths::keys())?;
         let owner = std::env::var("USER").unwrap_or_else(|_| "you".into());

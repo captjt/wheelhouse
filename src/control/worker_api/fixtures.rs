@@ -49,8 +49,8 @@ pub(super) fn control_key() -> Key {
 /// grant, in session 5e55… on connection 3 with boot 4a6c….
 pub(super) fn studio() -> Shared {
     let store = crate::store::Store::in_memory().unwrap();
-    let s = crate::fleet::Settings { node: Some("studio".into()), prefix: Some("S".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
-    let fleet = crate::fleet::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
+    let s = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+    let fleet = crate::identity::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
     let mut keys = crate::record::Keyring::in_memory();
     keys.insert(control_key());
     let core = crate::hub::Core::new_as(store, keys, "you", fleet).unwrap();

@@ -116,7 +116,7 @@ impl Pin {
     /// `https://studio.<tailnet>.ts.net:7500`), or the host and port for
     /// an address.
     pub fn name(&self) -> String {
-        if let Some(n) = self.node.as_deref().filter(|n| crate::fleet::node_ok(n)) {
+        if let Some(n) = self.node.as_deref().filter(|n| crate::identity::node_ok(n)) {
             return n.to_string();
         }
         let rest = self.endpoint.split_once("://").map_or(self.endpoint.as_str(), |(_, r)| r);
@@ -723,7 +723,7 @@ impl RemoteLink {
     /// POST a signed body; the status, headers and body of a 2xx, or
     /// `Refused`, checked against the pin when it's signed.
     async fn post(&self, path: &str, body: Vec<u8>) -> Result<(reqwest::header::HeaderMap, axum::body::Bytes)> {
-        let now = crate::fleet::link::now_ms();
+        let now = crate::time::unix_ms();
         let signed = sign_request(&self.key, self.pin.control, self.pin.worker, self.pin.enrollment, "POST", path, &body, now);
         let request_sig = signed.iter().find(|(k, _)| *k == "x-wh-sig").map(|(_, v)| v.clone()).unwrap_or_default();
         let mut rb = self.client.post(format!("{}{path}", self.pin.endpoint)).header("content-type", "application/json").body(body);
@@ -1251,7 +1251,7 @@ impl Worker {
         let pin = self.journal(|j| Ok(Pin::all(j)?.into_iter().find(|p| p.control == control)))?.ok_or_else(|| anyhow!("control {} isn't pinned here", control.short()))?;
         let path = format!("/worker/v1/blobs/{digest}?attempt={attempt}");
         let url = format!("{}{path}", pin.endpoint.trim_end_matches('/'));
-        let now_ms = crate::fleet::link::now_ms();
+        let now_ms = crate::time::unix_ms();
         let headers = crate::control::worker_api::sign_request(&self.signer.key(), control, pin.worker, pin.enrollment, "GET", &path, b"", now_ms);
         let mut req = client()?.get(&url);
         for (k, v) in headers {
@@ -1311,7 +1311,7 @@ impl Worker {
         let base = pin.endpoint.trim_end_matches('/');
         if bytes.len() <= crate::artifacts::MAX {
             let path = format!("/worker/v1/blobs/{digest}?{query}");
-            let now_ms = crate::fleet::link::now_ms();
+            let now_ms = crate::time::unix_ms();
             let headers = crate::control::worker_api::sign_request(&self.signer.key(), pin.control, pin.worker, pin.enrollment, "PUT", &path, bytes, now_ms);
             let mut req = http.put(format!("{base}{path}")).body(bytes.to_vec());
             for (k, v) in headers {
@@ -1329,7 +1329,7 @@ impl Worker {
         let total = bytes.len().div_ceil(chunk_size) as u32;
         for (i, chunk) in bytes.chunks(chunk_size).enumerate() {
             let path = format!("/worker/v1/blobs/{digest}/chunks/{i}?total={total}&{query}");
-            let now_ms = crate::fleet::link::now_ms();
+            let now_ms = crate::time::unix_ms();
             let headers = crate::control::worker_api::sign_request(&self.signer.key(), pin.control, pin.worker, pin.enrollment, "PUT", &path, chunk, now_ms);
             let mut req = http.put(format!("{base}{path}")).body(chunk.to_vec());
             for (k, v) in headers {
@@ -1446,7 +1446,7 @@ async fn enroll_route(State(shared): State<crate::hub::Shared>, axum::Json(b): a
         Ok(p) => {
             // `execution.control` names it, beside this hub's own
             // control plane: the starts that are its go there from now on.
-            let set = crate::control::forward::set_control(&shared, Some(&p.endpoint));
+            let set = crate::control::role::set_control(&shared, Some(&p.endpoint));
             let control_error = set.as_ref().err().map(|e| format!("{e:#}"));
             if let Some(e) = &control_error {
                 say!("worker: enrolled, but execution.control wasn't set: {e}");
@@ -1483,7 +1483,7 @@ async fn leave_route(State(shared): State<crate::hub::Shared>, body: axum::body:
             if let Some(left) = &p
                 && named.is_some()
                 && named == crate::settings::registry::control_url(&left.endpoint)
-                && let Err(e) = crate::control::forward::set_control(&shared, None)
+                && let Err(e) = crate::control::role::set_control(&shared, None)
             {
                 say!("worker: left {}, but execution.control still names it: {e:#}", left.endpoint);
             }

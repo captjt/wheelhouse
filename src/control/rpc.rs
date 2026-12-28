@@ -67,7 +67,7 @@ impl RpcHub {
 
     /// Enqueue an RPC for `worker` and return its id and reply receiver.
     pub fn enqueue(&self, worker: WorkerId, req: RpcRequest, timeout: Duration) -> std::result::Result<(CommandId, oneshot::Receiver<RpcReply>), ApiError> {
-        let now_ms = crate::fleet::link::now_ms();
+        let now_ms = crate::time::unix_ms();
         let expires_ms = now_ms.saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(10_000).max(1));
         let mut st = lock(&self.0);
         Self::prune(&mut st, now_ms);
@@ -84,7 +84,7 @@ impl RpcHub {
 
     /// Whether `worker` currently has any unexpired queued RPC commands.
     pub fn has_pending(&self, worker: WorkerId) -> bool {
-        let now_ms = crate::fleet::link::now_ms();
+        let now_ms = crate::time::unix_ms();
         let mut st = lock(&self.0);
         Self::prune(&mut st, now_ms);
         st.queues.get(&worker).is_some_and(|q| !q.is_empty())
@@ -92,7 +92,7 @@ impl RpcHub {
 
     /// Drain up to `MAX_BATCH` unexpired queued RPC commands for `worker`.
     pub fn take_for(&self, worker: WorkerId) -> Vec<RpcCommand> {
-        let now_ms = crate::fleet::link::now_ms();
+        let now_ms = crate::time::unix_ms();
         let mut st = lock(&self.0);
         Self::prune(&mut st, now_ms);
         let Some(q) = st.queues.get_mut(&worker) else { return Vec::new() };
