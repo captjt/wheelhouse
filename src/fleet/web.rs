@@ -172,6 +172,7 @@ pub const CROSS: &[(&str, &str)] = &[
     ("GET", "/api/events"),
     ("GET", "/api/dockets/{id}"),
     ("GET", "/api/dockets/{id}/screen"),
+    ("GET", "/api/dockets/{id}/terminal/stream"),
     ("GET", "/api/dockets/{id}/subagents"),
     ("GET", "/api/dockets/{id}/record"),
     ("GET", "/api/dockets/{id}/record/{n}"),
@@ -180,6 +181,8 @@ pub const CROSS: &[(&str, &str)] = &[
     ("POST", "/api/dockets/{id}/note"),
     ("POST", "/api/dockets/{id}/compose"),
     ("POST", "/api/dockets/{id}/send"),
+    ("POST", "/api/dockets/{id}/keys"),
+    ("POST", "/api/dockets/{id}/terminal/input"),
     ("POST", "/api/dockets/{id}/approve"),
     ("POST", "/api/dockets/{id}/deny"),
     ("POST", "/api/dockets/{id}/pick"),
@@ -224,7 +227,7 @@ pub fn csp(core: &Core) -> String {
     others.dedup();
     let connect = if others.is_empty() { "'self'".to_string() } else { format!("'self' {}", others.join(" ")) };
     format!(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; \
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; \
          font-src 'self' data:; connect-src {connect}; frame-src 'self'; worker-src 'self'; manifest-src 'self'; \
          object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     )

@@ -1,0 +1,677 @@
+/* ============================================================================
+   Wheelhouse Ghostty Web Terminal (GhosttyCanvas.tsx + Terminal.tsx + Pane.tsx)
+   - Desktop: minimal bottom drawer (t3code / VS Code style) + clean Terminal tab.
+   - Mobile: clean full-screen Ghostty canvas + thin Rex-style key accessory bar.
+   ============================================================================ */
+
+.gt-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  background: var(--main);
+  color: var(--text);
+}
+
+/* ---- Minimal 36px Desktop Header / 44px Mobile Header ---- */
+
+.gt-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  padding: 0 8px 0 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--group);
+  user-select: none;
+}
+
+.gt-head-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.gt-title-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 5px;
+  margin-left: -4px;
+  border-radius: 5px;
+  text-align: left;
+}
+.gt-title-link:hover {
+  background: var(--hover);
+}
+.gt-title-link .row-id {
+  width: auto;
+}
+
+.gt-title {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gt-pane-tag {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gt-state {
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.gt-state.state-working,
+.gt-state.state-starting {
+  color: var(--working);
+}
+.gt-state.state-blocked {
+  color: var(--blocked);
+}
+.gt-state.state-error {
+  color: var(--error);
+}
+
+.gt-conn-pill {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--recessed);
+  border: 1px solid var(--line);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.gt-head-right {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.gt-head-right .icon-btn {
+  width: 26px;
+  height: 26px;
+}
+.gt-head-right .icon-btn.on {
+  background: var(--sel);
+  color: var(--text);
+}
+
+.gt-head-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+.gt-head-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.gt-head-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* ---- Compact Agent Switcher Pill & Popover ---- */
+
+.gt-switch-wrap {
+  position: relative;
+  flex: none;
+}
+
+.gt-switch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--link);
+}
+.gt-switch-btn:hover {
+  background: var(--hover);
+}
+
+.gt-switcher {
+  position: fixed;
+  z-index: 80;
+  width: 316px;
+  max-width: calc(100vw - 24px);
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 9px;
+  border: 1px solid var(--line-2);
+  background: var(--popover);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  animation: pop 0.09s ease-out;
+}
+
+.gt-switcher-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  text-align: left;
+  font-size: 12.5px;
+}
+.gt-switcher-row:hover,
+.gt-switcher-row.on {
+  background: var(--sel);
+}
+.gt-switcher-row .row-id {
+  width: auto;
+}
+.gt-switcher-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 500;
+}
+.gt-switcher-state {
+  flex: none;
+  font-size: 11px;
+  color: var(--muted);
+}
+.gt-switcher-state.state-working,
+.gt-switcher-state.state-starting { color: var(--working); }
+.gt-switcher-state.state-blocked { color: var(--blocked); }
+.gt-switcher-state.state-error { color: var(--error); }
+
+/* ---- Full-Bleed Ghostty WASM Canvas ---- */
+
+.gt-body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  display: flex;
+}
+
+.gt-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: #141416;
+}
+
+.gt-host {
+  position: absolute;
+  inset: 0;
+  padding: 8px 10px 6px;
+  overflow: hidden;
+  outline: none;
+  cursor: text;
+  touch-action: none;
+}
+
+/* Keep Ghostty's hidden input textarea at 16px so iOS Safari never auto-zooms on tap. */
+.gt-host textarea {
+  font-size: 16px !important;
+}
+
+.gt-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  font-size: 12.5px;
+  color: var(--muted);
+  background: color-mix(in oklch, var(--main) 88%, transparent);
+  backdrop-filter: blur(4px);
+  z-index: 4;
+}
+.gt-overlay.is-err {
+  color: var(--error);
+}
+
+.gt-jump {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  z-index: 5;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  display: inline-grid;
+  place-items: center;
+  background: var(--popover);
+  border: 1px solid var(--line-2);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+.gt-jump:hover {
+  border-color: var(--focus);
+  color: var(--accent);
+}
+
+/* ---- Contextual Blocked Action Strip (shown ONLY when agent is blocked) ---- */
+
+.gt-blocked {
+  flex: none;
+  padding: 8px 12px;
+  border-top: 1px solid color-mix(in oklch, var(--blocked) 40%, var(--line));
+  background: var(--warning-tint);
+}
+
+.gt-blocked-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gt-blocked-msg {
+  flex: 1;
+  min-width: 0;
+  font: 12px/1.4 var(--mono);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gt-blocked-cmd {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+/* ---- Optional Single-Line Compose / Dictate Bar (Mobile toggle + Remote workers) ---- */
+
+.gt-compose-wrap {
+  position: relative;
+  flex: none;
+  padding: 7px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--main);
+}
+
+.gt-compose {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px 3px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  background: var(--recessed);
+}
+.gt-compose:focus-within {
+  background: var(--control);
+  border-color: color-mix(in oklch, var(--focus) 55%, var(--line-2));
+}
+.gt-compose input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: 13px/1.4 var(--sans);
+  padding: 4px 0;
+}
+.gt-compose input::placeholder {
+  color: var(--faint);
+}
+
+.gt-steer-btn {
+  color: var(--accent);
+}
+
+.gt-slash-pop {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: calc(100% + 5px);
+  z-index: 20;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 9px;
+  background: var(--popover);
+  border: 1px solid var(--line-2);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.gt-slash-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  text-align: left;
+  width: 100%;
+}
+.gt-slash-item:hover,
+.gt-slash-item.on {
+  background: var(--sel);
+}
+.gt-slash-cmd {
+  color: var(--accent);
+  font-weight: 600;
+  min-width: 72px;
+}
+
+/* ---- Mobile Thin Key Accessory Bar (Rex iOS style) ---- */
+
+.gt-mobile-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px max(6px, calc(var(--safe-bottom, env(safe-area-inset-bottom)) - var(--kb, 0px)));
+  border-top: 1px solid var(--line);
+  background: var(--group);
+}
+
+.gt-mobile-keys {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.gt-mobile-keys::-webkit-scrollbar {
+  display: none;
+}
+
+.gt-mkey {
+  flex: none;
+  height: 30px;
+  min-width: 34px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line-2);
+  background: var(--control);
+  color: var(--text);
+  font: 500 12px var(--mono);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  -webkit-tap-highlight-color: transparent;
+}
+.gt-mkey:active:not(:disabled) {
+  background: var(--sel);
+}
+.gt-mkey:disabled {
+  opacity: 0.4;
+}
+.gt-mkey.tone-danger {
+  color: var(--error);
+}
+.gt-mkey.tone-accent {
+  color: var(--accent);
+}
+.gt-mkey-msg {
+  font-family: var(--sans);
+  padding: 0 10px;
+}
+.gt-mkey-msg.on {
+  background: var(--accent-soft);
+  border-color: color-mix(in oklch, var(--focus) 50%, var(--line-2));
+  color: var(--accent);
+}
+
+/* ---- Desktop Bottom Drawer (t3code / VS Code style) ---- */
+
+.gt-drawer {
+  position: fixed;
+  left: 236px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 44;
+  border-radius: 10px;
+  border: 1px solid var(--line-2);
+  background: var(--main);
+  box-shadow: 0 -8px 28px var(--shadow-drop), 0 0 0 1px var(--shadow-edge);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  animation: gt-rise 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.gt-drawer.is-max {
+  top: 8px;
+  height: auto !important;
+}
+
+@keyframes gt-rise {
+  from {
+    opacity: 0.5;
+    transform: translateY(14px);
+  }
+}
+
+.gt-resize {
+  position: absolute;
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 7px;
+  cursor: ns-resize;
+  z-index: 12;
+}
+.gt-resize:hover::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 14px;
+  right: 14px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+/* ---- Docket Embedded Terminal Tab ---- */
+
+.gt-docket-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.gt-agent-strip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 12px;
+  background: var(--group);
+  border-bottom: 1px solid var(--line);
+}
+
+.gt-agent-tabs {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.gt-agent-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.gt-agent-tab:hover {
+  background: var(--hover);
+  color: var(--text-2);
+}
+.gt-agent-tab.on {
+  background: var(--main);
+  color: var(--text);
+  border-color: var(--line-2);
+}
+
+.gt-docket-panes {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.gt-docket-panes.is-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.gt-docket-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.gt-docket-panes.is-split .gt-docket-pane + .gt-docket-pane {
+  border-left: 1px solid var(--line);
+}
+
+.gt-docket-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+}
+.gt-docket-empty-card {
+  max-width: 340px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+  padding: 26px 22px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--elev);
+}
+.gt-docket-empty-card h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.gt-docket-empty-card p {
+  margin: 0 0 4px;
+  font-size: 13px;
+}
+
+/* ---- Mobile Full-Screen Terminal (<= 760px) ---- */
+
+@media (max-width: 760px) {
+  .m-nav .docket-seg button {
+    padding: 0 9px;
+    font-size: 12.5px;
+  }
+
+  .gt-drawer.is-phone {
+    left: 0;
+    right: 0;
+    bottom: auto;
+    top: var(--vv-top, 0px);
+    height: var(--vv-h, 100%);
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    animation: none;
+  }
+
+  .gt-drawer.is-phone .gt-head {
+    height: auto;
+    min-height: 44px;
+    padding: calc(env(safe-area-inset-top) + 4px) 10px 4px 4px;
+  }
+
+  .gt-drawer.is-phone .gt-phone-back {
+    min-width: 36px;
+    min-height: 36px;
+    width: 36px;
+    height: 36px;
+  }
+
+  .gt-drawer.is-phone .gt-switch-btn {
+    min-height: 28px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
+    background: var(--control);
+    border: 1px solid var(--line);
+  }
+
+  .gt-drawer.is-phone .gt-mkey {
+    min-height: 36px;
+    height: 36px;
+  }
+
+  .gt-drawer.is-phone .gt-blocked .btn {
+    min-height: 34px;
+    height: 34px;
+  }
+
+  .gt-host {
+    padding: 6px 6px 4px;
+  }
+
+  .gt-compose input {
+    font-size: 16px;
+  }
+
+  .gt-blocked-row {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .gt-docket-panes.is-split {
+    grid-template-columns: 1fr;
+  }
+}

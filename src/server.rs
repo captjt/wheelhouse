@@ -17,12 +17,13 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use include_dir::{Dir, include_dir};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
 use crate::agents;
 use crate::hub::{Shared, Who};
@@ -77,7 +78,8 @@ impl tower_http::compression::Predicate for Compressible {
                 || sub.eq_ignore_ascii_case("x-ndjson")
                 || sub.eq_ignore_ascii_case("manifest+json")
                 || sub.eq_ignore_ascii_case("javascript")
-                || sub.eq_ignore_ascii_case("xml");
+                || sub.eq_ignore_ascii_case("xml")
+                || sub.eq_ignore_ascii_case("wasm");
         }
         false
     }
@@ -112,6 +114,8 @@ fn router_inner(shared: Shared, compress: bool) -> Router {
         .route("/api/dockets/{id}/standing", post(standing))
         .route("/api/dockets/{id}/check", post(run_checks))
         .route("/api/dockets/{id}/screen", get(screen))
+        .route("/api/dockets/{id}/keys", post(send_keys))
+        .route("/api/dockets/{id}/terminal/input", post(terminal_input))
         .route("/api/dockets/{id}/diff", get(docket_diff))
         .route("/api/dockets/{id}/comments", post(comment))
         .route("/api/dockets/{id}/send", post(send))
@@ -220,6 +224,7 @@ fn router_inner(shared: Shared, compress: bool) -> Router {
     // Streaming and signed peer/worker/agent routes bypass etag and compression.
     let raw_routes = Router::new()
         .route("/api/events", get(events))
+        .route("/api/dockets/{id}/terminal/stream", get(terminal_stream))
         .merge(crate::fleet::api::peer_routes())
         .merge(crate::control::worker_api::routes(shared.clone()))
         .merge(crate::control::agent_api::routes(shared.clone()));
@@ -1500,21 +1505,40 @@ fn pane_of(core: &crate::hub::Core, id: &str, want: Option<&str>) -> std::result
     core.mirror.panes.get(&b).map(|p| (p.session_id.clone(), p.block_id.clone())).ok_or_else(|| fail(StatusCode::CONFLICT, format!("{id}'s pane isn't open")))
 }
 
+#[derive(Deserialize)]
+struct ScreenQuery {
+    block: Option<String>,
+    lines: Option<usize>,
+}
+
+const DEFAULT_SCREEN_LINES: usize = 400;
+const MIN_SCREEN_LINES: usize = 40;
+const MAX_SCREEN_LINES: usize = 2000;
+
+fn clamp_screen_lines(lines: Option<usize>) -> usize {
+    lines.unwrap_or(DEFAULT_SCREEN_LINES).clamp(MIN_SCREEN_LINES, MAX_SCREEN_LINES)
+}
+
 /// The pane's screen and recent scrollback, as text, for a phone or any
 /// screen that isn't next to the pane's runtime.
-async fn screen(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<PaneQuery>) -> ApiResult {
+async fn screen(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<ScreenQuery>) -> ApiResult {
+    let lines = clamp_screen_lines(q.lines);
     if let Some(r) = crate::fleet::answer::forward(&shared, &id, "screen", json!({ "block": q.block })).await {
         return relay(r);
     }
-    screen_of(&shared, &id, q.block.as_deref()).await
+    screen_of_lines(&shared, &id, q.block.as_deref(), lines).await
 }
 
 /// A docket's pane's screen now: for this Mac's apps, or a peer's hub that
 /// may answer it. Falls back to the active Fleet v2 remote binding via RPC.
 pub(crate) async fn screen_of(shared: &Shared, id: &str, want: Option<&str>) -> ApiResult {
+    screen_of_lines(shared, id, want, DEFAULT_SCREEN_LINES).await
+}
+
+async fn screen_of_lines(shared: &Shared, id: &str, want: Option<&str>, lines: usize) -> ApiResult {
     let remote = crate::control::bindings::remote_on(&shared.lock(), id, want).map_err(|e| fail(StatusCode::CONFLICT, e))?;
     if let Some(b) = remote {
-        return crate::control::bindings::screen(shared, b.binding_id, 400).await.map(Json).map_err(api_err);
+        return crate::control::bindings::screen(shared, b.binding_id, lines).await.map(Json).map_err(api_err);
     }
     let (session, block, live) = {
         let core = shared.lock();
@@ -1525,8 +1549,335 @@ pub(crate) async fn screen_of(shared: &Shared, id: &str, want: Option<&str>) -> 
         let live = agents::live(&core, &b);
         (s, b, live)
     };
-    let text = crate::runtime::for_id(&block).capture(&session, &block, 400).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
-    Ok(Json(json!({ "text": text, "live": live, "at": crate::time::now_ms() })))
+    let text = crate::runtime::for_id(&block).capture(&session, &block, lines).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "text": text, "live": live, "at": crate::time::now_ms(), "lines": lines })))
+}
+
+#[derive(Deserialize)]
+struct KeysReq {
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    block: Option<String>,
+}
+
+const MAX_KEYS_PER_CALL: usize = 8;
+
+/// Validate and normalize terminal keys sent from the web terminal.
+/// Only explicit control, navigation, and single prompt choice keys are permitted.
+pub(crate) fn validate_terminal_keys(keys: &[String]) -> std::result::Result<Vec<String>, String> {
+    if keys.is_empty() {
+        return Err("no keys to send".into());
+    }
+    if keys.len() > MAX_KEYS_PER_CALL {
+        return Err(format!("too many keys at once (at most {MAX_KEYS_PER_CALL})"));
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    for raw in keys {
+        if raw.chars().any(char::is_control) {
+            return Err(format!("key {raw:?} isn't allowed from the web terminal"));
+        }
+        let k = raw.trim().to_ascii_lowercase();
+        let ok = matches!(
+            k.as_str(),
+            "enter"
+                | "escape"
+                | "tab"
+                | "shift+tab"
+                | "backspace"
+                | "space"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "ctrl+c"
+                | "ctrl+d"
+                | "ctrl+e"
+                | "ctrl+l"
+                | "ctrl+o"
+                | "ctrl+r"
+                | "ctrl+u"
+                | "ctrl+w"
+                | "ctrl+z"
+                | "alt+m"
+                | "0"
+                | "1"
+                | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "y"
+                | "n"
+        );
+        if !ok {
+            return Err(format!("key {raw:?} isn't allowed from the web terminal"));
+        }
+        out.push(k);
+    }
+    Ok(out)
+}
+
+/// Press interactive terminal keys (Esc, Ctrl+C, arrows, Tab, prompt digits) in
+/// a docket's local pane, serialized with typing so keystrokes never race a paste.
+async fn send_keys(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<KeysReq>) -> ApiResult {
+    if agent.is_some() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "An agent can't send keys as you; use wh msg to message another agent", "code": "forbidden" }))));
+    }
+    let valid = validate_terminal_keys(&req.keys).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let (session, block) = {
+        let core = shared.lock();
+        if let Some(home) = core.pen_away(&id) {
+            return Err(fail(StatusCode::CONFLICT, format!("That pane runs on {home}: open it from {home}'s Wheelhouse to send keys.")));
+        }
+        if crate::control::bindings::remote_on(&core, &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?.is_some() {
+            return Err(fail(StatusCode::CONFLICT, "Direct terminal keys are only available on this Mac's panes right now. Use Approve, Deny, or Send instead."));
+        }
+        let (s, b) = pane_of(&core, &id, req.block.as_deref())?;
+        if !core.mirror.connected_for(&b) {
+            return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now, so it won't send keys to the pane", crate::runtime::of(&b).title())));
+        }
+        (s, b)
+    };
+    let _typing = crate::runtime::Typing::wait(&block).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+    let refs: Vec<&str> = valid.iter().map(String::as_str).collect();
+    crate::runtime::for_id(&block).keys(&session, &block, &refs).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+    let core = shared.lock();
+    core.live_changed();
+    Ok(Json(json!({ "ok": true, "keys": valid, "at": crate::time::now_ms() })))
+}
+
+#[derive(Deserialize)]
+struct TerminalInputReq {
+    data: String,
+    #[serde(default)]
+    block: Option<String>,
+}
+
+const MAX_TERMINAL_INPUT: usize = 4096;
+
+/// Translate a single VT input chunk for CLI / stand-in Rex fallback when the
+/// live `rex-rs` API socket isn't in use.
+#[derive(Debug, PartialEq, Eq)]
+enum FallbackInput<'a> {
+    Key(&'static str),
+    Paste(&'a str),
+}
+
+fn translate_vt_input(data: &str) -> Option<FallbackInput<'_>> {
+    match data {
+        "" => None,
+        "\r" | "\n" => Some(FallbackInput::Key("enter")),
+        "\x1b" => Some(FallbackInput::Key("escape")),
+        "\t" => Some(FallbackInput::Key("tab")),
+        "\x1b[Z" => Some(FallbackInput::Key("shift+tab")),
+        "\x7f" | "\x08" => Some(FallbackInput::Key("backspace")),
+        " " => Some(FallbackInput::Key("space")),
+        "\x1b[A" | "\x1bOA" => Some(FallbackInput::Key("up")),
+        "\x1b[B" | "\x1bOB" => Some(FallbackInput::Key("down")),
+        "\x1b[C" | "\x1bOC" => Some(FallbackInput::Key("right")),
+        "\x1b[D" | "\x1bOD" => Some(FallbackInput::Key("left")),
+        "\x03" => Some(FallbackInput::Key("ctrl+c")),
+        "\x04" => Some(FallbackInput::Key("ctrl+d")),
+        "\x05" => Some(FallbackInput::Key("ctrl+e")),
+        "\x0c" => Some(FallbackInput::Key("ctrl+l")),
+        "\x0f" => Some(FallbackInput::Key("ctrl+o")),
+        "\x12" => Some(FallbackInput::Key("ctrl+r")),
+        "\x15" => Some(FallbackInput::Key("ctrl+u")),
+        "\x17" => Some(FallbackInput::Key("ctrl+w")),
+        "\x1a" => Some(FallbackInput::Key("ctrl+z")),
+        "\x1bm" => Some(FallbackInput::Key("alt+m")),
+        other => {
+            // Strip bracketed paste wrappers if the browser terminal sent them.
+            let stripped = other.strip_prefix("\x1b[200~").and_then(|s| s.strip_suffix("\x1b[201~")).unwrap_or(other);
+            if stripped.is_empty() { None } else { Some(FallbackInput::Paste(stripped)) }
+        }
+    }
+}
+
+/// Write raw terminal input from `ghostty-web` straight into the pane's PTY.
+/// Uses `rex-rs` `Terminal::write` directly when Rex's API is connected, and
+/// falls back cleanly to `rex send-key` / `paste` on CLI / stand-in backends.
+async fn terminal_input(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
+    Json(req): Json<TerminalInputReq>,
+) -> ApiResult {
+    if agent.is_some() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "An agent can't write to a terminal as you", "code": "forbidden" }))));
+    }
+    if req.data.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "empty terminal input"));
+    }
+    if req.data.len() > MAX_TERMINAL_INPUT {
+        return Err(fail(StatusCode::BAD_REQUEST, "terminal input chunk is too large"));
+    }
+    let (session, block) = {
+        let core = shared.lock();
+        if let Some(home) = core.pen_away(&id) {
+            return Err(fail(StatusCode::CONFLICT, format!("That pane runs on {home}: open it from {home}'s Wheelhouse to type into it.")));
+        }
+        if crate::control::bindings::remote_on(&core, &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?.is_some() {
+            return Err(fail(StatusCode::CONFLICT, "Direct terminal typing is only available on this Mac's panes right now. Use the compose bar to message remote workers."));
+        }
+        let (s, b) = pane_of(&core, &id, req.block.as_deref())?;
+        if !core.mirror.connected_for(&b) {
+            return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now", crate::runtime::of(&b).title())));
+        }
+        (s, b)
+    };
+
+    // Fast path: live Rex API (`com.superlogical.terminal.write`).
+    if crate::runtime::rex::host_of(&block).is_none()
+        && let Some(w) = crate::worker::installed()
+        && let Ok(Some(client)) = w.rex.api_client().await
+    {
+        let term = ::rex::Terminal::new(client, ::rex::BlockRef::new(&session, &block));
+        term.write(req.data).await.map_err(|e| fail(StatusCode::CONFLICT, format!("writing to Rex pane: {e}")))?;
+        return Ok(Json(json!({ "ok": true })));
+    }
+
+    // Fallback path: CLI / stand-in Rex.
+    let Some(action) = translate_vt_input(&req.data) else {
+        return Ok(Json(json!({ "ok": true })));
+    };
+    let rt = crate::runtime::for_id(&block);
+    match action {
+        FallbackInput::Key(k) => {
+            rt.keys(&session, &block, &[k]).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+        }
+        FallbackInput::Paste(text) => {
+            let crate::runtime::Runtime::Rex(rex) = rt;
+            rex.paste(&session, &block, text).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+        }
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Live VT byte stream (SSE) for `ghostty-web`.
+/// Streams `rex.data.terminal.v1` (`TerminalStream`) directly when Rex's API
+/// is connected (initial snapshot + sub-10ms live chunks + resize + theme),
+/// and falls back cleanly to VT snapshot diffs for CLI / stand-in / remote panes.
+async fn terminal_stream(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
+    axum::extract::Query(q): axum::extract::Query<PaneQuery>,
+) -> std::result::Result<Response, (StatusCode, Json<Value>)> {
+    if agent.is_some() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "An agent can't stream another terminal", "code": "forbidden" }))));
+    }
+
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, q.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    let local_target = if remote.is_none() {
+        let core = shared.lock();
+        if let Some(home) = core.pen_away(&id) {
+            return Err(fail(StatusCode::CONFLICT, format!("That pane runs on {home}.")));
+        }
+        let (s, b) = pane_of(&core, &id, q.block.as_deref())?;
+        if !core.mirror.connected_for(&b) {
+            return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now", crate::runtime::of(&b).title())));
+        }
+        Some((s, b))
+    } else {
+        None
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Event, std::convert::Infallible>>(64);
+    let shared_bg = shared.clone();
+
+    tokio::spawn(async move {
+        // 1. Live Rex API stream (`rex.data.terminal.v1`) when available.
+        if let Some((ref session, ref block)) = local_target
+            && crate::runtime::rex::host_of(block).is_none()
+            && let Some(w) = crate::worker::installed()
+            && let Ok(Some(client)) = w.rex.api_client().await
+        {
+            let term = ::rex::Terminal::new(client, ::rex::BlockRef::new(session, block));
+            if let Ok(mut stream) = term.stream().await {
+                let hello = Event::default().event("hello").data(json!({ "mode": "live" }).to_string());
+                if tx.send(Ok(hello)).await.is_err() {
+                    return;
+                }
+                while let Some(next) = tokio::select! {
+                    _ = tx.closed() => None,
+                    r = stream.next() => r.ok().flatten(),
+                } {
+                    let ev = match next {
+                        ::rex::data::TerminalChunk::Output(bytes) => {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            Event::default().event("data").data(json!({ "b64": b64 }).to_string())
+                        }
+                        ::rex::data::TerminalChunk::Resize(r) => Event::default().event("resize").data(json!({ "cols": r.cols, "rows": r.rows }).to_string()),
+                        ::rex::data::TerminalChunk::Theme(t) => Event::default().event("theme").data(
+                            json!({
+                                "fg": t.foreground,
+                                "bg": t.background,
+                                "cursor": t.cursor,
+                                "palette": t.palette,
+                                "scheme": t.scheme,
+                            })
+                            .to_string(),
+                        ),
+                        ::rex::data::TerminalChunk::ChildExited { exit_code } => Event::default().event("exit").data(json!({ "code": exit_code }).to_string()),
+                        _ => continue,
+                    };
+                    if tx.send(Ok(ev)).await.is_err() {
+                        return;
+                    }
+                }
+                if !tx.is_closed() {
+                    let _ = tx.send(Ok(Event::default().event("end").data("{}"))).await;
+                }
+                return;
+            }
+        }
+
+        // 2. Fallback snapshot stream (CLI / stand-in Rex / Fleet v2 remote binding).
+        let hello = Event::default().event("hello").data(json!({ "mode": "poll" }).to_string());
+        if tx.send(Ok(hello)).await.is_err() {
+            return;
+        }
+        let mut last = String::new();
+        let mut first = true;
+        loop {
+            if tx.is_closed() {
+                break;
+            }
+            let captured = if let Some(ref b) = remote {
+                crate::control::bindings::screen(&shared_bg, b.binding_id, 400).await.ok().and_then(|v| v["text"].as_str().map(str::to_string))
+            } else if let Some((ref session, ref block)) = local_target {
+                crate::runtime::for_id(block).capture(session, block, 400).await.ok()
+            } else {
+                None
+            };
+
+            if let Some(text) = captured
+                && (first || text != last)
+            {
+                first = false;
+                last = text.clone();
+                let normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
+                let frame = format!("\x1b[2J\x1b[H{normalized}");
+                let b64 = base64::engine::general_purpose::STANDARD.encode(frame.as_bytes());
+                let ev = Event::default().event("data").data(json!({ "b64": b64, "replace": true }).to_string());
+                if tx.send(Ok(ev)).await.is_err() {
+                    break;
+                }
+            }
+            tokio::select! {
+                _ = tx.closed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(550)) => {}
+            }
+        }
+    });
+
+    let sse = Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)));
+    Ok(([(header::X_CONTENT_TYPE_OPTIONS, "nosniff"), (header::CACHE_CONTROL, "no-cache")], sse).into_response())
 }
 
 #[derive(Deserialize)]
@@ -4283,7 +4634,7 @@ async fn asset(State(shared): State<Shared>, uri: Uri) -> Response {
 /// connect to each other Mac's app address, exactly (`fleet::web::csp`);
 /// this is that policy with none.
 #[cfg_attr(not(test), allow(dead_code))]
-const APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; \
+const APP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; \
      font-src 'self' data:; connect-src 'self'; frame-src 'self'; worker-src 'self'; manifest-src 'self'; \
      object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -4312,6 +4663,7 @@ fn mime_of(name: &str) -> &'static str {
         Some("webmanifest") => "application/manifest+json",
         Some("woff2") => "font/woff2",
         Some("woff") => "font/woff",
+        Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
     }
 }
@@ -5876,7 +6228,7 @@ mod tests {
         let r = call(&tailnet, "GET", "/", "", &[]).await.unwrap();
         let csp = r.headers()["content-security-policy"].to_str().unwrap().to_string();
         assert!(csp.contains(&format!("connect-src 'self' {MBP};")), "{csp}");
-        assert!(!csp.contains("old.tail1") && csp.contains("script-src 'self';") && !csp.contains('*'), "{csp}");
+        assert!(!csp.contains("old.tail1") && csp.contains("script-src 'self' 'wasm-unsafe-eval';") && !csp.contains("'unsafe-eval'") && !csp.contains('*'), "{csp}");
 
         // A live member that isn't the phone's origin: its app isn't answered.
         const MINI: &str = "https://mini.tail1.ts.net:7500";
@@ -6832,5 +7184,75 @@ mod tests {
             .body(Body::from(format!(r#"{{"command_id":"{fake_id}","action":"preview_move"}}"#)))
             .unwrap();
         assert_eq!(app.oneshot(run_lin).await.unwrap().status(), StatusCode::FORBIDDEN, "whrun1_ must be refused 403 on lineage commands");
+    }
+
+    #[test]
+    fn terminal_keys_allowlist_and_screen_lines_clamp() {
+        assert_eq!(clamp_screen_lines(None), 400);
+        assert_eq!(clamp_screen_lines(Some(1)), 40);
+        assert_eq!(clamp_screen_lines(Some(1000)), 1000);
+        assert_eq!(clamp_screen_lines(Some(99_999)), 2000);
+
+        let ok = validate_terminal_keys(&["Escape".into(), "  Ctrl+C ".into(), "Shift+Tab".into(), "1".into(), "y".into()]).unwrap();
+        assert_eq!(ok, vec!["escape", "ctrl+c", "shift+tab", "1", "y"]);
+
+        assert!(validate_terminal_keys(&[]).is_err(), "empty keys rejected");
+        assert!(validate_terminal_keys(&vec!["enter".into(); 9]).is_err(), ">8 keys rejected");
+        for bad in ["rm -rf /", "a", "ctrl+alt+del", "cmd+q", "\x1b", "enter\n", "f1"] {
+            assert!(validate_terminal_keys(&[bad.into()]).is_err(), "disallowed key {bad:?} must be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_keys_endpoint_guards_bad_keys_and_missing_panes() {
+        let mut core = crate::hub::test_core();
+        let id = core.open(&Who::Owner, "Terminal key test", json!({ "protocol": "agent" })).unwrap();
+        let shared = Shared::new(core);
+        let app = router(shared);
+
+        // Invalid key -> 400 Bad Request
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/dockets/{id}/keys"))
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"keys":["rm -rf /"]}"#))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(bad_req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        // Empty key list -> 400 Bad Request
+        let empty_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/dockets/{id}/keys"))
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"keys":[]}"#))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(empty_req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        // Valid key on docket with no open pane -> 409 Conflict
+        let closed_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/dockets/{id}/keys"))
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"keys":["escape"]}"#))
+            .unwrap();
+        assert_eq!(app.oneshot(closed_req).await.unwrap().status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn translate_vt_input_maps_keys_and_unwraps_bracketed_paste() {
+        assert_eq!(translate_vt_input("\r"), Some(FallbackInput::Key("enter")));
+        assert_eq!(translate_vt_input("\x1b"), Some(FallbackInput::Key("escape")));
+        assert_eq!(translate_vt_input("\x03"), Some(FallbackInput::Key("ctrl+c")));
+        assert_eq!(translate_vt_input("\x1b[Z"), Some(FallbackInput::Key("shift+tab")));
+        assert_eq!(translate_vt_input("\x1b[A"), Some(FallbackInput::Key("up")));
+        assert_eq!(translate_vt_input("\x1b[200~hello world\x1b[201~"), Some(FallbackInput::Paste("hello world")));
+        assert_eq!(translate_vt_input("a"), Some(FallbackInput::Paste("a")));
+        assert_eq!(translate_vt_input(""), None);
     }
 }

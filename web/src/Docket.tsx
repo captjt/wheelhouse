@@ -71,6 +71,7 @@ import {
   focusHere,
   usePane,
 } from "./Pane";
+import { DocketTerminalView } from "./Terminal";
 import { QuestionPicker } from "./Picker";
 import { DecisionsSection, IntentSection } from "./Intent";
 import { MemoryGiven } from "./Memory";
@@ -311,8 +312,8 @@ export function DocketScreen({
   const [record, setRecord] = useState(false);
   const [checkOut, setCheckOut] = useState<CheckRun | null>(null);
   const [addingCall, setAddingCall] = useState(false);
-  // Agent dockets open on Chat by default on desktop, phone, and Inbox detail; Docket is one click away.
-  const [tab, setTab] = useState<"chat" | "docket" | null>(null);
+  // Agent dockets open on Chat by default on desktop, phone, and Inbox detail; Terminal and Docket are one click away.
+  const [tab, setTab] = useState<"chat" | "terminal" | "docket" | null>(null);
   const [sectionTab, setSectionTab] = useState<DocketTabKey>("activity");
   // A long record shows its latest entries first; the rest are a tap away.
   const [earlier, setEarlier] = useState(false);
@@ -457,6 +458,15 @@ export function DocketScreen({
         if (d?.live && !d.live.stale) pane.act(d.id);
         else if (d && primaryRemote && !isUnreachable(primaryRemote)) pane.view(d.id, primaryRemote.binding);
       },
+      t: () => {
+        if (talksNow || d?.live || remote.length > 0 || d?.remote_live) {
+          setTab((cur) => {
+            const next = cur === "terminal" ? "chat" : "terminal";
+            if (next === "terminal") pane.close();
+            return next;
+          });
+        }
+      },
       r: () => {
         if (chattingNow) {
           chatRef.current?.focus();
@@ -498,32 +508,48 @@ export function DocketScreen({
   const ev = data.evidence;
   const open = d.status === "todo" || d.status === "in_progress";
   const talks = d.protocol === "agent" && (!!d.agent || remote.length > 0 || !!d.remote_live);
+  const hasTerminal = talks || !!d.live || remote.length > 0 || !!d.remote_live;
   const view = tab ?? defaultDocketView(d);
   const chatting = talks && view === "chat";
+  const terminalNow = hasTerminal && view === "terminal";
   const counts = docketTabCounts(data);
   const agentsHere = (d.agents?.length ?? 0) > 0 || !!d.agent || entries.some((e) => e.kind === "subagents");
   const agentsNow = phone && onAgents && agentsHere;
-  const seg = talks && (
+  const seg = hasTerminal && (
     <span className="seg seg-text docket-seg" role="tablist">
+      {talks && (
+        <button
+          className={chatting ? "on" : ""}
+          onClick={() => setTab("chat")}
+          role="tab"
+          aria-selected={chatting}
+        >
+          Chat
+        </button>
+      )}
       <button
-        className={chatting ? "on" : ""}
-        onClick={() => setTab("chat")}
+        className={terminalNow ? "on" : ""}
+        onClick={() => {
+          pane.close();
+          setTab("terminal");
+        }}
         role="tab"
-        aria-selected={chatting}
+        aria-selected={terminalNow}
+        title="Terminal (T)"
       >
-        Chat
+        Terminal
       </button>
       <button
-        className={!chatting ? "on" : ""}
+        className={!chatting && !terminalNow ? "on" : ""}
         onClick={() => setTab("docket")}
         role="tab"
-        aria-selected={!chatting}
+        aria-selected={!chatting && !terminalNow}
       >
         Docket
       </button>
     </span>
   );
-  const inspectorBtn = !chatting && !phone && (
+  const inspectorBtn = !chatting && !terminalNow && !phone && (
     <button
       className={`btn btn-small btn-ghost inspector-toggle${inspector ? " on" : ""}`}
       onClick={toggleInspector}
@@ -1055,6 +1081,8 @@ export function DocketScreen({
           reload={reload}
           onArtifact={setViewing}
         />
+      ) : terminalNow ? (
+        <DocketTerminalView d={d} remote={remote} />
       ) : (
         <div className="docket-body" ref={setBody}>
           <div className="docket-main">
