@@ -17,7 +17,8 @@ Macs awake.
 
 - **Wheelhouse on both Macs, on the same build.** Run `wh up` on the Studio.
   On the laptop, run either the lightweight thin worker daemon
-  (`wh worker serve`, with no local `wheelhouse.db`, no local control plane,
+  (`wh up --worker` at login via launchd, or `wh worker serve` in the
+  foreground, with no local `wheelhouse.db`, no local control plane,
   and no `:7500` Web UI) or a full hub (`wh up`).
 - **Tailscale on both, signed in as you (or a `whown1_` owner token).**
   On the Studio, mint an owner token if you want remote CLI access with
@@ -282,7 +283,8 @@ On the worker:
 
 | Command | Does |
 | --- | --- |
-| `wh worker serve` | Run the lightweight thin worker daemon (no local `wheelhouse.db`, no `:7500` Web UI) |
+| `wh up --worker`, `wh down --worker`, `wh logs --worker` | Run, stop, or read logs for the thin worker LaunchAgent (`dev.wheelhouse.worker`) at login |
+| `wh worker serve` | Run the lightweight thin worker daemon in the foreground (no local `wheelhouse.db`, no `:7500` Web UI) |
 | `wh worker enroll --server URL [--name NAME]` | Enroll with the Studio. It asks for the code; `--code -` reads it from stdin |
 | `wh worker status` | Its link to the Studio, its Rex backend and why, what it holds and runs |
 | `wh worker rotate` | Take a new key, with a code from `wh workers invite NAME --rotate` |

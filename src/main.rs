@@ -577,20 +577,27 @@ enum Cmd {
         action: Option<String>,
     },
     /// Run the hub in the background, at login (a LaunchAgent);
-    /// --workspace runs a workspace hub beside it instead (docs/teams.md).
+    /// --worker runs the thin worker daemon instead (`wh worker serve`), and
+    /// --workspace runs a workspace hub beside it (docs/teams.md).
     Up {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "worker")]
         workspace: bool,
+        #[arg(long)]
+        worker: bool,
     },
-    /// Stop the background hub (--workspace: the workspace hub).
+    /// Stop the background hub (--worker: the thin worker daemon; --workspace: the workspace hub).
     Down {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "worker")]
         workspace: bool,
+        #[arg(long)]
+        worker: bool,
     },
-    /// The background hub's log.
+    /// The background hub's or thin worker's log.
     Logs {
         #[arg(short = 'n', default_value_t = 60)]
         lines: usize,
+        #[arg(long)]
+        worker: bool,
     },
     /// Whether the hub runs, and what it sees.
     Status,
@@ -770,11 +777,13 @@ fn main() {
         Some(Cmd::Serve { workspace: true }) => team::workspace::serve(),
         Some(Cmd::Hook { agent, event }) => hooks::run(&agent, &event),
         Some(Cmd::Hooks { action }) => hooks::cli(action.as_deref()),
-        Some(Cmd::Up { workspace: false }) => service::up(),
-        Some(Cmd::Up { workspace: true }) => service::up_workspace(),
-        Some(Cmd::Down { workspace: false }) => service::down(),
-        Some(Cmd::Down { workspace: true }) => service::down_workspace(),
-        Some(Cmd::Logs { lines }) => service::logs(lines),
+        Some(Cmd::Up { workspace: false, worker: false }) => service::up(),
+        Some(Cmd::Up { worker: true, .. }) => service::up_worker(),
+        Some(Cmd::Up { workspace: true, .. }) => service::up_workspace(),
+        Some(Cmd::Down { workspace: false, worker: false }) => service::down(),
+        Some(Cmd::Down { worker: true, .. }) => service::down_worker(),
+        Some(Cmd::Down { workspace: true, .. }) => service::down_workspace(),
+        Some(Cmd::Logs { lines, worker }) => service::logs(lines, worker),
         Some(Cmd::Status) => status(),
         Some(Cmd::Doctor) => doctor::run(),
         Some(Cmd::Completions { shell }) => complete::cli(shell),
@@ -2584,6 +2593,17 @@ mod cli_tests {
         assert_eq!(enc("block:01a2-7806"), "block:01a2-7806");
         assert_eq!(enc("b&docket=D-1"), "b%26docket%3DD-1");
         assert_eq!(enc("é"), "%C3%A9");
+    }
+
+    #[test]
+    fn up_down_logs_worker_flags() {
+        assert!(matches!(Cli::try_parse_from(["wh", "up"]).unwrap().cmd, Some(Cmd::Up { workspace: false, worker: false })));
+        assert!(matches!(Cli::try_parse_from(["wh", "up", "--worker"]).unwrap().cmd, Some(Cmd::Up { workspace: false, worker: true })));
+        assert!(matches!(Cli::try_parse_from(["wh", "up", "--workspace"]).unwrap().cmd, Some(Cmd::Up { workspace: true, worker: false })));
+        assert!(Cli::try_parse_from(["wh", "up", "--worker", "--workspace"]).is_err());
+        assert!(matches!(Cli::try_parse_from(["wh", "down", "--worker"]).unwrap().cmd, Some(Cmd::Down { workspace: false, worker: true })));
+        assert!(Cli::try_parse_from(["wh", "down", "--worker", "--workspace"]).is_err());
+        assert!(matches!(Cli::try_parse_from(["wh", "logs", "--worker", "-n", "25"]).unwrap().cmd, Some(Cmd::Logs { lines: 25, worker: true })));
     }
 
     /// `boot_and_supervise_publisher`

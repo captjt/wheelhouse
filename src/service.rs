@@ -11,6 +11,9 @@ use crate::paths::home;
 /// The daily hub's LaunchAgent.
 pub const LABEL: &str = "dev.wheelhouse.hub";
 
+/// The thin worker daemon's LaunchAgent (`wh up --worker`).
+pub const WORKER_LABEL: &str = "dev.wheelhouse.worker";
+
 /// This hub's LaunchAgent: `$WH_LABEL` for a second hub beside the daily one
 /// (Wheelhouse Dev's is `dev.wheelhouse.hub.dev`), else [`LABEL`].
 pub fn label() -> String {
@@ -59,6 +62,14 @@ pub fn log() -> PathBuf {
     log_for(&label())
 }
 
+pub fn worker_log() -> PathBuf {
+    home().join("Library/Logs/wheelhouse-worker.log")
+}
+
+fn worker_plist() -> PathBuf {
+    home().join(format!("Library/LaunchAgents/{WORKER_LABEL}.plist"))
+}
+
 fn log_for(label: &str) -> PathBuf {
     if label == LABEL { home().join("Library/Logs/wheelhouse.log") } else { home().join(format!("Library/Logs/{label}.log")) }
 }
@@ -71,12 +82,82 @@ fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// Whether this Mac's local hub answers on its Unix socket (never routed to a
+/// remote control plane).
 pub fn hub_answers() -> bool {
-    crate::client::call("GET", "/api/status", None, Duration::from_secs(2)).is_ok_and(|(s, _)| s == 200)
+    crate::client::call_local("GET", "/api/status", &[], None, Duration::from_secs(2)).is_ok_and(|(s, _)| s == 200)
 }
 
-fn launchd_has_it() -> Result<bool> {
-    Ok(Command::new("launchctl").args(["print", &format!("{}/{}", domain()?, label())]).output()?.status.success())
+/// Whether this Mac's thin worker daemon (`wh worker serve`) answers on its
+/// local Unix socket.
+pub fn worker_answers() -> bool {
+    crate::client::call_local("GET", "/api/v1/worker/mode", &[], None, Duration::from_secs(2)).is_ok_and(|(s, _)| s == 200)
+}
+
+fn local_socket_busy() -> bool {
+    std::os::unix::net::UnixStream::connect(crate::paths::socket()).is_ok()
+}
+
+fn wait_socket_clear(limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while local_socket_busy() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
+fn stop_foreground() -> Result<()> {
+    let _ = crate::client::call_local("POST", "/api/hub/stop", &[], Some(&serde_json::json!({})), Duration::from_secs(3));
+    if !wait_socket_clear(Duration::from_secs(3)) {
+        bail!("another Wheelhouse daemon is running on {} and didn't stop; stop it, then try again", crate::paths::socket().display());
+    }
+    Ok(())
+}
+
+fn launchd_has(domain: &str, label: &str) -> Result<bool> {
+    Ok(Command::new("launchctl").args(["print", &format!("{domain}/{label}")]).output()?.status.success())
+}
+
+fn launch_path() -> String {
+    // A LaunchAgent's PATH is short: add rex, Homebrew, ~/.local/bin, cargo, Tailscale.
+    let rex_dir = crate::runtime::rex::rex_bin().parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let local_bin = home().join(".local/bin").display().to_string();
+    let cargo = home().join(".cargo/bin").display().to_string();
+    [rex_dir.as_str(), "/opt/homebrew/bin", "/usr/local/bin", &local_bin, &cargo, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":")
+}
+
+fn plist_xml(label: &str, args: &[&str], env: &str, log: &std::path::Path, interactive: bool) -> String {
+    let mut argv = String::new();
+    for arg in args {
+        argv.push_str(&format!("    <string>{}</string>\n", xml(arg)));
+    }
+    let proc_type = if interactive { "  <key>ProcessType</key><string>Interactive</string>\n" } else { "" };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+{argv}  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+{env}  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+{proc_type}  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict>
+</plist>
+"#,
+        label = xml(label),
+        log = xml(&log.display().to_string()),
+    )
 }
 
 pub fn up() -> Result<()> {
@@ -86,25 +167,21 @@ pub fn up() -> Result<()> {
     if exe.components().any(|c| c.as_os_str() == "target") {
         eprintln!("wh: note: running from a build folder ({}); `cargo install --path .` gives a stable path", exe.display());
     }
-    if hub_answers() && !launchd_has_it()? {
-        // A hub started by hand (wh serve in a pane): hand over to launchd.
-        let _ = crate::client::call("POST", "/api/hub/stop", Some(&serde_json::json!({})), Duration::from_secs(3));
-        for _ in 0..30 {
-            if !hub_answers() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if hub_answers() {
-            bail!("another hub is running and didn't stop; stop it, then run wh up");
-        }
+    let domain = domain()?;
+    if daily() && (launchd_has(&domain, WORKER_LABEL)? || worker_plist().exists()) {
+        // Switching back from thin worker to full hub: remove the competing
+        // worker plist so both don't race over wh.sock at next login.
+        let _ = Command::new("launchctl").args(["bootout", &format!("{domain}/{WORKER_LABEL}")]).output();
+        let _ = std::fs::remove_file(worker_plist());
+        wait_socket_clear(Duration::from_secs(3));
+        println!("stopped the thin worker LaunchAgent ({WORKER_LABEL})");
+    }
+    if local_socket_busy() && !launchd_has(&domain, &label)? {
+        // A hub or worker started by hand in a pane: hand over to launchd.
+        stop_foreground()?;
         println!("stopped the hub that was running by hand");
     }
-    // A LaunchAgent's PATH is short: add rex, Homebrew, ~/.local/bin, cargo, Tailscale.
-    let rex_dir = crate::runtime::rex::rex_bin().parent().map(|p| p.display().to_string()).unwrap_or_default();
-    let local_bin = home().join(".local/bin").display().to_string();
-    let cargo = home().join(".cargo/bin").display().to_string();
-    let path = [rex_dir.as_str(), "/opt/homebrew/bin", "/usr/local/bin", &local_bin, &cargo, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");
+    let path = launch_path();
     let mut env = format!("    <key>PATH</key><string>{}</string>\n", xml(&path));
     // SHELL too: agents get your interactive shell's PATH, from the shell you use.
     // And what makes a second hub one: its label, config and what it leaves alone.
@@ -154,38 +231,12 @@ pub fn up() -> Result<()> {
         }
     }
     let log = log();
-    let body = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{label}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{exe}</string>
-    <string>serve</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-{env}  </dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>ThrottleInterval</key><integer>10</integer>
-  <key>ProcessType</key><string>Interactive</string>
-  <key>StandardOutPath</key><string>{log}</string>
-  <key>StandardErrorPath</key><string>{log}</string>
-</dict>
-</plist>
-"#,
-        label = xml(&label),
-        exe = xml(&exe.display().to_string()),
-        log = xml(&log.display().to_string()),
-    );
+    let exe_str = exe.display().to_string();
+    let body = plist_xml(&label, &[&exe_str, "serve"], &env, &log, true);
     for dir in [plist().parent().map(PathBuf::from), log.parent().map(PathBuf::from)].into_iter().flatten() {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(plist(), body).with_context(|| format!("writing {}", plist().display()))?;
-    let domain = domain()?;
     // Replace a running one, so `up` also picks up a new binary.
     if daily() {
         retire_old(&domain);
@@ -206,21 +257,94 @@ pub fn up() -> Result<()> {
     bail!("the hub didn't answer within 8s; see {}", log.display())
 }
 
-pub fn down() -> Result<()> {
-    if daily() {
-        retire_old(&domain()?);
+/// `wh up --worker`: run the thin worker daemon (`wh worker serve`) at login
+/// via launchd (`dev.wheelhouse.worker`). When using the default socket, stops
+/// and removes any competing full-hub LaunchAgent (`dev.wheelhouse.hub`) so
+/// both don't race over `wh.sock` on reboot.
+pub fn up_worker() -> Result<()> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    if exe.components().any(|c| c.as_os_str() == "target") {
+        eprintln!("wh: note: running from a build folder ({}); `cargo install --path .` gives a stable path", exe.display());
     }
-    let out = Command::new("launchctl").args(["bootout", &format!("{}/{}", domain()?, label())]).output()?;
-    if !out.status.success() && !hub_answers() {
-        println!("Wheelhouse wasn't running");
-        return Ok(());
+    let domain = domain()?;
+    let default_sock = std::env::var_os("WH_STATE").is_none() && std::env::var_os("WH_SOCKET").is_none();
+    let hub_plist = home().join(format!("Library/LaunchAgents/{LABEL}.plist"));
+    if default_sock && (launchd_has(&domain, LABEL)? || hub_plist.exists()) {
+        retire_old(&domain);
+        let _ = Command::new("launchctl").args(["bootout", &format!("{domain}/{LABEL}")]).output();
+        let _ = std::fs::remove_file(&hub_plist);
+        wait_socket_clear(Duration::from_secs(3));
+        println!("stopped the hub LaunchAgent ({LABEL})");
+    }
+    if local_socket_busy() && !launchd_has(&domain, WORKER_LABEL)? {
+        stop_foreground()?;
+        println!("stopped the daemon that was running by hand");
+    }
+    let path = launch_path();
+    let mut env = format!("    <key>PATH</key><string>{}</string>\n", xml(&path));
+    for var in ["WH_STATE", "WH_SOCKET", "WH_CONFIG", "WH_SETTINGS", "WH_REX", "WH_CONTROL", "WH_CLAUDE", "USER", "HOME", "SHELL"] {
+        if let Ok(v) = std::env::var(var) {
+            env.push_str(&format!("    <key>{var}</key><string>{}</string>\n", xml(&v)));
+        }
+    }
+    let log = worker_log();
+    let exe_str = exe.display().to_string();
+    let body = plist_xml(WORKER_LABEL, &[&exe_str, "worker", "serve"], &env, &log, true);
+    let plist_path = worker_plist();
+    for dir in [plist_path.parent(), log.parent()].into_iter().flatten() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&plist_path, body).with_context(|| format!("writing {}", plist_path.display()))?;
+    let _ = Command::new("launchctl").args(["bootout", &format!("{domain}/{WORKER_LABEL}")]).output();
+    std::thread::sleep(Duration::from_millis(500));
+    wait_socket_clear(Duration::from_secs(2));
+    let out = Command::new("launchctl").args(["bootstrap", &domain, &plist_path.display().to_string()]).output()?;
+    if !out.status.success() {
+        bail!("launchctl bootstrap: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    for _ in 0..80 {
+        if worker_answers() {
+            println!("Wheelhouse worker is up ({WORKER_LABEL}); logs: {}", crate::paths::tilde(&log.display().to_string()));
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("the worker didn't answer within 8s; see {}", log.display())
+}
+
+pub fn down() -> Result<()> {
+    let domain = domain()?;
+    if daily() {
+        retire_old(&domain);
+    }
+    let out = Command::new("launchctl").args(["bootout", &format!("{domain}/{}", label())]).output()?;
+    if !out.status.success() {
+        if daily() && launchd_has(&domain, WORKER_LABEL)? {
+            return down_worker();
+        }
+        if !hub_answers() && !worker_answers() {
+            println!("Wheelhouse wasn't running");
+            return Ok(());
+        }
     }
     println!("Wheelhouse stopped");
     Ok(())
 }
 
-pub fn logs(lines: usize) -> Result<()> {
-    let text = tail(&log(), 256 * 1024);
+/// `wh down --worker`.
+pub fn down_worker() -> Result<()> {
+    let out = Command::new("launchctl").args(["bootout", &format!("{}/{WORKER_LABEL}", domain()?)]).output()?;
+    if !out.status.success() && !worker_answers() {
+        println!("Wheelhouse worker wasn't running");
+        return Ok(());
+    }
+    println!("Wheelhouse worker stopped");
+    Ok(())
+}
+
+pub fn logs(lines: usize, worker: bool) -> Result<()> {
+    let path = if worker || (daily() && worker_answers() && !hub_answers()) { worker_log() } else { log() };
+    let text = tail(&path, 256 * 1024);
     let all: Vec<&str> = text.lines().collect();
     for l in &all[all.len().saturating_sub(lines)..] {
         println!("{l}");
@@ -361,5 +485,21 @@ mod tests {
         assert!(second_hub_ok(dev, |v| v == "WH_STATE").is_err(), "its own address too");
         assert!(second_hub_ok(dev, |v| v == "WH_HTTP").is_err(), "its own state too");
         assert!(second_hub_ok(dev, |_| true).is_ok());
+    }
+
+    #[test]
+    fn worker_plist_runs_thin_worker_with_local_bin_in_path() {
+        let path = launch_path();
+        assert!(path.contains(".local/bin"), "LaunchAgent PATH should keep ~/.local/bin: {path}");
+        assert!(path.contains(".cargo/bin"), "LaunchAgent PATH should keep ~/.cargo/bin: {path}");
+        let env = format!("    <key>PATH</key><string>{}</string>\n", xml(&path));
+        let xml_doc = plist_xml(WORKER_LABEL, &["/Users/you/.cargo/bin/wh", "worker", "serve"], &env, std::path::Path::new("/Users/you/Library/Logs/wheelhouse-worker.log"), true);
+        assert!(xml_doc.contains("<string>dev.wheelhouse.worker</string>"));
+        assert!(xml_doc.contains("<string>/Users/you/.cargo/bin/wh</string>\n    <string>worker</string>\n    <string>serve</string>"));
+        assert!(xml_doc.contains("<key>RunAtLoad</key><true/>"));
+        assert!(xml_doc.contains("<key>KeepAlive</key><true/>"));
+        assert!(xml_doc.contains("<key>ProcessType</key><string>Interactive</string>"));
+        assert!(xml_doc.contains("wheelhouse-worker.log"));
+        assert!(worker_log().ends_with("Library/Logs/wheelhouse-worker.log"));
     }
 }
