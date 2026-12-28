@@ -833,15 +833,12 @@ pub const META_M4_AT: &str = "exec.m4_at";
 pub const ENGINE_LEGACY: &str = "legacy";
 pub const ENGINE_V2: &str = "v2";
 
-/// Resolve a stored `engine` field. An explicit value wins; a
-/// missing `engine` is `"v2"`, except `"legacy"` on a hub whose spawn runtime
-/// is Herdr.
-pub fn effective_engine(stored: Option<&str>, herdr_spawn: bool) -> &'static str {
+/// Resolve a stored `engine` field. An explicit value wins; a missing `engine` is `"v2"`.
+pub fn effective_engine(stored: Option<&str>) -> &'static str {
     match stored {
         Some(ENGINE_LEGACY) => ENGINE_LEGACY,
-        Some(ENGINE_V2) => ENGINE_V2,
-        _ if herdr_spawn => ENGINE_LEGACY,
-        _ => ENGINE_V2,
+        Some(ENGINE_V2) | None => ENGINE_V2,
+        Some(_) => ENGINE_V2,
     }
 }
 

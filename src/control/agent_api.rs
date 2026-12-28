@@ -940,6 +940,61 @@ struct MemoryContextReq {
     memory_auto: Option<bool>,
 }
 
+/// Shared centralized memory-context lookup for remote hooks (`POST /agent/v1/memory/context`,
+/// direct-sandbox `POST /agent/v1/hook`, and thin-worker `POST /worker/v1/memory/context`).
+/// Runs `memory_find::find` off the hub lock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn memory_context_lookup(
+    shared: &Shared,
+    event: &str,
+    agent: &str,
+    payload: &Value,
+    repo: &str,
+    docket: Option<&str>,
+    block_key: &str,
+    fallback_session: Option<&str>,
+    memory_mode: Option<&str>,
+    memory_auto: Option<bool>,
+) -> Option<String> {
+    let by = tokio::time::Instant::now() + Duration::from_millis(3_500);
+    let mode = crate::memory::Mode::pick(memory_mode);
+    let auto = crate::memory::auto_pick(memory_auto);
+    if !crate::memory::wanted(agent, event, mode, auto) {
+        return None;
+    }
+    let p = if payload["payload"].is_object() { &payload["payload"] } else { payload };
+    if crate::memory::skip_hook(event, p) {
+        return None;
+    }
+    let prompt = p["prompt"].as_str().or_else(|| p["lastUserInput"].as_str());
+    let session = p["session_id"]
+        .as_str()
+        .or_else(|| p["thread_id"].as_str())
+        .or_else(|| p["thread-id"].as_str())
+        .or_else(|| p["conversationId"].as_str())
+        .filter(|s| !s.is_empty())
+        .or(fallback_session);
+    let ask = crate::memory::HookAsk { event, agent, mode, auto, repo: Some(repo.to_string()), docket, block: block_key, prompt, session };
+    let found = if crate::memory::is_prompt_event(event) {
+        match prompt.filter(|q| !q.trim().is_empty() && !crate::agents::from_the_harness(q)) {
+            Some(q) => match crate::memory_find::find(shared, repo, q, crate::memory::HANDED, true, 3, by).await {
+                Ok(f) => crate::memory::hand_hits(&mut shared.lock(), &ask, &f.hits, &f.how),
+                Err(e) => Err(e),
+            },
+            None => Ok(None),
+        }
+    } else {
+        crate::memory::on_hook(&mut shared.lock(), &ask)
+    };
+    match found {
+        Ok(text) => text,
+        Err(e) => {
+            say!("memory for remote {block_key}: {e:#}");
+            None
+        }
+    }
+}
+
 /// Shared centralized memory-context lookup for remote hooks (`POST /agent/v1/memory/context`
 /// and direct-sandbox `POST /agent/v1/hook`). Runs `memory_find::find` off the hub lock.
 #[allow(clippy::too_many_arguments)]
@@ -953,46 +1008,10 @@ async fn memory_context_for_hook(
     memory_mode: Option<&str>,
     memory_auto: Option<bool>,
 ) -> Option<String> {
-    let by = tokio::time::Instant::now() + Duration::from_millis(3_500);
     let agent = agent_name.filter(|s| !s.is_empty()).unwrap_or(&ctx.agent.app);
-    let mode = crate::memory::Mode::pick(memory_mode);
-    let auto = crate::memory::auto_pick(memory_auto);
-    if !crate::memory::wanted(agent, event, mode, auto) {
-        return None;
-    }
     let repo = run_repo(shared, ctx, body_repo)?;
-    let p = if payload["payload"].is_object() { &payload["payload"] } else { payload };
-    if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
-        return None;
-    }
     let block_key = live::message_key(ctx.agent.binding);
-    let prompt = p["prompt"].as_str().or_else(|| p["lastUserInput"].as_str());
-    let session = p["session_id"]
-        .as_str()
-        .or_else(|| p["thread_id"].as_str())
-        .or_else(|| p["thread-id"].as_str())
-        .or_else(|| p["conversationId"].as_str())
-        .filter(|s| !s.is_empty())
-        .or(ctx.agent.session.as_deref());
-    let ask = crate::memory::HookAsk { event, agent, mode, auto, repo: Some(repo.clone()), docket: Some(&ctx.agent.docket), block: &block_key, prompt, session };
-    let found = if event == "UserPromptSubmit" {
-        match prompt.filter(|q| !q.trim().is_empty()) {
-            Some(q) => match crate::memory_find::find(shared, &repo, q, crate::memory::HANDED, true, 3, by).await {
-                Ok(f) => crate::memory::hand_hits(&mut shared.lock(), &ask, &f.hits, &f.how),
-                Err(e) => Err(e),
-            },
-            None => Ok(None),
-        }
-    } else {
-        crate::memory::on_hook(&mut shared.lock(), &ask)
-    };
-    match found {
-        Ok(text) => text,
-        Err(e) => {
-            say!("memory for remote {}: {e:#}", ctx.agent.binding.short());
-            None
-        }
-    }
+    memory_context_lookup(shared, event, agent, payload, &repo, Some(&ctx.agent.docket), &block_key, ctx.agent.session.as_deref(), memory_mode, memory_auto).await
 }
 
 /// `POST /agent/v1/memory/context`: synchronous centralized memory hand-out for

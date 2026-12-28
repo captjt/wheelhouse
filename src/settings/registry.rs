@@ -115,7 +115,6 @@ static KIND_AGENT: Kind = Kind::Agent;
 static KIND_TEXT_LINE: Kind = Kind::Text { multiline: false };
 static KIND_DIR: Kind = Kind::Path { dir: true };
 
-const RUNTIMES: &[&str] = &["rex", "herdr"];
 const REX_BACKENDS: &[&str] = &["cli", "auto", "api"];
 const PUBLISHER_MODES: &[&str] = &["on", "hold"];
 const UPDATE_MODES: &[&str] = &["merge", "rebase"];
@@ -127,19 +126,6 @@ const MEMORY_LLMS: &[&str] = &["auto", "api", "claude", "off"];
 
 /// Every setting Wheelhouse knows about.
 pub const REGISTRY: &[Setting] = &[
-    // ---- Top-level ----
-    Setting {
-        key: "runtime",
-        store: Store::Settings,
-        kind: Kind::Choice(RUNTIMES),
-        default: Some("\"rex\""),
-        label: "New agents open in",
-        help: "Where wh start, Build and Review open new panes: Rex by default, or Herdr when Rex isn't installed. Agents already running stay where they are.",
-        section: "Agents",
-        access: Access::Edit,
-        restart: false,
-        env: Some("WH_RUNTIME"),
-    },
     // ---- Fleet v2's worker ----
     Setting {
         key: "execution.register_deadline",
@@ -2137,30 +2123,6 @@ pub const REGISTRY: &[Setting] = &[
         env: Some("WH_REX"),
     },
     Setting {
-        key: "hub.hc",
-        store: Store::Env("WH_HC"),
-        kind: Kind::Path { dir: false },
-        default: Some("\"hc\""),
-        label: "Herdr CLI binary",
-        help: "Program path used for herdr-core (hc).",
-        section: "Hub",
-        access: Access::ReadOnly,
-        restart: true,
-        env: Some("WH_HC"),
-    },
-    Setting {
-        key: "hub.herdr_app",
-        store: Store::Env("WH_HERDR_APP"),
-        kind: Kind::Path { dir: false },
-        default: Some("\"herdr\""),
-        label: "Herdr app binary",
-        help: "Program path used to focus and name Herdr app tabs.",
-        section: "Hub",
-        access: Access::ReadOnly,
-        restart: true,
-        env: Some("WH_HERDR_APP"),
-    },
-    Setting {
         key: "hub.gh",
         store: Store::Env("WH_GH"),
         kind: Kind::Path { dir: false },
@@ -4035,10 +3997,10 @@ mod tests {
         expect_bad(r, "review.max_rounds", json!("3"), "whole number");
 
         // Choice
-        let ch = Kind::Choice(RUNTIMES);
-        assert!(ch.validate("runtime", &json!("herdr")).is_ok());
-        expect_bad(ch, "runtime", json!("tmux"), "one of rex, herdr");
-        expect_bad(ch, "runtime", json!(1), "one of rex, herdr");
+        let ch = Kind::Choice(REX_BACKENDS);
+        assert!(ch.validate("execution.rex", &json!("auto")).is_ok());
+        expect_bad(ch, "execution.rex", json!("tmux"), "one of cli, auto, api");
+        expect_bad(ch, "execution.rex", json!(1), "one of cli, auto, api");
         // Plan accepts `false` as `"off"`
         assert!(Kind::Choice(PLAN_MODES).validate("build.repos.acme/api.plan", &json!(false)).is_ok());
         assert!(Kind::Choice(PLAN_MODES).validate("build.repos.acme/api.plan", &json!("off")).is_ok());

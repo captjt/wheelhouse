@@ -1,6 +1,6 @@
 # Roadmap
 
-Wheelhouse is one hub and one app for agent work in Rex and [Herdr](https://herdr.dev): every agent on a
+Wheelhouse is one hub and one app for agent work in Rex: every agent on a
 docket, a signed record of what happened, and two protocols, Review and
 Build. It replaces three earlier tools on Rex by the same author:
 rex-inbox (follow agents and answer them), rex-reviewer (multi-agent PR
@@ -13,16 +13,15 @@ them. [DESIGN.md](../DESIGN.md) has the full design and its milestones.
 
 ### The hub and the record
 
-- [x] Every Claude Code, Codex, Antigravity or Pi agent in a Rex pane or a
-      Herdr terminal gets a docket. Claude Code's and Antigravity's hooks,
+- [x] Every Claude Code, Codex, Antigravity or Pi agent in a Rex pane
+      gets a docket. Claude Code's and Antigravity's hooks,
       and Pi's extension (`wh hooks install`), add names from your prompts,
       each turn's summary, and a new docket on `/clear` (Pi's `/new`).
 - [x] A signed, hash-chained record per docket: `wh verify`, `wh export`,
       and `wh verify --file` for an export ([record.md](record.md))
-- [x] Rex and Herdr as runtimes behind one interface, followed side by
-      side: agents in each message, answer and start each other, and new
-      agents open in the one you pick ([runtimes.md](runtimes.md))
-- [x] Several agents on one docket, in either runtime: `wh join`,
+- [x] Rex behind one runtime interface: agents message, answer and start
+      each other ([runtimes.md](runtimes.md))
+- [x] Several agents on one docket: `wh join`,
       `wh leave`, `wh start --docket` beside the others, `wh send --to
       @D-12`; each agent on the record by its pane, and the docket released
       when the last one leaves ([record.md](record.md))
@@ -31,7 +30,7 @@ them. [DESIGN.md](../DESIGN.md) has the full design and its milestones.
 
 ### Inbox, messages, previews and push
 
-- [x] The app: Inbox, Active, All, Done, Agents, a view per session (Rex's and Herdr's),
+- [x] The app: Inbox, Active, All, Done, Agents, a view per Rex session,
       lists and a board, docket pages, ⌘K, and light and dark themes
 - [x] Guarded approve and deny for Claude Code's and Antigravity's
       permission prompts: a key goes in only if the prompt is still the one
@@ -130,7 +129,7 @@ them. [DESIGN.md](../DESIGN.md) has the full design and its milestones.
       builder, and what's left is at the open gate
 - [x] `scripts/build-e2e.sh`: a Build end to end on a scratch hub, with
       stand-in agents, gh, origin and Linear; `scripts/runtimes-e2e.sh`
-      and `scripts/shared-e2e.sh` for Rex and Herdr together, and several
+      and `scripts/shared-e2e.sh` for the Rex runtime and several
       agents on one docket
 
 ### Verify ([verify.md](verify.md))
@@ -309,8 +308,7 @@ them. [DESIGN.md](../DESIGN.md) has the full design and its milestones.
 
 - [ ] Codex's permission prompts answered from the app, as Claude Code's
       and Antigravity's are
-- [ ] Runtimes on other machines: Rex hosts (`rex -S`) and Herdr machines
-      (`hc --on`)
+- [ ] Remote Rex hosts (`rex -S`)
 - [ ] More runtimes behind the same interface (tmux, Zellij)
 - [ ] Whether every agent session needs a docket: a one-off question
       could join a shared docket, or stay unfiled in the Agents view

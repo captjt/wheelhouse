@@ -50,12 +50,11 @@ check-app:
     cd ./mac && swift test && swift build -c release
 
 # Every end-to-end suite, side by side (scripts/e2e.sh), each on a scratch hub of its own
-# with stand-ins for Rex, Herdr, gh and GitHub (scripts/e2e.sh): a Build
-# end to end, the plan, the PR, two address rounds, and the merge, with the
-# agents' panes in Rex and in Herdr; Rex and Herdr together; Settings;
-# several agents on one docket across hosts; shared dockets; teams, a
-# workspace hub and two members' hubs (docs/teams.md); Review, when the
-# author pushes mid-round, in Rex and in Herdr; and two Macs' hubs side by
+# with stand-ins for Rex, gh and GitHub (scripts/e2e.sh): a Build
+# end to end, the plan, the PR, two address rounds, and the merge; the Rex
+# runtime suite; Settings; several agents on one docket across hosts; shared
+# dockets; teams, a workspace hub and two members' hubs (docs/teams.md);
+# Review, when the author pushes mid-round; and two Macs' hubs side by
 # side, D- and S- (docs/fleet.md). `just e2e review` runs only
 # the suites named so, and `just e2e -j 1` one at a time.
 [doc("Every end-to-end suite, side by side (scripts/e2e.sh).")]

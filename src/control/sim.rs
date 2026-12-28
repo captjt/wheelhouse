@@ -2403,7 +2403,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let _env = crate::settings::EnvGuard::set(&[("WH_SETTINGS", Some(cfg_path.as_path())), ("WH_RUNTIME", Some(std::path::Path::new("rex")))]);
+        let _env = crate::settings::EnvGuard::set(&[("WH_SETTINGS", Some(cfg_path.as_path()))]);
 
         let repos: Vec<String> = (0..10).map(|i| format!("acme/p{i}")).collect();
         let repo_refs: Vec<&str> = repos.iter().map(String::as_str).collect();

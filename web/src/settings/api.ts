@@ -599,7 +599,6 @@ export function sectionBrokenReason(
     return [
       "orders",
       "gates",
-      "runtimes",
       "execution",
       "agents",
       "repos",

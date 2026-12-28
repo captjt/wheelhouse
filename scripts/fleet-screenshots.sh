@@ -17,7 +17,7 @@
 #   another asks you a question: both in the MacBook Pro's Inbox.
 # - Then the Studio's hub stops, and the MacBook Pro shows it asleep.
 #
-# Nothing touches your Rex, Herdr, hub, Tailscale, GitHub, Linear, Keychain
+# Nothing touches your Rex, hub, Tailscale, GitHub, Linear, Keychain
 # or ~/.config, and no push is sent (WH_PUSH_SINK). Needs jq, git, Node 22 or
 # later, uv (for Playwright WebKit) and, for Wheelhouse.app's shots, Xcode 26.
 #
@@ -95,9 +95,8 @@ cargo build --release --quiet --manifest-path "$root/Cargo.toml"
 wh="$root/target/release/wh"
 mkdir -p "$images"
 
-unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS WH_RUNTIME
-export WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false \
-  WH_HC=/usr/bin/false WH_HERDR_APP=/usr/bin/false WH_RUNTIME=rex
+unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT WH_SETTINGS
+export WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false
 
 # --- Two Macs ----------------------------------------------------------------
 macs=(mbp studio)
@@ -388,9 +387,9 @@ if [ "$mac_only" = none ]; then
 elif grep -qE "Swift version (6\.[2-9]|[7-9])" <<<"$(swift --version 2>/dev/null)"; then
   (cd "$root/mac" && swift build -c release --product Wheelhouse >/dev/null)
   mkdir -p "$t/mac"
-  WH_APP_HUB="$mbp_url" WH_SNAP_HERDR="$P" "$root/mac/.build/release/Wheelhouse" --snapshot "$t/mac" --only docket-herdr -AppleShowScrollBars Always >/dev/null
+  WH_APP_HUB="$mbp_url" WH_SNAP_ACTIVE="$P" "$root/mac/.build/release/Wheelhouse" --snapshot "$t/mac" --only docket-active -AppleShowScrollBars Always >/dev/null
   for look in light dark; do
-    cp "$t/mac/mac-docket-herdr-$look.png" "$images/mac-fleet-pen-$look.png" && echo "wrote docs/images/mac-fleet-pen-$look.png"
+    cp "$t/mac/mac-docket-active-$look.png" "$images/mac-fleet-pen-$look.png" && echo "wrote docs/images/mac-fleet-pen-$look.png"
   done
 else
   echo "skipped Wheelhouse.app's shots: they need Xcode 26 (Swift 6.2)"

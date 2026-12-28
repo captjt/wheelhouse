@@ -369,12 +369,8 @@ pub fn check(s: &Value) -> Result<()> {
 }
 
 /// Validate only the protocol(s) touched by `patch` so a broken `review.lua`
-/// never blocks Build or top-level (`runtime`, `prices`) saves.
+/// never blocks Build or top-level (`prices`) saves.
 pub(crate) fn check_for_patch(s: &Value, patch: &Value) -> Result<()> {
-    if !s["runtime"].is_null() {
-        let Some((rt, _)) = registry::find("runtime") else { bail!("runtime missing from registry") };
-        rt.kind.validate("runtime", &s["runtime"]).map_err(|e| anyhow!("{e}"))?;
-    }
     let touches_review = patch.get("review").is_some();
     let touches_build = patch.get("build").is_some();
     if !touches_review && !touches_build {
@@ -1640,9 +1636,8 @@ pub fn schema(shared: &Shared) -> Value {
                 entries.push(e);
             }
         } else {
-            let dyn_default = (s.key == "runtime").then(|| json!(crate::runtime::default_spawn_kind().name()));
             let (val, src, locked_by) = value_and_source_for_setting(s, None, &set, &rraw, &braw, &meta, &all_docs);
-            let mut e = schema_meta_entry(s, s.key, dyn_default);
+            let mut e = schema_meta_entry(s, s.key, None);
             if val.as_object().is_some_and(|o| o.contains_key("$fn")) {
                 let lua_file = if s.key.starts_with("build.") { "build.lua" } else { "review.lua" };
                 e["lua_fn"] = json!(true);
@@ -1698,7 +1693,6 @@ fn env_override(s: &Setting) -> Option<(Value, &'static str)> {
     let raw = std::env::var(var).ok()?;
     let trimmed = raw.trim();
     match s.key {
-        "runtime" => crate::runtime::Kind::parse(trimmed).map(|k| (json!(k.name()), var)),
         "review.settle_seconds" => trimmed.parse::<u64>().ok().map(|n| (json!(n.min(3600)), var)),
         "build.poll_seconds" => trimmed.parse::<u64>().ok().map(|n| (json!(n), var)),
         "memory.mode" => {
@@ -1779,12 +1773,6 @@ fn value_and_source_for_setting(
         Store::Settings => {
             if let Some((ev, var)) = env_override(s) {
                 return (ev, "env", Some(var));
-            }
-            if s.key == "runtime" {
-                if let Some(r) = set["runtime"].as_str().and_then(crate::runtime::Kind::parse) {
-                    return (json!(r.name()), "settings", None);
-                }
-                return (json!(crate::runtime::default_spawn_kind().name()), "default", None);
             }
             if s.key == "prices" {
                 if let Some(o) = set.get("prices").filter(|v| !v.is_null()) {
@@ -2155,7 +2143,7 @@ pub fn view_from_snap(
         "review": { "lua": tilde(crate::review::config::path()), "lua_exists": crate::review::config::path().exists(), "error": r.as_ref().err(), "config": review },
         "orders": orders_from_snap(snap, b.as_deref().ok(), r.as_deref().ok()),
         // Where new agents open, and every runtime with whether it's followed.
-        "runtime": { "value": snap.spawn, "env": std::env::var("WH_RUNTIME").ok(), "runtimes": snap.runtimes },
+        "runtime": { "value": snap.spawn, "runtimes": snap.runtimes },
         "docs": doc_list,
         "history": tilde(dir().join(".history")),
     })
@@ -2289,8 +2277,8 @@ mod tests {
 
     #[test]
     fn prices_are_checked_only_when_a_change_touches_them() {
-        let bad = json!({ "prices": { "anthropic": { "Opus 5.5": { "input": -1 } } }, "runtime": "rex" });
-        assert!(check_prices(&json!({ "runtime": "herdr" }), &bad).is_ok());
+        let bad = json!({ "prices": { "anthropic": { "Opus 5.5": { "input": -1 } } } });
+        assert!(check_prices(&json!({ "memory": { "mode": "recall" } }), &bad).is_ok());
         let err = check_prices(&json!({ "prices": { "anthropic": { "Sonnet 5.5": { "input": 2 } } } }), &bad).unwrap_err().to_string();
         assert!(err.starts_with("prices: prices.anthropic[\"Opus 5.5\"].input is dollars per million tokens"), "{err}");
         let fine = json!({ "prices": { "anthropic": { "Opus 5.5": { "cache_write_1h": 8 } } } });

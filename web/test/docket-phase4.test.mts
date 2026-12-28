@@ -53,7 +53,7 @@ function loadDocketHelpers(): DocketHelpers {
 const { defaultDocketView, docketTabCounts, prepareComposePayload } = loadDocketHelpers();
 
 test("defaultDocketView opens agent dockets on chat and non-agent dockets on docket", () => {
-  assert.equal(defaultDocketView({ protocol: "agent", agent: { app: "claude-code", block: "herdr:1" } }), "chat");
+  assert.equal(defaultDocketView({ protocol: "agent", agent: { app: "claude-code", block: "block:1" } }), "chat");
   assert.equal(defaultDocketView({ protocol: "agent", agent: { app: "codex" } }), "chat");
   assert.equal(defaultDocketView({ protocol: "agent" }), "docket");
   assert.equal(defaultDocketView({ protocol: "agent", agent: null }), "docket");

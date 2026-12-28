@@ -20,7 +20,7 @@ export function shortPath(p?: string | null): string {
   return parts.length <= 3 ? p : parts.slice(-2).join("/");
 }
 
-/** A steady color for a session (a Rex session, a Herdr space), the way a team gets one. */
+/** A steady color for a Rex session, the way a team gets one. */
 export function sessionHue(name: string): number {
   let h = 0;
   for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360;

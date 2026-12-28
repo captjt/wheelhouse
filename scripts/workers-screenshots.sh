@@ -19,7 +19,7 @@
 #
 # Its agents are stand-ins (scripts/fake-rex plays each run's wrapper); its
 # GitHub is scripts/fake-gh, and a local bare origin. Nothing touches your
-# Rex, Herdr, hub, Tailscale, GitHub, Linear, Keychain or ~/.config, and no
+# Rex, hub, Tailscale, GitHub, Linear, Keychain or ~/.config, and no
 # push is sent (WH_PUSH_SINK). Needs jq, git, LuaJIT, Node 22 or later, uv
 # (for Playwright WebKit) and, for Wheelhouse.app's shots, Xcode 26.
 #
@@ -120,9 +120,8 @@ wh="$root/target/release/wh"
 mkdir -p "$images"
 command -v luajit >/dev/null || [ -x /opt/homebrew/bin/luajit ] || fail "the Build's shots need LuaJIT (brew install luajit)"
 
-unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT REX_SERVER HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS WH_RUNTIME WH_FAULT LINEAR_API_KEY
-export WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_TAILSCALE=/usr/bin/false \
-  WH_HC=/usr/bin/false WH_HERDR_APP=/usr/bin/false WH_RUNTIME=rex
+unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT REX_SERVER WH_SETTINGS WH_FAULT LINEAR_API_KEY
+export WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_TAILSCALE=/usr/bin/false
 
 # --- Two Macs ----------------------------------------------------------------
 macs=(studio mbp)

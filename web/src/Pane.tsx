@@ -52,12 +52,12 @@ import { QuestionPicker } from "./Picker";
 import { DeliveryBlock, PromptCard, useRemoteAgentsWithReload, type Block } from "./Remote";
 import { Kbd, Modal, useToast } from "./ui";
 
-/** Whether this page is open on the Mac the hub (and Rex or Herdr) runs on.
+/** Whether this page is open on the Mac the hub (and Rex) runs on.
  * From a phone, "Open in Rex" would only move a window on a Mac across the room. */
 export const onThisMac = () =>
   ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
 
-/** Whether "Open in Rex" (or Herdr) is for a docket here: on the Mac, and
+/** Whether "Open in Rex" is for a docket here: on the Mac, and
  * not another Mac's docket, whose panes are that Mac's (its screen still
  * comes here, in the pane sheet). */
 export const focusHere = (
@@ -104,7 +104,7 @@ export function PaneProvider({ children }: { children: ReactNode }) {
 
 export const usePane = () => useContext(Ctx);
 
-/** Quiet stale badge on a pane whose runtime is lost: "Rex lost", "Herdr lost", or "<worker> unreachable". */
+/** Quiet stale badge on a pane whose runtime is lost: "Rex lost" or "<worker> unreachable". */
 export function StaleChip({ live }: { live?: Live | null }) {
   const hub = useHub();
   const badge = staleBadge(live);
@@ -129,7 +129,7 @@ export function NodeChip({ node }: { node?: string | null }) {
   );
 }
 
-/** The pane button: Open in Rex or Herdr (and a peek) on the Mac, View pane (and Focus) for remote bindings or elsewhere. */
+/** The pane button: Open in Rex (and a peek) on the Mac, View pane (and Focus) for remote bindings or elsewhere. */
 export function PaneButton({
   id,
   block,
@@ -195,7 +195,7 @@ export function PaneButton({
       >
         <IconEye size={small ? 13 : 14} />{" "}
         {label
-          ? label.replace(/in (Rex|Herdr)$/, "").trim() || "View pane"
+          ? label.replace(/in Rex$/, "").trim() || "View pane"
           : "View pane"}
       </button>
     );

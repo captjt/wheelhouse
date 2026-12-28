@@ -254,25 +254,6 @@ fn a_dispatched_runs_pane_isnt_joined_elsewhere() {
     assert_eq!(docket_of(&core, "block:98").as_deref(), Some(acc.docket.as_str()));
 }
 
-/// A Herdr terminal's join stays on the legacy path, with no run;
-/// `wh join` never creates a pane.
-#[test]
-fn a_herdr_join_makes_no_run() {
-    let mut core = at::core();
-    let d = core.open(&Who::Owner, "Herdr", json!({ "protocol": "none" })).unwrap();
-    let fg = json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/api" } });
-    let rec = vec![Record { state: "idle".into(), app: Some("claude-code".into()), ..Default::default() }];
-    core.mirror.apply_pane_status("herdr:s1", "herdr:t7", rec, Some(&fg), None);
-    reconcile(&mut core, ["herdr:t7".to_string()]);
-    join(&mut core, "herdr:t7", &d, None).unwrap();
-    assert_eq!(docket_of(&core, "herdr:t7").as_deref(), Some(d.as_str()));
-    assert!(cs::runs_on(core.store.conn(), &d).unwrap().is_empty(), "no run");
-    let claim = data_of(&core, &d).into_iter().find(|(k, _)| k == "claim").unwrap().1;
-    assert!(claim.get("run").is_none());
-    leave(&mut core, "herdr:t7", None).unwrap();
-    assert!(cs::runs_on(core.store.conn(), &d).unwrap().is_empty());
-}
-
 /// A `SessionStart` and a `UserPromptSubmit` sent
 /// before `Started` is admitted leave one docket: a pane with a pending
 /// binding never gets one of its own, nor does the follower adopt it; the

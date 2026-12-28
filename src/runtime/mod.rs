@@ -1,24 +1,18 @@
-//! The runtimes: the terminal multiplexers Wheelhouse's agents run in. Rex
-//! and Herdr (herdr-core, `hc`) today. This is the only way the hub reaches
-//! one; nothing outside `src/runtime/` names a multiplexer's CLI.
+//! The runtime: Rex, the terminal multiplexer Wheelhouse's agents run in.
+//! This is the only way the hub reaches Rex; nothing outside `src/runtime/`
+//! names its CLI.
 //!
-//! Each runtime is an adapter with the same verbs (docs/runtimes.md):
+//! Rex provides the runtime verbs (docs/runtimes.md):
 //!
 //! - **identify**: which pane a process runs in, from its environment
-//!   ([`pane_from_env`]), and which runtime a pane id belongs to ([`of`]).
+//!   ([`pane_from_env`]).
 //! - **observe**: a follower that keeps the hub's [`Mirror`] of its
-//!   sessions, panes and their agents' status current ([`follow`]).
+//!   sessions, panes and their agents' status current ([`rex::follow`]).
 //! - **deliver**: type text into a pane and submit it, or press keys.
 //! - **lay out**: open, close, rename and show panes.
 //!
-//! Pane ids carry their runtime: Rex's are its own (`block:…`), and every
-//! other runtime's start with its name (`herdr:t2h`). So the record, the
-//! store and the apps' JSON keep one `block` field for any runtime, and
-//! history written before Herdr reads the same.
-//!
 //! [`Mirror`]: crate::mirror::Mirror
 
-pub mod herdr;
 pub mod rex;
 
 use anyhow::Result;
@@ -26,30 +20,27 @@ use serde::Serialize;
 
 use crate::mirror::Record;
 
-/// A runtime Wheelhouse knows.
+/// A runtime Wheelhouse knows (Rex).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Rex,
-    Herdr,
 }
 
-pub const ALL: [Kind; 2] = [Kind::Rex, Kind::Herdr];
+pub const ALL: [Kind; 1] = [Kind::Rex];
 
 impl Kind {
-    /// Its name in settings, ids and JSON: `rex`, `herdr`.
+    /// Its name in settings, ids and JSON: `rex`.
     pub fn name(self) -> &'static str {
         match self {
             Kind::Rex => "rex",
-            Kind::Herdr => "herdr",
         }
     }
 
-    /// Its name for people: `Rex`, `Herdr`.
+    /// Its name for people: `Rex`.
     pub fn title(self) -> &'static str {
         match self {
             Kind::Rex => "Rex",
-            Kind::Herdr => "Herdr",
         }
     }
 
@@ -60,32 +51,24 @@ impl Kind {
     pub fn get(self) -> Runtime {
         match self {
             Kind::Rex => Runtime::Rex(rex::Rex::default()),
-            Kind::Herdr => Runtime::Herdr(herdr::Herdr),
         }
     }
 }
 
-/// The runtime a pane or session id belongs to. Rex's ids have no prefix
-/// of ours, so anything without one is Rex's.
-pub fn of(id: &str) -> Kind {
-    if id.starts_with(herdr::PREFIX) { Kind::Herdr } else { Kind::Rex }
+/// The runtime a pane or session id belongs to: Rex.
+pub fn of(_id: &str) -> Kind {
+    Kind::Rex
 }
 
-/// Where the pane `block` runs, as a host id (crate::hosts): `local`,
-/// `rex:<host>` or `herdr:<machine>`.
+/// Where the pane `block` runs, as a host id (crate::hosts): `local` or `rex:<host>`.
 pub fn host_id(block: &str) -> String {
-    match of(block) {
-        Kind::Rex => rex::host_of(block).map_or_else(|| "local".to_string(), |h| format!("rex:{h}")),
-        Kind::Herdr => herdr::machine_of(block).map_or_else(|| "local".to_string(), |m| format!("herdr:{m}")),
-    }
+    rex::host_of(block).map_or_else(|| "local".to_string(), |h| format!("rex:{h}"))
 }
 
 /// Note where an agent the record knows runs, from its `host`, so calls
 /// about its pane go to its server before that server's follower has it.
 pub fn note_host(block: &str, host: &str) {
-    if of(block) == Kind::Rex
-        && let Some(h) = host.strip_prefix("rex:")
-    {
+    if let Some(h) = host.strip_prefix("rex:") {
         rex::remember(block, Some(h));
     }
 }
@@ -95,33 +78,14 @@ pub fn for_id(id: &str) -> Runtime {
     of(id).get()
 }
 
-/// The pane this process runs in, as a pane id, from the runtime's own
-/// variables: `HC_TERMINAL_ID` wins over a leaked `REX_BLOCK` inside a
-/// Herdr terminal.
+/// The pane this process runs in, as a pane id, from Rex's `REX_BLOCK`.
 pub fn pane_from_env() -> Option<String> {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    var("HC_TERMINAL_ID").map(|t| herdr::pane_id(&t)).or_else(|| var("REX_BLOCK"))
+    std::env::var("REX_BLOCK").ok().filter(|v| !v.trim().is_empty())
 }
 
-/// The runtime Wheelhouse picks when neither `$WH_RUNTIME` nor `settings.json`
-/// sets one: Rex, the runtime Wheelhouse recommends, if it's installed, else
-/// Herdr.
-fn default_spawn_kind_with(rex_installed: bool) -> Kind {
-    if rex_installed { Kind::Rex } else { Kind::Herdr }
-}
-
-/// The default runtime for new agents on this Mac right now.
-pub fn default_spawn_kind() -> Kind {
-    default_spawn_kind_with(rex::installed())
-}
-
-/// Where Wheelhouse opens the agents it starts (`wh start`, Build, Review):
-/// `$WH_RUNTIME`, else `runtime` in settings.json, else [`default_spawn_kind`].
+/// Where Wheelhouse opens the agents it starts (`wh start`, Build, Review): Rex.
 pub fn spawn_kind() -> Kind {
-    if let Some(k) = std::env::var("WH_RUNTIME").ok().as_deref().and_then(Kind::parse) {
-        return k;
-    }
-    crate::settings::load().ok().and_then(|v| v["runtime"].as_str().and_then(Kind::parse)).unwrap_or_else(default_spawn_kind)
+    Kind::Rex
 }
 
 /// One runtime's link, for the apps: `{connected, error, installed}`.
@@ -460,18 +424,16 @@ pub enum Place<'a> {
 /// them its own way.
 pub type Key<'a> = &'a str;
 
-/// A runtime. One variant each; the methods dispatch to its adapter.
+/// The runtime adapter (Rex).
 #[derive(Clone, Debug)]
 pub enum Runtime {
     Rex(rex::Rex),
-    Herdr(herdr::Herdr),
 }
 
 impl Runtime {
     pub fn kind(&self) -> Kind {
         match self {
             Runtime::Rex(_) => Kind::Rex,
-            Runtime::Herdr(_) => Kind::Herdr,
         }
     }
 
@@ -489,7 +451,6 @@ impl Runtime {
         let text = plain(text);
         match self {
             Runtime::Rex(r) => r.submit(session, block, &text).await,
-            Runtime::Herdr(h) => h.submit(block, &text).await,
         }
     }
 
@@ -522,7 +483,6 @@ impl Runtime {
         let text = plain(text);
         match self {
             Runtime::Rex(r) => r.submit(session, block, &text).await,
-            Runtime::Herdr(h) => h.submit(block, &text).await,
         }
     }
 
@@ -535,7 +495,6 @@ impl Runtime {
         let text = plain(text);
         match self {
             Runtime::Rex(r) => r.submit(session, block, &text).await,
-            Runtime::Herdr(h) => h.submit_into_dialog(block, &text).await,
         }
     }
 
@@ -545,14 +504,10 @@ impl Runtime {
     pub async fn steer(&self, session: &str, block: &str, text: &str) -> Result<()> {
         let _typing = Typing::wait(block).await?;
         let records = self.records(session, block).await?;
-        if matches!(self, Runtime::Herdr(_)) && herdr::subagents_unknown(block) {
-            anyhow::bail!("Herdr resynced and hasn't confirmed subagent state for this pane yet; wait for the next status update or queue the message");
-        }
         can_steer(&records)?;
         let text = plain(text);
         match self {
             Runtime::Rex(r) => r.submit(session, block, &text).await?,
-            Runtime::Herdr(h) => h.submit(block, &text).await?,
         }
         if is_agy(&records) {
             self.agy_send_now(session, block).await;
@@ -591,7 +546,6 @@ impl Runtime {
     pub async fn keys(&self, session: &str, block: &str, keys: &[Key<'_>]) -> Result<()> {
         match self {
             Runtime::Rex(r) => r.send_keys(session, block, keys).await,
-            Runtime::Herdr(h) => h.keys(block, keys).await,
         }
     }
 
@@ -599,7 +553,6 @@ impl Runtime {
     pub async fn capture(&self, session: &str, block: &str, lines: usize) -> Result<String> {
         match self {
             Runtime::Rex(r) => r.capture(session, block, lines).await,
-            Runtime::Herdr(h) => h.capture(block, lines).await,
         }
     }
 
@@ -608,25 +561,17 @@ impl Runtime {
     pub async fn records(&self, session: &str, block: &str) -> Result<Vec<Record>> {
         match self {
             Runtime::Rex(r) => r.records(session, block).await,
-            Runtime::Herdr(h) => h.records(block).await,
         }
     }
 
     /// Open `argv` in a pane labelled `label`, in `cwd`, without taking
     /// focus: in the session `session` (an id), or a new session named
-    /// `name` when it's `None`. `on`: another machine (Herdr) or server
-    /// (Rex) to open it on, none for this Mac. In Rex an error is a definite
-    /// "not created", unless it's [`MaybeCreated`] ([`maybe_created`]): then
-    /// the pane may be open. Naming it after it's made never fails the open.
-    /// Herdr's errors aren't told apart (Fleet v2 is Rex only).
+    /// `name` when it's `None`. `on`: another Rex server to open it on, none
+    /// for this Mac. An error is a definite "not created", unless it's
+    /// [`MaybeCreated`] ([`maybe_created`]): then the pane may be open.
+    /// Naming it after it's made never fails the open.
     #[allow(clippy::too_many_arguments)]
     pub async fn open(&self, session: Option<&str>, name: &str, label: &str, cwd: &str, argv: &[String], place: Place<'_>, on: Option<&str>) -> Result<Created> {
-        // An anchor in another runtime (the setting changed mid-task) can't
-        // be split: the pane gets a tab of its own.
-        let place = match place {
-            Place::Beside { anchor, .. } if of(anchor) != self.kind() => Place::Tab,
-            p => p,
-        };
         match self {
             Runtime::Rex(r) => {
                 let r = match on {
@@ -653,14 +598,12 @@ impl Runtime {
                 rex::remember(&c.block_id, server.as_deref());
                 Ok(c)
             }
-            Runtime::Herdr(h) => h.open(name, label, cwd, argv, place, on).await,
         }
     }
 
     pub async fn close(&self, session: &str, block: &str) -> Result<()> {
         match self {
             Runtime::Rex(r) => r.close_block(session, block).await,
-            Runtime::Herdr(h) => h.close(block).await,
         }
     }
 
@@ -668,15 +611,13 @@ impl Runtime {
     pub async fn rename(&self, session: &str, block: &str, name: &str) -> Result<()> {
         match self {
             Runtime::Rex(r) => r.rename_block(session, block, name).await,
-            Runtime::Herdr(h) => h.rename(block, name).await,
         }
     }
 
-    /// Bring the pane to the front in the runtime's app.
+    /// Bring the pane to the front in Rex.
     pub async fn focus(&self, session: &str, block: &str, window: Option<&str>) -> Result<()> {
         match self {
             Runtime::Rex(r) => r.focus(session, block, window).await,
-            Runtime::Herdr(h) => h.focus(block).await,
         }
     }
 }
@@ -952,38 +893,35 @@ mod tests {
         assert_eq!(of("block:01a20af7-41b2"), Kind::Rex);
         assert_eq!(of("session:01a2"), Kind::Rex);
         assert_eq!(of("a1"), Kind::Rex);
-        assert_eq!(of("herdr:t2h"), Kind::Herdr);
-        assert_eq!(of("herdr:space:wheelhouse"), Kind::Herdr);
-        assert_eq!(Kind::parse(" Herdr"), Some(Kind::Herdr));
+        assert_eq!(Kind::parse(" Rex"), Some(Kind::Rex));
+        assert_eq!(Kind::parse("herdr"), None);
         assert_eq!(Kind::parse("tmux"), None);
     }
 
     #[test]
-    fn pasted_flags_both_rex_and_herdr_dont_retry_errors() {
+    fn pasted_flags_dont_retry_errors() {
         let rex_err: anyhow::Error = PastedNoEnter("timeout".into()).into();
-        let hc_err: anyhow::Error = MaybeTyped("hc send took over 30s".into()).into();
+        let maybe_err: anyhow::Error = MaybeTyped("rex send took over 30s".into()).into();
         let plain_err = anyhow::anyhow!("not running");
         assert!(pasted(&rex_err));
-        assert!(pasted(&hc_err));
+        assert!(pasted(&maybe_err));
         assert!(!pasted(&plain_err));
-        assert!(hc_err.to_string().contains("may have been typed into the pane before the runtime failed"));
-        assert!(hc_err.to_string().contains("check the pane before sending again"));
+        assert!(maybe_err.to_string().contains("may have been typed into the pane before the runtime failed"));
+        assert!(maybe_err.to_string().contains("check the pane before sending again"));
     }
 
     #[test]
     fn plain_link_error_never_leaks_raw_cli() {
         assert_eq!(plain_link_error(Kind::Rex, Some("rex api call session.list -: ")), "Rex isn't running");
-        assert_eq!(plain_link_error(Kind::Herdr, Some("Herdr isn't running")), "Herdr isn't running");
-        assert_eq!(plain_link_error(Kind::Herdr, Some("hc missed events")), "Herdr dropped events; reconnecting");
+        assert_eq!(plain_link_error(Kind::Rex, Some("rex missed events")), "Rex dropped events; reconnecting");
         assert_eq!(plain_link_error(Kind::Rex, Some("event stream ended: broken pipe")), "Lost connection to Rex");
-        assert_eq!(plain_link_error(Kind::Herdr, Some("hc events took over 30s")), "Herdr didn't answer in time");
-        assert_eq!(plain_link_error(Kind::Herdr, Some("unexpected exit 42")), "Can't reach Herdr right now");
+        assert_eq!(plain_link_error(Kind::Rex, Some("rex events took over 30s")), "Rex didn't answer in time");
+        assert_eq!(plain_link_error(Kind::Rex, Some("unexpected exit 42")), "Can't reach Rex right now");
     }
 
     #[test]
-    fn default_spawn_kind_is_rex_when_installed_else_herdr() {
-        assert_eq!(default_spawn_kind_with(true), Kind::Rex);
-        assert_eq!(default_spawn_kind_with(false), Kind::Herdr);
+    fn spawn_kind_is_always_rex() {
+        assert_eq!(spawn_kind(), Kind::Rex);
     }
 
     #[test]

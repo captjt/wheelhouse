@@ -10,7 +10,7 @@ workspace hub, and every engineer joins from their own Mac.
 
 - **Everyone:** a Mac with Wheelhouse installed from source (the README's
   [Requirements](../README.md#requirements) and [Install](../README.md#install)),
-  Rex or Herdr, and Tailscale signed in on that Mac (a personal device,
+  Rex, and Tailscale signed in on that Mac (a personal device,
   not a tagged one: Tailscale gives a tagged device no login).
 - **Whoever runs the workspace hub:** a Linux box or VM on the tailnet
   with Docker (or systemd and a Rust toolchain), or an always-on Mac.

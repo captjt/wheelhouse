@@ -122,10 +122,7 @@ a Linear key from the Keychain.)
 
 | Variable | Default | What it is |
 | --- | --- | --- |
-| `WH_RUNTIME` | Settings (Runtimes in the web app; Agents in Wheelhouse.app) | Where new agents open: `rex` or `herdr`. Overrides Settings |
 | `WH_REX` | `rex` on PATH | Rex's CLI |
-| `WH_HC` | `hc` on PATH, or `~/.local/bin/hc` | Herdr's CLI |
-| `WH_HERDR_APP` | `herdr-app` on PATH, or `~/.local/bin/herdr-app` | Herdr's app |
 | `WH_GH` | `gh` on PATH | The GitHub CLI |
 | `WH_GIT_HOST` | `github.com` | Git hostname used by the outward publisher for push remotes and GitHub Enterprise Server |
 | `WH_PUBLISHER_GIT` | standard system paths | Explicit absolute path to `git` for the outward publisher |
@@ -204,6 +201,5 @@ actions against your real machine: it will not change your Tailscale serve
 config, your real `~/.claude` or `~/.codex` hooks or skill, or your real
 Keychain unless pointed at stand-ins (`WH_TAILSCALE`, a non-real `HOME`,
 `CLAUDE_CONFIG_DIR`, or `CODEX_HOME`, `WH_TEST_KEYCHAIN_DIR`). It still
-follows the same Rex and Herdr unless you point `WH_REX` and `WH_HC` at
-stand-ins too.
+follows the same Rex unless you point `WH_REX` at a stand-in too.
 </Aside>

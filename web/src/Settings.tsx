@@ -91,7 +91,7 @@ import { InlineMd, Kbd, Modal, useToast } from "./ui";
 const STATIC_SECTIONS: [string, string][] = [
   ["orders", "Standing orders"],
   ["gates", "Gates"],
-  ["runtimes", "Runtimes"],
+  ["runtimes", "Runtime"],
   ["workers", "Workers"],
   ["providers", "Providers"],
   ["pools", "Pools"],
@@ -320,10 +320,9 @@ export function SettingsView({ section, target }: { section?: string; target?: s
     return out;
   })();
 
-  // Concrete keys rendered by bespoke UI across Orders, Gates, Runtimes, Agents, Repos, and Guides.
+  // Concrete keys rendered by bespoke UI across Orders, Gates, Agents, Repos, and Guides.
   const handledKeys = useMemo(() => {
     const set = new Set<string>([
-      "runtime",
       "build.paused",
       "build.gates",
       "review.enabled",
@@ -1028,19 +1027,12 @@ function Gates({ c }: { c: Ctl }) {
   );
 }
 
-// ---- runtimes ----
+// ---- runtime ----
 
 function Runtimes({ c }: { c: Ctl }) {
   const rt = c.s.runtime;
   if (!rt) return null;
   const runtimes = orderRuntimes(rt.runtimes);
-  const options = runtimes.map((r) => ({
-    key: r.name,
-    label: r.title,
-    disabled: !r.installed,
-    note: r.installed ? undefined : "Not installed",
-    title: r.installed ? undefined : `${r.title} isn't installed on this Mac`,
-  }));
   const state = (r: (typeof runtimes)[number]) =>
     r.connected
       ? `Following, ${r.agents} agent${r.agents === 1 ? "" : "s"}`
@@ -1048,20 +1040,8 @@ function Runtimes({ c }: { c: Ctl }) {
         ? "Not installed"
         : `${r.error?.trim() || "Connecting"}${r.agents > 0 ? ` · ${r.agents} agent${r.agents === 1 ? "" : "s"}` : ""}`;
   return (
-    <Section id="runtimes" title="Runtimes" lead="The terminals agents run in. Wheelhouse follows each one that's installed, and opens the agents it starts in one." lockReason={c.sectionLock("runtimes")}>
+    <Section id="runtimes" title="Runtime" lead="The terminal agents run in. Wheelhouse follows Rex and opens the agents it starts there.">
       <div className="set-rows">
-        <Row label="New agents" note={rt.env ? <span className="set-sentence muted">WH_RUNTIME={rt.env} decides this for now.</span> : undefined}>
-          <Seg
-            label="New agents open in"
-            value={rt.value}
-            options={options}
-            disabled={c.busy === "runtime" || !!rt.env}
-            lockReason={c.lockFor("runtime")}
-            onPick={(v) => c.change("runtime", { runtime: v }, `New agents open in ${options.find((o) => o.key === v)?.label ?? v} from now on`)}
-          />
-          <span className="set-sentence">wh start, Build and Review open their panes here. Agents already running stay where they are.</span>
-          <Err c={c} where="runtime" />
-        </Row>
         {runtimes.map((r) => (
           <Row key={r.name} label={r.title}>
             <span className={`set-sentence${r.installed && !r.connected ? " rt-state-warn" : ""}`}>{state(r)}</span>

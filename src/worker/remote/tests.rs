@@ -247,7 +247,7 @@ impl Mac {
         let world_path = dir.0.join("world.json");
         std::fs::write(&world_path, json!({ "sessions": [], "exec_argv": true, "host_id": "host-mbp", "instance_id": "rex-boot-1", "home": dir.0 }).to_string()).unwrap();
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
-        let env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path)), ("WH_RUNTIME", Some(Path::new("rex")))]);
+        let env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path))]);
         let hub = Shared::new(crate::hub::test_core());
         let hub_tasks = vec![tokio::spawn(crate::runtime::rex::follow(hub.clone()))];
         let w = Self::open_worker(&dir.0, &hub);
@@ -930,7 +930,7 @@ async fn sprint4_thin_worker_serve_zero_db_agent_proxy_and_config_sync() {
     std::fs::write(&world_path, json!({ "sessions": [], "exec_argv": true, "host_id": "host-thin", "instance_id": "rex-thin-1", "home": dir.0 }).to_string()).unwrap();
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
     let sock = worker_state.join("worker.sock");
-    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path)), ("WH_RUNTIME", Some(Path::new("rex"))), ("WH_SOCKET", Some(&sock))]);
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path)), ("WH_SOCKET", Some(&sock))]);
 
     let mut settings = super::super::Settings::new(wh_bin(), sock.clone());
     settings.path = Some(format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()));
@@ -1306,7 +1306,7 @@ async fn premerge_agent_proxy_hook_ignores_spoofed_payload_cwd() {
     std::fs::write(&world_path, json!({ "sessions": [], "exec_argv": true, "host_id": "host-hook", "instance_id": "rex-hook-1", "home": dir.0 }).to_string()).unwrap();
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
     let sock = worker_state.join("worker.sock");
-    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path)), ("WH_RUNTIME", Some(Path::new("rex"))), ("WH_SOCKET", Some(&sock))]);
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path)), ("WH_SOCKET", Some(&sock))]);
 
     let mut settings = super::super::Settings::new(wh_bin(), sock.clone());
     settings.path = Some(format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()));
@@ -1426,4 +1426,216 @@ async fn premerge_worker_leave_clears_config_and_adopted_holds() {
     let pin_b = b.w.enroll(&plane_b.url(), &code_b, Some("mbp"), None).await.unwrap();
     b.w.apply_remote_config(pin_b.control, crate::execution::worker::WorkerConfig { revision: 1, slots: Some(5), ..Default::default() });
     assert_eq!(b.w.effective_slots(), 5, "plane B's rev 1 config must not be shadowed by left plane A's rev 5");
+}
+
+/// Thin worker (`wh worker serve`) `/api/hook` synchronously fetches centralized
+/// memory context from Studio (`POST /worker/v1/memory/context`) for both adopted
+/// and newly opened unmanaged Rex panes, respects opt-out/subagent guards, refuses
+/// forged bindings, and degrades cleanly when Studio is unreachable.
+#[tokio::test]
+async fn thin_worker_pane_hooks_fetch_centralized_memory_context() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-thin-mem-{}", cs::new_id().short())));
+    let cp_dir = dir.0.join("cp");
+    let repo_dir = dir.0.join("acme-api");
+    std::fs::create_dir_all(&cp_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&repo_dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["remote", "add", "origin", "https://github.com/acme/api.git"]).current_dir(&repo_dir).status().unwrap().success());
+
+    let a = Plane::start(&cp_dir).await;
+    {
+        let mut core = a.shared.lock();
+        crate::memory::remember(
+            &mut core,
+            &crate::hub::Who::Owner,
+            crate::memory::Write {
+                repo: "acme/api".into(),
+                body: "Always run cargo nextest before merging worker changes.".into(),
+                subject: Some("Worker test runner".into()),
+                summary: Some("Use cargo nextest for worker tests.".into()),
+                typ: Some("decision".into()),
+                cites: Vec::new(),
+                taint: Vec::new(),
+                replaces: None,
+                aka: Some("worker test runner nextest".into()),
+                source: None,
+            },
+        )
+        .unwrap();
+    }
+
+    let b = Mac::new("thin-mem").await;
+    let code = a.invite("mbp");
+    let pin = b.w.enroll(&a.url(), &code, Some("mbp"), None).await.unwrap();
+    b.until("mbp registers with Studio", || a.worker_row(pin.worker).2.is_some()).await;
+
+    let our_pid = std::process::id();
+    std::fs::write(
+        &b.world.0,
+        json!({
+            "sessions": [{
+                "session_id": "session:hand",
+                "label": "hand",
+                "windows": [{
+                    "window_id": "window:1",
+                    "label": "api",
+                    "blocks": [{
+                        "block_id": "block:hand-mem",
+                        "label": "api",
+                        "cwd": repo_dir,
+                        "process": "claude",
+                        "pid": our_pid,
+                        "records": [{
+                            "id": "work-1",
+                            "state": "working",
+                            "app": "claude-code",
+                            "updated_at": "2026-12-28T12:00:00.000Z"
+                        }]
+                    }]
+                }]
+            }],
+            "exec_argv": true,
+            "host_id": "host-thin-mem",
+            "instance_id": "rex-thin-mem-1",
+            "home": b.dir.0
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    b.until("Studio auto-adopts block:hand-mem", || b.w.adopted_for(pin.control).iter().any(|ap| ap.block == "block:hand-mem")).await;
+    let adopted = b.w.adopted_for(pin.control).into_iter().find(|ap| ap.block == "block:hand-mem").unwrap();
+
+    let app = crate::worker::serve::router(b.w.clone(), std::sync::Arc::new(tokio::sync::Notify::new())).layer(axum::Extension(crate::peer::OnSocket));
+
+    let post_hook = |body: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::builder().method("POST").uri("/api/hook").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo(crate::peer::Peer { pid: Some(our_pid as i32), uid: None }));
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    };
+
+    // 1. Adopted pane SessionStart receives centralized Studio memory context and logs docket.
+    let v = post_hook(json!({
+        "event": "SessionStart",
+        "block": "block:hand-mem",
+        "agent": "claude-code",
+        "memory": "digest",
+        "payload": { "session_id": "sess-1" }
+    }))
+    .await;
+    let ctx = v["context"].as_str().expect("adopted SessionStart must return Studio memory context");
+    assert!(ctx.contains("Worker test runner"), "expected Studio memory in context: {ctx}");
+    let logged_docket: Option<String> = a
+        .shared
+        .lock()
+        .store
+        .conn()
+        .query_row("SELECT docket FROM memory_log WHERE event = 'SessionStart' AND repo = 'acme/api' ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(logged_docket.as_deref(), Some(adopted.docket.as_str()));
+
+    // 2. Adopted pane UserPromptSubmit with auto=true matches Studio memory via keywords/find.
+    let v = post_hook(json!({
+        "event": "UserPromptSubmit",
+        "block": "block:hand-mem",
+        "agent": "claude-code",
+        "memory": "recall",
+        "memory_auto": true,
+        "payload": { "session_id": "sess-1", "prompt": "Which worker test runner should we use?" }
+    }))
+    .await;
+    let prompt_ctx = v["context"].as_str().expect("adopted UserPromptSubmit must return Studio memory context");
+    assert!(prompt_ctx.contains("cargo nextest"), "expected matching Studio memory: {prompt_ctx}");
+
+    // 2b. Antigravity (`PreInvocation` invocation 0 vs >0) and Pi (`SessionStart`/`UserPromptSubmit`)
+    // also get automatic centralized Studio memory through the thin worker.
+    let v = post_hook(json!({
+        "event": "PreInvocation",
+        "block": "block:hand-mem",
+        "agent": "agy",
+        "memory": "recall",
+        "memory_auto": true,
+        "payload": { "conversationId": "conv-1", "lastUserInput": "Which worker test runner should we use?" }
+    }))
+    .await;
+    assert!(v["context"].as_str().is_some_and(|c| c.contains("cargo nextest")), "agy PreInvocation(0) thin worker: {v}");
+    let v = post_hook(json!({
+        "event": "PreInvocation",
+        "block": "block:hand-mem",
+        "agent": "agy",
+        "memory": "recall",
+        "memory_auto": true,
+        "payload": { "conversationId": "conv-1", "invocationNum": 2, "lastUserInput": "Which worker test runner should we use?" }
+    }))
+    .await;
+    assert!(v.get("context").is_none(), "agy PreInvocation(>0) thin worker must skip: {v}");
+    let v = post_hook(json!({
+        "event": "SessionStart",
+        "block": "block:hand-mem",
+        "agent": "pi",
+        "memory": "digest",
+        "payload": { "session_id": "pi-1" }
+    }))
+    .await;
+    assert!(v["context"].as_str().is_some_and(|c| c.contains("Worker test runner")), "pi SessionStart thin worker: {v}");
+
+    // 3. Explicit memory=off returns empty context.
+    let v = post_hook(json!({
+        "event": "SessionStart",
+        "block": "block:hand-mem",
+        "agent": "claude-code",
+        "memory": "off",
+        "payload": { "session_id": "sess-1" }
+    }))
+    .await;
+    assert!(v.get("context").is_none(), "memory=off must return no context: {v}");
+
+    // 4. Forged/foreign binding on POST /worker/v1/memory/context fails closed with 403.
+    let forged = json!({
+        "event": "SessionStart",
+        "agent": "claude-code",
+        "repo": "acme/api",
+        "binding": crate::execution::ids::BindingId(cs::new_id()),
+        "memory": "digest",
+        "payload": {}
+    });
+    let (st, _, _) =
+        crate::worker::local::signed(&b.w, &pin, "POST", "/worker/v1/memory/context", serde_json::to_vec(&forged).unwrap(), None, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(st, 403, "forged binding must be refused with 403");
+
+    // 5. Brand-new (unadopted) hand-opened pane still receives Studio memory on SessionStart.
+    b.w.release_adopted(pin.control, adopted.binding).unwrap();
+    let v = post_hook(json!({
+        "event": "SessionStart",
+        "block": "block:hand-mem",
+        "agent": "claude-code",
+        "memory": "digest",
+        "payload": { "session_id": "sess-2" }
+    }))
+    .await;
+    assert!(v["context"].as_str().is_some_and(|c| c.contains("Worker test runner")), "unadopted pane must still fetch Studio memory: {v}");
+
+    // 6. Offline/left control plane degrades gracefully to empty 200 JSON without failing the hook.
+    b.w.leave(Some(pin.control)).unwrap();
+    let v = post_hook(json!({
+        "event": "SessionStart",
+        "block": "block:hand-mem",
+        "agent": "claude-code",
+        "memory": "digest",
+        "payload": { "session_id": "sess-3" }
+    }))
+    .await;
+    assert_eq!(v, json!({}), "offline thin worker must degrade cleanly to empty JSON");
 }

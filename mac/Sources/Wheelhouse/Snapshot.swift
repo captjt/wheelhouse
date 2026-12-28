@@ -49,8 +49,8 @@ enum Snapshot {
 
     /// The docket the envelope shot opens (`WH_SNAP_DOCKET`, for a long record).
     static let snapDocket = ProcessInfo.processInfo.environment["WH_SNAP_DOCKET"] ?? "D-7"
-    /// A docket whose agent runs in Herdr (`WH_SNAP_HERDR`): the made-up world's acme-web.
-    static let snapHerdr = ProcessInfo.processInfo.environment["WH_SNAP_HERDR"] ?? "D-8"
+    /// An active docket selected by id (`WH_SNAP_ACTIVE`): the made-up world's acme-web, or a fleet docket.
+    static let snapActive = ProcessInfo.processInfo.environment["WH_SNAP_ACTIVE"] ?? "D-8"
     /// The Review docket to show (`WH_SNAP_REVIEW`): its number moves as other dockets open first.
     static let snapReview = ProcessInfo.processInfo.environment["WH_SNAP_REVIEW"] ?? "D-7"
     /// A docket whose code is on this Mac, for its Changes window (`WH_SNAP_CHANGES`).
@@ -67,9 +67,9 @@ enum Snapshot {
         Shot(name: "inbox", place: .inbox),
         // A workspace's shared dockets (docs/teams.md): only against a hub in one.
         Shot(name: "team", place: .team, select: "ACME-1"),
-        // Every agent, Rex's sessions with Herdr's, and a Rex agent's docket.
+        // Every agent across Rex sessions, and an active docket selected by id.
         Shot(name: "agents", place: .agents, select: "D-6"),
-        Shot(name: "docket-herdr", place: .active, select: snapHerdr) { _ in docketTab("docket") },
+        Shot(name: "docket-active", place: .active, select: snapActive) { _ in docketTab("docket") },
         Shot(name: "chat", place: .active, select: snapChat) { _ in docketTab("chat") },
         Shot(name: "reviews", place: .reviews, select: snapReview),
         Shot(name: "board", place: .all),
@@ -158,8 +158,8 @@ enum Snapshot {
         },
         Shot(name: "verify-fixture", place: .inbox, target: .fixture),
         // Images shared with the agents: in the Activity, marked up, and compared.
-        // On the landing docket (Herdr's), which the made-up world sends a mockup to.
-        Shot(name: "images", place: .active, select: snapHerdr) { _ in scroll("activity") },
+        // On the landing docket, which the made-up world sends a mockup to.
+        Shot(name: "images", place: .active, select: snapActive) { _ in scroll("activity") },
         Shot(name: "markup", place: .inbox, target: .markup),
         Shot(name: "compare", place: .inbox, target: .compare),
         // Settings: each tab of what Wheelhouse does on its own.

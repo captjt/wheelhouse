@@ -66,7 +66,7 @@ import Testing
     #expect(SettingsLive.handledReviewKeys(reviewExists: true).contains("review.paused"))
     #expect(SettingsLive.handledBuildKeys(buildExists: false).isEmpty)
     #expect(SettingsLive.handledBuildKeys(buildExists: true).contains("build.gates"))
-    #expect(SettingsLive.handledAgentKeys(buildExists: false, reviewExists: false) == ["runtime"])
+    #expect(SettingsLive.handledAgentKeys(buildExists: false, reviewExists: false).isEmpty)
     #expect(SettingsLive.handledAgentKeys(buildExists: true, reviewExists: false).contains("build.builder"))
     #expect(!SettingsLive.handledAgentKeys(buildExists: true, reviewExists: false).contains("review.checker"))
 

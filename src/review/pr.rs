@@ -276,11 +276,9 @@ impl Pr {
         self.phase.as_deref().unwrap_or("reviewer")
     }
 
-    /// Resolve this PR's effective engine: explicit wins; missing
-    /// is `"v2"`, except `"legacy"` when this hub's spawn runtime is Herdr.
+    /// Resolve this PR's effective engine: explicit wins; missing is `"v2"`.
     pub fn effective_engine(&self) -> &'static str {
-        let herdr = crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr;
-        crate::control::store::effective_engine(self.engine.as_deref(), herdr)
+        crate::control::store::effective_engine(self.engine.as_deref())
     }
 
     /// True when this PR runs through the Fleet v2 dispatcher and publisher.

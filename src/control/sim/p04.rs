@@ -726,9 +726,7 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
     let (control, dockets, proposed_effects) = preseed_store(&state_dir, cfg.asks_per_kind)?;
 
     let rex_world = dir.0.join("rex.json");
-    let hc_world = dir.0.join("hc.json");
     std::fs::write(&rex_world, serde_json::to_string_pretty(&build_rex_world(&home, &code_dir, cfg.rex_panes))?)?;
-    std::fs::write(&hc_world, r#"{"terminals":[],"sent":[],"keys":[],"focused":[],"restarts":0,"n":0,"machines":[]}"#)?;
 
     let hub_log = dir.0.join("hub.log");
     let scripts = repo_root().join("scripts");
@@ -740,7 +738,6 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
             ("WH_SETTINGS", Some(settings_path.as_path())),
             ("WH_REX", Some(fake_rex.as_path())),
             ("WH_WORLD", Some(rex_world.as_path())),
-            ("WH_RUNTIME", Some(Path::new("rex"))),
             ("WH_NOTIFY", Some(Path::new("off"))),
             ("WH_TAILNET", Some(Path::new("off"))),
             ("WH_GH", Some(Path::new("/usr/bin/false"))),
@@ -805,7 +802,6 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
 
         let wh_bin = locate_wh_bin()?;
         let mut cmd = Command::new(&wh_bin);
-        let hc_world_env = ["WH", "HC", "WORLD"].join("_");
         cmd.arg("serve")
             .env("HOME", &home)
             .env("USER", "you")
@@ -820,16 +816,12 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
             .env("WH_TAILSCALE", "/usr/bin/false")
             .env("WH_REX", scripts.join("fake-rex"))
             .env("WH_WORLD", &rex_world)
-            .env("WH_HC", scripts.join("fake-hc"))
-            .env(&hc_world_env, &hc_world)
-            .env("WH_HERDR_APP", "/usr/bin/true")
             .env("WH_BUILD_CONFIG", dir.0.join("none-build.lua"))
             .env("WH_REVIEW_CONFIG", dir.0.join("none-review.lua"))
-            .env("WH_RUNTIME", "rex")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
-        for var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "REX_SESSION", "REX_BLOCK", "REX_CLIENT", "REX_SERVER", "HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"] {
+        for var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "REX_SESSION", "REX_BLOCK", "REX_CLIENT", "REX_SERVER"] {
             cmd.env_remove(var);
         }
         let child = cmd.spawn().with_context(|| format!("spawning {} serve", wh_bin.display()))?;

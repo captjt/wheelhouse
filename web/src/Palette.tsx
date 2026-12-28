@@ -496,9 +496,9 @@ export function Palette({
       {
         id: "set-runtimes",
         group: "Settings",
-        label: "Runtimes: Rex, Herdr",
+        label: "Runtime: Rex",
         icon: <IconSettings size={15} />,
-        keywords: "settings runtime rex herdr terminal",
+        keywords: "settings runtime rex terminal",
         run: () => go("/settings/runtimes"),
       },
       {
@@ -749,9 +749,7 @@ export function StartAgent({
     setBusy(true);
     const useLegacy =
       whereVal.workspace === "folder" &&
-      (Boolean(d?.shared_from || d?.shared_as) ||
-        whereVal.host.startsWith("herdr:") ||
-        (whereVal.host === "local" && spawnRuntime(hub.state) === "Herdr"));
+      Boolean(d?.shared_from || d?.shared_as);
     if (useLegacy) {
       post<{ docket: string; pane?: string; others?: number }>(
         "/api/agents/start",
@@ -885,8 +883,6 @@ function where(
     const label = workers?.find((w) => w.worker === name || w.label === name)?.label ?? name;
     return `A new tab on ${label}'s wheelhouse session`;
   }
-  if (kind === "herdr")
-    return `A new terminal on ${name}, in Herdr's wheelhouse space`;
   if (kind === "rex")
     return `A new tab in ${name}'s wheelhouse session, in Rex`;
   return `A new tab in ${spawnRuntime(s)}'s wheelhouse session`;
@@ -1018,29 +1014,6 @@ export function NewDocket({
     const startIt = () => {
       if (busy || problem) return;
       setBusy(true);
-      const useLegacy =
-        whereVal.workspace === "folder" &&
-        (whereVal.host.startsWith("herdr:") ||
-          (whereVal.host === "local" && spawnRuntime(hub.state) === "Herdr"));
-      if (useLegacy) {
-        post<{ docket: string }>("/api/agents/start", {
-          app,
-          cwd: whereVal.cwd.trim(),
-          prompt: note,
-          title: title || undefined,
-          host: whereVal.host,
-        }).then(
-          (r) => {
-            rememberFolder(whereVal.host, whereVal.cwd.trim());
-            toast(`${r.docket}: ${appName(app)} started in wheelhouse/${r.docket}`);
-            hub.reload();
-            onClose();
-            go(`/d/${r.docket}`);
-          },
-          (e: Error) => (setBusy(false), toast(e.message, "error")),
-        );
-        return;
-      }
       const spec = buildRawRunSpec({ docket: null, app, prompt: note, title, where: whereVal });
       if (!spec) {
         setBusy(false);

@@ -21,11 +21,11 @@ const docket = (o: Partial<Docket>): Docket =>
 
 test("the agents on a docket, the lead first", () => {
   const d = docket({
-    agents: [agent("block:1", { live: live("block:1", "idle") }), agent("herdr:t2", { live: live("herdr:t2", "blocked"), role: "reviewer" }), agent("block:3", { on: false, left: "left" }), agent("block:4")],
-    lead: "herdr:t2",
+    agents: [agent("block:1", { live: live("block:1", "idle") }), agent("block:2", { live: live("block:2", "blocked"), role: "reviewer" }), agent("block:3", { on: false, left: "left" }), agent("block:4")],
+    lead: "block:2",
   });
-  assert.deepEqual(agentsOn(d).map((a) => a.block), ["block:1", "herdr:t2", "block:4"]);
-  assert.deepEqual(liveAgents(d).map((a) => a.block), ["herdr:t2", "block:1"]);
+  assert.deepEqual(agentsOn(d).map((a) => a.block), ["block:1", "block:2", "block:4"]);
+  assert.deepEqual(liveAgents(d).map((a) => a.block), ["block:2", "block:1"]);
   assert.equal(agentLabel(liveAgents(d)[0]), "reviewer");
   assert.equal(agentLabel(agent("block:1", { pane: "" })), "Claude Code");
 });
@@ -37,11 +37,11 @@ test("an older hub's docket: its one agent, while live", () => {
 });
 
 test("an entry names its agent by pane, or falls back to the docket's", () => {
-  const d = docket({ agents: [agent("block:1"), agent("herdr:t2", { role: "tests" })], agent: agent("block:1") });
-  assert.equal(entryBlock({ data: { block: "herdr:t2" } }), "herdr:t2");
+  const d = docket({ agents: [agent("block:1"), agent("block:2", { role: "tests" })], agent: agent("block:1") });
+  assert.equal(entryBlock({ data: { block: "block:2" } }), "block:2");
   assert.equal(entryBlock({ data: { agent: { block: "block:1" } } }), "block:1");
-  assert.equal(entryBlock({ actor: { type: "agent", block: "herdr:t2" }, data: {} }), "herdr:t2");
-  assert.equal(agentOfEntry(d, { data: { block: "herdr:t2" } })?.block, "herdr:t2");
+  assert.equal(entryBlock({ actor: { type: "agent", block: "block:2" }, data: {} }), "block:2");
+  assert.equal(agentOfEntry(d, { data: { block: "block:2" } })?.block, "block:2");
   assert.equal(agentOfEntry(d, { data: {} }), undefined, "an old entry on a docket that's had several: no one's in particular");
   const one = docket({ agents: [agent("block:1")], agent: agent("block:1") });
   assert.equal(agentOfEntry(one, { data: {} })?.block, "block:1", "an old entry on a docket with one: its agent");

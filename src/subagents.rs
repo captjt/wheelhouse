@@ -99,7 +99,7 @@ pub fn is_remote_host(host: Option<&str>, local_worker: Option<&str>) -> bool {
     if let Some(label) = h.strip_prefix("worker:") {
         return local_worker.is_none_or(|local| local != label);
     }
-    h.starts_with("rex:") || h.starts_with("herdr:")
+    h.starts_with("rex:")
 }
 
 /// Parent claim liveness used to resolve non-terminal subagent states.
@@ -2826,10 +2826,10 @@ mod tests {
             },
             Claim {
                 app: "claude".into(),
-                label: "herdr-build".into(),
+                label: "rex-build".into(),
                 cwd: cwd.clone(),
                 session: None,
-                host: Some("herdr:mbp".into()),
+                host: Some("rex:mbp".into()),
                 block: Some("b3".into()),
                 round: None,
                 from: 0,

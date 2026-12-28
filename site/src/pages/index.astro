@@ -74,7 +74,7 @@ const install = ["git clone https://github.com/captjt/wheelhouse ~/src/wheelhous
   <!-- What it follows -->
   <section class="strip wrap" aria-label="What Wheelhouse works with">
     <div><span class="strip-k">Agents</span><span>Claude Code</span><span>Codex</span><span>Antigravity</span><span>Pi</span></div>
-    <div><span class="strip-k">Runtimes</span><span>Rex</span><span>Herdr <Experimental of="herdr" tag /></span></div>
+    <div><span class="strip-k">Runtime</span><span>Rex</span></div>
     <div><span class="strip-k">With</span><span>GitHub</span><span>Linear</span><span>Tailscale</span></div>
   </section>
 
@@ -373,22 +373,21 @@ D-6  Retry failed webhook deliveries
     </div>
   </section>
 
-  <!-- Runtimes -->
+  <!-- Runtime -->
   <section class="section wrap" id="runtimes">
     <div class="section-head">
       <p class="kicker">Built on Rex</p>
       <h2>One list of agents, wherever they run.</h2>
       <p>
         Every agent in a <a href="https://www.superlogical.com/rex">Rex</a> pane is on one list, with its state and its
-        docket, and several can work one docket. Wheelhouse can follow <span class="nowrap"
-          ><a href="/concepts/runtimes/#herdr">Herdr</a> <Experimental of="herdr" tag /></span
-        > beside it too, and agents message each other across the two.
+        docket, and several can work one docket. Wheelhouse follows Rex sessions on this Mac, on other Rex hosts, and
+        across enrolled Macs in a fleet.
       </p>
     </div>
     <Window
       name="agents"
       title="Agents"
-      alt="The Agents view: agents in Rex's acme-api and storefront sessions and in Herdr's acme-web space, each session tagged with its runtime, and each agent with its state and docket"
+      alt="The Agents view: agents in Rex's acme-api and storefront sessions, each agent with its state and docket"
     />
   </section>
 

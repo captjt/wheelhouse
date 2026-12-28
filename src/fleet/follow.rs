@@ -435,10 +435,7 @@ async fn hello(shared: &Shared, node: &str) -> Result<Value> {
     let sent = link::now_ms();
     let h = call(shared, node, "GET", "/fleet/v1/hello", None).await?;
     let back = link::now_ms();
-    let (banner, incompatible, macs) = keep_hello(shared, node, &h, sent, back)?;
-    if !macs.is_empty() {
-        theirs_in_herdr(shared, node, &macs).await;
-    }
+    let (banner, incompatible) = keep_hello(shared, node, &h, sent, back)?;
     if incompatible {
         bail!("{}", banner.unwrap_or_default());
     }
@@ -446,7 +443,7 @@ async fn hello(shared: &Shared, node: &str) -> Result<Value> {
 }
 
 /// What a peer's `hello` says, kept: its clock, its build, its servers.
-fn keep_hello(shared: &Shared, node: &str, h: &Value, sent: i64, back: i64) -> Result<(Option<String>, bool, Vec<String>)> {
+fn keep_hello(shared: &Shared, node: &str, h: &Value, sent: i64, back: i64) -> Result<(Option<String>, bool)> {
     let mut core = shared.lock();
     let r = core.link.roster.clone().ok_or_else(|| anyhow!("not in a fleet"))?;
     ensure!(h["fleet"] == r.id.as_str(), "{node} is in another fleet ({})", h["fleet"]);
@@ -456,16 +453,12 @@ fn keep_hello(shared: &Shared, node: &str, h: &Value, sent: i64, back: i64) -> R
     let (banner, incompatible) = link::compare(&me, h, node);
     // Which runtime servers are the peer's: this hub keeps off them.
     let own = core.store.own().to_string();
-    let mut macs = Vec::new();
     for s in h["servers"].as_array().into_iter().flatten().take(64) {
         if let Ok(s) = serde_json::from_value::<fs::Server>(s.clone())
             && s.node == node
             && matches!(s.runtime.as_str(), "rex" | "mac")
             && crate::runtime::rex::endpoint_host(&s.server).as_deref() == Some(s.server.as_str())
         {
-            if s.runtime == "mac" {
-                macs.push(s.server.clone());
-            }
             let _ = fs::server_put(core.store.conn(), &fs::Server { label: None, ..s }, &own);
         }
     }
@@ -493,29 +486,10 @@ fn keep_hello(shared: &Shared, node: &str, h: &Value, sent: i64, back: i64) -> R
     l.incompatible = incompatible;
     link::refresh_foreign(&mut core);
     let _ = core.events.send(json!({ "type": "fleet" }));
-    Ok((banner, incompatible, macs))
+    Ok((banner, incompatible))
 }
 
 // ---- whose servers ----
-
-/// The Herdr machines reached at one of a peer's own host names: its own,
-/// with its own hub, so this hub keeps off their terminals.
-async fn theirs_in_herdr(shared: &Shared, node: &str, macs: &[String]) {
-    let Ok(machines) = crate::runtime::herdr::Herdr.machines().await else { return };
-    let mut core = shared.lock();
-    let own = core.store.own().to_string();
-    for m in machines {
-        let (Some(name), Some(host)) = (m["name"].as_str(), m["host"].as_str().and_then(crate::runtime::rex::endpoint_host)) else { continue };
-        if macs.contains(&host) && name.len() <= 64 {
-            let s = fs::Server { runtime: "herdr".into(), server: name.to_string(), node: node.to_string(), label: Some(host) };
-            let known = core.link.foreign("herdr").contains(name);
-            if fs::server_put(core.store.conn(), &s, &own).unwrap_or(false) && !known {
-                say!("fleet: Herdr's machine {name} is {node}'s, with its own hub: its terminals aren't followed here");
-            }
-        }
-    }
-    link::refresh_foreign(&mut core);
-}
 
 /// Which runtime servers are this Mac's own: its Rex's host names and its
 /// own names, for its peers to keep off.

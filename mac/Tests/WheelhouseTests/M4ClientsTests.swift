@@ -394,8 +394,15 @@ private func sampleLineageDict(
     #expect((localSpec["placement"] as? [String: Any])?["mode"] as? String == "this_device")
     #expect((localSpec["workspace"] as? [String: Any])?["kind"] as? String == "folder")
 
-    ps.host = "herdr:dgx"
-    #expect(ps.buildRawRunSpec(docket: "D-40", app: "claude-code") == nil) // Herdr not sent to /api/v1/placement/preview
+    ps.host = "rex:studio"
+    let rexSpec = try #require(ps.buildRawRunSpec(docket: "D-40", app: "claude-code"))
+    let rexPlacement = try #require(rexSpec["placement"] as? [String: Any])
+    #expect(rexPlacement["mode"] as? String == "basic")
+    #expect(rexPlacement["host"] as? String == "rex:studio")
+
+    ps.host = "tmux:dgx"
+    #expect(ps.buildRawRunSpec(docket: "D-40", app: "claude-code") == nil) // invalid host not sent to /api/v1/placement/preview
+    ps.host = "local"
 
     ps.workspace = .git
     ps.repo = "bad-repo"

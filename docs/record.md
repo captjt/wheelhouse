@@ -34,7 +34,7 @@ entries still read.
 | `type` | `id` | More |
 | --- | --- | --- |
 | `person` | The person's handle | |
-| `agent` | `<app>@<node>`, such as `claude-code@studio`, or `claude-code@local` on a hub with no node id | `block` (its pane: a Rex block, or `herdr:<terminal>` in Herdr; see [runtimes.md](runtimes.md)), `session` (the agent's own session id) |
+| `agent` | `<app>@<node>`, such as `claude-code@studio`, or `claude-code@local` on a hub with no node id | `block` (its Rex pane id; see [runtimes.md](runtimes.md)), `session` (the agent's own session id) |
 | `hub` | `hub@<node>`, or `hub@local` | |
 
 The hub fills `actor` in from where a request came from. A caller never
@@ -117,11 +117,11 @@ Verify adds. The protocols write others (`question`, `decision`,
 
 | Kind | Writer | `data` |
 | --- | --- | --- |
-| `open` | any | `protocol` (`agent` or `none`), `title_source` (`pane`, `prompt`, `person`), and for an agent `agent`: `{app, host, block, rex_session, pane, cwd}` (`rex_session` is the session's name in either runtime: a Rex session, or a Herdr space) |
+| `open` | any | `protocol` (`agent` or `none`), `title_source` (`pane`, `prompt`, `person`), and for an agent `agent`: `{app, host, block, rex_session, pane, cwd}` (`rex_session` is the Rex session's name) |
 | `claim` | hub | An agent is on the docket, or claims it again: `agent` as in `open` (its `block` is the agent's key), `session`, `source` (`startup`, `resume`, `clear`, `compact`, `fork`, `wheelhouse` when Wheelhouse started it, `join` for `wh join`), and `role` and `round` when a protocol or `wh join --role` gives one. A docket has any number of agents, one per pane |
 | `note` | person, agent, hub | `via`: `prompt` (you typed it to the agent), `message` (another agent's message, delivered), or absent (a note on the docket) |
 | `turn` | hub | An agent's turn ended. `body` is its last message, when its hook sent one. `state` is what the agent reported after the turn (`done`, `idle`), `block` the agent's pane |
-| `observed` | hub | Something the hub saw in the pane's runtime or accepted from a worker: `what` (`blocked`, `error`, `run`, `adopted_pane`, `check-report`), `kind`, `record`, `block`. Worker-reported `check-report` entries carry `reported_by {worker, label}` and are marked `said` |
+| `observed` | hub | Something the hub saw in Rex or accepted from a worker: `what` (`blocked`, `error`, `run`, `adopted_pane`, `check-report`), `kind`, `record`, `block`. Worker-reported `check-report` entries carry `reported_by {worker, label}` and are marked `said` |
 | `set` | person, hub | Any of `title`, `title_source`, `status`, `hold`. Done on your word, without evidence: `on: "word"` and `reason` (docs/verify.md). `hold` is the reason it's held, or `null` to resume |
 | `release` | hub | One agent left the docket: `block` (its pane) and `reason`. An older `release` with no `block` means every agent left |
 | `check` | hub | A witnessed check (docs/verify.md): `name`, `command`, `required`, `repo`, `head` (the commit it ran at), `base`, `dirty`, `patch` (`sha256:` of the diff it covered), `exit` (null when it timed out), `ok`, `ms`, `output` (`sha256:` of its output), `run`, `why`. `blobs` names the output and the patch. `evidence::view` shows both witnessed `check` entries and worker-reported `observed` (`what: "check-report"`, marked `said`) entries without letting a reported check overwrite a witnessed check or satisfy the done rule |
@@ -226,7 +226,9 @@ reordered entry fails 1 or 3. A changed or lost file fails 6.
 What a passing check means: since each entry was written, nothing in it has
 changed, nothing was removed, added in between or reordered, each was signed
 by the key it names, and each file is as it was. It doesn't mean an entry is
-true: its mark says how it's known.
+true: its mark says how it's known. Historical docket records carrying older
+`herdr:*` block ids still fold and verify cleanly with `wh verify`, even
+though the live Herdr runtime has been removed.
 
 ## Export
 

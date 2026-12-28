@@ -360,7 +360,7 @@ export function itemSession(it: InboxItemLike): string | null {
   return it.live?.rex_session || it.d.live?.rex_session || it.d.agent?.rex_session || it.d.session || null;
 }
 
-/** Derives the pane runtime ("herdr" | "rex") for an Inbox item, if any. */
+/** Derives the pane runtime ("rex") for an Inbox item, if any. */
 export function itemRuntime(it: InboxItemLike): RuntimeName | null {
   if (it.live?.runtime) return it.live.runtime;
   if (it.live?.block) return runtimeOf(it.live.block);
@@ -398,11 +398,10 @@ export function inboxFacets<T extends InboxItemLike>(
     const rt = itemRuntime(it);
     if (rt) runtimes.add(rt);
   }
-  const rtOrder = (r: RuntimeName) => (r === "rex" ? 0 : 1);
   return {
     repos: [...repos].sort((a, b) => a.localeCompare(b)),
     sessions: [...sessions].sort((a, b) => a.localeCompare(b)),
-    runtimes: [...runtimes].sort((a, b) => rtOrder(a) - rtOrder(b)),
+    runtimes: [...runtimes].sort((a, b) => a.localeCompare(b)),
   };
 }
 

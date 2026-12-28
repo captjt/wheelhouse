@@ -93,9 +93,9 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
 
 ## Built on Rex
 
-Wheelhouse is built around [Rex](https://www.superlogical.com/rex), the
-recommended runtime shown across the docs. Wheelhouse follows Rex's
-sessions and panes, and never draws a terminal itself:
+Wheelhouse is built around [Rex](https://www.superlogical.com/rex).
+Wheelhouse follows Rex's sessions and panes behind one runtime adapter
+([docs/runtimes.md](docs/runtimes.md)), and never draws a terminal itself:
 
 - **One list of agents.** Every agent in a Rex pane gets a docket, in the
   Inbox, Active list, Agents view and sessions.
@@ -110,22 +110,11 @@ sessions and panes, and never draws a terminal itself:
 - **Answer it from anywhere.** Approve a prompt, queue a prompt, read the
   screen, or **Open in Rex**, from the Mac, the menu bar or your phone.
   The prompt is read again from Rex before a key goes in.
-- **Herdr, too (experimental).** Wheelhouse can also follow
-  [Herdr](https://herdr.dev) ([herdr-core](https://herdr.dev/core/) 0.1.20
-  or later), beside Rex or instead of it: its agents join the same lists,
-  and agents message each other across the two. Herdr support is newer,
-  and has had less use than Rex. Pick where new agents open in Settings →
-  Runtimes. Each runtime is an adapter behind the same verbs (identify,
-  observe, deliver, lay out): [docs/runtimes.md](docs/runtimes.md).
 
 <table>
   <tr>
-    <td><img src="docs/images/agents-light.png" alt="The Agents view: agents in Rex's acme-api and storefront sessions and in Herdr's acme-web space, each session tagged with its runtime, and each agent with its state and docket"></td>
-    <td><img src="docs/images/runtimes-light.png" alt="Settings, Runtimes: new agents open in Rex, and both runtimes are followed, each with its agents"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/images/mac-agents-light.png" alt="Wheelhouse.app's Agents: Rex's acme-api and storefront and Herdr's acme-web, each tagged with its runtime, and the webhook retries agent's docket beside them, in Rex"></td>
-    <td><img src="docs/images/mac-settings-agents-dark.png" alt="Wheelhouse.app's Settings in dark mode: Runtimes, where new agents open and each runtime's state, above Build's and Review's agents"></td>
+    <td><img src="docs/images/agents-light.png" alt="The Agents view: agents in Rex's acme-api and storefront sessions, each agent with its state and docket"></td>
+    <td><img src="docs/images/mac-agents-light.png" alt="Wheelhouse.app's Agents: Rex's acme-api and storefront sessions, and the webhook retries agent's docket beside them"></td>
   </tr>
 </table>
 
@@ -320,10 +309,8 @@ every engineer's hub keeps a copy it checks entry by entry.
 
 ## Requirements
 
-- macOS and [Rex](https://www.superlogical.com/rex), with the `rex` CLI.
-  [Herdr](https://herdr.dev) ([herdr-core](https://herdr.dev/core/) 0.1.20
-  or later, with the `hc` CLI) works too, beside Rex or instead of it, and
-  is experimental: see [docs/runtimes.md](docs/runtimes.md)
+- macOS and [Rex](https://www.superlogical.com/rex), with the `rex` CLI:
+  see [docs/runtimes.md](docs/runtimes.md)
 - [Rust](https://rustup.rs) 1.88 or later, [Node](https://nodejs.org) 22.18
   or later, and [just](https://github.com/casey/just) (`brew install just`)
 - Xcode 26 (Swift 6.2), for Wheelhouse.app
@@ -431,9 +418,9 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh attach FILE\|URL [--title T] [--docket D-4]` | Keep a file (pinned by its hash) or a link with a docket |
 | `wh images [D-4]`, `wh attach SHOT.png --against N` | A docket's images as files an agent opens; keep a screenshot to compare with image #N ([docs/images.md](docs/images.md)) |
 | `wh call FILE --docket D-4` | (Experimental) A call's transcript, kept on its docket: the Listener proposes what it settled (the intent revised, decisions, work and questions for its agents), to apply or ignore |
-| `wh start [--codex\|--agy\|--pi] [-C DIR] [--docket D-4] [--host rex:studio] "prompt"` | Start an agent on a new docket, or on one you have (beside any agents already on it), in Rex (or Herdr, with `runtime` set); `--host` starts it on a Rex host or Herdr machine, with `-C` a folder there |
+| `wh start [--codex\|--agy\|--pi] [-C DIR] [--docket D-4] [--host rex:studio] "prompt"` | Start an agent on a new docket, or on one you have (beside any agents already on it), in Rex; `--host` starts it on another Rex host, with `-C` a folder there |
 | `wh join D-4 [--role R]`, `wh leave` | From an agent's pane: put it on a docket beside the agents there, or take it off its docket |
-| `wh send --to ADDR "text"`, `wh reply N "text"`, `wh whoami`, `wh name NAME` | From an agent's pane, in either runtime: message another agent (`api/builder`, `reviewer`, `herdr:wheelhouse/D-12`, `herdr:t2h`), every agent on a docket (`@D-12`), or you (`--to me`); answer; where you are; name your pane |
+| `wh send --to ADDR "text"`, `wh reply N "text"`, `wh whoami`, `wh name NAME` | From an agent's pane: message another agent (`api/builder`, `reviewer`, `rex:D-12`), every agent on a docket (`@D-12`), or you (`--to me`); answer; where you are; name your pane |
 | `wh run start [--on W\|--auto\|--pool P] [-C DIR\|--repo R --head SHA] "prompt"`, `wh run ls\|show\|why\|follow\|cancel\|retry\|mark-lost\|resolve` | (Experimental) Start an agent as a run, on a worker you pick or wherever it fits, and follow it by its name (`S-12/r1`) |
 | `wh workers ls\|show\|invite\|grant\|config\|drain\|undrain\|revoke`, `wh pools ls\|show\|set\|rm`, `wh providers ls\|show\|grant\|drain\|undrain\|revoke`, `wh worker serve\|enroll\|status\|rotate\|leave` | (Experimental) On the Studio, manage workers (including live `config.v1` overrides), pools, and providers; on a worker Mac, run a thin daemon (`wh worker serve`) or inspect its link |
 | `wh auth token create [--label NAME] [--save]`, `ls`, `revoke ID` | Mint, list, or revoke `whown1_` owner bearer tokens for remote CLI and reverse-proxy API access |
@@ -453,7 +440,7 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh remember "…" [--type T] [--cite C] [--replaces ID]`, `wh recall WORDS`, `wh forget ID` | Keep a memory for this repo, find what fits, retire one ([docs/memory.md](docs/memory.md)) |
 | `wh memory list\|accept\|import\|stats\|model\|key` | A repo's memories; accept an agent's; import a Claude Code memory folder; what agents were handed; fetch the embedding model; a key for the pick |
 | `wh settings list\|get\|set\|edit\|history\|restore\|migrate` | Inspect, change, edit in `$EDITOR`, restore from `.history/`, or migrate `review.lua` data into `settings.json` ([docs/settings.md](docs/settings.md)) |
-| `wh up`, `down`, `logs`, `status` | The hub at login; its log; what it sees, Rex and Herdr each |
+| `wh up`, `down`, `logs`, `status` | The hub at login; its log; what it sees in Rex |
 | `wh web [--publish]` | The app's address on your tailnet |
 | `wh hooks [install\|remove]`, `wh skill [install\|remove]` | Claude Code's, Codex's, and Antigravity's hooks, and Pi's extension; the agents' skill |
 | `wh setup-linear` | Store a Linear API key in the Keychain |
@@ -522,8 +509,8 @@ odd setups.
 
 ## How it works
 
-- **The hub** (`wh serve`) follows Rex's events (and Herdr's) and mirrors
-  their sessions, panes and each agent's program status
+- **The hub** (`wh serve`) follows Rex's events and mirrors
+  its sessions, panes and each agent's program status
   ([docs/runtimes.md](docs/runtimes.md)). An agent pane gets a docket;
   Claude Code's, Codex's, and Antigravity's hooks, and Pi's extension, add
   your prompts and their turns. A laptop enrolled with a Studio can also
@@ -537,7 +524,7 @@ odd setups.
   and, through Tailscale, on your phone. Both follow the hub's API and its
   server-sent events. While Wheelhouse.app listens, it posts the Mac's
   notifications, with their actions; the hub posts none of its own.
-- **Review and Build** run agents in panes of their own, in Rex (or Herdr), with a wall
+- **Review and Build** run agents in panes of their own, in Rex, with a wall
   around them, and keep their working state per PR or docket.
 
 [DESIGN.md](DESIGN.md) has the why. [docs/roadmap.md](docs/roadmap.md) has
@@ -554,7 +541,7 @@ doesn't.
 
 ```sh
 just check          # what a pull request needs to pass (there's no CI: run it)
-just e2e            # a Build end to end in Rex and in Herdr, both runtimes together, and several agents on one docket, with stand-ins for both, gh, GitHub and Linear, side by side
+just e2e            # a Build end to end, the Rex runtime, and several agents on one docket, with stand-ins for Rex, gh, GitHub and Linear, side by side
 just app            # build Wheelhouse.app into ~/Applications
 just dev-install    # Wheelhouse Dev: this checkout beside your everyday one, never meeting it
 just dev            # the web app with hot reload on :5180, against a running hub

@@ -202,7 +202,7 @@ impl Scratch {
         }
         std::fs::write(&world_path, wv.to_string()).unwrap();
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
-        let env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path)), ("WH_RUNTIME", Some(Path::new("rex")))]);
+        let env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&world_path))]);
         let shared = Shared::new(crate::hub::test_core());
         let mut tasks = vec![tokio::spawn(crate::runtime::rex::follow(shared.clone())), tokio::spawn(crate::runtime::rex::follow_hosts(shared.clone()))];
         let sock = dir.0.join("w.sock");
@@ -561,16 +561,15 @@ async fn a_start_not_bound_in_time_is_502_outcome_unknown() {
     assert!(e.body["error"].as_str().unwrap().contains("wh run show"), "{}", e.body);
 }
 
-/// The Herdr row (Rex only): a Herdr start keeps M0's body, with
-/// no run and nothing through `submit`.
+/// Invalid hosts such as `herdr:dgx` are refused before submit.
 #[tokio::test]
-async fn a_herdr_start_takes_the_legacy_path_with_no_run() {
+async fn an_invalid_herdr_host_start_is_refused_before_submit() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
     let h = Scratch::new("herdr", json!({})).await;
     let before = SUBMITS.load(Ordering::Relaxed);
     let (status, v) = h.post_start(json!({ "app": "claude", "cwd": "~", "host": "herdr:dgx", "prompt": "x" }), None).await;
-    assert_eq!(status, 400, "no Herdr here: M0's refusal, {v}");
-    assert!(v.get("code").is_none(), "M0's body, as today: {v}");
+    assert_eq!(status, 400, "invalid host refused, {v}");
+    assert_eq!(v["code"], "invalid_spec", "{v}");
     assert_eq!(h.runs(), 0);
     assert_eq!(SUBMITS.load(Ordering::Relaxed), before, "not through submit");
 }
@@ -742,7 +741,7 @@ fn a_dispatched_runs_policy_carries_its_launch() {
     let l = p.launch.expect("A10 issues no Activate without it");
     assert_eq!(l.argv, ["claude", "--", "Fix the flaky retry test"]);
     assert_eq!(l.cwd, "/Users/you/git/api");
-    assert_eq!(l.unset, ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"]);
+    assert!(l.unset.is_empty());
     assert!(!l.env.contains_key("PATH"));
     assert_eq!((p.session_label.as_str(), p.label.as_deref(), p.shown.as_deref()), ("wheelhouse", None, Some("/Users/you/git/api")));
     // A controller's own argv; a basic run has no Launch (no wrapper there).
@@ -1109,8 +1108,8 @@ fn the_launch_sites_are_only_the_ones_section_7_2_names() {
     found.sort();
     let allowed = ["build/address.rs", "build/prereview.rs", "build/steps.rs", "review/panes.rs", "review/rounds.rs", "start.rs"];
     let unexpected: Vec<&String> = found.iter().filter(|f| !allowed.contains(&f.as_str())).collect();
-    assert!(unexpected.is_empty(), "a launch outside the dispatcher, Review, Build and Herdr's legacy branch: {unexpected:?}");
-    // start.rs opens a pane in one place: `start::open`, for the basic path and the Herdr legacy branch.
+    assert!(unexpected.is_empty(), "a launch outside the dispatcher, Review, Build and legacy shared-docket branch: {unexpected:?}");
+    // start.rs opens a pane in one place: `start::open`, for the basic path and the legacy branch.
     assert_eq!(found.iter().filter(|f| f.as_str() == "start.rs").count(), 1, "{found:?}");
     let start = std::fs::read_to_string(root.join("start.rs")).unwrap();
     assert!(start.contains("let opened = open(&plan.host,") && start.contains("let opened = open(&host, bin, app,"), "both through start::open");

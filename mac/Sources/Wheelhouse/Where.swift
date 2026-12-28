@@ -1,16 +1,16 @@
 import AppKit
 import SwiftUI
 
-// Where an agent starts: the host (this Mac, a Herdr machine, a Rex host) and
+// Where an agent starts: the host (this Mac, an enrolled worker, a Rex host) and
 // a folder on it, typed or browsed. New docket's Agent mode and Start an
 // agent both use it, as the web app's (web/src/Where.tsx) does. The hub
 // lists hosts and folders (GET /api/hosts, /api/hosts/browse; src/hosts.rs).
 
 /// A place an agent can start, as GET /api/hosts or enrolled Owner host workers list it.
 struct HostInfo: Hashable, Identifiable {
-    /// `local`, `worker:<id>`, `herdr:<machine>` or `rex:<label>`.
+    /// `local`, `worker:<id>`, or `rex:<label>`.
     let id: String
-    /// `local`, `worker`, `herdr` or `rex`.
+    /// `local`, `worker`, or `rex`.
     let kind: String
     let name: String
     let title: String
@@ -24,7 +24,7 @@ struct HostInfo: Hashable, Identifiable {
     /// One the hub listed: nothing it can't be (a host's id is what the hub
     /// takes back, so an odd one is left out, not sent).
     init?(_ j: JSON) {
-        guard let id = j["id"].str, Where.hostOk(id), let kind = j["kind"].str, ["local", "worker", "herdr", "rex"].contains(kind) else { return nil }
+        guard let id = j["id"].str, Where.hostOk(id), let kind = j["kind"].str, ["local", "worker", "rex"].contains(kind) else { return nil }
         let name = j["name"].text ?? id
         self.init(id: id, kind: kind, name: Where.shown(name, max: 64), title: Where.shown(j["title"].text ?? name, max: 120), ready: j["ready"].bool, note: j["note"].text.map { Where.shown($0, max: 160) })
     }
@@ -37,7 +37,7 @@ struct HostInfo: Hashable, Identifiable {
     /// being checked, never taken for This Mac.
     static func pending(_ id: String) -> HostInfo {
         let (kind, name) = Where.split(id)
-        let resolvedKind = kind == "worker" ? "worker" : kind == "rex" ? "rex" : "herdr"
+        let resolvedKind = kind == "worker" ? "worker" : "rex"
         return HostInfo(id: id, kind: resolvedKind, name: name, title: name, ready: false, note: "checking")
     }
 
@@ -45,11 +45,10 @@ struct HostInfo: Hashable, Identifiable {
     var isWorker: Bool { kind == "worker" }
     /// What the picker calls it: "This Mac", or its name.
     var label: String { isLocal ? "This Mac" : name }
-    /// Its runtime, in words.
+    /// Its kind, in words.
     var kindWords: String {
         switch kind {
         case "worker": "Enrolled worker"
-        case "herdr": "Herdr machine"
         case "rex": "Rex host"
         default: "this Mac"
         }
@@ -58,8 +57,7 @@ struct HostInfo: Hashable, Identifiable {
         switch kind {
         case "local": "desktopcomputer"
         case "worker": "macmini"
-        case "rex": "server.rack"
-        default: "externaldrive.connected.to.line.below"
+        default: "server.rack"
         }
     }
 }
@@ -108,7 +106,7 @@ enum Where {
     static func hostOk(_ id: String) -> Bool {
         if id == "local" { return true }
         let (kind, name) = split(id)
-        guard kind == "herdr" || kind == "rex" || kind == "worker", !name.isEmpty, name.count <= 64, !name.hasPrefix("-") else { return false }
+        guard kind == "rex" || kind == "worker", !name.isEmpty, name.count <= 64, !name.hasPrefix("-") else { return false }
         return name.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || ".-_".unicodeScalars.contains($0)) }
     }
 
@@ -234,7 +232,6 @@ enum Where {
     static func words(_ host: HostInfo, runtime: String) -> String {
         switch host.kind {
         case "worker": "A managed run pinned to \(host.name)'s folder"
-        case "herdr": "A new terminal on \(host.name), in Herdr's wheelhouse space"
         case "rex": "A new tab in \(host.name)'s wheelhouse session, in Rex"
         default: "A new tab in \(runtime)'s wheelhouse session"
         }
@@ -833,10 +830,10 @@ struct PlacementState: Equatable, Sendable {
     }
 
     /// Build a `RawRunSpec` for `/api/v1/placement/preview` or `/api/v1/runs`.
-    /// Returns nil when incomplete or for a Herdr host.
+    /// Returns nil when incomplete or for an invalid host.
     func buildRawRunSpec(docket: String?, app: String, prompt: String? = nil, title: String? = nil) -> [String: Any]? {
         guard problem == nil else { return nil }
-        if workspace == .folder && host.hasPrefix("herdr:") { return nil }
+        if workspace == .folder && !Where.hostOk(host) { return nil }
         let targetObj: [String: Any] = docket.map { ["kind": "docket", "docket": $0] } ?? ["kind": "new_docket"]
         let workspaceObj: [String: Any]
         if workspace == .git {
@@ -1055,82 +1052,80 @@ struct PlacementPicker: View {
                 .padding(.leading, labelWidth + 12)
             }
 
-            if state.workspace == .git || !state.host.hasPrefix("herdr:") {
-                HStack(spacing: 12) {
-                    Text("Target")
-                        .foregroundStyle(.secondary)
-                        .frame(width: labelWidth, alignment: .leading)
-                    if state.workspace == .folder {
-                        if let wLabel = pinnedWorkerLabel {
-                            Text("Pinned to \(wLabel) (enrolled worker)")
-                                .font(.system(size: 12))
-                                .foregroundStyle(K.text2)
-                        } else if state.host.hasPrefix("rex:") {
-                            Text("\(Where.split(state.host).1) (Rex host)")
-                                .font(.system(size: 12))
-                                .foregroundStyle(K.text2)
-                        } else {
-                            Text("This Mac (folder runs stay local)")
-                                .font(.system(size: 12))
-                                .foregroundStyle(K.text2)
-                        }
+            HStack(spacing: 12) {
+                Text("Target")
+                    .foregroundStyle(.secondary)
+                    .frame(width: labelWidth, alignment: .leading)
+                if state.workspace == .folder {
+                    if let wLabel = pinnedWorkerLabel {
+                        Text("Pinned to \(wLabel) (enrolled worker)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(K.text2)
+                    } else if state.host.hasPrefix("rex:") {
+                        Text("\(Where.split(state.host).1) (Rex host)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(K.text2)
                     } else {
-                        Menu {
-                            ForEach(shownTargets, id: \.label) { t in
-                                let key = PlacementState.targetKey(t)
-                                let note = PlacementState.targetNote(t)
-                                Button {
-                                    state.target = PlacementState.choice(from: t)
-                                } label: {
-                                    let text = note.isEmpty ? t.label : "\(t.label) (\(note))"
-                                    if key == state.target.key {
-                                        Label(text, systemImage: "checkmark")
-                                    } else {
-                                        Text(text)
-                                    }
+                        Text("This Mac (folder runs stay local)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(K.text2)
+                    }
+                } else {
+                    Menu {
+                        ForEach(shownTargets, id: \.label) { t in
+                            let key = PlacementState.targetKey(t)
+                            let note = PlacementState.targetNote(t)
+                            Button {
+                                state.target = PlacementState.choice(from: t)
+                            } label: {
+                                let text = note.isEmpty ? t.label : "\(t.label) (\(note))"
+                                if key == state.target.key {
+                                    Label(text, systemImage: "checkmark")
+                                } else {
+                                    Text(text)
                                 }
                             }
-                        } label: {
-                            Text(selectedRow?.label ?? fallbackTargetLabel)
                         }
-                        .menuStyle(.button)
-                        .fixedSize()
-                        if let row = selectedRow {
-                            let note = PlacementState.targetNote(row)
-                            if !note.isEmpty {
-                                Text(note)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(row.reachable ? K.muted : K.blocked)
-                                    .lineLimit(1)
-                            }
-                        }
+                    } label: {
+                        Text(selectedRow?.label ?? fallbackTargetLabel)
                     }
-                    Spacer(minLength: 0)
-                }
-
-                HStack(spacing: 12) {
-                    Text("Priority")
-                        .foregroundStyle(.secondary)
-                        .frame(width: labelWidth, alignment: .leading)
-                    Picker("", selection: $state.priority) {
-                        ForEach(Self.priorityOptions, id: \.0) { opt in
-                            Text(opt.1).tag(opt.0)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+                    .menuStyle(.button)
                     .fixedSize()
-                    Spacer(minLength: 0)
+                    if let row = selectedRow {
+                        let note = PlacementState.targetNote(row)
+                        if !note.isEmpty {
+                            Text(note)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(row.reachable ? K.muted : K.blocked)
+                                .lineLimit(1)
+                        }
+                    }
                 }
+                Spacer(minLength: 0)
+            }
 
-                HStack(spacing: 12) {
-                    Text("Requires")
-                        .foregroundStyle(.secondary)
-                        .frame(width: labelWidth, alignment: .leading)
-                    TextField("Optional: tool:xcodebuild, label:gpu", text: $state.requires)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12))
+            HStack(spacing: 12) {
+                Text("Priority")
+                    .foregroundStyle(.secondary)
+                    .frame(width: labelWidth, alignment: .leading)
+                Picker("", selection: $state.priority) {
+                    ForEach(Self.priorityOptions, id: \.0) { opt in
+                        Text(opt.1).tag(opt.0)
+                    }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 12) {
+                Text("Requires")
+                    .foregroundStyle(.secondary)
+                    .frame(width: labelWidth, alignment: .leading)
+                TextField("Optional: tool:xcodebuild, label:gpu", text: $state.requires)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
             }
 
             previewStrip

@@ -33,8 +33,8 @@ them. Fleets are experimental.
 | GitHub writes | The Studio's publisher only | Each Mac with its own `gh`; Review and Build's intake on one Mac at a time |
 | Set up with | `wh workers invite`, `wh worker enroll` | `wh fleet init`, `wh fleet join`, `wh fleet add` |
 
-Both need Wheelhouse on each Mac, on the same build, with Tailscale signed
-in as you. A fleet runs agents in Rex only.
+Both need Wheelhouse and Rex on each Mac, on the same build, with
+Tailscale signed in as you.
 
 ### What lives where
 
@@ -64,14 +64,9 @@ Mac. A start made on the laptop goes:
   So a docket started on the laptop is `S-13`, and its run is placed on
   the laptop unless you say otherwise.
 
-Some starts make no run, and take the path they always have:
-
-- **Herdr.** An agent started in Herdr (`--host herdr:<machine>`, or on a
-  Mac whose agents open in Herdr), and Review or Build on such a Mac.
-  `POST /api/v1/runs` refuses them: "A fleet runs agents in Rex only."
-- **A Teams workspace's shared docket** (`ACME-12`). A start, `wh join` or
-  `wh leave` on one works as it always has; `POST /api/v1/runs` refuses
-  it.
+One kind of start makes no run, and takes the path it always has: a Teams
+workspace's shared docket (`ACME-12`). A start, `wh join` or `wh leave` on
+one works as it always has; `POST /api/v1/runs` refuses it.
 
 Two kinds of run don't open a pane through a worker: `wh join` records a
 run on a pane that's already there (it starts running), and a start on a
@@ -208,9 +203,13 @@ dockets, overridable via `worker.json` or `wh workers config`). When a
 reported pane is active or waiting on a prompt, the Studio opens one
 docket, pushes `Command::AdoptPane` (never restarting the pane), projects
 its live status and prompts into the Inbox, notifications, and phone push,
-and records its hooks through `/api/hook`. Running `wh join S-12` inside a
-hand-opened Rex pane on an enrolled worker moves that pane onto `S-12` via
-`POST /api/v1/workers/{worker}/adopt` (owner-gated).
+and records its hooks through `/api/hook`. Claude Code and Codex hooks in
+hand-opened Rex panes on a thin worker (adopted or newly started unmanaged
+panes) fetch centralized Studio memory synchronously via
+`POST /worker/v1/memory/context` using the worker's signed session. Running
+`wh join S-12` inside a hand-opened Rex pane on an enrolled worker moves
+that pane onto `S-12` via `POST /api/v1/workers/{worker}/adopt`
+(owner-gated).
 
 ### Drain, revoke, rotate, leave
 
@@ -846,8 +845,6 @@ Studio (studio): turn them on there". Reviews and Builds a Mac had in
 flight when it enrolled finish there, as they started. Those in flight
 when a Mac updated to a fleet build finish as they started too, with that
 Mac's own `gh`.
-On a Mac whose agents open in Herdr, Review and Build work as before, on
-that Mac only.
 
 Every role is a run, placed like any other, at `normal` priority:
 
@@ -1079,7 +1076,6 @@ The bad ones that need you show in the Inbox's Attention too.
   trust dialogs, and question pickers, plus Antigravity permission prompts,
   can be answered remotely from either app; Codex and Pi interactive prompts
   stay in their pane.
-- **Rex only.** Herdr agents don't run on workers.
 - **Shared dockets have no runs.** A Teams workspace's dockets keep their
   own path.
 - **Agents run as you.** A host worker's agents can read the worker's key,
@@ -1551,13 +1547,10 @@ keeps where its Rex is reached and its own host names (its tailnet name,
 `<LocalHostName>.local`) in `fleet_servers`, and says them in `hello`.
 Where its Rex is reached comes from Rex's `server.status`: its listeners'
 hosts and its tailnet node (`tailscale.dns_name` and the HTTPS URL's
-host), which is what the other Mac's `rex hosts` reaches it by. A
-peer then:
-
-- lets go at once of a Rex host reached at one of them, even one still in
-  `rex hosts` from before pairing, and doesn't list it to start agents on;
-- leaves Herdr machines reached at those names out of what it follows, so
-  it never hooks, approves or pastes into their terminals.
+host), which is what the other Mac's `rex hosts` reaches it by. A peer
+then lets go at once of a Rex host reached at one of them, even one still
+in `rex hosts` from before pairing, and doesn't list it to start agents
+on.
 
 So a docket of the other Mac's has no panes here. Its hub tells this one
 what its agents are doing (see "Answering from the other Mac"), and only
@@ -2395,7 +2388,7 @@ forward again reads them.
   strand's head at the time it's written, and only what's at or before
   that head stands.
 - **Whose servers.** A peer's word can make this hub keep off a server
-  (its Rex, its Herdr machines), never act on one, and never take one this
+  (its Rex servers), never act on one, and never take one this
   hub has as its own. A peer could name a third machine's; that only
   hides its panes here.
 - **The root stays on its Mac.** The fleet log is written only by the Mac

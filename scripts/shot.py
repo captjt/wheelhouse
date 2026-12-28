@@ -459,7 +459,7 @@ def world_ids(base: str) -> dict:
 
     w_id = find_docket(lambda d: (d.get("agent") or {}).get("pane") == "webhooks", "D-6")
     l_id = find_docket(
-        lambda d: (d.get("agent") or {}).get("pane") == "herdr:t1"
+        lambda d: (d.get("agent") or {}).get("pane") == "landing"
         or "landing" in (d.get("title") or "").lower(),
         "D-8",
     )
@@ -655,7 +655,7 @@ def world_manifest(base: str, out_dir: Path, only: str | None = None, ids: dict 
             {"url": f"{base}/#/agents", "out": str(out_dir / f"agents-{look}.png"), "scheme": look, "size": "desktop"},
             {"url": f"{base}/#/traffic", "out": str(out_dir / f"traffic-{look}.png"), "scheme": look, "size": "desktop", "shot_wait": 5000},
             {"url": f"{base}/#/traffic", "out": str(out_dir / f"phone-traffic-{look}.png"), "scheme": look, "size": "phone", "shot_wait": 5000},
-            {"url": f"{base}/#/d/{l_id}", "out": str(out_dir / f"docket-herdr-{look}.png"), "scheme": look, "size": "desktop", "script": intent_js},
+            {"url": f"{base}/#/d/{l_id}", "out": str(out_dir / f"docket-active-{look}.png"), "scheme": look, "size": "desktop", "script": intent_js},
             {"url": f"{base}/#/d/{w_id}", "out": str(out_dir / f"phone-chat-{look}.png"), "scheme": look, "size": "phone"},
             {"url": f"{base}/#/inbox", "out": str(out_dir / f"phone-inbox-{look}.png"), "scheme": look, "size": "phone"},
             {"url": f"{base}/#/inbox", "out": str(out_dir / f"phone-inbox-filter-{look}.png"), "scheme": look, "size": "phone", "script": phone_filter_js},

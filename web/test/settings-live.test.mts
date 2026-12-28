@@ -33,7 +33,7 @@ const sampleSchema: SettingsSchema = {
   version: 7,
   broken: null,
   settings: [
-    { key: "runtime", value: "herdr", source: "settings", type: { kind: "choice" }, default: "herdr", access: "edit", restart: false, section: "Agents", label: "Runtime", help: "" },
+    { key: "execution.rex", value: "auto", source: "settings", type: { kind: "choice", options: ["cli", "auto", "api"] }, default: "auto", access: "edit", restart: false, section: "Agents", label: "Worker drives Rex by", help: "" },
     { key: "build.max_tasks", value: 2, source: "default", type: { kind: "int" }, default: 2, access: "edit", restart: false, section: "Agents", label: "Builds at once", help: "" },
     { key: "build.gates", value: { plan: "ask", merge: "auto" }, source: "settings", type: { kind: "gates" }, default: {}, access: "edit", restart: false, section: "Standing Orders", label: "Gates", help: "" },
     { key: "build.repos.acme/api.notes", value: "Run cargo test.", source: "settings", type: { kind: "string" }, default: "", access: "edit", restart: false, section: "Repos", label: "Notes", help: "" },
@@ -49,12 +49,12 @@ test("follow collects changed keys from settings events and merges bursts", () =
   assert.equal(a.anyDocket, false);
 
   const b = emptyChange();
-  addEvent(b, JSON.stringify({ type: "settings", changed: ["runtime"], version: 3 }), 20);
+  addEvent(b, JSON.stringify({ type: "settings", changed: ["execution.rex"], version: 3 }), 20);
   const m = merge(emptyChange(), a);
   merge(m, b);
   assert.ok(m.settingsChanged.has("build.max_tasks"));
   assert.ok(m.settingsChanged.has("doc:guide/pr.md"));
-  assert.ok(m.settingsChanged.has("runtime"));
+  assert.ok(m.settingsChanged.has("execution.rex"));
 });
 
 test("live update on an unedited field produces no conflict so it updates in place", () => {
@@ -109,7 +109,7 @@ test("409 compare-and-set response turns into a field conflict notice", () => {
 test("extractExpect reads current values from the schema for every patched key", () => {
   assert.deepEqual(extractExpect(sampleSchema, { build: { max_tasks: 5 } }), { "build.max_tasks": 2 });
   assert.deepEqual(extractExpect(sampleSchema, { build: { gates: { plan: "auto" } } }), { "build.gates.plan": "ask" });
-  assert.deepEqual(extractExpect(sampleSchema, { runtime: "rex" }, { runtime: "herdr" }), { runtime: "herdr" });
+  assert.deepEqual(extractExpect(sampleSchema, { execution: { rex: "api" } }, { "execution.rex": "auto" }), { "execution.rex": "auto" });
   assert.equal(formatConflictValue(null), "default");
   assert.equal(formatConflictValue(""), "(empty)");
 });
@@ -186,7 +186,7 @@ test("broken banner names the file once and trims repeated location from detail"
 test("broken config disables controls in the broken file while leaving DB toggles enabled", () => {
   const brokenSettings = { file: "settings.json" };
   assert.equal(brokenControlReason(brokenSettings, "build.gates.plan"), "Fix settings.json first");
-  assert.equal(brokenControlReason(brokenSettings, "runtime"), "Fix settings.json first");
+  assert.equal(brokenControlReason(brokenSettings, "execution.rex"), "Fix settings.json first");
   assert.equal(brokenControlReason(brokenSettings, "review.post"), "Fix settings.json first");
   assert.equal(brokenControlReason(brokenSettings, "build.repos.acme/api.notes"), "Fix settings.json first");
   assert.equal(brokenControlReason(brokenSettings, "review.paused"), null);
@@ -199,7 +199,7 @@ test("broken config disables controls in the broken file while leaving DB toggle
   assert.equal(brokenControlReason(brokenReview, "review.checker"), "Fix review.lua first");
   assert.equal(brokenControlReason(brokenReview, "review.repos.acme/api.guides.review"), "Fix review.lua first");
   assert.equal(brokenControlReason(brokenReview, "build.gates.plan"), null);
-  assert.equal(brokenControlReason(brokenReview, "runtime"), null);
+  assert.equal(brokenControlReason(brokenReview, "execution.rex"), null);
   assert.equal(brokenControlReason(brokenReview, "review.paused"), null);
 
   const brokenBuild = { file: "build.lua" };
@@ -207,7 +207,7 @@ test("broken config disables controls in the broken file while leaving DB toggle
   assert.equal(brokenControlReason(brokenBuild, "build.max_tasks"), "Fix build.lua first");
   assert.equal(brokenControlReason(brokenBuild, "build.repos.acme/api.base"), "Fix build.lua first");
   assert.equal(brokenControlReason(brokenBuild, "review.post"), null);
-  assert.equal(brokenControlReason(brokenBuild, "runtime"), null);
+  assert.equal(brokenControlReason(brokenBuild, "execution.rex"), null);
   assert.equal(brokenControlReason(brokenBuild, "build.paused"), null);
 
   assert.equal(brokenControlReason(null, "build.gates.plan"), null);
@@ -215,7 +215,8 @@ test("broken config disables controls in the broken file while leaving DB toggle
   // Phone section-level notice shows once per affected section.
   assert.equal(sectionBrokenReason(brokenSettings, "orders"), "Fix settings.json first");
   assert.equal(sectionBrokenReason(brokenSettings, "gates"), "Fix settings.json first");
-  assert.equal(sectionBrokenReason(brokenSettings, "runtimes"), "Fix settings.json first");
+  assert.equal(sectionBrokenReason(brokenSettings, "execution"), "Fix settings.json first");
+  assert.equal(sectionBrokenReason(brokenSettings, "runtimes"), null);
   assert.equal(sectionBrokenReason(brokenSettings, "agents"), "Fix settings.json first");
   assert.equal(sectionBrokenReason(brokenSettings, "repos"), "Fix settings.json first");
   assert.equal(sectionBrokenReason(brokenSettings, "guides"), null);
@@ -229,7 +230,7 @@ test("broken config disables controls in the broken file while leaving DB toggle
 
 test("settings controls are locked before schema loads, while DB toggles stay open", () => {
   assert.equal(controlLockReason(null, null, "build.max_tasks"), "Loading settings...");
-  assert.equal(controlLockReason(null, null, "runtime"), "Loading settings...");
+  assert.equal(controlLockReason(null, null, "execution.rex"), "Loading settings...");
   assert.equal(controlLockReason(null, null, "review.paused"), null);
   assert.equal(controlLockReason(null, null, "build.paused"), null);
   assert.equal(controlLockReason(sampleSchema, null, "build.max_tasks"), null);
@@ -282,7 +283,7 @@ test("settingsFollow refetches on settings events and reconnect, never on docket
   assert.equal(affects(settingsViewFollow, mirrorLive), true);
 
   const settingsEv = emptyChange();
-  addEvent(settingsEv, JSON.stringify({ type: "settings", changed: ["runtime"], version: 9 }), 20);
+  addEvent(settingsEv, JSON.stringify({ type: "settings", changed: ["execution.rex"], version: 9 }), 20);
   assert.equal(affects(settingsFollow, settingsEv), true);
   assert.equal(affects(settingsViewFollow, settingsEv), true);
 

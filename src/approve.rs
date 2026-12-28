@@ -320,8 +320,7 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
         let st = core.store.state(docket)?.ok_or_else(|| anyhow!("no docket {docket}"))?;
         let b = crate::agents::pane_on(&core, &st, seen.block.as_deref()).map_err(|e| anyhow!(e))?;
         let p = core.mirror.panes.get(&b).ok_or_else(|| anyhow!("{docket}'s pane isn't open in {}", runtime::of(&b).title()))?;
-        // Every prompt the mirror has for it, a subagent's too: Herdr's own
-        // read keeps only the root's.
+        // Every prompt the mirror has for it, a subagent's too.
         let mirrored = p.records.values().filter(|r| r.state == "blocked").count();
         (p.session_id.clone(), p.block_id.clone(), p.app().unwrap_or_default().to_string(), mirrored)
     };
@@ -352,9 +351,6 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
     let waiting = records.iter().filter(|r| r.state == "blocked").count().max(mirrored);
     if waiting > 1 {
         bail!("{waiting} prompts are waiting in that pane, so a key could answer the wrong one. Answer it in {where_}.");
-    }
-    if runtime::of(&block) == runtime::Kind::Herdr && runtime::herdr::subagents_unknown(&block) {
-        bail!("Herdr resynced and hasn't confirmed whether a subagent is also waiting in that pane. Answer it in {where_}.");
     }
 
     // Keys that depend on the prompt come from the screen, read now too.

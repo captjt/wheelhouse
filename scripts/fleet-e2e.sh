@@ -14,7 +14,7 @@
 # journal started again, a fork and a skewed clock each do what docs/fleet.md
 # says; a docket's pen goes to the studio with its worktree and comes back
 # into it (phase 6); and after leaving, each store verifies alone. Stand-ins for Rex;
-# nothing touches your Rex, Herdr, GitHub, Linear, or ~/.config.
+# nothing touches your Rex, GitHub, Linear, or ~/.config.
 #
 #   scripts/fleet-e2e.sh           # exits non-zero on the first failure
 #   KEEP=1 scripts/fleet-e2e.sh    # keep the scratch directory to look at
@@ -53,9 +53,8 @@ if [ -z "${WH_E2E_BUILT:-}" ]; then # scripts/e2e.sh builds once
   cp "$root/target/release/wh" "$wh"
 fi
 
-unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS
-export USER=you WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false \
-  WH_HC=/usr/bin/false WH_HERDR_APP=/usr/bin/false WH_RUNTIME=rex
+unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT WH_SETTINGS
+export USER=you WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false
 
 # Each hub: its own home, state, settings, socket, port, and a Rex with one
 # Claude Code pane in it.

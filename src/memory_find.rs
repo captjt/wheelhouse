@@ -616,7 +616,7 @@ async fn ask_json(llm: &Llm, system: &str, user: &str, schema: &Value, max_token
                 .kill_on_drop(true);
             // Not in a pane, and no way back into this hub's hooks.
             for (k, _) in std::env::vars() {
-                if k.starts_with("REX_") || k.starts_with("HC_") || k.starts_with("HERDR") || k.starts_with("WH_") || k == "CLAUDECODE" {
+                if k.starts_with("REX_") || k.starts_with("WH_") || k == "CLAUDECODE" {
                     cmd.env_remove(k);
                 }
             }

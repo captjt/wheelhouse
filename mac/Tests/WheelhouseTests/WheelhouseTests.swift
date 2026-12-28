@@ -135,38 +135,36 @@ private func boxes(_ text: String) -> [(Int, Bool)] {
 }
 
 @Test func namesEachPanesRuntime() throws {
-    let herdr = Docket(j: try JSON.parse(Data(#"{"id":"D-2","agent":{"block":"herdr:t2h","rex_session":"wheelhouse","pane":"D-2"}}"#.utf8)))
-    #expect(herdr.runtime == "Herdr")
-    #expect(Docket.openTitle(for: herdr) == "Open in Herdr")
     let rex = Docket(j: try JSON.parse(Data(#"{"id":"D-3","agent":{"block":"block:01a2"},"live":{"block":"block:01a2","runtime":"rex"}}"#.utf8)))
     #expect(rex.runtime == "Rex")
     #expect(Docket.openTitle(for: rex) == "Open in Rex")
-    // Fallback with no pane is Rex, the default.
+    // Historical or arbitrary runtime strings never crash and resolve to Rex.
+    let legacy = Docket(j: try JSON.parse(Data(#"{"id":"D-2","agent":{"block":"legacy:t2","rex_session":"wheelhouse","pane":"D-2"},"live":{"block":"legacy:t2","runtime":"legacy"}}"#.utf8)))
+    #expect(legacy.runtime == "Rex")
+    #expect(Docket.openTitle(for: legacy) == "Open in Rex")
+    // Fallback with no pane is Rex.
     #expect(Docket(j: .null).runtime == "Rex")
     #expect(Docket.openTitle(for: nil) == "Open in Rex")
     #expect(Docket.openTitle(for: nil, block: "block:01a2") == "Open in Rex")
-    #expect(Docket.openTitle(for: nil, block: "herdr:t7") == "Open in Herdr")
 }
 
-@Test func followsEveryRuntimeAndFlagsLostOnesWithAgents() throws {
+@Test func followsRexAndFlagsLostAgents() throws {
     let s = { (json: String) throws in HubState(try JSON.parse(Data(json.utf8))) }
-    let both = try s(#"{"rex":{"connected":true},"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true},{"name":"herdr","title":"Herdr","connected":true,"installed":true}]}"#)
-    #expect(both.connection.ok && both.connection.text == "Rex · Herdr")
-    #expect(both.spawnRuntime == "Rex")
-    #expect(orderRuntimes(both.runtimes).map(\.name) == ["rex", "herdr"])
-    let noHerdr = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":false,"agents":0}]}"#)
-    #expect(noHerdr.connection.ok && noHerdr.connection.text == "Following Rex")
-    // Herdr lost with 3 agents while Rex is still spawn+connected: single-line footer with full detail for tooltip.
-    let herdrLost = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"agents":2,"spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":3,"error":"Herdr isn't running"}]}"#)
-    #expect(!herdrLost.connection.ok && herdrLost.connection.text == "Herdr lost · 3 agents")
-    #expect(herdrLost.lostRuntimes.first?.detail == "Herdr isn't running · 3 agents")
-    // Both lost with agents: names both, Rex first.
-    let bothLost = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":false,"installed":true,"agents":2,"error":"Rex isn't running","spawn":true},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":1,"error":"Herdr isn't running"}]}"#)
-    #expect(!bothLost.connection.ok && bothLost.connection.text == "Rex lost · 2 agents; Herdr lost · 1 agent")
-    // Spawn runtime down with 0 agents: still flagged.
-    let down = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"agents":1},{"name":"herdr","title":"Herdr","connected":false,"installed":true,"agents":0,"error":"no core","spawn":true}]}"#)
-    #expect(!down.connection.ok && down.connection.text == "Herdr: no core")
-    #expect(down.spawnRuntime == "Herdr")
+    let connected = try s(#"{"rex":{"connected":true},"runtimes":[{"name":"rex","title":"Rex","connected":true,"installed":true,"spawn":true}]}"#)
+    #expect(connected.connection.ok && connected.connection.text == "Following Rex")
+    #expect(connected.spawnRuntime == "Rex")
+    #expect(orderRuntimes(connected.runtimes).map(\.name) == ["rex"])
+    // Rex lost with 3 agents: single-line footer with full detail for tooltip.
+    let rexLost = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":false,"installed":true,"agents":3,"error":"Rex isn't running","spawn":true}]}"#)
+    #expect(!rexLost.connection.ok && rexLost.connection.text == "Rex lost · 3 agents")
+    #expect(rexLost.lostRuntimes.first?.detail == "Rex isn't running · 3 agents")
+    // Rex down with 0 agents: still flagged.
+    let down = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":false,"installed":true,"agents":0,"error":"no server","spawn":true}]}"#)
+    #expect(!down.connection.ok && down.connection.text == "Rex: no server")
+    #expect(down.spawnRuntime == "Rex")
+    // Rex not installed.
+    let missing = try s(#"{"runtimes":[{"name":"rex","title":"Rex","connected":false,"installed":false,"agents":0,"spawn":true}]}"#)
+    #expect(!missing.connection.ok && missing.connection.text == "Rex isn't installed")
     // An older hub says only Rex's.
     let old = try s(#"{"rex":{"connected":true}}"#)
     #expect(old.connection.text == "Following Rex")
@@ -175,30 +173,27 @@ private func boxes(_ text: String) -> [(Int, Bool)] {
 @Test func stalePaneDisablesEveryActionAndShowsReason() throws {
     let state = HubState(try JSON.parse(Data("""
     {"runtimes": [
-      {"name": "rex", "title": "Rex", "connected": true, "installed": true, "agents": 2, "spawn": true},
-      {"name": "herdr", "title": "Herdr", "connected": false, "installed": true, "agents": 2, "error": "Herdr isn't running"}
+      {"name": "rex", "title": "Rex", "connected": false, "installed": true, "agents": 2, "error": "Rex isn't running", "spawn": true}
     ]}
     """.utf8)))
-    let liveBlocked = Live(j: try JSON.parse(Data(#"{"block":"herdr:t2","runtime":"herdr","app":"claude-code","state":"blocked","answerable":true,"pickable":true,"steer":true,"stale":false}"#.utf8)))
-    let staleBlocked = Live(j: try JSON.parse(Data(#"{"block":"herdr:t2","runtime":"herdr","app":"claude-code","state":"blocked","answerable":true,"pickable":true,"steer":true,"stale":true}"#.utf8)))
-    let staleWorking = Live(j: try JSON.parse(Data(#"{"block":"herdr:t1","runtime":"herdr","app":"codex","state":"working","steer":true,"stale":true}"#.utf8)))
-    let staleRex = Live(j: try JSON.parse(Data(#"{"block":"block:1","runtime":"rex","app":"claude-code","state":"idle","stale":true}"#.utf8)))
+    let liveBlocked = Live(j: try JSON.parse(Data(#"{"block":"block:2","runtime":"rex","app":"claude-code","state":"blocked","answerable":true,"pickable":true,"steer":true,"stale":false}"#.utf8)))
+    let staleBlocked = Live(j: try JSON.parse(Data(#"{"block":"block:2","runtime":"rex","app":"claude-code","state":"blocked","answerable":true,"pickable":true,"steer":true,"stale":true}"#.utf8)))
+    let staleWorking = Live(j: try JSON.parse(Data(#"{"block":"block:1","runtime":"rex","app":"codex","state":"working","steer":true,"stale":true}"#.utf8)))
 
     #expect(liveBlocked.staleBadge == nil)
-    #expect(staleBlocked.staleBadge == "Herdr lost")
-    #expect(staleRex.staleBadge == "Rex lost")
+    #expect(staleBlocked.staleBadge == "Rex lost")
     #expect(state.staleReason(for: liveBlocked) == nil)
-    #expect(state.staleReason(for: staleBlocked) == "Herdr isn't running: actions come back when it does")
+    #expect(state.staleReason(for: staleBlocked) == "Rex isn't running: actions come back when it does")
     #expect(state.staleAnswerReason(for: liveBlocked) == nil)
-    #expect(state.staleAnswerReason(for: staleBlocked) == "Herdr isn't running: you can answer once it's back.")
+    #expect(state.staleAnswerReason(for: staleBlocked) == "Rex isn't running: you can answer once it's back.")
 
     let on = state.paneActions(for: liveBlocked)
     #expect(on.canApprove && on.canDeny && on.canPick && on.canSend && on.canOpen)
 
     let off = state.paneActions(for: staleBlocked)
     #expect(off.stale)
-    #expect(off.badge == "Herdr lost")
-    #expect(off.reason == "Herdr isn't running: actions come back when it does")
+    #expect(off.badge == "Rex lost")
+    #expect(off.reason == "Rex isn't running: actions come back when it does")
     #expect(!off.canApprove && !off.canDeny && !off.canPick && !off.canSend && !off.canOpen)
 
     let offWork = state.paneActions(for: staleWorking)
@@ -207,7 +202,7 @@ private func boxes(_ text: String) -> [(Int, Bool)] {
     // Composer @agent warning blocks sending to a stale pane, while notes stay allowed.
     let warn = Compose.warning("@a11y run tests", agents: [(pane: "a11y", role: nil, app: "claude-code")], stale: [off.reason])
     #expect(warn?.blocked == true)
-    #expect(warn?.text == "Herdr isn't running: actions come back when it does")
+    #expect(warn?.text == "Rex isn't running: actions come back when it does")
     #expect(Compose.warning("Local note", agents: [(pane: "a11y", role: nil, app: "claude-code")], stale: [off.reason]) == nil)
 }
 
@@ -222,7 +217,7 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
      "live": {"block": "b2", "state": "blocked", "answerable": true, "msg": "Bash: rm", "record": "r2"},
      "agents": [
        {"app": "claude-code", "host": "mac", "block": "b1", "rex_session": "wheelhouse", "pane": "D-5", "joined_at": "2026-11-20T10:00:00Z", "active_at": "2026-11-20T11:00:00Z", "on": true, "runtime": "rex", "live": {"block": "b1", "state": "working"}, "addr": "wheelhouse/D-5"},
-       {"app": "codex", "host": "mac", "block": "herdr:t2", "rex_session": "wheelhouse", "pane": "D-5-2", "role": "checker", "round": 2, "joined_at": "2026-11-20T10:30:00Z", "on": true, "runtime": "herdr", "live": null, "addr": null},
+       {"app": "codex", "host": "mac", "block": "block:t2", "rex_session": "wheelhouse", "pane": "D-5-2", "role": "checker", "round": 2, "joined_at": "2026-11-20T10:30:00Z", "on": true, "runtime": "rex", "live": null, "addr": null},
        {"app": "codex", "block": "b2", "pane": "D-5-3", "on": true, "runtime": "rex", "live": {"block": "b2", "state": "blocked", "answerable": true, "msg": "Bash: rm", "record": "r2"}},
        {"app": "agy", "block": "b0", "pane": "D-5-0", "on": false, "left_at": "2026-11-20T09:00:00Z", "left": "pane closed", "runtime": "rex", "live": null}
      ]}
@@ -230,16 +225,16 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(d.hasAgents)
     #expect(d.agents.count == 4)
     // The lead first, then the others in the hub's order.
-    #expect(d.crew.map(\.block) == ["b2", "b1", "herdr:t2", "b0"])
-    #expect(d.onAgents.map(\.block) == ["b2", "b1", "herdr:t2"])
+    #expect(d.crew.map(\.block) == ["b2", "b1", "block:t2", "b0"])
+    #expect(d.onAgents.map(\.block) == ["b2", "b1", "block:t2"])
     #expect(d.leftAgents.map(\.block) == ["b0"])
     #expect(d.leftAgents.first?.left == "pane closed")
     #expect(d.several)
     // Named by role, else pane, else app.
-    let checker = try #require(d.member(block: "herdr:t2"))
+    let checker = try #require(d.member(block: "block:t2"))
     #expect(checker.label == "checker")
     #expect(checker.round == 2)
-    #expect(checker.runtime == "Herdr")
+    #expect(checker.runtime == "Rex")
     #expect(checker.addr == nil)
     #expect(d.member(block: "b1")?.label == "D-5")
     #expect(d.member(block: "b1")?.addr == "wheelhouse/D-5")
@@ -247,7 +242,7 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(d.lives.map { $0.agent?.block } == ["b2", "b1"])
     #expect(d.asking.map { $0.agent?.block } == ["b2"])
     // Pane actions name the agent's own block.
-    #expect(d.blockFor(checker) == "herdr:t2")
+    #expect(d.blockFor(checker) == "block:t2")
     // A hub that lists agents adds one beside those on it.
     #expect(d.canStartAgent)
 }
@@ -278,8 +273,8 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
 @Test func readsAnOlderHubsDocketWithNoAgents() throws {
     let d = try docket("""
     {"id": "D-2", "status": "in_progress", "protocol": "agent", "session": "s-1",
-     "agent": {"app": "codex", "block": "herdr:t2h", "rex_session": "wheelhouse", "pane": "D-2", "cwd": "/w"},
-     "live": {"block": "herdr:t2h", "state": "blocked", "answerable": true, "msg": "Bash: ls"}}
+     "agent": {"app": "codex", "block": "block:t2h", "rex_session": "wheelhouse", "pane": "D-2", "cwd": "/w"},
+     "live": {"block": "block:t2h", "state": "blocked", "answerable": true, "msg": "Bash: ls"}}
     """)
     #expect(!d.hasAgents)
     #expect(d.agents.isEmpty)
@@ -290,7 +285,7 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(d.crew.first?.on == true)
     #expect(d.crew.first?.session == "s-1")
     #expect(d.crew.first?.live?.state == .blocked)
-    #expect(d.crew.first?.runtime == "Herdr")
+    #expect(d.crew.first?.runtime == "Rex")
     #expect(!d.several)
     // One live, about no agent in particular, and no block to send.
     #expect(d.lives.count == 1)
@@ -334,7 +329,7 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(Store.blockQuery(nil) == "")
     #expect(Store.blockQuery("") == "")
     #expect(Store.blockQuery("b1") == "?block=b1")
-    #expect(Store.blockQuery("herdr:t2 x") == "?block=herdr%3At2%20x")
+    #expect(Store.blockQuery("block:t2 x") == "?block=block%3At2%20x")
 }
 
 @Test func namesEachAgentItStartsAndFindsItAgainByName() {
@@ -461,7 +456,7 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
 }
 
 @Test func settingsDocChangedOnDiskAnd409Conflict() {
-    let changed: Set<String> = ["doc:guide/plan-format.md", "runtime"]
+    let changed: Set<String> = ["doc:guide/plan-format.md", "prices"]
     #expect(SettingsLive.docChanged(docId: "guide/plan-format.md", in: changed))
     #expect(!SettingsLive.docChanged(docId: "guide/other.md", in: changed))
 
@@ -527,20 +522,20 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
 
     // While settings.json is broken, settings controls are disabled; DB toggles stay enabled.
     #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "build.gates.plan") == "Fix settings.json first")
-    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "runtime") == "Fix settings.json first")
+    #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "prices") == "Fix settings.json first")
     #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "review.post") == "Fix settings.json first")
     #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "review.paused") == nil)
     #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "build.paused") == nil)
     #expect(SettingsLive.brokenControlReason(broken: jsonBroken, key: "review.enabled", source: "db") == nil)
 
-    // While review.lua is broken, review controls are disabled; build, runtime, and DB toggles stay enabled.
+    // While review.lua is broken, review controls are disabled; build, top-level settings, and DB toggles stay enabled.
     #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "review.post") == "Fix review.lua first")
     #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "review.checker") == "Fix review.lua first")
     #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "build.gates.plan") == nil)
-    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "runtime") == nil)
+    #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "prices") == nil)
     #expect(SettingsLive.brokenControlReason(broken: luaBroken, key: "review.paused") == nil)
 
-    // While build.lua is broken, build controls are disabled; review, runtime, and DB toggles stay enabled.
+    // While build.lua is broken, build controls are disabled; review, top-level settings, and DB toggles stay enabled.
     #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "build.gates.plan") == "Fix build.lua first")
     #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "build.repos.acme/api.base") == "Fix build.lua first")
     #expect(SettingsLive.brokenControlReason(broken: buildBroken, key: "review.post") == nil)
@@ -756,8 +751,8 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     #expect(effort3["review"] as? String == "high")
 
     // Top-level & normal nested keys
-    let pTop = SettingsLive.patchForDottedKey("runtime", value: "rex")
-    #expect(pTop["runtime"] as? String == "rex")
+    let pTop = SettingsLive.patchForDottedKey("prices", value: "custom")
+    #expect(pTop["prices"] as? String == "custom")
 
     let pNull = SettingsLive.patchForDottedKey("memory.mode", value: nil)
     let mem = try #require(pNull["memory"] as? [String: Any])

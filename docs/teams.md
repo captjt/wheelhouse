@@ -29,7 +29,7 @@ D-187's record (2026-11-24).
   actions (push, post, open a PR) only ever run from the approver's own
   hub.
 - **The workspace hub orders.** It's the same binary run as
-  `wh serve --workspace`, and it needs no Rex, Herdr, Keychain or
+  `wh serve --workspace`, and it needs no Rex, Keychain or
   launchctl. It gives each entry on a shared docket its `seq` and `chain`,
   as a hub does for its own dockets. It signs nothing that anyone relies
   on: every entry is signed by the member, hub or agent that wrote it.

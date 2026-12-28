@@ -67,7 +67,7 @@ func memHowWords(_ how: String?) -> String {
 
 private func eventWords(_ e: String) -> String {
     switch e {
-    case "UserPromptSubmit": "With a prompt"
+    case "UserPromptSubmit", "PreInvocation": "With a prompt"
     case "recall": "wh recall"
     case "SessionStart": "At session start"
     default: e

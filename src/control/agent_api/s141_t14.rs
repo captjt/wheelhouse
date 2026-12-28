@@ -344,6 +344,58 @@ async fn centralized_memory_handouts_work_for_both_mac_worker_and_sandbox() {
     assert_eq!(s, StatusCode::OK, "{v}");
     let sb_prompt_ctx = v["context"].as_str().expect("sandbox UserPromptSubmit hook must return memory context");
     assert!(sb_prompt_ctx.contains("Hub lock discipline"), "sandbox prompt context: {sb_prompt_ctx}");
+
+    // 5. Antigravity and Pi both get centralized memory on Mac worker and sandbox;
+    // Antigravity skips follow-up model calls (`invocationNum > 0`).
+    let (s, v) = call_worker(
+        &f,
+        Method::POST,
+        "/agent/v1/memory/context",
+        Some(json!({
+            "event": "PreInvocation",
+            "agent": "agy",
+            "repo": "acme/api",
+            "memory": "recall",
+            "memory_auto": true,
+            "payload": { "conversationId": "conv-mac-1", "lastUserInput": "Can we hold Shared::lock around git subprocesses?" }
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["context"].as_str().is_some_and(|c| c.contains("Hub lock discipline")), "agy PreInvocation(0) context: {v}");
+
+    let (s, v) = call_worker(
+        &f,
+        Method::POST,
+        "/agent/v1/memory/context",
+        Some(json!({
+            "event": "PreInvocation",
+            "agent": "agy",
+            "repo": "acme/api",
+            "memory": "recall",
+            "memory_auto": true,
+            "payload": { "conversationId": "conv-mac-1", "invocationNum": 1, "lastUserInput": "Can we hold Shared::lock around git subprocesses?" }
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.get("context").is_none() || v["context"].is_null(), "agy PreInvocation(>0) must skip: {v}");
+
+    let (s, v) = call_worker(
+        &f,
+        Method::POST,
+        "/agent/v1/memory/context",
+        Some(json!({
+            "event": "SessionStart",
+            "agent": "pi",
+            "repo": "acme/api",
+            "memory": "digest",
+            "payload": { "session_id": "pi-sess-1" }
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["context"].as_str().is_some_and(|c| c.contains("Hub lock discipline")), "pi SessionStart context: {v}");
     let _ = (f.sandbox_worker, f.sandbox_binding);
 }
 

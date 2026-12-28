@@ -31,8 +31,11 @@ test("folders filter by name, and a host is named for people", () => {
   const exp = ["exp-10", "exp-2", "Exp-1"].map((name) => ({ name, path: name, repo: false }));
   assert.deepEqual(filterDirs(exp, "").map((d) => d.name), ["Exp-1", "exp-2", "exp-10"]);
   assert.equal(hostLabel({ kind: "local", name: "This Mac" }), "This Mac");
-  assert.equal(hostLabel({ kind: "herdr", name: "dgx" }), "dgx");
+  assert.equal(hostLabel({ kind: "rex", name: "studio" }), "studio");
+  assert.equal(hostLabel({ kind: "worker", name: "mbp" }), "mbp");
   assert.equal(hostKind({ kind: "rex" }), "Rex host");
+  assert.equal(hostKind({ kind: "worker" }), "enrolled worker");
+  assert.equal(hostKind({ kind: "local" }), "this Mac");
 });
 
 test("the folders used last are kept per host, newest first, each once", () => {
@@ -40,9 +43,9 @@ test("the folders used last are kept per host, newest first, each once", () => {
   r = remember(r, "local", "~/a");
   r = remember(r, "local", "~/b");
   r = remember(r, "local", "~/a");
-  r = remember(r, "herdr:dgx", "~/x");
+  r = remember(r, "rex:studio", "~/x");
   r = remember(r, "local", "  ");
-  assert.deepEqual(r, { local: ["~/a", "~/b"], "herdr:dgx": ["~/x"] });
+  assert.deepEqual(r, { local: ["~/a", "~/b"], "rex:studio": ["~/x"] });
   for (let i = 0; i < 10; i++) r = remember(r, "local", `~/${i}`, 3);
   assert.deepEqual(r.local, ["~/9", "~/8", "~/7"]);
 });

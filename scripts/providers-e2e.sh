@@ -90,8 +90,8 @@ EOF
 
 sock_a=$(mktemp -u /tmp/wh-prva.XXXX).sock
 export HOME="$t/home" USER=you WH_TAILNET=off WH_NOTIFY=off WH_LINEAR_OFF=1 WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false \
-  WH_REX="$here/fake-rex" WH_HC="$here/fake-hc" WH_HC_WORLD="$t/hc.json" WH_HERDR_APP=/usr/bin/true \
-  WH_BUILD_CONFIG="$t/none.lua" WH_RUNTIME=rex
+  WH_REX="$here/fake-rex" \
+  WH_BUILD_CONFIG="$t/none.lua"
 unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT REX_SERVER HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS
 jq -n '{terminals: [], sent: [], keys: [], focused: [], restarts: 0, n: 0, machines: []}' >"$t/hc.json"
 echo '{"fleet": {"node": "studio", "prefix": "S"}, "execution": {"slots": 2}}' >"$t/a/settings.json"

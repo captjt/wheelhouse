@@ -110,7 +110,7 @@
   }
 }
 
-/* Which runtime a session's agents are in: Rex, Herdr. */
+/* Which runtime a session's agents are in: Rex. */
 .runtime-tag {
   margin-left: 8px;
   padding: 1px 7px;

@@ -933,7 +933,7 @@ async fn r3_4_agent_cannot_impersonate_owner_on_messages_notes_send_or_compose()
         core.mirror.panes.get_mut("block:91").unwrap().records.clear();
         core.agents.by_block.insert("block:91".into(), crate::agents::Tracked::on_for_test(&d, "claude-code"));
     }
-    let want_pane = "an agent's message needs its pane (REX_BLOCK or HC_TERMINAL_ID)";
+    let want_pane = "an agent's message needs its pane (REX_BLOCK)";
     for (label, path, body) in [
         ("messages", "/api/messages".to_string(), json!({ "to": target_addr, "body": "orphan" }).to_string()),
         ("reply", format!("/api/messages/{orig_from_owner}/reply"), json!({ "body": "orphan reply" }).to_string()),

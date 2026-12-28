@@ -40,22 +40,15 @@ pub fn find(shared: &Shared, session: Option<&str>, label: &str) -> Option<Strin
     find_in(shared, session, &session_name(), label)
 }
 
-/// The block labelled `label` in `session`, or else in any local session named
-/// `name` (checking the spawn runtime first, then any other runtime so panes
-/// opened before a runtime switch are still found).
+/// The block labelled `label` in `session`, or else in any local Rex session
+/// named `name`.
 pub fn find_in(shared: &Shared, session: Option<&str>, name: &str, label: &str) -> Option<String> {
     let core = shared.lock();
     if let Some(sid) = session {
         return core.mirror.panes.values().find(|p| p.session_id == sid && p.label == label).map(|p| p.block_id.clone());
     }
-    let kind = runtime::spawn_kind();
     let find_in_session = |sid: &str| core.mirror.panes.values().find(|p| p.session_id == sid && p.label == label).map(|p| p.block_id.clone());
-    if let Some(s) = core.mirror.sessions.values().find(|s| s.runtime == kind && s.label == name && s.host.is_none())
-        && let Some(b) = find_in_session(&s.session_id)
-    {
-        return Some(b);
-    }
-    core.mirror.sessions.values().filter(|s| s.runtime != kind && s.label == name && s.host.is_none()).find_map(|s| find_in_session(&s.session_id))
+    core.mirror.sessions.values().filter(|s| s.label == name && s.host.is_none()).find_map(|s| find_in_session(&s.session_id))
 }
 
 /// Open `argv` in a pane labelled `label`, in the review session (made
@@ -242,23 +235,8 @@ mod tests {
     }
 
     #[test]
-    fn find_in_finds_panes_across_runtimes() {
+    fn find_in_finds_panes_in_named_session() {
         let mut core = crate::hub::test_core();
-        core.mirror.sessions.insert(
-            "herdr:space:wheelhouse-builds".into(),
-            Session {
-                runtime: runtime::Kind::Herdr,
-                session_id: "herdr:space:wheelhouse-builds".into(),
-                label: "wheelhouse-builds".into(),
-                windows: vec![],
-                host: None,
-                coverage: crate::mirror::Coverage::Complete,
-            },
-        );
-        let mut hp = Pane::new("herdr:space:wheelhouse-builds", "herdr:t7");
-        hp.label = "d-12".into();
-        core.mirror.panes.insert("herdr:t7".into(), hp);
-
         core.mirror.sessions.insert(
             "session:builds".into(),
             Session {
@@ -275,7 +253,7 @@ mod tests {
         core.mirror.panes.insert("block:d-13".into(), rp);
 
         let shared = Shared::new(core);
-        assert_eq!(find_in(&shared, None, "wheelhouse-builds", "d-12").as_deref(), Some("herdr:t7"));
         assert_eq!(find_in(&shared, None, "wheelhouse-builds", "d-13").as_deref(), Some("block:d-13"));
+        assert_eq!(find_in(&shared, Some("session:builds"), "other", "d-13").as_deref(), Some("block:d-13"));
     }
 }

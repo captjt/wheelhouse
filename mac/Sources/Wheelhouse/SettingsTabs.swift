@@ -459,58 +459,17 @@ struct GateRow: View {
     }
 }
 
-// ---- runtimes ----
+// ---- runtime ----
 
-/// Where new agents open (Rex or Herdr), and whether each runtime is
-/// followed. The hub follows every one that's installed, whatever this says.
+/// Whether Rex is followed on this Mac and how many agents are running in it.
 struct RuntimeSection: View {
     @Environment(SettingsModel.self) private var model
 
     var body: some View {
         let rt = model.view?["runtime"] ?? .null
         let all = orderRuntimes(rt["runtimes"].array.map(RuntimeLink.init))
-        let current = rt["value"].str ?? "rex"
-        let lock = model.lockReason(for: "runtime")
-        let locked = rt["env"].text != nil || model.busy.contains("runtime") || lock != nil
         if !all.isEmpty {
             Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .top, spacing: 12) {
-                        Described(
-                            title: "New agents open in",
-                            text: rt["env"].text.map { "WH_RUNTIME=\($0) decides this for now." }
-                                ?? "wh start, Build and Review open their panes here. Agents already running stay where they are.",
-                        )
-                        Spacer(minLength: 8)
-                        HStack(spacing: 6) {
-                            ForEach(all, id: \.name) { r in
-                                let selected = current == r.name
-                                Button {
-                                    guard r.installed, !locked, !selected else { return }
-                                    Task { await model.change("runtime", ["runtime": r.name]) }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Text(r.title).fontWeight(selected ? .semibold : .regular)
-                                        if !r.installed {
-                                            Text("Not installed").font(.system(size: 10.5)).foregroundStyle(K.faint)
-                                        }
-                                    }
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(locked ? K.muted : K.text)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(selected ? (locked ? K.sel : K.accentSoft) : K.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(selected ? (locked ? K.line2 : K.accent.opacity(0.55)) : K.line2))
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(locked || !r.installed)
-                                .opacity(r.installed ? 1 : 0.5)
-                                .help(lock ?? (r.installed ? "Open new agents in \(r.title)" : "\(r.title) isn't installed on this Mac"))
-                            }
-                        }
-                    }
-                    ErrorLine(key: "runtime")
-                }
                 ForEach(all, id: \.name) { r in
                     LabeledContent(r.title) {
                         Text(statusText(for: r))
@@ -518,7 +477,7 @@ struct RuntimeSection: View {
                     }
                 }
             } header: {
-                Text("Runtimes")
+                Text("Runtime")
             }
         }
     }
@@ -2827,7 +2786,6 @@ private struct ChoiceSettingRow: View {
     private func choiceTitle(_ opt: String) -> String {
         switch opt {
         case "by_size": "By size"
-        case "herdr": "Herdr"
         case "rex": "Rex"
         case "claude": "Claude Code"
         case "api": "Anthropic API"

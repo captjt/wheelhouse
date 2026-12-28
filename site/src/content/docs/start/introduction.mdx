@@ -34,9 +34,9 @@ they choose, and their agents work together across Macs.
 
 ## What you get
 
-- **A docket for every agent.** Every agent in a Rex pane gets one, and so
-  does every agent in a [Herdr](/concepts/runtimes/#herdr) terminal <Experimental of="herdr" tag />: when it worked and when it waited on you, the files it made, and how
-  it ended. For Claude Code, Codex, Antigravity and Pi, hooks or extensions
+- **A docket for every agent.** Every agent in a Rex pane gets one: when it
+  worked and when it waited on you, the files it made, and how it ended. For
+  Claude Code, Codex, Antigravity and Pi, hooks or extensions
   also record your prompts, each turn's reply, and subagents (including
   subagents synced from remote workers over `subagents.v1`).
 - **Inbox first.** Both apps open on your Inbox, with one canonical needs-you
@@ -102,13 +102,13 @@ they choose, and their agents work together across Macs.
 | **Protocol** | The playbook a docket follows: **Agent** (one you started by hand), **Review** or **Build**. |
 | **Ask** | Something that waits on you: a permission prompt, a question, a gate, a failure, a message. Your Inbox is your open asks. |
 | **Standing order** | A rule your config sets, shown as a sentence in Settings: when something happens, do something. "When a PR in acme/api requests me, Review it." |
-| **Runtime** | The terminal multiplexer an agent's pane is in: Rex, or Herdr <Experimental of="herdr" tag />. |
-| **Hub** | `wh serve`: the process on your Mac that follows the runtimes, keeps the record and serves the apps. |
+| **Runtime** | The terminal multiplexer an agent's pane is in: Rex. |
+| **Hub** | `wh serve`: the process on your Mac that follows Rex, keeps the record and serves the apps. |
 
 ## How it fits together
 
-The **hub** runs at login on your Mac. It follows Rex's events (and Herdr's,
-when it's installed), mirrors their sessions and panes, and gives each agent a
+The **hub** runs at login on your Mac. It follows Rex's events, mirrors its
+sessions and panes, and gives each agent a
 docket. Claude Code's, Codex's and Antigravity's hooks, and Pi's extension, add
 your prompts, turns, and subagents. On an enrolled worker Mac, the thin
 `wh worker serve` daemon connects directly to the Studio control plane without

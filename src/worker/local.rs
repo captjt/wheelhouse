@@ -1245,7 +1245,7 @@ impl Agents {
         }
         let explicit_mode = v["memory"].as_str().map_or(crate::memory::Mode::Recall, |s| crate::memory::Mode::parse(s).unwrap_or(crate::memory::Mode::Off));
         let explicit_auto = v["memory_auto"].as_bool().unwrap_or(true);
-        if !crate::memory::wanted(agent, event, explicit_mode, explicit_auto) {
+        if crate::memory::skip_hook(event, &v["payload"]) || !crate::memory::wanted(agent, event, explicit_mode, explicit_auto) {
             return (StatusCode::OK, Json(json!({}))).into_response();
         }
         let pin = match self.w.pins() {
@@ -1255,7 +1255,12 @@ impl Agents {
         let Some(pin) = pin else {
             return (StatusCode::OK, Json(json!({}))).into_response();
         };
-        let cwd = l.activation.as_ref().and_then(|a| a.activate.as_ref()).map(|a| std::path::PathBuf::from(&a.launch.cwd));
+        let cwd = l
+            .activation
+            .as_ref()
+            .and_then(|a| a.activate.as_ref())
+            .map(|a| std::path::PathBuf::from(&a.launch.cwd))
+            .or_else(|| crate::memory::hook_cwd(&v["payload"]).map(std::path::PathBuf::from));
         let repo = match cwd {
             Some(c) => tokio::time::timeout(std::time::Duration::from_millis(500), tokio::task::spawn_blocking(move || crate::memory::repo_of_dir(&c)))
                 .await
@@ -1272,7 +1277,7 @@ impl Agents {
             "memory": v["memory"],
             "memory_auto": v["memory_auto"],
         });
-        let timeout = std::time::Duration::from_millis(if event == "UserPromptSubmit" { 3_500 } else { 1_500 });
+        let timeout = std::time::Duration::from_millis(if crate::memory::is_prompt_event(event) { 3_500 } else { 1_500 });
         match signed(&self.w, &pin, "POST", "/agent/v1/memory/context", serde_json::to_vec(&req).unwrap_or_default(), Some(token), timeout).await {
             Ok((200, _, bytes)) => {
                 let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));

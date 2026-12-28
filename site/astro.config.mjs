@@ -66,7 +66,7 @@ export default defineConfig({
             { label: "Dockets", slug: "concepts/dockets" },
             { label: "The record", slug: "concepts/record" },
             { label: "Agents on a docket", slug: "concepts/agents" },
-            { label: "Rex and Herdr", slug: "concepts/runtimes" },
+            { label: "Rex", slug: "concepts/runtimes" },
           ],
         },
         {

@@ -309,13 +309,12 @@ fn worker_journal_has_wj_results_table() {
     assert!(dup.is_err(), "duplicate (control, run_id, n, name, version) must fail PK");
 }
 
-/// A missing `engine` reads as `v2`, except `legacy` on a Herdr spawn runtime.
+/// A missing `engine` reads as `v2`, while explicit `legacy` stays `legacy`.
 #[test]
-fn effective_engine_defaults_to_v2_or_legacy_on_herdr() {
-    assert_eq!(effective_engine(Some(ENGINE_LEGACY), false), ENGINE_LEGACY);
-    assert_eq!(effective_engine(Some(ENGINE_V2), true), ENGINE_V2);
-    assert_eq!(effective_engine(None, false), ENGINE_V2);
-    assert_eq!(effective_engine(None, true), ENGINE_LEGACY);
+fn effective_engine_defaults_to_v2_and_keeps_explicit_legacy() {
+    assert_eq!(effective_engine(Some(ENGINE_LEGACY)), ENGINE_LEGACY);
+    assert_eq!(effective_engine(Some(ENGINE_V2)), ENGINE_V2);
+    assert_eq!(effective_engine(None), ENGINE_V2);
 }
 
 /// Enrollment rotation renumbering a pending superseded outbox row

@@ -1258,7 +1258,7 @@ final class Store {
     }
 
     /// `docket`: work on that docket instead of opening a new one. `host`:
-    /// where (`local`, `rex:<host>`, `herdr:<machine>`), as GET /api/hosts
+    /// where (`local`, `rex:<host>`), as GET /api/hosts
     /// lists them; the folder is that host's. A start that goes through is
     /// remembered, so the next one offers the same host and folder first.
     func startAgent(app: String, cwd: String, prompt: String, title: String?, docket: String? = nil, host: String = "local") async -> String? {

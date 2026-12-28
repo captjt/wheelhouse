@@ -48,10 +48,12 @@ In a Fleet v2 control-plane setup ([fleet.md](fleet.md)), the Studio holds
 the single central memory store for every repo. Remote worker agents use
 their scoped run token (`whrun1_`) through the worker socket to call
 `wh recall`, `wh remember`, and `wh forget` (`/agent/v1/recall`,
-`/agent/v1/memory`, `/agent/v1/memory/forget`), and Claude Code and Codex
-hooks fetch centralized memory synchronously on `SessionStart` and
-`UserPromptSubmit` via `POST /agent/v1/memory/context`. Entries written by
-remote worker agents carry `reported_by {worker, label}` attribution.
+`/agent/v1/memory`, `/agent/v1/memory/forget`), and every supported agent's
+hooks (Claude Code, Codex, Antigravity, and Pi) fetch centralized memory
+synchronously on session start and each prompt via
+`POST /agent/v1/memory/context` (or `POST /worker/v1/memory/context` for
+hand-opened Rex panes on a thin worker). Entries written by remote worker
+agents carry `reported_by {worker, label}` attribution.
 
 In a legacy paired-hub fleet ([fleet.md](fleet.md)) each Mac writes only
 its own memory dockets: `D-` on one, `S-` on another, one per repo per Mac.
@@ -137,10 +139,14 @@ owner/name`. Ids can be shortened to their first 12 hex digits.
 
 ## How agents get it
 
-Through Claude Code's and Codex's hooks (`wh hooks install`), for a session
-in a Rex pane, a Herdr terminal, or a remote Fleet v2 worker (via
-`/agent/v1/memory/context`). Other agents (Antigravity, Pi) aren't handed
-memory automatically; they can `wh recall` and `wh remember` like any agent.
+Through each agent's hooks or extension (`wh hooks install`), for a session
+in a local Rex pane, a managed Fleet v2 worker run (via
+`/agent/v1/memory/context`), or a hand-opened Rex pane on a thin worker
+(via `/worker/v1/memory/context`). Claude Code and Codex inject context on
+`SessionStart` and `UserPromptSubmit`, Antigravity injects `systemMessage`
+steps on `SessionStart` and the first `PreInvocation` of each turn
+(`invocationNum == 0`), and Pi's extension injects a hidden message in
+`before_agent_start`. Every agent can also run `wh recall` and `wh remember`.
 
 - **At session start**, by `WH_MEMORY_MODE`:
   - `recall` (the default): one line, how many memories the repo has and

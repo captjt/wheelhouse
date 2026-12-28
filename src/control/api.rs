@@ -286,13 +286,10 @@ fn request(shared: &Shared, body: &[u8]) -> std::result::Result<RunRequest, ApiE
             return Err(e);
         }
     }
-    let herdr = match &req.spec.placement {
-        Some(RawPlacement::Basic { host }) => host.trim().to_ascii_lowercase().starts_with("herdr:"),
-        // Anything else runs on this Mac's own worker in M1: Herdr when it spawns there.
-        _ => crate::runtime::spawn_kind() == crate::runtime::Kind::Herdr,
-    };
-    if herdr {
-        return Err(api_error(ErrorCode::InvalidSpec, "A fleet runs agents in Rex only: start a Herdr agent with wh start."));
+    if let Some(RawPlacement::Basic { host }) = &req.spec.placement
+        && !host.trim().to_ascii_lowercase().starts_with("rex:")
+    {
+        return Err(api_error(ErrorCode::InvalidSpec, "A basic placement requires a Rex host (`rex:<host>`)."));
     }
     Ok(req)
 }

@@ -17,7 +17,7 @@ enum Mode {
     /// Fleet v2 remote worker or sandbox: has `wh` (including `wh images`),
     /// never sees Studio's local filesystem paths.
     Remote,
-    /// Remote pane without `wh` (SSH/Herdr host): brief is pasted into the prompt.
+    /// Remote pane without `wh` (SSH/Rex host): brief is pasted into the prompt.
     Elsewhere,
 }
 
@@ -33,7 +33,7 @@ pub fn remote(core: &Core, id: &str, me: Option<&str>) -> Result<String> {
     build(core, id, me, Mode::Remote)
 }
 
-/// The brief for an agent on another machine (a Rex host, a Herdr machine),
+/// The brief for an agent on another machine (a Rex host),
 /// put into its prompt because it has no `wh` there: what `brief` says, with
 /// no `wh` to run and no path on this Mac, held to a size a prompt can carry.
 pub fn elsewhere(core: &Core, id: &str, me: Option<&str>) -> Result<String> {

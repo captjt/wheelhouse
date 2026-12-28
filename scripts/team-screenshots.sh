@@ -102,8 +102,8 @@ world alex "[$(pane alex 1 claude-code working 1), $(pane alex 2 codex idle 8)]"
 world sam "[$(pane sam 1 codex working 2), $(pane sam 2 claude-code working 3)]" >"$t/sam/rex.json"
 world dana "[$(pane dana 1 claude-code idle 12)]" >"$t/dana/rex.json"
 
-unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET WH_SETTINGS WH_RUNTIME
-base_env=(WH_TAILNET=off WH_NOTIFY=off WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false WH_HC=/usr/bin/false
+unset CLAUDE_CONFIG_DIR CODEX_HOME REX_SESSION REX_BLOCK REX_CLIENT WH_SETTINGS
+base_env=(WH_TAILNET=off WH_NOTIFY=off WH_GH=/usr/bin/false WH_TAILSCALE=/usr/bin/false
   WH_REX="$here/fake-rex" WH_REVIEW_CONFIG="$t/none.lua" WH_BUILD_CONFIG="$t/none.lua" WH_LINEAR_KEY=demo WH_LINEAR_ENDPOINT=http://127.0.0.1:9)
 n_of() { case $1 in alex) echo 1 ;; sam) echo 2 ;; dana) echo 3 ;; esac; }
 port_of() { echo $((wsport + $(n_of "$1"))); }

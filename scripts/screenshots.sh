@@ -4,8 +4,8 @@
 #
 # - Rex sessions "acme-api" and "storefront" with agents: one at work on
 #   webhook retries, one asking to run the checkout tests, one failed, some
-#   finished; and a Herdr space "acme-web" beside them, with a Codex at work
-#   on the landing page and a Claude Code asking to run the a11y tests;
+#   finished; and a third Rex session "acme-web" beside them, with a Codex at
+#   work on the landing page and a Claude Code asking to run the a11y tests;
 # - their prompts and replies, played through the same hooks Claude Code
 #   calls; an intent with acceptance; files kept with a docket; a message
 #   to you with options;
@@ -14,7 +14,7 @@
 # - acme/api's memory: people's and agents' notes, one waiting on a change,
 #   one held for untrusted input, handed to the agents by their prompts.
 #
-# The hub follows that world through scripts/fake-rex and scripts/fake-hc, with its own HOME,
+# The hub follows that world through scripts/fake-rex, with its own HOME,
 # state, socket and port; GitHub and Linear are stand-ins and nothing
 # notifies. Your own Rex, hub and config are left alone. Needs jq, Node 22
 # or later, and uv (for Playwright WebKit). Run it again after changing a layout; then
@@ -55,7 +55,7 @@ case "${1:-}" in
   *) echo "usage: $0 [--serve | --again | --names]" >&2; exit 2 ;;
 esac
 # Wheelhouse.app's shots, each in both looks: docs/images/mac-NAME-LOOK.png.
-mac_all="docket,inbox,chat,reviews,board,display,saved-views,record,quick,shortcuts,window,menubar,verify,settings-orders,settings-agents,settings-guides,settings-setup,agents,docket-herdr,images,memory,memory-map,docket-memory,traffic"
+mac_all="docket,inbox,chat,reviews,board,display,saved-views,record,quick,shortcuts,window,menubar,verify,settings-orders,settings-agents,settings-guides,settings-setup,agents,docket-active,images,memory,memory-map,docket-memory,traffic"
 only="${SHOTS:-}"
 mac_only="${MAC_SHOTS:-}"
 if [ -n "$only" ] && [ -z "$mac_only" ]; then mac_only=none; fi
@@ -104,7 +104,7 @@ api() { curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$@";
 take_shots() {
   local W L short review web_pid="" mac_pid="" rc=0
   W=$(api "$base/api/state" | jq -r '.dockets[] | select(.agent.pane == "webhooks") | .id')
-  L=$(api "$base/api/state" | jq -r '.agents[] | select(.block == "herdr:t1") | .docket')
+  L=$(api "$base/api/state" | jq -r '.agents[] | select(.block == "block:landing") | .docket')
   short=$(api "$base/api/memory?repo=acme/api" | jq -r '(if type == "object" then .memories else . end)[] | select(.subject == "webhook-retries") | .id' | head -1)
   short=$(printf %s "${short#sha256:}" | cut -c1-12)
   # The Review docket, by its PR: its number moves as other dockets open first.
@@ -135,7 +135,7 @@ take_shots() {
       (
         (
           cd "$root/mac" && swift build -c release --product Wheelhouse >/dev/null
-          WH_APP_HUB="$base" WH_SNAP_HERDR="$L" WH_SNAP_MEMORY="$short" WH_SNAP_GIVEN="$W" \
+          WH_APP_HUB="$base" WH_SNAP_ACTIVE="$L" WH_SNAP_MEMORY="$short" WH_SNAP_GIVEN="$W" \
             WH_SNAP_REVIEW="$review" "$root/mac/.build/release/Wheelhouse" --snapshot "$images" \
             --only "${mac_only:-$mac_all}"
         ) 2>&1 | sed "s|$root/||"
@@ -199,12 +199,9 @@ touch "$demo/started"
 cargo build --release --quiet --manifest-path "$root/Cargo.toml"
 wh="$root/target/release/wh"
 mkdir -p "$images" "$demo/home/code/acme-api" "$demo/home/code/storefront" "$demo/home/code/acme-web" "$demo/state"
-# Herdr has nothing open until the Rex agents have their dockets, so their
-# numbers stay the same (the Mac app's shots pick dockets by number).
-# Another machine each, for the start pickers' Host row: Herdr's dgx, and
-# the Rex host studio (a shell open there, for its folders to be read).
-mkdir -p "$demo/dgx/git/acme-ml/.git" "$demo/dgx/git/datasets" "$demo/studio/git/acme-api/.git" "$demo/studio/git/acme-web/.git" "$demo/studio/git/notes" "$demo/studio/Downloads"
-jq -n --arg dgx "$demo/dgx" '{terminals: [], sent: [], keys: [], focused: [], restarts: 0, n: 0, machines: [{name: "dgx", home: $dgx}]}' >"$demo/hc.json"
+# Another machine, for the start pickers' Host row: the Rex host studio
+# (a shell open there, for its folders to be read).
+mkdir -p "$demo/studio/git/acme-api/.git" "$demo/studio/git/acme-web/.git" "$demo/studio/git/notes" "$demo/studio/Downloads"
 # acme/api is a real checkout, with checks the hub can run (Verify).
 (
   cd "$demo/home/code/acme-api"
@@ -276,7 +273,6 @@ return { repos = { ["acme/api"] = { checkout = "$demo/home/code/acme-api",
   checks = { test = "./run-tests", lint = { run = "./lint", required = false } } } } }
 EOF
 ln -sf "$here/fake-rex" "$demo/bin/fake-rex"
-ln -sf "$here/fake-hc" "$demo/bin/fake-hc"
 ln -sf "$here/fake-listener" "$demo/bin/fake-listener"
 mkdir -p "$demo/reviewer/repos/acme/storefront"
 echo '{"schema": 1}' >"$demo/reviewer/state.json"
@@ -341,7 +337,6 @@ export HOME="$demo/home" WH_STATE="$demo/state" WH_SOCKET="$demo/wh.sock" WH_HTT
   WH_TAILNET=off WH_TAILSCALE="$demo/fake-tailscale" WH_NOTIFY=off \
   WH_TEST_KEYCHAIN_DIR="$demo/keychain" WH_LINEAR_ENDPOINT=http://127.0.0.1:9 \
   WH_REX="$demo/bin/fake-rex" WH_WORLD="$demo/world.json" \
-  WH_HC="$demo/bin/fake-hc" WH_HC_WORLD="$demo/hc.json" WH_HERDR_APP=/usr/bin/true \
   WH_GH="$demo/gh" \
   REX_REVIEWER_STATE_DIR="$demo/reviewer" WH_LISTENER="$demo/bin/fake-listener" USER=you \
   WH_MEMORY_LLM=off
@@ -351,7 +346,7 @@ export HOME="$demo/home" WH_STATE="$demo/state" WH_SOCKET="$demo/wh.sock" WH_HTT
 [ -n "$serve" ] && export WH_SHOT_WEB_DIR="$root/web/dist"
 # Claude Code's hooks, in the made-up HOME, so the app shows them on. Never
 # your own config, even when this runs inside Claude Code.
-unset CLAUDE_CONFIG_DIR CODEX_HOME HC_TERMINAL_ID HC_SCOPE HC_TERMINAL_SOCKET
+unset CLAUDE_CONFIG_DIR CODEX_HOME
 mkdir -p "$demo/home/.claude"
 "$wh" hooks install >/dev/null
 "$wh" serve >"$demo/hub.log" 2>&1 &
@@ -363,16 +358,15 @@ for _ in $(seq 60); do
 done
 [ "$n" -ge 6 ] || { echo "the demo hub didn't pick up its agents:" >&2; cat "$demo/hub.log" >&2; exit 1; }
 docket() { api "$base/api/state" | jq -r --arg p "$1" '.dockets[] | select(.agent.pane == $p) | .id'; }
-hook() { # pane (a Rex block's label, or herdr:tN) event payload
-  local b=$1
-  case $b in herdr:*) ;; *) b="block:$b" ;; esac
+hook() { # pane (a Rex block's label) event payload
+  local b="block:$1"
   api -X POST "$base/api/hook" -d "$(jq -n --arg b "$b" --arg e "$2" --argjson p "$3" '{event: $e, agent: "claude-code", block: $b, payload: $p}')" >/dev/null
 }
 # A prompt carries its pane's folder, as Claude Code's do: acme/api's get its memory.
 prompt() {
   local cwd=""
   case $1 in webhooks | checkout | search | migrations) cwd="$demo/home/code/acme-api" ;; esac
-  hook "$1" UserPromptSubmit "$(jq -n --arg t "$2" --arg s "s-${1#herdr:}" --arg c "$cwd" '{session_id: $s, prompt: $t} + (if $c == "" then {} else {cwd: $c} end)')"
+  hook "$1" UserPromptSubmit "$(jq -n --arg t "$2" --arg s "s-$1" --arg c "$cwd" '{session_id: $s, prompt: $t} + (if $c == "" then {} else {cwd: $c} end)')"
 }
 reply() { hook "$1" Stop "$(jq -n --arg t "$2" '{last_assistant_message: $t}')"; sleep 4; }
 
@@ -568,33 +562,38 @@ for k in ("usage.snapshot", "usage.snapshot_ran"):
 db.commit()
 PY
 
-# Herdr: the acme-web space, beside Rex's sessions, last, so its dockets
-# come after the others (D-8, D-9).
-# Its a11y agent's ask is older than Rex's checkout ask, so the Inbox leads
-# with Rex, the runtime the site recommends.
-ms() { echo $(( ($(date +%s) - $1 * 60) * 1000 )); }
-herdr_term() { # address pane app status-json minutes-ago
-  jq -nc --arg a "$1" --arg p "$2" --arg app "$3" --argjson st "$4" --argjson ms "$(ms "$5")" --arg c "$demo/home/code/acme-web" --rawfile screen "$here/screens/$2.txt" \
-    '{address: $a, state: "live", cwd: $c, name: null, labels: {"herdr.space": "acme-web", "herdr.tab": ("acme-web." + $p), "wh.session": "acme-web", "wh.tab": $p, "wh.pane": $p},
-      status: ($st + {app: $app}), status_ms: $ms, foreground: {name: (if $app == "codex" then "codex" else "claude" end), cwd: $c}, screen: $screen}'
-}
-jq -n --argjson a "$(herdr_term t1 landing codex '{"state": "working", "msg": "Rebuilding the hero with the new pricing"}' 1)" \
-  --argjson b "$(herdr_term t2 a11y claude-code '{"state": "blocked", "kind": "permission", "msg": "Bash: npx playwright test a11y"}' 6)" \
-  --arg dgx "$demo/dgx" '{terminals: [$a, $b], sent: [], keys: [], focused: [], restarts: 0, n: 2, machines: [{name: "dgx", home: $dgx}]}' >"$demo/hc.json.new" && mv "$demo/hc.json.new" "$demo/hc.json"
+# A third Rex session "acme-web", added last so its dockets come after the
+# others (D-8, D-9). Its a11y agent's ask is older than checkout's, so the
+# Inbox leads with checkout.
+jq --rawfile landing "$here/screens/landing.txt" --rawfile a11y "$here/screens/a11y.txt" \
+  --arg web "$demo/home/code/acme-web" '
+  def ago($m): (now - $m * 60) | floor | todate;
+  .sessions += [{
+    session_id: "session:acme-web", label: "acme-web", windows: [
+      {window_id: "window:landing", label: "landing", blocks: [
+        {block_id: "block:landing", label: "landing", cwd: $web, process: "codex", screen: $landing,
+          records: [{state: "working", app: "codex", msg: "Rebuilding the hero with the new pricing", updated_at: ago(1)}]}
+      ]},
+      {window_id: "window:a11y", label: "a11y", blocks: [
+        {block_id: "block:a11y", label: "a11y", cwd: $web, process: "claude", screen: $a11y,
+          records: [{state: "blocked", kind: "permission", app: "claude-code", msg: "Bash: npx playwright test a11y", updated_at: ago(6)}]}
+      ]}
+    ]
+  }]
+' "$demo/world.json" >"$demo/world.json.new" && mv "$demo/world.json.new" "$demo/world.json"
 for _ in $(seq 60); do
-  n=$(api "$base/api/state" | jq '[.agents[] | select(.runtime == "herdr" and .docket)] | length')
+  n=$(api "$base/api/state" | jq '[.agents[] | select((.block == "block:landing" or .block == "block:a11y") and .docket)] | length')
   [ "$n" -ge 2 ] && break
   sleep 0.5
 done
-[ "$n" -ge 2 ] || { echo "the demo hub didn't pick up Herdr's agents:" >&2; tail "$demo/hub.log" >&2; exit 1; }
-for b in herdr:t1 herdr:t2; do hook "$b" SessionStart "$(jq -n --arg s "s-${b#herdr:}" '{session_id: $s, source: "startup"}')"; done
-prompt herdr:t1 "The landing page's hero still shows last year's prices. Rebuild it from the pricing API, and keep the layout."
-prompt herdr:t2 "Run the accessibility checks on the new checkout and fix what they find."
-L=$(api "$base/api/state" | jq -r '.agents[] | select(.block == "herdr:t1") | .docket')
+[ "$n" -ge 2 ] || { echo "the demo hub didn't pick up acme-web's agents:" >&2; tail "$demo/hub.log" >&2; exit 1; }
+for b in landing a11y; do hook "$b" SessionStart "$(jq -n --arg s "s-$b" '{session_id: $s, source: "startup"}')"; done
+prompt landing "The landing page's hero still shows last year's prices. Rebuild it from the pricing API, and keep the layout."
+prompt a11y "Run the accessibility checks on the new checkout and fix what they find."
+L=$(api "$base/api/state" | jq -r '.agents[] | select(.block == "block:landing") | .docket')
 "$wh" set "$L" --title "Rebuild the landing hero from the pricing API" >/dev/null
-"$wh" set "$(api "$base/api/state" | jq -r '.agents[] | select(.block == "herdr:t2") | .docket')" --title "Fix the checkout's a11y findings" >/dev/null
-# An agent in Herdr asks one in Rex: they talk across runtimes.
-api -X POST "$base/api/messages" -d "$(jq -n '{to: "acme-api/webhooks", block: "herdr:t1", body: "Does the pricing API retry on a 5xx now? The hero reads it on every deploy."}')" >/dev/null
+"$wh" set "$(api "$base/api/state" | jq -r '.agents[] | select(.block == "block:a11y") | .docket')" --title "Fix the checkout's a11y findings" >/dev/null
+api -X POST "$base/api/messages" -d "$(jq -n '{to: "acme-api/webhooks", block: "block:landing", body: "Does the pricing API retry on a 5xx now? The hero reads it on every deploy."}')" >/dev/null
 sleep 2
 
 # Traffic: agents coordinating, for the Traffic view. Pricing and search
@@ -608,11 +607,11 @@ answer "$s1" block:pricing "Cents.parse everywhere since this morning; parseFloa
 s2=$(say storefront/pricing block:search "Reindex finished: 18,204 products. Prices in the index are cents; the facets round to dollars for display only.")
 sleep 3
 answer "$s2" block:pricing "Thanks. The landing hero reads the same index, so I'll tell the landing agent."
-say acme-api/checkout herdr:t2 "The checkout's focus order skips the coupon field on Safari. Is that markup yours, or the payment iframe's?" >/dev/null
+say acme-api/checkout block:a11y "The checkout's focus order skips the coupon field on Safari. Is that markup yours, or the payment iframe's?" >/dev/null
 say acme-api/webhooks block:pricing "Prices are cents in the index too now; the landing hero can read them without converting." >/dev/null
 sleep 2
 
-# Images for the landing agent (Herdr's): the hero as it should look, marked
+# Images for the landing agent: the hero as it should look, marked
 # up with a box and numbered pins, sent with an instruction; then its
 # screenshot of what it built, attached against that. Rendered from
 # scripts/screens/hero.html, as a page of the made-up world.
@@ -625,7 +624,7 @@ stage_hero_images() {
     pins: [{n: 1, note: "Yearly and monthly as a toggle, yearly first"}, {n: 2, note: "One filled button, on Team only; the others outlined"}]}]}')" >/dev/null
   ref=$(api "$base/api/dockets/$L/images" | jq -r '[.images[] | select(.image == "reference")][0].seq')
   api -X POST "$base/api/dockets/$L/artifacts" -d "$(jq -n --rawfile b <(base64 <"$demo/built.png") --argjson ref "$ref" \
-    '{name: "hero-built.png", title: "The hero as built", content: ($b | gsub("\\s"; "")), against: $ref, block: "herdr:t1"}')" >/dev/null
+    '{name: "hero-built.png", title: "The hero as built", content: ($b | gsub("\\s"; "")), against: $ref, block: "block:landing"}')" >/dev/null
 }
 
 render_hero_images() {

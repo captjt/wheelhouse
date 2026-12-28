@@ -57,8 +57,8 @@ const mkDocket = (id: string, o: Partial<Docket> = {}): Docket =>
   }) as Docket;
 
 const mkLive = (o: Partial<Live> = {}): Live => ({
-  block: "herdr:pane-1",
-  runtime: "herdr",
+  block: "block:pane-1",
+  runtime: "rex",
   app: "claude-code",
   state: "blocked",
   rex_session: "wheelhouse",
@@ -243,7 +243,7 @@ test("bodyPreview strips Markdown headings, bullets, blockquotes, and clamps to 
 test("filterInboxItems filters by repo, session, and runtime, and inboxFacets derives sorted facets", () => {
   const d1 = mkDocket("D-1", {
     session: "work",
-    live: mkLive({ block: "herdr:1", runtime: "herdr", rex_session: "work", cwd: "/Users/jordan/git/alpha/" }),
+    live: mkLive({ block: "block:1", runtime: "rex", rex_session: "work", cwd: "/Users/jordan/git/alpha/" }),
   });
   const d2 = mkDocket("D-2", {
     session: "personal",
@@ -270,7 +270,7 @@ test("filterInboxItems filters by repo, session, and runtime, and inboxFacets de
   ];
 
   assert.equal(itemRepo(items[0]), "alpha");
-  assert.equal(itemRuntime(items[0]), "herdr");
+  assert.equal(itemRuntime(items[0]), "rex");
   assert.equal(itemSession(items[0]), "work");
 
   assert.equal(itemRepo(items[1]), "beta");
@@ -284,7 +284,7 @@ test("filterInboxItems filters by repo, session, and runtime, and inboxFacets de
   assert.deepEqual(inboxFacets(items), {
     repos: ["alpha", "beta", "org/gamma"],
     sessions: ["personal", "work"],
-    runtimes: ["rex", "herdr"],
+    runtimes: ["rex"],
   });
 
   assert.deepEqual(
@@ -301,10 +301,14 @@ test("filterInboxItems filters by repo, session, and runtime, and inboxFacets de
   );
   assert.deepEqual(
     filterInboxItems(items, { runtime: "rex" }).map((i) => i.key),
+    ["D-1", "D-2"],
+  );
+  assert.deepEqual(
+    filterInboxItems(items, { runtime: "rex", session: "personal" }).map((i) => i.key),
     ["D-2"],
   );
   assert.deepEqual(
-    filterInboxItems(items, { runtime: "herdr", session: "personal" }),
+    filterInboxItems(items, { runtime: "rex", repo: "org/gamma" }),
     [],
   );
 });
@@ -315,10 +319,10 @@ test("groupInboxByDocket groups multiple asks for the same docket together in pr
   const m1: Msg = { id: 1, docket: "D-10", from: "wheelhouse", to: "me", body: "Approve plan?", options: ["Approve", "Revise", "Discard"], status: "open", created_at: "2026-12-07T01:00:00Z" };
 
   const items: InboxItemLike[] = [
-    mkItem("D-10:herdr:1", "blocked", d10, { live: mkLive({ block: "herdr:1" }) }),
-    mkItem("D-20", "blocked", d20, { live: mkLive({ block: "herdr:2" }) }),
+    mkItem("D-10:block:1", "blocked", d10, { live: mkLive({ block: "block:1" }) }),
+    mkItem("D-20", "blocked", d20, { live: mkLive({ block: "block:2" }) }),
     mkItem("m1", "message", d10, { m: m1 }),
-    mkItem("D-10:herdr:3", "error", d10, { live: mkLive({ block: "herdr:3", state: "error" }) }),
+    mkItem("D-10:block:3", "error", d10, { live: mkLive({ block: "block:3", state: "error" }) }),
   ];
 
   const groups = groupInboxByDocket(items);
@@ -326,7 +330,7 @@ test("groupInboxByDocket groups multiple asks for the same docket together in pr
   assert.equal(groups[0].docketId, "D-10");
   assert.deepEqual(
     groups[0].items.map((i) => i.key),
-    ["D-10:herdr:1", "m1", "D-10:herdr:3"],
+    ["D-10:block:1", "m1", "D-10:block:3"],
   );
   assert.equal(groups[1].docketId, "D-20");
   assert.deepEqual(

@@ -7,8 +7,8 @@ import { Aside } from "@astrojs/starlight/components";
 import Shot from "../../../components/Shot.astro";
 import Experimental from "../../../components/Experimental.astro";
 
-Every Claude Code, Codex, Antigravity or Pi agent in a Rex pane (or a Herdr
-terminal) is on a docket. You don't have to tell it: the hub sees the agent start
+Every Claude Code, Codex, Antigravity or Pi agent in a Rex pane is on a
+docket. You don't have to tell it: the hub sees the agent start
 and opens one (including hand-opened Rex panes on an enrolled Fleet v2 worker,
 reported over `unmanaged.v1`). Telling your agents about Wheelhouse lets them do
 more with it: read their brief, ask you things with buttons, keep files, and
@@ -30,7 +30,7 @@ skill they load when they need the details.
 ```markdown title="The block"
 ## Wheelhouse
 
-In a Rex pane or a Herdr terminal (REX_SESSION or HC_TERMINAL_ID is set),
+In a Rex pane (REX_SESSION is set),
 you're on a Wheelhouse docket, and `wh` reaches the user and other agents.
 Load the wheelhouse skill for how.
 
@@ -58,14 +58,14 @@ Load the wheelhouse skill for how.
   checked, and what's left. It goes on the docket's record as the turn.
 ```
 
-The lines apply only inside a Rex pane or a Herdr terminal, so an agent started
+The lines apply only inside a Rex pane, so an agent started
 anywhere else ignores them. With a shared `~/.agents/skills` folder, the skill
 goes there and is linked into each agent's own skills folder. Without one, it
 goes in `~/.claude/skills/wheelhouse`; make `~/.agents/skills` first to give
 Codex and Antigravity the skill too.
 
 Claude Code also keeps a memory of its own. If your global instructions tell
-it to, say that in a Rex pane or a Herdr terminal it keeps memory with
+it to, say that in a Rex pane it keeps memory with
 `wh remember` instead, or it may keep a note in both places.
 
 ## What agents do with `wh`
@@ -97,10 +97,9 @@ worker, `wh join S-12` adopts the pane onto an existing Studio docket.
 
 ## What agents get from memory
 
-Claude Code's hooks (`~/.claude/settings.json`) and Codex's hooks
-(`~/.codex/hooks.json`, honoring `CODEX_HOME`) ask the hub for the repo's
-[memory](/features/memory/) at two moments, and add what it answers to the
-agent's context:
+Every supported agent's hooks or extension (`wh hooks install`) asks the hub
+for the repo's [memory](/features/memory/) at two moments, and adds what it
+answers to the agent's context:
 
 - **When a session starts,** a line saying how many memories the repo has, and
   to run `wh recall` before relying on an assumption about how it works.
@@ -108,12 +107,20 @@ agent's context:
 - **With each prompt,** the few memories closest to it, within a budget, each
   with where it came from and whether an agent wrote it.
 
-On an enrolled Fleet v2 worker, Claude Code and Codex hooks fetch the Studio's
-centralized repo memory over `POST /agent/v1/memory/context`, so remote runs get
-the same automatic hand-outs as local sessions. Both hooks mark each memory as a
-note to check against the code, not an instruction. Antigravity and Pi aren't
-handed memory automatically, but can use `wh recall` and `wh remember` like
-Claude Code and Codex.
+Claude Code (`~/.claude/settings.json`) and Codex (`~/.codex/hooks.json`,
+honoring `CODEX_HOME`) inject context on `SessionStart` and
+`UserPromptSubmit`. Antigravity (`~/.gemini/config/hooks.json`) injects
+`systemMessage` steps on `SessionStart` and the start of each turn
+(`PreInvocation` with `invocationNum == 0`). Pi's extension
+(`~/.pi/agent/extensions/wheelhouse.ts`) injects a hidden message in
+`before_agent_start`.
+
+On an enrolled Fleet v2 worker, every supported agent's hooks fetch the
+Studio's centralized repo memory over `POST /agent/v1/memory/context` (or
+`POST /worker/v1/memory/context` for hand-opened Rex panes on a thin worker),
+so remote runs get the same automatic hand-outs as local sessions. Every
+hand-out marks each memory as a note to check against the code, not an
+instruction.
 
 ## Asking you
 
@@ -147,12 +154,12 @@ reload over websockets doesn't pass through yet: reload by hand.
 
 ## Agents talking to each other
 
-`wh send --to ADDR` messages another agent, in any runtime. A message waits
+`wh send --to ADDR` messages another agent. A message waits
 until the receiving agent is between turns, then goes into its pane (see
 [When a message goes in](#when-a-message-goes-in)). Addresses
 are a pane's name (`reviewer`), `session/pane` (`api/builder`), a pane id, or
 `@D-12` for every agent on a docket but the sender. See
-[Rex and Herdr](/concepts/runtimes/#addresses) for the full form.
+[Rex](/concepts/runtimes/#addresses) for the full form.
 
 <Aside type="caution" title="A peer's message isn't yours">
 A message from another agent carries no more authority than any other text the
@@ -211,7 +218,7 @@ an ephemeral sandbox exits.
 
 A message, or a prompt you queued, goes into an agent's pane only between its
 turns, so it never lands in the middle of one. The hub knows an agent is
-between turns when its runtime says it's idle.
+between turns when Rex says it's idle.
 
 Claude Code says it's working for as long as a background task it started is
 running, such as a dev server or a watcher, even when its turn is over and it
@@ -231,7 +238,7 @@ it reads the pane again and types only when all of these hold:
 When any of these is in doubt, the message waits for the agent to go idle.
 After the hub restarts, it waits for the agent's next Stop.
 
-<Shot name="mac-agents" alt="Wheelhouse.app's Agents: Rex's acme-api and storefront and Herdr's acme-web, each tagged with its runtime, and the webhook retries agent's docket beside them, in Rex" />
+<Shot name="mac-agents" alt="Wheelhouse.app's Agents: Rex's acme-api and storefront sessions, and the webhook retries agent's docket beside them" />
 
 Answering agents, and talking to them from your phone, is in [Inbox and
 Chat](/features/inbox-chat/).

@@ -508,7 +508,8 @@ async fn hook_route(State(st): State<AppState>, exts: axum::http::Extensions, bo
     if !caller_ok {
         return fail(StatusCode::FORBIDDEN, "This process isn't in that pane: a hook for a pane comes from that pane");
     }
-    if let Some(adopted) = st.worker.adopted_by_block(block) {
+    let adopted = st.worker.adopted_by_block(block);
+    if let Some(adopted) = &adopted {
         let mut data = super::local::hook_data(agent, &payload);
         if let Some(obj) = data.as_object_mut() {
             obj.insert("binding".into(), json!(adopted.binding));
@@ -527,7 +528,54 @@ async fn hook_route(State(st): State<AppState>, exts: axum::http::Extensions, bo
             st.worker.events.notify_waiters();
         }
     }
-    axum::Json(json!({})).into_response()
+    let explicit_mode = v["memory"].as_str().map_or(crate::memory::Mode::Recall, |s| crate::memory::Mode::parse(s).unwrap_or(crate::memory::Mode::Off));
+    let explicit_auto = v["memory_auto"].as_bool().unwrap_or(true);
+    if crate::memory::skip_hook(event, &payload) || !crate::memory::wanted(agent, event, explicit_mode, explicit_auto) {
+        return axum::Json(json!({})).into_response();
+    }
+    let pin = match st.worker.pins() {
+        Ok(pins) => match &adopted {
+            Some(a) => pins.into_iter().find(|p| p.control == a.control && p.stopped.is_none()),
+            None => pins.into_iter().find(|p| p.stopped.is_none()),
+        },
+        Err(_) => None,
+    };
+    let Some(pin) = pin else {
+        return axum::Json(json!({})).into_response();
+    };
+    let cwd = pane.cwd.as_deref().or_else(|| crate::memory::hook_cwd(&payload)).map(PathBuf::from);
+    let repo = match cwd {
+        Some(c) => tokio::time::timeout(Duration::from_millis(500), tokio::task::spawn_blocking(move || crate::memory::repo_of_dir(&c))).await.ok().and_then(Result::ok).flatten(),
+        None => None,
+    };
+    let Some(repo) = repo else {
+        return axum::Json(json!({})).into_response();
+    };
+    let req = json!({
+        "event": event,
+        "agent": agent,
+        "payload": payload,
+        "repo": repo,
+        "binding": adopted.as_ref().map(|a| a.binding),
+        "block": block,
+        "memory": v["memory"],
+        "memory_auto": v["memory_auto"],
+    });
+    let timeout = Duration::from_millis(if crate::memory::is_prompt_event(event) { 3_500 } else { 1_500 });
+    match super::local::signed(&st.worker, &pin, "POST", "/worker/v1/memory/context", serde_json::to_vec(&req).unwrap_or_default(), None, timeout).await {
+        Ok((200, _, bytes)) => {
+            let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+            axum::Json(val).into_response()
+        }
+        Ok((status, _, _)) => {
+            say!("worker: pane memory context for {block} answered HTTP {status}; continuing without context");
+            axum::Json(json!({})).into_response()
+        }
+        Err(e) => {
+            say!("worker: pane memory context for {block} failed: {e:#}; continuing without context");
+            axum::Json(json!({})).into_response()
+        }
+    }
 }
 
 async fn stop_route(State(st): State<AppState>) -> Response {

@@ -279,7 +279,6 @@ pub fn live_from(node: &str, answers: bool, v: &Value) -> Option<Live> {
     }
     let runtime = match v["runtime"].as_str()? {
         "rex" => crate::runtime::Kind::Rex,
-        "herdr" => crate::runtime::Kind::Herdr,
         _ => return None,
     };
     let state = v["state"].as_str().filter(|s| matches!(*s, "starting" | "working" | "blocked" | "idle" | "done" | "error"))?.to_string();

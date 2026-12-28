@@ -269,11 +269,10 @@ async fn run_build_retry_with_repo(shared: &Shared, repo: &TestRepo, old_id: Eff
 }
 
 #[test]
-fn engine_defaults_to_v2_for_rex_legacy_for_herdr_and_keeps_existing_legacy() {
-    assert_eq!(cs::effective_engine(None, false), "v2");
-    assert_eq!(cs::effective_engine(None, true), "legacy");
-    assert_eq!(cs::effective_engine(Some("legacy"), false), "legacy");
-    assert_eq!(cs::effective_engine(Some("v2"), true), "v2");
+fn engine_defaults_to_v2_and_keeps_existing_legacy() {
+    assert_eq!(cs::effective_engine(None), "v2");
+    assert_eq!(cs::effective_engine(Some("legacy")), "legacy");
+    assert_eq!(cs::effective_engine(Some("v2")), "v2");
 
     let mut t = Task { docket: "D-1".into(), engine: Some("legacy".into()), ..Default::default() };
     assert!(!t.is_v2());

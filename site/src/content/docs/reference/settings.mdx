@@ -1,6 +1,6 @@
 ---
 title: Settings
-description: Every setting in both apps, from one registry, live everywhere. Standing orders, runtimes, agents, repos, guides, memory, setup, Lua migration, display profiles, and wh settings.
+description: Every setting in both apps, from one registry, live everywhere. Standing orders, runtime, agents, repos, guides, memory, setup, Lua migration, display profiles, and wh settings.
 ---
 
 import { Aside } from "@astrojs/starlight/components";
@@ -55,7 +55,7 @@ sentence worked out from your config:
 
 <Shots>
   <Shot name="mac-settings-orders" alt="Settings, Standing Orders: what Wheelhouse does on its own, as sentences, with Review's and Build's switches and each gate as Ask or Auto" />
-  <Shot name="mac-settings-agents" alt="Settings, Runtimes and Agents: where new agents open and each runtime's state, above Build's and Review's agents" />
+  <Shot name="mac-settings-agents" alt="Settings, Agents: Rex status, Build's and Review's agents, model pins, limits, and how runs are placed" />
 </Shots>
 
 ## What you can change
@@ -64,7 +64,7 @@ sentence worked out from your config:
 | --- | --- |
 | **Standing orders** | What Wheelhouse does on its own, as sentences: Review's and Build's switches, and who posts a checked review for every repo (Ask, Auto, or When… a rule holds) |
 | **Gates** | Each of Build's gates: ask you, or go ahead |
-| **Runtimes** | Where new agents open (Rex or Herdr) and whether each runtime is followed. Agents already running stay where they are. In Wheelhouse.app, this sits under **Agents** |
+| **Runtime** | Whether Rex is followed and how many agents are running. In Wheelhouse.app, this sits under **Agents** |
 | **Workers** | The Macs that run this hub's agents <Experimental of="fleet" tag />: each one's state, when it was last heard, its slots, pools, Rex backend, probed agents/hooks/tools, and usage telemetry; **Invite a Mac**; live worker config (`config.v1` + `worker.json` local locks/ceilings); and drain, grant or revoke. See [Add a Mac as a worker](/fleet/workers/) |
 | **Pools** | Named groups of workers a run, or a repo's Review and Build roles, can be placed in <Experimental of="fleet" tag /> |
 | **Providers** | Enrolled sandbox providers <Experimental of="fleet" tag />: each provider's link health, offered pools, grants, and drain, undrain, or revoke controls |
@@ -208,7 +208,7 @@ web app and **Setup & Hub** in Wheelhouse.app:
 
 ## Environment locks
 
-When an environment variable sets a value (such as `WH_NOTIFY`, `WH_RUNTIME`,
+When an environment variable sets a value (such as `WH_NOTIFY`, `WH_KEEP_AWAKE`,
 `WH_LINEAR_KEY`, or a `WH_MEMORY_*` variable), that variable wins over
 `settings.json` and the Keychain. Settings shows a **Set by WH_…** badge beside
 the control and disables editing until the variable is unset and the hub

@@ -1,8 +1,8 @@
-// Where an agent starts: a host (this Mac, an enrolled worker, a Herdr machine,
-// a Rex host) and a folder on it, as GET /api/hosts, /api/hosts/browse, and
+// Where an agent starts: a host (this Mac, an enrolled worker, or a Rex host)
+// and a folder on it, as GET /api/hosts, /api/hosts/browse, and
 // /api/v1/workers/{worker}/browse answer. Pure, so `npm test` runs it without a browser.
 
-export type HostKind = "local" | "herdr" | "rex" | "worker";
+export type HostKind = "local" | "rex" | "worker";
 export type HostInfo = { id: string; kind: HostKind; name: string; title: string; state: string; ready: boolean; note?: string | null };
 export type Dir = { name: string; path: string; repo: boolean };
 export type Listing = { host: string; abs: string; path: string; parent: string | null; home: string; dirs: Dir[]; more: boolean };
@@ -23,7 +23,7 @@ export function workerBrowsePath(worker: string, path: string): string {
   return `${base}?${q.toString()}`;
 }
 
-/** The address of one folder's listing on a host (local, legacy Rex/Herdr, or enrolled worker). */
+/** The address of one folder's listing on a host (local, legacy Rex, or enrolled worker). */
 export function browsePath(host: string, path: string): string {
   const worker = workerIdFromHost(host);
   if (worker) return workerBrowsePath(worker, path);
@@ -54,9 +54,9 @@ export function hostLabel(h: Pick<HostInfo, "kind" | "name">): string {
   return h.kind === "local" ? "This Mac" : h.name;
 }
 
-/** The runtime that holds a host's agents, in words: "enrolled worker", "Herdr machine", "Rex host". */
+/** The kind of host that holds agents, in words: "enrolled worker", "Rex host", or "this Mac". */
 export function hostKind(h: Pick<HostInfo, "kind">): string {
-  return h.kind === "worker" ? "enrolled worker" : h.kind === "herdr" ? "Herdr machine" : h.kind === "rex" ? "Rex host" : "this Mac";
+  return h.kind === "worker" ? "enrolled worker" : h.kind === "rex" ? "Rex host" : "this Mac";
 }
 
 /** The folders used last on each host, newest first, at most `max`. */

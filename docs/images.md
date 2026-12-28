@@ -42,8 +42,8 @@ An image comes with this (open it to see it: Read in Claude Code, view_image in 
    Numbered pins on it: 1. Make this the primary button; 2. Too much padding
 ```
 
-Claude Code opens it with Read, Codex with view_image, and Pi with read,
-whether they run in Rex or in Herdr. On a shared docket, each teammate's hub
+Claude Code opens it with Read, Codex with view_image, and Pi with read.
+On a shared docket, each teammate's hub
 writes the image out on their own Mac, so their agents' paths work too.
 
 `wh brief` lists a docket's images under **Images**, so an agent that joins

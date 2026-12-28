@@ -885,9 +885,9 @@ test("r1-S1: applyTargetsDefault preserves user-entered cwd and fields when targ
   assert.deepEqual(gitMerged.target, { mode: "auto" });
 });
 
-test("r1-S3: parseAgentWhere strips remote host prefixes and buildRawRunSpec supports Rex basic hosts and defers Herdr", () => {
+test("r1-S3: parseAgentWhere strips remote host prefixes and buildRawRunSpec supports Rex basic hosts and rejects unsupported hosts", () => {
   assert.deepEqual(parseAgentWhere("rex:mini:/p"), { host: "rex:mini", cwd: "/p" });
-  assert.deepEqual(parseAgentWhere("herdr:dgx:~/work"), { host: "herdr:dgx", cwd: "~/work" });
+  assert.deepEqual(parseAgentWhere("worker:mbp:~/work"), { host: "worker:mbp", cwd: "~/work" });
   assert.deepEqual(parseAgentWhere("mini:/p", "rex:mini"), { host: "rex:mini", cwd: "/p" });
   assert.deepEqual(parseAgentWhere("/Users/j/proj", "local"), { host: "local", cwd: "/Users/j/proj" });
   assert.deepEqual(parseAgentWhere("~/proj"), { host: "local", cwd: "~/proj" });
@@ -900,13 +900,13 @@ test("r1-S3: parseAgentWhere strips remote host prefixes and buildRawRunSpec sup
   assert.deepEqual(rexSpec?.placement, { mode: "basic", host: "rex:mini" });
   assert.deepEqual(rexSpec?.workspace, { kind: "folder", path: "/p" });
 
-  // Herdr hosts route through /api/agents/start, not /api/v1/runs.
-  const herdrSpec = buildRawRunSpec({
+  // Unsupported folder host prefixes are rejected rather than silently falling back to this_device.
+  const unknownSpec = buildRawRunSpec({
     docket: "D-62",
     app: "claude-code",
-    where: emptyWhere("/p", "herdr:dgx"),
+    where: emptyWhere("/p", "other:dgx"),
   });
-  assert.equal(herdrSpec, null);
+  assert.equal(unknownSpec, null);
 });
 
 test("r1-S4: RequestIds reuses one request_id across retries of the same spec and mints a fresh one on edit", () => {

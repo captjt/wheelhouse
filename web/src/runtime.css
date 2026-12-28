@@ -1,7 +1,7 @@
 /* Runtime status, stale panes, and Settings › Runtime (D-454).
  * Uses Kumo tokens from styles.css in both Light and Dark. */
 
-/* Quiet amber stale chip: "Herdr lost" / "Rex lost". */
+/* Quiet amber stale chip: "Rex lost" or "<worker> unreachable". */
 .stale-chip {
   display: inline-flex;
   align-items: center;

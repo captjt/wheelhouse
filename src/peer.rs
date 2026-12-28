@@ -60,9 +60,9 @@
 //!   Tailscale login), while a local agent forging `tailscale-user-login` over
 //!   loopback is refused.
 //! - Descent is read from the process table (`ps`), at the moment of the
-//!   call. Detached processes, fresh panes started through `rex` or `hc`,
-//!   Herdr terminals (which report no pid), and tailnet calls from a
-//!   worker Mac remain outside this check (see `docs/security.md`).
+//!   call. Detached processes, fresh panes started through `rex`, and
+//!   tailnet calls from a worker Mac remain outside this check (see
+//!   `docs/security.md`).
 //!
 //! `worker::local::Peer` re-exports this one, so the agent's routes read
 //! the same peer.
@@ -708,9 +708,9 @@ pub const AGENT_OWNER_REPLY: &str = "An agent can't answer for you; you do.";
 /// The words for an agent calling hub setup or admin routes (#78).
 pub const AGENT_ADMIN: &str = "An agent can't change the hub's setup; you do.";
 /// The words when an agent caller has no live agent pane to attribute to.
-pub const AGENT_NEEDS_PANE: &str = "an agent's message needs its pane (REX_BLOCK or HC_TERMINAL_ID)";
+pub const AGENT_NEEDS_PANE: &str = "an agent's message needs its pane (REX_BLOCK)";
 /// The words when an agent calls a memory write route with no live agent pane.
-pub const AGENT_MEMORY_NEEDS_PANE: &str = "an agent's memory needs its pane (REX_BLOCK or HC_TERMINAL_ID)";
+pub const AGENT_MEMORY_NEEDS_PANE: &str = "an agent's memory needs its pane (REX_BLOCK)";
 
 enum PeerDecision {
     Other,
