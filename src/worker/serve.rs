@@ -471,7 +471,7 @@ async fn hook_route(State(st): State<AppState>, exts: axum::http::Extensions, bo
         return axum::Json(json!({})).into_response();
     };
     let payload = v.get("payload").cloned().unwrap_or_else(|| json!({}));
-    if payload["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+    if crate::memory::is_subagent_hook(&payload) {
         return axum::Json(json!({})).into_response();
     }
     let agent = v["agent"].as_str().unwrap_or("agent");

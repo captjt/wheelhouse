@@ -176,7 +176,7 @@ pub(super) const DELIVERY_MATCH_WINDOW_SECS: i64 = 180;
 /// One normalized digest for comparing a delivered message against a
 /// `UserPromptSubmit` hook in either order: trims both ends.
 pub(super) fn normalized_prompt_digest(text: &str) -> Digest {
-    Digest::of(format!("wh-prompt-text/v1\n{}", text.trim()).as_bytes())
+    Digest::of(format!("wh-prompt-text/v1\n{}", crate::runtime::plain(text).trim()).as_bytes())
 }
 
 // ---- the binding, live -------------------------------------------------------------------

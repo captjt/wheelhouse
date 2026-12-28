@@ -33,14 +33,31 @@ const HOOK_TIMEOUT: u64 = 5;
 pub fn run(agent: &str, event: &str) -> Result<()> {
     let mut input = String::new();
     let _ = std::io::stdin().take(4 << 20).read_to_string(&mut input);
-    // Outside a Rex pane there's nothing to put it on.
+    let has_run_token = crate::client::run_token().is_some();
+    let block = crate::runtime::pane_from_env();
+    // Outside a Rex pane (and not a managed remote run) there's nothing to put it on.
+    if !has_run_token && block.is_none() {
+        if let Some(out) = output(agent, event, None) {
+            println!("{out}");
+        }
+        return Ok(());
+    }
+    let mut payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    if agent == "agy" {
+        prepare_agy_payload(event, &mut payload);
+    }
+    // Subagent hooks never belong on the parent pane's docket, locally or remotely.
+    if crate::memory::is_subagent_hook(&payload) {
+        if let Some(out) = output(agent, event, None) {
+            println!("{out}");
+        }
+        return Ok(());
+    }
     let mut context = None;
     // A remote run's pane: its worker makes the hook an event on the run's
     // attempt, in order, for the run's control plane, and synchronously fetches
     // centralized memory context on SessionStart / UserPromptSubmit.
-    if crate::client::run_token().is_some() {
-        let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
-        let block = crate::runtime::pane_from_env();
+    if has_run_token {
         let mode = std::env::var("WH_MEMORY_MODE").ok();
         let auto = std::env::var("WH_MEMORY_AUTO").ok().and_then(|s| crate::memory::switch(&s));
         let mut body = json!({ "event": event, "agent": agent, "block": block, "payload": payload, "memory": mode });
@@ -60,8 +77,7 @@ pub fn run(agent: &str, event: &str) -> Result<()> {
         }
         return Ok(());
     }
-    if let Some(block) = crate::runtime::pane_from_env() {
-        let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    if let Some(block) = block {
         let mode = std::env::var("WH_MEMORY_MODE").ok();
         let auto = std::env::var("WH_MEMORY_AUTO").ok().and_then(|s| crate::memory::switch(&s));
         let mut body = json!({ "event": event, "agent": agent, "block": block, "payload": payload, "memory": mode });
@@ -84,6 +100,199 @@ pub fn run(agent: &str, event: &str) -> Result<()> {
         println!("{out}");
     }
     Ok(())
+}
+
+/// Inspect Antigravity hook payloads on the agent's machine (where the
+/// conversation DB and `transcript.jsonl` live) to tag subagent hooks
+/// (`wh_subagent: true`) and stale reactive-wakeup `PreInvocation` replays
+/// (`wh_reactive_wakeup: true`) before sending to a local hub or remote worker.
+pub(crate) fn prepare_agy_payload(event: &str, payload: &mut Value) {
+    let env_conv = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok().filter(|s| !s.is_empty());
+    let env_root = std::env::var("ANTIGRAVITY_ROOT_CONVERSATION_ID").ok().filter(|s| !s.is_empty());
+    let env_app_data = std::env::var("ANTIGRAVITY_APP_DATA_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let default_home = crate::review::agentcli::agy_home();
+    prepare_agy_payload_with(event, payload, env_conv.as_deref(), env_root.as_deref(), env_app_data.as_deref(), Some(&default_home));
+}
+
+pub(crate) fn prepare_agy_payload_with(event: &str, payload: &mut Value, env_conv: Option<&str>, env_root: Option<&str>, env_app_data: Option<&Path>, default_home: Option<&Path>) {
+    if !payload.is_object() {
+        return;
+    }
+    if agy_is_subagent(payload, env_conv, env_root, env_app_data, default_home) {
+        if let Some(o) = payload.as_object_mut() {
+            o.insert("wh_subagent".into(), json!(true));
+        }
+        return;
+    }
+    if event == "PreInvocation"
+        && payload["invocationNum"].as_i64().is_none_or(|n| n == 0)
+        && agy_is_reactive_wakeup(payload)
+        && let Some(o) = payload.as_object_mut()
+    {
+        o.insert("wh_reactive_wakeup".into(), json!(true));
+    }
+}
+
+/// Resolve Antigravity's app-data root (`<root>/conversations/<id>.db`) from
+/// `transcriptPath` or `artifactDirectoryPath` (`<root>/brain/<id>/...`),
+/// falling back to `ANTIGRAVITY_APP_DATA_DIR` or `default_home`.
+fn agy_app_data_dir(payload: &Value, env_app_data: Option<&Path>, default_home: Option<&Path>) -> Option<PathBuf> {
+    for key in ["transcriptPath", "artifactDirectoryPath"] {
+        if let Some(p) = payload[key].as_str().filter(|s| !s.is_empty()) {
+            for anc in Path::new(p).ancestors() {
+                if anc.file_name().is_some_and(|n| n == "brain")
+                    && let Some(root) = anc.parent()
+                {
+                    return Some(root.to_path_buf());
+                }
+            }
+        }
+    }
+    env_app_data.map(Path::to_path_buf).or_else(|| default_home.map(Path::to_path_buf))
+}
+
+/// Whether an Antigravity hook belongs to a subagent conversation rather than
+/// the Rex pane's root conversation.
+fn agy_is_subagent(payload: &Value, env_conv: Option<&str>, env_root: Option<&str>, env_app_data: Option<&Path>, default_home: Option<&Path>) -> bool {
+    if crate::memory::is_subagent_hook(payload) {
+        return true;
+    }
+    let conv = payload["conversationId"].as_str().filter(|s| !s.is_empty());
+    // 1. Environment variable check: when Antigravity sets the root conversation
+    // ID for this conversation (or without a conflicting ANTIGRAVITY_CONVERSATION_ID)
+    // and it differs from conversationId, this hook is for a subagent.
+    if let (Some(c), Some(root)) = (conv, env_root.filter(|s| !s.is_empty()))
+        && root != c
+        && env_conv.is_none_or(|ec| ec == c)
+    {
+        return true;
+    }
+    // 2. Conversation SQLite DB metadata (`trajectory_metadata_blob` fields 5/6),
+    // which is already written before SessionStart fires.
+    if let Some(c) = conv
+        && !c.contains(['/', '\\'])
+        && c != "."
+        && c != ".."
+        && let Some(root_dir) = agy_app_data_dir(payload, env_app_data, default_home)
+    {
+        let db = root_dir.join("conversations").join(format!("{c}.db"));
+        if crate::review::agentcli::agy_db_parent(&db, c).is_some() {
+            return true;
+        }
+    }
+    // 3. Transcript fallback: leading SYSTEM_MESSAGE `[Message] ... sender=<parent>`
+    // before any USER_INPUT or PLANNER_RESPONSE.
+    if let Some(tp) = payload["transcriptPath"].as_str().filter(|s| !s.is_empty())
+        && let Some(parent) = crate::review::agentcli::agy_parent_of_file(Path::new(tp))
+        && conv.is_none_or(|c| parent != c)
+    {
+        return true;
+    }
+    false
+}
+
+/// Extract the raw user prompt body from an Antigravity `USER_INPUT` step's
+/// `content` (`<USER_REQUEST>\n...\n</USER_REQUEST>...`).
+fn extract_agy_user_request(content: &str) -> &str {
+    const OPEN: &str = "<USER_REQUEST>";
+    const CLOSE: &str = "</USER_REQUEST>";
+    if let Some(start) = content.find(OPEN) {
+        let after = &content[start + OPEN.len()..];
+        if let Some(end) = after.rfind(CLOSE) {
+            return after[..end].trim();
+        }
+    }
+    content.trim()
+}
+
+/// Whether a transcript `USER_INPUT` step matches `prompt`, including when
+/// Antigravity compact-truncated `content` with `\n<truncated N bytes>\n`.
+fn agy_user_input_matches(step: &Value, prompt: &str) -> bool {
+    let Some(content) = step["content"].as_str() else { return false };
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return false;
+    }
+    let extracted = extract_agy_user_request(content);
+    if extracted == prompt {
+        return true;
+    }
+    let norm_prompt = prompt.replace("\r\n", "\n");
+    let norm_extracted = extracted.replace("\r\n", "\n");
+    if norm_extracted == norm_prompt {
+        return true;
+    }
+    let truncated = step["truncated_fields"].as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some("content")));
+    if !truncated {
+        return false;
+    }
+    if let Some((head, rest)) = norm_extracted.split_once("\n<truncated ") {
+        if let Some((_, tail)) = rest.split_once(" bytes>\n")
+            && !head.is_empty()
+            && !tail.is_empty()
+            && norm_prompt.len() >= head.len() + tail.len()
+            && norm_prompt.starts_with(head)
+            && norm_prompt.ends_with(tail)
+        {
+            return true;
+        }
+        // If closing `</USER_REQUEST>` fell inside the truncated region.
+        let head = head.strip_prefix("<USER_REQUEST>").map(str::trim_start).unwrap_or(head);
+        if head.len() >= 128 && norm_prompt.starts_with(head) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an Antigravity `PreInvocation` (`invocationNum == 0`) is a reactive
+/// wakeup (background command, subagent completion, timer) repeating an earlier
+/// already-answered `USER_INPUT` rather than a new user prompt.
+///
+/// Genuine user turns append a new `USER_INPUT` step *after* the last
+/// `PLANNER_RESPONSE` before `PreInvocation` fires (even if the user typed the
+/// exact same words again). Missing or unreadable transcripts fall back to
+/// `false` so legitimate prompts are never dropped.
+pub(crate) fn agy_is_reactive_wakeup(payload: &Value) -> bool {
+    use std::io::BufRead;
+    let prompt = payload["lastUserInput"].as_str().or_else(|| payload["prompt"].as_str()).unwrap_or_default().trim();
+    if prompt.is_empty() {
+        return false;
+    }
+    let Some(path) = payload["transcriptPath"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut last_user: Option<(usize, Value)> = None;
+    let mut last_planner: Option<usize> = None;
+    let mut reader = std::io::BufReader::new(f);
+    let mut line = String::new();
+    let mut idx = 0usize;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if (line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\""))
+                    && let Ok(v) = serde_json::from_str::<Value>(&line)
+                {
+                    match v["type"].as_str() {
+                        Some("USER_INPUT") => last_user = Some((idx, v)),
+                        Some("PLANNER_RESPONSE") => last_planner = Some(idx),
+                        _ => {}
+                    }
+                }
+                idx += 1;
+            }
+            Err(_) => return false,
+        }
+    }
+    let (Some((user_idx, user_val)), Some(planner_idx)) = (last_user, last_planner) else {
+        return false;
+    };
+    planner_idx > user_idx && agy_user_input_matches(&user_val, prompt)
 }
 
 /// The memory the hub handed this hook, if any (`crate::memory`).
@@ -760,5 +969,232 @@ mod tests {
         crate::agents::reconcile(&mut core, ["c2".to_string()]);
         let st2 = core.store.state(&d2).unwrap().unwrap();
         assert_eq!((st2.session.as_deref(), st2.last_turn.as_deref()), (Some("019c0000-0000-7000-8000-000000000002"), Some("All checks green.")));
+    }
+
+    fn write_agy_meta_db(db: &Path, fields: &[(u64, &str)]) {
+        if let Some(p) = db.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let mut blob = Vec::new();
+        for (field_num, val) in fields {
+            let tag = (*field_num << 3) | 2;
+            let mut v = tag;
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                blob.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            let bytes = val.as_bytes();
+            let mut ln = bytes.len() as u64;
+            loop {
+                let mut b = (ln & 0x7f) as u8;
+                ln >>= 7;
+                if ln != 0 {
+                    b |= 0x80;
+                }
+                blob.push(b);
+                if ln == 0 {
+                    break;
+                }
+            }
+            blob.extend_from_slice(bytes);
+        }
+        let c = rusqlite::Connection::open(db).unwrap();
+        c.execute_batch("CREATE TABLE IF NOT EXISTS trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)").unwrap();
+        c.execute("INSERT OR REPLACE INTO trajectory_metadata_blob VALUES ('main', ?1)", [blob]).unwrap();
+    }
+
+    #[test]
+    fn agy_reactive_wakeup_detection_distinguishes_wakeups_from_legitimate_repeats_and_falls_back_safely() {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-agy-wakeup-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let tp = dir.0.join("transcript.jsonl");
+        let write_lines = |lines: &[Value]| {
+            std::fs::write(&tp, lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        };
+
+        // 1. First user turn (USER_INPUT with no PLANNER_RESPONSE yet): genuine prompt.
+        write_lines(&[json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "<USER_REQUEST>\nAudit the hook path\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"
+        })]);
+        let mut p = json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Audit the hook path", "transcriptPath": tp });
+        prepare_agy_payload_with("PreInvocation", &mut p, None, None, None, None);
+        assert!(p.get("wh_reactive_wakeup").is_none(), "first turn must not be marked reactive wakeup: {p}");
+
+        // 2. Reactive wakeup after PLANNER_RESPONSE repeating the same lastUserInput: marked!
+        write_lines(&[
+            json!({ "step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nAudit the hook path\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>" }),
+            json!({ "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Running tests in background." }),
+            json!({ "step_index": 2, "type": "SYSTEM_MESSAGE", "content": "[Message] sender=conv-1/task-5 content=done" }),
+        ]);
+        let mut p = json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Audit the hook path", "transcriptPath": tp });
+        prepare_agy_payload_with("PreInvocation", &mut p, None, None, None, None);
+        assert_eq!(p["wh_reactive_wakeup"].as_bool(), Some(true), "reactive wakeup must be marked: {p}");
+
+        // 3. Reactive wakeup after a compact-truncated USER_INPUT (>4KB): still marked!
+        let head = "A".repeat(250);
+        let middle = "M".repeat(500);
+        let tail = "Z".repeat(250);
+        let full_prompt = format!("{head}{middle}{tail}");
+        write_lines(&[
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "truncated_fields": ["content"],
+                "content": format!("<USER_REQUEST>\n{head}\n<truncated 500 bytes>\n{tail}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>")
+            }),
+            json!({ "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Working on it." }),
+        ]);
+        let mut p = json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": full_prompt, "transcriptPath": tp });
+        prepare_agy_payload_with("PreInvocation", &mut p, None, None, None, None);
+        assert_eq!(p["wh_reactive_wakeup"].as_bool(), Some(true), "truncated USER_INPUT reactive wakeup must be marked: {p}");
+
+        // 4. Legitimate repeated user prompt ("Continue" twice in a row): fresh USER_INPUT after PLANNER_RESPONSE -> NOT marked!
+        write_lines(&[
+            json!({ "step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nContinue\n</USER_REQUEST>" }),
+            json!({ "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Step 1 done." }),
+            json!({ "step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nContinue\n</USER_REQUEST>" }),
+        ]);
+        let mut p = json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Continue", "transcriptPath": tp });
+        prepare_agy_payload_with("PreInvocation", &mut p, None, None, None, None);
+        assert!(p.get("wh_reactive_wakeup").is_none(), "legitimate repeated prompt must record: {p}");
+
+        // 5. A GENERIC tool output containing literal "PLANNER_RESPONSE" after USER_INPUT does not fool the scanner.
+        write_lines(&[
+            json!({ "step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nCheck grep\n</USER_REQUEST>" }),
+            json!({ "step_index": 1, "type": "GENERIC", "content": "match: \"PLANNER_RESPONSE\"" }),
+        ]);
+        let mut p = json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Check grep", "transcriptPath": tp });
+        prepare_agy_payload_with("PreInvocation", &mut p, None, None, None, None);
+        assert!(p.get("wh_reactive_wakeup").is_none(), "GENERIC output mentioning PLANNER_RESPONSE is not a planner step: {p}");
+
+        // 6. Different new prompt even if transcript has older PLANNER_RESPONSE > USER_INPUT (flush-lag safety): NOT marked!
+        write_lines(&[
+            json!({ "step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nOld prompt\n</USER_REQUEST>" }),
+            json!({ "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Done." }),
+        ]);
+        let mut p = json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Brand new prompt", "transcriptPath": tp });
+        prepare_agy_payload_with("PreInvocation", &mut p, None, None, None, None);
+        assert!(p.get("wh_reactive_wakeup").is_none(), "different prompt text must not be skipped: {p}");
+
+        // 7. Missing transcriptPath, nonexistent file, or corrupt content fall back safely to recording.
+        let mut no_path = json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Hello" });
+        prepare_agy_payload_with("PreInvocation", &mut no_path, None, None, None, None);
+        assert!(no_path.get("wh_reactive_wakeup").is_none());
+
+        let mut missing_file = json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Hello", "transcriptPath": dir.0.join("does-not-exist.jsonl") });
+        prepare_agy_payload_with("PreInvocation", &mut missing_file, None, None, None, None);
+        assert!(missing_file.get("wh_reactive_wakeup").is_none());
+
+        std::fs::write(&tp, "not valid json\n{broken\n").unwrap();
+        let mut corrupt = json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Hello", "transcriptPath": tp });
+        prepare_agy_payload_with("PreInvocation", &mut corrupt, None, None, None, None);
+        assert!(corrupt.get("wh_reactive_wakeup").is_none());
+    }
+
+    #[test]
+    fn agy_subagent_detection_catches_db_transcript_env_and_payload_while_allowing_root_and_new_sessions() {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-agy-sub-{}", crate::control::store::new_id().short())));
+        let root_dir = dir.0.join("antigravity-cli");
+        let root_id = "11111111-1111-1111-1111-111111111111";
+        let sub_id = "22222222-2222-2222-2222-222222222222";
+        let new_root_id = "33333333-3333-3333-3333-333333333333";
+
+        // Write real-shaped Antigravity conversation DBs:
+        // root_id has field 6 == root_id (no field 5).
+        // sub_id has field 5 == root_id and field 6 == root_id.
+        // new_root_id has field 6 == new_root_id (e.g. /clear or fresh agy in same pane).
+        write_agy_meta_db(&root_dir.join(format!("conversations/{root_id}.db")), &[(6, root_id), (7, "file:///Users/you/git/api")]);
+        write_agy_meta_db(&root_dir.join(format!("conversations/{sub_id}.db")), &[(5, root_id), (6, root_id), (7, "file:///Users/you/git/api")]);
+        write_agy_meta_db(&root_dir.join(format!("conversations/{new_root_id}.db")), &[(6, new_root_id), (7, "file:///Users/you/git/api")]);
+
+        // 1. Subagent SessionStart detected via DB even BEFORE transcript.jsonl exists on disk.
+        let sub_tp = root_dir.join(format!("brain/{sub_id}/.system_generated/logs/transcript.jsonl"));
+        let mut p = json!({ "conversationId": sub_id, "transcriptPath": sub_tp });
+        prepare_agy_payload_with("SessionStart", &mut p, None, None, None, None);
+        assert_eq!(p["wh_subagent"].as_bool(), Some(true), "subagent DB must flag SessionStart before transcript exists: {p}");
+        assert!(crate::memory::is_subagent_hook(&p));
+
+        // 2. Root conversation SessionStart and genuine new root session are NOT flagged as subagents.
+        let root_tp = root_dir.join(format!("brain/{root_id}/.system_generated/logs/transcript.jsonl"));
+        let mut p_root = json!({ "conversationId": root_id, "transcriptPath": root_tp });
+        prepare_agy_payload_with("SessionStart", &mut p_root, Some(root_id), Some(root_id), None, None);
+        assert!(!crate::memory::is_subagent_hook(&p_root), "root conversation must not be flagged: {p_root}");
+
+        let new_tp = root_dir.join(format!("brain/{new_root_id}/.system_generated/logs/transcript.jsonl"));
+        let mut p_new = json!({ "conversationId": new_root_id, "transcriptPath": new_tp });
+        prepare_agy_payload_with("SessionStart", &mut p_new, None, None, None, None);
+        assert!(!crate::memory::is_subagent_hook(&p_new), "genuine new root session must not be flagged: {p_new}");
+
+        // 3. Legacy/fake DB blob with file:// URI in field 6 is never mistaken for a rootConversationId.
+        let fake_id = "44444444-4444-4444-4444-444444444444";
+        write_agy_meta_db(&root_dir.join(format!("conversations/{fake_id}.db")), &[(6, "file:///Users/you/git/api")]);
+        let fake_tp = root_dir.join(format!("brain/{fake_id}/.system_generated/logs/transcript.jsonl"));
+        let mut p_fake = json!({ "conversationId": fake_id, "transcriptPath": fake_tp });
+        prepare_agy_payload_with("SessionStart", &mut p_fake, None, None, None, None);
+        assert!(!crate::memory::is_subagent_hook(&p_fake), "file:// URI in field 6 must not flag subagent: {p_fake}");
+
+        // 4. Transcript fallback (no DB): catches [Message] sender=<parent> on line 0 OR line 1 after a SessionStart hook step.
+        let no_db_tp = dir.0.join("sub-transcript.jsonl");
+        std::fs::write(
+            &no_db_tp,
+            [
+                json!({ "step_index": 0, "type": "SYSTEM_MESSAGE", "content": "The following system message was injected by a SessionStart hook:" }),
+                json!({ "step_index": 1, "type": "SYSTEM_MESSAGE", "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T19:40:29Z sender={root_id} content=Do work\n</SYSTEM_MESSAGE>") }),
+            ]
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let mut p_t = json!({ "conversationId": "sub-no-db", "transcriptPath": no_db_tp });
+        prepare_agy_payload_with("Stop", &mut p_t, None, None, None, None);
+        assert_eq!(p_t["wh_subagent"].as_bool(), Some(true), "transcript fallback must catch subagent even after line-0 SessionStart step: {p_t}");
+
+        // 5. Root transcript with background task sender (<cid>/task-57) is NOT a subagent.
+        let task_tp = dir.0.join("root-task.jsonl");
+        std::fs::write(
+            &task_tp,
+            [
+                json!({ "step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nRun cargo test\n</USER_REQUEST>" }),
+                json!({ "step_index": 1, "type": "SYSTEM_MESSAGE", "content": format!("[Message] sender={root_id}/task-57 content=finished") }),
+            ]
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let mut p_task = json!({ "conversationId": root_id, "transcriptPath": task_tp });
+        prepare_agy_payload_with("Stop", &mut p_task, None, None, None, None);
+        assert!(!crate::memory::is_subagent_hook(&p_task), "background task message must not mark root as subagent: {p_task}");
+
+        // 6. Env var signal: matching ANTIGRAVITY_CONVERSATION_ID with different ANTIGRAVITY_ROOT_CONVERSATION_ID flags subagent;
+        //    ambient mismatched ANTIGRAVITY_CONVERSATION_ID does not falsely flag an unrelated root conversation.
+        let mut p_env = json!({ "conversationId": "sub-env" });
+        prepare_agy_payload_with("SessionStart", &mut p_env, Some("sub-env"), Some(root_id), None, None);
+        assert_eq!(p_env["wh_subagent"].as_bool(), Some(true));
+
+        let mut p_ambient = json!({ "conversationId": "other-root" });
+        prepare_agy_payload_with("SessionStart", &mut p_ambient, Some(root_id), Some(root_id), None, None);
+        assert!(!crate::memory::is_subagent_hook(&p_ambient), "unrelated ambient ANTIGRAVITY_CONVERSATION_ID must not falsely flag: {p_ambient}");
+
+        // 7. Explicit payload fields (parentConversationId / rootConversationId != conversationId).
+        assert!(crate::memory::is_subagent_hook(&json!({ "conversationId": "sub-1", "parentConversationId": "root-1" })));
+        assert!(crate::memory::is_subagent_hook(&json!({ "conversationId": "sub-1", "rootConversationId": "root-1" })));
+        assert!(!crate::memory::is_subagent_hook(&json!({ "conversationId": "root-1", "rootConversationId": "root-1" })));
     }
 }

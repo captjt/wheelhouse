@@ -1581,6 +1581,61 @@ async fn thin_worker_pane_hooks_fetch_centralized_memory_context() {
     }))
     .await;
     assert!(v.get("context").is_none(), "agy PreInvocation(>0) thin worker must skip: {v}");
+    // Reactive wakeup on thin worker skips Studio memory and forwards wh_reactive_wakeup without duplicating prompt note.
+    let v = post_hook(json!({
+        "event": "PreInvocation",
+        "block": "block:hand-mem",
+        "agent": "agy",
+        "memory": "recall",
+        "memory_auto": true,
+        "payload": { "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Which worker test runner should we use?", "wh_reactive_wakeup": true }
+    }))
+    .await;
+    assert!(v.get("context").is_none(), "agy reactive wakeup thin worker must skip memory: {v}");
+    // Antigravity subagent hooks on thin worker skip Studio memory and are not journaled.
+    let v = post_hook(json!({
+        "event": "SessionStart",
+        "block": "block:hand-mem",
+        "agent": "agy",
+        "memory": "digest",
+        "payload": { "conversationId": "conv-sub-1", "wh_subagent": true }
+    }))
+    .await;
+    assert!(v.get("context").is_none(), "agy subagent SessionStart thin worker must skip: {v}");
+    let v = post_hook(json!({
+        "event": "PreInvocation",
+        "block": "block:hand-mem",
+        "agent": "agy",
+        "memory": "recall",
+        "memory_auto": true,
+        "payload": { "conversationId": "conv-sub-1", "rootConversationId": "conv-1", "lastUserInput": "Which worker test runner should we use?" }
+    }))
+    .await;
+    assert!(v.get("context").is_none(), "agy subagent PreInvocation thin worker must skip: {v}");
+    // Wait for adopted hook events to reach Studio and verify only ONE prompt note exists (not duplicated by reactive wakeup or subagent).
+    b.until("Studio records adopted agy prompt note", || {
+        let core = a.shared.lock();
+        core.store
+            .entries(&adopted.docket)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| s.entry().ok())
+            .any(|e| e.kind == "note" && e.data["via"] == "prompt" && e.body.as_deref() == Some("Which worker test runner should we use?"))
+    })
+    .await;
+    // Give the immediately-following reactive wakeup / subagent events a brief settle window and confirm still 1 agy prompt note.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let agy_notes: Vec<_> = a
+        .shared
+        .lock()
+        .store
+        .entries(&adopted.docket)
+        .unwrap()
+        .into_iter()
+        .filter_map(|s| s.entry().ok())
+        .filter(|e| e.kind == "note" && e.data["via"] == "prompt" && e.data["session"].as_str() == Some("conv-1"))
+        .collect();
+    assert_eq!(agy_notes.len(), 1, "thin worker reactive wakeup and subagent must not add extra prompt notes: {agy_notes:?}");
     let v = post_hook(json!({
         "event": "SessionStart",
         "block": "block:hand-mem",
@@ -1638,4 +1693,97 @@ async fn thin_worker_pane_hooks_fetch_centralized_memory_context() {
     }))
     .await;
     assert_eq!(v, json!({}), "offline thin worker must degrade cleanly to empty JSON");
+}
+
+/// A managed remote Antigravity attempt ignores subagent `SessionStart` hooks
+/// (does not end the attempt with `NewSession`), while a genuine new root
+/// session in the same pane still ends the attempt as expected.
+#[tokio::test]
+async fn worker_hook_event_ignores_agy_subagent_session_start_while_genuine_new_session_ends_attempt() {
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-agy-sub-remote-{}", cs::new_id().short())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let settings = crate::worker::Settings::new(PathBuf::from("/usr/bin/true"), dir.0.join("w.sock"));
+    let obs = std::sync::Arc::new(crate::worker::observe::StandaloneMirrorObserve(std::sync::Arc::new(std::sync::Mutex::new(crate::mirror::Mirror::default()))));
+    let w = crate::worker::Worker::open(&dir.0.join("worker"), settings, obs, crate::worker::rex::RexAdapter::open(crate::worker::rex::RexSetting::Cli)).unwrap();
+    let control = crate::execution::ids::ControlId(cs::new_id());
+    let pin = crate::worker::remote::Pin {
+        control,
+        worker: w.worker,
+        enrollment: 1,
+        key: "ed25519:00".into(),
+        endpoint: "http://127.0.0.1:1".into(),
+        label: "studio".into(),
+        authority: 1,
+        stopped: None,
+        node: None,
+    };
+    w.journal(|j| pin.put(j)).unwrap();
+
+    let run = crate::execution::ids::RunId(cs::new_id());
+    let attempt = crate::execution::ids::AttemptRef { run, n: 1 };
+    let binding = crate::execution::ids::BindingId(cs::new_id());
+    w.tx(|t| {
+        t.reserve(&crate::worker::journal::Reservation {
+            offer: crate::execution::ids::OfferId(cs::new_id()),
+            control,
+            attempt,
+            slots: 1,
+            workspace: None,
+            boot: w.boot,
+            lease_until_mono_ms: u64::MAX,
+            state: crate::execution::journal::ReservationState::Launched,
+        })
+        .map(|_| ())
+    })
+    .unwrap();
+    let launch = crate::worker::journal::Launch {
+        control,
+        binding,
+        spawn: 1,
+        attempt,
+        generation: 1,
+        correlation: crate::execution::ids::CorrelationId(cs::new_id()),
+        idempotency_key: None,
+        intent_at: crate::time::now_ms(),
+        create: crate::execution::journal::CreateOutcome::Pending,
+        registered: None,
+        void: None,
+        activation: None,
+        fenced: false,
+        label: Some("agy-pane".into()),
+        close_fenced: false,
+    };
+
+    // 1. Root SessionStart records the pane's session.
+    w.hook_event(&launch, "SessionStart", "agy", &json!({ "conversationId": "conv-root" })).unwrap();
+    assert_eq!(w.journal(|j| j.meta(&format!("hook.{binding}.session"))).unwrap().as_deref(), Some("conv-root"));
+
+    // 2. Subagent SessionStart hooks (wh_subagent / parentConversationId / rootConversationId != conversationId)
+    //    are ignored and NEVER end the attempt or overwrite hook.<binding>.session.
+    for sub in [
+        json!({ "conversationId": "conv-sub-1", "wh_subagent": true }),
+        json!({ "conversationId": "conv-sub-2", "parentConversationId": "conv-root" }),
+        json!({ "conversationId": "conv-sub-3", "rootConversationId": "conv-root" }),
+    ] {
+        w.hook_event(&launch, "SessionStart", "agy", &sub).unwrap();
+    }
+    assert_eq!(w.journal(|j| j.meta(&format!("hook.{binding}.session"))).unwrap().as_deref(), Some("conv-root"));
+    let evs = w.journal(|j| j.unacked(control)).unwrap();
+    assert!(!evs.iter().any(|e| e.bytes.contains("\"ended\"")), "subagent SessionStart must not emit Ended: {evs:?}");
+    assert_eq!(evs.len(), 1, "only root SessionStart should be journaled: {evs:?}");
+
+    // 3. Reactive wakeup PreInvocation journals wh_reactive_wakeup: true cleanly.
+    w.hook_event(&launch, "PreInvocation", "agy", &json!({ "conversationId": "conv-root", "invocationNum": 0, "lastUserInput": "Old", "wh_reactive_wakeup": true })).unwrap();
+    let evs = w.journal(|j| j.unacked(control)).unwrap();
+    assert!(evs.iter().any(|e| e.bytes.contains("\"wh_reactive_wakeup\":true")), "reactive wakeup flag must be journaled: {evs:?}");
+
+    // 4. Genuine new root SessionStart (no subagent markers) still ends the attempt with NewSession.
+    w.hook_event(&launch, "SessionStart", "agy", &json!({ "conversationId": "conv-fresh" })).unwrap();
+    let evs = w.journal(|j| j.unacked(control)).unwrap();
+    let ended = evs.iter().find(|e| e.bytes.contains("\"type\":\"ended\"")).expect("genuine new session must emit Ended");
+    let body: crate::execution::wire::EventBody = serde_json::from_str(&ended.bytes).unwrap();
+    let crate::execution::wire::EventBody::Ended { receipt, .. } = body else { panic!("expected Ended: {body:?}") };
+    let env: crate::record::Envelope = serde_json::from_str(&receipt).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&env.payload_bytes().unwrap()).unwrap();
+    assert_eq!(parsed["reason"], "new_session", "genuine new session must carry reason=new_session: {parsed}");
 }

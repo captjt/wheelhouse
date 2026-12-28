@@ -1963,7 +1963,7 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
     if let Some(h) = served_elsewhere(core, block) {
         return Ok(json!({ "worker": true, "control": h.control, "run": h.attempt.run, "attempt": h.attempt.n }));
     }
-    if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+    if crate::memory::is_subagent_hook(p) {
         return Ok(json!({}));
     }
     let session =
@@ -2074,7 +2074,17 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             }
             // Antigravity calls PreInvocation before every model call in a
             // turn, repeating the prompt: only the first (0) is a new one.
-            if event == "PreInvocation" && p["invocationNum"].as_i64().is_some_and(|n| n > 0) {
+            // Reactive wakeups (background task, subagent, timer) also fire
+            // with invocationNum 0 while repeating the last user input.
+            if crate::memory::skip_pre_invocation(event, p) {
+                if crate::memory::is_reactive_wakeup(event, p) {
+                    if let Some(s) = session
+                        && core.agents.by_block.get(block).is_some_and(|t| t.session.is_none())
+                    {
+                        claim(core, block, s, "startup")?;
+                    }
+                    core.live_changed();
+                }
                 return Ok(json!({ "docket": core.agents.by_block.get(block).map(|t| t.docket.clone()) }));
             }
             let prompt = p["prompt"].as_str().or_else(|| p["lastUserInput"].as_str()).unwrap_or_default().trim();
@@ -2089,7 +2099,7 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             let docket = core.agents.by_block[block].docket.clone();
             // Yours, typed from this Mac's app and on the record already.
             if let Some(t) = core.agents.by_block.get_mut(block)
-                && t.pending_prompt.as_deref() == Some(prompt)
+                && t.pending_prompt.as_deref().is_some_and(|p| crate::runtime::plain(p).trim() == crate::runtime::plain(prompt).trim())
             {
                 t.pending_prompt = None;
                 return Ok(json!({ "docket": docket }));
@@ -2119,13 +2129,17 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             if matches!(p["terminationReason"].as_str(), Some("USER_CANCELED" | "ERROR")) {
                 return Ok(json!({}));
             }
-            // Only the pane's own session's: a `claude -p` the agent runs
-            // inherits its pane, and fires these hooks mid-turn.
-            if let Some(t) = core.agents.by_block.get_mut(block)
-                && session.is_some()
-                && t.session.as_deref() == session
-            {
-                t.turn_ended = Some(crate::time::now_ms());
+            // Only the pane's own session's: a `claude -p` or subagent the agent
+            // runs inherits its pane, and fires these hooks mid-turn.
+            if let Some(t) = core.agents.by_block.get_mut(block) {
+                if let (Some(cur), Some(got)) = (t.session.as_deref(), session)
+                    && cur != got
+                {
+                    return Ok(json!({}));
+                }
+                if session.is_some() && t.session.as_deref() == session {
+                    t.turn_ended = Some(crate::time::now_ms());
+                }
             }
             let msg = p["last_assistant_message"]
                 .as_str()
@@ -3385,6 +3399,86 @@ mod tests {
         assert!(!live(&core, "block:t1").unwrap().stale);
         core.mirror.set_link(crate::runtime::Kind::Rex, false, Some("Lost connection to Rex".into()), true);
         assert!(live(&core, "block:t1").unwrap().stale);
+    }
+
+    #[test]
+    fn agy_reactive_wakeup_skips_prompt_note_and_clears_turn_ended_while_legitimate_repeat_records() {
+        let mut core = test_core();
+        let fg = json!({ "foreground": { "name": "agy", "cwd": "/Users/you/git/api" } });
+        core.mirror.apply_pane_status("s1", "a1", vec![Record { state: "idle".into(), app: Some("agy".into()), ..Default::default() }], Some(&fg), None);
+        reconcile(&mut core, ["a1".to_string()]);
+        let d = docket_of(&core, "a1").unwrap();
+
+        hook(&mut core, "SessionStart", "agy", "a1", &json!({ "conversationId": "conv-1", "cwd": "/Users/you/git/api" })).unwrap();
+        hook(&mut core, "PreInvocation", "agy", "a1", &json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "S-154 was the docket" })).unwrap();
+        assert_eq!(core.store.state(&d).unwrap().unwrap().prompts, 1);
+
+        // Turn finishes -> turn_ended set.
+        hook(&mut core, "Stop", "agy", "a1", &json!({ "conversationId": "conv-1", "last_assistant_message": "Waiting on background task." })).unwrap();
+        assert!(core.agents.by_block["a1"].turn_ended.is_some());
+
+        // Reactive wakeup repeating old lastUserInput clears turn_ended, writes NO duplicate note,
+        // and does not consume an unrelated pending_prompt.
+        core.agents.by_block.get_mut("a1").unwrap().pending_prompt = Some("S-154 was the docket".into());
+        hook(
+            &mut core,
+            "PreInvocation",
+            "agy",
+            "a1",
+            &json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "S-154 was the docket", "wh_reactive_wakeup": true }),
+        )
+        .unwrap();
+        assert!(core.agents.by_block["a1"].turn_ended.is_none(), "reactive wakeup starts a new turn and clears turn_ended");
+        assert_eq!(core.agents.by_block["a1"].pending_prompt.as_deref(), Some("S-154 was the docket"), "reactive wakeup must not clear pending_prompt");
+        assert_eq!(core.store.state(&d).unwrap().unwrap().prompts, 1, "reactive wakeup must not duplicate old prompt");
+
+        // Clear pending_prompt and send a legitimate repeated user prompt (wh_reactive_wakeup absent): records!
+        core.agents.by_block.get_mut("a1").unwrap().pending_prompt = None;
+        hook(&mut core, "PreInvocation", "agy", "a1", &json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "S-154 was the docket" })).unwrap();
+        assert_eq!(core.store.state(&d).unwrap().unwrap().prompts, 2, "legitimate repeated prompt must record");
+    }
+
+    #[test]
+    fn agy_subagent_hooks_do_not_release_parent_docket_or_write_turns_while_new_session_works() {
+        let mut core = test_core();
+        let fg = json!({ "foreground": { "name": "agy", "cwd": "/Users/you/git/api" } });
+        core.mirror.apply_pane_status("s1", "a1", vec![Record { state: "working".into(), app: Some("agy".into()), ..Default::default() }], Some(&fg), None);
+        reconcile(&mut core, ["a1".to_string()]);
+        let d = docket_of(&core, "a1").unwrap();
+
+        hook(&mut core, "SessionStart", "agy", "a1", &json!({ "conversationId": "conv-root", "cwd": "/Users/you/git/api" })).unwrap();
+        hook(&mut core, "PreInvocation", "agy", "a1", &json!({ "conversationId": "conv-root", "invocationNum": 0, "lastUserInput": "Refactor hooks" })).unwrap();
+
+        // Subagent SessionStart / PreInvocation / Stop with wh_subagent, parentConversationId, or rootConversationId != conversationId
+        // are completely ignored and never release or pollute the parent docket.
+        for sub_payload in [
+            json!({ "conversationId": "conv-sub-1", "cwd": "/Users/you/git/api", "wh_subagent": true }),
+            json!({ "conversationId": "conv-sub-2", "cwd": "/Users/you/git/api", "parentConversationId": "conv-root" }),
+            json!({ "conversationId": "conv-sub-3", "cwd": "/Users/you/git/api", "rootConversationId": "conv-root" }),
+        ] {
+            hook(&mut core, "SessionStart", "agy", "a1", &sub_payload).unwrap();
+            let mut pre = sub_payload.clone();
+            pre["invocationNum"] = json!(0);
+            pre["lastUserInput"] = json!("Subagent internal task");
+            hook(&mut core, "PreInvocation", "agy", "a1", &pre).unwrap();
+            let mut stop = sub_payload.clone();
+            stop["last_assistant_message"] = json!("Subagent finished work.");
+            hook(&mut core, "Stop", "agy", "a1", &stop).unwrap();
+        }
+        // Defense in depth: even an untagged Stop from another session never writes a turn onto the parent docket.
+        hook(&mut core, "Stop", "agy", "a1", &json!({ "conversationId": "conv-other", "last_assistant_message": "Foreign session turn." })).unwrap();
+
+        assert_eq!(docket_of(&core, "a1").as_deref(), Some(d.as_str()), "parent pane must stay on parent docket");
+        let st = core.store.state(&d).unwrap().unwrap();
+        assert_eq!((st.status.as_str(), st.session.as_deref(), st.prompts, st.turns), ("in_progress", Some("conv-root"), 1, 0));
+        assert!(core.agents.turns.get("a1").and_then(|t| t.message.as_deref()).is_none(), "foreign Stop must not set turn message");
+
+        // Genuine new root session in the same Rex pane still releases the old docket and opens a new one.
+        hook(&mut core, "SessionStart", "agy", "a1", &json!({ "conversationId": "conv-new", "cwd": "/Users/you/git/api" })).unwrap();
+        let d2 = docket_of(&core, "a1").unwrap();
+        assert_ne!(d2, d, "genuine new root session must open a new docket");
+        assert_eq!(core.store.state(&d).unwrap().unwrap().status, "done");
+        assert_eq!(core.store.state(&d2).unwrap().unwrap().session.as_deref(), Some("conv-new"));
     }
 }
 

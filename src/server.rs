@@ -2078,6 +2078,29 @@ fn relay(r: std::result::Result<Value, (StatusCode, String)>) -> ApiResult {
     r.map(Json).map_err(|(s, m)| fail(s, m))
 }
 
+/// Clears a pre-armed `pending_prompt` if `send_to` with `steer: true` is
+/// cancelled before completing without a hook having consumed it.
+struct PendingPromptGuard {
+    shared: Shared,
+    block: String,
+    text: String,
+    armed: bool,
+}
+
+impl Drop for PendingPromptGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut core = self.shared.lock();
+        if let Some(t) = core.agents.by_block.get_mut(&self.block)
+            && t.pending_prompt.as_deref() == Some(self.text.as_str())
+        {
+            t.pending_prompt = None;
+        }
+    }
+}
+
 /// Type a message into one of a docket's agents (its lead, or `req.block`),
 /// or queue it while it works: the app's Chat, and `@agent` in the composer.
 ///
@@ -2212,14 +2235,61 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
         return Ok(Json(json!({ "ok": true, "steered": steer })));
     }
     if steer {
-        crate::runtime::for_id(&block).steer(&session, &block, &text).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+        let pending = crate::runtime::plain(&text).trim().to_string();
+        // Arm pending_prompt BEFORE awaiting runtime.steer() so a prompt hook
+        // (e.g. Antigravity PreInvocation) firing while steer() is still
+        // awaiting alt+m sees it and does not write a duplicate note.
+        let armed = {
+            let mut core = shared.lock();
+            if let Some(t) = core.agents.by_block.get_mut(&block) {
+                t.pending_prompt = Some(pending.clone());
+                true
+            } else {
+                false
+            }
+        };
+        let mut guard = PendingPromptGuard { shared: shared.clone(), block: block.clone(), text: pending, armed };
+        if let Err(e) = crate::runtime::for_id(&block).steer(&session, &block, &text).await {
+            // Disarm before locking so Drop never re-enters shared.lock().
+            guard.armed = false;
+            let mut core = shared.lock();
+            let consumed = match core.agents.by_block.get_mut(&block) {
+                Some(t) if t.pending_prompt.as_deref() == Some(guard.text.as_str()) => {
+                    t.pending_prompt = None;
+                    false
+                }
+                // A prompt hook already consumed pending_prompt while steer()
+                // was awaiting, so the prompt did reach the agent.
+                Some(t) if armed && t.pending_prompt.is_none() => true,
+                _ => false,
+            };
+            if consumed {
+                let _ = core.append(
+                    &id,
+                    "note",
+                    &Who::Owner,
+                    Some(text.clone()),
+                    json!({ "via": "prompt", "session": agent_session, "block": block, "from": "wheelhouse", "steer": true }),
+                );
+                core.agents.remote.insert(block.clone());
+                core.live_changed();
+            }
+            return Err(fail(StatusCode::CONFLICT, format!("{e:#}")));
+        }
+        guard.armed = false;
         let mut core = shared.lock();
-        // On the record as yours, sent mid-turn; the agent's own hook, if it
-        // reports it too, is told it's already there.
-        core.append(&id, "note", &Who::Owner, Some(text.clone()), json!({ "via": "prompt", "session": agent_session, "block": block, "from": "wheelhouse", "steer": true }))
-            .map_err(internal)?;
-        if let Some(t) = core.agents.by_block.get_mut(&block) {
-            t.pending_prompt = Some(text.clone());
+        // On the record as yours, sent mid-turn; pending_prompt was armed
+        // before steer() so the agent's hook deduplicates whether it fired
+        // before or after steer() returned.
+        if let Err(e) =
+            core.append(&id, "note", &Who::Owner, Some(text.clone()), json!({ "via": "prompt", "session": agent_session, "block": block, "from": "wheelhouse", "steer": true }))
+        {
+            if let Some(t) = core.agents.by_block.get_mut(&block)
+                && t.pending_prompt.as_deref() == Some(guard.text.as_str())
+            {
+                t.pending_prompt = None;
+            }
+            return Err(internal(e));
         }
         core.agents.remote.insert(block.clone());
         core.live_changed();
@@ -4206,7 +4276,7 @@ async fn hook(State(shared): State<Shared>, crate::worker::local::PeerPid(peer):
     // The hook's own work first: memory can't hold it up.
     let mut v = agents::hook(&mut shared.lock(), &req.event, &req.agent, &req.block, &req.payload).map_err(internal)?;
     if req.event == "Stop"
-        && req.payload["agent_id"].as_str().is_none_or(str::is_empty)
+        && !crate::memory::is_subagent_hook(&req.payload)
         && let Some(docket) = v["docket"].as_str().filter(|d| !d.is_empty()).map(str::to_string)
     {
         let sh = shared.clone();
@@ -4800,6 +4870,26 @@ mod tests {
         });
         let (st, v) = post_json(&app, "/api/hook", agy_pre1).await;
         assert_eq!((st, v.get("context")), (StatusCode::OK, None), "agy PreInvocation(>0) skips: {v}");
+        // Reactive wakeup (`invocationNum: 0`, `wh_reactive_wakeup: true`) skips memory recall too.
+        let agy_wake = json!({
+            "event": "PreInvocation",
+            "agent": "agy",
+            "block": "b-agy",
+            "payload": { "conversationId": "conv-1", "cwd": here, "invocationNum": 0, "lastUserInput": "What should I run before a push?", "wh_reactive_wakeup": true },
+            "memory": "recall",
+            "memory_auto": true,
+        });
+        let (st, v) = post_json(&app, "/api/hook", agy_wake).await;
+        assert_eq!((st, v.get("context")), (StatusCode::OK, None), "agy reactive wakeup skips memory: {v}");
+        // Subagent hooks (`wh_subagent: true`, `parentConversationId`, `rootConversationId != conversationId`) skip memory too.
+        for sub in [
+            json!({ "conversationId": "sub-1", "cwd": here, "wh_subagent": true }),
+            json!({ "conversationId": "sub-2", "cwd": here, "parentConversationId": "conv-1" }),
+            json!({ "conversationId": "sub-3", "cwd": here, "rootConversationId": "conv-1" }),
+        ] {
+            let (st, v) = post_json(&app, "/api/hook", json!({ "event": "SessionStart", "agent": "agy", "block": "b-agy", "payload": sub, "memory": "index" })).await;
+            assert_eq!((st, v.get("context")), (StatusCode::OK, None), "agy subagent SessionStart skips memory: {v}");
+        }
         // Pi gets SessionStart and UserPromptSubmit context automatically too.
         let mut pi = hook(Some("index"));
         pi["agent"] = json!("pi");
@@ -7254,5 +7344,196 @@ mod tests {
         assert_eq!(translate_vt_input("\x1b[200~hello world\x1b[201~"), Some(FallbackInput::Paste("hello world")));
         assert_eq!(translate_vt_input("a"), Some(FallbackInput::Paste("a")));
         assert_eq!(translate_vt_input(""), None);
+    }
+
+    /// Steering a working Antigravity agent records exactly one prompt note
+    /// whether `PreInvocation` fires while `runtime.steer()` is still awaiting
+    /// or after it returns, and clears `pending_prompt` cleanly if `steer()` fails.
+    #[tokio::test]
+    async fn local_steer_deduplicates_hook_before_after_and_clears_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-steer-race-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let pasted = dir.0.join("pasted");
+        let release = dir.0.join("release");
+        let blocked = dir.0.join("blocked");
+        let rex = dir.0.join("fake-rex");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--autostart=false" ]; then shift; fi
+case "${{1:-}} ${{2:-}}" in
+  "block call")
+    if [ -f "{blocked}" ]; then
+      printf '{{"records":[{{"id":"","state":"blocked","kind":"permission","app":"antigravity","msg":"Run tool?"}}]}}\n'
+    else
+      printf '{{"records":[{{"id":"","state":"working","app":"antigravity"}}]}}\n'
+    fi
+    ;;
+  "api call")
+    cat >/dev/null
+    : > "{pasted}"
+    printf '{{}}\n'
+    ;;
+  "send-key "*)
+    while [ ! -f "{release}" ]; do
+      sleep 0.02
+    done
+    ;;
+  "capture "*)
+    printf '▸ queued (alt+m to send immediately)\n'
+    ;;
+  *)
+    ;;
+esac
+"#,
+            blocked = blocked.display(),
+            pasted = pasted.display(),
+            release = release.display(),
+        );
+        std::fs::write(&rex, script).unwrap();
+        std::fs::set_permissions(&rex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _rex_guard = crate::settings::EnvGuard::set(&[("WH_REX", Some(rex.as_path()))]);
+
+        let shared = Shared::new(crate::hub::test_core());
+        let app = router(shared.clone());
+        let docket = {
+            let mut core = shared.lock();
+            core.mirror.set_link(crate::runtime::Kind::Rex, true, None, true);
+            let fg = json!({ "foreground": { "name": "agy", "cwd": "/Users/you/git/api" } });
+            core.mirror.apply_pane_status(
+                "session:s1",
+                "block:agy-steer",
+                vec![crate::mirror::Record { state: "working".into(), app: Some("antigravity".into()), ..Default::default() }],
+                Some(&fg),
+                None,
+            );
+            crate::agents::reconcile(&mut core, ["block:agy-steer".to_string()]);
+            crate::agents::hook(&mut core, "SessionStart", "agy", "block:agy-steer", &json!({ "conversationId": "conv-steer", "cwd": "/Users/you/git/api" })).unwrap();
+            crate::agents::docket_of(&core, "block:agy-steer").unwrap()
+        };
+
+        let notes_for = |body: &str| {
+            let core = shared.lock();
+            core.store
+                .entries(&docket)
+                .unwrap()
+                .into_iter()
+                .filter_map(|s| s.entry().ok())
+                .filter(|e| e.kind == "note" && e.data["via"] == "prompt" && e.body.as_deref() == Some(body))
+                .collect::<Vec<_>>()
+        };
+
+        // Case A: PreInvocation fires WHILE runtime.steer() is awaiting (exact S-160 race).
+        let sh_a = shared.clone();
+        let dk_a = docket.clone();
+        let steer_task = tokio::spawn(async move {
+            send_to(&sh_a, dk_a, SendReq { text: "Check the steer race".into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None }, None).await
+        });
+        for _ in 0..200 {
+            if pasted.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(pasted.exists(), "stand-in rex should have received paste");
+        let (st, _) = post_json(
+            &app,
+            "/api/hook",
+            json!({
+                "event": "PreInvocation",
+                "agent": "agy",
+                "block": "block:agy-steer",
+                "payload": { "conversationId": "conv-steer", "invocationNum": 0, "lastUserInput": "Check the steer race" },
+                "memory": "off",
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt.is_none(), "hook consumed pending_prompt mid-steer");
+        std::fs::write(&release, "").unwrap();
+        let (ok_v,) = (steer_task.await.unwrap().unwrap().0,);
+        assert_eq!((ok_v["ok"].as_bool(), ok_v["steered"].as_bool()), (Some(true), Some(true)));
+        let found_a = notes_for("Check the steer race");
+        assert_eq!(found_a.len(), 1, "mid-steer hook must not produce a second note: {found_a:?}");
+        assert_eq!((found_a[0].data["from"].as_str(), found_a[0].data["steer"].as_bool()), (Some("wheelhouse"), Some(true)));
+        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt.is_none(), "pending_prompt must stay cleared, not re-armed");
+
+        // A later legitimate repeat of the exact same words is still recorded.
+        let (st, _) = post_json(
+            &app,
+            "/api/hook",
+            json!({
+                "event": "PreInvocation",
+                "agent": "agy",
+                "block": "block:agy-steer",
+                "payload": { "conversationId": "conv-steer", "invocationNum": 0, "lastUserInput": "Check the steer race" },
+                "memory": "off",
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(notes_for("Check the steer race").len(), 2, "later repeat after consumed steer must record");
+
+        // Case B: PreInvocation fires AFTER runtime.steer() returns (with leading space and CRLF normalization).
+        let res_b = send_to(
+            &shared,
+            docket.clone(),
+            SendReq { text: "  Check after steer  \r\n".into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None },
+            None,
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(res_b["steered"].as_bool(), Some(true));
+        let (st, _) = post_json(
+            &app,
+            "/api/hook",
+            json!({
+                "event": "PreInvocation",
+                "agent": "agy",
+                "block": "block:agy-steer",
+                "payload": { "conversationId": "conv-steer", "invocationNum": 0, "lastUserInput": "Check after steer" },
+                "memory": "off",
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let found_b: Vec<_> = shared
+            .lock()
+            .store
+            .entries(&docket)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| s.entry().ok())
+            .filter(|e| e.kind == "note" && e.data["via"] == "prompt" && e.body.as_deref().map(str::trim) == Some("Check after steer"))
+            .collect();
+        assert_eq!(found_b.len(), 1, "post-steer hook must deduplicate against pre-armed pending_prompt: {found_b:?}");
+        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt.is_none());
+
+        // Case C: steer() fails (pane blocked on permission prompt) -> 409, zero notes, pending_prompt cleared cleanly.
+        std::fs::write(&blocked, "").unwrap();
+        let err =
+            send_to(&shared, docket.clone(), SendReq { text: "Failed steer".into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None }, None).await;
+        assert_eq!(err.unwrap_err().0, StatusCode::CONFLICT);
+        assert!(notes_for("Failed steer").is_empty(), "failed steer must not record a note");
+        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt.is_none(), "failed steer must clear pending_prompt");
+        // Subsequent genuine prompt with the same text is NOT swallowed.
+        let (st, _) = post_json(
+            &app,
+            "/api/hook",
+            json!({
+                "event": "PreInvocation",
+                "agent": "agy",
+                "block": "block:agy-steer",
+                "payload": { "conversationId": "conv-steer", "invocationNum": 0, "lastUserInput": "Failed steer" },
+                "memory": "off",
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(notes_for("Failed steer").len(), 1, "prompt after failed steer must record");
     }
 }

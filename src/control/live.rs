@@ -1003,7 +1003,7 @@ pub fn hook_adopted(
     if agent.worker != worker || s.writable(tx, &agent.docket).is_err() {
         return Ok(HookOutcome::default());
     }
-    if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+    if crate::memory::is_subagent_hook(p) {
         return Ok(HookOutcome::default());
     }
     let session = session
@@ -1019,7 +1019,14 @@ pub fn hook_adopted(
     });
     match event {
         "UserPromptSubmit" | "PreInvocation" => {
-            if event == "PreInvocation" && p["invocationNum"].as_i64().is_some_and(|n| n > 0) {
+            if crate::memory::is_reactive_wakeup(event, p) {
+                live.update(&agent, |v| {
+                    v.state = Some("working".into());
+                    v.state_since = v.hook_at.clone();
+                });
+                return Ok(HookOutcome::default());
+            }
+            if crate::memory::skip_pre_invocation(event, p) {
                 return Ok(HookOutcome::default());
             }
             let prompt = p["prompt"].as_str().or_else(|| p["lastUserInput"].as_str()).unwrap_or_default().trim();
@@ -1041,6 +1048,9 @@ pub fn hook_adopted(
         }
         "Stop" => {
             if p["stop_hook_active"].as_bool() == Some(true) || p["continuationActive"].as_bool() == Some(true) {
+                return Ok(HookOutcome::default());
+            }
+            if matches!(p["terminationReason"].as_str(), Some("USER_CANCELED" | "ERROR")) {
                 return Ok(HookOutcome::default());
             }
             let msg = p["last_assistant_message"].as_str().or_else(|| p["last-assistant-message"].as_str()).map(str::to_string).filter(|m| !m.trim().is_empty());
@@ -1084,7 +1094,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
     if s.writable(tx, &agent.docket).is_err() {
         return Ok(HookOutcome::default());
     }
-    if p["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+    if crate::memory::is_subagent_hook(p) {
         return Ok(HookOutcome::default());
     }
     let session = session
@@ -1118,7 +1128,14 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
             Ok(HookOutcome { entry: Some(id), turn: None })
         }
         "UserPromptSubmit" | "PreInvocation" => {
-            if event == "PreInvocation" && p["invocationNum"].as_i64().is_some_and(|n| n > 0) {
+            if crate::memory::is_reactive_wakeup(event, p) {
+                live.update(&agent, |v| {
+                    v.state = Some("working".into());
+                    v.state_since = v.hook_at.clone();
+                });
+                return Ok(HookOutcome::default());
+            }
+            if crate::memory::skip_pre_invocation(event, p) {
                 return Ok(HookOutcome::default());
             }
             let prompt = p["prompt"].as_str().or_else(|| p["lastUserInput"].as_str()).unwrap_or_default().trim();
@@ -1217,7 +1234,7 @@ fn match_delivery(c: &Connection, b: BindingId, generation: u32, prompt: &str) -
     let mut st = c.prepare(
         "SELECT delivery_id, text, noted, state, created_at, updated_at FROM exec_deliveries
          WHERE binding_id = ?1 AND generation = ?2 AND kind IN ('message', 'instruction')
-           AND state IN ('queued', 'delivered') AND COALESCE(noted, '') NOT IN ('hook', 'both')
+           AND state IN ('queued', 'delivered', 'expired') AND COALESCE(noted, '') NOT IN ('hook', 'both')
          ORDER BY created_at ASC",
     )?;
     type Candidate = (String, Option<String>, Option<String>, String, String, String);

@@ -1307,7 +1307,7 @@ async fn hook(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum
     if ctx.via.is_some() {
         return error(api_error(ErrorCode::Forbidden, "A worker sends its run's hooks as Hook events, on its exchange."));
     }
-    if r.payload["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+    if crate::memory::is_subagent_hook(&r.payload) {
         return (StatusCode::OK, axum::Json(json!({ "docket": ctx.agent.docket }))).into_response();
     }
     let committed = {
