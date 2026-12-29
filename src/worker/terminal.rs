@@ -101,9 +101,10 @@ impl WorkerTerminalStreams {
 }
 
 /// Shared rustls TLS connector combining OS native roots and Mozilla WebPKI roots,
-/// using an explicit `ring` provider so dual `ring` + `aws-lc-rs` builds never panic
-/// on missing global `CryptoProvider::get_default()`.
-fn ws_tls_connector() -> tokio_tungstenite::Connector {
+/// reusing any process-default `CryptoProvider` and otherwise falling back to
+/// `aws_lc_rs::default_provider()` (with `prefer-post-quantum` for X25519MLKEM768)
+/// so dual-provider builds never panic and remote terminal WebSockets negotiate PQ TLS.
+pub(crate) fn ws_tls_connector() -> tokio_tungstenite::Connector {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     let cfg = CONFIG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
@@ -112,7 +113,7 @@ fn ws_tls_connector() -> tokio_tungstenite::Connector {
             let _ = roots.add(cert);
         }
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = rustls::crypto::CryptoProvider::get_default().cloned().unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
         let client = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("valid TLS protocol versions")

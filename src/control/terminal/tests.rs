@@ -272,6 +272,16 @@ fn wire_rpc_request_serialization_and_feature_requirements() {
     let trimmed = crate::runtime::screen_vt(&big);
     assert!(trimmed.len() <= crate::runtime::MAX_SCREEN);
     assert_eq!(trimmed, "\x1b[32mkeep me\x1b[0m");
+
+    // ws_tls_connector builds with aws_lc_rs + prefer-post-quantum (X25519MLKEM768) without panicking.
+    let tokio_tungstenite::Connector::Rustls(tls_cfg) = crate::worker::terminal::ws_tls_connector() else {
+        panic!("expected rustls connector");
+    };
+    assert!(
+        tls_cfg.crypto_provider().kx_groups.iter().any(|g| format!("{:?}", g.name()).contains("X25519MLKEM768")),
+        "remote terminal WebSocket TLS connector must prefer X25519MLKEM768 PQ key exchange: {:?}",
+        tls_cfg.crypto_provider().kx_groups.iter().map(|g| g.name()).collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test]
