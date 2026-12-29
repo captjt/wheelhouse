@@ -252,3 +252,7 @@ export const IconPin = glyph("M8 14s4.5-4.2 4.5-7.5a4.5 4.5 0 0 0-9 0C3.5 9.8 8 
 export const IconUndo = glyph("M5.5 6.5H10a3 3 0 0 1 0 6H7M5.5 6.5 8 4M5.5 6.5 8 9");
 export const IconRedo = glyph("M10.5 6.5H6a3 3 0 0 0 0 6h3M10.5 6.5 8 4M10.5 6.5 8 9");
 export const IconCompare = glyph("M8 2v12M2.5 3.5h11v9h-11z");
+// Terminal controls.
+export const IconExpand = glyph("M9.5 3H13v3.5M13 3 9 7M6.5 13H3V9.5M3 13l4-4");
+export const IconKeyboard = glyph("M2 4.5h12v7H2v-7ZM4.5 7h.01M7 7h.01M9.5 7h.01M11.5 7h.01M5 9.5h6");
+export const IconSplit = glyph("M2.5 3.5h11v9h-11v-9ZM8 3.5v9");

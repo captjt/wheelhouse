@@ -1080,7 +1080,6 @@ export function AgentsView() {
                     if (a.remote && a.binding) pane.view(a.docket, a.binding);
                     else pane.act(a.docket, a.block);
                   };
-                  const canFocus = !a.remote && focusHere(d);
                   if (phone) return <AgentPhoneRow key={rowKey} a={a} d={d} by={by} runtimes={runtimes} reason={reason} onPane={openPane} />;
                   return (
                     <a
@@ -1132,13 +1131,14 @@ export function AgentsView() {
                       <button
                         className="icon-btn"
                         disabled={!!reason}
-                        title={reason ?? (canFocus ? `Open in ${runtimeTitle(a.runtime ?? runtimeOf(a.block))}` : "View pane")}
+                        title={reason ?? "Open terminal"}
+                        aria-label="Open terminal"
                         onClick={(e) => {
                           e.preventDefault();
-                          if (!reason) openPane();
+                          if (!reason && a.docket) pane.view(a.docket, a.remote && a.binding ? a.binding : a.block);
                         }}
                       >
-                        {canFocus ? <IconTerminal size={14} /> : <IconEye size={14} />}
+                        <IconTerminal size={14} />
                       </button>
                     </a>
                   );

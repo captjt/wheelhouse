@@ -718,6 +718,7 @@ fn key_event(name: &str) -> Option<KeyEvent> {
         "enter" | "return" => k("enter", "", "\r", 13),
         "escape" | "esc" => k("escape", "", "", 27),
         "tab" => k("tab", "", "\t", 9),
+        "shift+tab" => k("tab", "shift", "", 9),
         "backspace" => k("backspace", "", "", 127),
         "space" => k("space", "", " ", 32),
         "up" => k("arrow_up", "", "", 0),

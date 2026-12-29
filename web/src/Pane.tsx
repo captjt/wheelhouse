@@ -1,101 +1,123 @@
-import { composeMode, macName, penAway, waitsWords } from "./fleet";
 import {
   createContext,
   useCallback,
   useContext,
   useEffect,
-  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
 import {
-  agentLabel,
   agentsOn,
   appName,
   effectiveLive,
-  get,
   openLabel,
   paneRuntime,
-  post,
-  pressNonce,
   runtimeOf,
   runtimeTitle,
   staleBadge,
   staleReason,
-  wordlessAsk,
   type Live,
 } from "./api";
-import {
-  bindingScreenPath,
-  blockWords,
-  canSteerRemote,
-  focusBinding,
-  isUnreachable,
-  remoteAgentFromState,
-  remoteBlockOf,
-  remotePromptAsk,
-  sendRemote,
-} from "./bindings";
+import { focusBinding } from "./bindings";
 import { fetchV1 } from "./book";
+import { macName, penAway } from "./fleet";
 import {
   AppAvatar,
-  IconEye,
+  IconBack,
+  IconChevronDown,
+  IconExpand,
+  IconExternal,
   IconTerminal,
   IconX,
   LiveIcon,
-  TitleText,
   liveWord,
 } from "./icons";
-import { useHub } from "./live";
-import { QuestionPicker } from "./Picker";
-import { DeliveryBlock, PromptCard, useRemoteAgentsWithReload, type Block } from "./Remote";
-import { Kbd, Modal, useToast } from "./ui";
+import { go, useHub } from "./live";
+import { AgentTerminal } from "./Terminal";
+import {
+  clampDrawerHeight,
+  loadTermPrefs,
+  saveTermPrefs,
+  type TermPrefs,
+} from "./terminal-data";
+import { usePhone, useToast } from "./ui";
 
-/** Whether this page is open on the Mac the hub (and Rex) runs on.
- * From a phone, "Open in Rex" would only move a window on a Mac across the room. */
+/** Whether this page is open on the Mac the hub (and Rex) runs on. */
 export const onThisMac = () =>
   ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
 
-/** Whether "Open in Rex" is for a docket here: on the Mac, and
- * not another Mac's docket, whose panes are that Mac's (its screen still
- * comes here, in the pane sheet). */
+/** Whether "Open in Rex" is for a docket here: on the Mac, and not another Mac's docket. */
 export const focusHere = (
   d?: { writer?: string | null; written_here?: boolean } | null,
 ) => onThisMac() && !penAway(d ?? {});
 
-/** `block`: which of the docket's agents; its lead when left out. */
 type PaneCtx = {
   view: (id: string, block?: string) => void;
   act: (id: string, block?: string) => void;
+  close: () => void;
+  isOpen: boolean;
+  prefs: TermPrefs;
+  setPrefs: (patch: Partial<TermPrefs>) => void;
 };
-const Ctx = createContext<PaneCtx>({ view: () => {}, act: () => {} });
 
-/** Opens the pane sheet from anywhere: rows, menus, the palette, keys. */
+const Ctx = createContext<PaneCtx>({
+  view: () => {},
+  act: () => {},
+  close: () => {},
+  isOpen: false,
+  prefs: loadTermPrefs(),
+  setPrefs: () => {},
+});
+
+/** Opens the Ghostty terminal drawer (bottom panel on desktop, clean full-screen on phone). */
 export function PaneProvider({ children }: { children: ReactNode }) {
   const hub = useHub();
-  const [open, setOpen] = useState<{ id: string; block?: string } | null>(null);
-  const view = useCallback(
-    (id: string, block?: string) => setOpen({ id, block }),
-    [],
-  );
-  // The one action for "show me this agent": its runtime's app on the Mac, the sheet elsewhere.
+  const [prefs, setPrefsState] = useState<TermPrefs>(() => loadTermPrefs());
+  const [target, setTarget] = useState<{ id: string; block?: string } | null>(null);
+
+  const setPrefs = useCallback((patch: Partial<TermPrefs>) => {
+    setPrefsState((prev) => {
+      const next: TermPrefs = {
+        ...prev,
+        ...patch,
+        drawerHeight:
+          patch.drawerHeight !== undefined
+            ? clampDrawerHeight(patch.drawerHeight, typeof window !== "undefined" ? window.innerHeight : undefined)
+            : prev.drawerHeight,
+      };
+      saveTermPrefs(next);
+      return next;
+    });
+  }, []);
+
+  const view = useCallback((id: string, block?: string) => setTarget({ id, block }), []);
+
   const act = useCallback(
     (id: string, block?: string) =>
-      focusHere(hub.byId.get(id))
-        ? hub.openInRex(id, block)
-        : setOpen({ id, block }),
+      focusHere(hub.byId.get(id)) ? hub.openInRex(id, block) : setTarget({ id, block }),
     [hub],
   );
+
+  const close = useCallback(() => setTarget(null), []);
+
+  const ctx = useMemo<PaneCtx>(
+    () => ({ view, act, close, isOpen: !!target, prefs, setPrefs }),
+    [view, act, close, target, prefs, setPrefs],
+  );
+
   return (
-    <Ctx.Provider value={{ view, act }}>
+    <Ctx.Provider value={ctx}>
       {children}
-      {open && (
-        <PaneSheet
-          key={`${open.id} ${open.block ?? ""}`}
-          id={open.id}
-          block={open.block}
-          onClose={() => setOpen(null)}
+      {target && (
+        <TerminalDrawer
+          id={target.id}
+          block={target.block}
+          onSwitch={view}
+          onClose={close}
+          prefs={prefs}
+          onPrefs={setPrefs}
         />
       )}
     </Ctx.Provider>
@@ -104,16 +126,13 @@ export function PaneProvider({ children }: { children: ReactNode }) {
 
 export const usePane = () => useContext(Ctx);
 
-/** Quiet stale badge on a pane whose runtime is lost: "Rex lost" or "<worker> unreachable". */
+/** Quiet stale badge on a pane whose runtime is lost. */
 export function StaleChip({ live }: { live?: Live | null }) {
   const hub = useHub();
   const badge = staleBadge(live);
   if (!badge) return null;
   return (
-    <span
-      className="stale-chip"
-      title={staleReason(hub.state, live) ?? undefined}
-    >
+    <span className="stale-chip" title={staleReason(hub.state, live) ?? undefined}>
       {badge}
     </span>
   );
@@ -129,7 +148,7 @@ export function NodeChip({ node }: { node?: string | null }) {
   );
 }
 
-/** The pane button: Open in Rex (and a peek) on the Mac, View pane (and Focus) for remote bindings or elsewhere. */
+/** The pane button: Terminal drawer (and Open in Rex icon on this Mac, or Focus for remote workers). */
 export function PaneButton({
   id,
   block,
@@ -164,9 +183,9 @@ export function PaneButton({
           className={cls}
           disabled={!!reason}
           onClick={() => !reason && pane.view(id, remoteBinding)}
-          title={reason ?? `View ${workerName}'s pane and message it`}
+          title={reason ?? `Open ${workerName}'s terminal`}
         >
-          <IconEye size={small ? 13 : 14} /> {label || "View pane"}
+          <IconTerminal size={small ? 13 : 14} /> {label || "Terminal"}
         </button>
         <button
           className={`${cls} btn-icon`}
@@ -180,7 +199,7 @@ export function PaneButton({
           }}
           title={reason ?? `Focus pane in Rex on ${workerName}`}
         >
-          <IconTerminal size={small ? 13 : 14} />
+          <IconExternal size={small ? 13 : 14} />
         </button>
       </span>
     );
@@ -191,12 +210,10 @@ export function PaneButton({
         className={cls}
         disabled={!!reason}
         onClick={() => !reason && pane.view(id, block)}
-        title={reason ?? "See the agent's terminal, and message it"}
+        title={reason ?? "Open the live agent terminal"}
       >
-        <IconEye size={small ? 13 : 14} />{" "}
-        {label
-          ? label.replace(/in Rex$/, "").trim() || "View pane"
-          : "View pane"}
+        <IconTerminal size={small ? 13 : 14} />{" "}
+        {label ? label.replace(/in Rex$/, "").trim() || "Terminal" : "Terminal"}
       </button>
     );
   return (
@@ -204,25 +221,25 @@ export function PaneButton({
       <button
         className={cls}
         disabled={!!reason}
-        onClick={() => !reason && hub.openInRex(id, block)}
-        title={reason ?? `Bring the pane to the front in ${rt} (O)`}
+        onClick={() => !reason && pane.view(id, block)}
+        title={reason ?? "Open the Ghostty terminal drawer"}
       >
-        <IconTerminal size={small ? 13 : 14} /> {label || openLabel(d, block)}
+        <IconTerminal size={small ? 13 : 14} /> {label || "Terminal"}
       </button>
       <button
         className={`${cls} btn-icon`}
         disabled={!!reason}
-        onClick={() => !reason && pane.view(id, block)}
-        title={reason ?? "Peek at the pane here"}
+        onClick={() => !reason && hub.openInRex(id, block)}
+        title={reason ?? `Bring the pane to the front in ${rt} (O)`}
+        aria-label={openLabel(d, block)}
       >
-        <IconEye size={small ? 13 : 14} />
+        <IconExternal size={small ? 13 : 14} />
       </button>
     </span>
   );
 }
 
-/** Approve and Deny for a permission prompt Wheelhouse can answer. The hub
- * re-reads the prompt from the pane's runtime first and refuses if it isn't the one shown. */
+/** Approve and Deny for a permission prompt Wheelhouse can answer. */
 export function AnswerButtons({
   d,
   live,
@@ -237,7 +254,7 @@ export function AnswerButtons({
   const l = live ?? d.live;
   if (!l?.answerable) return null;
   const reason = staleReason(hub.state, l);
-  const go = (approve: boolean) => (e: React.MouseEvent) => {
+  const goAct = (approve: boolean) => (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     if (busy || reason) return;
@@ -250,7 +267,7 @@ export function AnswerButtons({
       <button
         className={`${cls} btn-approve`}
         disabled={!!busy || !!reason}
-        onClick={go(true)}
+        onClick={goAct(true)}
         title={reason ?? `Approve: ${l.msg ?? ""}`}
       >
         {busy === "approve" ? "Approving…" : "Approve"}
@@ -258,7 +275,7 @@ export function AnswerButtons({
       <button
         className={cls}
         disabled={!!busy || !!reason}
-        onClick={go(false)}
+        onClick={goAct(false)}
         title={reason ?? "Deny (Esc in the pane)"}
       >
         {busy === "deny" ? "Denying…" : "Deny"}
@@ -267,366 +284,203 @@ export function AnswerButtons({
   );
 }
 
-type Screen = { text: string; live: Live | null; at: string; remote?: boolean; binding?: string };
+// ---- Desktop Bottom Drawer / Mobile Full-Screen Terminal -------------------
 
-/** A live look at an agent's pane (local or remote Fleet v2 binding), and a box to message or steer it. */
-function PaneSheet({
+function TerminalDrawer({
   id,
   block,
+  onSwitch,
   onClose,
+  prefs,
+  onPrefs,
 }: {
   id: string;
   block?: string;
+  onSwitch: (id: string, block?: string) => void;
   onClose: () => void;
+  prefs: TermPrefs;
+  onPrefs: (patch: Partial<TermPrefs>) => void;
 }) {
   const hub = useHub();
-  const toast = useToast();
-  const d = hub.byId.get(id);
-  const { remote: remotes, reload: reloadRemote } = useRemoteAgentsWithReload({ id });
-  // The agent shown: the one asked for, or the docket's lead.
-  const on = agentsOn(d);
-  const matchedRemote = block
-    ? remotes.find((r) => r.binding === block || r.block === block) ??
-      (d?.remote_agents?.find((r) => r.binding === block || r.block === block)
-        ? remoteAgentFromState(d.remote_agents.find((r) => r.binding === block || r.block === block)!)
-        : undefined)
-    : !d?.live
-      ? remotes[0] ?? (d?.remote_live ? remoteAgentFromState(d.remote_live) : undefined)
-      : undefined;
-  const isRemote = !!matchedRemote;
-  // Asked for one local agent: that one, even after it leaves (then the sheet says
-  // so and sends nothing), never another that happens to be on the docket.
-  const agent = isRemote
-    ? undefined
-    : block
-      ? (on.find((a) => a.block === block) ??
-        d?.agents?.find((a) => a.block === block))
-      : (on.find((a) => a.block === d?.lead) ?? d?.agent);
-  const gone = !isRemote && !!block && !!d?.agents && !on.some((a) => a.block === block);
-  const dLive = isRemote
-    ? null
-    : (block ? on.find((a) => a.block === block)?.live : d?.live) ?? null;
-  const q = block ? `?block=${encodeURIComponent(block)}` : "";
-  const screenUrl = matchedRemote ? bindingScreenPath(matchedRemote.binding, 400) : `/api/dockets/${id}/screen${q}`;
-  const [screen, setScreen] = useState<Screen | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [t11Block, setT11Block] = useState<Block | null>(null);
-  const pre = useRef<HTMLPreElement>(null);
-  const stick = useRef(true);
+  const phone = usePhone();
+  const [maximized, setMaximized] = useState(false);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [switcherPos, setSwitcherPos] = useState<{ top?: number; bottom?: number; left: number } | null>(null);
+  const switcherRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const dragging = useRef(false);
+
+  // Escape closes the drawer ONLY when focus isn't inside the Ghostty terminal
+  // (so pressing Esc while focused in Claude Code sends Esc directly to the agent).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (switcherOpen) {
+        e.preventDefault();
+        setSwitcherOpen(false);
+        return;
+      }
+      const active = document.activeElement as HTMLElement | null;
+      if (active?.closest(".gt-host") || active?.closest(".gt-compose")) return;
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, switcherOpen]);
 
   useEffect(() => {
-    let live = true;
-    let timer: number | undefined;
-    const load = () =>
-      get<Screen>(screenUrl)
-        .then((s) => {
-          if (!live) return;
-          setScreen(s);
-          setError(null);
-        })
-        .catch((e: Error) => live && setError(e.message))
-        .finally(() => {
-          if (live)
-            timer = window.setTimeout(load, document.hidden ? 5000 : 1500);
-        });
-    load();
-    return () => {
-      live = false;
-      window.clearTimeout(timer);
+    if (!switcherOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) setSwitcherOpen(false);
     };
-  }, [screenUrl]);
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [switcherOpen]);
 
-  // Follow the bottom, the way a terminal does, unless you've scrolled up.
-  useLayoutEffect(() => {
-    const el = pre.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [screen?.text]);
-
-  const activeLive = screen?.live ?? dLive;
-  const remoteUnreachable = !!matchedRemote && isUnreachable(matchedRemote);
-  const remoteBlock = matchedRemote ? t11Block ?? remoteBlockOf(matchedRemote) : null;
-  const state = matchedRemote ? matchedRemote.liveState ?? activeLive?.state : activeLive?.state;
-  const staleWhy = matchedRemote
-    ? remoteUnreachable
-      ? matchedRemote.why
-      : null
-    : staleReason(hub.state, activeLive);
-  const app = matchedRemote
-    ? `${appName(matchedRemote.app ?? d?.agent?.app)} (${matchedRemote.alias})`
-    : on.length > 1
-      ? `${appName(agent?.app)} (${agentLabel(agent)})`
-      : appName(agent?.app);
-  const rt = matchedRemote
-    ? "Rex"
-    : agent?.block
-      ? runtimeTitle(runtimeOf(agent.block))
-      : paneRuntime(d);
-  const why =
-    staleWhy ??
-    (matchedRemote
-      ? remoteBlock
-        ? "Resolve the message above to type more."
-        : !matchedRemote.ready
-          ? matchedRemote.why ?? `${app} isn't ready right now.`
-          : state === "error"
-            ? `${app} stopped with an error.`
-            : null
-      : gone
-        ? `${app} isn't on ${id} any more.`
-        : state === "error"
-          ? `${app} stopped with an error.`
-          : !state
-            ? `The pane isn't open in ${rt}.`
-            : null);
-  const mode = matchedRemote ? "send" : composeMode(state, d ?? {});
-  const queues = !matchedRemote && mode === "queue";
-  const away = !matchedRemote && penAway(d ?? {});
-  const remoteAsk = matchedRemote ? remotePromptAsk(id, matchedRemote) : null;
-  const remoteQuestion = !!matchedRemote && !remoteUnreachable && !remoteAsk && (matchedRemote.prompt?.kind === "question" || state === "blocked");
-  // While it works: Queue for the turn's end, or Send now to steer it.
-  const canSteer = matchedRemote
-    ? canSteerRemote(matchedRemote) && !remoteBlock
-    : (state === "working" || state === "starting") && !!activeLive?.steer;
-  const send = (steer = false) => {
-    const t = text.trim();
-    if (!t || busy || why || (steer ? !canSteer : mode === "wait")) return;
-    setBusy(true);
-    if (matchedRemote) {
-      void sendRemote(fetchV1, id, matchedRemote, t, pressNonce(), steer).then((r) => {
-        setBusy(false);
-        stick.current = true;
-        if (r.kind === "delivered") {
-          setText("");
-          toast(steer ? `Steered ${matchedRemote.alias} on ${matchedRemote.worker}: reads it at its next step` : `Typed into ${matchedRemote.alias} on ${matchedRemote.worker}`);
-          hub.reload();
-        } else if (r.kind === "refused") {
-          toast(r.words, "error");
-        } else {
-          if (r.kind === "unclear") setText("");
-          setT11Block({ binding: r.binding, delivery: r.delivery, alias: matchedRemote.alias, worker: matchedRemote.worker, words: blockWords(r) });
-          reloadRemote();
-        }
-      });
-      return;
-    }
-    post<{ queued?: number; steered?: boolean }>(`/api/dockets/${id}/send`, {
-      text: t,
-      queue: true,
-      steer,
-      block: agent?.block,
-      nonce: pressNonce(),
-    }).then(
-      (r) => {
-        setText("");
-        setBusy(false);
-        stick.current = true;
-        toast(
-          r.steered
-            ? `Sent: ${app} reads it at its next step`
-            : r.queued
-              ? `Queued: it goes in when ${app}'s turn ends`
-              : `Sent to ${app}`,
-        );
-        hub.reload();
-      },
-      (e: Error) => {
-        setBusy(false);
-        toast(e.message, "error");
-      },
-    );
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    dragging.current = true;
+    setMaximized(false);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "ns-resize";
+    const onMove = (ev: MouseEvent) => {
+      if (!dragging.current) return;
+      const nextH = window.innerHeight - ev.clientY - 8;
+      onPrefs({ drawerHeight: clampDrawerHeight(nextH, window.innerHeight) });
+    };
+    const onUp = () => {
+      dragging.current = false;
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
   };
 
-  return (
-    <Modal onClose={onClose} className="pane-sheet">
-      <div className="ps-head">
-        <AppAvatar app={matchedRemote?.app ?? agent?.app ?? d?.agent?.app} size={20} />
-        <div className="ps-title">
-          <div className="ps-name">{d ? <TitleText d={d} /> : id}</div>
-          <div className="ps-sub">
-            <span className="row-id">{id}</span>
-            {state && (
-              <span className={`ps-state state-${state}`}>
-                <LiveIcon state={state} size={11} /> {liveWord(state)}
-              </span>
-            )}
-            {matchedRemote && (
-              <span className="node-chip" title={`Running on ${matchedRemote.worker}`}>
-                on {matchedRemote.worker}
-              </span>
-            )}
-            <StaleChip live={activeLive} />
-            {matchedRemote ? (
-              <span className="muted">{matchedRemote.alias}</span>
-            ) : (
-              agent && (
-                <span className="muted">
-                  {screen?.live?.rex_session || agent.rex_session} /{" "}
-                  {screen?.live?.pane || agent.pane || "pane"}
-                </span>
-              )
-            )}
-          </div>
-        </div>
-        <span className="spacer" />
-        {matchedRemote ? (
-          <button
-            className="btn btn-small"
-            disabled={!!staleWhy}
-            onClick={() => {
-              if (staleWhy) return;
-              void focusBinding(fetchV1, matchedRemote.binding).then((r) => {
-                if (r.ok) toast(`Focused pane on ${matchedRemote.worker}`);
-                else toast(r.error, "error");
-              });
-            }}
-            title={staleWhy ?? `Focus pane in Rex on ${matchedRemote.worker}`}
-          >
-            <IconTerminal size={13} /> Focus on {matchedRemote.worker}
-          </button>
-        ) : (
-          !away && (
-            <button
-              className="btn btn-small"
-              disabled={!!staleWhy}
-              onClick={() => !staleWhy && hub.openInRex(id, agent?.block)}
-              title={
-                staleWhy ??
-                (onThisMac()
-                  ? `Bring the pane to the front in ${rt}`
-                  : `Bring the pane to the front in ${rt}, on the Mac`)
+  const allAgents = useMemo(() => {
+    const rank = (s?: string | null) => ({ blocked: 0, error: 1, working: 2, starting: 3 })[s ?? ""] ?? 4;
+    return [...(hub.state?.agents ?? [])]
+      .filter((a) => !!a.docket)
+      .sort((a, b) => rank(a.state) - rank(b.state));
+  }, [hub.state?.agents]);
+
+  const switcherNode = allAgents.length > 1 && (
+    <span className="gt-switch-wrap" ref={switcherRef}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="gt-switch-btn"
+        onClick={() => {
+          setSwitcherOpen((o) => {
+            const next = !o;
+            if (next && triggerRef.current) {
+              const r = triggerRef.current.getBoundingClientRect();
+              const w = Math.min(320, window.innerWidth - 24);
+              const left = Math.max(12, Math.min(r.left, window.innerWidth - w - 12));
+              // Open upward from bottom drawer on desktop, downward from top bar on phone or maximized.
+              if (!phone && !maximized && r.top > 260) {
+                setSwitcherPos({ bottom: window.innerHeight - r.top + 6, left });
+              } else {
+                setSwitcherPos({ top: r.bottom + 6, left });
               }
-            >
-              <IconTerminal size={13} />{" "}
-              {onThisMac() ? `Open in ${rt}` : "Show on Mac"}
-            </button>
-          )
-        )}
-        <button className="icon-btn" onClick={onClose} aria-label="Close">
-          <IconX size={15} />
-        </button>
-      </div>
-      <pre
-        ref={pre}
-        className="ps-screen"
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+            }
+            return next;
+          });
         }}
       >
-        {screen ? screen.text || " " : error ? error : "Loading the pane…"}
-      </pre>
-      {remoteAsk ? (
-        <div className="ps-answer ps-question">
-          <PromptCard key={`${remoteAsk.binding}:${remoteAsk.generation}`} p={remoteAsk} />
-        </div>
-      ) : d && matchedRemote && remoteQuestion ? (
-        <div className="ps-answer ps-question">
-          <div className="ps-answer-text">
-            <div className="ps-answer-title">
-              {app} on {matchedRemote.worker} is asking
-            </div>
-            <QuestionPicker
-              d={d}
-              binding={matchedRemote.binding}
-              fallback={matchedRemote.prompt?.words && <div className="ps-answer-msg">{matchedRemote.prompt.words}</div>}
-            />
-          </div>
-        </div>
-      ) : d && dLive?.pickable && state === "blocked" ? (
-        <div className="ps-answer ps-question">
-          <div className="ps-answer-text">
-            <div className="ps-answer-title">{app} is asking</div>
-            <QuestionPicker
-              d={d}
-              live={dLive}
-              fallback={
-                dLive.msg && <div className="ps-answer-msg">{dLive.msg}</div>
-              }
-            />
-          </div>
-        </div>
-      ) : d && dLive?.answerable && state === "blocked" ? (
-        <div className="ps-answer">
-          <LiveIcon state="blocked" size={14} />
-          <div className="ps-answer-text">
-            <div className="ps-answer-title">
-              {app} is asking{dLive.kind ? ` (${dLive.kind})` : ""}
-            </div>
-            {dLive.msg?.trim() ? (
-              <div className="ps-answer-msg">{dLive.msg}</div>
-            ) : (
-              wordlessAsk(dLive) && (
-                <div className="ps-answer-msg ps-answer-wordless">
-                  {wordlessAsk(dLive)}
-                </div>
-              )
-            )}
-          </div>
-          <AnswerButtons d={d} live={dLive} />
-        </div>
-      ) : (
-        <>
-          {staleWhy && <div className="ps-stale-bar">{staleWhy}</div>}
-          {remoteBlock && (
-            <DeliveryBlock
-              key={`${remoteBlock.binding}:${remoteBlock.delivery ?? "unnamed"}`}
-              b={remoteBlock}
-              onClear={(words) => {
-                toast(words);
-                setT11Block(null);
-                reloadRemote();
-              }}
-            />
-          )}
-          <div className="ps-compose">
-            <textarea
-              placeholder={
-                why ||
-                (matchedRemote
-                  ? `Message ${matchedRemote.alias} on ${matchedRemote.worker}…`
-                  : mode === "wait" && away
-                    ? waitsWords(app, away)
-                    : queues
-                      ? `Queue a message for ${app}…`
-                      : `Message ${app}…`)
-              }
-              value={text}
-              disabled={!!why}
-              rows={text.split("\n").length > 1 ? 3 : 1}
-              onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.shiftKey)
-                  (e.preventDefault(), send(true));
-                else if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
-                  (e.preventDefault(), send());
-              }}
-            />
-            {canSteer && (
+        <span>Switch</span>
+        <IconChevronDown size={11} />
+      </button>
+      {switcherOpen && switcherPos && (
+        <div className="gt-switcher" style={switcherPos} role="menu" aria-label="Switch terminal">
+          {allAgents.map((a) => {
+            const targetBlock = a.remote && a.binding ? a.binding : a.block;
+            const current = a.docket === id && (!block || block === targetBlock);
+            const d = hub.byId.get(a.docket!);
+            return (
               <button
-                className="btn"
-                disabled={!text.trim() || busy || !!why}
-                onClick={() => send(true)}
-                title={
-                  staleWhy ??
-                  `${app} reads it at its next step, without waiting for the turn to end (⌘⇧↩)`
-                }
+                key={a.binding || a.block}
+                type="button"
+                role="menuitem"
+                className={`gt-switcher-row${current ? " on" : ""}`}
+                onClick={() => {
+                  onSwitch(a.docket!, targetBlock);
+                  setSwitcherOpen(false);
+                }}
               >
-                Send now
+                <LiveIcon state={a.state} size={10} />
+                <AppAvatar app={a.app} size={14} />
+                <span className="row-id">{a.docket}</span>
+                <span className="gt-switcher-name">{d?.title ?? a.title ?? appName(a.app)}</span>
+                <span className={`gt-switcher-state state-${a.state}`}>{liveWord(a.state)}</span>
               </button>
-            )}
-            <button
-              className="btn btn-primary"
-              disabled={!text.trim() || busy || !!why || mode === "wait"}
-              onClick={() => send()}
-              title={staleWhy ?? undefined}
-            >
-              {queues ? "Queue" : "Send"} <Kbd>⌘↩</Kbd>
-            </button>
-          </div>
-        </>
+            );
+          })}
+        </div>
       )}
-    </Modal>
+    </span>
+  );
+
+  return (
+    <aside
+      className={`gt-drawer${phone ? " is-phone" : maximized ? " is-max" : ""}`}
+      style={phone || maximized ? undefined : { height: `${prefs.drawerHeight}px` }}
+      role="dialog"
+      aria-label="Agent terminal"
+    >
+      {!phone && (
+        <div
+          className="gt-resize"
+          onMouseDown={startResize}
+          onDoubleClick={() => setMaximized((m) => !m)}
+          title="Drag to resize · Double-click to maximize"
+          aria-hidden="true"
+        />
+      )}
+      <AgentTerminal
+        key={`${id}::${block ?? ""}`}
+        id={id}
+        block={block}
+        autoFocus={!phone}
+        agentSwitcher={switcherNode}
+        onOpenDocket={() => {
+          go(`/d/${id}`);
+          if (phone) onClose();
+        }}
+        leadingExtra={
+          phone ? (
+            <button
+              type="button"
+              className="icon-btn gt-phone-back"
+              onClick={onClose}
+              aria-label="Close terminal"
+            >
+              <IconBack size={18} />
+            </button>
+          ) : undefined
+        }
+        headerExtra={
+          !phone ? (
+            <>
+              <button
+                type="button"
+                className={`icon-btn${maximized ? " on" : ""}`}
+                onClick={() => setMaximized((m) => !m)}
+                title={maximized ? "Restore drawer height" : "Maximize terminal"}
+                aria-label={maximized ? "Restore drawer height" : "Maximize terminal"}
+              >
+                <IconExpand size={13} />
+              </button>
+              <button type="button" className="icon-btn" onClick={onClose} title="Close terminal" aria-label="Close">
+                <IconX size={14} />
+              </button>
+            </>
+          ) : undefined
+        }
+      />
+    </aside>
   );
 }
