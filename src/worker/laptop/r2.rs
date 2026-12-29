@@ -217,9 +217,9 @@ async fn r2_s2_the_studio_never_tracks_a_remote_bindings_pane() {
     let h = TwoHubs::new("r2-adopt", json!({})).await;
     let (a, b) = (&h.a, &h.b);
     let work = b.s.work.to_string_lossy().into_owned();
-    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Probe" }), None).await;
-    assert_eq!(status, 200, "{v}");
-    let block = v["block"].as_str().unwrap().to_string();
+    let run = a.submit(h.pin.worker, &b.s.work, "Probe");
+    h.until_a_phase(run, AttemptPhase::Running).await;
+    let block = cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().block.unwrap();
     {
         let mut core = a.shared.lock();
         let fg = json!({ "foreground": { "name": "claude", "cwd": work } });
@@ -232,7 +232,6 @@ async fn r2_s2_the_studio_never_tracks_a_remote_bindings_pane() {
     }
     // The revoke window: a revoked worker's Rex stays its while an attempt
     // it ran hasn't ended, then it's a basic host again.
-    let run = run_id_of(&v);
     let instances = || crate::runtime::rex::enrolled_instances(a.shared.lock().store.conn());
     assert!(instances().contains("host-here"));
     a.command(h.pin.worker, "revoke", "r2").unwrap();
@@ -251,10 +250,6 @@ async fn r2_s2_the_studio_never_tracks_a_remote_bindings_pane() {
     assert!(!instances().contains("host-here"), "its attempts ended: a basic host again");
 }
 
-fn run_id_of(v: &Value) -> crate::execution::ids::RunId {
-    crate::execution::ids::RunId::parse(v["run"].as_str().unwrap()).unwrap()
-}
-
 /// One call to A's own router, as the owner.
 async fn a_call(h: &TwoHubs, method: &str, uri: &str, body: Option<Value>) -> (u16, Value) {
     use tower::ServiceExt;
@@ -263,61 +258,6 @@ async fn a_call(h: &TwoHubs, method: &str, uri: &str, body: Option<Value>) -> (u
     let res = crate::server::router(h.a.shared.clone()).oneshot(req.body(body).unwrap()).await.unwrap();
     let status = res.status().as_u16();
     (status, serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4 << 20).await.unwrap()).unwrap_or(Value::Null))
-}
-
-/// A request sent to the Studio is never a run here, even once the
-/// Studio can't be reached through this Mac's pin (revoked): the same
-/// request ID again is `outcome_unknown`, by both routes.
-#[tokio::test]
-async fn r2_n6_a_request_sent_to_the_studio_is_never_a_run_here() {
-    let _lock = crate::settings::ENV_LOCK.lock().await;
-    let h = TwoHubs::new("r2-fwd", json!({})).await;
-    let b = &h.b;
-    let work = b.s.work.to_string_lossy().into_owned();
-    let request = cs::new_id().hex();
-    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Once" }), Some(&request)).await;
-    assert_eq!(status, 200, "{v}");
-    h.a.command(h.pin.worker, "revoke", "r2").unwrap();
-    b.s.until("B's pin stops", || b.s.w.pins().unwrap().iter().all(|p| p.stopped.is_some())).await;
-    let dockets = b.dockets();
-    let (status, again) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Once" }), Some(&request)).await;
-    assert_eq!((status, again["code"].as_str()), (502, Some("outcome_unknown")), "{again}");
-    let body = json!({ "v": 1, "request_id": request, "spec": {
-        "v": 1, "target": { "kind": "new_docket" }, "role": { "kind": "agent" }, "agent": { "app": "claude-code" },
-        "workspace": { "kind": "folder", "path": work }, "placement": { "mode": "this_device" } } });
-    let (status, v) = b.call("POST", "/api/v1/runs", Some(body)).await;
-    assert_eq!((status, v["error"]["code"].as_str()), (502, Some("outcome_unknown")), "{v}");
-    assert_eq!((b.dockets(), b.runs()), (dockets, 0), "never a run here");
-    // A new request ID, with the Studio not reached: this hub's own, as before.
-    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "New" }), None).await;
-    assert_eq!(status, 200, "{v}");
-    assert!(v["docket"].as_str().unwrap().starts_with("D-"), "{v}");
-}
-
-/// A new docket made on the laptop is the
-/// Studio's (`S-`), as a start's is, and a note on it goes there too; the
-/// Studio not reached, it's refused, saying so, and nothing is made.
-#[tokio::test]
-async fn r2_open5_a_new_docket_is_the_studios() {
-    let _lock = crate::settings::ENV_LOCK.lock().await;
-    let h = TwoHubs::new("r2-new", json!({})).await;
-    let (a, b) = (&h.a, &h.b);
-    let before = b.dockets();
-    let (status, v) = b.call("POST", "/api/dockets", Some(json!({ "title": "Release notes" }))).await;
-    assert_eq!(status, 200, "{v}");
-    let d = v["docket"].as_str().unwrap().to_string();
-    assert!(d.starts_with("S-"), "{v}");
-    assert_eq!(v["control"].as_str(), Some(h.pin.name().as_str()));
-    assert_eq!(b.dockets(), before, "nothing made here");
-    assert!(a.shared.lock().store.state(&d).unwrap().is_some(), "made on the Studio");
-    let (status, v) = b.call("POST", &format!("/api/dockets/{d}/note"), Some(json!({ "body": "Cover the API" }))).await;
-    assert_eq!(status, 200, "{v}");
-    assert!(entries(&a.shared.lock(), &d).iter().any(|e| e.kind == "note" && e.body.as_deref() == Some("Cover the API")));
-    h.close_lid();
-    let (status, v) = b.call("POST", "/api/dockets", Some(json!({ "title": "While away" }))).await;
-    assert!(matches!((status, v["code"].as_str()), (503, Some("unavailable")) | (502, Some("outcome_unknown"))), "{status} {v}");
-    assert_eq!(b.dockets(), before, "nothing made here while the Studio is away");
-    h.open_lid();
 }
 
 // ---- against a stand-in Studio --------------------------------------------------------------
@@ -338,117 +278,20 @@ impl Drop for Stub {
 async fn stub(prefix: &'static str) -> Stub {
     use axum::routing::{get, post};
     let hits: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let (h1, h2, h3, h4) = (hits.clone(), hits.clone(), hits.clone(), hits.clone());
-    let app = axum::Router::new()
-        .route("/api/fleet", get(move || async move { axum::Json(json!({ "node": "studio", "prefix": prefix })) }))
-        .route(
-            "/api/v1/runs/{run}",
-            get(move |axum::extract::Path(run): axum::extract::Path<String>| async move {
-                h1.lock().unwrap().push(format!("GET {run}"));
-                axum::Json(json!({ "run": "feedfacefeedfacefeedfacefeedface", "alias": run, "status": "running" }))
-            }),
-        )
-        // What `tailscale serve` answers when the Studio's hub isn't there.
-        .route(
-            "/api/v1/runs",
-            post(move || async move {
-                h2.lock().unwrap().push("POST runs".into());
-                (axum::http::StatusCode::BAD_GATEWAY, "Bad Gateway")
-            }),
-        )
-        .route(
-            "/api/dockets",
-            post(move || async move {
-                h3.lock().unwrap().push("POST dockets".into());
-                (axum::http::StatusCode::BAD_GATEWAY, "Bad Gateway")
-            }),
-        )
-        .route(
-            "/worker/v1/enroll",
-            post(move || async move {
-                h4.lock().unwrap().push("POST enroll".into());
-                axum::http::StatusCode::FORBIDDEN
-            }),
-        );
+    let h4 = hits.clone();
+    let app = axum::Router::new().route("/api/fleet", get(move || async move { axum::Json(json!({ "node": "studio", "prefix": prefix })) })).route(
+        "/worker/v1/enroll",
+        post(move || async move {
+            h4.lock().unwrap().push("POST enroll".into());
+            axum::http::StatusCode::FORBIDDEN
+        }),
+    );
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
     Stub { url, hits, task }
-}
-
-/// A laptop (B alone) whose worker is pinned to the stand-in Studio, with
-/// `execution.control` naming it.
-async fn laptop_on(tag: &str, s: &Stub) -> (crate::hub::TestDir, crate::settings::EnvGuard, crate::control::dispatch::tests::Scratch) {
-    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m2b-{tag}-{}", cs::new_id().short())));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let settings = dir.0.join("settings.json");
-    std::fs::write(&settings, json!({ "execution": { "control": s.url } }).to_string()).unwrap();
-    let guard = crate::settings::EnvGuard::set(&[("WH_SETTINGS", Some(&settings))]);
-    let sc = crate::control::dispatch::tests::Scratch::new(tag, json!({})).await;
-    pin(&sc.w, ControlId(random_id()), &s.url, None);
-    (dir, guard, sc)
-}
-
-async fn call(sc: &crate::control::dispatch::tests::Scratch, method: &str, uri: &str, body: Option<Value>) -> (u16, Value) {
-    use tower::ServiceExt;
-    let req = axum::http::Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7500").header("x-wheelhouse", "1").header("content-type", "application/json");
-    let body = body.map_or_else(axum::body::Body::empty, |b| axum::body::Body::from(b.to_string()));
-    let res = crate::server::router(sc.shared.clone()).oneshot(req.body(body).unwrap()).await.unwrap();
-    let status = res.status().as_u16();
-    (status, serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4 << 20).await.unwrap()).unwrap_or(Value::Null))
-}
-
-/// An alias both hubs gave (a docket whose pen moved between them) is
-/// asked about, never guessed: `wh run show` and a command by it are
-/// refused, naming both runs; by its ID, it's this hub's.
-#[tokio::test]
-async fn r2_n6_an_alias_both_hubs_gave_is_asked_about() {
-    let _lock = crate::settings::ENV_LOCK.lock().await;
-    let s = stub("S").await;
-    let (_d, _g, sc) = laptop_on("r2-alias", &s).await;
-    let d = sc.shared.lock().open(&crate::hub::Who::Hub, "Shared work", json!({ "protocol": "agent" })).unwrap();
-    let work = sc.work.to_string_lossy().into_owned();
-    let (status, v) = sc.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Here", "docket": d }), None).await;
-    assert_eq!(status, 200, "{v}");
-    let alias = format!("{d}/r1");
-    let (status, v) = call(&sc, "GET", &format!("/api/v1/runs/{}", crate::enc(&alias)), None).await;
-    assert_eq!((status, v["error"]["code"].as_str()), (400, Some("malformed")), "{v}");
-    let msg = v["error"]["message"].as_str().unwrap();
-    assert!(msg.contains("names two runs") && msg.contains("feedface"), "{msg}");
-    let cmd = json!({ "action": "cancel", "command_id": cs::new_id().hex(), "expected_revision": 1 });
-    let (status, v) = call(&sc, "POST", &format!("/api/v1/runs/{}/commands", crate::enc(&alias)), Some(cmd)).await;
-    assert_eq!((status, v["error"]["code"].as_str()), (400, Some("malformed")), "{v}");
-    let (status, v) = call(&sc, "GET", &format!("/api/v1/runs/{}", run_id_of_alias(&sc, &d)), None).await;
-    assert_eq!((status, v["docket"].as_str()), (200, Some(d.as_str())), "by its ID it's this hub's");
-}
-
-fn run_id_of_alias(sc: &crate::control::dispatch::tests::Scratch, docket: &str) -> String {
-    sc.shared.lock().store.conn().query_row("SELECT run_id FROM exec_runs WHERE docket = ?1", [docket], |r| r.get::<_, String>(0)).unwrap()
-}
-
-/// A bare 502 from the Studio's gateway (its hub isn't there) means
-/// nothing reached Wheelhouse: `unavailable`, and nothing made here, for a
-/// start, a run request and a new docket.
-#[tokio::test]
-async fn r2_n7_a_gateways_bare_502_is_the_studio_not_reached() {
-    let _lock = crate::settings::ENV_LOCK.lock().await;
-    let s = stub("S").await;
-    let (_d, _g, sc) = laptop_on("r2-502", &s).await;
-    let work = sc.work.to_string_lossy().into_owned();
-    let (status, v) = sc.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Gateway" }), None).await;
-    assert_eq!((status, v["code"].as_str()), (400, Some("unavailable")), "{v}");
-    let body = json!({ "v": 1, "request_id": cs::new_id().hex(), "spec": {
-        "v": 1, "target": { "kind": "new_docket" }, "role": { "kind": "agent" }, "agent": { "app": "claude-code" },
-        "workspace": { "kind": "folder", "path": work }, "placement": { "mode": "this_device" } } });
-    let (status, v) = call(&sc, "POST", "/api/v1/runs", Some(body)).await;
-    assert_eq!((status, v["error"]["code"].as_str()), (503, Some("unavailable")), "{v}");
-    let (status, v) = call(&sc, "POST", "/api/dockets", Some(json!({ "title": "x" }))).await;
-    assert_eq!((status, v["code"].as_str()), (503, Some("unavailable")), "{v}");
-    let made = sc.shared.lock().store.states().unwrap().len();
-    assert_eq!(made, 0, "nothing made here");
-    assert_eq!(s.hits.lock().unwrap().len(), 3);
 }
 
 /// Enrolling with a control plane whose dockets have this hub's prefix

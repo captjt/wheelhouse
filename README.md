@@ -52,11 +52,11 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
   says. Put mockups in the intent, and compare an agent's screenshot with
   what you asked for, side by side.
 - **Memory.** What later work on a repo should know, kept on the record
-  and shared by every agent on it: Claude Code and Codex are handed the
-  memories closest to each prompt (both locally and on remote Fleet v2
-  workers), labelled with who wrote them and where they came from. See what
-  your agents know, what each was given, and accept, correct or retire any
-  of it.
+  and shared by every agent on it: Claude Code, Codex, Antigravity, and Pi
+  are handed the memories closest to each prompt (both locally and on
+  remote Fleet v2 workers), labelled with who wrote them and where they
+  came from. See what your agents know, what each was given, and accept,
+  correct or retire any of it.
 - **Subagents.** Track subagents spawned by Claude Code, Codex, Antigravity,
   and Pi (including nested trees and remote workers via `subagents.v1`),
   with finished summaries persisted to the docket record.
@@ -209,10 +209,10 @@ phone over Tailscale.
 
 Agents keep what the next session needs with `wh remember`: a convention,
 a decision and its reason, a gotcha. Each memory is a signed entry on its
-repo's memory docket, versioned, never deleted. Claude Code and Codex hooks
-hand each session the few closest to what it was just asked (both locally
-and on remote Fleet v2 workers), found by keywords and meaning, within a
-budget, and log every hand-out.
+repo's memory docket, versioned, never deleted. Hooks and extensions for
+Claude Code, Codex, Antigravity, and Pi hand each session the few closest
+to what it was just asked (both locally and on remote Fleet v2 workers),
+found by keywords and meaning, within a budget, and log every hand-out.
 
 <table>
   <tr>
@@ -234,8 +234,9 @@ folders. See [docs/memory.md](docs/memory.md).
 > use yet. Expect rough edges, and [report issues on GitHub](https://github.com/captjt/wheelhouse/issues).
 
 Run the control plane on one Mac (say a Mac Studio) and enroll your other
-Macs as workers, either with a thin worker daemon (`wh worker serve`, with
-no local `wheelhouse.db` or Web UI) or beside a full hub. The Studio keeps
+Macs as workers, either with a thin worker daemon (`wh up --worker` at
+login via launchd, or `wh worker serve` in the foreground, with no local
+`wheelhouse.db` or Web UI) or beside a full hub. The Studio keeps
 the dockets, decides where each agent runs, and is the only Mac that writes
 to GitHub.
 
@@ -271,13 +272,9 @@ to GitHub.
   </tr>
 </table>
 
-Paired hubs and the pen, the old way to make a fleet, still work for Macs
-paired today, until they're removed.
-
 [getwheelhouse.dev/fleet/overview](https://getwheelhouse.dev/fleet/overview/)
 is the guide, and [docs/fleet.md](docs/fleet.md) is how fleets work, for
-whoever runs one or works on the code: the control plane and its workers,
-and the legacy paired hubs.
+whoever runs one or works on the code.
 
 ## Teams
 
@@ -345,7 +342,7 @@ just setup
 built in), runs it at login as a LaunchAgent (`wh up`; logs with
 `wh logs`), installs Claude Code's, Codex's, and Antigravity's hooks and
 Pi's extension (names from your prompts, turns with their last message,
-memory hand-outs for Claude Code and Codex, a new docket on `/clear` or
+automatic memory hand-outs, a new docket on `/clear` or
 Pi's `/new`) and the `wheelhouse` skill for agents, and puts Wheelhouse.app
 in `~/Applications`. Run it again after pulling to update (`just app`
 rebuilds only the Mac app).
@@ -431,12 +428,10 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh join D-4 [--role R]`, `wh leave` | From an agent's pane: put it on a docket beside the agents there, or take it off its docket |
 | `wh send --to ADDR "text"`, `wh reply N "text"`, `wh whoami`, `wh name NAME` | From an agent's pane: message another agent (`api/builder`, `reviewer`, `rex:D-12`), every agent on a docket (`@D-12`), or you (`--to me`); answer; where you are; name your pane |
 | `wh run start [--on W\|--auto\|--pool P] [-C DIR\|--repo R --head SHA] "prompt"`, `wh run ls\|show\|why\|follow\|cancel\|retry\|mark-lost\|resolve` | (Experimental) Start an agent as a run, on a worker you pick or wherever it fits, and follow it by its name (`S-12/r1`) |
-| `wh workers ls\|show\|invite\|grant\|config\|drain\|undrain\|revoke`, `wh pools ls\|show\|set\|rm`, `wh providers ls\|show\|grant\|drain\|undrain\|revoke`, `wh worker serve\|enroll\|status\|rotate\|leave` | (Experimental) On the Studio, manage workers (including live `config.v1` overrides), pools, and providers; on a worker Mac, run a thin daemon (`wh worker serve`) or inspect its link |
+| `wh workers ls\|show\|invite\|grant\|config\|drain\|undrain\|revoke`, `wh pools ls\|show\|set\|rm`, `wh providers ls\|show\|grant\|drain\|undrain\|revoke`, `wh worker serve\|enroll\|status\|rotate\|leave` | (Experimental) On the Studio, manage workers (including live `config.v1` overrides), pools, and providers; on a worker Mac, run a thin daemon (`wh up --worker` / `wh worker serve`) or inspect its link |
 | `wh auth token create [--label NAME] [--save]`, `ls`, `revoke ID` | Mint, list, or revoke `whown1_` owner bearer tokens for remote CLI and reverse-proxy API access |
 | `wh --local …` | Force this CLI invocation to talk to the local Unix socket instead of routing remotely to a control plane |
 | `wh effect ls\|show\|authorize\|deny\|lookup\|resolve\|retry`, `wh lineage show\|preview\|move\|restore` | (Experimental) The GitHub writes Review and Build make, each sent once; a Build's working copy, moved between Macs |
-| `wh fleet`, `wh fleet init\|backup-root\|restore-root\|join\|add\|repos\|controllers\|revoke\|leave` | (Experimental) Two paired hubs: pair them, choose what each serves, and remove a Mac gone for good ([docs/fleet.md](docs/fleet.md)) |
-| `wh pen D-4`, `wh pen give\|ask\|work D-4` | (Experimental) Which Mac writes a docket; hand it, and its work, to the other Mac, or ask for it back |
 | `wh team`, `wh team create\|invite\|join\|members\|share\|people\|trust\|role\|remove\|leave\|send\|drop\|sync\|follow` | Your workspace, and everything a team does with it ([docs/teams-guide.md](docs/teams-guide.md#commands)) |
 | `wh new --team "title"`, `wh serve --workspace`, `wh up --workspace` | Open a docket shared from the start; run a workspace hub |
 | `wh open [D-4]` | Open a docket (or the Inbox) in Wheelhouse.app, or the web app without it |
@@ -449,7 +444,7 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh remember "…" [--type T] [--cite C] [--replaces ID]`, `wh recall WORDS`, `wh forget ID` | Keep a memory for this repo, find what fits, retire one ([docs/memory.md](docs/memory.md)) |
 | `wh memory list\|accept\|import\|stats\|model\|key` | A repo's memories; accept an agent's; import a Claude Code memory folder; what agents were handed; fetch the embedding model; a key for the pick |
 | `wh settings list\|get\|set\|edit\|history\|restore\|migrate` | Inspect, change, edit in `$EDITOR`, restore from `.history/`, or migrate `review.lua` data into `settings.json` ([docs/settings.md](docs/settings.md)) |
-| `wh up`, `down`, `logs`, `status` | The hub at login; its log; what it sees in Rex |
+| `wh up [--worker]`, `down [--worker]`, `logs [--worker]`, `status` | The hub (or thin worker daemon) at login; its log; what it sees in Rex |
 | `wh web [--publish]` | The app's address on your tailnet |
 | `wh hooks [install\|remove]`, `wh skill [install\|remove]` | Claude Code's, Codex's, and Antigravity's hooks, and Pi's extension; the agents' skill |
 | `wh setup-linear` | Store a Linear API key in the Keychain |
@@ -523,8 +518,8 @@ odd setups.
   ([docs/runtimes.md](docs/runtimes.md)). An agent pane gets a docket;
   Claude Code's, Codex's, and Antigravity's hooks, and Pi's extension, add
   your prompts and their turns. A laptop enrolled with a Studio can also
-  run a thin worker daemon (`wh worker serve`) without a local database or
-  Web UI.
+  run a thin worker daemon (`wh up --worker` / `wh worker serve`) without a
+  local database or Web UI.
 - **The record** is SQLite: one signed, chained entry per thing that
   happened, and each docket's state folded from its entries. Files are kept
   once, by hash. Keys are Ed25519, one per signer, on this Mac.

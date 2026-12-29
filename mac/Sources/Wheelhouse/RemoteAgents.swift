@@ -300,7 +300,7 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
             }
             return "\(app) is waiting on you on \(worker): approve or deny above"
         }
-        if busy { return Fleet.waitsWords(app, on: worker) }
+        if busy { return "\(app) is busy on \(worker): message it when its turn ends" }
         if state == .error { return "\(app) stopped with an error on \(worker)" }
         return nil
     }
@@ -362,7 +362,6 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
             "answerable": .bool(false),
             "short": .bool(false),
             "stale": .bool(false),
-            "away": .bool(false),
             "unreachable": .bool(false),
         ]
         if let w = prompt?.words { obj["msg"] = .string(w) }

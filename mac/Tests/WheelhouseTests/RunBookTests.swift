@@ -405,15 +405,6 @@ private final class MockFeedTransport: RunFeedTransport, @unchecked Sendable {
         "actions": ["wh run show D-2/r1", "wh run resolve D-2/r1 --as canceled --reason TEXT", "wh run mark-lost D-2/r1 --reason TEXT"],
     ]))
     #expect(stopping.prefersResolve)
-    #expect(stopping.remoteQuarantinedWords == nil)
-
-    let remote = Concern(j: JSON(any: [
-        "docket": "S-61", "title": "Fix", "kind": "quarantined", "run": "dddd", "alias": "S-61/r1", "node": "studio",
-        "text": "S-61/r1.1 stalled",
-        "actions": ["wh run show S-61/r1"],
-    ]))
-    #expect(remote.remoteQuarantinedWords?.contains("S-61/r1") == true)
-    #expect(remote.remoteQuarantinedWords?.contains("studio") == true)
 }
 
 @Test @MainActor func runBookFetchRunDetailDecodesPlacementAndAllocations() async throws {

@@ -299,20 +299,6 @@ fn an_exec_failure_ends_the_attempt_failed() {
     assert_eq!(cs::run(core.store.conn(), acc.run).unwrap().unwrap().outcome, Some(Outcome::Failed));
 }
 
-/// `agents::settle`: the pen came back and the pane's agent
-/// left meanwhile, untracked here: its release ends the attempt.
-#[test]
-fn settle_ends_the_attempt_of_a_pane_that_left_meanwhile() {
-    let mut core = at::core();
-    let (acc, me, _) = at::running(&mut core, "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7", "block:101");
-    // Its leaving wasn't kept: untracked, and the pane isn't there.
-    core.agents.by_block.remove("block:101");
-    settle(&mut core, &acc.docket);
-    assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
-    let rel = data_of(&core, &acc.docket).into_iter().rfind(|(k, _)| k == "release").unwrap().1;
-    assert_eq!(rel["run"], acc.run.hex().as_str());
-}
-
 /// A pane Review or Build opened, as `review::rounds::adopt` and
 /// `build::steps::open_role` record it: tracked, then its one claim with
 /// its attached run.
@@ -944,32 +930,6 @@ fn r2_t6_a_new_sessions_claim_never_overtakes_what_waits() {
     assert!(ro::queued(core.store.conn(), &d).unwrap().is_empty());
 }
 
-/// T6: a new session while the docket's pen is away still ends the
-/// attempt (A19t, its entries waiting for the pen); the claim is
-/// refused, as M0's is. Before, the refused claim undid the end too.
-#[test]
-fn r2_t6_a_new_session_while_the_pen_is_away_still_ends_the_attempt() {
-    let dir = std::env::temp_dir().join(format!("wh-test-t6-pen-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let _keep = crate::hub::TestDir(dir.clone());
-    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
-    at::enroll(&mut core);
-    let d = core.open(&Who::Owner, "Lent", json!({ "protocol": "none" })).unwrap();
-    shown(&mut core, "block:t6b", "api");
-    reconcile(&mut core, ["block:t6b".to_string()]);
-    hook_at(&mut core, "SessionStart", "block:t6b", json!({ "session_id": "s-1", "source": "startup" }));
-    join(&mut core, "block:t6b", &d, None).unwrap();
-    let (_, a, _) = join_run(&core, "block:t6b");
-    crate::hub::fleet_tests::pen_to_studio(&mut core, &d);
-    let n = core.store.entries(&d).unwrap().len();
-    assert!(hook(&mut core, "SessionStart", "claude-code", "block:t6b", &json!({ "session_id": "s-2", "source": "clear" })).is_err(), "the claim is refused, as M0's");
-    assert_eq!(end_of(&core, a.attempt_ref()), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::NewSession)));
-    assert_eq!(core.store.entries(&d).unwrap().len(), n, "nothing on a record this Mac doesn't write");
-    let q = crate::control::record_outbox::queued(core.store.conn(), &d).unwrap();
-    assert_eq!(q.iter().map(|x| x.kind.as_str()).collect::<Vec<_>>(), ["release", "observed"]);
-}
-
 /// T7: a control row that doesn't read never keeps the hub from starting:
 /// `load` says it, skips it, and tracks every other run's pane.
 #[test]
@@ -1022,31 +982,6 @@ fn r3_v11a_a_canceled_basic_unknown_attempts_pane_is_adopted_when_it_turns_up() 
     on_host(&mut core, "mini", "block:bu1", &acc.docket);
     assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "A31a adopted its pane");
     assert_eq!(core.agents.by_block.get("block:bu1").map(|t| t.docket.as_str()), Some(acc.docket.as_str()), "on its own docket");
-}
-
-/// A canceled basic run
-/// whose create's outcome is unknown (here A20u; a forced give's cancel
-/// during the create leaves A31us, the same), its docket's pen away. Its
-/// pane turns up: adopted (A31a) whatever the pen, so it's closed, its
-/// claim queued for the pen. Before, it wasn't adopted, and nothing
-/// closed it.
-#[test]
-fn r3_v11e_a_canceled_runs_pane_is_adopted_to_close_it_with_its_pen_away() {
-    use crate::control::dispatch::{Cancel, Pane, Submitter, cancel_locked};
-    let dir = std::env::temp_dir().join(format!("wh-test-v11e-pen-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let _keep = crate::hub::TestDir(dir.clone());
-    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
-    at::enroll(&mut core);
-    let (acc, me) = basic_unknown_run(&mut core, "efefefefefefefefefefefefefefefef", "rex:mini");
-    cancel_locked(&mut core, &Submitter::Owner, acc.run, Cancel::plain(Pane::Close, None)).unwrap();
-    crate::hub::fleet_tests::pen_to_studio(&mut core, &acc.docket);
-    on_host(&mut core, "mini", "block:pe1", &acc.docket);
-    assert_eq!(attempt(&core, me).phase, AttemptPhase::Running, "A31a, to close it");
-    assert_eq!(core.agents.by_block.get("block:pe1").map(|t| t.docket.as_str()), Some(acc.docket.as_str()), "followed, so its close ends it");
-    let q = crate::control::record_outbox::queued(core.store.conn(), &acc.docket).unwrap();
-    assert!(q.iter().any(|x| x.kind == "claim"), "its claim waits for the pen: {:?}", q.iter().map(|x| &x.kind).collect::<Vec<_>>());
 }
 
 /// The share's backstop: a run on a
@@ -1345,54 +1280,6 @@ async fn r5_v13d_a_second_share_after_a_refusal_goes() {
     settle_for_share(&mut core, &d).unwrap();
     let a = attempt(&core, me);
     assert_eq!((a.phase, a.outcome), (AttemptPhase::Ended, Some(Outcome::Lost)));
-}
-
-/// A pen move during the share's wait refuses it at the next look,
-/// before the share would make anything on the workspace.
-#[tokio::test]
-async fn r5_v13d_a_pen_move_during_the_wait_refuses_the_share() {
-    let dir = std::env::temp_dir().join(format!("wh-test-v13d-pen-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let _keep = crate::hub::TestDir(dir.clone());
-    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
-    at::enroll(&mut core);
-    let d = core.open(&Who::Owner, "Shared soon", json!({ "protocol": "none" })).unwrap();
-    placed_on(&mut core, &d, "fcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfc");
-    let shared = crate::hub::Shared::new(core);
-    let mover = {
-        let (shared, d) = (shared.clone(), d.clone());
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            crate::hub::fleet_tests::pen_to_studio(&mut shared.lock(), &d);
-        })
-    };
-    let t = std::time::Instant::now();
-    let e = crate::control::dispatch::clear_for_share(&shared, &d, std::time::Duration::from_secs(10)).await.unwrap_err();
-    mover.await.unwrap();
-    assert!(e.contains("its pen went to studio meanwhile"), "{e}");
-    assert!(t.elapsed() < std::time::Duration::from_secs(5), "refused at the next look, not after the wait");
-}
-
-/// A10: a wrapper that registers while its
-/// docket's pen is away gets no Activate: admission's A10 checks the
-/// docket is writable here, as `Core::writable` says.
-#[test]
-fn r5_a_wrapper_registered_with_its_pen_away_isnt_activated() {
-    use crate::execution::wire::EventBody;
-    let dir = std::env::temp_dir().join(format!("wh-test-r5-a10-pen-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let _keep = crate::hub::TestDir(dir.clone());
-    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
-    at::enroll(&mut core);
-    let (acc, me, bind) = at::reserved_and_prepared(&mut core, "fdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfd");
-    crate::hub::fleet_tests::pen_to_studio(&mut core, &acc.docket);
-    at::send(&mut core, me, &[EventBody::Registered { binding: bind.binding, block: "block:pa1".into() }]);
-    let activates = at::commands(&core).into_iter().filter(|c| matches!(c.body, Command::Activate(_))).count();
-    assert_eq!(activates, 0, "no Activate while its pen is away");
-    crate::control::dispatch::drive(&mut core).unwrap();
-    assert_eq!(at::commands(&core).into_iter().filter(|c| matches!(c.body, Command::Activate(_))).count(), 0, "nor on the dispatcher's pass");
 }
 
 /// The cancel family's table: a canceled basic run whose

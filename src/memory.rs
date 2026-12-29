@@ -3221,7 +3221,6 @@ mod across {
         assert_eq!(a["docket"].as_str(), Some(mine.as_str()));
         assert!(row(&t, &q).expired_at.is_some(), "the accept retires studio's too");
         assert_eq!(on(&t, "S-1"), 2, "nothing written to studio's docket");
-        assert_eq!(t.core.store.conn().query_row("SELECT COUNT(*) FROM fleet_writes", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]

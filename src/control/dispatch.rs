@@ -3,13 +3,11 @@
 //! is A1 (an offer to a worker) or A30 (a basic host the hub drives). The
 //! loop (`run`) places what waits and drives what's placed: Prepare once an
 //! offer is reserved; admission issues Bind, Activate and Settle as
-//! their edges commit. A run whose docket's pen left waits, held `pen_away`,
-//! and is placed again when its pen comes back. Callers that need a
+//! their edges commit. Callers that need a
 //! pane back wait with `until_bound` on the run's watch channel, which every
 //! commit here notifies; nobody polls under the hub lock.
 //!
-//! `cancel` and `cancel_blocking` (a forced pen move, A20) end
-//! what an owner, a controller or a pen move asks to.
+//! `cancel` ends what an owner or controller asks to.
 
 use anyhow::{Result, anyhow};
 use rusqlite::{OptionalExtension, params};
@@ -36,7 +34,7 @@ use crate::execution::transition::{self as tr, Actor, AttemptKind, Edge, Event};
 use crate::execution::wire::CapacityNow;
 use crate::execution::wire::{self, Command, Lane, Place};
 use crate::execution::worker::WorkerState;
-use crate::hub::{Core, Shared, Unwritable, Who};
+use crate::hub::{Core, Shared, Who};
 use crate::scheduler::{self, Candidate, Demand, Destination, Plan, Snapshot};
 use crate::store::Tx;
 
@@ -1566,8 +1564,8 @@ fn wait_in(tx: &mut Tx<'_>, run: RunId, revision: u64, code: ReasonCode, text: &
     Ok(true)
 }
 
-/// A pen hold's words, as the wait stores them and a held run's
-/// explanation shows them.
+/// A pen hold's words, as the frozen `pen-away.json` fixture checks them.
+#[cfg(test)]
 pub fn pen_away_text(docket: &str, holder: &str) -> String {
     format!("Waiting · {docket}'s pen is on {holder}: it starts when the pen comes back")
 }
@@ -1593,14 +1591,9 @@ fn offer_in(
     {
         return Err(skip("the run has a live attempt"));
     }
-    // 2. A1's recheck: a docket whose pen left holds the run.
-    match s.writable(tx, &r.docket) {
-        Ok(()) => {}
-        Err(Unwritable::PenAway { holder, .. }) => {
-            let text = pen_away_text(&r.docket, &holder);
-            return Err(Recheck::Hold { docket: r.docket.clone(), code: ReasonCode::PenAway, text }.into());
-        }
-        Err(e) => return Err(Recheck::Hold { docket: r.docket.clone(), code: ReasonCode::DocketNotWritable, text: format!("Waiting · {e}") }.into()),
+    // 2. A1's recheck: a docket this hub can't write holds the run.
+    if let Err(e) = s.writable(tx, &r.docket) {
+        return Err(Recheck::Hold { docket: r.docket.clone(), code: ReasonCode::DocketNotWritable, text: format!("Waiting · {e}") }.into());
     }
     let c = tx.conn();
     let spec = r.spec()?;
@@ -2932,37 +2925,6 @@ fn finish_cancel(core: &mut Core, run: RunId, after: After) {
     });
 }
 
-/// A forced pen move: every attempt on `docket`
-/// that blocks it is canceled (A20), its pane closed, under the hub lock
-/// the move holds. The aliases canceled (`D-12/r2.1`), for its reply.
-/// `fleet::pen` calls it.
-pub fn cancel_blocking(core: &mut Core, docket: &str) -> Result<Vec<String>> {
-    let blocking: Vec<(RunId, String)> = {
-        let c = core.store.conn();
-        let mut out = Vec::new();
-        for r in cs::runs_on(c, docket)? {
-            for a in cs::attempts(c, r.run_id)? {
-                if tr::blocks_pen(a.phase, a.kind) && r.current_n == Some(a.n) {
-                    out.push((r.run_id, format!("{}.{}", r.alias(), a.n)));
-                }
-            }
-        }
-        out
-    };
-    let mut done = Vec::new();
-    for (run, alias) in blocking {
-        let req = Cancel::plain(Pane::Close, Some(format!("{docket}'s pen was given with force")));
-        match cancel_in(core, &Submitter::Owner, run, &req) {
-            Ok((_, _, after)) => {
-                finish_cancel(core, run, after);
-                done.push(alias);
-            }
-            Err(e) => say!("runs: {alias} wasn't canceled for {docket}'s pen move: {}", e.message),
-        }
-    }
-    Ok(done)
-}
-
 /// Before `docket` is shared: each live run on it whose
 /// pane the tracker doesn't hold is canceled (R2 in the queue; A20, or A20u
 /// for a basic one in Unknown, its pane closed), on the docket's own record
@@ -3240,12 +3202,8 @@ pub fn settle_for_share(core: &mut Core, docket: &str) -> std::result::Result<()
     Ok(())
 }
 
-/// Whether `docket` can still be shared from here: its pen here, and not
-/// shared meanwhile.
+/// Whether `docket` can still be shared from here: not shared meanwhile.
 fn share_ready(core: &Core, docket: &str) -> std::result::Result<(), String> {
-    if let Some(h) = core.pen_away(docket) {
-        return Err(format!("{docket} wasn't shared: its pen went to {h} meanwhile. Its runs' cancels stand"));
-    }
     match core.store.state(docket) {
         Ok(Some(st)) => match st.shared_as {
             Some(to) => Err(format!("{docket} was shared as {to} meanwhile")),

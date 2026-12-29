@@ -54,9 +54,9 @@ check-app:
 # end to end, the plan, the PR, two address rounds, and the merge; the Rex
 # runtime suite; Settings; several agents on one docket across hosts; shared
 # dockets; teams, a workspace hub and two members' hubs (docs/teams.md);
-# Review, when the author pushes mid-round; and two Macs' hubs side by
-# side, D- and S- (docs/fleet.md). `just e2e review` runs only
-# the suites named so, and `just e2e -j 1` one at a time.
+# Review, when the author pushes mid-round; and Fleet v2's suites (runs,
+# workers, placement, effects, providers; docs/fleet.md). `just e2e review` runs
+# only the suites named so, and `just e2e -j 1` one at a time.
 [doc("Every end-to-end suite, side by side (scripts/e2e.sh).")]
 e2e *args:
     scripts/e2e.sh {{args}}
@@ -112,14 +112,12 @@ dev:
 
 # The README's screenshots (the web app, on a Mac and a phone, and
 # Wheelhouse.app) and the social preview card, from a made-up world; then
-# the Teams ones, from a made-up workspace (docs/teams-guide.md); then the
-# two-Mac ones, from two made-up hubs paired with each other (docs/fleet.md);
-# then a made-up control plane and the Mac enrolled as its worker.
+# the Teams ones, from a made-up workspace (docs/teams-guide.md); then a
+# made-up control plane and the Mac enrolled as its worker (docs/fleet.md).
 [doc("Every screenshot, from made-up worlds.")]
 screenshots:
     scripts/screenshots.sh
     scripts/team-screenshots.sh
-    scripts/fleet-screenshots.sh
     scripts/workers-screenshots.sh
 
 # Make the screenshots' made-up world and keep it running, for `just shots`.

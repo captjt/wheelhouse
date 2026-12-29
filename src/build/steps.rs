@@ -114,20 +114,15 @@ pub async fn start_from(shared: &Shared, spec: &str, repo: Option<&str>) -> Resu
         (p.len() >= 4 && p[2] == "issues").then(|| (format!("{}/{}", p[0], p[1]), p[3].parse::<i64>().ok()))
     });
     let gh_issue = gh_issue.or_else(|| crate::review::pr::parse_key(spec).map(|(r, n)| (r, Some(n))));
-    // One of this hub's dockets (`D-12`), or another Mac's whose pen is
-    // here (`S-12`), before a Linear key of the same shape.
+    // One of this hub's dockets (`D-12`), before a Linear key of the same shape.
     let own = {
         let core = shared.lock();
-        core.fleet.owns(spec) || (crate::identity::is_fleet(spec) && core.writable(spec) && core.store.state_arc(spec).ok().flatten().is_some())
+        core.fleet.owns(spec)
     };
     if let Some(d) = own.then(|| spec.to_string()) {
         let mut core = shared.lock();
         refuse_if_not_intake_locked(&core)?;
         let st = core.store.state(&d)?.ok_or_else(|| anyhow!("no docket {d}"))?;
-        // Its pen elsewhere: what a build writes on it wouldn't be kept.
-        if let Some(h) = core.pen_away(&d) {
-            bail!("{d} is written on {h} now: build it there, or ask for its pen first (wh pen ask {d})");
-        }
         // A docket linked to a Linear issue builds as that issue: its key,
         // its branch, and "Closes ENG-142" on the PR. The issue is enough
         // context without an intent.

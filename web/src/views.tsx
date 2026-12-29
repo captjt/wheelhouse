@@ -25,7 +25,6 @@ import {
 import { ago, go, lastList, useClock, useHub } from "./live";
 import { useKeys, useMenu, usePhone, useToast, type MenuItem } from "./ui";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
-import { AwayMacs } from "./Away";
 import { StaleChip, focusHere, usePane } from "./Pane";
 import { DisplayMenu, type DisplayViewOverride } from "./Display";
 import {
@@ -73,8 +72,8 @@ export function rowMenu(d: Docket, hub: ReturnType<typeof useHub>, pane: ReturnT
   const live = effectiveLive(d);
   if (live) {
     const reason = staleReason(hub.state, live);
-    if (!live.remote && focusHere(d)) items.push({ key: "rex", label: `Open in ${paneRuntime(d)}`, icon: <IconTerminal size={14} />, hint: "O", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.openInRex(d.id) });
-    items.push({ key: "peek", label: !live.remote && focusHere(d) ? "Peek at pane" : "View pane", icon: <IconEye size={14} />, hint: !live.remote && focusHere(d) ? undefined : "O", disabled: !!reason, title: reason ?? undefined, onPick: () => pane.view(d.id, live.remote ? (live.binding ?? undefined) : undefined) });
+    if (!live.remote && focusHere()) items.push({ key: "rex", label: `Open in ${paneRuntime(d)}`, icon: <IconTerminal size={14} />, hint: "O", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.openInRex(d.id) });
+    items.push({ key: "peek", label: !live.remote && focusHere() ? "Peek at pane" : "View pane", icon: <IconEye size={14} />, hint: !live.remote && focusHere() ? undefined : "O", disabled: !!reason, title: reason ?? undefined, onPick: () => pane.view(d.id, live.remote ? (live.binding ?? undefined) : undefined) });
     if (quick(live)) {
       items.push({ key: "approve", label: <>Approve <span className="menu-sub">{live.msg}</span></>, disabled: !!reason, title: reason ?? undefined, onPick: () => hub.answer(d, true, live) });
       items.push({ key: "deny", label: "Deny", disabled: !!reason, title: reason ?? undefined, onPick: () => hub.answer(d, false, live) });
@@ -251,7 +250,6 @@ function DocketCollection({
         <DisplayMenu showLayout showGrouping showOrdering showFields viewOverride={viewOverride} />
       </header>
       <LargeTitle title={title} count={sorted.length} />
-      <AwayMacs />
       {subbar}
 
       {!hub.state ? (
@@ -954,7 +952,7 @@ function AgentPhoneRow({ a, d, by, runtimes, reason, onPane }: { a: AgentLine; d
     shortPath(a.cwd) || null,
   ].filter(Boolean);
   const asks = a.state === "blocked" && a.msg;
-  const canFocus = !a.remote && focusHere(d);
+  const canFocus = !a.remote && focusHere();
   return (
     <a className={`agent-prow state-${a.state}`} href={a.docket ? `#/d/${a.docket}` : undefined}>
       <span className="ap-live">

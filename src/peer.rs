@@ -26,19 +26,17 @@
 //!     `/api/review/retry`; `PUT`/`DELETE /api/v1/pools/{name}`), hub setup and
 //!     admin (`POST /api/hub/stop`, `POST /api/setup/*`,
 //!     `POST /api/push/{subscribe,unsubscribe}`,
-//!     `POST /api/import/rex-reviewer`, `POST /api/team/*`,
-//!     `POST /api/fleet/{init,join,add,add/fetch,leave,revoke}`, and
+//!     `POST /api/import/rex-reviewer`, `POST /api/team/*`, and
 //!     `POST /api/v1/worker/{enroll,leave,rotate}`), and owner
 //!     replies (`POST /api/messages/{n}/reply` when addressed to `me`,
-//!     `POST /api/fleet/reply`, and `POST /api/dockets/{id}/proposals/{n}`).
+//!     and `POST /api/dockets/{id}/proposals/{n}`).
 //!   - Classified (middleware attaches [`AgentCaller`] so handlers refuse
 //!     owner-only actions or attribute the caller strictly to its verified
 //!     pane, never `me` or `"person"`): `POST /api/dockets/{id}/compose`
 //!     (refuses `/decide`, `/task`, `@agent`; attributes notes and `/ask`),
 //!     `POST /api/dockets/{id}/send` (refused for agents),
 //!     `POST /api/dockets/{id}/note`, `POST /api/dockets/{id}/intent`,
-//!     `POST /api/dockets/{id}/pen` and `POST /api/dockets/{id}/work` (refused
-//!     for agents), `POST /api/dockets/{id}/artifacts`, `POST /api/share`,
+//!     `POST /api/dockets/{id}/artifacts`, `POST /api/share`,
 //!     `POST /api/share/stop`, `POST /api/memory` and `POST /api/memory/forget`
 //!     (attributed to the agent's verified pane), `POST /api/memory/{accept,keep}`
 //!     (refused for agents), `POST /api/messages`,
@@ -233,15 +231,6 @@ pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
     }
 }
 
-/// Whether a request forwards an owner reply across the fleet: `POST /api/fleet/reply`.
-pub fn replies_via_fleet(method: &Method, path: &str) -> bool {
-    if method != Method::POST {
-        return false;
-    }
-    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    matches!(parts.as_slice(), ["", "api", "fleet", "reply"])
-}
-
 fn percent_decode_segment(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -292,7 +281,6 @@ pub fn applies_a_proposal(method: &Method, path: &str) -> bool {
 /// - `POST /api/push/{subscribe,unsubscribe}`
 /// - `POST /api/import/rex-reviewer`
 /// - `POST /api/team/*` (`create`, `invite`, `join`, `share`, `new`, `role`, `remove`, `outbox/{n}`, `sync`, `dockets/{id}/{follow,people,trust}`)
-/// - `POST /api/fleet/{init,join,add,add/fetch,leave,revoke}`
 /// - `POST /api/v1/worker/{enroll,leave,rotate}`
 pub fn acts_on_admin(method: &Method, path: &str) -> bool {
     if method != Method::POST {
@@ -306,8 +294,6 @@ pub fn acts_on_admin(method: &Method, path: &str) -> bool {
             | ["", "api", "push", "subscribe" | "unsubscribe"]
             | ["", "api", "import", "rex-reviewer"]
             | ["", "api", "team", _, ..]
-            | ["", "api", "fleet", "init" | "join" | "add" | "leave" | "revoke"]
-            | ["", "api", "fleet", "add", "fetch"]
             | ["", "api", "v1", "worker", "enroll" | "leave" | "rotate"]
     )
 }
@@ -326,8 +312,6 @@ pub fn needs_caller_classification(method: &Method, path: &str) -> bool {
             | ["", "api", "dockets", _, "note"]
             | ["", "api", "dockets", _, "send"]
             | ["", "api", "dockets", _, "intent"]
-            | ["", "api", "dockets", _, "pen"]
-            | ["", "api", "dockets", _, "work"]
             | ["", "api", "dockets", _, "artifacts"]
             | ["", "api", "memory"]
             | ["", "api", "memory", "forget" | "keep" | "accept"]
@@ -350,7 +334,7 @@ pub fn guarded(method: &Method, path: &str) -> Option<Guarded> {
         Some(Guarded::OwnerGate)
     } else if acts_on_admin(method, path) {
         Some(Guarded::Admin)
-    } else if replies_via_fleet(method, path) || applies_a_proposal(method, path) {
+    } else if applies_a_proposal(method, path) {
         Some(Guarded::OwnerReply)
     } else {
         None

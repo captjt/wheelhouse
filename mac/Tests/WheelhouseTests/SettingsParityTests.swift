@@ -55,10 +55,10 @@ import Testing
     let hubEntries = [
         JSON(any: ["key": "fleet.node", "access": "edit"]),
         JSON(any: ["key": "hub.http", "access": "read_only"]),
-        JSON(any: ["key": "fleet.serve", "access": "edit"]),
+        JSON(any: ["key": "fleet.prefix", "access": "edit"]),
     ]
     let split = SettingsLive.splitHubEntries(hubEntries)
-    #expect(split.editable.compactMap { $0["key"].str } == ["fleet.node", "fleet.serve"])
+    #expect(split.editable.compactMap { $0["key"].str } == ["fleet.node", "fleet.prefix"])
     #expect(split.readOnly.compactMap { $0["key"].str } == ["hub.http"])
 
     // 2. Conditional handled keys keep Build/Review settings visible when Lua files do not exist

@@ -175,9 +175,6 @@ pub struct Recorded {
     /// id taken now can't be one of them (one taken before a teammate joined
     /// stays: what's whose goes by docket shape, never by handle).
     pub handles: BTreeSet<String>,
-    /// Whether it has peers (rows in `fleet_peers`): then its node id and
-    /// prefix are named, and match its node on the fleet log (`link::load`).
-    pub peers: bool,
 }
 
 impl Recorded {
@@ -189,7 +186,7 @@ impl Recorded {
                 *prefixes.entry(d.prefix.to_string()).or_insert(0) += 1;
             }
         }
-        Recorded { node, prefix, prefixes, handles: BTreeSet::new(), peers: false }
+        Recorded { node, prefix, prefixes, handles: BTreeSet::new() }
     }
 
     pub fn with_handles(mut self, handles: impl IntoIterator<Item = String>) -> Self {
@@ -198,34 +195,18 @@ impl Recorded {
     }
 }
 
-/// The settings a hub starts from: `fleet.node` and `fleet.prefix`. Its
-/// peers aren't settings: pairing keeps them in the store (`fleet_peers`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The settings a hub starts from: `fleet.node` and `fleet.prefix`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     pub node: Option<String>,
     pub prefix: Option<String>,
-    /// Which of its dockets this hub serves its peers (`fleet.serve`).
-    pub serve: Vec<String>,
-    /// The peers whose hubs may answer this Mac's agents' prompts and type
-    /// into their panes (`fleet.answer`): none unless named.
-    pub answer: Vec<String>,
-    /// The Mac whose hub sends this Mac's pushes to your phone
-    /// (`fleet.phone_origin`): none, each Mac pushes its own.
-    pub phone_origin: Option<String>,
-}
-
-impl Default for Settings {
-    /// As a settings.json without them: no node id, and every repo's memory
-    /// served once it's paired.
-    fn default() -> Self {
-        Settings { node: None, prefix: None, serve: vec!["memory:*".to_string()], answer: Vec::new(), phone_origin: None }
-    }
 }
 
 impl Settings {
     /// From settings.json as a whole. A value of the wrong type is an
     /// error, never read as unset: an identity half-read is worse than a
-    /// hub that doesn't start.
+    /// hub that doesn't start. Unknown legacy `fleet.*` keys are ignored so
+    /// existing configs upgrade cleanly.
     pub fn from_json(s: &serde_json::Value) -> Result<Self> {
         let f = &s["fleet"];
         if !(f.is_null() || f.is_object()) {
@@ -239,43 +220,7 @@ impl Settings {
                 other => bail!("fleet.{k} in settings.json is {other}, not text"),
             }
         };
-        // An empty list left from phase 2 names no one: it doesn't stop a hub.
-        let none = f["peers"].is_null() || f["peers"].as_array().is_some_and(Vec::is_empty);
-        ensure!(none, "fleet.peers in settings.json is gone: a Mac's peers are paired with wh fleet join and wh fleet add, and kept in its store. Take it out");
-        let serve = match &f["serve"] {
-            // Unset: every repo's memory, and nothing else (`[]`: only F-0).
-            serde_json::Value::Null => vec!["memory:*".to_string()],
-            serde_json::Value::Array(a) => {
-                let mut out = Vec::new();
-                for p in a {
-                    let p = p.as_str().ok_or_else(|| anyhow::anyhow!("fleet.serve in settings.json holds {p}, not text"))?;
-                    ensure!(crate::fleet::link::serve_pattern_ok(p), "fleet.serve: {p:?} isn't a pattern (*, memory:*, memory:owner/name, owner/name, owner/*)");
-                    out.push(p.to_string());
-                }
-                out
-            }
-            other => bail!("fleet.serve in settings.json is {other}, not a list"),
-        };
-        let answer = match &f["answer"] {
-            serde_json::Value::Null => Vec::new(),
-            serde_json::Value::Array(a) => {
-                let mut out: Vec<String> = Vec::new();
-                for n in a {
-                    let n = n.as_str().ok_or_else(|| anyhow::anyhow!("fleet.answer in settings.json holds {n}, not a node id"))?;
-                    ensure!(node_ok(n), "fleet.answer: {n:?} isn't a node id (2 to 12 lowercase letters and digits, as mbp)");
-                    if !out.iter().any(|o| o == n) {
-                        out.push(n.to_string());
-                    }
-                }
-                out
-            }
-            other => bail!("fleet.answer in settings.json is {other}, not a list"),
-        };
-        let phone_origin = text("phone_origin")?;
-        if let Some(o) = &phone_origin {
-            ensure!(node_ok(o), "fleet.phone_origin: {o:?} isn't a node id (2 to 12 lowercase letters and digits, as studio)");
-        }
-        Ok(Settings { node: text("node")?, prefix: text("prefix")?, serve, answer, phone_origin })
+        Ok(Settings { node: text("node")?, prefix: text("prefix")? })
     }
 }
 
@@ -291,15 +236,11 @@ impl Settings {
 ///   the Studio's), which must name its prefix, so it can't start as `D-`
 ///   by leaving it out. A prefix without a node id is refused.
 /// - A node id can't be a handle on this hub's Teams roster.
-/// - A hub with peers (paired) has a node id; it and the prefix
-///   are checked against its node on the fleet log when it loads
-///   (`link::load`).
 /// - Identity is for life: a store run under another node id, or with its
 ///   dockets numbered under another prefix, refuses the new one.
 pub fn resolve(s: &Settings, rec: &Recorded) -> Result<Identity> {
     let id = match (s.node.as_deref(), s.prefix.as_deref()) {
         (None, None) => {
-            ensure!(!rec.peers, "this store has peers (it was paired), but fleet.node is unset: a hub with peers is the node the fleet log has it as");
             if let Some(was) = &rec.node {
                 bail!("fleet.node is unset, but this store was written as node {was} (meta fleet_node): set fleet.node to {was} again; a node id is for life");
             }
@@ -369,7 +310,7 @@ mod tests {
     use super::*;
 
     fn set(node: Option<&str>, prefix: Option<&str>) -> Settings {
-        Settings { node: node.map(Into::into), prefix: prefix.map(Into::into), ..Settings::default() }
+        Settings { node: node.map(Into::into), prefix: prefix.map(Into::into) }
     }
 
     fn rec(node: Option<&str>, ids: &[&str]) -> Recorded {
@@ -398,9 +339,7 @@ mod tests {
             assert!(!prefix_ok(bad), "{bad:?}");
         }
         assert!(Identity::new("node", "F").is_err());
-        let e = resolve(&Settings { node: Some("studio".into()), prefix: Some("F".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None }, &Recorded::default())
-            .unwrap_err()
-            .to_string();
+        let e = resolve(&Settings { node: Some("studio".into()), prefix: Some("F".into()) }, &Recorded::default()).unwrap_err().to_string();
         assert!(e.contains("not F, the fleet log's"), "{e}");
         // No fleet prefix is a Teams prefix, and no Teams prefix a fleet one.
         for p in ('A'..='Z').filter(|c| *c != 'F').map(String::from) {
@@ -571,11 +510,6 @@ mod tests {
             resolve(&set(None, Some("S")), &rec(None, &[])).unwrap_err().to_string(),
             "fleet.prefix is S, but fleet.node is unset: a prefix goes with a node id (set both, or neither)"
         );
-        let paired = |r: Recorded| Recorded { peers: true, ..r };
-        assert!(resolve(&Settings::default(), &paired(rec(None, &[]))).unwrap_err().to_string().contains("a hub with peers is the node"));
-        // Its prefix unset is D, as a store that numbers D- has it.
-        assert!(resolve(&set(Some("mbp"), None), &paired(rec(None, &["D-1"]))).is_ok());
-        assert!(resolve(&set(Some("studio"), Some("S")), &paired(rec(None, &[]))).is_ok());
         for (n, p) in [("local", "D"), ("Studio", "S"), ("studio", "s"), ("studio", "SS"), ("s", "S"), ("mac-studio", "S")] {
             assert!(resolve(&set(Some(n), Some(p)), &rec(None, &[])).is_err(), "{n} {p}");
         }
@@ -631,25 +565,13 @@ mod tests {
         assert_eq!(read(serde_json::json!({})).unwrap(), Settings::default());
         assert_eq!(read(serde_json::json!({ "fleet": { "node": "", "prefix": " " } })).unwrap(), Settings::default());
         assert_eq!(read(serde_json::json!({ "fleet": { "node": "studio", "prefix": "S" } })).unwrap(), set(Some("studio"), Some("S")));
-        // Phase 2's seam is gone: peers are paired, never set.
-        let e = read(serde_json::json!({ "fleet": { "peers": [{ "node": "mbp" }] } })).unwrap_err().to_string();
-        assert!(e.contains("fleet.peers in settings.json is gone"), "{e}");
-        // An empty one, as phase 2 could leave it, names no one: the hub starts.
-        assert_eq!(read(serde_json::json!({ "fleet": { "node": "mbp", "prefix": "D", "peers": [] } })).unwrap(), set(Some("mbp"), Some("D")));
-        for bad in [
-            serde_json::json!({ "fleet": "studio" }),
-            serde_json::json!({ "fleet": { "node": 3 } }),
-            serde_json::json!({ "fleet": { "prefix": ["S"] } }),
-            serde_json::json!({ "fleet": { "peers": "mbp" } }),
-            serde_json::json!({ "fleet": { "answer": "mbp" } }),
-            serde_json::json!({ "fleet": { "answer": [7] } }),
-            serde_json::json!({ "fleet": { "answer": ["MBP"] } }),
-            serde_json::json!({ "fleet": { "answer": ["*"] } }),
-        ] {
+        // Legacy paired-hub keys left on disk are ignored so configs upgrade cleanly.
+        assert_eq!(
+            read(serde_json::json!({ "fleet": { "node": "mbp", "prefix": "D", "serve": ["*"], "answer": ["studio"], "phone_origin": "studio" } })).unwrap(),
+            set(Some("mbp"), Some("D"))
+        );
+        for bad in [serde_json::json!({ "fleet": "studio" }), serde_json::json!({ "fleet": { "node": 3 } }), serde_json::json!({ "fleet": { "prefix": ["S"] } })] {
             assert!(read(bad.clone()).is_err(), "{bad}");
         }
-        // No one answers this Mac's prompts unless named; each named once.
-        assert!(read(serde_json::json!({ "fleet": { "node": "studio", "prefix": "S" } })).unwrap().answer.is_empty());
-        assert_eq!(read(serde_json::json!({ "fleet": { "answer": ["mbp", "mbp"] } })).unwrap().answer, ["mbp"]);
     }
 }

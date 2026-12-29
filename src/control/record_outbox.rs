@@ -53,8 +53,7 @@ pub fn write(tx: &mut Tx<'_>, s: &mut Signer<'_>, e: RunEntry<'_>) -> Result<Wri
         say!("runs: {note}");
         return Ok(Written::Dropped(note));
     }
-    let away = matches!(writable, Err(Unwritable::PenAway { .. }));
-    if away || waits(tx.conn(), e.docket)? {
+    if waits(tx.conn(), e.docket)? {
         return Ok(Written::Queued(queue(tx.conn(), &e, &crate::time::now_ms())?));
     }
     let staged = s.sign(tx, e.docket, e.kind, &Who::Hub, e.body.clone(), e.data.clone(), e.blobs.clone())?;

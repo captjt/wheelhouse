@@ -17,8 +17,8 @@ gap.
 - On your tailnet, `wh web --publish` serves it through `tailscale serve`
   with gzip compression on eligible API JSON and static assets (including
   `.wasm` as `application/wasm`, while skipping `/api/events`,
-  `/api/dockets/{id}/terminal/stream` SSE, and signed `/fleet/v1/*`,
-  `/worker/v1/*`, and `/agent/v1/*` routes). Every request must carry your Tailscale login or a
+  `/api/dockets/{id}/terminal/stream` SSE, and signed `/worker/v1/*` and
+  `/agent/v1/*` routes). Every request must carry your Tailscale login or a
   valid `Authorization: Bearer whown1_...` owner token; anyone else on the
   tailnet gets a 403. When `hub.require_owner_token`
   (`WH_REQUIRE_OWNER_TOKEN`) is enabled, ALL tailnet `/api/*` and
@@ -95,34 +95,31 @@ routes:
   `POST /api/push/unsubscribe`), importing review config (`POST /api/import/rex-reviewer`),
   Team writes (`POST /api/team/*`: `create`, `invite`,
   `join`, `share`, `new`, `role`, `remove`, `outbox/{n}`, `sync`,
-  `dockets/{id}/{follow,people,trust}`), Fleet membership
-  (`POST /api/fleet/{init,join,add,add/fetch,leave,revoke}`), and worker
+  `dockets/{id}/{follow,people,trust}`), and worker
   enrollment (`POST /api/v1/worker/{enroll,leave,rotate}`) ("An agent can't
   change the hub's setup; you do."). Workflow actions stay open to agents:
   `POST /api/build/start`, `POST /api/build/discard`, `POST /api/review/pickup`,
   `POST /api/review/check`, `POST /api/review/dismiss`, and
   `POST /api/dockets/{id}/set`.
 - **Owner replies and decisions:** replying to a message addressed to `me`
-  (`POST /api/messages/{n}/reply`), forwarding an owner reply (`POST
-  /api/fleet/reply`), deciding in the composer (`POST /api/dockets/{id}/compose`
+  (`POST /api/messages/{n}/reply`), deciding in the composer (`POST /api/dockets/{id}/compose`
   with `/decide`), and applying a call proposal (`POST /api/dockets/{id}/proposals/{n}`)
   ("An agent can't answer for you; you do.").
-- **Agent attribution on messages, notes, intent, pen, artifacts, share, memory, send and compose:**
+- **Agent attribution on messages, notes, intent, artifacts, share, memory, send and compose:**
   on `POST /api/messages`, `POST /api/messages/{n}/reply`, `POST /api/dockets/{id}/note`,
   `POST /api/dockets/{id}/intent`, `POST /api/dockets/{id}/artifacts`,
   `POST /api/share`, `POST /api/share/stop`, `POST /api/memory`,
   `POST /api/memory/forget`, and composer notes or `/ask`, a
   caller classified as an agent is always attributed to its verified pane, never
   `me` or `source: "person"` (or refused with 403 if it has no live agent pane).
-  Owner-only typing, terminal streaming and raw key input, task prompts, pen
-  moves, and memory acceptance or conflict resolution
+  Owner-only typing, terminal streaming and raw key input, task prompts, and
+  memory acceptance or conflict resolution
   (`GET /api/dockets/{id}/terminal/stream`,
   `POST /api/dockets/{id}/terminal/input`,
   `POST /api/dockets/{id}/keys`, `POST /api/dockets/{id}/send`,
-  `POST /api/dockets/{id}/pen`, `POST /api/dockets/{id}/work`,
   `POST /api/memory/accept`, `POST /api/memory/keep`, composer `@agent`
   and `/task`) are refused with 403 for agents. `terminal/input` caps each
-  write at 4,096 bytes and refuses remote, away, or disconnected panes;
+  write at 4,096 bytes and refuses remote or disconnected panes;
   `/keys` enforces a strict allowlist rejecting control characters and more
   than 8 keys per request. On `POST /api/messages/{n}/done`,
   an agent may close only messages addressed to it or sent by it, and never asks
@@ -279,7 +276,7 @@ reviews. Running as you, an agent can:
   do. The process-tree check stops an agent's direct tools from acting as you
   on the socket, 127.0.0.1, or the tailnet listener, and stops a classified
   agent from passing as `me` by omitting `block` on the classified routes
-  (messages, notes, intent, pen, artifacts, share, memory, compose, send,
+  (messages, notes, intent, artifacts, share, memory, compose, send,
   Review post, and closing messages), but gaps remain:
   - an agent process not traced to a pane (a detached daemon, or a `launchd` job);
   - on the tailnet, the `tailscale-user-login` header is what grants owner, so

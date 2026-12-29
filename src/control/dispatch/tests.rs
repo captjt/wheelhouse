@@ -756,64 +756,6 @@ fn a_dispatched_runs_policy_carries_its_launch() {
     assert_eq!(p.rest["instance"], "host-mini");
 }
 
-// ---- placing, and the pen -------------------------------------------------------------
-
-/// The studio passes `docket`'s pen back to mbp: what mbp takes from it.
-fn pen_back(core: &Core, docket: &str, studio: &crate::record::Key) -> crate::fleet::store::Wire {
-    let head = core.store.state(docket).unwrap().unwrap();
-    let mut e = crate::record::Entry::new(docket, "pen", "2026-12-12T21:50:00.000Z", crate::record::entry::Actor::new("hub", "hub@studio"));
-    e.data = json!({ "to": "mbp", "request": { "by": "you", "on": "studio", "how": "give" } });
-    let env = crate::record::Envelope::sign(&e.to_bytes(), studio).to_string_compact();
-    let chain = crate::record::hex::encode(&crate::record::chain::next(&crate::record::chain::parse_chain(&head.head).unwrap(), &crate::record::chain::entry_id(env.as_bytes())));
-    crate::fleet::store::Wire { journal: 1, docket: docket.into(), node: "studio".into(), seq: head.entries + 1, chain, envelope: env }
-}
-
-/// A queued run whose docket's pen left while it waited
-/// is held `pen_away`, with no attempt and no offer. The pen's return (a
-/// change on that docket) wakes the dispatcher, which places it at once.
-#[tokio::test]
-async fn a_run_whose_pen_left_is_held_and_placed_when_it_returns() {
-    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-d1-pen-{}", cs::new_id().short())));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let (mut core, studio) = crate::hub::fleet_tests::mbp_with_studio(&dir);
-    crate::control::admit::tests::enroll(&mut core);
-    let d = core.open(&Who::Owner, "Moving", json!({ "protocol": "agent" })).unwrap();
-    let mut spec = crate::control::admit::tests::spec_a();
-    spec.target = Target::Docket { docket: d.clone() };
-    // Accepted while the pen was here; placed after it left.
-    let acc = accept::submit_in(&mut core, &crate::control::admit::tests::submission(spec, REQ)).unwrap();
-    crate::hub::fleet_tests::pen_to_studio(&mut core, &d);
-    let shared = Shared::new(core);
-    let loop_ = tokio::spawn(run(shared.clone()));
-    let held = || {
-        let core = shared.lock();
-        cs::run(core.store.conn(), acc.run).unwrap().unwrap()
-    };
-    for _ in 0..100 {
-        if held().queue.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let r = held();
-    let q = r.queue.clone().expect("held");
-    assert_eq!((r.status, q.code), (RunStatus::Queued, ReasonCode::PenAway));
-    assert!(q.text.contains("pen is on studio"), "{}", q.text);
-    assert!(cs::attempts(shared.lock().store.conn(), acc.run).unwrap().is_empty(), "no attempt");
-    assert!(commands(&shared.lock()).is_empty(), "no offer");
-    // The pen comes back: placed well before the loop's five-second tick.
-    let back = pen_back(&shared.lock(), &d, &studio);
-    let t = std::time::Instant::now();
-    crate::fleet::follow::take(&shared, "studio", vec![back]).await.unwrap();
-    while held().status != RunStatus::Placing {
-        assert!(t.elapsed() < Duration::from_secs(3), "not woken by the pen's return");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(held().queue.is_none());
-    assert!(commands(&shared.lock()).iter().any(|c| matches!(c.body, Command::Offer(_))), "offered now");
-    loop_.abort();
-}
-
 /// A1 as success.json counts it: the run placing at revision 2, an
 /// embedded attempt offered with its offer and workspace key, its slot
 /// charged provisionally, the Offer in the outbox; a reserved attempt then
@@ -1048,22 +990,6 @@ async fn a_cancel_closing_an_attached_runs_pane_closes_it_after_the_commit() {
     let st = cancel(&h.shared, &Submitter::Owner, run, cancel_req(None, Pane::Close)).unwrap();
     assert_eq!(st.status, RunStatus::Stopping);
     h.until("the pane is closed", || h.world.blocks(None).is_empty()).await;
-}
-
-/// A forced pen move cancels the attempts that block
-/// it (A20), and names them for its reply.
-#[test]
-fn a_forced_pen_move_cancels_what_blocks_it() {
-    let mut core = crate::control::admit::tests::core();
-    let acc = accept::submit_in(&mut core, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
-    place(&mut core, acc.run).unwrap();
-    assert_eq!(cs::blocking_pen(core.store.conn(), &acc.docket).unwrap(), [format!("{}.1", acc.alias)]);
-    let done = cancel_blocking(&mut core, &acc.docket).unwrap();
-    assert_eq!(done, [format!("{}.1", acc.alias)]);
-    let a = cs::attempt(core.store.conn(), AttemptRef { run: acc.run, n: 1 }).unwrap().unwrap();
-    assert_eq!(a.phase, AttemptPhase::Stopping);
-    assert!(commands(&core).iter().any(|c| matches!(&c.body, Command::Cancel(x) if x.close_pane)));
-    assert!(cs::blocking_pen(core.store.conn(), &acc.docket).unwrap().is_empty(), "Stopping doesn't block the pen");
 }
 
 // ---- the grep for runtime opens -------------------------------------------------------

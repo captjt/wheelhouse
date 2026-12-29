@@ -701,7 +701,6 @@ fn a_store_opens_from_every_fixture_and_converges() {
             let changes: i64 = c.query_row("SELECT COUNT(*) FROM exec_changes", [], |r| r.get(0)).unwrap();
             assert_eq!(changes, 0, "{name}, open {round}: the migration writes no change row");
             assert_eq!(shape(c), fresh, "{name}, open {round}: the same schema as a new store");
-            assert_eq!(crate::fleet::tables::unclassed(c).unwrap(), Vec::<String>::new());
         }
         if name == "m1" {
             let s = crate::store::Store::open(&path).unwrap();

@@ -196,10 +196,6 @@ impl Admit for HubAdmit {
         core.runs.wake();
         match r {
             Ok(Ok(_)) => Admission::Admitted,
-            Ok(Err(NotStarted::PenAway { docket, holder })) => {
-                say!("runs: {} wasn't admitted: {docket}'s pen is on {holder}", s.attempt);
-                Admission::Refused { reason: ReasonCode::DocketNotWritable, canceled: false }
-            }
             Ok(Err(NotStarted::Canceled)) => Admission::Refused { reason: ReasonCode::CanceledByOwner, canceled: true },
             Ok(Err(NotStarted::Refused(reason, why))) => {
                 say!("runs: {} wasn't admitted ({}): {why}", s.attempt, cs::word(&reason));

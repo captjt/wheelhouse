@@ -26,8 +26,6 @@
 //!   what its worker's events said lately, and its hooks' entries.
 //! - `bindings`: live input by binding, `/api/v1/bindings/*`:
 //!   deliveries and answers through the worker that holds the pane.
-//! - `forward`: on a Mac whose worker serves the Studio too, a start or a
-//!   run command that's the Studio's, sent there.
 //! - `placement`: why a run waits or where it went, a preview, and the
 //!   picker's targets, `/api/v1/runs/{run}/placement` and
 //!   `/api/v1/placement/*` (M3).
@@ -64,7 +62,6 @@ pub mod dispatch;
 pub mod effects;
 pub mod embedded;
 pub mod enroll;
-pub mod forward;
 pub mod health;
 pub mod hooks;
 pub mod lineages;

@@ -1,6 +1,6 @@
 //! Whether this hub is its own control plane and takes new controller work:
 //!
-//! - Intake = `control::role::intake(&Core) && controllers::on(&Core, ctl) && controllers::may_run(&shared, ctl)`.
+//! - Intake = `control::role::intake(&Core) && !publisher::boot_pending && control::role::switch(&Core, ctl)`.
 //! - `intake` is true when `execution.control` is unset (the Studio, or a fleet
 //!   of one), and false on a hub linked as another control plane's worker (the
 //!   laptop).
@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use crate::fleet::controllers;
 use crate::hub::{Core, Shared};
 use crate::settings::registry;
 
@@ -336,7 +335,7 @@ pub fn refuse_restored_settings(core: &Core, id: &str, current: Option<&Value>, 
         return Ok(());
     };
     let turns_on_in_doc = restored.pointer("/review/enabled").and_then(Value::as_bool) == Some(true) || restored.pointer("/build/paused").and_then(Value::as_bool) == Some(false);
-    let on_in_meta = controllers::on(core, Ctl::Review) || (build_configured(core) && controllers::on(core, Ctl::Build));
+    let on_in_meta = switch(core, Ctl::Review) || switch(core, Ctl::Build);
     if turns_on_in_doc || on_in_meta {
         anyhow::bail!("{msg}");
     }
@@ -358,16 +357,10 @@ pub fn refuse_history_restore(core: &Core, id: &str) -> anyhow::Result<()> {
     refuse_restored_settings(core, id, current.as_ref(), &restored)
 }
 
-/// The full intake gate: `role::intake && publisher booted && controllers::on && controllers::may_run`.
+/// The full intake gate: `role::intake && publisher booted && role::switch`.
 pub async fn may_intake(shared: &Shared, ctl: Ctl) -> bool {
-    let local_ok = {
-        let core = shared.lock();
-        intake(&core) && !super::publisher::boot_pending(core.store.conn()) && controllers::on(&core, ctl)
-    };
-    if !local_ok {
-        return false;
-    }
-    controllers::may_run(shared, ctl).await
+    let core = shared.lock();
+    intake(&core) && !super::publisher::boot_pending(core.store.conn()) && switch(&core, ctl)
 }
 
 #[cfg(test)]

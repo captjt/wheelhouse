@@ -8,10 +8,9 @@
 #   B enrolls; a run pinned to B goes Running and ends; a cancel follows
 #   the same path; A restarts mid-run, then B does: no second create, and
 #   the Welcome says continue, and B never makes a docket for A's panes.
-#   The laptop: B's start on its own docket stays B's; a
-#   new docket started on B is A's S- docket and runs on B; B's wh run ls
-#   shows it, and wh run show and cancel reach A. B is drained, then
-#   revoked, and its starts are its own again.
+#   The laptop: B's local starts stay on B; B's wh run ls shows A's runs
+#   placed on B in elsewhere; WH_CONTROL reaches A directly for starts,
+#   dockets, show, cancel, and worker views. B is drained, then revoked.
 #
 #   scripts/workers-e2e.sh           # exits non-zero on the first failure
 #   KEEP=1 scripts/workers-e2e.sh    # keep the scratch directory to look at
@@ -234,40 +233,40 @@ ok "the run kept Running through both restarts, with one pane, one attempt, no r
 
 # --- The laptop: B's own control plane beside A's ---------------------
 
-step "the laptop: B's starts go where their docket is; B shows and cancels A's runs"
+step "the laptop: B's local starts stay on B; B lists A's runs in elsewhere; WH_CONTROL reaches A"
 jq -e --arg u "$a_url" '.execution.control == $u' "$t/b/settings.json" >/dev/null || fail "B's execution.control: $(cat "$t/b/settings.json")"
 out=$(on b "$wh" start --docket "$DB" -C "$t/work" "On the laptop's own docket") || fail "B's own start: $out"
 grep -q "started in $DB:" <<<"$out" || fail "B's own start said: $out"
 on b "$wh" run ls --json | jq -e --arg d "$DB" '[.runs[] | select(.docket == $d)] | length == 1' >/dev/null || fail "B's run: $(on b "$wh" run ls --json)"
-out=$(on b "$wh" start -C "$t/work" "From the laptop") || fail "B's start for A: $out"
-SD=$(grep -oE 'S-[0-9]+' <<<"$out" | head -1)
-[ -n "$SD" ] && grep -q "(on studio)" <<<"$out" || fail "a new docket started on B isn't A's: $out"
-SRUN=$(on a "$wh" run show "$SD/r1" --json | jq -r .run)
-run_is "$SRUN" running || fail "A's $SD: $(on a "$wh" run show "$SRUN" --json | jq -c '{status, attempts}')"
+r=$(on b env WH_CONTROL="$a_url" "$wh" run start --on mbp -C "$t/work" --json "From the laptop") || fail "B's remote run start: $r"
+SRUN=$(jq -r .run.run <<<"$r")
+SD=$(jq -r .run.docket <<<"$r")
+[[ $SD == S-* ]] || fail "remote run docket isn't A's: $r"
+until_ "A's $SD runs on B" 30 run_is "$SRUN" running
 on a "$wh" run show "$SRUN" --json | jq -e '.attempts[-1].worker_label == "mbp"' >/dev/null || fail "not placed on B: $(on a "$wh" run show "$SRUN" --json | jq -c '.attempts[-1]')"
 api b "/api/state" | jq -e --arg d "$DB" '[.dockets[]? | .id] == [$d]' >/dev/null || fail "B's dockets: $(api b /api/state | jq -c '[.dockets[]? | .id]')"
-out=$(on b "$wh" new "Release notes") || fail "wh new on B: $out"
+out=$(on b env WH_CONTROL="$a_url" "$wh" new "Release notes") || fail "WH_CONTROL wh new on B: $out"
 SN=$(grep -oE 'S-[0-9]+' <<<"$out" | head -1)
-[ -n "$SN" ] && grep -q "(on studio)" <<<"$out" || fail "a new docket made on B isn't A's: $out"
+[ -n "$SN" ] || fail "WH_CONTROL wh new isn't A's: $out"
 api a "/api/dockets/$SN" >/dev/null || fail "A doesn't have $SN"
 api b "/api/state" | jq -e --arg d "$DB" '[.dockets[]? | .id] == [$d]' >/dev/null || fail "wh new made a docket on B: $(api b /api/state | jq -c '[.dockets[]? | .id]')"
 on b "$wh" run ls | grep -q "Placed on this Mac by another control plane" || fail "B's wh run ls: $(on b "$wh" run ls)"
 on b "$wh" run ls --json | jq -e --arg r "$SRUN" '[.elsewhere[]? | select(.run == $r and .state == "running")] | length == 1' >/dev/null || fail "B's runs placed here: $(on b "$wh" run ls --json)"
-on b "$wh" run show "$SD/r1" --json | jq -e --arg r "$SRUN" '.run == $r and .status == "running"' >/dev/null || fail "B's wh run show of A's run"
-on b "$wh" run cancel "$SD/r1" --json </dev/null >/dev/null || fail "B's wh run cancel of A's run"
+on b env WH_CONTROL="$a_url" "$wh" run show "$SD/r1" --json | jq -e --arg r "$SRUN" '.run == $r and .status == "running"' >/dev/null || fail "B's WH_CONTROL wh run show of A's run"
+on b env WH_CONTROL="$a_url" "$wh" run cancel "$SD/r1" --json </dev/null >/dev/null || fail "B's WH_CONTROL wh run cancel of A's run"
 until_ "A's run, canceled from B, ends" 30 run_is "$SRUN" ended
 [ "$(on a "$wh" run show "$SRUN" --json | jq -r '.attempts[-1].end.outcome')" = canceled ] || fail "its end: $(on a "$wh" run show "$SRUN" --json | jq -c '.attempts[-1].end')"
-ok "$DB's run is B's own; $SD, started on B, is A's and ran on B; B listed it, showed it and canceled it at A; wh new on B made A's $SN"
+ok "$DB's run is B's own; $SD ran on B for A; B listed it in elsewhere; WH_CONTROL showed and canceled it and made A's $SN"
 
 step "the laptop pins a run to the Studio by its name"
-r=$(on b "$wh" run start --on studio -C "$t/work" --json "Pinned to the Studio from the laptop") || fail "B's run start --on studio: $r"
+r=$(on b env WH_CONTROL="$a_url" "$wh" run start --on studio -C "$t/work" --json "Pinned to the Studio from the laptop") || fail "B's run start --on studio: $r"
 PRUN=$(jq -r .run.run <<<"$r")
 until_ "the pinned run runs" 30 run_is "$PRUN" running
 on a "$wh" run show "$PRUN" --json | jq -e '.attempts[-1].worker_label == "studio"' >/dev/null || fail "not placed on A: $(on a "$wh" run show "$PRUN" --json | jq -c '.attempts[-1]')"
-on b "$wh" workers show studio --json | jq -e '.label == "studio"' >/dev/null || fail "B's wh workers show studio: $(on b "$wh" workers show studio --json 2>&1)"
+on b env WH_CONTROL="$a_url" "$wh" workers show studio --json | jq -e '.label == "studio"' >/dev/null || fail "B's wh workers show studio: $(on b env WH_CONTROL="$a_url" "$wh" workers show studio --json 2>&1)"
 on a "$wh" run cancel "$PRUN" --json </dev/null >/dev/null || fail "the cancel"
 until_ "the pinned run ends" 30 run_is "$PRUN" ended
-ok "wh run start --on studio on B ran on A's own worker; B showed A's worker by name"
+ok "WH_CONTROL wh run start --on studio on B ran on A's own worker; B showed A's worker by name"
 
 # --- Remote permission prompt -> attention -> owner answer (M2-finish) -------------
 

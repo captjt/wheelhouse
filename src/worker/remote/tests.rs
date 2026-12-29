@@ -105,7 +105,7 @@ impl Drop for Plane {
 
 pub(crate) fn plane_core(dir: &Path) -> crate::hub::Core {
     let store = crate::store::Store::open(&dir.join("wheelhouse.db")).unwrap();
-    let s = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+    let s = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()) };
     let id = crate::identity::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
     crate::hub::Core::new_as(store, crate::record::Keyring::open(&dir.join("keys")).unwrap(), "you", id).unwrap()
 }

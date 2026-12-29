@@ -44,9 +44,7 @@ fn expand(cwd: &str) -> String {
 
 /// Agents starting on each docket: admitted, their panes not on the record
 /// yet. A start holds its [`Ticket`] from the checks that admit it until
-/// its pane is on the record, or it ended without one. While one is held, a
-/// docket's pen moves only when forced (`fleet::pen`), so the checks still
-/// hold when the claim is written.
+/// its pane is on the record, or it ended without one.
 #[derive(Clone, Default)]
 pub struct Starting(Arc<Mutex<HashMap<String, usize>>>);
 
@@ -56,6 +54,7 @@ impl Starting {
     }
 
     /// How many agents are starting on `docket` now.
+    #[cfg(test)]
     pub fn on(&self, docket: &str) -> usize {
         self.map().get(docket).copied().unwrap_or(0)
     }
@@ -88,19 +87,12 @@ impl Drop for Ticket {
 }
 
 /// Whether an agent may start on `docket`, checked before anything is done
-/// for it: this hub writes it (its own, or its pen is here; a shared one
-/// through its workspace), and it's open and not on hold.
+/// for it: this hub writes it (its own; a shared one through its workspace),
+/// and it's open and not on hold.
 fn admits(core: &crate::hub::Core, docket: &str) -> Result<()> {
     let st = core.store.state(docket)?.ok_or_else(|| anyhow::anyhow!("no docket {docket}"))?;
     if let Some(why) = core.unwritable(docket) {
-        // A copy of another Mac's (never a shared one: its workspace orders it).
-        let shared = core.team.as_ref().is_some_and(|t| t.shares(docket) || t.aliases.contains_key(docket));
-        match core.pen_away(docket).filter(|_| !shared) {
-            Some(holder) => {
-                bail!("{docket} is written on {holder} now, and this Mac holds a copy: start its agent on {holder}, or ask {holder} for the pen first (wh pen ask {docket})")
-            }
-            None => bail!("{why}"),
-        }
+        bail!("{why}");
     }
     if !st.is_open() {
         bail!("{docket} is {}: reopen it first", st.status.replace('_', " "));
@@ -590,32 +582,6 @@ pub(crate) async fn request_within(
     }
     let (bin, _) = program(&b.app).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
     let host = Host::parse(b.host.as_deref().unwrap_or("")).map_err(|e| Answer::coded("invalid_spec", format!("{e:#}")))?;
-    // On a Mac whose worker serves the Studio too, a start for a
-    // docket this hub doesn't write (a new one included) is the Studio's:
-    // sent there as a run with this request's ID, and answered as this
-    // route answers once its agent runs here, on this Mac's worker. A
-    // basic host's start and a Herdr one stay here.
-    // A request ID sent there before goes there again, or, the Studio not
-    // reached, is never started here.
-    {
-        use crate::control::forward::{self, Route};
-        let raw = crate::control::normalize::raw_of_legacy(b);
-        let there_ok = host == Host::Local;
-        match forward::route(shared, request, there_ok, &raw.target, raw.placement.as_ref()) {
-            Route::Here => {}
-            Route::There(s) => {
-                let request = request.unwrap_or_else(|| crate::execution::ids::RequestId(crate::control::store::new_id()));
-                return forward::start(shared, &s, b, request, deadline.saturating_duration_since(tokio::time::Instant::now())).await;
-            }
-            Route::Refuse(e) => {
-                let mut body = json!({ "error": e.message.trim_end_matches('.'), "code": "outcome_unknown" });
-                if let Some(r) = request {
-                    body["request_id"] = json!(r.hex());
-                }
-                return Err(Answer { status: 502, body });
-            }
-        }
-    }
     // As M0 took it: an empty docket is refused as one that isn't there.
     let docket = b.docket.as_deref();
     // Outside the run model: a shared docket; and, as the
@@ -818,13 +784,7 @@ fn precheck(core: &crate::hub::Core, docket: &str) -> std::result::Result<(), cr
         Err(e) => return Err(on(ErrorCode::Unavailable, format!("{e:#}"))),
     };
     if let Some(why) = core.unwritable(docket) {
-        return Err(match core.pen_away(docket) {
-            Some(holder) => on(
-                ErrorCode::DocketNotWritable,
-                format!("{docket} is written on {holder} now, and this Mac holds a copy: start its agent on {holder}, or ask {holder} for the pen first (wh pen ask {docket})"),
-            ),
-            None => on(ErrorCode::DocketNotWritable, why),
-        });
+        return Err(on(ErrorCode::DocketNotWritable, why));
     }
     if !st.is_open() {
         return Err(on(ErrorCode::DocketClosed, format!("{docket} is {}: reopen it first", st.status.replace('_', " "))));

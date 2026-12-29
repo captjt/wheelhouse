@@ -33,124 +33,6 @@ pub fn on() -> bool {
     crate::notify::enabled() || sink().is_some()
 }
 
-/// Where a push goes: this Mac's own subscriptions, through the phone's
-/// origin, or nowhere (the Mac whose docket it is pushes it).
-#[derive(Debug, PartialEq)]
-pub enum Route {
-    Here,
-    Through(String),
-    /// Sealed here for the phone, and passed on by the origin unread
-    /// (`fleet::relay`): this Mac's own dockets it doesn't serve the origin.
-    Sealed(String),
-    Not,
-}
-
-/// Where a push about `docket` goes (`fleet.phone_origin`). Unset: here,
-/// as before. Set: a docket of another Mac's is that Mac's to push (it
-/// sends it through the origin), so not here; one of this Mac's goes
-/// through the origin when it's served there, and here otherwise.
-pub fn route(core: &crate::hub::Core, docket: Option<&str>) -> Route {
-    let Some(origin) = core.link.phone_origin.clone() else { return Route::Here };
-    // The origin relays sealed pushes (fleet phase 8): the phone has only
-    // its app, so nothing of this Mac's goes to this Mac's own phones.
-    let relays = core.fleet.node() != Some(origin.as_str()) && crate::fleet::web::origin_relays(core, &origin);
-    let Some(d) = docket else { return if relays { Route::Sealed(origin) } else { Route::Here } };
-    if let Some(holder) = core.pen_away(d) {
-        // Written on another Mac (its own, or one whose pen it holds): it
-        // pushes it itself, through the same origin, only once it says so.
-        // Until then (unset there, or not heard), pushed here as before, so
-        // setting one Mac first loses nothing.
-        let theirs = crate::fleet::link::peer_phone_origin(core, &holder);
-        return if theirs.as_deref() == Some(origin.as_str()) { Route::Not } else { Route::Here };
-    }
-    if core.fleet.node() == Some(origin.as_str()) {
-        return Route::Here;
-    }
-    let served = crate::fleet::answer::AgentsServed::now(core).is_ok_and(|s| s.has(core, d));
-    match (served, relays) {
-        (true, _) => Route::Through(origin),
-        (false, true) => Route::Sealed(origin),
-        (false, false) => Route::Here,
-    }
-}
-
-/// Where this Mac's pushes go, for Settings: `None` when it pushes its own.
-pub fn route_words(core: &crate::hub::Core, subs: usize) -> Option<String> {
-    let origin = core.link.phone_origin.as_deref()?;
-    if core.fleet.node() == Some(origin) {
-        return Some("This Mac is the phone's origin: it pushes for every Mac in the fleet (fleet.phone_origin).".into());
-    }
-    let n = if subs == 1 { "1 phone".to_string() } else { format!("{subs} phones") };
-    if crate::fleet::web::origin_relays(core, origin) {
-        let name = crate::fleet::link::peer_name(core, origin);
-        // Kept, never removed for you: Unsubscribe them below (docs/fleet.md).
-        let unused = if subs == 0 {
-            String::new()
-        } else {
-            format!(" The {n} subscribed here {} unused: unsubscribe {} below.", if subs == 1 { "is" } else { "are" }, if subs == 1 { "it" } else { "them" })
-        };
-        return Some(format!(
-            "Every push goes through {name}'s app: as it is for dockets this Mac serves it, sealed for your phone for the rest. When {name} is asleep, nothing is pushed.{unused}"
-        ));
-    }
-    Some(format!("Pushes go through {origin}. When it's asleep, or for dockets this Mac doesn't serve it, they come from this Mac ({n} subscribed here)."))
-}
-
-/// A push sent through the phone's origin; here instead when it's asleep
-/// or refuses, never when it may have taken it (a push twice is worse
-/// than one missed). Each is counted, with what became of it.
-pub async fn through(shared: &Shared, origin: &str, docket: &str, kind: &str, title: &str, body: &str, note: &Value) {
-    let ask = json!({ "docket": docket, "kind": kind, "title": title, "body": body });
-    let r = crate::fleet::follow::call(shared, origin, "POST", "/fleet/v1/push", Some(&ask)).await;
-    let outcome = outcome(&r);
-    let relays = {
-        let core = shared.lock();
-        let _ = crate::fleet::store::count_write(core.store.conn(), docket, origin, kind, "push", outcome);
-        crate::fleet::web::origin_relays(&core, origin)
-    };
-    // The origin relays: the phone has only its app, so never from here.
-    if relays {
-        // Refused (too many just now, not ready for this Mac yet, its copy of
-        // the docket not in yet): sealed instead, held for the window as any
-        // sealed push, never dropped. Asleep or unsure: as any push then.
-        if outcome == "refused" && r.is_err() {
-            say!("push: {origin} refused it as it is: sealed instead");
-            crate::fleet::relay::send(shared, origin, Some(docket), kind, note).await;
-        } else if outcome != "sent" {
-            say!("push: not through {origin} ({outcome}): the phone has only its app, so not from this Mac");
-        }
-        return;
-    }
-    if matches!(outcome, "asleep" | "refused") {
-        match &r {
-            Err(e) => say!("push: not through {origin} ({e:#}): from this Mac"),
-            Ok(_) => say!("push: no phone on {origin} took it: from this Mac"),
-        }
-        match send_all(shared, note).await {
-            Ok(n) if n > 0 => {
-                let _ = crate::fleet::store::count_write(shared.lock().store.conn(), docket, origin, kind, "push", "here");
-            }
-            Ok(_) => {}
-            Err(e) => say!("push: {e:#}"),
-        }
-    }
-}
-
-/// What became of a push sent through the origin. Taken by no phone there,
-/// for sure (`refused`, `asleep`): this Mac pushes it from its own. One
-/// that may have reached a phone (`unknown`) is never pushed again.
-pub fn outcome(r: &Result<Value>) -> &'static str {
-    let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
-    match r {
-        Ok(v) if n(v, "sent") > 0 => "sent",
-        Ok(v) if n(v, "unsure") > 0 || !v["sent"].is_u64() => "unknown",
-        Ok(_) => "refused",
-        Err(e) if e.downcast_ref::<crate::fleet::follow::Asleep>().is_some() => "asleep",
-        Err(e) if e.downcast_ref::<crate::fleet::follow::NoAnswer>().is_some() => "unknown",
-        Err(_) => "refused",
-    }
-}
-
 /// The hub's VAPID key pair, made on first use and kept in the state dir.
 pub fn vapid() -> Result<ES256KeyPair> {
     let path = crate::paths::state_dir().join("vapid.key");
@@ -190,13 +72,13 @@ pub fn subscribe(shared: &Shared, sub: &Value, agent: Option<&str>) -> Result<()
 
 /// Whether `push::run` should schedule Web Push delivery for `ev`.
 /// `rex-inbox` pushes this Mac's own local prompts and failures while running,
-/// but cannot see another Mac's (`node`) or a Fleet v2 remote worker's (`binding`).
+/// but cannot see a Fleet v2 remote worker's (`binding`).
 pub(crate) fn accepts(ev: &Value, rex_inbox: bool) -> bool {
     let kind = ev["type"].as_str().unwrap_or_default();
     if kind != "needs" && kind != "review" && kind != "build" && kind != "turn" && !(kind == "message" && ev["to"] == "me") {
         return false;
     }
-    if kind == "needs" && ev["node"].is_null() && ev["binding"].is_null() && rex_inbox {
+    if kind == "needs" && ev["binding"].is_null() && rex_inbox {
         return false;
     }
     true
@@ -207,25 +89,11 @@ pub(crate) async fn deliver_event(shared: &Shared, ev: &Value) -> bool {
     let Some(n) = crate::notify::still_due(shared, ev) else { return false };
     let body = if n.body.is_empty() { n.subtitle.clone() } else { format!("{}\n{}", n.subtitle, n.body) };
     let note = json!({ "title": n.title, "body": body, "tag": n.group, "url": format!("/{}", n.path.trim_start_matches('/')) });
-    let to = route(&shared.lock(), n.docket.as_deref());
-    match (to, n.docket.as_deref()) {
-        (Route::Not, _) => false,
-        (Route::Through(origin), Some(d)) => {
-            through(shared, &origin, d, n.kind, &n.title, &body, &note).await;
-            true
-        }
-        (Route::Sealed(origin), d) => {
-            crate::fleet::relay::send(shared, &origin, d, n.kind, &note).await;
-            true
-        }
-        _ => {
-            if let Err(e) = send_all(shared, &note).await {
-                say!("push: {e:#}");
-                return false;
-            }
-            true
-        }
+    if let Err(e) = send_all(shared, &note).await {
+        say!("push: {e:#}");
+        return false;
     }
+    true
 }
 
 /// Push what needs you to every subscribed device (paused live when
@@ -289,22 +157,6 @@ pub async fn send_counted(shared: &Shared, note: &Value) -> Result<Sent> {
         })
         .collect();
     deliver(shared, sends).await
-}
-
-/// Pushes another Mac sealed for this hub's phones (`fleet::relay`),
-/// signed and sent on unread: `(endpoint, phone id, sealed bytes)`. A test
-/// sink gets the sealed bytes only, never anything readable.
-pub async fn send_sealed(shared: &Shared, sends: Vec<(String, String, Vec<u8>)>) -> Result<Sent> {
-    if sends.is_empty() {
-        return Ok(Sent::default());
-    }
-    if let Some(path) = sink() {
-        let sealed: Vec<Value> = sends.iter().map(|(_, id, b)| json!({ "phone": id, "body": B64.encode(b) })).collect();
-        let line = json!({ "sealed": sealed, "subs": sends.len(), "at": crate::time::now_ms() });
-        write_sink(&path, &line)?;
-        return Ok(Sent { sent: sends.len(), unsure: 0 });
-    }
-    deliver(shared, sends.into_iter().map(|(e, _, b)| (e, Ok(b))).collect()).await
 }
 
 fn write_sink(path: &std::path::Path, line: &Value) -> Result<()> {

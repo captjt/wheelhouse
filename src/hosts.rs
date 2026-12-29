@@ -79,19 +79,11 @@ pub(crate) fn check_path(path: &str) -> Result<&str> {
 /// adds none; when it doesn't answer it says so in `note` on its own row.
 pub async fn list(shared: &crate::hub::Shared) -> Value {
     let mut out = vec![json!({ "id": "local", "kind": "local", "name": "This Mac", "title": "This Mac", "state": "connected", "ready": true })];
-    // Another fleet Mac's servers, with its own hub: not this hub's to start
-    // agents on.
-    let (rex_links, their_rex) = {
-        let core = shared.lock();
-        (core.mirror.host_links.clone(), core.link.foreign("rex"))
-    };
+    let rex_links = shared.lock().mirror.host_links.clone();
     let rex = crate::runtime::rex::Rex::default().hosts().await;
     match rex {
         Ok(hs) => {
             for h in hs {
-                if crate::runtime::rex::entry_hosts(&h).iter().any(|e| their_rex.contains(e)) {
-                    continue;
-                }
                 let Some(label) = crate::runtime::rex::host_label(&h).filter(|n| valid_name(n)) else { continue };
                 // Ready once its follower has it: then its panes are followed too.
                 let link = rex_links.get(label);

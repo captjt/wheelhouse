@@ -1,8 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getText, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, type ApiError, type Docket, type HubState, type Live } from "./api";
 import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, merge, share, stateDeps, type Change, type Cursored, type Deps, type Paged } from "./follow";
-import { setFleet, type FleetMessage } from "./fleet";
-import { mergeStates, onPeers, peers, phoneApp, readable, routed, setPeers, setRoutes, type AwayMac, type PeerRead } from "./hubs";
+import { setFleet } from "./fleet";
 import { QUIET, QUIET_PAGE, quietFor, retryAfter, Stalled, unanswered } from "./patience";
 import { useToast } from "./ui";
 import { answerBody, answerPath, answeredFrom, type PromptAsk } from "./bindings";
@@ -85,7 +84,6 @@ export function LiveProvider({ children }: { children: ReactNode }) {
       if (dark) {
         dark = false;
         connect();
-        for (const o of others.values()) o.open();
       }
       tick();
       fire();
@@ -96,12 +94,6 @@ export function LiveProvider({ children }: { children: ReactNode }) {
       es?.close();
       es = null;
       window.clearTimeout(retry);
-      for (const o of others.values()) {
-        o.es?.close();
-        o.es = null;
-        o.up = false;
-        window.clearTimeout(o.retry);
-      }
     };
     const connect = () => {
       es = new EventSource("/api/events");
@@ -119,55 +111,9 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         retry = window.setTimeout(connect, 2000);
       };
     };
-    // Each other Mac's hub the app reads (fleet phase 8): its events too,
-    // on the one stream. One that drops is tried again, slower.
-    const others = new Map<string, { es: EventSource | null; retry?: number; up?: boolean; open: () => void }>();
     // A tab opened out of sight waits to be seen.
     if (document.hidden) dark = true;
     else connect();
-    const follow = () => {
-      const want = new Map(peers().map((p) => [`${p.node}=${p.base}`, p.base]));
-      for (const [k, o] of others)
-        if (!want.has(k)) {
-          o.es?.close();
-          window.clearTimeout(o.retry);
-          others.delete(k);
-        }
-      for (const [k, base] of want) {
-        if (others.has(k)) continue;
-        const o: { es: EventSource | null; retry?: number; up?: boolean; open: () => void } = { es: null, open: () => open() };
-        others.set(k, o);
-        const open = () => {
-          if (others.get(k) !== o || dark) return;
-          const es = new EventSource(`${base}/api/events`);
-          o.es = es;
-          es.onmessage = (m: MessageEvent<string>) => {
-            addEvent(pending, m.data, performance.now(), true);
-            schedule();
-          };
-          // Everything read again only as it comes or goes, never on each failed retry.
-          es.onopen = () => {
-            if (o.up) return;
-            o.up = true;
-            merge(pending, { ...emptyChange(performance.now()), all: true });
-            schedule();
-          };
-          es.onerror = () => {
-            es.close();
-            if (o.up) {
-              // Gone away: read again, so the app shows it away and its copies stand in.
-              o.up = false;
-              merge(pending, { ...emptyChange(performance.now()), all: true });
-              schedule();
-            }
-            o.retry = window.setTimeout(open, 10_000);
-          };
-        };
-        open();
-      }
-    };
-    follow();
-    const unfollow = onPeers(follow);
     // A pull to refresh: everything fetches again, now, even what follows no events.
     const refresh = () => {
       emit({ ...emptyChange(performance.now()), refresh: true });
@@ -180,11 +126,6 @@ export function LiveProvider({ children }: { children: ReactNode }) {
       document.removeEventListener("visibilitychange", seen);
       window.removeEventListener("wh:refresh", refresh);
       es?.close();
-      unfollow();
-      for (const o of others.values()) {
-        o.es?.close();
-        window.clearTimeout(o.retry);
-      }
       window.clearTimeout(timer);
       window.clearTimeout(retry);
       window.clearTimeout(linger);
@@ -234,13 +175,10 @@ export function useChanges(on: (c: Change) => void) {
  * `quiet`: how long this one may say nothing, when it isn't the usual.
  */
 export function useData<T>(
-  asked: string | null,
+  path: string | null,
   on: Deps = "any",
   opts: { every?: number; gap?: number; paged?: boolean; delta?: boolean; quiet?: number } = {},
 ): { data: T | null; error: string | null; reload: () => void } {
-  // At the hub it's read from (hubs.ts): a docket's page moves to this
-  // hub's copy when its own Mac is away, and back, read whole each time.
-  const path = asked && routed(asked);
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
@@ -411,8 +349,6 @@ type Hub = {
   /** `live`: which agent's prompt; the docket's lead's when left out. */
   answer: (d: Docket, approve: boolean, live?: Live | null) => Promise<void>;
   replyTo: (id: number, body: string, choice?: string) => Promise<void>;
-  /** Answer another Mac's agent's message to you: sent to that Mac's hub now, never queued. */
-  replyThere: (m: FleetMessage, body: string, choice?: string) => Promise<void>;
   fileMessage: (id: number) => Promise<void>;
   create: (title: string, note?: string) => Promise<string>;
   /** Hold it (Build and Review take no steps) with why, or resume it. */
@@ -422,57 +358,24 @@ type Hub = {
   runChecks: (id: string) => Promise<void>;
   /** Close it with nothing witnessed behind it, on your word, with why. */
   closeOnWord: (id: string, reason: string) => Promise<void>;
-  /** The other Macs the app can't show whole now, and why (fleet phase 8). */
-  away: AwayMac[];
   /** A dialog the app shows: done refused for want of evidence, or asking why to hold. */
   dialog: HubDialog;
   setDialog: (d: HubDialog) => void;
 };
 
 /** What the app asks you in a dialog, from anywhere a docket's actions are. */
-export type HubDialog = { kind: "refused"; id: string; message: string } | { kind: "hold"; id: string } | { kind: "agent"; id: string; prompt?: string } | { kind: "pen"; id: string; to: string; agents: string[] } | null;
+export type HubDialog = { kind: "refused"; id: string; message: string } | { kind: "hold"; id: string } | { kind: "agent"; id: string; prompt?: string } | null;
 
 const HubCtx = createContext<Hub | null>(null);
-
-/** Another Mac's hub's state, read at its address while the app shows (fleet phase 8). */
-function PeerState({ node, base, onRead }: { node: string; base: string; onRead: (r: PeerRead) => void }) {
-  const { data, error } = useData<HubState>(`${base}/api/state`, "any", { delta: true, every: 10_000, quiet: 2 * QUIET_PAGE });
-  // Said once it's been tried: until then it's neither shown nor named away.
-  useEffect(() => {
-    if (data || error) onRead({ node, base, state: data, live: !!data && !error });
-  }, [node, base, data, error, onRead]);
-  return null;
-}
 
 export function HubProvider({ children }: { children: ReactNode }) {
   // Every event, and the runs' revisions that change it (follow.ts's stateDeps).
   const held = useRef<HubState | null>(null);
   const follows = useMemo(() => stateDeps(() => held.current), []);
-  const { data: own, error, reload } = useData<HubState>("/api/state", follows, { delta: true, quiet: QUIET_PAGE });
-  held.current = own;
+  const { data, error, reload } = useData<HubState>("/api/state", follows, { delta: true, quiet: QUIET_PAGE });
+  held.current = data;
   // Before anything renders a docket id from this state: which are this hub's own.
-  setFleet(own?.fleet);
-  // The other Macs read directly, each at its own address.
-  const wantKey = readable(own)
-    .map((p) => `${p.node}=${p.base}`)
-    .join(" ");
-  const want = useMemo(() => (wantKey ? wantKey.split(" ").map((k) => ({ node: k.slice(0, k.indexOf("=")), base: k.slice(k.indexOf("=") + 1) })) : []), [wantKey]);
-  useEffect(() => setPeers(want), [want]);
-  const [reads, setReads] = useState<Record<string, PeerRead>>({});
-  const onRead = useCallback((r: PeerRead) => setReads((was) => (was[r.node]?.state === r.state && was[r.node]?.live === r.live && was[r.node]?.base === r.base ? was : { ...was, [r.node]: r })), []);
-  const merged = useMemo(() => {
-    if (!own) return null;
-    const got = want.map((w) => reads[w.node]).filter((r): r is PeerRead => !!r && r.base === want.find((x) => x.node === r.node)?.base);
-    // One not tried yet isn't named away: its first read is on its way.
-    const m = mergeStates(own, got);
-    const tried = new Set(got.map((r) => r.node));
-    // Only the phone's app names a Mac away: anywhere else, this hub's own app shows its own, as before.
-    if (!phoneApp(own)) return { ...m, away: [] };
-    return { ...m, away: m.away.filter((a) => tried.has(a.node) || !want.some((w) => w.node === a.node)) };
-  }, [own, reads, want]);
-  // Before anything renders: where each docket and message is asked about.
-  if (merged) setRoutes(merged.dockets, merged.msgs);
-  const data = merged?.state ?? own;
+  setFleet(data?.fleet);
   const toast = useToast();
   const [dialog, setDialog] = useState<HubDialog>(null);
   const byId = useMemo(() => new Map((data?.dockets ?? []).map((d) => [d.id, d])), [data]);
@@ -486,7 +389,6 @@ export function HubProvider({ children }: { children: ReactNode }) {
     error,
     reload,
     byId,
-    away: merged?.away ?? [],
     setStatus: (id, status, undo) =>
       post(`/api/dockets/${id}/set`, { status }).then(
         () => {
@@ -621,14 +523,6 @@ export function HubProvider({ children }: { children: ReactNode }) {
         },
         fail,
       ),
-    replyThere: (m, body, choice) =>
-      post<{ choice?: string }>("/api/fleet/reply", { docket: m.docket, entry: m.entry, body, choice, nonce: pressNonce() }).then(
-        () => {
-          toast(`${choice ? `Chose ${choice}` : "Replied"} · ${m.node} took it`);
-          reload();
-        },
-        fail,
-      ),
     fileMessage: (id) => post(`/api/messages/${id}/done`).then(reload, fail),
     create: async (title, note) => {
       const r = await post<{ docket: string; control?: string }>("/api/dockets", { title }).catch(fail);
@@ -639,14 +533,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       return r.docket;
     },
   };
-  return (
-    <HubCtx.Provider value={hub}>
-      {want.map((w) => (
-        <PeerState key={`${w.node}=${w.base}`} node={w.node} base={w.base} onRead={onRead} />
-      ))}
-      {children}
-    </HubCtx.Provider>
-  );
+  return <HubCtx.Provider value={hub}>{children}</HubCtx.Provider>;
 }
 
 export const useHub = () => {

@@ -162,7 +162,6 @@ struct DocketWindow: View {
             .sheet(item: Binding(get: { nav.record.map(IdBox.init) }, set: { nav.record = $0?.id })) { b in RecordSheet(id: b.id) }
             .sheet(item: Binding(get: { nav.linking.map(IdBox.init) }, set: { nav.linking = $0?.id })) { b in LinkIssueSheet(docket: b.id) }
             .sheet(item: Binding(get: { nav.holding.map(IdBox.init) }, set: { nav.holding = $0?.id })) { b in HoldSheet(id: b.id) }
-            .modifier(PenAskAlert(nav: nav))
             .sheet(item: Binding(get: { nav.starting.map(IdBox.init) }, set: { nav.starting = $0?.id; if $0 == nil { nav.startingPrompt = nil } })) { b in StartAgentSheet(id: b.id, prompt: nav.startingPrompt) }
             .sheet(item: $nav.closing) { c in CloseOnWordSheet(closing: c) }
             .sheet(item: $nav.inspectingRun) { target in RunDetailSheet(target: target) }
@@ -256,7 +255,7 @@ struct DocketView: View {
         }
         .onAppear { nav.current = id }
         .onDisappear { loader.stop() }
-        .focusedSceneValue(\.docket, embedded ? nil : DocketFocus(id: id, nav: nav, handTo: page?.docket.handTo))
+        .focusedSceneValue(\.docket, embedded ? nil : DocketFocus(id: id, nav: nav))
         .onReceive(NotificationCenter.default.publisher(for: .snapshotTab)) { tab = $0.object as? String }
         .onReceive(NotificationCenter.default.publisher(for: .snapshotScroll)) { n in
             if let to = n.object as? String, ["calls", "verify", "activity", "intent", "decisions", "artifacts"].contains(to) {
@@ -298,8 +297,8 @@ struct DocketView: View {
             }
             if let l = d.live {
                 let reason = store.state?.staleReason(for: l)
-                // Another Mac's docket or remote hub: its panes aren't on this Mac; Peek shows their screen here.
-                if d.penAway == nil, store.hub.isLocalHub {
+                // Remote hub: its panes aren't on this Mac; Peek shows their screen here.
+                if store.hub.isLocalHub {
                     Button("Open in \(d.runtime)", systemImage: "terminal") { store.openInRex(d.id) }
                         .controlSize(.small)
                         .disabled(reason != nil)
@@ -347,7 +346,7 @@ struct DocketView: View {
                 if l.stale {
                     StaleChip(live: l, reason: reason)
                 }
-                if d.penAway == nil, store.hub.isLocalHub {
+                if store.hub.isLocalHub {
                     Button { store.openInRex(d.id) } label: { Label("Open in \(d.runtime)", systemImage: "terminal") }
                         .disabled(reason != nil)
                         .help(reason ?? "Bring the agent's pane to the front in \(d.runtime) (O)")
@@ -520,7 +519,6 @@ struct DocketBody: View {
             VStack(alignment: .leading, spacing: 8) {
                 TitleView(d: d)
                 Chips(d: d)
-                PenBar(d: d)
             }
             HoldBanner(d: d)
             // Live state & active asks above the fold: prompts, messages, review/build banners, subagents.
@@ -550,8 +548,6 @@ struct DocketBody: View {
                         Spacer(minLength: 8)
                         if l.answerable {
                             AnswerButtons(d: d, block: block, live: l)
-                        } else if let on = l.answerOn, !l.away {
-                            Text("Answer it on \(macName(on))").font(.system(size: 12)).foregroundStyle(K.muted)
                         } else if store.hub.isLocalHub {
                             Button("Answer in \(runtime)") { store.openInRex(d.id, block: block) }
                                 .disabled(reason != nil)
@@ -676,8 +672,6 @@ struct DocketBody: View {
                         }
                     }
                     .id("intent")
-                } else if d.penAway != nil {
-                    CompactEmptyRow(message: "No intent yet").id("intent")
                 } else {
                     CompactEmptyRow(message: "No intent yet", actionLabel: "Add intent") {
                         draftIntent = ""
@@ -922,27 +916,6 @@ struct VerifiedChip: View {
     }
 }
 
-/// On a docket written on the other Mac (its pen is there): which Mac,
-/// and asking for the pen. A person's: the hub refuses an agent's ask.
-/// Nothing when this Mac writes it.
-struct PenBar: View {
-    let d: Docket
-    @Environment(Store.self) private var store
-    var body: some View {
-        if let away = d.penAway {
-            HStack(spacing: 6) {
-                Text("on \(macName(away))'s pen")
-                Text("·")
-                Button("Ask for it") { store.askPen(d.id, from: away) }
-                    .buttonStyle(.link)
-                    .help("Ask \(macName(away)) for \(d.id)'s pen: this Mac writes it from then")
-            }
-            .font(.system(size: 12.5))
-            .foregroundStyle(K.muted)
-        }
-    }
-}
-
 /// The title: click it (or R) to rename.
 struct TitleView: View {
     let d: Docket
@@ -961,13 +934,6 @@ struct TitleView: View {
                 .onExitCommand { editing = false }
                 .onChange(of: focused) { _, f in if !f { save() } }
                 .onAppear { focused = true }
-        } else if let away = d.penAway {
-            Text(d.title)
-                .font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(K.text)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-                .help("On \(macName(away))'s pen: ask for it to rename")
         } else {
             Text(d.title)
                 .font(.system(size: 24, weight: .semibold))
@@ -981,7 +947,6 @@ struct TitleView: View {
     }
 
     private func start() {
-        guard d.penAway == nil else { return }
         value = d.title
         editing = true
     }
@@ -1010,7 +975,6 @@ struct Chips: View {
             .menuStyle(.button)
             .buttonStyle(ChipButton())
             .fixedSize()
-            .disabled(d.penAway != nil)
             if let l = d.live {
                 HStack(spacing: 5) { LiveIcon(state: l.state, size: 12); Text(l.state.word) }.modifier(ChipLook(tint: K.live(l.state)))
             } else if let r = RemoteAgent.mostUrgent(in: store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents)) {
@@ -1154,7 +1118,6 @@ struct Properties: View {
                         ForEach(Status.allCases) { s in Button(s.label) { if s != d.status { store.setStatus(d.id, s, undo: d.status) } } }
                     } label: { HStack(spacing: 6) { StatusIcon(status: d.status); Text(d.status.label) } }
                         .menuStyle(.borderlessButton).fixedSize()
-                        .disabled(d.penAway != nil)
                 }
                 if let r = d.review {
                     prop("Review") {
@@ -1270,8 +1233,8 @@ struct Properties: View {
                         } else {
                             Button {
                                 if let l = a.live, !l.stale {
-                                    // Another Mac's docket or remote hub: its screen, here; its pane is that Mac's.
-                                    if d.penAway == nil, store.hub.isLocalHub { store.openInRex(d.id, block: d.blockFor(a)) } else { nav.peek(d.id, block: d.blockFor(a)) }
+                                    // Remote hub: its screen, here; its pane is on that Mac.
+                                    if store.hub.isLocalHub { store.openInRex(d.id, block: d.blockFor(a)) } else { nav.peek(d.id, block: d.blockFor(a)) }
                                 }
                             } label: {
                                 HStack(spacing: 6) {
@@ -1303,14 +1266,6 @@ struct Properties: View {
                     }
                     if let s = a.session ?? d.session {
                         prop("Session") { Button(String(s.prefix(8))) { copy(s) }.buttonStyle(.plain).font(.system(size: 12, design: .monospaced)).help("Copy the agent's session id") }
-                    }
-                }
-                if let away = d.penAway {
-                    prop("Pen") { Text("\(macName(away))'s").foregroundStyle(K.muted).help("\(macName(away)) writes \(d.id) now: ask for its pen to change it here") }
-                } else if let to = d.handTo {
-                    prop("Pen") {
-                        Button("Hand to \(macName(to))") { nav.handPen(d.id, to: to, store: store) }.buttonStyle(.link)
-                            .help("Hand \(d.id)'s pen to \(macName(to)): it writes \(d.id) from then, with its work")
                     }
                 }
                 prop("Protocol") { Text(task != nil ? "Build" : d.proto == "agent" ? "Agent" : d.proto == "review" ? "Review" : d.isCall ? "Call" : "By hand") }
@@ -1581,7 +1536,7 @@ struct AgentLine: View {
             Spacer(minLength: 8)
             if l != nil, a.on {
                 HStack(spacing: 6) {
-                    if d.penAway == nil, store.hub.isLocalHub {
+                    if store.hub.isLocalHub {
                         Button("Open in \(a.runtime)", systemImage: "terminal") { store.openInRex(d.id, block: block) }
                             .labelStyle(.iconOnly)
                             .disabled(reason != nil)
@@ -1662,9 +1617,7 @@ struct Composer: View {
         let activeBlock: RemoteDeliveryBlock? = remote?.deliveryBlock ?? (t11Block?.binding == remote?.binding ? t11Block : nil)
         let remoteCanSteer = target == .agent && kind == .note && remote?.canSteer(fallbackApp: leadAgent?.app ?? d.agent?.app) == true && activeBlock == nil
         let staleWhy = remote.map { $0.refuses(agentName) } ?? store.state?.staleReason(for: targetLive)
-        // Another Mac's agent, busy: its hub takes a message from here only between turns, never queued.
-        let busyOn = target == .agent && kind == .note && Fleet.compose(targetLive?.state, penAway: d.penAway) == .wait ? d.penAway : nil
-        let sendBlocked = target == .agent && kind == .note && ((targetLive == nil && remote == nil) || targetLive?.state == .error || staleWhy != nil || busyOn != nil || activeBlock != nil)
+        let sendBlocked = target == .agent && kind == .note && ((targetLive == nil && remote == nil) || targetLive?.state == .error || staleWhy != nil || activeBlock != nil)
         let canSteerInstead = sendBlocked && remoteCanSteer
         let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let trayWarn = tray.contains { $0.failure != nil } ? "Remove the image that couldn't be added" : !Images.ready(tray) ? "Adding the images…" : nil
@@ -1682,7 +1635,6 @@ struct Composer: View {
             if let trayWarn { return trayWarn }
             if let warn { return warn.text }
             if canSteerInstead { return "Send now: \(agentName) on \(remote?.worker ?? "worker") reads it at its next step" }
-            if let busyOn { return Fleet.waitsWords(agentName, on: busyOn) }
             if sendBlocked, let staleWhy { return staleWhy }
             if blank && !tray.isEmpty {
                 return target == .agent
@@ -1742,7 +1694,7 @@ struct Composer: View {
                     .padding(.vertical, 2)
                 }
             }
-            Editor(text: $text, placeholder: placeholder, minHeight: 40, maxHeight: 240, focus: focusSeq > 0, onSubmit: { if busyOn == nil { send(target: target, steer: canSteerInstead) } }, onImages: { images, _ in add(images) })
+            Editor(text: $text, placeholder: placeholder, minHeight: 40, maxHeight: 240, focus: focusSeq > 0, onSubmit: { send(target: target, steer: canSteerInstead) }, onImages: { images, _ in add(images) })
                 .id("composer-\(d.id)-\(focusSeq)")
             if let staleWhy, warn == nil, !sendBlocked {
                 Text(staleWhy)
@@ -1765,7 +1717,7 @@ struct Composer: View {
                     .tint(K.accent)
                     .controlSize(.small)
                     .disabled((blank && tray.isEmpty) || busy || warn?.blocked == true || trayWarn != nil || (sendBlocked && !canSteerInstead))
-                    .help(warn?.blocked == true ? warn!.text : (sendBlocked && !canSteerInstead ? (busyOn.map { Fleet.waitsWords(agentName, on: $0) } ?? staleWhy ?? "\(agentName) isn't running") : ""))
+                    .help(warn?.blocked == true ? warn!.text : (sendBlocked && !canSteerInstead ? (staleWhy ?? "\(agentName) isn't running") : ""))
             }
         }
         .padding(12)
@@ -2015,29 +1967,5 @@ struct TrayTile: View {
             let d = t.data
             thumb = await Task.detached(priority: .userInitiated) { Images.thumbnail(d, max: 300).flatMap { Images.pngData($0) } }.value.flatMap(NSImage.init(data:))
         }
-    }
-}
-
-/// Agents at work on a docket here when you hand its pen: hand it anyway?
-struct PenAskAlert: ViewModifier {
-    @Bindable var nav: Nav
-    @Environment(Store.self) private var store
-
-    func body(content: Content) -> some View {
-        content.alert(title, isPresented: shown, presenting: nav.penAsk) { p in
-            Button("Cancel", role: .cancel) {}
-            Button("Hand to \(macName(p.to)) anyway", role: .destructive) { Task { _ = await store.handPen(p.docket, to: p.to, force: true) } }
-        } message: { p in
-            Text(Self.words(p))
-        }
-    }
-
-    private var title: String { nav.penAsk.map { "Hand \($0.docket) to \(macName($0.to))?" } ?? "" }
-    private var shown: Binding<Bool> { Binding(get: { nav.penAsk != nil }, set: { if !$0 { nav.penAsk = nil } }) }
-
-    static func words(_ p: PenAsk) -> String {
-        let one = p.agents.count == 1
-        let who = p.agents.joined(separator: ", ")
-        return "\(who) \(one ? "is" : "are") at work on \(p.docket) here. Once the pen leaves, nothing \(one ? "it writes" : "they write") on \(p.docket) is kept: \(one ? "it's" : "they're") told first, and what follows is counted as skipped. Stop \(one ? "it" : "them") first to keep \(one ? "its" : "their") work on the record."
     }
 }

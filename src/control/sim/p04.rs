@@ -329,7 +329,7 @@ fn preseed_store(state_dir: &Path, asks_per_kind: usize) -> Result<SeededStore> 
     let keys_dir = state_dir.join("keys");
     let store = Store::open(&db_path)?;
     let keys = Keyring::open(&keys_dir)?;
-    let s = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+    let s = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()) };
     let id = crate::identity::resolve(&s, &store.fleet_recorded()?)?;
     let mut core = Core::new_as(store, keys, "p04-owner", id)?;
     let control = cs::control_id(core.store.conn())?;
@@ -745,7 +745,7 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
         std::fs::write(&hub_log, "in-process P04 smoke server\n")?;
         let store = Store::open(&state_dir.join("wheelhouse.db"))?;
         let keys = Keyring::open(&state_dir.join("keys"))?;
-        let s = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+        let s = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()) };
         let id = crate::identity::resolve(&s, &store.fleet_recorded()?)?;
         let core = Core::new_as(store, keys, "p04-owner", id)?;
         let shared = Shared::new(core);

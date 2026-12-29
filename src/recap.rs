@@ -544,22 +544,20 @@ pub fn merge(kept: Vec<crate::usage::Row>, live: Vec<crate::usage::Row>) -> Vec<
 /// its Markdown.
 #[cfg(test)]
 pub fn finish(out: Value, names: &Names, rows: &[crate::usage::Row], prices: &crate::pricing::Prices, label: &str) -> Value {
-    shown(with_usage(out, names, rows, prices, None), label)
+    shown(with_usage(out, names, rows, prices), label)
 }
 
-/// A part with its usage, from the rows `merge` gave, at `prices`. With
-/// `named`, a docket it doesn't pass is one of the other work's, unnamed.
-pub fn with_usage(mut out: Value, names: &Names, rows: &[crate::usage::Row], prices: &crate::pricing::Prices, named: Option<&dyn Fn(&str) -> bool>) -> Value {
+/// A part with its usage, from the rows `merge` gave, at `prices`.
+pub fn with_usage(mut out: Value, names: &Names, rows: &[crate::usage::Row], prices: &crate::pricing::Prices) -> Value {
     if let (Some(s), Some(u)) = (out["since"].as_str(), out["until"].as_str())
         && let Ok(w) = window(s, u)
     {
-        out["usage"] = usage(&w, names, rows, prices, named);
+        out["usage"] = usage(&w, names, rows, prices);
     }
     out
 }
 
-/// The recap as shown: what only crosses between Macs left out, and its
-/// Markdown.
+/// The recap as shown, with its Markdown.
 pub fn shown(mut out: Value, label: &str) -> Value {
     if let Some(r) = out["reviews"].as_object_mut() {
         r.remove("waits");
@@ -569,12 +567,10 @@ pub fn shown(mut out: Value, label: &str) -> Value {
     out
 }
 
-/// This Mac's part of the recap: its own work and the tokens of the
-/// transcripts on its disk (see `counts_here`, `own_strand`). Reads files:
-/// call it off the async workers; the hub's lock is taken a docket at a
-/// time. With `named`, for a peer: what names a docket it doesn't pass is
-/// left out (`fleet::recap::redact`), counted instead.
-pub fn part(shared: &crate::hub::Shared, since: &str, until: &str, named: Option<&dyn Fn(&str) -> bool>) -> Result<Value> {
+/// This hub's recap: its work and the tokens of the transcripts on its disk.
+/// Reads files: call it off the async workers; the hub's lock is taken a
+/// docket at a time.
+pub fn part(shared: &crate::hub::Shared, since: &str, until: &str) -> Result<Value> {
     let (out, work, names) = gather_shared(shared, since, until)?;
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let (from, read_from, to, local_worker) = {
@@ -596,11 +592,7 @@ pub fn part(shared: &crate::hub::Shared, since: &str, until: &str, named: Option
     };
     // Prices from settings.json: one that's broken or missing leaves the
     // built-in ones, never no recap.
-    let out = with_usage(out, &names, &rows, &crate::pricing::Prices::load(), named);
-    Ok(match named {
-        Some(f) => crate::fleet::recap::redact(out, f),
-        None => out,
-    })
+    Ok(with_usage(out, &names, &rows, &crate::pricing::Prices::load()))
 }
 
 /// A docket's hold on a file (an index into the plan's files): its calls
@@ -648,7 +640,7 @@ fn attribute<'a>(ids: &[String], spans: &[&Span], calls: impl Fn(usize) -> Optio
 /// beside it, at the model's price when the minute was (`pricing`), and
 /// the tokens of models with no price, so a cost never quietly leaves
 /// them out.
-fn usage(w: &Window, names: &Names, kept: &[crate::usage::Row], prices: &crate::pricing::Prices, named: Option<&dyn Fn(&str) -> bool>) -> Value {
+fn usage(w: &Window, names: &Names, kept: &[crate::usage::Row], prices: &crate::pricing::Prices) -> Value {
     use crate::pricing::{Price, Spend};
     use std::collections::{BTreeMap, HashSet};
     let prev = w.before();
@@ -698,9 +690,7 @@ fn usage(w: &Window, names: &Names, kept: &[crate::usage::Row], prices: &crate::
         let k = kinds.entry(kind(&r.docket)).or_default();
         k.0 = k.0.saturating_add(n);
         k.1.add(cost, n);
-        // A docket a peer isn't to see named: the other work's, as one.
-        let id = if named.is_some_and(|f| !f(&r.docket)) { OTHER } else { r.docket.as_str() };
-        let d = dockets.entry(id).or_default();
+        let d = dockets.entry(r.docket.as_str()).or_default();
         d.0 = d.0.saturating_add(n);
         d.1.add(cost, n);
         let dm = d.2.entry(r.model.clone()).or_default();
@@ -744,9 +734,6 @@ fn usage(w: &Window, names: &Names, kept: &[crate::usage::Row], prices: &crate::
             let mut m: Vec<(String, i64)> = m.into_iter().collect();
             m.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
             let models = m.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
-            if id == OTHER {
-                return json!({ "id": null, "other": true, "title": null, "kind": null, "tokens": n, "cost": c.usd(), "unpriced": c.unpriced, "models": models });
-            }
             let title = names.get(id).map_or(id, |n| n.0.as_str());
             json!({ "id": id, "title": title, "kind": kind(id), "tokens": n, "cost": c.usd(), "unpriced": c.unpriced, "models": models })
         })
@@ -767,10 +754,6 @@ fn usage(w: &Window, names: &Names, kept: &[crate::usage::Row], prices: &crate::
         "price_notes": prices.notes,
     })
 }
-
-/// The other work's dockets, folded into one in a part for a peer: never a
-/// docket id.
-const OTHER: &str = "";
 
 /// `D-12` before `D-112`, and a shared docket's by its own prefix.
 fn docket_order(id: &str) -> (&str, i64) {
@@ -972,18 +955,6 @@ pub fn markdown(r: &Value, label: &str) -> String {
     let rv = &r["reviews"];
     let n = |v: &Value| v.as_i64().unwrap_or(0);
     let mut md = format!("## Recap: {label}\n\n");
-    md.push_str(&fleet_lines(&r["fleet"]));
-    // What a peer counted but doesn't share, under each list: by its name.
-    let unnamed = |what: &dyn Fn(&Value) -> i64| -> String {
-        let mut out = String::new();
-        for u in r["fleet"]["unnamed"].as_array().into_iter().flatten() {
-            let k = what(u);
-            if k > 0 {
-                out.push_str(&format!("- … and {k} more on {}, not shared\n", u["name"].as_str().unwrap_or("another Mac")));
-            }
-        }
-        out
-    };
     let diff = n(&rv["posted"]) - n(&rv["prev_posted"]);
     let mut line =
         vec![format!("{} review{} posted ({}{diff} vs the period before)", n(&rv["posted"]), if n(&rv["posted"]) == 1 { "" } else { "s" }, if diff >= 0 { "+" } else { "" })];
@@ -999,8 +970,7 @@ pub fn markdown(r: &Value, label: &str) -> String {
     md.push_str(&format!("**Reviews:** {}\n", line.join(" · ")));
     for (title, key) in [("Merged", "merged"), ("Waiting on their authors", "open"), ("Closed without merging", "closed")] {
         let list = rv["prs"][key].as_array().cloned().unwrap_or_default();
-        let others = unnamed(&|u| n(&u["prs"][key]));
-        if list.is_empty() && others.is_empty() {
+        if list.is_empty() {
             continue;
         }
         md.push_str(&format!("\n**{title}**\n"));
@@ -1032,7 +1002,6 @@ pub fn markdown(r: &Value, label: &str) -> String {
         if more > 0 {
             md.push_str(&format!("- … and {more} more\n"));
         }
-        md.push_str(&others);
     }
     let ag = &r["agents"];
     let done = ag["done"].as_array().cloned().unwrap_or_default();
@@ -1055,11 +1024,9 @@ pub fn markdown(r: &Value, label: &str) -> String {
     if done.len() > 15 {
         md.push_str(&format!("- … and {} more\n", done.len() - 15));
     }
-    md.push_str(&unnamed(&|u| n(&u["done"])));
     let bs = &r["builds"];
     let list = bs["list"].as_array().cloned().unwrap_or_default();
-    let other_builds = unnamed(&|u| n(&u["builds"]));
-    if !list.is_empty() || !other_builds.is_empty() {
+    if !list.is_empty() {
         let s = |k: i64, w: &str| format!("{k} {w}{}", if k == 1 { "" } else { "s" });
         md.push_str(&format!(
             "\n**Builds:** {} opened, {} ({}), {} merged\n",
@@ -1091,7 +1058,6 @@ pub fn markdown(r: &Value, label: &str) -> String {
                 if bits.is_empty() { String::new() } else { format!(": {}", bits.join(", ")) }
             ));
         }
-        md.push_str(&other_builds);
     }
     let us = &r["usage"];
     if n(&us["tokens"]) > 0 {
@@ -1145,36 +1111,6 @@ pub fn markdown(r: &Value, label: &str) -> String {
         if ds.len() > 15 {
             md.push_str(&format!("- … and {} more\n", ds.len() - 15));
         }
-        md.push_str(&unnamed(&|u| n(&u["decisions"])));
-    }
-    md
-}
-
-/// Whose work the recap counts, when the hub is in a fleet: each Mac's
-/// tokens and cost, and any Mac whose part isn't in it, with why.
-fn fleet_lines(f: &Value) -> String {
-    let n = |v: &Value| v.as_i64().unwrap_or(0);
-    let macs = f["macs"].as_array().cloned().unwrap_or_default();
-    let mut md = String::new();
-    if macs.len() > 1 {
-        let each: Vec<String> = macs
-            .iter()
-            .map(|m| {
-                let (tokens, unpriced) = (n(&m["tokens"]), n(&m["unpriced"]));
-                let cost = if tokens > 0 && unpriced >= tokens { "unpriced".to_string() } else { usd(&m["cost"]) };
-                format!("{} {} tokens, {cost}, {} review{}", m["name"].as_str().unwrap_or(""), compact(tokens), n(&m["reviews"]), if n(&m["reviews"]) == 1 { "" } else { "s" })
-            })
-            .collect();
-        md.push_str(&format!("**Macs:** {}\n", each.join(" · ")));
-    }
-    for m in f["missing"].as_array().into_iter().flatten() {
-        md.push_str(&format!("**Not included:** {}\n", m["words"].as_str().unwrap_or("")));
-    }
-    if let Some(only) = f["only"].as_str() {
-        md.push_str(&format!("{only}\n"));
-    }
-    if !md.is_empty() {
-        md.push('\n');
     }
     md
 }
@@ -1287,7 +1223,7 @@ mod tests {
 
     /// `usage` at the built-in prices.
     fn usage_of(w: &Window, names: &Names, rows: &[crate::usage::Row]) -> Value {
-        usage(w, names, rows, &crate::pricing::Prices::built_in(), None)
+        usage(w, names, rows, &crate::pricing::Prices::built_in())
     }
 
     /// `attribute` over calls already read, one list per file.
@@ -1359,31 +1295,6 @@ mod tests {
     }
 
     #[test]
-    fn for_a_peer_the_dockets_it_isnt_shown_are_one_unnamed_line() {
-        let w = window("2026-11-24T00:00:00Z", "2026-12-01T00:00:00Z").unwrap();
-        let row = |docket: &str, n: i64| crate::usage::Row {
-            file: format!("x:{docket}"),
-            minute: OffsetDateTime::parse("2026-11-25T10:00:00Z", &Rfc3339).unwrap().unix_timestamp(),
-            provider: "anthropic".into(),
-            model: "Opus 5.5".into(),
-            docket: docket.into(),
-            tokens: [n, 0, 0, 0],
-            write_1h: 0,
-        };
-        let rows = vec![row("D-1", 100), row("D-2", 300), row("D-3", 50)];
-        let all = usage(&w, &names(), &rows, &crate::pricing::Prices::built_in(), None);
-        let shown = |d: &str| d == "D-3";
-        let peer = usage(&w, &names(), &rows, &crate::pricing::Prices::built_in(), Some(&shown));
-        assert_eq!((all["tokens"].clone(), all["cost"].clone()), (peer["tokens"].clone(), peer["cost"].clone()), "the same totals");
-        assert_eq!(peer["work"], all["work"], "and the same kinds of work");
-        let top = peer["dockets"].as_array().unwrap();
-        assert_eq!(top.len(), 2);
-        assert_eq!(top[0], json!({ "id": null, "other": true, "title": null, "kind": null, "tokens": 400, "cost": top[0]["cost"], "unpriced": 0, "models": ["Opus 5.5"] }));
-        assert_eq!((top[1]["id"].as_str(), top[1]["title"].as_str()), (Some("D-3"), Some("D-3 title")));
-        assert!(!peer.to_string().contains("D-1") && !peer.to_string().contains("D-2"), "{peer}");
-    }
-
-    #[test]
     fn cost_at_each_models_price_and_the_tokens_no_price_covers() {
         let w = window("2026-11-24T00:00:00Z", "2026-12-03T00:00:00Z").unwrap();
         let row = |at: &str, docket: &str, provider: &str, model: &str, tokens| crate::usage::Row {
@@ -1451,7 +1362,7 @@ mod tests {
         let set = crate::pricing::Prices::with(
             &json!({ "ollama": { "Llama 4": { "input": 0.5, "cache_read": 0, "cache_write": 0, "output": 1 } }, "openrouter": { "Sonnet 5.5": { "input": -2 } } }),
         );
-        let v = usage(&w, &names(), &rows, &set, None);
+        let v = usage(&w, &names(), &rows, &set);
         assert_eq!(v["cost"], 61.7);
         assert_eq!(v["unpriced"]["tokens"], m);
         let llama = v["models"].as_array().unwrap().iter().find(|x| x["model"] == "Llama 4").unwrap();

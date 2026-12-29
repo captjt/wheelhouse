@@ -247,7 +247,7 @@ test("Task 2B.1: Inbox unified remote prompts deduplicate attention + asks and r
     prompt: { record: "Permission: Run cargo test?", updated_at: "2026-12-24T12:00:00.000Z", kind: "permission", words: "Run cargo test?", digest: DIGEST },
   };
   const state = { dockets: [], messages: [], attention: [att], asks: [ask] };
-  const entries = inboxEntries([], [], [], null, [att], [ask]);
+  const entries = inboxEntries([], [], [], [att], [ask]);
   assert.equal(entries.length, 1, "same remote binding in attention + asks must deduplicate");
   assert.equal(entries[0].key, remotePromptKey({ binding: BINDING }));
   assert.equal(needsYouCount(state, 1000, {}), 1);
@@ -688,12 +688,12 @@ test("Task 2B.3: Structured execution editors (accounts, aging, admission) and H
   });
   const split = splitHubEntries([
     mkHub("fleet.node", "edit"),
-    mkHub("fleet.serve", "edit"),
+    mkHub("fleet.prefix", "edit"),
     mkHub("hub.http", "read_only"),
   ]);
   assert.deepEqual(
     split.editable.map((e) => e.key),
-    ["fleet.node", "fleet.serve"],
+    ["fleet.node", "fleet.prefix"],
   );
   assert.deepEqual(
     split.readOnly.map((e) => e.key),

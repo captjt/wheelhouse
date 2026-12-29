@@ -162,10 +162,7 @@ struct ChatView: View {
         let reason = remote.map { $0.refuses(app) } ?? store.state?.staleReason(for: tlive)
         let remoteCanSteer = remote?.canSteer(fallbackApp: target?.app ?? d.agent?.app) == true && activeBlock == nil
         let canSend = (tlive != nil || remote != nil) && state != .error && reason == nil && activeBlock == nil
-        let mode = Fleet.compose(state, penAway: d.penAway)
-        let willQueue = mode == .queue && remote == nil
-        // At work on another Mac: its hub takes a message from here only between turns.
-        let waits = mode == .wait
+        let willQueue = (state == .working || state == .starting || state == .blocked) && remote == nil
         // While it works: ↩ queues it for the turn's end; Send now (⌘⇧↩)
         // steers the running turn, for an agent that reads it at its next step.
         let showSteer = ((state == .working || state == .starting) && tlive?.steer == true) || remoteCanSteer
@@ -275,13 +272,11 @@ struct ChatView: View {
                                     ? reason!
                                     : state == .error
                                         ? "\(app) stopped with an error"
-                                        : waits
-                                            ? Fleet.waitsWords(app, on: d.penAway ?? "")
-                                            : willQueue
-                                                ? "Queue a message for \(app)…"
-                                                : state == .done
-                                                    ? "Reply to \(app)…"
-                                                    : "Message \(app)…",
+                                        : willQueue
+                                            ? "Queue a message for \(app)…"
+                                            : state == .done
+                                                ? "Reply to \(app)…"
+                                                : "Message \(app)…",
                         returnSends: true,
                         minHeight: 20,
                         maxHeight: 180,
@@ -310,7 +305,7 @@ struct ChatView: View {
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
-                    .disabled(empty || busy || !canSend || waits)
+                    .disabled(empty || busy || !canSend)
                     .help(reason ?? (willQueue ? "Queue it: everything queued goes in together when \(app)'s turn ends (↩)" : "Send to \(app) (↩; ⇧↩ for a new line)"))
                 }
             }
@@ -378,7 +373,6 @@ struct ChatView: View {
             return
         }
         guard !t.isEmpty, !busy, let live, !live.stale else { return }
-        guard steer || Fleet.compose(live.state, penAway: d.penAway) != .wait else { return }
         busy = true
         Task {
             if await store.send(d.id, t, block: d.blockFor(target), steer: steer) {
@@ -856,9 +850,7 @@ struct PaneSheet: View {
         let why: String? = staleWhy
             ?? (remote != nil ? (remoteCanSteer ? nil : remoteRefusal) : nil)
             ?? (gone ? "\(a.map { several ? $0.label : appName($0.app) } ?? "That agent") left \(id)." : state == .error ? "\(app) stopped with an error." : state == nil ? "The pane isn't open in \(runtime)." : nil)
-        let mode = Fleet.compose(state, penAway: d?.penAway)
-        let queues = mode == .queue && remote == nil
-        let away = d?.penAway
+        let queues = (state == .working || state == .starting || state == .blocked) && remote == nil
         let act = d?.blockFor(a)
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -897,7 +889,7 @@ struct PaneSheet: View {
                     }
                     .disabled(remote.unreachable)
                     .help(remote.unreachable ? remote.words : "Bring \(remote.alias)'s pane to the front on \(remote.worker)")
-                } else if away == nil, store.hub.isLocalHub {
+                } else if store.hub.isLocalHub {
                     Button("Open in \(runtime)", systemImage: "terminal") { store.openInRex(id, block: act) }
                         .disabled(staleWhy != nil)
                         .help(staleWhy ?? "Bring the pane to the front in \(runtime)")
@@ -984,11 +976,11 @@ struct PaneSheet: View {
                     HStack(alignment: .bottom, spacing: 8) {
                         let placeholder = remoteCanSteer
                             ? "Steer \(app) on \(remote?.worker ?? "worker") (Send now ⌘↩)…"
-                            : why ?? (mode == .wait ? Fleet.waitsWords(app, on: away ?? "") : queues ? "Queue a message for \(app)…" : "Message \(app)…")
+                            : why ?? (queues ? "Queue a message for \(app)…" : "Message \(app)…")
                         Editor(text: $text, placeholder: placeholder, minHeight: 20, maxHeight: 120, onSubmit: {
                             if let remote {
                                 sendRemote(remote, steer: remoteCanSteer && remoteRefusal != nil)
-                            } else if mode != .wait {
+                            } else {
                                 send(act)
                             }
                         })
@@ -1004,7 +996,7 @@ struct PaneSheet: View {
                         } else {
                             Button(queues ? "Queue  ⌘↩" : "Send  ⌘↩") { send(act) }
                                 .buttonStyle(.borderedProminent).tint(K.accent)
-                                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy || why != nil || mode == .wait)
+                                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy || why != nil)
                                 .help(staleWhy ?? "")
                         }
                     }

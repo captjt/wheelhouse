@@ -30,8 +30,6 @@ fn only_a_prompts_answer_or_settings_write_is_checked() {
         (Method::POST, "/api/review/settings", Some(Guarded::Settings)),
         (Method::POST, "/api/v1/effects/5ff69b3ad5bb7e468bc7b922752f60d2/commands", Some(Guarded::OwnerGate)),
         (Method::POST, "/api/v1/lineages/build:D-40/commands", Some(Guarded::OwnerGate)),
-        (Method::POST, "/api/fleet/reply", Some(Guarded::OwnerReply)),
-        (Method::GET, "/api/fleet/reply", None),
         (Method::GET, "/api/v1/effects/5ff69b3ad5bb7e468bc7b922752f60d2/commands", None),
         (Method::GET, "/api/v1/lineages/build:D-40/commands", None),
         (Method::GET, "/api/settings", None),
@@ -49,8 +47,6 @@ fn only_a_prompts_answer_or_settings_write_is_checked() {
         (Method::GET, "/api/team", None),
         (Method::POST, "/api/team/create", Some(Guarded::Admin)),
         (Method::POST, "/api/team/dockets/D-1/trust", Some(Guarded::Admin)),
-        (Method::POST, "/api/fleet/init", Some(Guarded::Admin)),
-        (Method::POST, "/api/fleet/add/fetch", Some(Guarded::Admin)),
         (Method::POST, "/api/v1/worker/enroll", Some(Guarded::Admin)),
         (Method::POST, "/api/v1/worker/leave", Some(Guarded::Admin)),
         (Method::POST, "/api/v1/worker/rotate", Some(Guarded::Admin)),
@@ -585,11 +581,11 @@ async fn r2_p3_tailnet_listener_refuses_forged_login_from_agent_and_allows_non_a
 }
 
 /// An agent-descended caller cannot reply to a message addressed
-/// to `me` (including Build/Review gate asks) or post `/api/fleet/reply`, over
-/// the Unix socket or loopback, while keeping its ability to reply to messages
-/// addressed to itself and letting the owner answer `me` messages.
+/// to `me` (including Build/Review gate asks) over the Unix socket or loopback,
+/// while keeping its ability to reply to messages addressed to itself and
+/// letting the owner answer `me` messages.
 #[tokio::test(flavor = "multi_thread")]
-async fn r2_p4_agent_cannot_answer_owner_message_or_fleet_reply_but_can_reply_to_own() {
+async fn r2_p4_agent_cannot_answer_owner_message_but_can_reply_to_own() {
     let want_msg = "An agent can't answer for you; you do";
     let agent_hub = Hub::new(std::process::id()).await;
     let (ask_id, agent_msg_id) = {
@@ -634,17 +630,7 @@ async fn r2_p4_agent_cannot_answer_owner_message_or_fleet_reply_but_can_reply_to
     }
     assert!(crate::messages::answer_to(&agent_hub.shared.lock(), ask_id).is_none(), "gate ask must remain unanswered");
 
-    // 2. Agent trying `/api/fleet/reply` -> 403 on socket and loopback.
-    let fleet_reply = json!({ "docket": "D-1", "entry": "sha256:aa", "body": "", "choice": "Open PR" }).to_string();
-    for (label, res) in
-        [("socket", post(&agent_hub.sock, "/api/fleet/reply", &fleet_reply).await), ("loopback", post_http(agent_hub.http_addr, "/api/fleet/reply", &fleet_reply).await)]
-    {
-        let (st, resp) = res;
-        assert_eq!(st, 403, "{label}: agent must not call /api/fleet/reply: {resp}");
-        assert!(resp.contains(want_msg) && resp.contains(r#""code":"forbidden""#), "{label}: {resp}");
-    }
-
-    // 3. Agent replying to a message addressed to its own pane -> passes (200).
+    // 2. Agent replying to a message addressed to its own pane -> passes (200).
     let own_reply = json!({ "body": "On it", "block": "block:91" }).to_string();
     let (st, resp) = post(&agent_hub.sock, &format!("/api/messages/{agent_msg_id}/reply"), &own_reply).await;
     assert_eq!(st, 200, "agent must still reply to its own message: {resp}");
@@ -1119,12 +1105,6 @@ async fn m4_q_admin_routes_refuse_agents_and_keep_workflow_routes_open() {
         "/api/team/dockets/D-1/follow",
         "/api/team/dockets/D-1/people",
         "/api/team/dockets/D-1/trust",
-        "/api/fleet/init",
-        "/api/fleet/join",
-        "/api/fleet/add/fetch",
-        "/api/fleet/add",
-        "/api/fleet/leave",
-        "/api/fleet/revoke",
         "/api/v1/worker/enroll",
         "/api/v1/worker/leave",
         "/api/v1/worker/rotate",
@@ -1154,17 +1134,15 @@ async fn m4_q_admin_routes_refuse_agents_and_keep_workflow_routes_open() {
     let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
     let owner_hub = Hub::new(other.id()).await;
     let (st_w, resp_w) = post(&owner_hub.sock, "/api/v1/worker/leave", "{}").await;
-    let (st_f, resp_f) = post(&owner_hub.sock, "/api/fleet/leave", "{}").await;
     let _ = other.kill();
     let _ = other.wait();
     assert_ne!(st_w, 403, "owner POST /api/v1/worker/leave must not 403: {resp_w}");
-    assert_ne!(st_f, 403, "owner POST /api/fleet/leave must not 403: {resp_f}");
 }
 
-/// Older routes (`set_intent`, `pen`, `pen_work_retry`,
-/// `artifacts_attach`, `share`, `share_stop`) never trust a self-reported `block`
-/// from a classified agent, and `POST /api/messages/{n}/done` lets an agent close
-/// only its own non-owner messages and never the owner's asks.
+/// Older routes (`set_intent`, `artifacts_attach`, `share`, `share_stop`) never
+/// trust a self-reported `block` from a classified agent, and
+/// `POST /api/messages/{n}/done` lets an agent close only its own non-owner
+/// messages and never the owner's asks.
 #[tokio::test(flavor = "multi_thread")]
 async fn m4_q_older_routes_attribute_agents_and_messages_done_protects_owner_asks() {
     use base64::Engine;
@@ -1255,13 +1233,7 @@ async fn m4_q_older_routes_attribute_agents_and_messages_done_protects_owner_ask
         assert_eq!(last.data["source"], "agent");
     }
 
-    // 2. pen and pen_work_retry without block -> refused 403.
-    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/pen"), &json!({ "action": "give" }).to_string()).await;
-    assert_eq!(st, 403, "agent pen without block must be refused 403: {resp}");
-    let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/work"), &json!({}).to_string()).await;
-    assert_eq!(st, 403, "agent pen_work_retry without block must be refused 403: {resp}");
-
-    // 3. artifacts_attach without block or with forged block -> agent's verified block:91, source "agent".
+    // 2. artifacts_attach without block or with forged block -> agent's verified block:91, source "agent".
     let b64 = base64::engine::general_purpose::STANDARD.encode(b"hello artifact\n");
     let (st, resp) = post(&hub.sock, &format!("/api/dockets/{d}/artifacts"), &json!({ "name": "notes.txt", "content": b64, "block": "block:93" }).to_string()).await;
     assert_eq!(st, 200, "agent artifacts_attach must succeed: {resp}");
@@ -1303,8 +1275,6 @@ async fn m4_q_older_routes_attribute_agents_and_messages_done_protects_owner_ask
     }
     for (label, path, body) in [
         ("intent", format!("/api/dockets/{d}/intent"), json!({ "body": "orphan intent" }).to_string()),
-        ("pen", format!("/api/dockets/{d}/pen"), json!({ "action": "give" }).to_string()),
-        ("work", format!("/api/dockets/{d}/work"), json!({}).to_string()),
         ("artifacts", format!("/api/dockets/{d}/artifacts"), json!({ "name": "o.txt", "content": b64 }).to_string()),
         ("share", "/api/share".to_string(), json!({ "port": 1 }).to_string()),
         ("share_stop", "/api/share/stop".to_string(), json!({}).to_string()),

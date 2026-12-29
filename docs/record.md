@@ -45,8 +45,8 @@ by member instead of by host: a person is their handle (`sam`), Sam's hub
 is `hub@sam`, and Sam's agents are `codex@sam`. A hub's own dockets keep
 its node: `@local` on a hub with no node id, `@studio` once `fleet.node` is
 set ([fleet.md](fleet.md)). Entries written before a hub took its node id
-keep `@local`; until pairing nothing tells nodes apart, so the MacBook
-Pro's `@local` and `@mbp` agents are one.
+keep `@local`; an agent claimed as `@local` before a hub took its node id
+and continuing as `@mbp` after is one agent.
 
 Docket ids are `PREFIX-n`. One capital letter is a fleet node's prefix:
 `D-12` is the MacBook Pro's, `S-3` the Studio's. Two to ten capitals and
@@ -128,7 +128,7 @@ Verify adds. The protocols write others (`question`, `decision`,
 | `verdict` | agent | A checker's judgment of a Build: `role`, `n`, `verdict`, `findings`, `head`, `round`, `independent` (its session and pane differ from the builder's), and the builder's `session` and `block` |
 | `standing` | person | A decision made standing for a repo: `repo`, `key`, `question`, `answer`; `body` is the rule as it went into the repo's notes |
 | `memory` | person, agent, hub | Something later work on a repo should know (`crate::memory`). `body` is the memory; `data`: `repo` (`owner/name`), `subject`, `summary`, `type` (`convention`, `gotcha`, `decision`, `preference`, `reference`, or Claude Code's `feedback`, `project`, `user`), `cites` (where it comes from: `file@sha`, a PR, a Linear issue, `D-12#4`), `taint` (untrusted input its writer read first), `source` (`{file, sha256}` when imported from a memory folder). `aka`: its writer's other words for it (how someone who hasn't read it would ask), searched but never handed out. Words a model writes for it, and its embedding, are derived and kept off the record. A newer version sets `replaces` to the one it supersedes; `forget: true` with no `body` retires one, with `why`; `accepts` when a person accepts an agent's. Who wrote it sets how far it goes: a person's is accepted; an agent's own is handed out at once, labelled as an agent's; an agent's that replaces an accepted one names it in `proposes` and waits for a person, as does one with `taint` (quarantined). Kept on the repo's memory docket (`Memory: owner/name`) |
-| `pen` | hub | In a fleet (docs/fleet.md, "The pen"): from this entry on, the docket is written by the node `to` names. `request`: `by` (who asked: `you`, or `fleet log` for a reclaim), `on` (the node they asked on), `how` (`give`, `ask`, or `reclaim`, with `revoked`, the node the fleet log revoked, and `log`, its seq there). `work`, when the docket's work goes with it: `sha256` and `bytes` of its git bundle, `repo` (`owner/name`), `branch`, `head`, `tip`, and `snapshot` (true when it carries changes not committed). Written by the node holding the pen, or by the docket's home for a reclaim |
+| `pen` | hub | Historical compatibility (no longer written by live hubs): recorded when a docket's write pen passed to node `to` under the removed paired-hub model, with `request` (`by`, `on`, `how`) and optional `work` bundle metadata. Historical `pen` entries still fold and verify cleanly |
 | `artifact` | hub, agent, person | Something the work made, kept with the docket. `body` is its title. A file: `name`, `media_type`, `size`, `digest` (`sha256:<hex>`, also in `blobs`). A link: `url`, `provider` (`claude`). Also `source` (`review`, `build`, `agent`, `turn`, `you`), `group` (`Round 3`, `Plan`), and per source `round`, `role`, `reviewer` |
 | `subagents` | hub | Finished subagents (`done` or `stopped`) captured for an agent turn or pane exit. Unfolded (never alters `DocketState`). `body` is a short count (`1 subagent finished`, `3 subagents finished`). `data`: `app`, `label`, `round`, `session`, `cwd`, `began_at`, `block`, `host`, `subagents` (compact finished subagent objects with clipped words), and `reported_by {worker, label}` when reported by a remote worker (marking the entry `said`). Capped under 48 KiB per entry and split into chunks if a single turn exceeds the budget |
 
@@ -193,8 +193,8 @@ Applying entries in order, from nothing:
   most recently active: its last claim, or the last entry that names its
   pane (`data.block`, or an agent actor's `block`). With none on it, the
   last to be active. A record with one agent folds as it always did.
-- `pen` sets who writes the docket now: `to`, who passed it, at which
-  entry, and when.
+- `pen` (historical compatibility) sets who wrote the docket from that entry
+  on: `to`, who passed it, at which entry, and when.
 - Every entry moves `updated_at` and the head.
 
 The hub keeps each docket's folded state as a copy, for speed. Each copy
@@ -216,9 +216,10 @@ the hub: `wh verify` says what's wrong.
 5. The payload is an entry for this docket.
 6. Every file an entry names is kept, and (in the full check: `wh verify`,
    the app's record view) its bytes hash to the digest.
-7. In a fleet, each entry was signed by a key of the node holding the
-   docket's pen at its place (its home's, until a `pen` entry), and each
-   `pen` passes it to a node the fleet log names.
+7. For historical records written under the removed paired-hub model
+   (`F-0` roster, `pen` entries, or multi-prefix `D-`/`S-` strands), each
+   entry was signed by a key of the node holding the docket's pen at its
+   place, and each `pen` passes it to a node named on `F-0`.
 
 A changed byte fails 2 (or 4, if the id was recomputed). A removed or
 reordered entry fails 1 or 3. A changed or lost file fails 6.
@@ -227,8 +228,9 @@ What a passing check means: since each entry was written, nothing in it has
 changed, nothing was removed, added in between or reordered, each was signed
 by the key it names, and each file is as it was. It doesn't mean an entry is
 true: its mark says how it's known. Historical docket records carrying older
-`herdr:*` block ids still fold and verify cleanly with `wh verify`, even
-though the live Herdr runtime has been removed.
+`herdr:*` block ids, `F-0` fleet logs, `pen` entries, and multi-prefix
+`D-`/`S-` records still fold and verify cleanly with `wh verify`, even
+though the live Herdr runtime and paired-hub sync have been removed.
 
 ## Export
 

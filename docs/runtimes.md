@@ -52,7 +52,7 @@ and the start's name for it on the pane or its tab (Rex names the pane as
 first followed on a docket of its own, before its name was read or before
 the start settled, moves over, and the docket opened for it is dropped, as
 it is when Rex answers late. None moves when two panes have that name,
-when the docket is closed or written on another Mac, or when the pane is
+when the docket is closed, or when the pane is
 on a docket it was put on or joined.
 
 A folder that isn't there doesn't stop a Rex pane: Rex starts it in the
@@ -67,9 +67,9 @@ There are two ways to run agents on another machine:
   `wh worker enroll` ([fleet.md](fleet.md)). The worker drives its own
   local Rex (switching between Rex API and `cli` live via `config.v1`
   without restarting), proxies full `/agent/v1/*` CLI parity (including
-  centralized Claude Code and Codex memory hand-outs, plus
-  `POST /worker/v1/memory/context` for hand-opened panes), streams live
-  subagents (`subagents.v1`), reports transcript usage (`telemetry.v1`),
+  centralized Claude Code, Codex, Antigravity, and Pi memory hand-outs,
+  plus `POST /worker/v1/memory/context` for hand-opened panes), streams
+  live subagents (`subagents.v1`), reports transcript usage (`telemetry.v1`),
   answers interactive RPCs (`interactive.v1`), and reports hand-opened Rex
   panes (`unmanaged.v1`, adoptable with `wh join`).
 - **Basic Rex hosts (`--host rex:`):** an unenrolled **Rex host** (in

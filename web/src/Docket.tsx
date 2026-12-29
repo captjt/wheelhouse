@@ -7,7 +7,6 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { docketFrom } from "./hubs.ts";
 import { Person, PersonDot } from "./Team";
 import {
   agentLabel,
@@ -88,10 +87,8 @@ import { BuildIt, BuildPanel } from "./Builds";
 import { IconExternal } from "./icons";
 import { LinearChip, LinearModal } from "./Linear";
 import { get, post } from "./api";
-import { elsewhereWords } from "./hubs";
-import { QUIET_PAGE, STALLED } from "./patience";
-import { composeMode as sendMode, handTo, macName, penAway, penBanner, penSaid, waitsWords } from "./fleet";
-import { useHandPen } from "./Pen";
+import { QUIET_PAGE } from "./patience";
+import { penSaid } from "./fleet";
 import { IconIssue, IconPR } from "./icons";
 import { useToast } from "./ui";
 import { STATUSES, canStartAgent, startLabel, statusItems } from "./views";
@@ -280,7 +277,6 @@ export function DocketScreen({
   const hub = useHub();
   const pane = usePane();
   const toast = useToast();
-  const handPen = useHandPen();
   const [linking, setLinking] = useState<string | false>(false);
   // Its own events, not every docket's; after the first read, only the entries past those it holds. A `live` event that doesn't say
   // whose is followed through the hub's state instead: when the state's
@@ -395,7 +391,7 @@ export function DocketScreen({
   const building =
     !!d && !!hub.state?.build?.tasks.some((t) => t.docket === d.id);
   const openStatus = () => {
-    if (!d || penAway(d)) return;
+    if (!d) return;
     const anchor =
       statusRef.current ??
       new DOMRect(
@@ -413,7 +409,7 @@ export function DocketScreen({
     );
   };
   const markDone = () => {
-    if (!d || d.status === "done" || penAway(d)) return;
+    if (!d || d.status === "done") return;
     const prev = d.status;
     post(`/api/dockets/${d.id}/set`, { status: "done" }).then(
       () => {
@@ -489,18 +485,7 @@ export function DocketScreen({
   );
 
   if (error && !data) {
-    const there = elsewhereWords(id, hub.state, hub.away, error === STALLED);
-    return (
-      <div className="view-empty">
-        {there?.text ?? error}
-        {there?.app && (
-          <>
-            {" "}
-            <a href={there.app}>Open it in the app for every Mac</a>
-          </>
-        )}
-      </div>
-    );
+    return <div className="view-empty">{error}</div>;
   }
   // Said only when it takes a moment, so a quick one doesn't flash.
   if (!data || !d) return <div className="view-empty late">Opening {id}…</div>;
@@ -610,8 +595,7 @@ export function DocketScreen({
         <button
           className="prop-btn muted"
           onClick={() => setLinking("")}
-          disabled={!!penAway(d)}
-          title={penAway(d) ? `On ${macName(penAway(d) ?? "")}'s pen: ask for it to link an issue` : "Link a Linear issue to this docket"}
+          title="Link a Linear issue to this docket"
         >
           <IconIssue size={14} /> Link issue
         </button>
@@ -629,24 +613,6 @@ export function DocketScreen({
       </button>
     </Prop>
   );
-  const away = penAway(d);
-  const penProp = (away || d.hand_to) && (
-    <Prop label="Pen">
-      {away ? (
-        <span className="prop-text muted" title={`${macName(away)} writes ${d.id} now: ask for its pen to change it here`}>
-          {macName(away)}'s
-        </span>
-      ) : (
-        <button
-          className="prop-btn"
-          onClick={() => d.hand_to && void handPen(d.id, d.hand_to, reload)}
-          title={`Hand ${d.id}'s pen to ${macName(d.hand_to ?? "")}: it writes ${d.id} from then, with its work`}
-        >
-          <span className="prop-text">{handTo(d.hand_to ?? "")}</span>
-        </button>
-      )}
-    </Prop>
-  );
   const aside = (
     <aside className="props">
       <Prop label="Status">
@@ -654,14 +620,12 @@ export function DocketScreen({
           ref={statusRef}
           className="prop-btn"
           onClick={openStatus}
-          disabled={!!away}
-          title={away ? `On ${macName(away)}'s pen: ask for it to change the status` : "Change status (S)"}
+          title="Change status (S)"
         >
           <StatusIcon status={d.status} />
           {STATUSES.find((s) => s.key === d.status)?.label}
         </button>
       </Prop>
-      {penProp}
       {(open || d.hold) && (
         <Prop label="Hold">
           {d.hold ? (
@@ -785,7 +749,7 @@ export function DocketScreen({
                   onClick={() => !d.live?.stale && pane.act(d.id)}
                   title={
                     staleReason(hub.state, d.live) ??
-                    (focusHere(d)
+                    (focusHere()
                       ? `Open ${d.agent.rex_session} / ${d.agent.pane} in ${paneRuntime(d)} (O)`
                       : "View the pane (O)")
                   }
@@ -1090,17 +1054,14 @@ export function DocketScreen({
               <Title
                 ref={titleRef}
                 d={d}
-                locked={penAway(d)}
                 onSave={(t) => hub.rename(d.id, t).then(reload)}
               />
-              <PenBar d={d} reload={reload} />
               {!phone && (
                 <div className="docket-status-bar">
                   <button
                     className="docket-status-pill"
                     onClick={openStatus}
-                    disabled={!!penAway(d)}
-                    title={penAway(d) ? `On ${macName(penAway(d) ?? "")}'s pen: ask for it to change the status` : "Change status (S)"}
+                    title="Change status (S)"
                   >
                     <StatusIcon status={d.status} size={12} />
                     {STATUSES.find((s) => s.key === d.status)?.label}
@@ -1138,7 +1099,6 @@ export function DocketScreen({
                 <div className="m-chips">
                   <button
                     className="m-chip"
-                    disabled={!!penAway(d)}
                     onClick={() =>
                       menu.open(
                         new DOMRect(),
@@ -1166,11 +1126,6 @@ export function DocketScreen({
                     )
                   )}
                   <StaleChip live={d.live} />
-                  {d.hand_to && (
-                    <button className="m-chip" onClick={() => d.hand_to && void handPen(d.id, d.hand_to, reload)}>
-                      {handTo(d.hand_to)}
-                    </button>
-                  )}
                   {d.review && (
                     <a
                       className="m-chip"
@@ -1275,17 +1230,13 @@ export function DocketScreen({
                             small
                           />
                         </span>
-                      ) : l.answer_on && !l.away ? (
-                        <span className="callout-stale-note">
-                          Answer it on {macName(l.answer_on)}
-                        </span>
                       ) : (
                         <PaneButton
                           id={d.id}
                           block={a.block}
                           live={l}
                           small
-                          label={focusHere(d) ? `Answer in ${rt}` : "View pane"}
+                          label={focusHere() ? `Answer in ${rt}` : "View pane"}
                         />
                       )}
                     </div>
@@ -1708,7 +1659,7 @@ export function DocketScreen({
                   </>
                 )}
                 {!agentsNow && sectionTab === "intent" && d.protocol !== "call" && (
-                  <IntentSection d={d} entries={entries} onSaved={reload} locked={penAway(d)} />
+                  <IntentSection d={d} entries={entries} onSaved={reload} />
                 )}
                 {!agentsNow && sectionTab === "calls" && (
                   <CallsSection
@@ -1831,7 +1782,7 @@ function AgentsProp({ d, remote = [] }: { d: Docket; remote?: RemoteAgent[] }) {
         title={
           reason ??
           (a.live
-            ? `${focusHere(d) ? `Open ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}`
+            ? `${focusHere() ? `Open ${a.rex_session} / ${a.pane} in ${rt}` : "View the pane"}${a.addr ? `\nMessage it: wh send --to ${a.addr}` : ""}`
             : ra
               ? remoteInspectorWords(ra)
               : `Not running${a.left ? `: ${a.left}` : ""}`)
@@ -3030,51 +2981,16 @@ function Clamp({ children }: { children: ReactNode }) {
 
 // ---- title and composer ----
 
-/**
- * On a docket written on the other Mac (its pen is there): what this Mac
- * can't change, said once, and asking for the pen. A person's: the hub
- * refuses an agent's ask. Nothing when this Mac writes it.
- */
-function PenBar({ d, reload }: { d: Docket; reload: () => void }) {
-  const hub = useHub();
-  const toast = useToast();
-  const [busy, setBusy] = useState(false);
-  const node = penAway(d);
-  if (!node) return null;
-  const ask = () => {
-    setBusy(true);
-    post<{ here?: boolean }>(`/api/dockets/${encodeURIComponent(d.id)}/pen`, { action: "ask" })
-      .then(
-        (r) => {
-          toast(r.here ? `${d.id} is written here now` : `${macName(node)} passed ${d.id}'s pen: on its way here`);
-          reload();
-          hub.reload();
-        },
-        (e: Error) => toast(e.message, "error"),
-      )
-      .finally(() => setBusy(false));
-  };
-  return (
-    <div className="pen-away" role="status">
-      <span>{penBanner(node)}</span>
-      <span className="muted">·</span>
-      <button className="link-btn" onClick={ask} disabled={busy} title={`Ask ${macName(node)} for ${d.id}'s pen: this Mac writes it from then`}>
-        {busy ? "Asking…" : "Ask for it"}
-      </button>
-    </div>
-  );
-}
-
 const Title = forwardRef<
   { edit: () => void },
-  { d: Docket; locked?: string | null; onSave: (t: string) => Promise<unknown> }
->(function Title({ d, locked, onSave }, ref) {
+  { d: Docket; onSave: (t: string) => Promise<unknown> }
+>(function Title({ d, onSave }, ref) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(d.title);
   useImperativeHandle(
     ref,
-    () => ({ edit: () => (locked ? undefined : (setValue(d.title), setEditing(true))) }),
-    [d.title, locked],
+    () => ({ edit: () => (setValue(d.title), setEditing(true)) }),
+    [d.title],
   );
   const save = () => {
     const t = value.trim();
@@ -3097,12 +3013,6 @@ const Title = forwardRef<
             (e.preventDefault(), e.stopPropagation(), setEditing(false));
         }}
       />
-    );
-  if (locked)
-    return (
-      <h1 className="title" title={`On ${macName(locked)}'s pen: ask for it to rename`}>
-        <TitleText d={d} />
-      </h1>
     );
   return (
     <h1
@@ -3203,12 +3113,6 @@ const Composer = forwardRef<
       : "note";
   const sugg = suggestions(text, d);
   const staleWhy = staleReason(hub.state, d.live);
-  // A prompt to another Mac's agent while it's busy: that Mac's hub takes
-  // one from here only between turns, never queued.
-  const busyOn =
-    effectiveMode === "agent" && kind === "instruct" && sendMode((leadAgent?.live ?? d.live)?.state, d) === "wait"
-      ? penAway(d)
-      : null;
   const warn =
     (isDirectRemote && primaryRemote
       ? remoteBlock
@@ -3219,10 +3123,7 @@ const Composer = forwardRef<
       : null) ??
     (text.trim() && !isDirectRemote
       ? composeWarning(payload, d, (a) => staleReason(hub.state, a.live))
-      : null) ??
-    (busyOn ? { text: waitsWords(targetName, busyOn), blocked: true } : null) ??
-    // Images are kept by the hub this app came from: another Mac's agent can't open them yet.
-    (tray.length && docketFrom(d.id) ? { text: "Images can't go to another Mac's docket from this app yet: send the words alone, or send it from that Mac's own app.", blocked: true } : null);
+      : null);
   useEffect(() => {
     const done = (e: Event) =>
       (e as CustomEvent<string>).detail === d.id &&
@@ -3253,7 +3154,7 @@ const Composer = forwardRef<
       return;
     }
     const t = prepareComposePayload(text, effectiveMode, leadHandle);
-    if ((!t && !tray.length) || busy || !trayOk.ok || busyOn) return;
+    if ((!t && !tray.length) || busy || !trayOk.ok) return;
     setBusy(true);
     const sending = tray;
     post<ComposeResult>(`/api/dockets/${encodeURIComponent(d.id)}/compose`, {

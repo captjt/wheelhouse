@@ -228,34 +228,6 @@ pub fn still_due(shared: &Shared, ev: &Value) -> Option<Note> {
                 seen,
             })
         }
-        // Another Mac's agent, as its hub said (`fleet::answer`).
-        "needs" if ev["node"].is_string() => {
-            let docket = ev["docket"].as_str()?.to_string();
-            let l = crate::fleet::answer::live_of(&core, &docket, ev["block"].as_str()?)?;
-            if l.state != ev["what"].as_str()? || l.since.as_deref() != ev["updated_at"].as_str() {
-                return None;
-            }
-            let title = core.store.state(&docket).ok()??.title;
-            let app = crate::mirror::app_name(&l.app).to_string();
-            let node = ev["node"].as_str()?;
-            let what = if l.state == "error" { "failed".to_string() } else { l.kind.clone().map(|k| format!("waits on you ({k})")).unwrap_or("waits on you".into()) };
-            Some(Note {
-                title: format!("{app} on {node} {what}"),
-                subtitle: format!("{docket} · {title}"),
-                // Nothing hidden from you in what another Mac said.
-                body: l.msg.as_deref().unwrap_or_default().chars().filter(|c| !crate::approve::hidden(*c)).collect(),
-                path: format!("{base}/#/d/{docket}"),
-                group: format!("wh-{docket}"),
-                kind: "needs",
-                docket: Some(docket),
-                message: None,
-                key: None,
-                sound: if l.state == "error" { "task.error" } else { "input.required" },
-                // Approve and Deny on the banner only when its hub takes them
-                // from this Mac, and the prompt is shown whole.
-                seen: if l.short { serde_json::json!({ "record": l.record, "updated_at": l.since, "msg": l.msg, "block": l.block }) } else { Value::Null },
-            })
-        }
         "needs" => {
             let block = ev["block"].as_str()?;
             let p = core.mirror.panes.get(block)?;
@@ -706,7 +678,6 @@ mod tests {
         let _guard = SinkGuard { prev, path: sink_path.clone() };
 
         let (mut c, docket, _me, worker, binding) = crate::control::live::tests::remote_binding_fixture("b3000000000000000000000000000001");
-        assert!(c.link.phone_origin.is_none(), "pure Fleet v2 control plane has no Fleet v1 phone_origin");
         c.store.push_subscribe("https://push.example/phone1", &B64.encode([4u8; 65]), &B64.encode([1u8; 16]), Some("test")).unwrap();
 
         let mut rx = c.events.subscribe();

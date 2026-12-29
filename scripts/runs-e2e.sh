@@ -13,8 +13,7 @@
 # - One run per request (last, on a hub of its own): 100 identical submits at once make one
 #   run; 100 different submits on 100 dockets make one run each, with no row
 #   lost or doubled.
-# The pen refused while a run starts is the fleet suite's (p6, two Macs),
-# and a share ending its runs is the team suite's.
+# A share ending its runs is the team suite's.
 #
 #   scripts/runs-e2e.sh           # exits non-zero on the first failure
 #   KEEP=1 scripts/runs-e2e.sh    # keep the scratch folder to look at

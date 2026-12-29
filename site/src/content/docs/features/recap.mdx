@@ -4,7 +4,6 @@ description: What happened today, this week or in the last 30 days, as a standup
 ---
 
 import Shot from "../../../components/Shot.astro";
-import Experimental from "../../../components/Experimental.astro";
 
 **Recap** reads the record back to you: what your agents did, what got reviewed
 and merged, what you decided, and the tokens all of it took and what they cost.
@@ -83,17 +82,6 @@ by provider, model and kind of work:
 - **Calls Listener:** When the Calls Listener reads a call transcript, its
   model tokens and API cost are recorded in `usage` under
   `listener:<docket>:<call>` and folded into Recap totals automatically.
-
-## Paired hubs (legacy) <Experimental of="fleet" tag />
-
-With [paired hubs](/fleet/pair/), either Mac's Recap is your work on both:
-each Mac counts its own and asks the other for its part. The totals add both
-up, and **By Mac** shows each Mac's tokens, cost, reviews and work. What the
-other Mac doesn't share with this one (its `fleet.serve`) is counted, never
-named: "… and 3 more on Mac Studio, not shared", and its tokens as "Other
-work on Mac Studio". When the other Mac is asleep or can't answer, Recap says
-so ("Mac Studio's part isn't included: asleep since 9:12") and that the
-totals are this Mac's only.
 
 ## Cost
 

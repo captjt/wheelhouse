@@ -137,18 +137,12 @@ struct Live: Hashable {
     }
     /// The runtime that owns this pane is disconnected, or its remote worker is unreachable:
     /// its state is kept, and actions wait for it to come back.
-    var stale: Bool { j["stale"].bool || away || unreachable }
-    /// Another Mac's pane (`host` names it) that isn't heard from: kept as
-    /// last known, greyed, nothing to press.
-    var away: Bool { j["away"].bool }
-    /// Another Mac's prompt answered only there (no words to check from
-    /// here): that Mac.
-    var answerOn: String? { j["answer_on"].text }
+    var stale: Bool { j["stale"].bool || unreachable }
     /// A permission prompt that says nothing of what it asks, said plainly
     /// (never a blank card); nil when it has words.
     func wordlessAsk(app: String? = nil) -> String? {
         guard state == .blocked, kind == "permission", (msg ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return "\(host.map { "\(macName($0))'s agent" } ?? appName(app ?? self.app)) asks permission; it didn't say for what"
+        return "\(host.map { "\($0)'s agent" } ?? appName(app ?? self.app)) asks permission; it didn't say for what"
     }
     /// The machine it runs on (a Rex host, another Mac, or `worker:<label>`),
     /// none for this Mac.
@@ -165,10 +159,6 @@ struct Live: Hashable {
     /// Quiet stale badge ("Rex lost" or "<worker> unreachable"), or nil when live.
     var staleBadge: String? {
         if unreachable { return "\(worker ?? "worker") unreachable" }
-        if away {
-            if let w = worker { return "\(w) unreachable" }
-            return Fleet.asleepBadge(host)
-        }
         return stale ? "\(runtime) lost" : nil
     }
     var rexSession: String { j["rex_session"].str ?? (remote ? (worker ?? "") : "") }
@@ -198,7 +188,6 @@ struct Live: Hashable {
         o["short"] = .bool(!unreachable && state == "blocked" && digest != nil && isPerm && shortWords)
         o["pickable"] = .bool(!unreachable && state == "blocked" && kind == "question")
         o["steer"] = .bool(!unreachable && supportsSteer(app))
-        if o["away"] == nil { o["away"] = .bool(unreachable) }
         if o["rex_session"] == nil, let w = j["worker"].text { o["rex_session"] = .string(w) }
         if o["pane"] == nil, let a = j["alias"].text { o["pane"] = .string(a) }
         return Live(j: .object(o))
@@ -358,17 +347,6 @@ struct Docket: Hashable, Identifiable {
     var linearAlso: [LinearRef] { j["linear_also"].array.map(LinearRef.init) }
     var review: ReviewRef? { j["review"].object == nil ? nil : ReviewRef(j: j["review"]) }
     var isOpen: Bool { status.isOpen }
-    /// On its page: the Mac its pen can be handed to from here now.
-    var handTo: String? { j["hand_to"].text }
-    /// In a fleet: the Mac that writes it now, its pen's (fleet phase 6).
-    var writer: String? { j["writer"].text }
-    /// The other Mac, when its pen is there: this Mac reads it, and changes
-    /// nothing on it until you ask for the pen. Nil when it's written here,
-    /// outside a fleet, or from an older hub that doesn't say.
-    var penAway: String? {
-        guard j["written_here"].exists, !j["written_here"].bool, let w = writer, !w.isEmpty else { return nil }
-        return w
-    }
     /// It can take an agent now: open, not a Review's or a call's, and no agent working on it.
     /// A hub that lists agents adds one beside those on it.
     var canStartAgent: Bool { isOpen && proto != "review" && !isCall && (hasAgents || live == nil) }
@@ -516,51 +494,6 @@ struct Msg: Hashable, Identifiable {
     var title: String {
         subject ?? body.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? "Message #\(id)"
     }
-}
-
-/// An agent's message to you on another Mac (`fleet_items` in /api/state):
-/// answered from here through that Mac's hub.
-struct FleetMessage: Hashable, Identifiable {
-    let j: JSON
-    var node: String { j["node"].str ?? "" }
-    var entry: String { j["entry"].str ?? "" }
-    var id: String { "fm:\(node):\(entry)" }
-    var docket: String { j["docket"].str ?? "" }
-    var docketTitle: String? { j["title"].text }
-    var from: String { j["from"].str ?? "an agent" }
-    var fromApp: String? { j["from_app"].text }
-    var subject: String? { j["subject"].text }
-    var body: String { j["body"].str ?? "" }
-    /// The words were cut to fit: read them whole on that Mac.
-    var cut: Bool { j["cut"].bool }
-    var options: [String] { j["options"].strings }
-    var createdAt: String? { j["created_at"].text }
-    /// That Mac isn't heard from: greyed, nothing to press.
-    var away: Bool { j["away"].bool }
-    /// Whether that Mac takes this one's answers (fleet.answer there): if
-    /// not, nothing to press.
-    var answers: Bool { j["answers"].bool || j["answers"].isNull }
-    /// Whether it can be answered from here now.
-    var answerableHere: Bool { !away && answers }
-    var who: String { "\(fromApp.map(appName) ?? from) on \(macName(node))" }
-    var title: String {
-        subject ?? body.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? "A message from \(node)"
-    }
-}
-
-/// A review on another Mac that needs you: read only here, answered there.
-struct FleetReview: Hashable, Identifiable {
-    let j: JSON
-    var node: String { j["node"].str ?? "" }
-    var docket: String { j["docket"].str ?? "" }
-    var key: String? { j["key"].text }
-    var id: String { "fr:\(node):\(docket):\(key ?? "")" }
-    var title: String? { j["title"].text }
-    var kind: String? { j["attention"]["kind"].text }
-    var round: Int? { j["attention"]["round"].int }
-    var text: String? { j["attention"]["text"].text }
-    var updatedAt: String? { j["updated_at"].text }
-    var away: Bool { j["away"].bool }
 }
 
 struct Attention: Hashable {
@@ -712,9 +645,6 @@ struct HubState: Hashable {
     let dockets: [Docket]
     let byId: [String: Docket]
     let messages: [Msg]
-    /// What waits on you on the other Macs, on the dockets they serve this one.
-    let fleetMessages: [FleetMessage]
-    let fleetReviews: [FleetReview]
     let review: ReviewStatus?
     let build: BuildStatus?
 
@@ -723,8 +653,6 @@ struct HubState: Hashable {
         dockets = j["dockets"].array.map(Docket.init)
         byId = Dictionary(dockets.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         messages = j["messages"].array.map(Msg.init)
-        fleetMessages = j["fleet_items"]["messages"].array.map(FleetMessage.init).filter { !$0.node.isEmpty && !$0.entry.isEmpty && !$0.docket.isEmpty }
-        fleetReviews = j["fleet_items"]["reviews"].array.map(FleetReview.init).filter { !$0.node.isEmpty && !$0.docket.isEmpty }
         review = j["review"].object == nil ? nil : ReviewStatus(j: j["review"])
         build = j["build"].object == nil ? nil : BuildStatus(j: j["build"])
     }
@@ -858,11 +786,10 @@ struct HubState: Hashable {
     /// Plain-text reason actions are disabled on a stale pane, from `runtimes[].error`.
     func staleReason(for live: Live?) -> String? {
         guard let live, live.stale else { return nil }
-        if live.unreachable || (live.away && live.worker != nil) {
+        if live.unreachable {
             let w = live.worker ?? "the worker"
             return "Not heard from \(w): actions come back once it reconnects"
         }
-        if live.away { return "\(Fleet.waitingOn(live.host)): answer it once it's back" }
         let title = live.runtime
         let err = runtimes.first { $0.name == live.runtimeName }?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
         let msg = (err?.isEmpty == false ? err! : "\(title) isn't running")
@@ -871,11 +798,10 @@ struct HubState: Hashable {
     /// One-line muted reason inside a stale ask callout.
     func staleAnswerReason(for live: Live?) -> String? {
         guard let live, live.stale else { return nil }
-        if live.unreachable || (live.away && live.worker != nil) {
+        if live.unreachable {
             let w = live.worker ?? "the worker"
             return "Not heard from \(w): you can answer once it reconnects."
         }
-        if live.away { return "\(Fleet.waitingOn(live.host)): you can answer once it's back." }
         let title = live.runtime
         let err = runtimes.first { $0.name == live.runtimeName }?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
         let msg = (err?.isEmpty == false ? err! : "\(title) isn't running")
@@ -1313,10 +1239,6 @@ struct Concern: Hashable, Identifiable {
     var reason: String? { j["reason"].text }
     /// Suggested CLI actions from the hub.
     var actions: [String] { j["actions"].strings }
-    /// Another Mac's, said by it (a build that stopped there): read only here.
-    var node: String? { j["node"].text }
-    /// That Mac isn't heard from.
-    var away: Bool { j["away"].bool }
     /// A memory conflict's memory: the id in its link (`/memory/<repo>/@<id>`).
     var memory: String? {
         guard kind == "memory-conflict", let h = j["href"].str, let r = h.range(of: "/@") else { return nil }
@@ -1347,23 +1269,6 @@ struct Concern: Hashable, Identifiable {
     /// Whether this quarantined run item expects Resolve rather than Retry (stalled while stopping).
     var prefersResolve: Bool {
         actions.contains { $0.hasPrefix("wh run resolve ") }
-    }
-
-    /// Whether this quarantined item lives on another Mac (no local actions on this hub).
-    var remoteQuarantinedWords: String? {
-        guard kind == "quarantined", let node, !node.isEmpty else { return nil }
-        let resolvedAlias: String
-        if let alias, !alias.isEmpty {
-            resolvedAlias = alias
-        } else if let show = actions.first(where: { $0.hasPrefix("wh run show ") }) {
-            resolvedAlias = String(show.dropFirst("wh run show ".count)).trimmingCharacters(in: .whitespaces)
-        } else {
-            resolvedAlias = ""
-        }
-        let mac = macName(node)
-        return resolvedAlias.isEmpty
-            ? "It's on \(mac): settle it there."
-            : "It's on \(mac): wh run show \(resolvedAlias) there, and retry or mark it lost there."
     }
 
     var symbol: String {
@@ -1485,33 +1390,19 @@ func firstLine(_ s: String?) -> String? {
     }.first { !$0.isEmpty }
 }
 
-/// A node's name to show: the Mac's own name as the hub has it ("MacBook
-/// Pro"), else its node id. Display only.
-func macName(_ node: String) -> String {
-    if node.isEmpty { return "The other Mac" }
-    return Fleet.names[node] ?? node
-}
-
-/// A `pen` entry, said plainly (docs/record.md): what was done with the pen,
-/// after who did it. `hub` when the fleet log brought it home, not a person.
-/// Display only; anything not a string reads as missing.
+/// A historical `pen` entry, said plainly (docs/record.md): what was done
+/// with the pen, after who did it. `hub` when the fleet log brought it home,
+/// not a person. Display only; anything not a string reads as missing.
 func penSaid(_ data: JSON) -> (hub: Bool, text: String) {
     // Strings only: `str` would read a number as one.
     func s(_ j: JSON) -> String? { if case let .string(v) = j { return v } else { return nil } }
     let req = data["request"]
-    let to = macName(s(data["to"]) ?? "")
+    let to = s(data["to"]).flatMap { $0.isEmpty ? nil : $0 } ?? "another Mac"
     if s(req["how"]) == "reclaim" {
-        return (true, "brought the pen home to \(to): the fleet log revoked \(macName(s(req["revoked"]) ?? ""))")
+        let revoked = s(req["revoked"]).flatMap { $0.isEmpty ? nil : $0 } ?? "another Mac"
+        return (true, "brought the pen home to \(to): the fleet log revoked \(revoked)")
     }
     let w = data["work"]
     let work = w.object != nil ? ", with its work on \(s(w["branch"]).flatMap { $0.isEmpty ? nil : $0 } ?? "its branch")\(w["snapshot"].bool ? " and changes not committed" : "")" : ""
     return (false, "\(s(req["how"]) == "ask" ? "asked for the pen on \(to)" : "handed the pen to \(to)")\(work)")
-}
-
-/// Agents at work on a docket here when you hand its pen: whether to hand it anyway.
-struct PenAsk: Identifiable, Hashable {
-    let docket: String
-    let to: String
-    let agents: [String]
-    var id: String { docket }
 }

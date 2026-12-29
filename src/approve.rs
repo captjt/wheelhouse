@@ -300,19 +300,13 @@ impl Drop for Answering {
     }
 }
 
-/// Approve (`true`) or deny (`false`) the prompt on a docket's agent: from
-/// this Mac, or (`via`) from a peer's hub that may answer it.
-pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, via: Option<&crate::fleet::answer::Via>) -> Result<Value> {
+/// Approve (`true`) or deny (`false`) the prompt on a docket's agent.
+pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -> Result<Value> {
     let verb = if approve { "approve" } else { "deny" };
     // A pane another Mac's worker drives: answered by that worker, by its
     // binding, checked against the prompt it reads there now.
     let remote = crate::control::bindings::remote_on(&shared.lock(), docket, seen.block.as_deref()).map_err(|e| anyhow!(e))?;
     if let Some(b) = remote {
-        // Another Mac's forwarded answer never takes this path: who asked
-        // would be its word alone.
-        if via.is_some() {
-            bail!("That agent runs on another Mac's worker: answer it from this hub's own Wheelhouse, not one forwarded from another Mac. Nothing was sent.");
-        }
         return answer_remote(shared, approve, seen, &b).await;
     }
     let (session, block, app, mirrored) = {
@@ -369,28 +363,16 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen, v
         }
     };
     let keys = if approve { yes } else { no };
-    // A peer's answer: still one this hub takes, right before the key.
-    if let Some(v) = via {
-        v.still(&shared.lock(), docket, &block).map_err(|e| anyhow!(e))?;
-    }
     // From here a key may have gone in, whatever fails.
-    runtime::for_id(&block)
-        .keys(&session, &block, keys)
-        .await
-        .map_err(|e| anyhow::Error::new(crate::fleet::answer::MaybeIn(format!("{e:#}. The key may have gone in: look at the pane before answering again."))))?;
+    runtime::for_id(&block).keys(&session, &block, keys).await.map_err(|e| anyhow!("{e:#}. The key may have gone in: look at the pane before answering again."))?;
     // The key went in: say so even if the record can't be written now.
     let recorded = {
         let mut core = shared.lock();
         let owner = core.owner.clone();
-        // Who decided: this Mac's owner, or what the other Mac says sent it.
-        let by = via.map_or_else(|| json!(owner), |v| v.by.clone());
-        let mut data = json!({ "decision": verb, "by": by, "kind": "permission", "record": seen.record, "keys": keys, "block": block });
+        let mut data = json!({ "decision": verb, "by": owner, "kind": "permission", "record": seen.record, "keys": keys, "block": block });
         // Answered with nothing said of what it asked: the record says so.
         if wordless(live_msg.as_deref()) {
             data["wordless"] = json!(true);
-        }
-        if let Some(v) = via {
-            v.mark(&mut data);
         }
         match core.append(docket, "approval", &Who::Hub, live_msg, data) {
             Ok(_) => true,
@@ -438,7 +420,7 @@ async fn answer_remote(shared: &Shared, approve: bool, seen: &Seen, b: &crate::c
     let a = crate::control::bindings::answer(shared, b.binding_id, &req, shown).await.map_err(|e| anyhow!(e.message))?;
     match a.result {
         "confirmed" => Ok(json!({ "answer": verb, "cleared": a.cleared, "recorded": true, "now": if a.cleared { "answered" } else { "still waiting" }, "binding": b.binding_id })),
-        "uncertain" => Err(anyhow::Error::new(crate::fleet::answer::MaybeIn(a.why.unwrap_or_default()))),
+        "uncertain" => bail!("{}", a.why.unwrap_or_default()),
         _ => bail!("{}", a.why.unwrap_or_else(|| "Nothing was sent.".into())),
     }
 }

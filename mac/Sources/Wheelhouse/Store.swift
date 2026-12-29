@@ -27,18 +27,10 @@ struct InboxItem: Identifiable, Hashable {
     var agent: DocketAgent? = nil
     /// What it's doing: the prompt it waits on.
     var live: Live? = nil
-    /// An agent's message to you on another Mac.
-    var fleetMsg: FleetMessage? = nil
-    /// A review on another Mac that needs you: read only here.
-    var fleetReview: FleetReview? = nil
-    /// The other Mac it's on, when it's another Mac's.
-    var node: String? = nil
     /// A Fleet v2 remote worker binding's permission prompt (answered via `/api/v1/bindings/{b}/answer`).
     var remotePrompt: RemotePromptAsk? = nil
     /// The enrolled worker label when this Inbox item comes from a Fleet v2 remote worker.
     var remoteWorker: String? = nil
-    /// That Mac isn't heard from: greyed, nothing to press.
-    var away: Bool { fleetMsg?.away == true || fleetReview?.away == true || live?.away == true }
 
     /// Which agent, when its docket has more than one on it.
     var who: String? { docket?.several == true ? agent?.label : nil }
@@ -47,8 +39,7 @@ struct InboxItem: Identifiable, Hashable {
 
     static func == (a: InboxItem, b: InboxItem) -> Bool {
         a.id == b.id && a.line == b.line && a.docket == b.docket && a.msg == b.msg && a.pr == b.pr
-            && a.live == b.live && a.fleetMsg == b.fleetMsg && a.fleetReview == b.fleetReview
-            && a.node == b.node && a.remotePrompt == b.remotePrompt && a.remoteWorker == b.remoteWorker
+            && a.live == b.live && a.remotePrompt == b.remotePrompt && a.remoteWorker == b.remoteWorker
     }
     func hash(into h: inout Hasher) { h.combine(id) }
 }
@@ -671,37 +662,25 @@ final class Store {
             let what = a.kind == "ready" ? [draftLine(p) ?? a.text, p.waitsWhy.map { "waits for you: \($0)" }].compactMap { $0 }.joined(separator: " · ") : a.text
             items.append(InboxItem(kind: .review, docket: d, docketId: p.docket ?? p.key, title: d?.title ?? "Review \(p.key)\(p.title.map { ": \($0)" } ?? "")", line: "\(attention[a.kind] ?? "Needs you") (round \(a.round)): \(what)", at: p.updatedAt, msg: nil, pr: p, id: "rv:\(p.fullKey)"))
         }
-        for r in state.fleetReviews {
-            let d = state.byId[r.docket]
-            let round = r.round.map { " (round \($0))" } ?? ""
-            let line = "\(r.kind.flatMap { attention[$0] } ?? "Needs you")\(round): \(r.text ?? r.title ?? "") · answer on \(macName(r.node))"
-            items.append(InboxItem(kind: .review, docket: d, docketId: r.docket, title: d?.title ?? "Review \(r.key ?? r.docket)\(r.title.map { ": \($0)" } ?? "")", line: line, at: r.updatedAt, msg: nil, pr: nil, id: r.id, fleetReview: r, node: r.node))
-        }
         for m in state.messages {
             let d = m.docket.flatMap { state.byId[$0] }
             items.append(InboxItem(kind: .message, docket: d, docketId: m.docket ?? "#\(m.id)", title: d?.title ?? m.title, line: "\(m.who): \(m.title)", at: m.createdAt, msg: m, pr: nil, id: "m\(m.id)"))
         }
-        for m in state.fleetMessages {
-            let d = state.byId[m.docket]
-            items.append(InboxItem(kind: .message, docket: d, docketId: m.docket, title: d?.title ?? m.docketTitle ?? m.title, line: "\(m.who): \(m.title)", at: m.createdAt, msg: nil, pr: nil, id: m.id, fleetMsg: m, node: m.node))
-        }
         // One for each agent that needs you, not one for each docket: the
         // lead's is the docket's own (its id), the others' are by block.
-        let presence = state.j["presence"]
         for d in state.dockets {
-            let node = Fleet.node(of: d.id, presence: presence)
             for (i, (a, l)) in d.lives.enumerated() {
                 let id = i == 0 ? d.id : "\(d.id)@\(a?.block ?? "\(i)")"
                 let name = a.map { d.several ? $0.label : appName($0.app) } ?? appName(d.agent?.app)
                 switch l.state {
                 case .blocked:
-                    items.append(InboxItem(kind: .blocked, docket: d, docketId: d.id, title: d.title, line: l.msg.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? l.wordlessAsk(app: a?.app) ?? "\(name) needs you", at: l.since, msg: nil, pr: nil, id: id, agent: a, live: l, node: node))
+                    items.append(InboxItem(kind: .blocked, docket: d, docketId: d.id, title: d.title, line: l.msg.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? l.wordlessAsk(app: a?.app) ?? "\(name) needs you", at: l.since, msg: nil, pr: nil, id: id, agent: a, live: l))
                 case .error where d.isOpen:
-                    items.append(InboxItem(kind: .error, docket: d, docketId: d.id, title: d.title, line: l.msg ?? "Failed", at: l.since, msg: nil, pr: nil, id: id, agent: a, live: l, node: node))
+                    items.append(InboxItem(kind: .error, docket: d, docketId: d.id, title: d.title, line: l.msg ?? "Failed", at: l.since, msg: nil, pr: nil, id: id, agent: a, live: l))
                 case .done where d.isOpen:
                     // The docket's last turn is the lead's, or the only one's.
                     let said = i == 0 ? firstLine(d.lastTurn) : nil
-                    items.append(InboxItem(kind: .done, docket: d, docketId: d.id, title: d.title, line: said ?? "Finished its turn", at: l.since ?? d.updatedAt, msg: nil, pr: nil, id: id, agent: a, live: l, node: node))
+                    items.append(InboxItem(kind: .done, docket: d, docketId: d.id, title: d.title, line: said ?? "Finished its turn", at: l.since ?? d.updatedAt, msg: nil, pr: nil, id: id, agent: a, live: l))
                 default: break
                 }
             }
@@ -725,7 +704,6 @@ final class Store {
                 id: "rp:\(rp.binding)",
                 agent: agent,
                 live: d?.remoteAgents.first(where: { $0.binding == rp.binding }),
-                node: rp.worker,
                 remotePrompt: rp,
                 remoteWorker: rp.worker
             ))
@@ -748,7 +726,6 @@ final class Store {
                     id: "rp:\(rp.binding)",
                     agent: agent,
                     live: d?.remoteAgents.first(where: { $0.binding == rp.binding }),
-                    node: rp.worker,
                     remotePrompt: rp,
                     remoteWorker: rp.worker
                 ))
@@ -770,7 +747,6 @@ final class Store {
                     id: "rp:\(binding)",
                     agent: agent,
                     live: rl,
-                    node: a.worker,
                     remotePrompt: nil,
                     remoteWorker: a.worker
                 ))
@@ -790,7 +766,6 @@ final class Store {
                     id: "re:\(binding)",
                     agent: agent,
                     live: rl,
-                    node: a.worker,
                     remotePrompt: nil,
                     remoteWorker: a.worker
                 ))
@@ -818,7 +793,6 @@ final class Store {
                         id: "rp:\(b)",
                         agent: agent,
                         live: rl,
-                        node: rl.worker,
                         remotePrompt: rp,
                         remoteWorker: rl.worker
                     ))
@@ -836,7 +810,6 @@ final class Store {
                         id: "re:\(b)",
                         agent: agent,
                         live: rl,
-                        node: rl.worker,
                         remotePrompt: nil,
                         remoteWorker: rl.worker
                     ))
@@ -854,7 +827,6 @@ final class Store {
                         id: "rd:\(b)",
                         agent: agent,
                         live: rl,
-                        node: rl.worker,
                         remotePrompt: nil,
                         remoteWorker: rl.worker
                     ))
@@ -1018,34 +990,6 @@ final class Store {
         Task {
             guard let r = await act("/api/dockets/\(id)/standing", ["key": key]) else { return }
             toast("Standing in \(r["repo"].str ?? "the repo")'s notes: \(r["rule"].str ?? key)")
-        }
-    }
-
-    /// Ask the Mac holding a docket's pen for it (fleet phase 6): it comes
-    /// here now, or the hub says why not (that Mac asleep, say).
-    func askPen(_ id: String, from node: String) {
-        Task {
-            guard let r = await act("/api/dockets/\(id)/pen", ["action": "ask"], slow: true) else { return }
-            toast(r["here"].bool ? "\(id) is written here now" : "\(macName(node)) passed \(id)'s pen: on its way here")
-        }
-    }
-
-    /// Hand a docket's pen to `to` (fleet phase 6), a person's. Agents at
-    /// work on it here: refused, nothing moved, and their names returned
-    /// for you to confirm (then `force`).
-    func handPen(_ id: String, to: String, force: Bool = false) async -> [String] {
-        do {
-            let r = try await hub.post("/api/dockets/\(id)/pen", ["action": "give", "to": to, "force": force], slow: true)
-            let kept = r["kept"].text.map { "; your worktree here is kept as it was (\($0))" } ?? ""
-            toast("\(id)'s pen went to \(macName(to)): it writes \(id) now\(kept)")
-            reload()
-            return []
-        } catch let e as HubError where e.status == 409 && !force && !e.body["agents"].array.isEmpty {
-            return e.body["agents"].array.compactMap(\.text)
-        } catch {
-            toast(Self.words(error), error: true)
-            reload()
-            return []
         }
     }
 
@@ -1315,16 +1259,6 @@ final class Store {
         if let choice { b["choice"] = choice }
         guard let r = await act("/api/messages/\(m.id)/reply", b) else { return false }
         toast("\(choice.map { "Chose \($0)" } ?? "Replied") · it goes to \(r["to"].str ?? m.who) between turns")
-        return true
-    }
-
-    /// Answer another Mac's agent's message to you: sent to that Mac's hub
-    /// now, never queued.
-    func replyThere(_ m: FleetMessage, _ body: String, choice: String? = nil) async -> Bool {
-        var b: [String: Any] = ["docket": m.docket, "entry": m.entry, "body": body, "nonce": Self.pressNonce()]
-        if let choice { b["choice"] = choice }
-        guard await act("/api/fleet/reply", b) != nil else { return false }
-        toast("\(choice.map { "Chose \($0)" } ?? "Replied") · \(m.node) took it")
         return true
     }
 

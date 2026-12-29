@@ -3,7 +3,6 @@ import { actorName, post, type Decision, type Docket, type EntryView } from "./a
 import { IconEdit, IconHistory, IconIssue } from "./icons";
 import { agoLong, stamp, useHub } from "./live";
 import { Kbd, Modal, Prose, useToast } from "./ui";
-import { docketFrom } from "./hubs.ts";
 import { MarkdownEditor, type EditorHandle } from "./Editor";
 import { renderMarkdown, toggleTask } from "./markdown";
 import { stillAdding } from "./images";
@@ -20,7 +19,7 @@ function author(e: { actor: EntryView["actor"]; data: EntryView["data"] }, d: Do
  * The docket's living spec: what it's for, how you'll know it's done, what's
  * out of scope. Each edit is a new version on the record, by whoever made it.
  */
-export function IntentSection({ d, entries, onSaved, locked }: { d: Docket; entries: EntryView[]; onSaved: () => void; locked?: string | null }) {
+export function IntentSection({ d, entries, onSaved }: { d: Docket; entries: EntryView[]; onSaved: () => void }) {
   const toast = useToast();
   const me = useHub().state?.team?.workspace?.you;
   const [editing, setEditing] = useState(false);
@@ -35,9 +34,7 @@ export function IntentSection({ d, entries, onSaved, locked }: { d: Docket; entr
   // A Review's intent comes from its PR, not the issue's description.
   const linearAhead = d.protocol !== "review" && !!d.linear?.description && intent?.source !== "linear" && d.linear.description.trim() !== (intent?.body ?? "").trim() && !!intent;
 
-  // Written on the other Mac now (its pen is there): read here, changed there.
   const edit = () => {
-    if (locked) return;
     setText(intent?.body ?? "");
     setEditing(true);
     window.setTimeout(() => area.current?.focus(), 0);
@@ -93,11 +90,9 @@ export function IntentSection({ d, entries, onSaved, locked }: { d: Docket; entr
               <IconHistory size={13} /> History
             </button>
           )}
-          {!locked && (
-            <button className="btn btn-ghost btn-small" onClick={edit} title="Write what this docket is for, how you'll know it's done, and what's out of scope">
-              Add intent
-            </button>
-          )}
+          <button className="btn btn-ghost btn-small" onClick={edit} title="Write what this docket is for, how you'll know it's done, and what's out of scope">
+            Add intent
+          </button>
         </div>
         {history && <IntentHistory d={d} me={me} versions={versions} onClose={() => setHistory(false)} />}
       </section>
@@ -119,13 +114,13 @@ export function IntentSection({ d, entries, onSaved, locked }: { d: Docket; entr
             <IconHistory size={13} /> History
           </button>
         )}
-        {!editing && intent && !locked && (
+        {!editing && intent && (
           <button className="btn btn-ghost btn-small" onClick={edit} title="Edit the intent">
             <IconEdit size={13} /> Edit
           </button>
         )}
       </div>
-      {linearAhead && !editing && !locked && (
+      {linearAhead && !editing && (
         <div className="intent-notice">
           <IconIssue size={14} />
           <span>
@@ -145,12 +140,11 @@ export function IntentSection({ d, entries, onSaved, locked }: { d: Docket; entr
             onChange={setText}
             onSubmit={save}
             onCancel={() => setEditing(false)}
-            // Images are kept by the hub this app came from: not on another Mac's docket (fleet phase 8).
-            images={!docketFrom(d.id)}
+            images
             placeholder={"What must be true when this is done?\n\n## Acceptance\n- [ ] …\n\n## Out of scope\n- …"}
             footer={
               <div className="intent-bar">
-                <span className="muted small">{stillAdding(text) ? "Adding images…" : docketFrom(d.id) ? "Each save is a new version on the record, signed as you. Images go in from that Mac's own app." : "Each save is a new version on the record, signed as you. Paste or drop a mockup to put it in."}</span>
+                <span className="muted small">{stillAdding(text) ? "Adding images…" : "Each save is a new version on the record, signed as you. Paste or drop a mockup to put it in."}</span>
                 <span className="spacer" />
                 <button className="btn btn-small" onClick={() => setEditing(false)}>
                   Cancel
@@ -164,10 +158,10 @@ export function IntentSection({ d, entries, onSaved, locked }: { d: Docket; entr
         </div>
       ) : intent?.body.trim() ? (
         <div className="intent-body" onDoubleClick={edit}>
-          <Prose text={intent.body} onTask={locked ? undefined : tick} />
+          <Prose text={intent.body} onTask={tick} />
         </div>
       ) : (
-        <button className="intent-empty" onClick={edit} disabled={!!locked}>
+        <button className="intent-empty" onClick={edit}>
           Write the intent: what this docket is for, how you'll know it's done, and what's out of scope. Agents read it with <code>wh brief</code>.
         </button>
       )}

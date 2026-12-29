@@ -34,7 +34,6 @@ import {
   type RemoteAgent,
 } from "./bindings";
 import { fetchV1 } from "./book";
-import { composeMode, penAway, waitsWords } from "./fleet";
 import type { GhosttyCanvasHandle } from "./GhosttyCanvas";
 import {
   AppAvatar,
@@ -121,7 +120,6 @@ export function AgentTerminal({
       ? `${appName(agent?.app)} (${agentLabel(agent)})`
       : appName(agent?.app);
   const rt = matchedRemote ? "Rex" : agent?.block ? runtimeTitle(runtimeOf(agent.block)) : paneRuntime(d);
-  const away = !matchedRemote && penAway(d ?? {});
 
   const whyCompose =
     staleWhy ??
@@ -141,12 +139,11 @@ export function AgentTerminal({
             ? `The pane isn't open in ${rt}.`
             : null);
 
-  const mode = matchedRemote ? "send" : composeMode(state ?? undefined, d ?? {});
-  const queues = !matchedRemote && mode === "queue";
+  const queues = !matchedRemote && (state === "working" || state === "starting" || state === "blocked");
   const canSteer = matchedRemote
     ? canSteerRemote(matchedRemote) && !remoteBlock
     : (state === "working" || state === "starting") && !!dLive?.steer;
-  const readOnly = isRemote || !!away || !!staleWhy || gone || !state;
+  const readOnly = isRemote || !!staleWhy || gone || !state;
 
   const remoteAsk = matchedRemote ? remotePromptAsk(id, matchedRemote) : null;
   const remoteQuestion =
@@ -173,7 +170,7 @@ export function AgentTerminal({
   const sendMessage = useCallback(
     (steer = false) => {
       const t = text.trim();
-      if (!t || busy || whyCompose || (steer ? !canSteer : mode === "wait")) return;
+      if (!t || busy || whyCompose || (steer && !canSteer)) return;
       setBusy(true);
       if (matchedRemote) {
         void sendRemote(fetchV1, id, matchedRemote, t, pressNonce(), steer).then((r) => {
@@ -228,7 +225,7 @@ export function AgentTerminal({
         },
       );
     },
-    [text, busy, whyCompose, canSteer, mode, matchedRemote, id, agent?.block, app, phone, toast, hub, reloadRemote],
+    [text, busy, whyCompose, canSteer, matchedRemote, id, agent?.block, app, phone, toast, hub, reloadRemote],
   );
 
   const paneSubLabel = matchedRemote
@@ -329,21 +326,19 @@ export function AgentTerminal({
                 <span>Focus</span>
               </button>
             ) : (
-              !away && (
-                <button
-                  type="button"
-                  className="gt-head-btn"
-                  disabled={!!staleWhy}
-                  onClick={() => !staleWhy && hub.openInRex(id, agent?.block)}
-                  title={
-                    staleWhy ??
-                    (onThisMac() ? `Open this pane in ${rt}` : `Show this pane in ${rt} on the Mac`)
-                  }
-                >
-                  <IconTerminal size={13} />
-                  <span>{onThisMac() ? `Open in ${rt}` : "Show on Mac"}</span>
-                </button>
-              )
+              <button
+                type="button"
+                className="gt-head-btn"
+                disabled={!!staleWhy}
+                onClick={() => !staleWhy && hub.openInRex(id, agent?.block)}
+                title={
+                  staleWhy ??
+                  (onThisMac() ? `Open this pane in ${rt}` : `Show this pane in ${rt} on the Mac`)
+                }
+              >
+                <IconTerminal size={13} />
+                <span>{onThisMac() ? `Open in ${rt}` : "Show on Mac"}</span>
+              </button>
             ))}
           {headerExtra}
         </div>
@@ -428,11 +423,9 @@ export function AgentTerminal({
                 whyCompose ||
                 (matchedRemote
                   ? `Message ${matchedRemote.alias} on ${matchedRemote.worker}…`
-                  : mode === "wait" && away
-                    ? waitsWords(app, away)
-                    : queues
-                      ? `Queue follow-up for ${app}…`
-                      : `Message or dictate to ${app}…`)
+                  : queues
+                    ? `Queue follow-up for ${app}…`
+                    : `Message or dictate to ${app}…`)
               }
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
@@ -473,7 +466,7 @@ export function AgentTerminal({
             <button
               type="submit"
               className="btn btn-small btn-primary"
-              disabled={!text.trim() || busy || !!whyCompose || mode === "wait"}
+              disabled={!text.trim() || busy || !!whyCompose}
               aria-label="Send message"
             >
               <IconSend size={13} />
@@ -595,7 +588,7 @@ export function DocketTerminalView({
               ? `The session ended (${d.released}).`
               : `No pane is currently open in ${paneRuntime(d)} for this docket.`}
           </p>
-          {d.status !== "done" && d.status !== "dropped" && !penAway(d) && (
+          {d.status !== "done" && d.status !== "dropped" && (
             <button
               type="button"
               className="btn btn-primary"

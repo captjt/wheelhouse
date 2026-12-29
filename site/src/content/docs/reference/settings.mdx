@@ -77,7 +77,7 @@ sentence worked out from your config:
 | **Costs** | Custom token prices for Recap, in US dollars per million tokens |
 | **Setup** | Linear and Anthropic keys in the Keychain, Claude Code, Codex, and Antigravity hooks, Pi's extension, the agent skill, Tailscale publishing, and live agent panes. In Wheelhouse.app, this is **Setup & Hub**, adding remote Studio control-plane mode and the Enroll/Leave card |
 | **Lua & files** | Read-only viewer for `review.lua` and `build.lua`, backup history and restore, and the one-time move from `review.lua` to `settings.json` |
-| **Hub** | Host guard and owner token controls (`hub.allowed_hosts`, `hub.require_owner_token`), this Mac's place among [paired hubs](#paired-hubs) <Experimental of="fleet" tag />, and read-only environment settings for the hub process (`WH_HTTP`, `WH_TAILNET`, `WH_SOCKET`, `WH_CONTROL`, `WH_LOCAL`, `WH_WORKER_CONFIG`, `WH_GIT_HOST`, `WH_PUBLISHER_GIT`, `WH_PUBLISHER_GH`, paths, and tool paths) |
+| **Hub** | Host guard and owner token controls (`hub.allowed_hosts`, `hub.require_owner_token`), this Mac's [hub identity](#hub-identity) (`fleet.node`, `fleet.prefix`), and read-only environment settings for the hub process (`WH_HTTP`, `WH_TAILNET`, `WH_SOCKET`, `WH_CONTROL`, `WH_LOCAL`, `WH_WORKER_CONFIG`, `WH_GIT_HOST`, `WH_PUBLISHER_GIT`, `WH_PUBLISHER_GH`, paths, and tool paths) |
 | **Display** | Per-device defaults for layout, grouping, ordering, density, font size, visible row fields, landing view, sidebar items (including **Traffic** and **Effects**), saved views (including the **Worker** filter), and phone tabs |
 
 ### Runs and workers
@@ -117,19 +117,15 @@ Under **Review** and **Build**, for each repo:
 | `review.repos.<repo>.placement`, `build.repos.<repo>.placement` | `auto` | Where the repo's reviewers, checkers and builders run: `auto`, `pool:<name>` or `pin:<label>` |
 | `review.repos.<repo>.requires`, `build.repos.<repo>.requires` | `[]` | What a worker needs for them, such as `xcode` or `os:macos` |
 
-### Paired hubs
+### Hub identity
 
-Under **Hub**, for [two paired hubs](/fleet/pair/) <Experimental of="fleet" tag />. Set them on each Mac.
+Under **Hub**. Give each hub its own name and docket letter so dockets on
+different Macs stay distinct.
 
 | Key | Label | Default | What it does |
 | --- | --- | --- | --- |
-| `fleet.node` | Node id | unset | This Mac's id in the fleet, such as `mbp` or `studio`: 2 to 12 lowercase letters and digits, starting with a letter, and not `local`, `hub`, `me` or another word Wheelhouse uses. In every entry it signs, so it's for life. Takes effect when the hub starts again |
-| `fleet.prefix` | Docket prefix | unset, which means `D` | The capital letter this Mac numbers its dockets under. Never `F`. A new Mac's hub needs it, with `fleet.node`, before its first start. For life; takes effect when the hub starts again |
-| `fleet.serve` | Served to the fleet | `["memory:*"]` | Which of this Mac's dockets the other Mac copies, read only: `memory:*`, `memory:owner/name`, `owner/name`, `owner/*`, or `*`. Empty, only the fleet log goes. See [what each Mac serves](/fleet/pair/#choose-what-each-mac-serves) |
-| `fleet.answer` | Answered from | `[]` | The other Mac, by node id, that may answer this Mac's agents' prompts, read their screens and type to them, on the dockets it serves it |
-| `fleet.phone_origin` | Phone through | unset | The Mac, by node id, whose hub pushes to your phone for both Macs. Set the same on both. See [your phone through one Mac](/fleet/answer/#your-phone-through-one-mac) |
-
-`fleet.serve`, `fleet.answer` and `fleet.phone_origin` take effect at once.
+| `fleet.node` | Node id | unset | This Mac's id, such as `mbp` or `studio`: 2 to 12 lowercase letters and digits, starting with a letter, and not `local`, `hub`, `me` or another word Wheelhouse uses. In every entry it signs, so it's for life. Takes effect when the hub starts again |
+| `fleet.prefix` | Docket prefix | unset, which means `D` | The capital letter this Mac numbers its dockets under (`F` is reserved). A new Mac's hub needs it, with `fleet.node`, before its first start. For life; takes effect when the hub starts again |
 
 ### Build's gates
 

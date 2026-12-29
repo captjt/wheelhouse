@@ -762,8 +762,8 @@ pub(crate) fn same_asking(r: &Record, since: Option<&str>) -> bool {
 }
 
 /// Answer the picker on a docket's agent: `act`, checked against the pane
-/// as it is now. From this Mac, or (`via`) from a peer's hub that may.
-pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate::fleet::answer::Via>) -> Result<Value> {
+/// as it is now.
+pub async fn answer(shared: &Shared, docket: &str, act: &Act) -> Result<Value> {
     let (session, block, app, mirrored) = {
         let core = shared.lock();
         let st = core.store.state(docket)?.ok_or_else(|| anyhow!("no docket {docket}"))?;
@@ -801,10 +801,6 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate
 
     // From the first key on, something went in: whatever happens, say what,
     // on the record and to you, and never send the rest blind.
-    // A peer's answer: still one this hub takes, right before the first key.
-    if let Some(v) = via {
-        v.still(&shared.lock(), docket, &block).map_err(|e| anyhow!(e))?;
-    }
     let mut done: Vec<String> = Vec::new();
     let mut failed: Option<anyhow::Error> = None;
     for (i, step) in steps.iter().enumerate() {
@@ -839,7 +835,7 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate
         if matches!(steps.first(), Some(Step::Text(_))) && !runtime::pasted(&e) {
             return Err(e.context("Nothing was sent"));
         }
-        return Err(anyhow::Error::new(crate::fleet::answer::MaybeIn(format!("{e:#}. It may have gone in: look at the pane before answering again."))));
+        bail!("{e:#}. It may have gone in: look at the pane before answering again.");
     }
 
     // Something went in: say so even if the record can't be written now.
@@ -850,11 +846,7 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate
         let choice = act.n.and_then(|n| before.options.iter().find(|o| o.n == n)).map(|o| if o.kind == Kind::Other { typed.clone().unwrap_or_default() } else { o.label.clone() });
         let keys: Vec<String> = steps.iter().flat_map(|s| if let Step::Keys(ks) = s { ks.clone() } else { Vec::new() }).collect();
         let body = if failed.is_some() { format!("{said} (only partly: {})", done.join(", then ")) } else { said.clone() };
-        let by = via.map_or_else(|| json!(owner), |v| v.by.clone());
-        let mut data = json!({ "decision": "answer", "by": by, "kind": "question", "action": act.action, "question": (!before.review).then(|| before.question.clone()), "choice": choice, "keys": keys, "partial": failed.is_some(), "block": block });
-        if let Some(v) = via {
-            v.mark(&mut data);
-        }
+        let data = json!({ "decision": "answer", "by": owner, "kind": "question", "action": act.action, "question": (!before.review).then(|| before.question.clone()), "choice": choice, "keys": keys, "partial": failed.is_some(), "block": block });
         match core.append(docket, "approval", &Who::Hub, Some(body), data) {
             Ok(_) => true,
             Err(e) => {
@@ -864,10 +856,7 @@ pub async fn answer(shared: &Shared, docket: &str, act: &Act, via: Option<&crate
         }
     };
     if let Some(e) = failed {
-        return Err(anyhow::Error::new(crate::fleet::answer::MaybeIn(format!(
-            "Only part of that went in ({}), then: {e:#}. Look at the pane before answering again.",
-            done.join(", then ")
-        ))));
+        bail!("Only part of that went in ({}), then: {e:#}. Look at the pane before answering again.", done.join(", then "));
     }
 
     // The picker as it is now: the next question, the review, or gone. A

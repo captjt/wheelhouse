@@ -95,9 +95,9 @@ pub fn run() -> Result<()> {
         }
     }
     if status["hooks"] == true {
-        r.ok("hooks", "Claude Code's hooks are on: prompts, turns and /clear reach the record");
+        r.ok("hooks", "agent hooks are on: prompts, turns, /clear, and automatic memory reach the record");
     } else {
-        r.warn("hooks", "Claude Code's hooks are off: dockets get no prompts, turns or names", "wh hooks install");
+        r.warn("hooks", "agent hooks are off: dockets get no prompts, turns, names, or automatic memory", "wh hooks install");
     }
 
     println!("\nTools");
@@ -355,7 +355,7 @@ fn waiting_lines(rows: &[(String, i64, String)], now: time::OffsetDateTime) -> V
             (
                 "records".to_string(),
                 format!("{docket}: {entries} for its pen, queued {at}"),
-                format!("{age} old: they go on the record when {docket}'s pen is back here (wh pen ask {docket}); never dropped"),
+                format!("{age} old: they go on the record when {docket} is writable here again; never dropped"),
             )
         })
         .collect()
@@ -446,7 +446,7 @@ mod tests {
         let rows = vec![("D-62".to_string(), 2, "2026-12-12T21:40:05.010Z".to_string()), ("D-9".to_string(), 1, "2026-12-09T23:40:05.010Z".to_string())];
         let lines = waiting_lines(&rows, now);
         assert_eq!(lines[0].1, f["never_returns"]["doctor"].as_str().unwrap(), "pen-away.json's line");
-        assert_eq!(lines[0].2, "2h old: they go on the record when D-62's pen is back here (wh pen ask D-62); never dropped");
+        assert_eq!(lines[0].2, "2h old: they go on the record when D-62 is writable here again; never dropped");
         assert_eq!((lines[1].1.as_str(), lines[1].2.starts_with("3 days old")), ("D-9: 1 run entry waits for its pen, queued 2026-12-09T23:40:05.010Z", true));
     }
 

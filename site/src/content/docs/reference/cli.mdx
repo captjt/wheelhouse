@@ -10,7 +10,8 @@ import Experimental from "../../../components/Experimental.astro";
 use it from their panes. On a single Mac, every command talks to the hub on
 this Mac over its Unix socket (`wh up` runs it at login). In a fleet, `wh` is
 remote-first: it targets the Studio control plane directly when `WH_CONTROL`
-is set, when this Mac runs the thin worker daemon (`wh worker serve`), or when
+is set, when this Mac runs the thin worker daemon (`wh up --worker` /
+`wh worker serve`), or when no local hub socket is running and
 `execution.control` is set (authenticating with `WH_OWNER_TOKEN`,
 `WH_OWNER_TOKEN_FILE`, or `~/.config/wheelhouse/owner.token`). Pass `--local`
 (or set `WH_LOCAL=1`) to force talking to this Mac's local socket.
@@ -138,7 +139,7 @@ a shell. Without `--repo`, a command works on the repo of the folder you're in
 | `wh forget ID [--why "…"]` | Stop handing a memory out. It stays on the record. An agent can't forget one a person wrote or accepted |
 | `wh memory list [--all]` | A repo's memories, newest first. `--all` adds those waiting for a person |
 | `wh memory accept ID` | Accept a memory as yours: one waiting is handed out from then on. Only from a shell, never from an agent's pane |
-| `wh memory keep ID` | Settle a conflict: two versions of one memory, written apart on two paired Macs <Experimental of="fleet" tag />, are both handed out until you keep one. The others are forgotten, on this Mac's memory docket. Only from a shell |
+| `wh memory keep ID` | Settle a memory conflict: when two live versions of one memory exist, both are handed out until you keep one, forgetting the others. Only from a shell |
 | `wh memory import DIR [--dry-run]` | Keep a Claude Code memory folder (`~/.claude/projects/…/memory`) as the repo's memories. Again later, a changed file supersedes what it gave and an unchanged one is skipped. `MEMORY.md` and index files are left out |
 | `wh memory stats` | What each repo holds, and what the hub has handed agents |
 | `wh memory model` | Fetch the embedding model (bge-small-en-v1.5, about 135 MB, each file checked against its pinned hash), so memories are found by meaning too. The hub never fetches it on its own |
@@ -302,31 +303,6 @@ See [Add a Mac as a worker](/fleet/workers/).
 | `wh lineage restore build:D-40 --from-branch --reason "…"` | Start it again from its branch on GitHub |
 
 See [Review and Build in a fleet](/fleet/controllers/).
-
-### Paired hubs
-
-For [two paired hubs](/fleet/pair/). A Mac is named by its node id.
-
-| Command | What it does |
-| --- | --- |
-| `wh fleet` | The fleet: each Mac, its keys, what this Mac serves, and the other Mac, reached or not |
-| `wh fleet init [--name NAME]` | Make a fleet of this Mac: it holds the root key and writes the fleet log. Once |
-| `wh fleet backup-root FILE` | Seal the root key under a passphrase into FILE, to keep offline. Before adding a Mac |
-| `wh fleet restore-root FILE [--check]` | With `--check`, only say whether the backup opens and which key it is. Without, put the root key back on the Mac that made the fleet |
-| `wh fleet join --url URL` | On the Mac joining: print a pairing code and six words. URL is this Mac's address on your tailnet |
-| `wh fleet add NODE --prefix X --url URL [--code CODE]` | On the Mac holding the root key: add the Mac that ran `join`, with the code it printed. Asks for the six words, read off the other Mac's screen. URL is this Mac's address |
-| `wh fleet controllers` | Where Review and Build take new work, whether the other Mac is awake, and whether moving them here is safe now |
-| `wh fleet repos [--mine OWNER]` | This Mac's open dockets by repo, yours apart from the rest, and which are served now |
-| `wh fleet revoke NODE --reason "…"` | On the Mac holding the root key: a Mac gone for good. Shows what it will do and asks you to type NODE (`--yes` skips that). Can't be undone |
-| `wh fleet leave [--drop]` | Stop following the other Mac. `--drop` also takes its dockets out of this Mac's store |
-| `wh pen D-12` | Which Mac writes D-12 now |
-| `wh pen give D-12 [--force] [--without-work]` | Hand its pen, and its work, to the other Mac |
-| `wh pen ask D-12` | Ask the Mac holding its pen for it |
-| `wh pen work D-12 [--retry]` | Where its work is on this Mac; `--retry` takes it in now |
-
-For troubleshooting: `wh fleet sync` asks the other Mac for what's new now,
-and `wh fleet follow DOCKET NODE` follows a docket this Mac stopped
-following (a fork) again. See [How it stays correct](/fleet/correct/#for-troubleshooting).
 
 ## The hub
 

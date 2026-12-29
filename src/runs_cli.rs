@@ -1002,7 +1002,7 @@ fn ls(l: &Listing, json_out: bool) -> Result<()> {
         println!("{}", ls_line(r));
     }
     if !elsewhere.is_empty() {
-        println!("Placed on this Mac by another control plane (wh run show RUN asks it):");
+        println!("Placed on this Mac by another control plane (query that control plane with WH_CONTROL=<url> wh run show RUN):");
         for e in &elsewhere {
             println!("{}", elsewhere_line(e));
         }
@@ -1849,14 +1849,16 @@ pub fn worker(cmd: WorkerCmd) -> Result<()> {
                     p["enrollment"]
                 );
             }
-            // Enrolled, but this Mac's new work still starts here: say why,
-            // and fail, so neither you nor a script takes it as done.
+            // Enrolled, but execution.control wasn't saved: say why and fail,
+            // so neither you nor a script takes it as done.
             if a.body["control_set"] == json!(false) {
                 let why = a.body["control_error"].as_str().unwrap_or("its settings couldn't be saved");
                 let url = a.body["pin"]["endpoint"].as_str().unwrap_or("URL");
                 return Err(exit(
                     1,
-                    Some(format!("But new dockets still start on this Mac, as execution.control wasn't set: {why}. Once that's fixed: wh settings set execution.control {url}")),
+                    Some(format!(
+                        "Enrolled, but execution.control wasn't set ({why}), so local Review/Build intake stays enabled and socketless CLI won't default to this control plane. Once that's fixed: wh settings set execution.control {url}"
+                    )),
                 ));
             }
             Ok(())

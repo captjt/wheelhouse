@@ -894,7 +894,8 @@ pub async fn run(w: Worker) {
 
 /// Once, as the links start: a worker enrolled with a control plane (under
 /// an earlier build, before `wh worker enroll` set it) while `execution.control` names
-/// none keeps every start on this Mac. Said, with how to turn routing on.
+/// none leaves local Review/Build intake enabled and socketless CLI without a
+/// default remote control plane. Said, with how to set it.
 fn hint_routing(w: &Worker) {
     let set = crate::settings::load().ok().and_then(|s| crate::settings::registry::control_from(&s));
     if set.is_some() {
@@ -902,7 +903,7 @@ fn hint_routing(w: &Worker) {
     }
     for p in w.pins().unwrap_or_default().into_iter().filter(|p| p.stopped.is_none()) {
         say!(
-            "worker: enrolled with {} ({}), and execution.control isn't set, so new dockets and starts stay on this Mac. To make them {}'s: wh settings set execution.control {}",
+            "worker: enrolled with {} ({}), and execution.control isn't set, so local Review/Build intake stays enabled and socketless CLI won't target {}. To set it: wh settings set execution.control {} (or run `wh up --worker`)",
             p.name(),
             p.endpoint,
             p.name(),
@@ -1444,8 +1445,9 @@ async fn enroll_route(State(shared): State<crate::hub::Shared>, axum::Json(b): a
     };
     match w.enroll(&b.server, &b.code, b.name.as_deref(), Some(&own)).await {
         Ok(p) => {
-            // `execution.control` names it, beside this hub's own
-            // control plane: the starts that are its go there from now on.
+            // `execution.control` names the Studio control plane: disables
+            // local Review/Build intake on a full hub and provides the default
+            // control-plane URL for thin-worker or socketless CLI calls.
             let set = crate::control::role::set_control(&shared, Some(&p.endpoint));
             let control_error = set.as_ref().err().map(|e| format!("{e:#}"));
             if let Some(e) = &control_error {

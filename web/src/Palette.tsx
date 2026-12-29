@@ -15,7 +15,7 @@ import {
   type StartApp,
 } from "./api";
 import { LinearPicker } from "./Linear";
-import { answerableThere, isOwnDocket, macName } from "./fleet";
+import { isOwnDocket } from "./fleet";
 import {
   IconActive,
   IconAgents,
@@ -111,14 +111,13 @@ export function Palette({
       hub.state?.dockets ?? [],
       hub.state?.messages ?? [],
       hub.state?.review?.prs ?? [],
-      hub.state?.fleet_items,
       hub.state?.attention ?? [],
       hub.state?.asks ?? [],
     );
     for (const it of asks) {
       const d = it.d;
       const l = it.live ?? d.live;
-      if (it.kind === "blocked" && l?.pickable && !l.stale && !l.away) {
+      if (it.kind === "blocked" && l?.pickable && !l.stale && !l.unreachable) {
         const who = it.who ? ` (${it.who})` : "";
         out.push({
           id: `pk-${it.key}`,
@@ -127,7 +126,7 @@ export function Palette({
           keywords: `answer question picker choice ${d.title} ${it.who ?? ""} ${it.worker ?? ""}`,
           run: () => go(`/d/${d.id}`),
         });
-      } else if (it.kind === "blocked" && l && (it.rp || quick(l)) && !l.stale && !l.away) {
+      } else if (it.kind === "blocked" && l && (it.rp || quick(l)) && !l.stale && !l.unreachable) {
         const who = it.who ? ` (${it.who})` : "";
         out.push({
           id: `ap-${it.key}`,
@@ -143,16 +142,6 @@ export function Palette({
           keywords: `deny permission no ${d.title} ${it.worker ?? ""}`,
           run: () => hub.answer(d, false, l),
         });
-      } else if (it.fm && it.fm.options.length && answerableThere(it.fm)) {
-        const m = it.fm;
-        for (const o of m.options)
-          out.push({
-            id: `fop-${it.key}-${o}`,
-            group: "Needs you",
-            label: `${m.docket} on ${macName(m.node)} · ${m.subject || "a question"}: ${o}`,
-            keywords: `answer reply ${m.node} ${d.title}`,
-            run: () => hub.replyThere(m, "", o),
-          });
       } else if (it.m && it.m.options.length) {
         const m = it.m;
         for (const o of m.options)
@@ -168,7 +157,7 @@ export function Palette({
     if (context) {
       const d = context;
       const cl = effectiveLive(d);
-      if (cl && !cl.stale && !cl.away && !cl.remote && focusHere(d))
+      if (cl && !cl.stale && !cl.unreachable && !cl.remote && focusHere())
         out.push({
           id: "rex",
           group: d.id,
@@ -177,7 +166,7 @@ export function Palette({
           hint: <Kbd>O</Kbd>,
           run: () => hub.openInRex(d.id),
         });
-      if (cl && !cl.stale && !cl.away && (cl.remote ? cl.answerable : quick(cl))) {
+      if (cl && !cl.stale && !cl.unreachable && (cl.remote ? cl.answerable : quick(cl))) {
         out.push({
           id: "approve",
           group: d.id,
@@ -193,11 +182,11 @@ export function Palette({
           run: () => hub.answer(d, false, cl),
         });
       }
-      if (cl && !cl.stale && !cl.away)
+      if (cl && !cl.stale && !cl.unreachable)
         out.push({
           id: "peek",
           group: d.id,
-          label: !cl.remote && focusHere(d) ? "Peek at pane" : "View pane",
+          label: !cl.remote && focusHere() ? "Peek at pane" : "View pane",
           icon: <IconEye size={15} />,
           keywords: "screen terminal message send",
           run: () => pane.view(d.id, cl.remote ? (cl.binding ?? undefined) : undefined),
