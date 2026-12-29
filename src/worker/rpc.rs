@@ -32,7 +32,7 @@ fn err(rpc_id: CommandId, code: ErrorCode, msg: impl Into<String>) -> RpcReply {
 /// Execute one `RpcCommand` from `control` and produce its `RpcReply`.
 pub async fn execute(w: &Worker, control: ControlId, cmd: RpcCommand) -> RpcReply {
     let id = cmd.rpc_id;
-    if crate::fleet::link::now_ms() > cmd.expires_ms {
+    if crate::time::unix_ms() > cmd.expires_ms {
         return err(id, ErrorCode::Unavailable, "Interactive request expired before the worker could run it.");
     }
     match cmd.req {
@@ -52,7 +52,7 @@ async fn capture_screen(w: &Worker, control: ControlId, id: CommandId, binding: 
     let n = lines.clamp(1, 600);
     match w.rex.capture(&session, &block, n).await {
         Ok(raw) => {
-            let text = crate::fleet::answer::screen_text(&raw);
+            let text = crate::runtime::screen_text(&raw);
             ok(id, json!({ "text": text, "at": crate::time::now_ms() }))
         }
         Err(e) => err(id, ErrorCode::InvalidState, format!("Wheelhouse can't read that pane's screen now: {e:#}")),
@@ -201,7 +201,7 @@ async fn pick(w: &Worker, control: ControlId, id: CommandId, binding: BindingId,
 
     // Poll briefly for the next question, review screen, or cleared state (leaving margin before expires_ms).
     for _ in 0..16 {
-        if crate::fleet::link::now_ms() + 600 >= expires_ms {
+        if crate::time::unix_ms() + 600 >= expires_ms {
             break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;

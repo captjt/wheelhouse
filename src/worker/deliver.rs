@@ -47,7 +47,7 @@ pub const ANSWERED_UNSURE: &str = "That prompt was answered from Wheelhouse alre
 
 /// Whether an answer reached the worker past its ttl, by this clock.
 fn late(a: &Answer) -> bool {
-    (crate::fleet::link::now_ms().max(0) as u64).saturating_sub(a.issued_at_ms) > u64::from(a.ttl_ms)
+    (crate::time::unix_ms().max(0) as u64).saturating_sub(a.issued_at_ms) > u64::from(a.ttl_ms)
 }
 
 /// At boot, a delivery or answer journaled with no disposition

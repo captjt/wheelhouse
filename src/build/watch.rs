@@ -24,9 +24,9 @@ pub async fn run(shared: Shared) {
             // Intake = `control::role::intake && controllers::on && controllers::may_run`:
             // only a control-plane hub (execution.control unset) takes new
             // GitHub or Linear work.
-            let (r, t) = crate::fleet::controllers::build_intake(&cfg);
+            let (r, t) = crate::control::role::build_intake(&cfg);
             let has_intake = !r.is_empty() || !t.is_empty();
-            let runs = has_intake && crate::control::role::may_intake(&shared, crate::fleet::controllers::Ctl::Build).await;
+            let runs = has_intake && crate::control::role::may_intake(&shared, crate::control::role::Ctl::Build).await;
             let poll = last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(cfg.poll_seconds));
             if poll {
                 last_poll = Some(Instant::now());
@@ -182,7 +182,7 @@ pub fn status(shared: &Shared) -> Value {
     let cfg = core.build.config.as_ref().map(|(c, _, _, _)| c.clone());
     json!({
         "paused": super::paused(&core),
-        "held": crate::fleet::controllers::held(&core, crate::fleet::controllers::Ctl::Build),
+        "held": crate::fleet::controllers::held(&core, crate::control::role::Ctl::Build),
         "doing": core.build.doing,
         "config": cfg.as_ref().map(|c| json!({
             "path": c.path.as_ref().map(|p| crate::paths::tilde(&p.to_string_lossy())),

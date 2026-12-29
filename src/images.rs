@@ -888,9 +888,9 @@ fn references(core: &Core, target: RefTarget<'_>, docket: &str, intent_pins: &[S
 pub fn kept_by(core: &Core, docket: &str, actor: &Value) -> String {
     let id = actor["id"].as_str().unwrap_or("");
     let me = core.team.as_ref().map(|t| t.config.handle.clone());
-    let fleet = crate::fleet::is_fleet(docket);
+    let fleet = crate::identity::is_fleet(docket);
     let member = id.rsplit_once('@').map(|(_, m)| m.to_string()).filter(|_| !fleet);
-    let mine = |m: &str| m == core.owner || me.as_deref() == Some(m) || m == crate::fleet::LOCAL;
+    let mine = |m: &str| m == core.owner || me.as_deref() == Some(m) || m == crate::identity::LOCAL;
     match actor["type"].as_str() {
         Some("person") if mine(id) => "you".into(),
         Some("person") => format!("{}, a teammate", line(id, 40)),

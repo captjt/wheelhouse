@@ -424,7 +424,7 @@ pub fn add(core: &mut Core, docket: Option<&str>, title: Option<&str>, transcrip
     let id = match docket {
         Some(d) => {
             let st = core.store.state(d)?.ok_or_else(|| anyhow!("no docket {d}"))?;
-            if st.shared_as.is_some() || !crate::fleet::is_fleet(d) {
+            if st.shared_as.is_some() || !crate::identity::is_fleet(d) {
                 bail!("{d} is shared with your workspace: a call's transcript stays on your own dockets for now");
             }
             if let Some(h) = core.pen_away(d) {

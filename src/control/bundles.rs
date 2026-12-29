@@ -67,7 +67,7 @@ impl Settings {
 /// witnessed check repeats, or Review/Build reads.
 pub fn mirror_path(state_dir: &Path, repo: &str) -> Result<PathBuf> {
     let lower = repo.trim().to_ascii_lowercase();
-    if !crate::fleet::controllers::repo_ok(&lower) {
+    if !crate::control::normalize::repo_ok(&lower) {
         bail!("invalid repo slug {repo:?}");
     }
     let (owner, name) = lower.split_once('/').ok_or_else(|| anyhow!("invalid repo slug {repo:?}"))?;

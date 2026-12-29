@@ -493,7 +493,7 @@ fn docket_candidates(state: &Value, typed: &str) -> Vec<CompletionCandidate> {
         return vec![];
     }
     // The hub's own prefix (`D`, the Studio's `S`): a hub too old to say has `D`.
-    let own = state["fleet"]["prefix"].as_str().filter(|p| crate::fleet::prefix_ok(p)).unwrap_or(crate::fleet::DEFAULT_PREFIX);
+    let own = state["fleet"]["prefix"].as_str().filter(|p| crate::identity::prefix_ok(p)).unwrap_or(crate::identity::DEFAULT_PREFIX);
     let (upper, lower) = (format!("{own}-"), format!("{}-", own.to_ascii_lowercase()));
     let prefix = match lead {
         "" if !digits.is_empty() => "",

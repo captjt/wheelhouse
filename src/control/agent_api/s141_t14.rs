@@ -205,7 +205,7 @@ fn setup_fixture() -> Fixture {
 
 async fn call_worker(f: &Fixture, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
     let bytes = body.map(|v| serde_json::to_vec(&v).unwrap()).unwrap_or_default();
-    let now_ms = crate::fleet::link::now_ms();
+    let now_ms = crate::time::unix_ms();
     let heads = crate::control::worker_api::sign_request(&f.worker_key, f.control, f.worker, 1, method.as_str(), path, &bytes, now_ms);
     let app = routes(f.shared.clone()).with_state(f.shared.clone());
     let mut rb = Request::builder().method(method).uri(path).header(header::AUTHORIZATION, format!("Bearer {}", f.secret)).header(header::CONTENT_TYPE, "application/json");

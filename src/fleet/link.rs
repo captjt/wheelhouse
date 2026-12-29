@@ -1185,7 +1185,7 @@ pub fn hello(core: &Core) -> Result<Value> {
 pub fn now_ms() -> i64 {
     static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     let off = *OFFSET.get_or_init(|| std::env::var("WH_FLEET_CLOCK_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64 + off
+    crate::time::unix_ms() + off
 }
 
 /// The hub key this hub signs its fleet requests with.

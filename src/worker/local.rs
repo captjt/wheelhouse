@@ -733,7 +733,7 @@ pub(crate) async fn signed(
     bearer: Option<&str>,
     timeout: std::time::Duration,
 ) -> anyhow::Result<(u16, axum::http::HeaderMap, axum::body::Bytes)> {
-    let now = crate::fleet::link::now_ms();
+    let now = crate::time::unix_ms();
     let heads = crate::control::worker_api::sign_request(&w.signer.key(), pin.control, pin.worker, pin.enrollment, method, path, &body, now);
     let client = reqwest::Client::builder().timeout(timeout).connect_timeout(std::time::Duration::from_secs(10)).build()?;
     let method = reqwest::Method::from_bytes(method.as_bytes())?;

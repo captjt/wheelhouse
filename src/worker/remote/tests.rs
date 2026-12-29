@@ -105,8 +105,8 @@ impl Drop for Plane {
 
 pub(crate) fn plane_core(dir: &Path) -> crate::hub::Core {
     let store = crate::store::Store::open(&dir.join("wheelhouse.db")).unwrap();
-    let s = crate::fleet::Settings { node: Some("studio".into()), prefix: Some("S".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
-    let id = crate::fleet::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
+    let s = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+    let id = crate::identity::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
     crate::hub::Core::new_as(store, crate::record::Keyring::open(&dir.join("keys")).unwrap(), "you", id).unwrap()
 }
 
@@ -588,7 +588,7 @@ async fn t08_a_slow_client_is_disconnected() {
     // Signed for its whole body (checked before the body), then only
     // the body's first bytes come.
     let body = vec![b' '; 100_000];
-    let signed = crate::control::worker_api::sign_request(&k, e.control, e.worker, e.enrollment, "POST", "/worker/v1/exchange", &body, crate::fleet::link::now_ms());
+    let signed = crate::control::worker_api::sign_request(&k, e.control, e.worker, e.enrollment, "POST", "/worker/v1/exchange", &body, crate::time::unix_ms());
     let mut head = "POST /worker/v1/exchange HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 100000\r\n".to_string();
     for (k, v) in signed {
         head.push_str(&format!("{k}: {v}\r\n"));

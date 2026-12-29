@@ -4,7 +4,7 @@
 //! - **Authentication.** A host worker signs each request with its
 //!   enrolled key over `wh-worker-req/v1` and the request's lines. The
 //!   signature is checked off the hub lock and the worker's row again
-//!   under it; the time is within `fleet::wire::WINDOW_MS` (replay only);
+//!   under it; the time is within `control::wire::WINDOW_MS` (replay only);
 //!   a request is taken once (`Seen`, and `fleet_seen` for POST and PUT
 //!   across a restart).
 //! - **Register.** At most 8 at once, then 429 with
@@ -48,6 +48,7 @@ use super::enroll::{self, Enroll, NotEnrolled, error};
 use super::store as cs;
 use super::views::{LinkSource, RuntimeSeen};
 use crate::clock::Clock;
+use crate::control::wire::{Refusal, Seen, WINDOW_MS, seen_put, skew_words};
 use crate::execution::codes::{ApiError, ErrorCode, Outcome, ReasonCode};
 use crate::execution::ids::{AttemptRef, BindingId, BootId, ControlId, Digest, EnrollmentGen, ProviderId, SessionId, WorkerId};
 use crate::execution::state::AttemptPhase;
@@ -57,7 +58,6 @@ use crate::execution::wire::{
     self, CapacityNow, Command, Coverage, ExchangeRequest, ExchangeResponse, Header, Inventory, Lane, Principal, Register, ResumeVerdict, Stream, StreamCursor, Tuning, Verdict,
     Welcome, WireCommand, WireEvent,
 };
-use crate::fleet::wire::{Refusal, Seen, WINDOW_MS, skew_words};
 use crate::hub::{Shared, Who};
 use crate::record::keys::Key;
 
@@ -374,7 +374,7 @@ fn peek_sandbox(bearer: &str) -> std::result::Result<enroll::SandboxClaim, Deny>
 }
 
 fn clock_unix_ms(clock: &dyn Clock) -> i64 {
-    crate::time::parse(&clock.wall()).map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64).unwrap_or_else(crate::fleet::link::now_ms)
+    crate::time::parse(&clock.wall()).map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64).unwrap_or_else(crate::time::unix_ms)
 }
 
 /// A sandbox worker's request: `Authorization: Bearer whsbx1.…`.
@@ -495,7 +495,7 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap) 
     if let Some(tok) = bearer {
         return authenticate_sandbox(shared, tok);
     }
-    let now = crate::fleet::link::now_ms();
+    let now = crate::time::unix_ms();
     let Headers { peer, time: t, sig, body } = signed_headers(h, now, has_provider)?;
     let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path()).to_string();
     let allow_revoke_drain = *method == Method::POST && uri.path() == "/worker/v1/exchange";
@@ -548,7 +548,7 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap) 
         // no database write.
         links.remember_peer(peer, &what, now)?;
         if method != Method::GET && method != Method::HEAD {
-            let fresh = crate::fleet::store::seen_put(core.store.conn(), &what, now, 2 * WINDOW_MS).map_err(|e| Deny::from(unavailable("remembering a request", &e)))?;
+            let fresh = seen_put(core.store.conn(), &what, now, 2 * WINDOW_MS).map_err(|e| Deny::from(unavailable("remembering a request", &e)))?;
             if !fresh {
                 return Err(unauthenticated("This request was sent before: a request is taken once.").into());
             }
@@ -2118,7 +2118,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
     core.live_changed();
     // The host follower looks again: the Rex this worker drives is its
     // worker's, never followed here as a basic host.
-    core.link.foreign_changed.notify_one();
+    core.rex_hosts_changed.notify_one();
     drop(core);
     let peer = PeerKey::Worker(who.worker);
     if !check_boot_before_commit {

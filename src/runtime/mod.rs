@@ -633,6 +633,65 @@ pub fn plain(text: &str) -> String {
         .collect()
 }
 
+/// The most of a pane's screen returned by [`screen_text`]: its last 64 KiB.
+pub const MAX_SCREEN: usize = 64 << 10;
+const MAX_TEXT_CAP: usize = 4 << 20;
+
+/// Text from a pane or remote payload as plain text only: whole escape
+/// sequences removed (CSI, OSC and the other string commands, nF, the rest,
+/// 7- and 8-bit alike), then every control character except newline and tab,
+/// and every hidden formatting character. A string command left open ends at
+/// the line's end, so it never hides what follows.
+pub fn only_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_TEXT_CAP));
+    let mut it = raw.chars().peekable();
+    // A CSI's parameters and intermediates, then its final byte if there is one.
+    let csi = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while it.next_if(|n| ('\u{20}'..='\u{3f}').contains(n)).is_some() {}
+        it.next_if(|n| ('\u{40}'..='\u{7e}').contains(n));
+    };
+    // A string command (OSC, DCS, SOS, PM, APC), up to BEL or ST, or the line's end.
+    let string = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while let Some(n) = it.next_if(|n| *n != '\n') {
+            if n == '\u{7}' || n == '\u{9c}' || (n == '\u{1b}' && it.next_if_eq(&'\\').is_some()) {
+                break;
+            }
+        }
+    };
+    while let Some(c) = it.next() {
+        match c {
+            '\u{1b}' => match it.next_if(|n| *n != '\n') {
+                Some('[') => csi(&mut it),
+                Some(']' | 'P' | 'X' | '^' | '_') => string(&mut it),
+                // nF (ESC ( B and the like): intermediates, then a final byte.
+                Some(n) if ('\u{20}'..='\u{2f}').contains(&n) => {
+                    while it.next_if(|n| ('\u{20}'..='\u{2f}').contains(n)).is_some() {}
+                    it.next_if(|n| *n != '\n');
+                }
+                // Any other escape: it and the one character it takes.
+                _ => {}
+            },
+            '\u{9b}' => csi(&mut it),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => string(&mut it),
+            _ => out.push(c),
+        }
+    }
+    plain(&out).chars().filter(|c| !crate::approve::hidden(*c)).collect()
+}
+
+/// A pane's screen as [`only_text`], bounded to its last [`MAX_SCREEN`] bytes.
+pub fn screen_text(raw: &str) -> String {
+    let clean = only_text(raw);
+    if clean.len() <= MAX_SCREEN {
+        return clean;
+    }
+    let mut start = clean.len() - MAX_SCREEN;
+    while !clean.is_char_boundary(start) {
+        start += 1;
+    }
+    clean[start..].to_string()
+}
+
 /// Whether a pane's records, read now, are an agent between turns: its root
 /// record idle or done, from an agent (by the same names the mirror knows:
 /// Rex calls Antigravity `antigravity`).
@@ -977,5 +1036,18 @@ mod tests {
             assert!(!red.contains(secret), "secret {secret:?} leaked in {red:?} (from {raw:?})");
             assert_eq!(red, expected, "unexpected redaction for {raw:?}");
         }
+    }
+
+    #[test]
+    fn screen_text_keeps_only_plain_text_tail() {
+        let raw = "\u{1b}[1;31mred\u{1b}[0m ok\r\n\u{1b}]0;title\u{7}after\u{1b}]8;;https://x\u{1b}\\link\u{1b}]8;;\u{1b}\\\n\u{9b}2Jgone\u{1b}(Bset\u{202E}gnp.exe\t\u{7f}end";
+        assert_eq!(screen_text(raw), "red ok\nafterlink\ngoneset\u{202E}gnp.exe\tend".replace('\u{202E}', ""));
+        let long = format!("{}{}", "a".repeat(MAX_SCREEN), "é tail");
+        let t = screen_text(&long);
+        assert!(t.len() <= MAX_SCREEN && t.ends_with("é tail"));
+        assert_eq!(screen_text("ok\u{1b}["), "ok");
+        assert_eq!(screen_text("a\u{9d}0;title\u{9c}b\u{90}q\u{1b}\\c"), "abc");
+        assert_eq!(screen_text("x\u{1b}]0;never ended\nthe rest\n\u{1b}[31"), "x\nthe rest\n");
+        assert_eq!(screen_text("tags\u{E0041}\u{E0042} gone\u{00AD}"), "tags gone");
     }
 }

@@ -196,7 +196,7 @@ fn bench_live_append() {
     let dir = scratch("append");
     let Some(src) = copy_of(&dir.0) else { return };
     let mut core = crate::hub::Core::new(Store::open(&src).unwrap(), crate::record::Keyring::in_memory(), "you").unwrap();
-    // The busiest of this hub's own dockets (fleet::Identity::owns), not a
+    // The busiest of this hub's own dockets (identity::Identity::owns), not a
     // shared or another Mac's one.
     let busiest: String = {
         let c = rusqlite::Connection::open_with_flags(&src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -466,7 +466,7 @@ fn bench_files_catch_up() {
 #[test]
 #[ignore]
 fn admission_on_a_real_copy() {
-    use crate::fleet::roster::{KeyInfo, Node, Roster};
+    use crate::record::fleet_log::{KeyInfo, Node, Roster};
     use crate::record::{chain, hex};
     use std::collections::BTreeMap;
     let Ok(src) = std::env::var("WHEELHOUSE_ADMIT_DB") else {
@@ -806,7 +806,7 @@ fn bench_pen_trigger() {
 fn bench_recap() {
     let dir = scratch("recap");
     let Some(src) = copy_of(&dir.0) else { return };
-    let core = crate::hub::Core::new_as(Store::open(&src).unwrap(), crate::record::keys::Keyring::in_memory(), "you", crate::fleet::Identity::new("mbp", "D").unwrap()).unwrap();
+    let core = crate::hub::Core::new_as(Store::open(&src).unwrap(), crate::record::keys::Keyring::in_memory(), "you", crate::identity::Identity::new("mbp", "D").unwrap()).unwrap();
     let shared = crate::hub::Shared::new(core);
     let now = time::OffsetDateTime::now_utc();
     let midnight = now.replace_time(time::Time::MIDNIGHT);

@@ -293,12 +293,7 @@ pub fn files_catch_up(c: &mut Connection) -> Result<usize> {
     Ok(read)
 }
 
-/// Keep a peer's request that writes, as `what` it signed: false when it's
-/// kept already (a replay). Older ones than `keep_ms` are forgotten.
-pub fn seen_put(c: &Connection, what: &str, now_ms: i64, keep_ms: i64) -> Result<bool> {
-    c.execute("DELETE FROM fleet_seen WHERE at < ?1 AND what NOT LIKE 'nonce:%'", params![now_ms - keep_ms])?;
-    Ok(c.execute("INSERT OR IGNORE INTO fleet_seen (what, at) VALUES (?1, ?2)", params![what, now_ms])? == 1)
-}
+pub use crate::control::wire::seen_put;
 
 /// How long an answer's nonce stays spent: far past any retry of one press,
 /// whatever expiry the Mac that sends it stamps on it again.

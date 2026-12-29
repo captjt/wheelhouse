@@ -3372,16 +3372,16 @@ pub struct ValidatedPatch {
 /// `Store::Meta` changes, rejects unknown/read-only/hidden keys, and enforces
 /// every entry's [`Kind`].
 /// What a setting's kind can't say about a value: a node id's and a
-/// docket prefix's shape (`fleet::node_ok`, `fleet::prefix_ok`). Whether
+/// docket prefix's shape (`identity::node_ok`, `identity::prefix_ok`). Whether
 /// they agree with each other and the store is `settings::check_fleet`'s.
 fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
     let bad = |error: String| Err(SettingsError::Bad { error, key: Some(key.to_string()) });
     match (key, v.as_str()) {
-        ("fleet.node", Some(n)) if !crate::fleet::node_ok(n) => {
+        ("fleet.node", Some(n)) if !crate::identity::node_ok(n) => {
             bad(format!("{n:?} isn't a node id: 2 to 12 lowercase letters and digits, starting with a letter, as mbp or studio (not local, hub, me…)"))
         }
-        ("fleet.phone_origin", Some(n)) if !n.is_empty() && !crate::fleet::node_ok(n) => bad(format!("{n:?} isn't a node id: 2 to 12 lowercase letters and digits, as studio")),
-        ("fleet.prefix", Some(p)) if !crate::fleet::prefix_ok(p) => bad(format!("{p:?} isn't a docket prefix: one capital letter, as D or S (not F, the fleet log's)")),
+        ("fleet.phone_origin", Some(n)) if !n.is_empty() && !crate::identity::node_ok(n) => bad(format!("{n:?} isn't a node id: 2 to 12 lowercase letters and digits, as studio")),
+        ("fleet.prefix", Some(p)) if !crate::identity::prefix_ok(p) => bad(format!("{p:?} isn't a docket prefix: one capital letter, as D or S (not F, the fleet log's)")),
         ("fleet.serve", _) => match v.as_array().into_iter().flatten().find(|p| !p.as_str().is_some_and(crate::fleet::link::serve_pattern_ok)) {
             Some(p) => bad(format!("{p} isn't a pattern: *, memory:*, memory:owner/name, owner/name or owner/*")),
             None => Ok(()),
@@ -3389,7 +3389,7 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
         ("execution.control", Some(u)) if !u.is_empty() && control_url(u).is_none() => {
             bad(format!("{u} isn't a control plane's address: an https:// URL with a host and no path, as https://studio.<tailnet>.ts.net:7500 (http:// only for a test hub)"))
         }
-        ("fleet.answer", _) => match v.as_array().into_iter().flatten().find(|n| !n.as_str().is_some_and(crate::fleet::node_ok)) {
+        ("fleet.answer", _) => match v.as_array().into_iter().flatten().find(|n| !n.as_str().is_some_and(crate::identity::node_ok)) {
             Some(n) => bad(format!("{n} isn't a node id: 2 to 12 lowercase letters and digits, as mbp")),
             None => Ok(()),
         },

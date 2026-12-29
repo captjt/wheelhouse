@@ -28,10 +28,10 @@ pub async fn run(shared: Shared) {
     let mut last_scan: Option<Instant> = None;
     loop {
         // Its switch, unless it yielded to the other Mac (fleet::controllers).
-        let on = crate::fleet::controllers::on(&shared.lock(), crate::fleet::controllers::Ctl::Review);
+        let on = crate::fleet::controllers::on(&shared.lock(), crate::control::role::Ctl::Review);
         // On at one Mac only: held while a peer runs it, or can't be asked
         // (docs/fleet.md, "Controllers on either Mac").
-        if on && crate::fleet::controllers::may_run(&shared, crate::fleet::controllers::Ctl::Review).await {
+        if on && crate::fleet::controllers::may_run(&shared, crate::control::role::Ctl::Review).await {
             match super::config(&shared) {
                 Ok(cfg) => {
                     let due = last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(cfg.poll_seconds));
@@ -508,7 +508,7 @@ pub fn status(shared: &Shared) -> Value {
             .unwrap_or_default();
         let cfg = core.review.config.as_ref().map(|(c, _, _)| c.clone());
         let top = json!({
-            "held": crate::fleet::controllers::held(&core, crate::fleet::controllers::Ctl::Review),
+            "held": crate::fleet::controllers::held(&core, crate::control::role::Ctl::Review),
             "enabled": super::enabled(&core),
             "paused": super::paused(&core),
             "config_error": core.review.config_error,

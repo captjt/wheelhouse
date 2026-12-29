@@ -25,6 +25,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{link, presence};
+pub use crate::control::normalize::repo_ok;
+pub use crate::control::role::{Ctl, build_intake, switch};
 use crate::hub::{Core, Shared, Who};
 use crate::review::pr::Pr;
 
@@ -39,102 +41,33 @@ pub const HANDOVER_V: i64 = 1;
 /// The latest `since` a peer may say: 2100-01-01.
 const MAX_SINCE: i64 = 4_102_444_800_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Ctl {
-    Review,
-    Build,
+fn yielded_key(c: Ctl) -> &'static str {
+    match c {
+        Ctl::Review => "controller.review.yielded",
+        Ctl::Build => "controller.build.yielded",
+    }
 }
 
-impl Ctl {
-    pub const ALL: [Ctl; 2] = [Ctl::Review, Ctl::Build];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Ctl::Review => "review",
-            Ctl::Build => "build",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Ctl> {
-        Ctl::ALL.into_iter().find(|c| c.key() == s)
-    }
-
-    /// As people say it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Ctl::Review => "Review",
-            Ctl::Build => "Build intake",
-        }
-    }
-
-    pub fn off_cmd(self) -> &'static str {
-        match self {
-            Ctl::Review => "wh review off",
-            Ctl::Build => "wh build pause",
-        }
-    }
-
-    pub fn on_cmd(self) -> &'static str {
-        match self {
-            Ctl::Review => "wh review on",
-            Ctl::Build => "wh build resume",
-        }
-    }
-
-    fn yielded_key(self) -> &'static str {
-        match self {
-            Ctl::Review => "controller.review.yielded",
-            Ctl::Build => "controller.build.yielded",
-        }
-    }
-
-    fn since_key(self) -> &'static str {
-        match self {
-            Ctl::Review => "controller.review.since",
-            Ctl::Build => "controller.build.since",
-        }
+fn since_key(c: Ctl) -> &'static str {
+    match c {
+        Ctl::Review => "controller.review.since",
+        Ctl::Build => "controller.build.since",
     }
 }
 
 // ---- this hub's own ----
 
-/// Whether Build has something to take in: a repo, or a Linear team.
-/// What Build's intake takes in under `cfg`: the repos whose issues with
-/// its GitHub label start a Build, and the Linear teams. Neither: it has no
-/// intake (its repos alone, as Review's, take nothing in).
-pub fn build_intake(cfg: &crate::build::config::Config) -> (BTreeSet<String>, BTreeSet<String>) {
-    let repos = if cfg.github_label.is_some() { cfg.repos.keys().cloned().collect() } else { BTreeSet::new() };
-    let teams = cfg.linear.iter().flat_map(|l| l.teams.keys().cloned()).collect();
-    (repos, teams)
-}
-
-/// Whether Build has an intake to run here, by the config last read.
-pub fn build_configured(core: &Core) -> bool {
-    core.build.config.as_ref().is_some_and(|(c, ..)| {
-        let (r, t) = build_intake(c);
-        !r.is_empty() || !t.is_empty()
-    })
-}
-
-/// Whether `c`'s switch is on in this hub's settings.
-pub fn switch(core: &Core, c: Ctl) -> bool {
-    match c {
-        Ctl::Review => crate::review::enabled(core),
-        Ctl::Build => !crate::build::paused(core) && build_configured(core),
-    }
-}
-
 /// Why `c` yielded here to a peer that runs it, if it did: it stays off
 /// until it's turned on here again, which asks that Mac and takes its
 /// hand-over. Never only because that Mac turned it off.
 pub fn yielded(core: &Core, c: Ctl) -> Option<String> {
-    core.link.in_fleet().then(|| core.store.meta_get(c.yielded_key()).ok().flatten().filter(|s| !s.is_empty())).flatten()
+    core.link.in_fleet().then(|| core.store.meta_get(yielded_key(c)).ok().flatten().filter(|s| !s.is_empty())).flatten()
 }
 
 /// Its switch is written: whatever it yielded to is past.
 pub fn switched(core: &mut Core, c: Ctl) -> Result<()> {
-    if core.store.meta_get(c.yielded_key())?.is_some_and(|s| !s.is_empty()) {
-        core.store.meta_set(c.yielded_key(), "")?;
+    if core.store.meta_get(yielded_key(c))?.is_some_and(|s| !s.is_empty()) {
+        core.store.meta_set(yielded_key(c), "")?;
     }
     core.link.held.remove(c.key());
     Ok(())
@@ -157,12 +90,12 @@ pub fn on(core: &Core, c: Ctl) -> bool {
 /// When `c` was last turned on here (this hub's clock, ms), if it was since
 /// this was kept. One on from before has none, and yields to one that has.
 pub fn since(core: &Core, c: Ctl) -> Option<i64> {
-    core.store.meta_get(c.since_key()).ok().flatten().and_then(|s| s.parse().ok())
+    core.store.meta_get(since_key(c)).ok().flatten().and_then(|s| s.parse().ok())
 }
 
 /// Keep when `c` was turned on: called as the switch goes from off to on.
 pub fn turned_on(core: &mut Core, c: Ctl) -> Result<()> {
-    core.store.meta_set(c.since_key(), &link::now_ms().to_string())
+    core.store.meta_set(since_key(c), &link::now_ms().to_string())
 }
 
 /// What this hub says of its controllers, in `hello` and `presence`.
@@ -370,7 +303,7 @@ pub async fn may_run(shared: &Shared, c: Ctl) -> bool {
     // here again.
     if let Gate::Yield(why) = &gate {
         say!("fleet: {why}");
-        if let Err(e) = core.store.meta_set(c.yielded_key(), why) {
+        if let Err(e) = core.store.meta_set(yielded_key(c), why) {
             say!("fleet: keeping that {} yielded: {e:#}", c.name());
         }
         core.link.held.remove(c.key());
@@ -417,14 +350,6 @@ pub fn attention(core: &Core) -> Vec<Value> {
 
 fn words_ok(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max
-}
-
-/// `owner/name`, as GitHub names a repo.
-pub fn repo_ok(r: &str) -> bool {
-    r.len() <= 200
-        && r.split_once('/').is_some_and(|(o, n)| {
-            [o, n].iter().all(|p| words_ok(p, 100) && *p != "." && *p != ".." && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
-        })
 }
 
 /// A Linear team's key: `ENG`.

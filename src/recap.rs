@@ -105,7 +105,7 @@ fn own_strand(core: &Core, stored: &[crate::record::Stored]) -> Vec<crate::recor
 /// workspace's, or a hub's before the fleet). Its peers count theirs, so
 /// nothing is counted twice.
 pub fn counts_here(core: &Core, id: &str) -> bool {
-    !crate::fleet::is_fleet(id) || core.fleet.owns(id)
+    !crate::identity::is_fleet(id) || core.fleet.owns(id)
 }
 
 /// A docket's agents, from its entries.

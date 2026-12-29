@@ -190,7 +190,7 @@ async fn t11_typing_by_binding_through_the_worker() {
         generation: 1,
         prompt: digest("perm-0", "t0", "Bash: ls"),
         choice: AnswerChoice::Approve,
-        issued_at_ms: crate::fleet::link::now_ms() as u64,
+        issued_at_ms: crate::time::unix_ms() as u64,
         ttl_ms: 30_000,
     };
     assert!(matches!(b.w.answer(other, &a2).await, DeliveryDisposition::Stale));
@@ -929,7 +929,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         pin.control,
         crate::execution::wire::RpcCommand {
             rpc_id: crate::execution::ids::CommandId(cs::new_id()),
-            expires_ms: crate::fleet::link::now_ms() + 10_000,
+            expires_ms: crate::time::unix_ms() + 10_000,
             req: crate::execution::wire::RpcRequest::BrowseFolders { path: Some(b.work.to_string_lossy().into_owned()) },
         },
     )

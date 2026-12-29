@@ -905,7 +905,7 @@ pub fn propose_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal, at: &str) -
         return Err(refused(ErrorCode::InvalidSpec, format!("Effect op_key {:?} must end in :v<n> (n >= 1).", p.op_key)));
     };
     let repo_lower = p.repo.trim().to_ascii_lowercase();
-    if !crate::fleet::controllers::repo_ok(&repo_lower) {
+    if !crate::control::normalize::repo_ok(&repo_lower) {
         return Err(refused(ErrorCode::InvalidSpec, format!("Effect repo {:?} must be a valid owner/name.", p.repo)));
     }
     if payload_repo(&p.payload).to_ascii_lowercase() != repo_lower {

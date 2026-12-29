@@ -17,6 +17,7 @@ use crate::control::checks as cchecks;
 use crate::control::dispatch;
 use crate::control::effects as cefx;
 use crate::control::lineages::{self, MoveReq};
+use crate::control::role::Ctl;
 use crate::control::store as cs;
 use crate::control::views as cviews;
 use crate::execution::effect::{EffectKind, EffectState, ParentField, ParentRef, Payload, PrRef, ProviderReceipt, effect_marker};
@@ -25,7 +26,6 @@ use crate::execution::spec::{AgentApp, IsolationMode, Marker, RawPlacement, Resu
 use crate::execution::views::LineageState;
 use crate::execution::worker::{AgentCap, Capabilities, CreateIdempotency, Grant, InputCaps, Limits, ProtocolRange, RuntimeCap, RuntimeKind, TrustClass, WorkspaceCaps};
 use crate::execution::workspace::{Checkpoint, CodeSource, ReturnBundle};
-use crate::fleet::controllers::Ctl;
 use crate::hub::{Core, Shared, TestDir, Who};
 use crate::record::keys::Keyring;
 use crate::store::Store;
