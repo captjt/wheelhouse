@@ -133,7 +133,7 @@ pub fn call_http(base: &str, method: &str, path: &str, headers: &[(&str, &str)],
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().context("starting HTTP client runtime")?;
         rt.block_on(async move {
             let connect_timeout = timeout.min(Duration::from_secs(10));
-            let http = reqwest::Client::builder().connect_timeout(connect_timeout).timeout(timeout).build().context("building HTTP client")?;
+            let http = crate::crypto::http_client_builder().connect_timeout(connect_timeout).timeout(timeout).build().context("building HTTP client")?;
             let m = reqwest::Method::from_bytes(method_owned.as_bytes()).with_context(|| format!("invalid HTTP method {method_owned:?}"))?;
             let mut req = http.request(m, &url).header("X-Wheelhouse", "cli").header("Accept", "application/json").header("Accept-Encoding", "gzip");
             if let Some(tok) = owner_token {

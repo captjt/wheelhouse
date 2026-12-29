@@ -290,9 +290,9 @@ impl Core {
             core.keys.get_or_create(name)?;
         }
         let at = crate::time::now_ms();
-        let known: Vec<(String, String)> = core.keys.iter().map(|k| (k.keyid(), k.name.clone())).collect();
-        for (id, name) in known {
-            core.store.put_key(&id, &name, &at)?;
+        let known: Vec<(String, String, Option<String>)> = core.keys.iter().map(|k| (k.keyid(), k.name.clone(), k.pubkey_base64())).collect();
+        for (id, name, pubkey) in known {
+            core.store.put_key_with_pub(&id, &name, pubkey.as_deref(), &at)?;
         }
         core.refold()?;
         crate::memory::rebuild_if_stale(&mut core.store);
@@ -498,12 +498,16 @@ impl Core {
     /// A key made ready to sign with, outside any transaction: in the
     /// keyring (made the first time) and named in the store's `keys`.
     fn ready_key(&mut self, name: &str) -> Result<()> {
-        let (keyid, new) = {
-            let (key, new) = self.keys.get_or_create(name)?;
-            (key.keyid(), new)
+        self.ready_key_with_alg(name, crate::crypto::Algorithm::MlDsa65)
+    }
+
+    fn ready_key_with_alg(&mut self, name: &str, alg: crate::crypto::Algorithm) -> Result<()> {
+        let (keyid, pubkey, new) = {
+            let (key, new) = self.keys.get_or_create_with_alg(name, alg)?;
+            (key.keyid(), key.pubkey_base64(), new)
         };
         if new {
-            self.store.put_key(&keyid, name, &crate::time::now_ms())?;
+            self.store.put_key_with_pub(&keyid, name, pubkey.as_deref(), &crate::time::now_ms())?;
         }
         Ok(())
     }
@@ -513,8 +517,63 @@ impl Core {
     /// one. It signs Fleet v2's control messages and a basic attempt's
     /// receipts, never a record entry. Once made, every `commit` finds it
     /// ready (`Signer::sign_control`).
+    ///
+    /// Stays Ed25519 in S-172 until S-173 adds Fleet v2 control-key rollover
+    /// and `Enrolled.control_pubkey`.
     pub fn ready_control_key(&mut self) -> Result<()> {
-        self.ready_key(CONTROL_KEY)
+        self.ready_key_with_alg(CONTROL_KEY, crate::crypto::Algorithm::Ed25519)
+    }
+
+    /// Rotate active local record keys (`owner`, `hub`, `agent-*`) to fresh
+    /// **ML-DSA-65** keys atomically (`0600`), recording new `(keyid, name, pubkey)`
+    /// rows in SQLite `keys` while preserving all historical key rows so every
+    /// prior entry continues verifying. Excludes `exec-control` until S-173.
+    pub fn rotate_local_keys(&mut self, targets: &[String]) -> Result<Vec<RotatedKey>> {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for raw in targets {
+            let t = raw.trim();
+            match t {
+                "all" => {
+                    names.insert("owner".into());
+                    names.insert("hub".into());
+                    for k in self.keys.iter() {
+                        if k.name.starts_with("agent-") {
+                            names.insert(k.name.clone());
+                        }
+                    }
+                }
+                "owner" | "hub" => {
+                    names.insert(t.into());
+                }
+                "agents" => {
+                    for k in self.keys.iter() {
+                        if k.name.starts_with("agent-") {
+                            names.insert(k.name.clone());
+                        }
+                    }
+                }
+                CONTROL_KEY => {
+                    anyhow::bail!("rotating {CONTROL_KEY} requires Fleet v2 control-key rollover (S-173); rotate owner, hub, agents, or --all instead");
+                }
+                other if other.starts_with("agent-") && self.keys.get(other).is_some() => {
+                    names.insert(other.into());
+                }
+                other => {
+                    anyhow::bail!("unknown key target {other:?}; use --all, owner, hub, or agents");
+                }
+            }
+        }
+        anyhow::ensure!(!names.is_empty(), "no matching local keys to rotate");
+        let at = crate::time::now_ms();
+        let mut rotated = Vec::new();
+        for name in names {
+            let (old_keyid, new_key) = self.keys.rotate(&name, crate::crypto::Algorithm::MlDsa65)?;
+            let new_keyid = new_key.keyid();
+            self.store.put_key_with_pub(&new_keyid, &name, new_key.pubkey_base64().as_deref(), &at)?;
+            rotated.push(RotatedKey { name, old_keyid, new_keyid, algorithm: new_key.algorithm().as_str().to_string() });
+        }
+        self.verified.clear();
+        Ok(rotated)
     }
 
     /// Open a new docket with its first entry.
@@ -678,9 +737,11 @@ impl Core {
                 let r = roster.as_ref().expect("checked");
                 let home = r.home_of(docket).map(|n| n.node.clone()).unwrap_or_default();
                 let me = self.fleet.node().map(str::to_string);
-                let local: BTreeSet<String> = self.store.keys()?.into_iter().map(|(id, _)| id).collect();
-                let key_of = |k: &str, node: &str| r.keys.get(k).is_some_and(|x| x.node == node) || (me.as_deref() == Some(node) && local.contains(k));
-                let mut rep = verify::verify(docket, &entries, |k| r.keys.contains_key(k) || local.contains(k));
+                let local_pks = self.store.pubkey_map()?;
+                let key_of = |k: &str, node: &str| r.keys.get(k).is_some_and(|x| x.node == node) || (me.as_deref() == Some(node) && local_pks.contains_key(k));
+                let mut rep = verify::verify_with(docket, &entries, |k| {
+                    local_pks.get(k).cloned().or_else(|| r.keys.contains_key(k).then(|| crate::crypto::PublicKey::from_ed25519_keyid(k)).flatten())
+                });
                 rep.problems.extend(verify::pen(&entries, &home, key_of, |n| r.nodes.contains_key(n), |n| r.nodes.get(n).and_then(|x| x.revoked_at.clone())));
                 rep.ok = rep.problems.is_empty();
                 if me.as_deref() != Some(home.as_str()) {
@@ -689,8 +750,8 @@ impl Core {
                 rep
             }
             _ => {
-                let known: BTreeSet<String> = self.store.keys()?.into_iter().map(|(id, _)| id).collect();
-                verify::verify(docket, &entries, |k| known.contains(k))
+                let local_pks = self.store.pubkey_map()?;
+                verify::verify_with(docket, &entries, |k| local_pks.get(k).cloned())
             }
         };
         for s in &entries {
@@ -763,7 +824,15 @@ pub async fn run_live(shared: Shared) {
     }
 }
 
-/// Why this hub doesn't write `docket`: `holder` does now.
+/// One local key rotated by `wh keys rotate`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RotatedKey {
+    pub name: String,
+    pub old_keyid: Option<String>,
+    pub new_keyid: String,
+    pub algorithm: String,
+}
+
 /// The control plane's key in the hub keyring: it
 /// signs Welcome and enrollment replies, and a basic attempt's receipts.
 pub const CONTROL_KEY: &str = "exec-control";
@@ -1114,7 +1183,7 @@ pub(crate) mod fleet_tests {
         use crate::record::Key;
         use crate::record::fleet_log::{LOG, tests::Log};
         let d = scratch();
-        let (log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
+        let (log, _) = Log::fleet(&[("mbp", "owner", &Key::generate_ed25519("owner")), ("mbp", "hub", &Key::generate_ed25519("hub"))]);
         {
             let mut core = hub(&d, Some("mbp"), Some("D")).unwrap();
             for s in &log.entries {
@@ -1138,9 +1207,14 @@ pub(crate) mod fleet_tests {
             tests::{Log, key_data},
         };
         let d = scratch();
+        // Historical paired-hub keys on studio were bare-hex legacy Ed25519 seeds.
+        let keys_dir = d.0.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        std::fs::write(keys_dir.join("hub.seed"), format!("{}\n", crate::record::hex::encode(&[0x31u8; 32]))).unwrap();
+        std::fs::write(keys_dir.join("owner.seed"), format!("{}\n", crate::record::hex::encode(&[0x32u8; 32]))).unwrap();
         let mut core = hub(&d, Some("studio"), Some("S")).unwrap();
         let (sh, so) = (core.keys.get_or_create("hub").unwrap().0.clone(), core.keys.get_or_create("owner").unwrap().0.clone());
-        let (mh, mo) = (Key::generate("hub"), Key::generate("owner"));
+        let (mh, mo) = (Key::generate_ed25519("hub"), Key::generate_ed25519("owner"));
         let (mut log, _) = Log::fleet(&[("mbp", "owner", &mo), ("mbp", "hub", &mh)]);
         log.push("node", json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
         let fid = log.roster.id.clone();
@@ -1430,6 +1504,96 @@ pub(crate) mod fleet_tests {
     fn identity_a_test_core_has_is_as_before() {
         let core = test_core();
         assert_eq!(core.fleet, Identity::default());
+    }
+
+    #[test]
+    fn fresh_hub_defaults_to_mldsa65_and_legacy_bare_hex_loads_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Fresh hub creates atomic 0600 tagged ML-DSA-65 seeds and populates keys.pubkey.
+        let fresh_dir = scratch();
+        let mut fresh = hub(&fresh_dir, None, None).unwrap();
+        let owner = fresh.keys.get("owner").unwrap();
+        let hub_k = fresh.keys.get("hub").unwrap();
+        assert_eq!(owner.algorithm(), crate::crypto::Algorithm::MlDsa65);
+        assert_eq!(hub_k.algorithm(), crate::crypto::Algorithm::MlDsa65);
+        assert!(owner.keyid().starts_with("mldsa65:"));
+        assert_eq!(owner.keyid().len(), 72);
+
+        let owner_seed_path = fresh_dir.join("keys/owner.seed");
+        assert_eq!(std::fs::metadata(&owner_seed_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(std::fs::read_to_string(&owner_seed_path).unwrap().starts_with("mldsa65:"));
+
+        let d = fresh.open(&Who::Owner, "PQ docket", json!({ "protocol": "none" })).unwrap();
+        fresh.append(&d, "note", &Who::Hub, Some("hub witnessed".into()), json!({})).unwrap();
+        assert!(fresh.verify_full(&d).unwrap().ok);
+        let rows = fresh.store.key_rows().unwrap();
+        assert!(rows.iter().any(|r| r.name == "owner" && r.keyid.starts_with("mldsa65:") && r.pubkey.is_some()));
+
+        // 2. Legacy bare-hex .seed files load strictly as Ed25519 without mutating disk bytes.
+        let legacy_dir = scratch();
+        let keys_dir = legacy_dir.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        let raw_owner = format!("{}\n", crate::record::hex::encode(&[0x41u8; 32]));
+        let raw_hub = format!("{}\n", crate::record::hex::encode(&[0x42u8; 32]));
+        std::fs::write(keys_dir.join("owner.seed"), &raw_owner).unwrap();
+        std::fs::write(keys_dir.join("hub.seed"), &raw_hub).unwrap();
+        let mut legacy = hub(&legacy_dir, None, None).unwrap();
+        assert_eq!(legacy.keys.get("owner").unwrap().algorithm(), crate::crypto::Algorithm::Ed25519);
+        assert_eq!(legacy.keys.get("hub").unwrap().algorithm(), crate::crypto::Algorithm::Ed25519);
+        assert_eq!(std::fs::read_to_string(keys_dir.join("owner.seed")).unwrap(), raw_owner, "legacy seed file must not be mutated");
+        assert_eq!(std::fs::read_to_string(keys_dir.join("hub.seed")).unwrap(), raw_hub, "legacy seed file must not be mutated");
+        let ld = legacy.open(&Who::Owner, "Legacy docket", json!({ "protocol": "none" })).unwrap();
+        assert!(legacy.verify_full(&ld).unwrap().ok);
+    }
+
+    #[test]
+    fn rotate_local_keys_upgrades_to_mldsa65_while_preserving_historical_ed25519_verification() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch();
+        let keys_dir = dir.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        std::fs::write(keys_dir.join("owner.seed"), format!("{}\n", crate::record::hex::encode(&[0x51u8; 32]))).unwrap();
+        std::fs::write(keys_dir.join("hub.seed"), format!("{}\n", crate::record::hex::encode(&[0x52u8; 32]))).unwrap();
+        std::fs::write(keys_dir.join("agent-claude-code@local.seed"), format!("{}\n", crate::record::hex::encode(&[0x53u8; 32]))).unwrap();
+
+        let mut core = hub(&dir, None, None).unwrap();
+        let old_owner = core.keys.get("owner").unwrap().keyid();
+        let old_hub = core.keys.get("hub").unwrap().keyid();
+        assert!(old_owner.starts_with("ed25519:") && old_hub.starts_with("ed25519:"));
+
+        let d = core.open(&Who::Owner, "Mixed algo docket", json!({ "protocol": "none" })).unwrap();
+        core.append(&d, "note", &Who::Hub, Some("signed by legacy ed25519 hub".into()), json!({})).unwrap();
+        core.append(&d, "note", &Who::Agent { app: "claude-code".into(), block: "b1".into(), session: None }, Some("signed by legacy ed25519 agent".into()), json!({})).unwrap();
+
+        // exec-control rotation is refused until S-173.
+        assert!(core.rotate_local_keys(&[CONTROL_KEY.into()]).is_err());
+
+        // Rotate all local record keys to ML-DSA-65.
+        let rotated = core.rotate_local_keys(&["all".into()]).unwrap();
+        assert_eq!(rotated.len(), 3);
+        for r in &rotated {
+            assert!(r.new_keyid.starts_with("mldsa65:"), "{r:?}");
+            assert!(r.old_keyid.as_deref().is_some_and(|o| o.starts_with("ed25519:")), "{r:?}");
+            let seed_path = keys_dir.join(format!("{}.seed", r.name));
+            assert_eq!(std::fs::metadata(&seed_path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(std::fs::read_to_string(&seed_path).unwrap().starts_with("mldsa65:"));
+        }
+
+        // Write new entries signed by rotated ML-DSA-65 keys onto the same docket.
+        core.append(&d, "note", &Who::Owner, Some("signed by new ML-DSA-65 owner".into()), json!({})).unwrap();
+        core.append(&d, "note", &Who::Hub, Some("signed by new ML-DSA-65 hub".into()), json!({})).unwrap();
+        let rep = core.verify_full(&d).unwrap();
+        assert!(rep.ok, "mixed-algorithm docket must verify: {:?}", rep.problems);
+        assert_eq!(rep.entries, 5);
+
+        // Reopen from disk and confirm historical Ed25519 + new ML-DSA-65 still verify.
+        drop(core);
+        let reopened = hub(&dir, None, None).unwrap();
+        assert_eq!(reopened.keys.get("owner").unwrap().algorithm(), crate::crypto::Algorithm::MlDsa65);
+        let rep2 = reopened.verify_full(&d).unwrap();
+        assert!(rep2.ok, "reopened mixed-algorithm docket must verify: {:?}", rep2.problems);
     }
 }
 

@@ -174,7 +174,7 @@ async fn deliver(shared: &Shared, sends: Vec<(String, Result<Vec<u8>>)>) -> Resu
         core.tailnet_host.as_ref().map(|h| format!("https://{h}:{}", crate::tailnet::TAILNET_PORT)).unwrap_or_else(|| "https://localhost".into())
     };
     let kp = vapid()?;
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
+    let client = crate::crypto::http_client_builder().timeout(Duration::from_secs(15)).build()?;
     let mut out = Sent::default();
     for (endpoint, sealed) in sends {
         // Made here, or not at all; then asked, answered or not.

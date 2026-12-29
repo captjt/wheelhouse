@@ -75,7 +75,7 @@ pub fn fetch() -> Result<()> {
     let base_url = model_base_url();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(900)).build()?;
+        let client = crate::crypto::http_client_builder().timeout(Duration::from_secs(900)).build()?;
         for (path, sha) in FILES {
             let dest = dir.join(local_name(path));
             if std::fs::read(&dest).is_ok_and(|b| sha256_hex(&b) == sha) {
@@ -581,7 +581,7 @@ async fn ask_json(llm: &Llm, system: &str, user: &str, schema: &Value, max_token
                 "output_config": { "effort": "low", "format": { "type": "json_schema", "schema": schema } },
                 "messages": [{ "role": "user", "content": user }],
             });
-            let client = reqwest::Client::builder().timeout(deadline).build()?;
+            let client = crate::crypto::http_client_builder().timeout(deadline).build()?;
             let res = client.post(endpoint).header("x-api-key", key).header("anthropic-version", "2026-10-21").json(&body).send().await?;
             let status = res.status();
             let v: Value = res.json().await?;

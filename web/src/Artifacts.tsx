@@ -3,6 +3,7 @@ import { actorName, appName, get, getText, mateOf, type Docket, type EntryView, 
 import { AppAvatar, HubAvatar, IconBraces, IconDownload, IconExternal, IconFile, IconGlobe, IconImage, IconLinkOut, IconShield, PersonAvatar } from "./icons";
 import { agoLong, stamp, useHub } from "./live";
 import { ImageView } from "./Compare";
+import { keyAlgorithmLabel, shortKeyId } from "./recordKey";
 import { InlineMd, Modal, Prose } from "./ui";
 
 /**
@@ -370,9 +371,10 @@ export function RecordViewer({ d, onClose }: { d: Docket; onClose: () => void })
         <div className="rec-keys">
           <span className="muted small">Signed by</span>
           {rec.keys.map((k) => (
-            <span key={k.keyid} className="rec-key" title={k.keyid}>
+            <span key={k.keyid} className="rec-key" title={`${k.keyid} (${keyAlgorithmLabel(k.keyid)})`}>
               {keyName(k.name)} <span className="muted">· {k.entries}</span>
-              <span className="mono-s muted"> {k.keyid.replace("ed25519:", "").slice(0, 8)}</span>
+              <span className="mono-s muted"> {shortKeyId(k.keyid)}</span>
+              <span className="muted small"> · {keyAlgorithmLabel(k.keyid)}</span>
             </span>
           ))}
         </div>
@@ -464,7 +466,7 @@ function RecordRow({ e, d, owner, me, open, onToggle }: { e: RecordEntry; d: Doc
           {e.data && Object.keys(e.data).length > 0 && <pre className="art-pre rec-data">{JSON.stringify(e.data, null, 2)}</pre>}
           {env ? (
             <div className="rec-env">
-              <div className="muted small">The envelope, exactly as stored and signed (DSSE, Ed25519):</div>
+              <div className="muted small">The envelope, exactly as stored and signed (DSSE, {keyAlgorithmLabel(e.keyid)}):</div>
               <pre className="art-pre">{JSON.stringify(JSON.parse(env.envelope), null, 2)}</pre>
               <div className="muted small">Its payload, the bytes the signature covers:</div>
               <pre className="art-pre">{env.payload}</pre>

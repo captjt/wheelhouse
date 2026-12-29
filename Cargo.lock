@@ -3751,6 +3751,7 @@ name = "wheelhouse"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "clap",
@@ -3764,6 +3765,7 @@ dependencies = [
  "rex-rs",
  "rpassword",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",

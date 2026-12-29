@@ -294,7 +294,7 @@ async fn put_check_output(w: &Worker, control: ControlId, lineage: &str, generat
     }
     let pin = w.pins()?.into_iter().find(|p| p.control == control).ok_or_else(|| anyhow!("control plane {} isn't pinned here", control.short()))?;
     let path = check_output_path(digest, lineage, generation);
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).connect_timeout(Duration::from_secs(10)).build()?;
+    let client = crate::crypto::http_client_builder().timeout(Duration::from_secs(60)).connect_timeout(Duration::from_secs(10)).build()?;
     let url = format!("{}{path}", pin.endpoint);
     let mut last_err = None;
     for attempt in 0..3u32 {

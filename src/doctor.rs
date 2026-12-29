@@ -283,6 +283,8 @@ fn run_control_plane(r: &mut Report, signals: &HostSignals) {
         let _ = check_worker_json_file(r, &crate::worker::config::worker_config_path());
     }
 
+    crypto_status(r, Some(&status));
+
     fleet(r);
 
     r.section("Agents");
@@ -744,9 +746,9 @@ fn offline_control_plane_checks(r: &mut Report, signals: &HostSignals) {
     check_state_dir_perms(r, &crate::paths::state_dir());
     store_files(r);
     waiting_entries(r);
+    crypto_status(r, None);
 
     r.section("Agents");
-    check_rex_installed(r, crate::runtime::rex::installed());
     check_local_harnesses(r, &[]);
 
     r.section("Tools");
@@ -1556,6 +1558,90 @@ fn tool(name: &str) -> Option<std::path::PathBuf> {
         return Some(p.into());
     }
     crate::paths::which(name).or_else(|| ["/opt/homebrew/bin", "/usr/local/bin"].iter().map(|d| Path::new(d).join(name)).find(|p| p.exists()))
+}
+
+/// Local signing key algorithms (ML-DSA-65 vs legacy Ed25519) and outbound
+/// post-quantum hybrid TLS (`X25519MLKEM768`) status.
+fn crypto_status(r: &mut Report, status: Option<&Value>) {
+    let summary = status.and_then(|s| s.get("crypto")).filter(|c| c.is_object()).cloned().or_else(|| get_local("/api/keys")).unwrap_or_else(offline_crypto_summary);
+    for (level, what, text, fix) in crypto_lines(&summary) {
+        let lvl = match level {
+            "ok" => Level::Ok,
+            "note" => Level::Note,
+            "warn" => Level::Warn,
+            _ => Level::Bad,
+        };
+        r.emit(lvl, &what, &text, fix.as_deref());
+    }
+}
+
+fn offline_crypto_summary() -> Value {
+    let mut keys = Vec::new();
+    let dir = crate::paths::keys();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".seed")) else { continue };
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok((alg, _)) = crate::crypto::parse_seed_file(&text)
+            {
+                keys.push(serde_json::json!({
+                    "name": name,
+                    "algorithm": alg.as_str(),
+                    "legacy": alg.is_legacy(),
+                    "rotatable": name != crate::hub::CONTROL_KEY,
+                }));
+            }
+        }
+    }
+    serde_json::json!({
+        "keys": keys,
+        "tls": {
+            "provider": "aws-lc-rs",
+            "pq_active": crate::crypto::pq_tls_active(),
+            "kx_groups": crate::crypto::tls_kx_names(),
+        }
+    })
+}
+
+fn crypto_lines(v: &Value) -> Vec<(&'static str, String, String, Option<String>)> {
+    let mut out = Vec::new();
+    let keys = v["keys"].as_array().cloned().unwrap_or_default();
+    let mut pq = 0usize;
+    let mut legacy_rotatable: Vec<String> = Vec::new();
+    let mut legacy_control = false;
+    for k in &keys {
+        let name = k["name"].as_str().unwrap_or("?");
+        let is_legacy = k["legacy"].as_bool().unwrap_or_else(|| k["algorithm"].as_str() == Some("ed25519"));
+        let rotatable = k["rotatable"].as_bool().unwrap_or(name != crate::hub::CONTROL_KEY);
+        if is_legacy {
+            if rotatable {
+                legacy_rotatable.push(name.to_string());
+            } else {
+                legacy_control = true;
+            }
+        } else {
+            pq += 1;
+        }
+    }
+    if !legacy_rotatable.is_empty() {
+        let extra = if pq > 0 { format!(" ({pq} ML-DSA-65)") } else { String::new() };
+        out.push((
+            "note",
+            "crypto".to_string(),
+            format!("{} legacy Ed25519 local key{}: {}{extra}", legacy_rotatable.len(), if legacy_rotatable.len() == 1 { "" } else { "s" }, legacy_rotatable.join(", ")),
+            Some("wh keys rotate --all (keeps historical Ed25519 entries verifiable)".to_string()),
+        ));
+    } else if pq > 0 {
+        let ctrl_note = if legacy_control { "; exec-control stays Ed25519 until Fleet v2 rollover" } else { "" };
+        out.push(("ok", "crypto".to_string(), format!("{pq} local record key{} using ML-DSA-65 (FIPS 204){ctrl_note}", if pq == 1 { "" } else { "s" }), None));
+    }
+    if v["tls"]["pq_active"] == true {
+        out.push(("ok", "tls".to_string(), "outbound HTTPS uses aws-lc-rs with X25519MLKEM768 preferred".to_string(), None));
+    } else {
+        out.push(("warn", "tls".to_string(), "outbound HTTPS does not prefer X25519MLKEM768".to_string(), Some("upgrade wh so aws-lc-rs PQ TLS is active".to_string())));
+    }
+    out
 }
 
 fn finish(r: Report) -> Result<()> {
@@ -2386,5 +2472,34 @@ mod tests {
         check_hub_plists(&mut r_hub_off, false, false);
         assert_eq!(r_hub_off.warn, 0);
         assert!(r_hub_off.entries[0].fix.as_deref().unwrap_or("").contains("wh up"));
+    }
+
+    #[test]
+    fn crypto_doctor_lines_report_pq_legacy_and_tls_status() {
+        let pq_all = serde_json::json!({
+            "keys": [
+                { "name": "owner", "algorithm": "mldsa65", "legacy": false, "rotatable": true },
+                { "name": "hub", "algorithm": "mldsa65", "legacy": false, "rotatable": true },
+                { "name": "exec-control", "algorithm": "ed25519", "legacy": true, "rotatable": false }
+            ],
+            "tls": { "provider": "aws-lc-rs", "pq_active": true }
+        });
+        let lines = crypto_lines(&pq_all);
+        assert_eq!(lines[0].0, "ok");
+        assert!(lines[0].2.contains("ML-DSA-65"), "{lines:?}");
+        assert_eq!(lines[1].0, "ok");
+        assert!(lines[1].2.contains("X25519MLKEM768"), "{lines:?}");
+
+        let legacy = serde_json::json!({
+            "keys": [
+                { "name": "owner", "algorithm": "ed25519", "legacy": true, "rotatable": true },
+                { "name": "hub", "algorithm": "mldsa65", "legacy": false, "rotatable": true }
+            ],
+            "tls": { "provider": "aws-lc-rs", "pq_active": false }
+        });
+        let lines2 = crypto_lines(&legacy);
+        assert_eq!(lines2[0].0, "note");
+        assert!(lines2[0].3.as_deref().is_some_and(|f| f.contains("wh keys rotate --all")), "{lines2:?}");
+        assert_eq!(lines2[1].0, "warn");
     }
 }

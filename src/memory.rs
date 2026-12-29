@@ -3060,7 +3060,7 @@ mod across {
     fn two() -> Two {
         use crate::record::fleet_log::tests::{Log, key_data};
         let mut core = test_core();
-        let (owner, agent) = (Key::generate("owner"), Key::generate("agent-codex@local"));
+        let (owner, agent) = (Key::generate_ed25519("owner"), Key::generate_ed25519("agent-codex@local"));
         // The fleet log names studio and its keys, as a follower holds it.
         let (mut log, _) = Log::fleet(&[]);
         log.push("node", json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
@@ -3131,7 +3131,7 @@ mod across {
     #[test]
     fn a_key_named_late_or_revoked_is_decided_again_when_the_log_moves() {
         let mut t = two();
-        let late = Key::generate("agent-pi@local");
+        let late = Key::generate_ed25519("agent-pi@local");
         let e = Entry::new("S-1", "memory", "2026-12-10T10:00:30.000Z", Actor::new("agent", "pi@studio")).body("The late key's note.").data(data());
         let id = t.store(&e, &late);
         let at = |t: &Two| (row(t, &id).signer, row(t, &id).tier);

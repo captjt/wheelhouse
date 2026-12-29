@@ -101,16 +101,12 @@ pub fn crash_point(point: &'static str) -> Result<()> {
 }
 
 fn write_0600(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("setting {}'s mode", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+    crate::crypto::write_secret_atomic_0600(path, bytes)
 }
 
 fn seed_key(text: &str) -> Result<Key> {
-    let seed = crate::record::hex::decode(text.trim()).ok_or_else(|| anyhow!("the next key's seed isn't hex"))?;
-    Key::from_seed("worker", &seed)
+    let (alg, seed) = crate::crypto::parse_seed_file(text).context("parsing next worker seed")?;
+    Key::from_seed_with_alg("worker", alg, seed.as_bytes())
 }
 
 impl Worker {
@@ -300,7 +296,7 @@ impl Worker {
         let now = crate::time::unix_ms();
         let signed = crate::control::worker_api::sign_request(&self.signer.key(), pin.control, pin.worker, pin.enrollment, "POST", path, &body, now);
         let request_sig = signed.iter().find(|(k, _)| *k == "x-wh-sig").map(|(_, v)| v.clone()).unwrap_or_default();
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).connect_timeout(Duration::from_secs(10)).build()?;
+        let client = crate::crypto::http_client_builder().timeout(Duration::from_secs(30)).connect_timeout(Duration::from_secs(10)).build()?;
         let mut rb = client.post(format!("{}{path}", p.endpoint)).header("content-type", "application/json").body(body);
         for (k, v) in signed {
             rb = rb.header(k, v);

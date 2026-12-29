@@ -3,6 +3,7 @@
 use serde::Serialize;
 
 use super::{Envelope, Stored, chain, hex};
+use crate::crypto::PublicKey;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
@@ -14,8 +15,9 @@ pub struct Report {
     pub problems: Vec<String>,
 }
 
-/// Check `entries` (in stored order) against the keys `known` accepts.
-pub fn verify(docket: &str, entries: &[Stored], known: impl Fn(&str) -> bool) -> Report {
+/// Check `entries` (in stored order) against the keys `resolve` knows
+/// (supports both `mldsa65:` and legacy `ed25519:`).
+pub fn verify_with(docket: &str, entries: &[Stored], resolve: impl Fn(&str) -> Option<PublicKey>) -> Report {
     let mut problems = Vec::new();
     let mut prev = chain::GENESIS;
     let mut chained = true;
@@ -40,7 +42,7 @@ pub fn verify(docket: &str, entries: &[Stored], known: impl Fn(&str) -> bool) ->
         match serde_json::from_str::<Envelope>(&s.envelope) {
             Err(e) => problems.push(format!("{at}: not an envelope: {e}")),
             Ok(env) => {
-                if let Err(e) = env.verify(&known) {
+                if let Err(e) = env.verify_entry_with(&resolve) {
                     problems.push(format!("{at}: {e}"));
                 }
                 match env.payload_bytes().ok().and_then(|b| serde_json::from_slice::<super::Entry>(&b).ok()) {
@@ -53,6 +55,11 @@ pub fn verify(docket: &str, entries: &[Stored], known: impl Fn(&str) -> bool) ->
         }
     }
     Report { docket: docket.to_string(), ok: problems.is_empty(), entries: entries.len(), head: (chained && !entries.is_empty()).then(|| hex::encode(&prev)), problems }
+}
+
+/// Check `entries` (in stored order) against legacy inline `ed25519:` keys `known` accepts.
+pub fn verify(docket: &str, entries: &[Stored], known: impl Fn(&str) -> bool) -> Report {
+    verify_with(docket, entries, |k| known(k).then(|| PublicKey::from_ed25519_keyid(k)).flatten())
 }
 
 /// The pen (fleet phase 6), along a docket's one chain (in stored order):
@@ -104,6 +111,7 @@ pub fn pen(entries: &[Stored], home: &str, key_of: impl Fn(&str, &str) -> bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::Algorithm;
     use crate::record::entry::Actor;
     use crate::record::{Entry, Key, fold};
 
@@ -127,21 +135,25 @@ mod tests {
 
     #[test]
     fn a_whole_record_checks() {
-        let key = Key::generate("owner");
-        let id = key.keyid();
-        let d = docket(&key);
-        let r = verify("D-1", &d, |k| k == id);
-        assert!(r.ok, "{:?}", r.problems);
-        assert_eq!(r.head.as_deref(), Some(d[2].chain.as_str()));
+        for alg in [Algorithm::MlDsa65, Algorithm::Ed25519] {
+            let key = Key::generate_alg("owner", alg);
+            let id = key.keyid();
+            let pk = key.public_key().clone();
+            let d = docket(&key);
+            let r = verify_with("D-1", &d, |k| (k == id).then(|| pk.clone()));
+            assert!(r.ok, "{alg}: {:?}", r.problems);
+            assert_eq!(r.head.as_deref(), Some(d[2].chain.as_str()));
+        }
     }
 
     #[test]
     fn a_changed_byte_fails() {
         let key = Key::generate("owner");
         let id = key.keyid();
+        let pk = key.public_key().clone();
         let mut d = docket(&key);
         d[1].envelope = d[1].envelope.replacen("\"sig\":\"", "\"sig\":\"A", 1);
-        let r = verify("D-1", &d, |k| k == id);
+        let r = verify_with("D-1", &d, |k| (k == id).then(|| pk.clone()));
         assert!(!r.ok);
         assert!(r.problems.iter().any(|p| p.contains("#2") && p.contains("changed")), "{:?}", r.problems);
     }
@@ -150,6 +162,7 @@ mod tests {
     fn a_rewritten_entry_with_fresh_ids_still_fails_its_signature() {
         let key = Key::generate("owner");
         let id = key.keyid();
+        let pk = key.public_key().clone();
         let mut d = docket(&key);
         // Change the payload, then recompute every id and chain value, as
         // someone rewriting history without the key would.
@@ -166,7 +179,7 @@ mod tests {
             s.id = chain::id_string(&i);
             s.chain = hex::encode(&prev);
         }
-        let r = verify("D-1", &d, |k| k == id);
+        let r = verify_with("D-1", &d, |k| (k == id).then(|| pk.clone()));
         assert!(!r.ok);
         assert!(r.problems.iter().any(|p| p.contains("#2") && p.contains("signature")), "{:?}", r.problems);
     }
@@ -175,9 +188,10 @@ mod tests {
     fn a_removed_entry_fails() {
         let key = Key::generate("owner");
         let id = key.keyid();
+        let pk = key.public_key().clone();
         let mut d = docket(&key);
         d.remove(1);
-        let r = verify("D-1", &d, |k| k == id);
+        let r = verify_with("D-1", &d, |k| (k == id).then(|| pk.clone()));
         assert!(!r.ok);
         assert!(r.problems.iter().any(|p| p.contains("missing or out of order")), "{:?}", r.problems);
         assert!(r.problems.iter().any(|p| p.contains("chain breaks")), "{:?}", r.problems);
@@ -187,9 +201,10 @@ mod tests {
     fn a_reordered_pair_fails() {
         let key = Key::generate("owner");
         let id = key.keyid();
+        let pk = key.public_key().clone();
         let mut d = docket(&key);
         d.swap(1, 2);
-        let r = verify("D-1", &d, |k| k == id);
+        let r = verify_with("D-1", &d, |k| (k == id).then(|| pk.clone()));
         assert!(!r.ok);
         assert!(r.problems.iter().any(|p| p.contains("chain breaks")), "{:?}", r.problems);
     }
@@ -198,8 +213,26 @@ mod tests {
     fn an_unknown_key_fails() {
         let key = Key::generate("owner");
         let d = docket(&key);
-        let r = verify("D-1", &d, |_| false);
+        let r = verify_with("D-1", &d, |_| None);
         assert!(!r.ok);
+    }
+
+    #[test]
+    fn mixed_ed25519_and_mldsa65_record_verifies() {
+        let old = Key::generate_ed25519("owner");
+        let new = Key::generate("owner");
+        let mut prev = chain::GENESIS;
+        let mut stored = Vec::new();
+        for (i, (body, key)) in [("before rotation", &old), ("after rotation", &new)].into_iter().enumerate() {
+            let e = Entry::new("D-1", if i == 0 { "open" } else { "note" }, "2026-12-29T10:00:00.000Z", Actor::new("person", "you")).body(body);
+            let env = Envelope::sign(&e.to_bytes(), key).to_string_compact();
+            let id = chain::entry_id(env.as_bytes());
+            prev = chain::next(&prev, &id);
+            stored.push(Stored { docket: "D-1".into(), node: "mbp".into(), seq: i as i64 + 1, id: chain::id_string(&id), chain: hex::encode(&prev), envelope: env });
+        }
+        let map: std::collections::BTreeMap<String, PublicKey> = [(old.keyid(), old.public_key().clone()), (new.keyid(), new.public_key().clone())].into_iter().collect();
+        let r = verify_with("D-1", &stored, |k| map.get(k).cloned());
+        assert!(r.ok, "{:?}", r.problems);
     }
 
     #[test]

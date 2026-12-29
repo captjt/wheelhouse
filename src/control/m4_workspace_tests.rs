@@ -585,7 +585,7 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
     let (run_id, me_a3b, docket) = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
-        let k = Key::generate("test");
+        let k = Key::generate_ed25519("test");
         let wid = register_worker_caps(&mut core, "w-a3b", &k, BTreeSet::new(), [IsolationMode::Isolated].into(), true, full_features());
         let bad_oid = GitOid::parse("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef").unwrap();
         let run_id = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &bad_oid, None, None, Policy::default());
@@ -732,8 +732,8 @@ async fn m4_writable_lineage_checkpoint_cut_verify_and_restore_to_empty_worker_t
     // Two stand-in workers: mbp (has repo clone) and studio (empty worker, no clone).
     let w_mbp = standin_worker(&git.root, "mbp", Some(git.clone.clone()), git.env.clone(), &shared);
     let w_studio = standin_worker(&git.root, "studio", None, git.env.clone(), &shared);
-    let mbp_key = Key::generate("test");
-    let studio_key = Key::generate("test");
+    let mbp_key = Key::generate_ed25519("test");
+    let studio_key = Key::generate_ed25519("test");
 
     let (docket, mbp_id, studio_id, run1, me1) = {
         let mut core = shared.lock();
@@ -1094,9 +1094,9 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
     let git = GitFixture::new("handoffs");
     let shared = hub();
     let bsettings = git.bundle_settings();
-    let mbp_key = Key::generate("test");
-    let studio_key = Key::generate("test");
-    let nobundles_key = Key::generate("test");
+    let mbp_key = Key::generate_ed25519("test");
+    let studio_key = Key::generate_ed25519("test");
+    let nobundles_key = Key::generate_ed25519("test");
 
     let (docket, mbp_id, studio_id, nobundles_id, run1, me1, cp_good) = {
         let mut core = shared.lock();
@@ -1528,7 +1528,7 @@ async fn m4_lineage_seq_decides_checkpoint_pointer() {
     let git = GitFixture::new("lseq");
     let shared = hub();
     let bsettings = git.bundle_settings();
-    let key = Key::generate("test");
+    let key = Key::generate_ed25519("test");
 
     let (w_id, me1, me2) = {
         let mut core = shared.lock();
@@ -1821,7 +1821,7 @@ async fn m4_results_fixture_stable_read_wj_results_finish_a19_a19t_and_wait() {
 
     // 2. Control-plane admission, result_conflict, finish, A19 & A19t outcomes.
     let shared = hub();
-    let key = Key::generate("test");
+    let key = Key::generate_ed25519("test");
     let mut pol = Policy::default();
     pol.rest.insert("results".into(), serde_json::to_value(vec![spec.clone()]).unwrap());
     let (docket, w_id, run_claude, run_codex, run_plain) = {
@@ -2116,7 +2116,7 @@ async fn m4_settle_beyond_embedded_refresh_and_v19_feature_gating() {
     {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
-        let key = Key::generate("test");
+        let key = Key::generate_ed25519("test");
         let w_id = register_worker_caps(&mut core, "studio", &key, BTreeSet::new(), [IsolationMode::Writable].into(), true, full_features());
         let run = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, None, Some("build:D-settle".into()), Policy::default());
         let me = AttemptRef { run, n: 1 };
@@ -2364,7 +2364,7 @@ async fn m4_kill_points_checkpoint_cut_results_admit_and_lineage_move() {
     let (res_run, res_p, res_ev) = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
-        let key = Key::generate("test");
+        let key = Key::generate_ed25519("test");
         let w_id = register_worker_caps(&mut core, "kill-res", &key, BTreeSet::new(), [IsolationMode::Isolated].into(), true, full_features());
         let run = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &git.c1, None, None, Policy::default());
         let me = AttemptRef { run, n: 1 };
@@ -2429,8 +2429,8 @@ async fn m4_kill_points_checkpoint_cut_results_admit_and_lineage_move() {
     let (w1_id, w2_id, cp_d, run_move) = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
-        let k1 = Key::generate("test");
-        let k2 = Key::generate("test");
+        let k1 = Key::generate_ed25519("test");
+        let k2 = Key::generate_ed25519("test");
         let w1 = register_worker_caps(&mut core, "kill-lin-1", &k1, BTreeSet::new(), [IsolationMode::Writable].into(), true, full_features());
         let w2 = register_worker_caps(&mut core, "kill-lin-2", &k2, BTreeSet::new(), [IsolationMode::Writable].into(), true, full_features());
         let run1 = accept_git_run(&mut core, &docket, IsolationMode::Writable, &git.c1, None, Some("build:D-kmove".into()), Policy::default());
@@ -2638,7 +2638,7 @@ async fn probe_p2_cross_lineage_checkpoint_is_refused_and_leaves_pointer_unchang
     let git = GitFixture::new("p2");
     let shared = hub();
     let bsettings = git.bundle_settings();
-    let key = Key::generate("test");
+    let key = Key::generate_ed25519("test");
     let (w_id, me_a, _me_b, cp_b) = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
@@ -2725,7 +2725,7 @@ async fn probe_p3_stale_generation_checkpoint_never_moves_pointer() {
     let git = GitFixture::new("p3");
     let shared = hub();
     let bsettings = git.bundle_settings();
-    let key = Key::generate("test");
+    let key = Key::generate_ed25519("test");
     let (w_id, me) = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
@@ -2804,7 +2804,7 @@ async fn probe_p4_blob_put_for_another_workers_attempt_is_refused() {
     let me = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
-        let other = register_worker_caps(&mut core, "other", &Key::generate("o"), BTreeSet::new(), [IsolationMode::Writable].into(), true, full_features());
+        let other = register_worker_caps(&mut core, "other", &Key::generate_ed25519("o"), BTreeSet::new(), [IsolationMode::Writable].into(), true, full_features());
         let oid = GitOid::parse("1111111111111111111111111111111111111111").unwrap();
         let run = accept_git_run(&mut core, &docket, IsolationMode::Writable, &oid, None, Some("build:D-P4".into()), Policy::default());
         let at = core.clock.wall();
@@ -2844,7 +2844,7 @@ async fn r1_b3_restore_and_move_recheck_at_commit_and_dedupe_concurrent_commands
     let git = GitFixture::new("b3");
     let shared = hub();
     let bsettings = git.bundle_settings();
-    let key = Key::generate("test");
+    let key = Key::generate_ed25519("test");
 
     // 1. Live lineage refused by `restore_from_branch` (must be parked).
     let (w_id, me1) = {
@@ -3004,7 +3004,7 @@ async fn r1_b3_restore_and_move_recheck_at_commit_and_dedupe_concurrent_commands
 async fn r1_open1_minor_0_activate_is_byte_identical_and_refused_activate_saves_nothing() {
     let git = GitFixture::new("open1");
     let shared = hub();
-    let key = Key::generate("test");
+    let key = Key::generate_ed25519("test");
 
     // 1. Register a minor-0 worker (only `activation.exec_gate`) and trigger Activate
     //    for a writable lineage run that also has `policy.results`.
@@ -3189,7 +3189,7 @@ async fn r1_should_fix_and_nits_regressions() {
     }
 
     // Restore without a park, the step-2 park lift, ended lineages, row 11, and `all_required_admitted`:
-    let home_caller = Caller::new(&shared, "home", Key::generate("test"));
+    let home_caller = Caller::new(&shared, "home", Key::generate_ed25519("test"));
     let mut home_reg = home_caller.register_body(BootId(random_id()), "host-home");
     home_reg.minor_max = 1;
     if let Some(caps) = home_reg.capabilities.as_mut() {
@@ -3203,7 +3203,7 @@ async fn r1_should_fix_and_nits_regressions() {
     let (w_no_cp, run_mv, me_mv, run_park, me_park) = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
-        let k2 = Key::generate("test");
+        let k2 = Key::generate_ed25519("test");
         let mut no_cp = full_features();
         no_cp.remove("checkpoints.v1");
         let w_no_cp = register_worker_caps(&mut core, "nocp", &k2, ["acme/api".to_string()].into(), [IsolationMode::Writable].into(), true, no_cp);
@@ -3518,7 +3518,7 @@ async fn probe_q6_hub_verify_excluded_trailing_dot_refused_and_victim_kept() {
     let c3 = GitOid::parse(&git_in(&git.clone, &git.env, &["rev-parse", "HEAD"])).unwrap();
     let shared = hub();
     let bsettings = git.bundle_settings();
-    let key = Key::generate("test");
+    let key = Key::generate_ed25519("test");
     let (w_id, me) = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
@@ -3634,7 +3634,7 @@ async fn r2_sf2_restore_from_branch_unlocks_ls_remote_and_times_out() {
     use std::os::unix::fs::PermissionsExt;
     let git = GitFixture::new("sf2");
     let shared = hub();
-    let key = Key::generate("test");
+    let key = Key::generate_ed25519("test");
     let me = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
@@ -3783,7 +3783,7 @@ async fn r2_sf3_symlinked_result_is_refused_and_nothing_uploaded() {
     let (cid, me, docket) = {
         let mut core = shared.lock();
         let cid = cs::control_id(core.store.conn()).unwrap();
-        let key = Key::generate("test");
+        let key = Key::generate_ed25519("test");
         let w_id = register_worker_caps(&mut core, "sf3", &key, ["acme/api".to_string()].into(), [IsolationMode::Isolated].into(), true, full_features());
         let docket = open_docket(&mut core);
         let run = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &GitOid::parse("1111111111111111111111111111111111111111").unwrap(), None, None, Policy::default());
@@ -3827,7 +3827,7 @@ fn r2_nits_requeue_superseded_activate_and_chunk_cap_and_take_size() {
 
     // `requeue_superseded` replays a superseded `Command::Activate` once `results.v1` returns.
     let shared = hub();
-    let key = Key::generate("test");
+    let key = Key::generate_ed25519("test");
     let mut core = shared.lock();
     let docket = open_docket(&mut core);
     let w_id = register_worker_caps(&mut core, "nits", &key, ["acme/api".to_string()].into(), [IsolationMode::Isolated].into(), true, full_features());
@@ -4005,7 +4005,7 @@ async fn probe_r4_r3_hub_and_restore_refuse_retargeted_tracked_symlink() {
 
     let shared = hub();
     let bsettings = git.bundle_settings();
-    let key = Key::generate("test");
+    let key = Key::generate_ed25519("test");
     let (w_id, me) = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
@@ -4259,7 +4259,7 @@ async fn r4_nits_lfs_smudge_disabled_long_name_permanent_streams_and_dot_git_tar
 
     let shared = hub();
     let bsettings = git.bundle_settings();
-    let key = Key::generate("test");
+    let key = Key::generate_ed25519("test");
     let (w_id, me) = {
         let mut core = shared.lock();
         let docket = open_docket(&mut core);
@@ -4490,7 +4490,7 @@ async fn probe_s5_n6_root_symlink_refused_and_results_pins_root_fd() {
     let (cid, me, docket) = {
         let mut core = shared.lock();
         let cid = cs::control_id(core.store.conn()).unwrap();
-        let key = Key::generate("test");
+        let key = Key::generate_ed25519("test");
         let w_id = register_worker_caps(&mut core, "n6", &key, ["acme/api".to_string()].into(), [IsolationMode::Isolated].into(), true, full_features());
         let docket = open_docket(&mut core);
         let run = accept_git_run(&mut core, &docket, IsolationMode::Isolated, &GitOid::parse("1111111111111111111111111111111111111111").unwrap(), None, None, Policy::default());

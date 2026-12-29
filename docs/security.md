@@ -102,7 +102,8 @@ routes:
   open so agents can cancel their own runs, and `POST /api/review/post` checks
   the caller's verified pane so a PR's checker can still post under `post =
   "auto"` while other agents are refused.
-- **Hub setup and admin:** stopping the hub (`POST /api/hub/stop`), Setup writes
+- **Hub setup and admin:** stopping the hub (`POST /api/hub/stop`), rotating
+  local signing keys (`POST /api/keys/rotate`), Setup writes
   (`POST /api/setup/*`: `secret`, `hooks`, `skill`, `memory/model`, `tailnet`,
   `push/unsubscribe`), push subscription management (`POST /api/push/subscribe`,
   `POST /api/push/unsubscribe`), importing review config (`POST /api/import/rex-reviewer`),
@@ -259,11 +260,44 @@ roots.
 - The hub never writes, reads or deletes through a symbolic link in an
   agent's `.tmp` folder.
 
-**The record can't be changed quietly.** Each entry is signed, by you,
-Wheelhouse or an agent, each with its own key. Entries are chained by hash,
-and kept files are pinned by their hash. `wh verify` (or **Verified** on a
-docket) shows that nothing was changed, removed, added in between or
-reordered. [record.md](record.md) has the format.
+**The record can't be changed quietly (post-quantum ML-DSA-65 default).**
+Each entry is signed in a DSSE envelope by you, Wheelhouse, or an agent, each
+with its own key. All cryptographic operations live in `src/crypto/` backed by
+`aws-lc-rs`:
+
+- **Asymmetric signing:** Fresh hubs generate NIST FIPS 204 **ML-DSA-65**
+  (Category 3) local keys (`mldsa65:<64 hex>` compact `keyid`, 1,952-byte
+  public key stored in SQLite `keys.pubkey`, 3,309-byte signature) and sign
+  all new docket entries, memory entries, and `record/v2` exports with
+  ML-DSA-65. Legacy `ed25519:` bare-hex `.seed` files load unchanged without
+  silent mutation, and all historical Ed25519 dockets, `F-0` logs, receipts,
+  and `record/v1` exports remain permanently verifiable. `wh keys status`
+  inspects local keys and `wh keys rotate` (owner-gated) upgrades existing
+  local keys while keeping historical keys in SQLite for verification.
+- **Key hygiene & PRF:** `.seed` files and workspace setup codes (`whs1.`,
+  256-bit) are written atomically via `0600` temp file + `rename` with
+  zeroizing seed buffers in memory. All CSPRNG calls use
+  `aws_lc_rs::rand::SystemRandom`, and all secret comparisons use
+  `aws_lc_rs::constant_time::verify_slices_are_equal`. Managed run tokens
+  (`whrun1_`) derive deterministically via HKDF-SHA-256 + HMAC-SHA-256 from
+  the worker's 32-byte seed rather than asymmetric signing, keeping tokens
+  stable across worker restarts even under hedged FIPS 204 signing.
+- **Transport security:** Outbound HTTPS clients explicitly install the
+  `rustls` `aws_lc_rs` provider preferring hybrid post-quantum
+  **X25519MLKEM768** (FIPS 203) key exchange for TLS 1.3 (visible in
+  `wh doctor`), protecting against harvest-now-decrypt-later adversaries.
+  Control-plane replies to `/worker/v1/memory/context` and worker-signed
+  `/agent/v1/memory/context` verify `x-wh-control-sig` against the pinned
+  control key before injecting memory context.
+- **External classical boundary (Web Push):** Browser push notifications
+  (`src/push.rs`) implement W3C Push API / RFC 8291 (`aes128gcm` with P-256
+  ECDH) and RFC 8292 (ES256 VAPID), which external browser push services
+  mandate. Push payloads carry only short alert summaries and never secrets,
+  keys, or full records.
+
+Entries are chained by SHA-256 hash, and kept files are pinned by their hash.
+`wh verify` (or **Verified** on a docket) shows that nothing was changed,
+removed, added in between or reordered. [record.md](record.md) has the format.
 
 **Your state is yours.** `~/.local/state/wheelhouse` is readable only by
 you (0700). The keys and the database are 0600, and the socket is too.

@@ -391,16 +391,14 @@ impl Journal {
         &self.path
     }
 
-    /// A new key for the worker, in place of `worker.seed` (written beside
-    /// it, then renamed over it, 0600): `wh worker leave --new-key`.
+    /// A new key for the worker, in place of `worker.seed` (written atomically
+    /// with mode 0600): `wh worker leave --new-key`.
     pub fn new_key(&mut self) -> Result<Key> {
         let dir = self.path.parent().ok_or_else(|| anyhow!("the journal has no folder"))?;
-        let (path, tmp) = (dir.join("worker.seed"), dir.join("worker.seed.new"));
-        let seed = crate::record::keys::random32();
-        std::fs::write(&tmp, format!("{}\n", crate::record::hex::encode(&seed))).with_context(|| format!("writing {}", tmp.display()))?;
-        set_mode(&tmp, 0o600);
-        std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
-        Key::from_seed("worker", &seed)
+        let path = dir.join("worker.seed");
+        let seed = crate::crypto::ZeroizingSeed::random();
+        crate::crypto::write_seed_atomic_0600(&path, crate::crypto::Algorithm::Ed25519, &seed)?;
+        Key::from_seed("worker", seed.as_bytes())
     }
 
     pub fn meta(&self, k: &str) -> Result<Option<String>> {
@@ -525,19 +523,18 @@ fn set_mode(path: &Path, mode: u32) {
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
 }
 
-/// The worker's Ed25519 seed (hex, 0600), made the first time.
+/// The worker's seed (atomic 0600), made the first time. Loads legacy bare-hex
+/// as Ed25519 and tagged `mldsa65:` as ML-DSA-65 without mutating existing seeds.
 fn load_key(path: &Path) -> Result<Key> {
-    let hex = crate::record::hex::encode;
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            let seed = crate::record::hex::decode(text.trim()).ok_or_else(|| anyhow!("{} isn't hex", path.display()))?;
-            Key::from_seed("worker", &seed)
+            let (alg, seed) = crate::crypto::parse_seed_file(&text).with_context(|| format!("parsing {}", path.display()))?;
+            Key::from_seed_with_alg("worker", alg, seed.as_bytes())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let seed = crate::record::keys::random32();
-            std::fs::write(path, format!("{}\n", hex(&seed))).with_context(|| format!("writing {}", path.display()))?;
-            set_mode(path, 0o600);
-            Key::from_seed("worker", &seed)
+            let seed = crate::crypto::ZeroizingSeed::random();
+            crate::crypto::write_seed_atomic_0600(path, crate::crypto::Algorithm::Ed25519, &seed)?;
+            Key::from_seed("worker", seed.as_bytes())
         }
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }

@@ -1,60 +1,99 @@
-//! Ed25519 keys. In v1 the hub holds every key on its machine, each as a
-//! 32-byte seed in `keys/<name>.seed` (hex), readable only by you.
+//! Hub signing keys: FIPS 204 **ML-DSA-65** by default for new local keys,
+//! with permanent backward compatibility for legacy **Ed25519** bare-hex `.seed`
+//! files. All cryptographic primitives live in [`crate::crypto`].
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::hex;
+pub use crate::crypto::{Algorithm, PublicKey, ZeroizingSeed, random32};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Key {
     pub name: String,
-    pair: ed25519_compact::KeyPair,
+    inner: crate::crypto::SigningKey,
 }
 
 impl Key {
+    /// Generate a fresh random key using the default algorithm (**ML-DSA-65**).
     #[cfg(test)]
     pub fn generate(name: &str) -> Self {
-        Key { name: name.to_string(), pair: ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::generate()) }
+        Self::generate_alg(name, Algorithm::MlDsa65)
     }
 
-    /// The key a 32-byte seed makes: an invite's key is made this way, from
-    /// the secret in its code.
+    /// Generate a fresh random key for a specific algorithm.
+    #[cfg(test)]
+    pub fn generate_alg(name: &str, alg: Algorithm) -> Self {
+        let inner = crate::crypto::SigningKey::generate(alg).expect("key generation");
+        Key { name: name.to_string(), inner }
+    }
+
+    /// Generate a legacy Ed25519 key (for historical `F-0`, Fleet v2 S-172,
+    /// and legacy migration tests).
+    #[cfg(test)]
+    pub fn generate_ed25519(name: &str) -> Self {
+        Self::generate_alg(name, Algorithm::Ed25519)
+    }
+
+    /// Derive a legacy **Ed25519** key from a 32-byte seed: used for frozen v1
+    /// fixtures, Fleet v2 worker keys (until S-173), and Teams `whi1.` invites.
     pub fn from_seed(name: &str, seed: &[u8]) -> Result<Self> {
-        let seed = ed25519_compact::Seed::from_slice(seed).map_err(|e| anyhow!("bad seed for {name}: {e}"))?;
-        Ok(Key { name: name.to_string(), pair: ed25519_compact::KeyPair::from_seed(seed) })
+        Self::from_seed_with_alg(name, Algorithm::Ed25519, seed)
+    }
+
+    /// Derive a key for `alg` deterministically from a 32-byte seed (`ξ` for ML-DSA-65).
+    pub fn from_seed_with_alg(name: &str, alg: Algorithm, seed: &[u8]) -> Result<Self> {
+        let inner = crate::crypto::SigningKey::from_seed(alg, seed).with_context(|| format!("bad seed for {name}"))?;
+        Ok(Key { name: name.to_string(), inner })
+    }
+
+    fn from_zeroizing_seed(name: &str, alg: Algorithm, seed: ZeroizingSeed) -> Result<Self> {
+        let inner = crate::crypto::SigningKey::from_zeroizing_seed(alg, seed).with_context(|| format!("bad seed for {name}"))?;
+        Ok(Key { name: name.to_string(), inner })
+    }
+
+    pub const fn algorithm(&self) -> Algorithm {
+        self.inner.algorithm()
+    }
+
+    #[allow(dead_code)]
+    pub fn public_key(&self) -> &PublicKey {
+        self.inner.public_key()
+    }
+
+    /// Standard-base64 public key bytes for ML-DSA-65 (`None` for Ed25519 whose
+    /// 32-byte public key is embedded inline in `keyid`).
+    pub fn pubkey_base64(&self) -> Option<String> {
+        match self.algorithm() {
+            Algorithm::MlDsa65 => Some(self.inner.public_key().encode_base64()),
+            Algorithm::Ed25519 => None,
+        }
     }
 
     pub fn keyid(&self) -> String {
-        format!("ed25519:{}", hex::encode(self.pair.pk.as_ref()))
+        self.inner.keyid()
     }
 
-    /// A plain Ed25519 signature: deterministic, no added noise.
+    /// Raw 32-byte seed for deterministic symmetric PRF derivation (`whrun1_`).
+    pub fn seed_bytes(&self) -> &[u8; 32] {
+        self.inner.seed_bytes()
+    }
+
+    /// Sign `msg` with this key's algorithm (ML-DSA-65 or Ed25519).
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
-        self.pair.sk.sign(msg, None).to_vec()
+        self.inner.sign(msg)
     }
 }
 
-/// 32 random bytes, from the system's source.
-pub fn random32() -> [u8; 32] {
-    let seed = ed25519_compact::Seed::generate();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(seed.as_ref());
-    out
-}
-
-/// Check a plain Ed25519 signature by the key a key id names.
+/// Check a signature by an inline legacy `ed25519:<64 hex>` key id.
 pub fn verify_by(keyid: &str, msg: &[u8], sig: &[u8]) -> bool {
     let Some(pk) = public_from_keyid(keyid) else { return false };
-    let Ok(sig) = ed25519_compact::Signature::from_slice(sig) else { return false };
-    pk.verify(msg, &sig).is_ok()
+    pk.verify(msg, sig)
 }
 
-/// The public key a key id names.
-pub fn public_from_keyid(keyid: &str) -> Option<ed25519_compact::PublicKey> {
-    let bytes = hex::decode(keyid.strip_prefix("ed25519:")?)?;
-    ed25519_compact::PublicKey::from_slice(&bytes).ok()
+/// Extract a legacy `ed25519:<64 hex>` public key directly from its key id.
+pub fn public_from_keyid(keyid: &str) -> Option<PublicKey> {
+    PublicKey::from_ed25519_keyid(keyid)
 }
 
 /// The hub's keys, by name, loaded from (and saved to) a folder.
@@ -71,9 +110,9 @@ impl Keyring {
         for e in std::fs::read_dir(dir)? {
             let path = e?.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".seed")) else { continue };
-            let text = std::fs::read_to_string(&path)?;
-            let seed = hex::decode(text.trim()).ok_or_else(|| anyhow!("{} isn't hex", path.display()))?;
-            keys.insert(name.to_string(), Key::from_seed(name, &seed)?);
+            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            let (alg, seed) = crate::crypto::parse_seed_file(&text).with_context(|| format!("parsing {}", path.display()))?;
+            keys.insert(name.to_string(), Key::from_zeroizing_seed(name, alg, seed)?);
         }
         Ok(Keyring { dir: Some(dir.to_path_buf()), keys })
     }
@@ -84,21 +123,45 @@ impl Keyring {
         Keyring { dir: None, keys: BTreeMap::new() }
     }
 
-    /// The key named `name`, made (and saved) the first time it's asked for.
-    /// The bool says whether it's new.
+    /// The key named `name`, created as **ML-DSA-65** (and saved atomically
+    /// with mode `0600`) the first time it's asked for. Existing keys are
+    /// loaded unchanged without mutating their algorithm.
     pub fn get_or_create(&mut self, name: &str) -> Result<(&Key, bool)> {
+        self.get_or_create_with_alg(name, Algorithm::MlDsa65)
+    }
+
+    /// Like [`Keyring::get_or_create`], choosing `alg` if the key does not exist yet.
+    pub fn get_or_create_with_alg(&mut self, name: &str, alg: Algorithm) -> Result<(&Key, bool)> {
         let mut new = false;
         if !self.keys.contains_key(name) {
-            let seed = ed25519_compact::Seed::generate();
+            let seed = ZeroizingSeed::random();
             if let Some(dir) = &self.dir {
                 let path = dir.join(format!("{name}.seed"));
-                std::fs::write(&path, format!("{}\n", hex::encode(seed.as_ref()))).with_context(|| format!("writing {}", path.display()))?;
-                set_mode(&path, 0o600);
+                crate::crypto::write_seed_atomic_0600(&path, alg, &seed)?;
             }
-            self.keys.insert(name.to_string(), Key::from_seed(name, seed.as_ref())?);
+            self.keys.insert(name.to_string(), Key::from_zeroizing_seed(name, alg, seed)?);
             new = true;
         }
         Ok((&self.keys[name], new))
+    }
+
+    /// Replace the active key for `name` with a freshly generated key of `alg`,
+    /// writing the new `.seed` file atomically with mode `0600`. Returns the
+    /// previous key id (if any) and the new key.
+    pub fn rotate(&mut self, name: &str, alg: Algorithm) -> Result<(Option<String>, Key)> {
+        let old = self.keys.get(name).map(Key::keyid);
+        let seed = ZeroizingSeed::random();
+        if let Some(dir) = &self.dir {
+            let path = dir.join(format!("{name}.seed"));
+            crate::crypto::write_seed_atomic_0600(&path, alg, &seed)?;
+        }
+        let next = Key::from_zeroizing_seed(name, alg, seed)?;
+        self.keys.insert(name.to_string(), next.clone());
+        Ok((old, next))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Key> {
+        self.keys.get(name)
     }
 
     /// Put a key made from a known seed (a fixture's), for a test.

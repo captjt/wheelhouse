@@ -38,6 +38,7 @@ mod calls;
 mod clock;
 mod comments;
 mod compose;
+mod crypto;
 mod hooks;
 mod hosts;
 mod hub;
@@ -502,6 +503,11 @@ enum Cmd {
         #[arg(add = complete::dockets())]
         docket: String,
     },
+    /// Inspect local signing keys or rotate them to ML-DSA-65 (`status`, `rotate`).
+    Keys {
+        #[command(subcommand)]
+        cmd: KeysCmd,
+    },
     /// The agents' hooks: status, install, or remove.
     Hooks {
         #[arg(add = complete::words(complete::HOOKS))]
@@ -554,6 +560,25 @@ enum Cmd {
         #[arg(long, default_value = "claude-code")]
         agent: String,
         event: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeysCmd {
+    /// List active local signing keys, their algorithms (ML-DSA-65 vs legacy Ed25519), and key ids.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rotate local record keys (`owner`, `hub`, `agents`, or `--all`) to ML-DSA-65 while preserving historical verification.
+    Rotate {
+        /// Rotate owner, hub, and all agent keys (excludes exec-control).
+        #[arg(long)]
+        all: bool,
+        /// Specific key targets: `owner`, `hub`, `agents`.
+        targets: Vec<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -698,6 +723,8 @@ fn main() {
     if let Some(code) = worker::wrapper::run_if_asked() {
         std::process::exit(code);
     }
+    // Pin rustls to aws-lc-rs preferring hybrid PQ X25519MLKEM768 before any TLS call.
+    crypto::install_tls_provider();
     complete::answer(Cli::command);
     let cli = Cli::parse();
     if cli.local {
@@ -925,6 +952,7 @@ fn main() {
         }),
         Some(Cmd::Verify { docket, file }) => verify(docket.as_deref().map(normalize), file),
         Some(Cmd::Export { docket }) => client::text(&format!("/api/dockets/{}/export", normalize(&docket))).map(|t| print!("{t}")),
+        Some(Cmd::Keys { cmd }) => keys_cmd(cmd),
     };
     if let Err(e) = result {
         if let Some(runs_cli::Exit(code, msg)) = e.downcast_ref::<runs_cli::Exit>() {
@@ -2277,16 +2305,82 @@ fn verify(docket: Option<String>, file: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Check an export with nothing but the keys it names.
-fn verify_file(file: &std::path::Path) -> Result<()> {
-    let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+fn keys_cmd(cmd: KeysCmd) -> Result<()> {
+    match cmd {
+        KeysCmd::Status { json: as_json } => {
+            let v = client::json("GET", "/api/keys", None)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            let keys = v["keys"].as_array().cloned().unwrap_or_default();
+            if keys.is_empty() {
+                println!("No local keys.");
+            } else {
+                for k in &keys {
+                    let name = k["name"].as_str().unwrap_or("?");
+                    let alg = k["algorithm"].as_str().unwrap_or("?");
+                    let alg_str = if k["legacy"] == true { format!("{alg} (legacy)") } else { alg.to_string() };
+                    let keyid = k["keyid"].as_str().unwrap_or("?");
+                    let created = k["created_at"].as_str().unwrap_or("-");
+                    println!("  {:<26} {:<18} {}  {}", name, alg_str, keyid, created);
+                }
+            }
+            let hist = v["historical_count"].as_u64().unwrap_or(0);
+            if hist > 0 {
+                println!("\n  + {hist} retired historical key{} kept for record verification", if hist == 1 { "" } else { "s" });
+            }
+            if v["tls"]["pq_active"] == true {
+                println!("  TLS: aws-lc-rs (X25519MLKEM768 preferred)");
+            }
+            Ok(())
+        }
+        KeysCmd::Rotate { all, targets, json: as_json } => {
+            if !all && targets.is_empty() {
+                bail!("Specify --all or one or more targets (owner, hub, agents).");
+            }
+            let v = client::json("POST", "/api/keys/rotate", Some(&json!({ "all": all, "targets": targets })))?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            for r in v["rotated"].as_array().into_iter().flatten() {
+                let name = r["name"].as_str().unwrap_or("?");
+                let old = r["old_keyid"].as_str().map(crypto::short_keyid).unwrap_or_else(|| "none".into());
+                let new = r["new_keyid"].as_str().map(crypto::short_keyid).unwrap_or_else(|| "?".into());
+                let alg = r["algorithm"].as_str().unwrap_or("mldsa65");
+                println!("  ✓ {:<26} {old} → {new} ({alg})", name);
+            }
+            println!("\nHistorical keys are kept in SQLite so `wh verify` still verifies prior entries.");
+            Ok(())
+        }
+    }
+}
+
+/// Check an export's JSON-lines text offline with nothing but the keys it names.
+/// Accepts both `record/v1` (legacy Ed25519) and `record/v2` (ML-DSA-65 / mixed),
+/// verifying `PublicKey::keyid() == keyid` for every header key before trusting it.
+pub(crate) fn verify_export_text(text: &str) -> Result<record::verify::Report> {
     let mut lines = text.lines();
     let header: Value = serde_json::from_str(lines.next().unwrap_or("")).context("the first line isn't the export's header")?;
-    if header["wheelhouse"] != "record/v1" {
-        bail!("not a Wheelhouse record/v1 export");
+    let version = header["wheelhouse"].as_str().unwrap_or("");
+    if version != "record/v1" && version != "record/v2" {
+        bail!("not a Wheelhouse record/v1 or record/v2 export");
     }
     let docket = header["docket"].as_str().unwrap_or_default().to_string();
-    let keys: std::collections::BTreeSet<String> = header["keys"].as_array().into_iter().flatten().filter_map(|k| k["keyid"].as_str().map(str::to_string)).collect();
+    let mut pks = std::collections::BTreeMap::new();
+    for k in header["keys"].as_array().into_iter().flatten() {
+        let Some(keyid) = k["keyid"].as_str() else {
+            bail!("an export key entry is missing keyid");
+        };
+        let pub_b64 = k["pub"].as_str();
+        let pk = crypto::PublicKey::from_wire(keyid, pub_b64).with_context(|| format!("invalid export key binding for {keyid}"))?;
+        if let Some(alg_str) = k["alg"].as_str() {
+            let declared = crypto::Algorithm::from_name(alg_str).ok_or_else(|| anyhow::anyhow!("unknown algorithm {alg_str:?} for {keyid}"))?;
+            anyhow::ensure!(declared == pk.alg, "export key {keyid} declares alg {alg_str:?} but keyid is {}", pk.alg);
+        }
+        pks.insert(keyid.to_string(), pk);
+    }
     let mut entries = Vec::new();
     for l in lines.filter(|l| !l.trim().is_empty()) {
         let v: Value = serde_json::from_str(l)?;
@@ -2299,15 +2393,21 @@ fn verify_file(file: &std::path::Path) -> Result<()> {
             envelope: v["envelope"].as_str().unwrap_or_default().into(),
         });
     }
-    let r = record::verify::verify(&docket, &entries, |k| keys.contains(k));
+    Ok(record::verify::verify_with(&docket, &entries, |k| pks.get(k).cloned()))
+}
+
+/// Check an export with nothing but the keys it names.
+fn verify_file(file: &std::path::Path) -> Result<()> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let r = verify_export_text(&text)?;
     if r.ok {
-        println!("✓ {docket} {} entries, head {}", r.entries, r.head.as_deref().map(|h| &h[..8]).unwrap_or(""));
+        println!("✓ {} {} entries, head {}", r.docket, r.entries, r.head.as_deref().map(|h| &h[..8.min(h.len())]).unwrap_or(""));
         Ok(())
     } else {
         for p in &r.problems {
             println!("✕ {p}");
         }
-        bail!("{docket} doesn't check");
+        bail!("{} doesn't check", r.docket);
     }
 }
 
@@ -2427,5 +2527,78 @@ mod cli_tests {
 
         let res = app.oneshot(Request::builder().uri("/api/v1/lineages/build:D-99").header("host", "localhost").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn keys_cli_flags_parse() {
+        assert!(matches!(Cli::try_parse_from(["wh", "keys", "status"]).unwrap().cmd, Some(Cmd::Keys { cmd: KeysCmd::Status { json: false } })));
+        assert!(matches!(Cli::try_parse_from(["wh", "keys", "status", "--json"]).unwrap().cmd, Some(Cmd::Keys { cmd: KeysCmd::Status { json: true } })));
+        assert!(matches!(
+            Cli::try_parse_from(["wh", "keys", "rotate", "--all"]).unwrap().cmd,
+            Some(Cmd::Keys { cmd: KeysCmd::Rotate { all: true, ref targets, json: false } }) if targets.is_empty()
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["wh", "keys", "rotate", "owner", "hub"]).unwrap().cmd,
+            Some(Cmd::Keys { cmd: KeysCmd::Rotate { all: false, ref targets, json: false } }) if targets == &["owner", "hub"]
+        ));
+    }
+
+    #[test]
+    fn export_and_verify_file_handles_v1_v2_mixed_and_rejects_tampered_pub_bindings() {
+        // 1. Pure Ed25519 docket -> record/v1 export verifies offline.
+        let mut legacy_keys = record::Keyring::in_memory();
+        legacy_keys.insert(record::Key::from_seed("owner", &[0x61u8; 32]).unwrap());
+        legacy_keys.insert(record::Key::from_seed("hub", &[0x62u8; 32]).unwrap());
+        let mut core = hub::Core::new(store::Store::in_memory().unwrap(), legacy_keys, "you").unwrap();
+        let d = core.open(&hub::Who::Owner, "Export test", json!({ "protocol": "none" })).unwrap();
+        core.append(&d, "note", &hub::Who::Hub, Some("legacy hub note".into()), json!({})).unwrap();
+
+        let v1_export = server::export_lines(&core, &d).unwrap();
+        let v1_header: Value = serde_json::from_str(v1_export.lines().next().unwrap()).unwrap();
+        assert_eq!(v1_header["wheelhouse"], "record/v1");
+        assert!(v1_header["keys"].as_array().unwrap().iter().all(|k| k.get("pub").is_none()));
+        let rep1 = verify_export_text(&v1_export).unwrap();
+        assert!(rep1.ok, "record/v1 export must verify: {:?}", rep1.problems);
+
+        // 2. Rotate to ML-DSA-65 and append -> mixed record/v2 export verifies offline.
+        core.rotate_local_keys(&["owner".into()]).unwrap();
+        core.append(&d, "note", &hub::Who::Owner, Some("post-quantum note".into()), json!({})).unwrap();
+
+        let v2_export = server::export_lines(&core, &d).unwrap();
+        let v2_header: Value = serde_json::from_str(v2_export.lines().next().unwrap()).unwrap();
+        assert_eq!(v2_header["wheelhouse"], "record/v2");
+        let pq_entry = v2_header["keys"].as_array().unwrap().iter().find(|k| k["keyid"].as_str().is_some_and(|s| s.starts_with("mldsa65:"))).unwrap();
+        assert_eq!(pq_entry["alg"], "mldsa65");
+        assert!(pq_entry["pub"].as_str().is_some_and(|s| !s.is_empty()));
+        let rep2 = verify_export_text(&v2_export).unwrap();
+        assert!(rep2.ok, "mixed record/v2 export must verify: {:?}", rep2.problems);
+        assert_eq!(rep2.entries, 3);
+
+        // 3. Pure ML-DSA-65 docket -> record/v2 export verifies offline.
+        let mut pq_core = hub::test_core();
+        let dp = pq_core.open(&hub::Who::Owner, "Pure PQ", json!({ "protocol": "none" })).unwrap();
+        let pure_pq_export = server::export_lines(&pq_core, &dp).unwrap();
+        let pure_hdr: Value = serde_json::from_str(pure_pq_export.lines().next().unwrap()).unwrap();
+        assert_eq!(pure_hdr["wheelhouse"], "record/v2");
+        assert!(verify_export_text(&pure_pq_export).unwrap().ok);
+
+        // 4. Tampered `pub` binding (valid ML-DSA-65 key substituted for another keyid) -> rejected.
+        let rogue = record::Key::generate("rogue");
+        let mut bad_hdr = pure_hdr.clone();
+        bad_hdr["keys"][0]["pub"] = json!(rogue.pubkey_base64().unwrap());
+        let tampered_pub = format!("{}\n{}", bad_hdr, pure_pq_export.lines().skip(1).collect::<Vec<_>>().join("\n"));
+        assert!(verify_export_text(&tampered_pub).is_err(), "tampered pub for keyid must fail");
+
+        // 5. Missing `pub` on ML-DSA-65 header key -> rejected.
+        let mut missing_pub_hdr = pure_hdr.clone();
+        missing_pub_hdr["keys"][0].as_object_mut().unwrap().remove("pub");
+        let missing_pub = format!("{}\n{}", missing_pub_hdr, pure_pq_export.lines().skip(1).collect::<Vec<_>>().join("\n"));
+        assert!(verify_export_text(&missing_pub).is_err(), "missing pub for mldsa65 key must fail");
+
+        // 6. Mismatched `alg` declaration -> rejected.
+        let mut bad_alg_hdr = pure_hdr.clone();
+        bad_alg_hdr["keys"][0]["alg"] = json!("ed25519");
+        let bad_alg = format!("{}\n{}", bad_alg_hdr, pure_pq_export.lines().skip(1).collect::<Vec<_>>().join("\n"));
+        assert!(verify_export_text(&bad_alg).is_err(), "mismatched alg declaration must fail");
     }
 }

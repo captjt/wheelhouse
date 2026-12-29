@@ -54,15 +54,29 @@ pub const BODY_MAX: usize = crate::artifacts::MAX * 4 / 3 + (1 << 20);
 // ---- tokens ------------------------------------------------------------------------------
 
 /// A run token's secret, as a worker mints it: `whrun1_` and
-/// 43 characters of unpadded base64url, 32 bytes only that worker's key can
-/// make: the SHA-256 of its Ed25519 signature (deterministic, RFC 8032)
-/// over the binding and generation. The worker can make it again at any
-/// time, so it never stores it, and never reads it back from the agent's
-/// file; the control plane never sees it, only its hash.
+/// 43 characters of unpadded base64url (50 chars total), derived deterministically
+/// via HKDF-SHA-256 + HMAC-SHA-256 from the worker's 32-byte seed:
+/// 1. `prf_key = HKDF-SHA-256(ikm = worker_seed, salt = "wh-run-token-salt/v2", info = "wh-run-token-prf/v2")`
+/// 2. `tag = HMAC-SHA-256(prf_key, "wh-run-token/v2\n{control}\n{binding}\n{generation}")`
+/// 3. `token = "whrun1_" || B64URL(tag)`
+///
+/// Decoupled from asymmetric signing so hedged FIPS 204 ML-DSA-65 worker keys
+/// derive identical tokens across worker restarts. The control plane only ever
+/// sees `SHA-256(token)` on `/worker/v1/tokens/claim`.
 pub fn mint(key: &crate::record::keys::Key, control: ControlId, binding: BindingId, generation: u32) -> String {
+    crate::crypto::derive_run_token_v2(key.seed_bytes(), &control.to_string(), &binding.to_string(), generation)
+}
+
+/// Legacy v1 Ed25519 run token derivation (`SHA-256(ed25519.sign("wh-run-token/v1\n..."))`),
+/// retained strictly as a fallback verify check for active in-flight legacy runs during
+/// upgrade. Returns `None` for non-Ed25519 keys.
+pub fn mint_legacy_ed25519(key: &crate::record::keys::Key, control: ControlId, binding: BindingId, generation: u32) -> Option<String> {
+    if key.algorithm() != crate::crypto::Algorithm::Ed25519 {
+        return None;
+    }
     use base64::Engine;
     let sig = key.sign(format!("wh-run-token/v1\n{control}\n{binding}\n{generation}").as_bytes());
-    format!("{RUN_TOKEN_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(&sig)))
+    Some(format!("{RUN_TOKEN_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(&sig))))
 }
 
 /// What's kept of a secret: its SHA-256, as lowercase hex.
@@ -483,6 +497,9 @@ async fn auth(State(shared): State<Shared>, req: axum::extract::Request, next: a
     }
     let mut req = axum::extract::Request::from_parts(parts, Body::from(bytes));
     req.extensions_mut().insert(ctx);
+    if let Some(a) = via {
+        req.extensions_mut().insert(a);
+    }
     next.run(req).await
 }
 
@@ -1016,7 +1033,14 @@ async fn memory_context_for_hook(
 
 /// `POST /agent/v1/memory/context`: synchronous centralized memory hand-out for
 /// both Mac workers and direct sandboxes on `SessionStart` / `UserPromptSubmit`.
-async fn memory_context(State(shared): State<Shared>, Extension(ctx): Extension<Ctx>, axum::Json(r): axum::Json<MemoryContextReq>) -> Response {
+/// When called through a signed host worker (`x-wh-worker`), attaches
+/// `x-wh-control-sig` over `exchange_reply_lines` so the worker verifies response authenticity.
+async fn memory_context(
+    State(shared): State<Shared>,
+    Extension(ctx): Extension<Ctx>,
+    via: Option<Extension<super::worker_api::Authed>>,
+    axum::Json(r): axum::Json<MemoryContextReq>,
+) -> Response {
     if let Err(r) = grant(&ctx, AgentGrant::Hook) {
         return r;
     }
@@ -1024,10 +1048,30 @@ async fn memory_context(State(shared): State<Shared>, Extension(ctx): Extension<
         return r;
     }
     let context = memory_context_for_hook(&shared, &ctx, &r.event, r.agent.as_deref(), &r.payload, r.repo.as_deref(), r.memory.as_deref(), r.memory_auto).await;
-    match context {
-        Some(text) => (StatusCode::OK, axum::Json(json!({ "context": text }))).into_response(),
-        None => (StatusCode::OK, axum::Json(json!({}))).into_response(),
+    let reply = match context {
+        Some(text) => json!({ "context": text }),
+        None => json!({}),
+    };
+    let Ok(bytes) = serde_json::to_vec(&reply) else {
+        return failed(anyhow::anyhow!("serializing memory context reply"));
+    };
+    let mut res = (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], bytes.clone()).into_response();
+    if let Some(Extension(who)) = via {
+        let links = shared.lock().workers.clone();
+        if let Some(session) = links.session_of(who.worker) {
+            let key = {
+                let mut core = shared.lock();
+                super::enroll::control_key(&mut core).ok()
+            };
+            if let Some(key) = key {
+                let sig = super::enroll::sign_lines(&key, &crate::execution::wire::exchange_reply_lines(who.control, session, &bytes));
+                if let Ok(v) = axum::http::HeaderValue::from_str(&sig) {
+                    res.headers_mut().insert("x-wh-control-sig", v);
+                }
+            }
+        }
     }
+    res
 }
 
 #[derive(Deserialize)]
