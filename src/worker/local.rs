@@ -623,8 +623,11 @@ impl Worker {
     /// than the pane's first ends the attempt, as `/clear` ends a local one:
     /// its `Ended` follows, and the pane is this Mac's own again.
     pub fn hook_event(&self, l: &super::journal::Launch, event: &str, agent: &str, payload: &Value) -> anyhow::Result<()> {
+        if crate::memory::is_subagent_hook(payload) {
+            return Ok(());
+        }
         let data = hook_data(agent, payload);
-        if data["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        if crate::memory::is_subagent_hook(&data) {
             return Ok(());
         }
         let session = data["session_id"]
@@ -930,9 +933,10 @@ fn agent_error(code: ErrorCode, message: &str) -> Response {
 /// `HOOK_TEXT_MAX`: what `control::live::hook` reads, and an event fits
 /// an event's 64 KiB.
 pub fn hook_data(agent: &str, p: &Value) -> Value {
-    const KEEP: [&str; 16] = [
+    const KEEP: [&str; 22] = [
         "session_id", "thread_id", "thread-id", "conversationId", "source", "prompt", "lastUserInput", "invocationNum", "last_assistant_message", "last-assistant-message",
-        "stop_hook_active", "continuationActive", "terminationReason", "cwd", "hook_event_name", "agent_id",
+        "stop_hook_active", "continuationActive", "terminationReason", "cwd", "hook_event_name", "agent_id", "wh_reactive_wakeup", "wh_subagent", "parentConversationId",
+        "rootConversationId", "parent_thread_id", "parentThreadId",
     ];
     let max = crate::control::live::HOOK_TEXT_MAX;
     let mut out = serde_json::Map::new();
@@ -1237,7 +1241,7 @@ impl Agents {
             return agent_error(ErrorCode::Malformed, "A hook names its event.");
         };
         let agent = v["agent"].as_str().unwrap_or("agent");
-        if v["payload"]["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        if crate::memory::is_subagent_hook(&v["payload"]) {
             return (StatusCode::OK, Json(json!({}))).into_response();
         }
         if let Err(e) = self.w.hook_event(l, event, agent, &v["payload"]) {

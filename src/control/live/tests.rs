@@ -258,3 +258,257 @@ fn adopted_pane_codex_hooks_filter_subagents_and_preserve_view_subagents() {
     assert_eq!(res.turn.as_ref().map(|t| t.text.as_str()), Some("Codex finished cleanly."));
     assert_eq!(c.live.get(binding).and_then(|v| v.session), Some("th-1".into()));
 }
+
+#[tokio::test]
+async fn agy_reactive_wakeup_subagents_and_remote_steer_dedup_on_adopted_and_managed_bindings() {
+    use crate::control::bindings::tests::{Stand, running};
+    use crate::control::bindings::{DeliveryRequest, deliver_in, delivered};
+    use crate::execution::ids::{AttemptRef, BindingId, DeliveryId};
+    use crate::execution::input::{DeliveryDisposition, DeliveryKind};
+    use crate::execution::spec::AgentApp;
+    use rusqlite::params;
+
+    let shared = crate::hub::Shared::new(crate::hub::test_core());
+    let stand = Stand::new(&shared, "mbp", 9, "rex-agy").await;
+    let worker = stand.c.worker;
+    shared
+        .lock()
+        .store
+        .conn_for_tests()
+        .execute("UPDATE exec_workers SET features = ?2 WHERE worker_id = ?1", params![worker.hex(), json!([crate::execution::wire::INTERACTIVE_FEATURE]).to_string()])
+        .unwrap();
+
+    // 1. hook_data preserves wh_reactive_wakeup, wh_subagent, parentConversationId, rootConversationId.
+    let forwarded = crate::worker::local::hook_data(
+        "agy",
+        &json!({
+            "conversationId": "conv-1",
+            "invocationNum": 0,
+            "lastUserInput": "Old prompt",
+            "wh_reactive_wakeup": true,
+            "wh_subagent": true,
+            "parentConversationId": "conv-parent",
+            "rootConversationId": "conv-root",
+        }),
+    );
+    assert_eq!(forwarded["wh_reactive_wakeup"], json!(true));
+    assert_eq!(forwarded["wh_subagent"], json!(true));
+    assert_eq!(forwarded["parentConversationId"], json!("conv-parent"));
+    assert_eq!(forwarded["rootConversationId"], json!("conv-root"));
+
+    // --- Part A: Adopted remote Antigravity pane ---
+    let (docket, binding) = {
+        let mut c = shared.lock();
+        let docket = c.open(&crate::hub::Who::Owner, "Remote Agy Adopted", json!({})).unwrap();
+        let binding = BindingId(cs::new_id());
+        let now = crate::time::now_ms();
+        c.store
+            .conn_for_tests()
+            .execute(
+                "INSERT INTO exec_adopted_panes (worker_id, block, binding_id, generation, docket, app, cwd, label, created_at, ended_at)
+                 VALUES (?1, 'block:agy-1', ?2, 1, ?3, 'agy', '/Users/you/git/api', 'agy-pane', ?4, NULL)",
+                params![worker.hex(), binding.hex(), docket, now],
+            )
+            .unwrap();
+        (docket, binding)
+    };
+
+    {
+        let mut c = shared.lock();
+        let live = c.live.clone();
+        // Genuine PreInvocation records prompt note and sets working.
+        let (res, _) = c
+            .commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+                super::hook_adopted(
+                    tx,
+                    s,
+                    &live,
+                    worker,
+                    binding,
+                    "PreInvocation",
+                    None,
+                    &json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Check remote hooks" }),
+                )
+            })
+            .unwrap();
+        assert!(res.entry.is_some());
+
+        // Stop marks idle; canceled Stop is ignored.
+        let _ = c
+            .commit(&[crate::hub::Who::Hub], |tx, s| {
+                super::hook_adopted(tx, s, &live, worker, binding, "Stop", None, &json!({ "conversationId": "conv-1", "last_assistant_message": "Waiting." }))
+            })
+            .unwrap();
+        assert_eq!(c.live.get(binding).and_then(|v| v.state), Some("idle".into()));
+
+        // Reactive wakeup updates state back to working & refreshes hook_at WITHOUT writing a duplicate prompt note.
+        let (wake, _) = c
+            .commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+                super::hook_adopted(
+                    tx,
+                    s,
+                    &live,
+                    worker,
+                    binding,
+                    "PreInvocation",
+                    None,
+                    &json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Check remote hooks", "wh_reactive_wakeup": true }),
+                )
+            })
+            .unwrap();
+        assert!(wake.entry.is_none(), "reactive wakeup must not write a prompt note");
+        assert_eq!(c.live.get(binding).and_then(|v| v.state), Some("working".into()), "reactive wakeup refreshes working state");
+
+        // Antigravity subagent hooks are ignored on adopted panes.
+        for sub in [
+            json!({ "conversationId": "conv-sub", "wh_subagent": true, "lastUserInput": "Subagent prompt" }),
+            json!({ "conversationId": "conv-sub", "parentConversationId": "conv-1", "lastUserInput": "Subagent prompt" }),
+            json!({ "conversationId": "conv-sub", "rootConversationId": "conv-1", "lastUserInput": "Subagent prompt" }),
+        ] {
+            let (ign, _) =
+                c.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| super::hook_adopted(tx, s, &live, worker, binding, "PreInvocation", None, &sub)).unwrap();
+            assert!(ign.entry.is_none(), "subagent PreInvocation must not write to record");
+        }
+
+        // Remote steer dedup in BOTH orders (Hook before Delivered, and Delivered before Hook), including CRLF/whitespace.
+        let d1 = DeliveryId(cs::new_id());
+        deliver_in(
+            &mut c,
+            binding,
+            &DeliveryRequest { delivery_id: d1, generation: 1, kind: DeliveryKind::Message, text: "  Steer before delivered\r\n".into(), wait_ms: 0, steer: true },
+        )
+        .unwrap();
+        c.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            super::hook_adopted(
+                tx,
+                s,
+                &live,
+                worker,
+                binding,
+                "PreInvocation",
+                None,
+                &json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Steer before delivered" }),
+            )?;
+            delivered(tx, s, &live, worker, d1, &DeliveryDisposition::Delivered { started: true })
+        })
+        .unwrap();
+
+        let d2 = DeliveryId(cs::new_id());
+        deliver_in(
+            &mut c,
+            binding,
+            &DeliveryRequest { delivery_id: d2, generation: 1, kind: DeliveryKind::Message, text: "  Steer after delivered  ".into(), wait_ms: 0, steer: true },
+        )
+        .unwrap();
+        c.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            delivered(tx, s, &live, worker, d2, &DeliveryDisposition::Delivered { started: true })?;
+            super::hook_adopted(
+                tx,
+                s,
+                &live,
+                worker,
+                binding,
+                "PreInvocation",
+                None,
+                &json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "Steer after delivered" }),
+            )
+        })
+        .unwrap();
+
+        let prompt_notes: Vec<(String, Value)> = c
+            .store
+            .entries(&docket)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| s.entry().ok())
+            .filter(|e| e.kind == "note" && e.data["via"] == "prompt")
+            .map(|e| (e.body.unwrap_or_default(), e.data))
+            .collect();
+        let count_of = |body: &str| prompt_notes.iter().filter(|(b, _)| b == body).count();
+        assert_eq!(count_of("Check remote hooks"), 1, "reactive wakeup did not duplicate: {prompt_notes:?}");
+        assert_eq!(count_of("Steer before delivered"), 1, "remote steer (hook first) recorded once: {prompt_notes:?}");
+        assert_eq!(count_of("Steer after delivered"), 1, "remote steer (delivered first) recorded once: {prompt_notes:?}");
+        assert!(prompt_notes.iter().filter(|(b, _)| b.starts_with("Steer ")).all(|(_, d)| d["from"] == "wheelhouse"));
+    }
+
+    // --- Part B: Managed remote Antigravity run ---
+    let (run_id, m_binding, m_docket) = running(&shared, worker, AgentApp::Agy, "agy-run", "block:agy-m", "rex-agy", None);
+    let att = AttemptRef { run: run_id, n: 1 };
+    {
+        let mut c = shared.lock();
+        let live = c.live.clone();
+        c.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            super::hook(tx, s, &live, att, "SessionStart", Some("conv-m1"), &json!({ "conversationId": "conv-m1" }))?;
+            super::hook(tx, s, &live, att, "PreInvocation", Some("conv-m1"), &json!({ "conversationId": "conv-m1", "invocationNum": 0, "lastUserInput": "Managed prompt" }))?;
+            super::hook(tx, s, &live, att, "Stop", Some("conv-m1"), &json!({ "conversationId": "conv-m1", "last_assistant_message": "Turn done." }))
+        })
+        .unwrap();
+        assert_eq!(c.live.get(m_binding).and_then(|v| v.state), Some("idle".into()));
+
+        // Reactive wakeup on managed run marks working without duplicating prompt note.
+        let (wake, _) = c
+            .commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+                super::hook(
+                    tx,
+                    s,
+                    &live,
+                    att,
+                    "PreInvocation",
+                    Some("conv-m1"),
+                    &json!({ "conversationId": "conv-m1", "invocationNum": 0, "lastUserInput": "Managed prompt", "wh_reactive_wakeup": true }),
+                )
+            })
+            .unwrap();
+        assert!(wake.entry.is_none());
+        assert_eq!(c.live.get(m_binding).and_then(|v| v.state), Some("working".into()));
+
+        // Subagent hook on managed run is ignored.
+        let (sub, _) = c
+            .commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+                super::hook(
+                    tx,
+                    s,
+                    &live,
+                    att,
+                    "PreInvocation",
+                    Some("conv-m-sub"),
+                    &json!({ "conversationId": "conv-m-sub", "wh_subagent": true, "lastUserInput": "Subagent task" }),
+                )
+            })
+            .unwrap();
+        assert!(sub.entry.is_none());
+
+        // Managed remote steer dedup (hook before Delivered, and Delivered before hook).
+        let md1 = DeliveryId(cs::new_id());
+        deliver_in(&mut c, m_binding, &DeliveryRequest { delivery_id: md1, generation: 1, kind: DeliveryKind::Message, text: "Managed steer 1".into(), wait_ms: 0, steer: true })
+            .unwrap();
+        c.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            super::hook(tx, s, &live, att, "PreInvocation", Some("conv-m1"), &json!({ "conversationId": "conv-m1", "invocationNum": 0, "lastUserInput": "Managed steer 1" }))?;
+            delivered(tx, s, &live, worker, md1, &DeliveryDisposition::Delivered { started: true })
+        })
+        .unwrap();
+
+        let md2 = DeliveryId(cs::new_id());
+        deliver_in(&mut c, m_binding, &DeliveryRequest { delivery_id: md2, generation: 1, kind: DeliveryKind::Message, text: "Managed steer 2".into(), wait_ms: 0, steer: true })
+            .unwrap();
+        c.commit(&[crate::hub::Who::Hub, crate::hub::Who::Owner], |tx, s| {
+            delivered(tx, s, &live, worker, md2, &DeliveryDisposition::Delivered { started: true })?;
+            super::hook(tx, s, &live, att, "PreInvocation", Some("conv-m1"), &json!({ "conversationId": "conv-m1", "invocationNum": 0, "lastUserInput": "Managed steer 2" }))
+        })
+        .unwrap();
+
+        let m_notes: Vec<String> = c
+            .store
+            .entries(&m_docket)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| s.entry().ok())
+            .filter(|e| e.kind == "note" && e.data["via"] == "prompt")
+            .filter_map(|e| e.body)
+            .collect();
+        assert_eq!(m_notes.iter().filter(|b| b.as_str() == "Managed prompt").count(), 1, "{m_notes:?}");
+        assert_eq!(m_notes.iter().filter(|b| b.as_str() == "Managed steer 1").count(), 1, "{m_notes:?}");
+        assert_eq!(m_notes.iter().filter(|b| b.as_str() == "Managed steer 2").count(), 1, "{m_notes:?}");
+        assert_eq!(m_notes.iter().filter(|b| b.as_str() == "Subagent task").count(), 0, "{m_notes:?}");
+    }
+}

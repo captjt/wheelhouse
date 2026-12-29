@@ -961,26 +961,139 @@ fn file_strings(blob: &[u8]) -> std::collections::HashSet<Vec<u8>> {
 
 fn agy_workspace_blob(db: &Path) -> Option<Vec<u8>> {
     let ro = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
-    let q = |c: rusqlite::Connection| c.query_row("select data from trajectory_metadata_blob limit 1", [], |r| r.get::<_, Vec<u8>>(0)).ok();
+    let q = |c: rusqlite::Connection| {
+        let _ = c.busy_timeout(std::time::Duration::from_millis(50));
+        c.query_row("select data from trajectory_metadata_blob limit 1", [], |r| r.get::<_, Vec<u8>>(0)).ok()
+    };
     rusqlite::Connection::open_with_flags(db, ro)
         .ok()
         .and_then(q)
         .or_else(|| rusqlite::Connection::open_with_flags(format!("file:{}?immutable=1", db.display()), ro).ok().and_then(q))
 }
 
-/// The caller of a subagent conversation, from line 1 of its transcript file.
-fn agy_parent_of_file(path: &Path) -> Option<String> {
-    let f = std::fs::File::open(path).ok()?;
-    let mut first = String::new();
-    let _ = std::io::BufReader::new(f.take(1 << 20)).read_line(&mut first);
-    let v: Value = serde_json::from_str(&first).ok()?;
-    if v["type"] != "SYSTEM_MESSAGE" {
+fn read_proto_varint(data: &[u8], i: &mut usize) -> Option<u64> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    while *i < data.len() {
+        let b = data[*i];
+        *i += 1;
+        if shift >= 64 {
+            return None;
+        }
+        out |= u64::from(b & 0x7f) << shift;
+        if b < 0x80 {
+            return Some(out);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn looks_like_agy_conv_id(s: &str) -> bool {
+    !s.is_empty() && !s.contains("://") && !s.contains(['/', '\\', ' ', '\t', '\n', '\r'])
+}
+
+/// Extract a subagent's parent or root conversation ID from an Antigravity
+/// `trajectory_metadata_blob` (protobuf field 5 = parent conversation ID,
+/// field 6 = root conversation ID). Returns `None` for root conversations
+/// (no field 5, and field 6 equals `conversation_id`).
+pub(crate) fn agy_blob_parent(blob: &[u8], conversation_id: &str) -> Option<String> {
+    let mut i = 0usize;
+    let mut parent: Option<String> = None;
+    let mut root: Option<String> = None;
+    while i < blob.len() {
+        let tag = read_proto_varint(blob, &mut i)?;
+        let field = tag >> 3;
+        let wire = tag & 7;
+        match wire {
+            0 => {
+                read_proto_varint(blob, &mut i)?;
+            }
+            1 => {
+                i = i.checked_add(8)?;
+                if i > blob.len() {
+                    return None;
+                }
+            }
+            2 => {
+                let len = usize::try_from(read_proto_varint(blob, &mut i)?).ok()?;
+                let end = i.checked_add(len)?;
+                let bytes = blob.get(i..end)?;
+                i = end;
+                if (field == 5 || field == 6)
+                    && let Ok(s) = std::str::from_utf8(bytes)
+                {
+                    let s = s.trim();
+                    if looks_like_agy_conv_id(s) {
+                        if field == 5 {
+                            parent = Some(s.to_string());
+                        } else {
+                            root = Some(s.to_string());
+                        }
+                    }
+                }
+            }
+            5 => {
+                i = i.checked_add(4)?;
+                if i > blob.len() {
+                    return None;
+                }
+            }
+            _ => break,
+        }
+    }
+    if let Some(p) = parent
+        && p != conversation_id
+    {
+        return Some(p);
+    }
+    if let Some(r) = root
+        && r != conversation_id
+    {
+        return Some(r);
+    }
+    None
+}
+
+/// The parent or root conversation ID of an Antigravity subagent from its
+/// conversation database (`conversations/<id>.db`), if it is not a root
+/// conversation.
+pub(crate) fn agy_db_parent(db: &Path, conversation_id: &str) -> Option<String> {
+    if !db.is_file() {
         return None;
     }
-    let c = v["content"].as_str()?;
-    let at = c.find("[Message] ")?;
-    let sender = c[at..].split_whitespace().find_map(|w| w.strip_prefix("sender="))?;
-    Some(sender.to_string())
+    let blob = agy_workspace_blob(db)?;
+    agy_blob_parent(&blob, conversation_id)
+}
+
+/// The caller of a subagent conversation, from leading `SYSTEM_MESSAGE` steps
+/// of its transcript file (before any `USER_INPUT` or `PLANNER_RESPONSE`).
+pub(crate) fn agy_parent_of_file(path: &Path) -> Option<String> {
+    let f = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(f.take(2 << 20));
+    let mut line = String::new();
+    for _ in 0..10 {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        match v["type"].as_str() {
+            Some("SYSTEM_MESSAGE") => {
+                if let Some(c) = v["content"].as_str()
+                    && let Some(at) = c.find("[Message] ")
+                    && let Some(sender) = c[at..].split_whitespace().find_map(|w| w.strip_prefix("sender="))
+                    && !sender.is_empty()
+                    && !sender.contains('/')
+                {
+                    return Some(sender.to_string());
+                }
+            }
+            Some("USER_INPUT" | "PLANNER_RESPONSE") => break,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The caller of a subagent conversation, from its first transcript step.

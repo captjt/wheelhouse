@@ -1833,13 +1833,53 @@ pub fn is_prompt_event(event: &str) -> bool {
     matches!(event, "UserPromptSubmit" | "PreInvocation")
 }
 
-/// Whether a hook payload should skip automatic memory (subagent hook, or
-/// Antigravity's follow-up model calls within the same turn).
-pub fn skip_hook(event: &str, payload: &Value) -> bool {
+/// Whether a hook payload came from a subagent rather than the pane's root
+/// agent (Claude Code/Codex `agent_id` or `parent_thread_id`, or Antigravity
+/// `parentConversationId`, `rootConversationId != conversationId`, or `wh_subagent`).
+pub fn is_subagent_hook(payload: &Value) -> bool {
     if payload["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
         return true;
     }
-    event == "PreInvocation" && payload["invocationNum"].as_i64().is_some_and(|n| n > 0)
+    if payload["wh_subagent"].as_bool() == Some(true) {
+        return true;
+    }
+    if payload["parentConversationId"].as_str().is_some_and(|s| !s.is_empty()) {
+        return true;
+    }
+    if let (Some(conv), Some(root)) = (payload["conversationId"].as_str().filter(|s| !s.is_empty()), payload["rootConversationId"].as_str().filter(|s| !s.is_empty()))
+        && root != conv
+    {
+        return true;
+    }
+    let thread = payload["thread_id"].as_str().or_else(|| payload["thread-id"].as_str()).or_else(|| payload["session_id"].as_str()).filter(|s| !s.is_empty());
+    for key in ["parent_thread_id", "parentThreadId"] {
+        if let Some(parent) = payload[key].as_str().filter(|s| !s.is_empty())
+            && thread.is_none_or(|t| parent != t)
+        {
+            return true;
+        }
+    }
+    payload["source"].is_object() && payload["source"].get("subagent").is_some()
+}
+
+/// Whether a hook payload is an Antigravity reactive wakeup `PreInvocation`
+/// (background task, subagent message, or timer) repeating an already-answered
+/// prompt, as detected on the agent's machine by `wh hook`.
+pub fn is_reactive_wakeup(event: &str, payload: &Value) -> bool {
+    event == "PreInvocation" && payload["wh_reactive_wakeup"].as_bool() == Some(true)
+}
+
+/// Whether a `PreInvocation` payload should skip recording a prompt note and
+/// running prompt-memory recall (follow-up model call in the same turn, or a
+/// stale reactive wakeup repeating an already-answered user input).
+pub fn skip_pre_invocation(event: &str, payload: &Value) -> bool {
+    event == "PreInvocation" && (payload["invocationNum"].as_i64().is_some_and(|n| n > 0) || payload["wh_reactive_wakeup"].as_bool() == Some(true))
+}
+
+/// Whether a hook payload should skip automatic memory (subagent hook, or
+/// Antigravity follow-up model calls and reactive wakeups).
+pub fn skip_hook(event: &str, payload: &Value) -> bool {
+    is_subagent_hook(payload) || skip_pre_invocation(event, payload)
 }
 
 /// Working folder from a hook payload: `cwd`, else Antigravity's first

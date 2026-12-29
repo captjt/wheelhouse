@@ -1678,7 +1678,7 @@ mod tests {
             assert!(found.len() == 1 && found[0].data["block"] == block, "{d}: {found:?}");
             assert!(found[0].body.as_deref().unwrap().contains(&format!("wheelhouse/{name} on {on}")), "{d}: {found:?}");
             assert_eq!(prompts(&core, d, block), ["Fix it"], "{d}: its first prompt, as the start would have kept it");
-            assert_eq!(core.agents.by_block[block].pending_prompt.as_deref(), Some("Fix it"), "{d}: its hook's report of it is waited for");
+            assert_eq!(core.agents.by_block[block].pending_prompt(), Some("Fix it"), "{d}: its hook's report of it is waited for");
         };
         let dockets = || shared.lock().store.states().unwrap().len();
         let dropped_for = |o: &str, d: &str| {
@@ -1753,7 +1753,7 @@ mod tests {
             let c = claims(&core, &f);
             assert!(c.len() == 1 && c[0]["agent"]["host"] == "local" && c[0]["agent"]["pane"] == f.as_str(), "{c:?}");
             assert_eq!(prompts(&core, &f, "block:unk-f"), ["Fix it"]);
-            assert_eq!(core.agents.by_block["block:unk-f"].pending_prompt, None, "its hook said it already");
+            assert_eq!(core.agents.by_block["block:unk-f"].pending_prompt(), None, "its hook said it already");
         }
         dropped_for(&o, &f);
 
