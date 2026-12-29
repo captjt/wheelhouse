@@ -756,6 +756,7 @@ impl StartHub {
             .stderr(log);
         if let Some(sock) = rex_server {
             cmd.env("REX_SERVER", sock);
+            cmd.env("WH_REX_ENDPOINT", sock);
         }
         let child = cmd.spawn().unwrap();
         StartHub { name: name.to_string(), dir, port, child, real: rex.is_some() }

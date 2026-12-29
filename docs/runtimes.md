@@ -162,20 +162,36 @@ docket's lead: the agent that needs you most.
 
 ## The interface
 
-`src/runtime/` is the only part of the hub that reaches Rex.
-`src/runtime/rex.rs` implements the runtime verbs behind `runtime::Runtime`:
+`src/runtime/` is the only part of the hub that talks to the `rex` CLI, and
+`src/worker/rex.rs` (`RexAdapter`) wraps the native `rex-rs` API alongside the
+CLI fallback. When a worker is installed, `runtime::for_id` and
+`runtime::Kind::Rex::get` route local panes through `RexAdapter` (so API mode
+runs with zero `rex` CLI subprocesses for local panes), while basic `rex -S`
+remote hosts (`host_of(id).is_some()` or explicit `on: Some(host)`) always
+stay on `Runtime::Rex` (the CLI).
 
-| Verb | What it does | Rex |
-| --- | --- | --- |
-| identify | the pane a process runs in | `REX_BLOCK` |
-| observe | keep the mirror current, and reconcile the dockets | `rex events`, `session.list`, `program_status` |
-| submit | type text and press Enter | `block.event` paste, `send-key enter` |
-| keys | press keys by Wheelhouse's names (`enter`, `escape`, `shift+tab`, `1`) | `rex send-key` |
-| capture | the pane's last lines | `rex capture` |
-| stream / write | live VT byte stream and raw PTY input for the web app's Ghostty terminal | `rex.data.terminal.v1` (`Terminal::stream`, `Terminal::write`), falling back to `capture` / `send-key` / `paste` on CLI or remote bindings |
-| records | the status records, read now | `program_status` |
-| open | a pane in a tab, or beside another | `rex new`, `rex run` |
-| close, rename, focus | | `block close`, `block rename`, `focus` |
+`src/runtime/rex.rs` and `src/worker/rex.rs` implement the runtime verbs
+behind `runtime::Runtime`:
+
+| Verb | What it does | Rex API (`rex-rs`, rev 31) | Rex CLI fallback (`rex -S` or `cli` mode) |
+| --- | --- | --- | --- |
+| identify | the pane a process runs in | `REX_BLOCK` | `REX_BLOCK` |
+| observe | keep the mirror current, and reconcile the dockets | `session.attach_all` (`event_scope: "all"`), `session.list`, `program_status` | `rex events --all --json`, `session.list`, `program_status` |
+| submit / steer | type text and press Enter (serialized per pane by `Typing`) | `block.event` paste + `block.event` key `enter` (and `alt+m` for Antigravity) | `rex api call block.event` paste, `rex send-key enter` |
+| keys | press keys by Wheelhouse's names (`enter`, `escape`, `shift+tab`, `ctrl+…`, `alt+m`, `0`–`9`, `y`, `n`) | `block.event` key press + release (full parity with `server::validate_terminal_keys` and kitty modes) | `rex send-key` |
+| capture | the pane's last lines | `Terminal::format` (`max_bytes` + `blob_read` pagination) | `rex capture --trim` |
+| stream / write | live VT byte stream and raw PTY input for the web app's Ghostty terminal | refcounted `session.attach` + `rex.data.terminal.v1` (`Terminal::stream`), `Terminal::write`; concurrent viewers of the same block open a dedicated ephemeral client; `session.detach` runs on close/drop | `capture` snapshot polling (550 ms) / `send-key` / `paste` (also used on remote bindings until S-167) |
+| records | the status records, read now | `com.superlogical.terminal.program_status` | `rex block call program_status` |
+| open | a pane in a tab, or beside another | `session.new_window` / `session.new_split` (`req.session` fast-path) or `session.create` | `rex new`, `rex run` |
+| close, rename, focus | | `block.close`, `session.set_block_label`, `session.focus_block` + `client.perform` `session.select` | `block close`, `block rename`, `focus` |
+
+Both the API backend and the CLI backend target this Mac's default local Rex
+socket rather than inheriting an ambient `REX_SERVER` from a parent Rex pane
+(`Rex::command()` strips `REX_SERVER`; `ApiRex` uses `Endpoint::default_socket()`
+unless `WH_REX_ENDPOINT` is explicitly set for a scratch server or benchmark).
+Live changes to `execution.rex` (via `settings.json`, `worker.json`, or
+`config.v1`) immediately wake the active local follower (`follow_on` /
+`follow_mirror`) and worker links to switch backends without restarting.
 
 The mirror (`src/mirror.rs`) holds Rex's sessions, panes and status,
 updated by its follower, with a link state (connected, its error,
@@ -209,11 +225,22 @@ ids still verify cleanly with `wh verify` (docs/record.md). `Live` keeps
 
 ## Tests
 
-- `cargo test` covers the Rex mirror, pane tracking, and multi-agent
-  dockets.
+- `cargo test` covers the Rex mirror, pane tracking, multi-agent dockets,
+  `MockRex` (`session.attach` enforcement, `rex.data.terminal.v1` chunks,
+  refcounted attach/detach, concurrent multi-viewer streams), live
+  `execution.rex` backend switching, `key_event` parity with
+  `validate_terminal_keys`, `local_endpoint` socket hygiene, and local hub API
+  routing.
+- `REX_SCRATCH_SERVER=unix://… WH_REX=… cargo test --bin wh -- scratch_rex --ignored --test-threads=1`
+  runs real-Rex scratch-server integration tests covering `Terminal::stream()`,
+  `Terminal::write()`, refcounted `session.attach`/`session.detach`, byte-exact
+  plain/kitty key parity, long-scrollback `blob_read`, follower parity, and
+  live `cli` <-> `api` backend switching without touching your daily Rex server.
 - `just e2e` runs the Build end to end in Rex (`scripts/fake-rex`), the
   Rex runtime suite (`scripts/runtimes-e2e.sh`), agents on a Rex host
   (`scripts/hosts-e2e.sh`), and several agents on one docket
   (`scripts/shared-e2e.sh`).
-- `WH_REX` moves the hub's `rex` binary. The e2e suites, the screenshots
-  and Wheelhouse Dev set it so none of them reaches your own Rex.
+- `WH_REX` moves the hub's `rex` binary (and pins `execution.rex = "auto"` to
+  the CLI stand-in). The e2e suites, the screenshots and Wheelhouse Dev set it
+  so none of them reaches your own Rex. `WH_REX_ENDPOINT` overrides the API
+  backend's local Rex socket for scratch-server harnesses and benchmarks.

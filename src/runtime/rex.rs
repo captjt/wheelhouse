@@ -678,6 +678,9 @@ pub async fn follow_mirror(mirror: Arc<std::sync::Mutex<Mirror>>, worker: Option
     let mut backoff = Duration::from_secs(1);
     let mut said_missing = false;
     loop {
+        if let Some(a) = adapter {
+            a.choose().await;
+        }
         let switches = adapter.map(|a| a.switch_count());
         let api = match adapter {
             Some(a) => a.api_client().await,
@@ -952,6 +955,9 @@ pub(crate) async fn follow_on(shared: Shared, server: Option<String>, adapter: O
     let mut backoff = Duration::from_secs(1);
     let mut said_missing = false;
     loop {
+        if let Some(a) = adapter {
+            a.choose().await;
+        }
         // Counted before the backend is read: a switch in between is seen.
         let switches = adapter.map(|a| a.switch_count());
         let api = match adapter {

@@ -14,17 +14,27 @@
 //! A test scripts anything else with `server.on`, which replaces a method.
 
 use ::rex::ErrorCode;
-use ::rex::testing::MockServer;
+use ::rex::testing::{MockServer, MockStream};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::mpsc;
 
 use crate::mirror::TERMINAL;
 
 #[derive(Clone)]
 pub(crate) struct MockRex {
     pub server: MockServer,
+    /// Keeps a strong reference to `server` so the `data.connect` handler can
+    /// hold a `Weak<MockServer>` instead of a strong clone (preventing an Arc
+    /// cycle that would keep `MockServer`'s Unix socket alive after `drop(m)`).
+    server_ref: Arc<MockServer>,
     pub world: Arc<Mutex<Value>>,
+    attached: Arc<Mutex<BTreeMap<String, usize>>>,
+    streams: Arc<Mutex<Vec<(String, String, MockStream)>>>,
+    stream_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<MockStream>>>,
+    stream_tx: mpsc::UnboundedSender<MockStream>,
 }
 
 fn err(code: ErrorCode, status: u16, message: &str) -> ::rex::ApiError {
@@ -78,9 +88,36 @@ fn pane(block: &str, label: &str, cwd: &str, argv: &Value) -> Value {
 
 impl MockRex {
     pub async fn start(world: Value) -> MockRex {
-        let m = MockRex { server: MockServer::start().await, world: Arc::new(Mutex::new(world)) };
+        let (stream_tx, stream_rx) = mpsc::unbounded_channel();
+        let server = MockServer::start().await;
+        let server_ref = Arc::new(server.clone());
+        let m = MockRex {
+            server,
+            server_ref,
+            world: Arc::new(Mutex::new(world)),
+            attached: Arc::new(Mutex::new(BTreeMap::new())),
+            streams: Arc::new(Mutex::new(Vec::new())),
+            stream_rx: Arc::new(tokio::sync::Mutex::new(stream_rx)),
+            stream_tx,
+        };
         m.script();
         m
+    }
+
+    /// Sessions currently attached via `session.attach` (never `session.attach_all`).
+    pub fn attached_sessions(&self) -> BTreeSet<String> {
+        self.attached.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Wait for the next `rex.data.terminal.v1` stream created by `data.connect`.
+    pub async fn next_terminal_stream(&self) -> MockStream {
+        self.stream_rx.lock().await.recv().await.expect("mock terminal stream channel closed")
+    }
+
+    /// Every `(session_id, block_id, MockStream)` created by `data.connect` so far.
+    #[allow(dead_code)]
+    pub fn terminal_streams(&self) -> Vec<(String, String, MockStream)> {
+        self.streams.lock().unwrap().clone()
     }
 
     /// The world now.
@@ -130,6 +167,79 @@ impl MockRex {
         };
         self.on("session.list", list);
         self.on("session.attach_all", list);
+        {
+            let attached = self.attached.clone();
+            self.on("session.attach", move |w, p| {
+                let sid = p["session_id"].as_str().unwrap_or_default().to_string();
+                let s = w["sessions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|s| s["session_id"] == sid.as_str())
+                    .ok_or_else(|| err(ErrorCode::SessionNotFound, 404, "no such session"))?;
+                let windows: Vec<Value> = s["windows"].as_array().into_iter().flatten().map(|w| json!({ "window_id": w["window_id"], "label": w["label"] })).collect();
+                *attached.lock().unwrap().entry(sid).or_insert(0) += 1;
+                Ok(json!({
+                    "client_id": "client:mock",
+                    "view": {
+                        "label": s["label"],
+                        "active_window_id": windows.first().map(|w| w["window_id"].clone()),
+                        "windows": windows,
+                    }
+                }))
+            });
+        }
+        {
+            let attached = self.attached.clone();
+            self.on("session.detach", move |_w, p| {
+                let sid = p["session_id"].as_str().unwrap_or_default();
+                let mut map = attached.lock().unwrap();
+                if let Some(n) = map.get_mut(sid) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        map.remove(sid);
+                    }
+                }
+                Ok(json!({}))
+            });
+        }
+        {
+            let attached = self.attached.clone();
+            self.on("session.list_clients", move |w, p| {
+                let sid = p["session_id"].as_str().unwrap_or_default();
+                if !w["sessions"].as_array().into_iter().flatten().any(|s| s["session_id"] == sid) {
+                    return Err(err(ErrorCode::SessionNotFound, 404, "no such session"));
+                }
+                let count = attached.lock().unwrap().get(sid).copied().unwrap_or(0);
+                let clients: Vec<Value> =
+                    (0..count).map(|i| json!({ "client_id": format!("client:mock-{i}"), "info": { "name": "wheelhouse-worker", "kind": "wheelhouse" } })).collect();
+                Ok(json!({ "clients": clients }))
+            });
+        }
+        {
+            let attached = self.attached.clone();
+            let server_weak: Weak<MockServer> = Arc::downgrade(&self.server_ref);
+            let streams = self.streams.clone();
+            let stream_tx = self.stream_tx.clone();
+            self.on("data.connect", move |w, p| {
+                let sid = p["session_id"].as_str().unwrap_or_default().to_string();
+                let bid = p["block_id"].as_str().unwrap_or_default().to_string();
+                if !attached.lock().unwrap().contains_key(&sid) {
+                    return Err(err(ErrorCode::Conflict, 409, "client must attach to session before data.connect"));
+                }
+                let block = block_mut(w, &sid, &bid).ok_or_else(|| err(ErrorCode::NotFound, 404, "no such block"))?;
+                let init_output = block.get("stream_init").and_then(Value::as_str).map(str::to_string);
+                let sub = p["subprotocol"].as_str().unwrap_or(::rex::data::TERMINAL_SUBPROTOCOL);
+                let server = server_weak.upgrade().ok_or_else(|| err(ErrorCode::Internal, 500, "mock server shut down"))?;
+                let (ticket, stream) = server.data_stream(sub);
+                if let Some(init) = init_output {
+                    stream.push(init.as_bytes());
+                }
+                streams.lock().unwrap().push((sid, bid, stream.clone()));
+                let _ = stream_tx.send(stream);
+                Ok(json!({ "ticket": ticket, "expires_in_ms": 60000 }))
+            });
+        }
         self.on("session.view", |w, p| {
             let sid = p["session_id"].as_str().unwrap_or_default();
             if faulty(w, "fail_view", sid) {
@@ -205,8 +315,12 @@ impl MockRex {
         });
         // `write` and `block.event` are kept, by block, in the world.
         self.on(&format!("{TERMINAL}.write"), |w, p| {
-            push(&mut w["written"], json!({ "block": p["block_id"], "data": p["args"]["data"] }));
-            Ok(json!({}))
+            let (sid, bid) = (p["session_id"].as_str().unwrap_or_default(), p["block_id"].as_str().unwrap_or_default());
+            block_mut(w, sid, bid).ok_or_else(|| err(ErrorCode::NotFound, 404, "no such block"))?;
+            let data = p["args"]["data"].as_str().unwrap_or_default();
+            let bytes = data.len() as i64;
+            push(&mut w["written"], json!({ "block": p["block_id"], "data": data }));
+            Ok(json!({ "bytes_written": bytes }))
         });
         self.on("block.event", |w, p| {
             match p["event"]["type"].as_str() {

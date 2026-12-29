@@ -417,3 +417,57 @@ fn r5_n1_dropping_a_host_releases_unseen_tracked_pane_with_no_receipt() {
     assert_eq!(a.end_reason, Some(ReasonCode::Left));
     assert!(a.receipt.is_none(), "deliberate host let-go must not sign a receipt: {:?}", a.receipt);
 }
+
+/// Live `set_setting()` switching moves both `follow_on` (hub follower) and
+/// `follow_mirror` (thin worker follower) between CLI and API without restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_set_setting_switches_active_followers_between_cli_and_api() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-s166-live-switch-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("world.json");
+    let mut cli_world = world();
+    cli_world["sessions"][0]["windows"][0]["blocks"][0]["label"] = json!("from-cli");
+    std::fs::write(&path, cli_world.to_string()).unwrap();
+    let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(&fake)), ("WH_WORLD", Some(&path))]);
+
+    let mut api_world = world();
+    api_world["sessions"][0]["windows"][0]["blocks"][0]["label"] = json!("from-api");
+    let m = MockRex::start(api_world).await;
+
+    // Start in CLI mode; follower reads `from-cli`.
+    let adapter = RexAdapter::with_endpoint(RexSetting::Cli, m.server.endpoint());
+    let shared = Shared::new(crate::hub::test_core());
+    let follower = {
+        let (a, h) = (adapter.clone(), shared.clone());
+        tokio::spawn(async move { follow_on(h, None, Some(&a)).await })
+    };
+    until("hub follower starts on CLI", || shared.lock().mirror.panes.get("block:agent").is_some_and(|p| p.label == "from-cli")).await;
+
+    // Live switch Cli -> Api: hub follower switches immediately to MockRex and reads `from-api`.
+    adapter.set_setting(RexSetting::Api);
+    until("hub follower switches live to API", || shared.lock().mirror.panes.get("block:agent").is_some_and(|p| p.label == "from-api")).await;
+
+    // Live switch Api -> Cli: hub follower switches immediately back to fake-rex and reads `from-cli`.
+    adapter.set_setting(RexSetting::Cli);
+    until("hub follower switches live back to CLI", || shared.lock().mirror.panes.get("block:agent").is_some_and(|p| p.label == "from-cli")).await;
+    follower.abort();
+
+    // Also verify standalone `follow_mirror` (thin worker daemon).
+    let mirror = Arc::new(std::sync::Mutex::new(Mirror::default()));
+    let w_dir = dir.0.join("worker");
+    let cfg = crate::worker::Settings::new(std::path::PathBuf::from("/bin/true"), dir.0.join("wh.sock"));
+    let worker = crate::worker::Worker::open(&w_dir, cfg, Arc::new(crate::worker::observe::Later::default()), adapter.clone()).unwrap();
+    let mirror_task = {
+        let (m_arc, w) = (mirror.clone(), worker.clone());
+        tokio::spawn(async move { follow_mirror(m_arc, Some(w)).await })
+    };
+    until("mirror follower starts on CLI", || mirror.lock().unwrap().panes.get("block:agent").is_some_and(|p| p.label == "from-cli")).await;
+    worker.rex.set_setting(RexSetting::Api);
+    until("mirror follower switches live to API", || mirror.lock().unwrap().panes.get("block:agent").is_some_and(|p| p.label == "from-api")).await;
+    worker.rex.set_setting(RexSetting::Cli);
+    until("mirror follower switches live back to CLI", || mirror.lock().unwrap().panes.get("block:agent").is_some_and(|p| p.label == "from-cli")).await;
+    mirror_task.abort();
+}

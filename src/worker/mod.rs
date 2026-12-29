@@ -774,7 +774,18 @@ impl Worker {
             Some(_) => return,
             None => self.initial_rex,
         };
+        let prev = self.rex.setting();
         self.rex.set_setting(next);
+        if prev != next
+            && self.rex.needs_rechoose()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let w = self.clone();
+            rt.spawn(async move {
+                w.rex.choose().await;
+                w.events.notify_waiters();
+            });
+        }
     }
 
     fn sync_power_override(&self, (keep, battery): (Option<bool>, Option<bool>)) {

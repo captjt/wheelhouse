@@ -2075,6 +2075,18 @@ pub const REGISTRY: &[Setting] = &[
         env: Some("WH_REX"),
     },
     Setting {
+        key: "hub.rex_endpoint",
+        store: Store::Env("WH_REX_ENDPOINT"),
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Rex API endpoint",
+        help: "Explicit local Rex API endpoint (such as unix:///tmp/rex.sock) for scratch servers and benchmarks; when unset, Rex API mode dials this Mac's default local Rex socket rather than inheriting ambient REX_SERVER.",
+        section: "Hub",
+        access: Access::ReadOnly,
+        restart: true,
+        env: Some("WH_REX_ENDPOINT"),
+    },
+    Setting {
         key: "hub.gh",
         store: Store::Env("WH_GH"),
         kind: Kind::Path { dir: false },
