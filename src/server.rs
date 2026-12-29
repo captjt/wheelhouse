@@ -1315,12 +1315,7 @@ async fn screen(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
     screen_of_lines(&shared, &id, q.block.as_deref(), lines).await
 }
 
-/// A docket's pane's screen now: for this Mac's apps, or a peer's hub that
-/// may answer it. Falls back to the active Fleet v2 remote binding via RPC.
-pub(crate) async fn screen_of(shared: &Shared, id: &str, want: Option<&str>) -> ApiResult {
-    screen_of_lines(shared, id, want, DEFAULT_SCREEN_LINES).await
-}
-
+/// A docket's pane's screen now: falls back to the active Fleet v2 remote binding via RPC.
 async fn screen_of_lines(shared: &Shared, id: &str, want: Option<&str>, lines: usize) -> ApiResult {
     let remote = crate::control::bindings::remote_on(&shared.lock(), id, want).map_err(|e| fail(StatusCode::CONFLICT, e))?;
     if let Some(b) = remote {
@@ -6625,7 +6620,7 @@ esac
         let sh_a = shared.clone();
         let dk_a = docket.clone();
         let steer_task = tokio::spawn(async move {
-            send_to(&sh_a, dk_a, SendReq { text: "Check the steer race".into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None }, None).await
+            send_to(&sh_a, dk_a, SendReq { text: "Check the steer race".into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None }).await
         });
         for _ in 0..200 {
             if pasted.exists() {
@@ -6673,15 +6668,11 @@ esac
         assert_eq!(notes_for("Check the steer race").len(), 2, "later repeat after consumed steer must record");
 
         // Case B: PreInvocation fires AFTER runtime.steer() returns (with leading space and CRLF normalization).
-        let res_b = send_to(
-            &shared,
-            docket.clone(),
-            SendReq { text: "  Check after steer  \r\n".into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None },
-            None,
-        )
-        .await
-        .unwrap()
-        .0;
+        let res_b =
+            send_to(&shared, docket.clone(), SendReq { text: "  Check after steer  \r\n".into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None })
+                .await
+                .unwrap()
+                .0;
         assert_eq!(res_b["steered"].as_bool(), Some(true));
         let (st, _) = post_json(
             &app,
@@ -6710,8 +6701,7 @@ esac
 
         // Case C: steer() fails (pane blocked on permission prompt) -> 409, zero notes, pending_prompt cleared cleanly.
         std::fs::write(&blocked, "").unwrap();
-        let err =
-            send_to(&shared, docket.clone(), SendReq { text: "Failed steer".into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None }, None).await;
+        let err = send_to(&shared, docket.clone(), SendReq { text: "Failed steer".into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None }).await;
         assert_eq!(err.unwrap_err().0, StatusCode::CONFLICT);
         assert!(notes_for("Failed steer").is_empty(), "failed steer must not record a note");
         assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt().is_none(), "failed steer must clear pending_prompt");
@@ -6734,10 +6724,8 @@ esac
         // Case D: Two consecutive steers before either hook fires deduplicate BOTH cleanly.
         let _ = std::fs::remove_file(&blocked);
         for text in ["First consecutive steer", "Second consecutive steer"] {
-            let res = send_to(&shared, docket.clone(), SendReq { text: text.into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None }, None)
-                .await
-                .unwrap()
-                .0;
+            let res =
+                send_to(&shared, docket.clone(), SendReq { text: text.into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None }).await.unwrap().0;
             assert_eq!(res["steered"].as_bool(), Some(true));
         }
         for text in ["First consecutive steer", "Second consecutive steer"] {
