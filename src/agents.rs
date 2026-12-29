@@ -58,9 +58,10 @@ pub struct Tracked {
     blocked_seen: Option<String>,
     /// How long it's been shown gone, while it isn't in its pane.
     missing: Option<Grace>,
-    /// A prompt Wheelhouse already recorded (one it started the agent with,
-    /// or sent mid-turn): the agent's own hook reports it again, once.
-    pub pending_prompt: Option<String>,
+    /// Prompts Wheelhouse already recorded (started the agent with, or steered
+    /// mid-turn): the agent's own hook reports each again, once. Stored as a
+    /// queue so back-to-back steers before hooks fire all deduplicate cleanly.
+    pub pending_prompts: std::collections::VecDeque<String>,
     /// When the agent's own Stop hook said its turn ended, with no prompt
     /// since: it's at its prompt, whatever its runtime says. Claude Code
     /// reports itself working while a background task runs (a dev server,
@@ -201,11 +202,54 @@ impl Tracked {
             root: None,
             blocked_seen: None,
             missing: None,
-            pending_prompt: None,
+            pending_prompts: std::collections::VecDeque::new(),
             turn_ended: None,
             observed: None,
             adopted_at_read: None,
         }
+    }
+
+    /// Queue a prompt already recorded by Wheelhouse (start or steer) so the
+    /// agent's own prompt hook skips writing a duplicate note.
+    pub fn push_pending_prompt(&mut self, text: impl Into<String>) {
+        const MAX_PENDING_PROMPTS: usize = 16;
+        let norm = crate::runtime::plain(&text.into()).trim().to_string();
+        if norm.is_empty() {
+            return;
+        }
+        while self.pending_prompts.len() >= MAX_PENDING_PROMPTS {
+            self.pending_prompts.pop_front();
+        }
+        self.pending_prompts.push_back(norm);
+    }
+
+    /// Consume the first queued pending prompt matching `prompt` (after
+    /// `runtime::plain` normalization).
+    pub fn consume_pending_prompt(&mut self, prompt: &str) -> bool {
+        let want = crate::runtime::plain(prompt).trim().to_string();
+        if let Some(idx) = self.pending_prompts.iter().position(|p| p == &want) {
+            self.pending_prompts.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove one exact normalized pending prompt entry (used to disarm on
+    /// steer failure or cancellation without disturbing other queued steers).
+    pub fn remove_pending_prompt(&mut self, normalized: &str) -> bool {
+        if let Some(idx) = self.pending_prompts.iter().position(|p| p == normalized) {
+            self.pending_prompts.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The oldest queued pending prompt, if any.
+    #[cfg(test)]
+    pub fn pending_prompt(&self) -> Option<&str> {
+        self.pending_prompts.front().map(String::as_str)
     }
 }
 
@@ -1214,7 +1258,11 @@ pub fn adopt(core: &mut Core, docket: &str, a: &AgentRef, prompt: Option<&str>) 
     } else {
         (None, None)
     };
-    core.agents.by_block.insert(a.block.clone(), Tracked { pending_prompt: prompt.map(str::to_string), adopted_at_read, ..Tracked::on(docket, &a.app, None) });
+    let mut tracked = Tracked { adopted_at_read, ..Tracked::on(docket, &a.app, None) };
+    if let Some(p) = prompt {
+        tracked.push_pending_prompt(p);
+    }
+    core.agents.by_block.insert(a.block.clone(), tracked);
     core.agents.gone_seen.remove(&a.block);
     if let Some(host) = resync_host {
         crate::runtime::rex::request_resync(host.as_deref());
@@ -2050,6 +2098,9 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
                 None => claim(core, block, s, source)?,
                 Some(cur) if cur == s => {}
                 Some(_) => {
+                    if let Some(t) = core.agents.by_block.get_mut(block) {
+                        t.pending_prompts.clear();
+                    }
                     let fresh = core.store.state(&t.docket)?.is_some_and(|st| st.prompts == 0 && st.turns == 0);
                     if fresh && run.is_some() {
                         // A `/clear` on a fresh docket re-claims it, and its
@@ -2099,9 +2150,8 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
             let docket = core.agents.by_block[block].docket.clone();
             // Yours, typed from this Mac's app and on the record already.
             if let Some(t) = core.agents.by_block.get_mut(block)
-                && t.pending_prompt.as_deref().is_some_and(|p| crate::runtime::plain(p).trim() == crate::runtime::plain(prompt).trim())
+                && t.consume_pending_prompt(prompt)
             {
-                t.pending_prompt = None;
                 return Ok(json!({ "docket": docket }));
             }
             // A peer can't start one so (`fleet::answer::a_command`).
@@ -2139,6 +2189,10 @@ pub fn hook(core: &mut Core, event: &str, app: &str, block: &str, p: &Value) -> 
                 }
                 if session.is_some() && t.session.as_deref() == session {
                     t.turn_ended = Some(crate::time::now_ms());
+                    // Any unconsumed pending start/steer prompt was absorbed by
+                    // the harness without firing a prompt hook; clear it at turn
+                    // end so a future identical user prompt is never swallowed.
+                    t.pending_prompts.clear();
                 }
             }
             let msg = p["last_assistant_message"]
@@ -2180,7 +2234,7 @@ fn agy_last_message(path: &str) -> Option<String> {
 /// Text Claude Code hands its agent as a prompt that nobody typed: a
 /// background subagent's result, or a task's notification.
 pub fn from_the_harness(prompt: &str) -> bool {
-    ["<agent-message", "<task-notification", "<system-reminder"].iter().any(|p| prompt.starts_with(p))
+    ["<agent-message", "<task-notification", "<system-reminder", "<teammate-message", "<local-command-stdout", "<local-command-caveat"].iter().any(|p| prompt.starts_with(p))
 }
 
 /// A prompt you gave an agent: a note on its docket, and the docket's title
@@ -2593,7 +2647,7 @@ mod tests {
         say(&mut core, "Run lint too");
         assert_eq!(last(&core), hub("Run lint too", "unsure"));
         // Yours from this Mac's app, already on the record: not written twice.
-        core.agents.by_block.get_mut("b1").unwrap().pending_prompt = Some("Yours".into());
+        core.agents.by_block.get_mut("b1").unwrap().push_pending_prompt("Yours");
         let before = notes(&core).len();
         say(&mut core, "Yours");
         assert_eq!(notes(&core).len(), before);
@@ -3419,7 +3473,7 @@ mod tests {
 
         // Reactive wakeup repeating old lastUserInput clears turn_ended, writes NO duplicate note,
         // and does not consume an unrelated pending_prompt.
-        core.agents.by_block.get_mut("a1").unwrap().pending_prompt = Some("S-154 was the docket".into());
+        core.agents.by_block.get_mut("a1").unwrap().push_pending_prompt("S-154 was the docket");
         hook(
             &mut core,
             "PreInvocation",
@@ -3429,11 +3483,11 @@ mod tests {
         )
         .unwrap();
         assert!(core.agents.by_block["a1"].turn_ended.is_none(), "reactive wakeup starts a new turn and clears turn_ended");
-        assert_eq!(core.agents.by_block["a1"].pending_prompt.as_deref(), Some("S-154 was the docket"), "reactive wakeup must not clear pending_prompt");
+        assert_eq!(core.agents.by_block["a1"].pending_prompt(), Some("S-154 was the docket"), "reactive wakeup must not clear pending_prompt");
         assert_eq!(core.store.state(&d).unwrap().unwrap().prompts, 1, "reactive wakeup must not duplicate old prompt");
 
-        // Clear pending_prompt and send a legitimate repeated user prompt (wh_reactive_wakeup absent): records!
-        core.agents.by_block.get_mut("a1").unwrap().pending_prompt = None;
+        // Clear pending_prompts and send a legitimate repeated user prompt (wh_reactive_wakeup absent): records!
+        core.agents.by_block.get_mut("a1").unwrap().pending_prompts.clear();
         hook(&mut core, "PreInvocation", "agy", "a1", &json!({ "conversationId": "conv-1", "invocationNum": 0, "lastUserInput": "S-154 was the docket" })).unwrap();
         assert_eq!(core.store.state(&d).unwrap().unwrap().prompts, 2, "legitimate repeated prompt must record");
     }
@@ -3479,6 +3533,74 @@ mod tests {
         assert_ne!(d2, d, "genuine new root session must open a new docket");
         assert_eq!(core.store.state(&d).unwrap().unwrap().status, "done");
         assert_eq!(core.store.state(&d2).unwrap().unwrap().session.as_deref(), Some("conv-new"));
+    }
+
+    /// All four harnesses (Claude Code, Codex, Antigravity, Pi) deduplicate
+    /// consecutive queued pending prompts (e.g. back-to-back steers), clear
+    /// stale unconsumed pending prompts on Stop so future identical prompts
+    /// still record, and ignore subagent / foreign Stop hooks cleanly.
+    #[test]
+    fn all_four_harnesses_dedupe_consecutive_pending_prompts_clear_on_stop_and_ignore_subagents() {
+        let cases: &[(&str, &str, &str, &str, Value)] = &[
+            ("claude-code", "UserPromptSubmit", "session_id", "prompt", json!({ "session_id": "sub-cc", "agent_id": "sub-1", "prompt": "Internal" })),
+            ("codex", "UserPromptSubmit", "thread_id", "prompt", json!({ "thread_id": "sub-cx", "parent_thread_id": "root-cx", "prompt": "Internal" })),
+            (
+                "agy",
+                "PreInvocation",
+                "conversationId",
+                "lastUserInput",
+                json!({ "conversationId": "sub-agy", "parentConversationId": "root-agy", "invocationNum": 0, "lastUserInput": "Internal" }),
+            ),
+            ("pi", "UserPromptSubmit", "session_id", "prompt", json!({ "session_id": "sub-pi", "agent_id": "sub-p1", "prompt": "Internal" })),
+        ];
+        for (idx, (app, prompt_ev, sess_key, prompt_key, sub_payload)) in cases.iter().enumerate() {
+            let mut core = test_core();
+            let block = format!("b-{idx}");
+            let sess = format!("root-{idx}");
+            let fg = json!({ "foreground": { "name": app, "cwd": "/Users/you/git/api" } });
+            core.mirror.apply_pane_status("s1", &block, vec![Record { state: "working".into(), app: Some((*app).into()), ..Default::default() }], Some(&fg), None);
+            reconcile(&mut core, [block.clone()]);
+            let d = docket_of(&core, &block).unwrap();
+
+            hook(&mut core, "SessionStart", app, &block, &json!({ *sess_key: sess, "cwd": "/Users/you/git/api" })).unwrap();
+
+            // 1. Two back-to-back pending prompts (e.g. two steers before hooks fire) BOTH deduplicate cleanly.
+            {
+                let t = core.agents.by_block.get_mut(&block).unwrap();
+                t.push_pending_prompt("  First steer \r\n");
+                t.push_pending_prompt("Second steer");
+            }
+            for text in ["First steer", "Second steer"] {
+                let mut payload = json!({ *sess_key: sess, *prompt_key: text });
+                if *prompt_ev == "PreInvocation" {
+                    payload["invocationNum"] = json!(0);
+                }
+                hook(&mut core, prompt_ev, app, &block, &payload).unwrap();
+            }
+            assert_eq!(core.store.state(&d).unwrap().unwrap().prompts, 0, "{app}: both pre-armed prompts must deduplicate");
+            assert!(core.agents.by_block[&block].pending_prompts.is_empty(), "{app}: queue drained");
+
+            // 2. Unconsumed pending prompt (e.g. harness absorbed CLI start/steer without firing hook)
+            //    is cleared on Stop so a subsequent genuine identical prompt IS recorded.
+            core.agents.by_block.get_mut(&block).unwrap().push_pending_prompt("Continue");
+            hook(&mut core, "Stop", app, &block, &json!({ *sess_key: sess, "last_assistant_message": "Turn done." })).unwrap();
+            assert!(core.agents.by_block[&block].pending_prompts.is_empty(), "{app}: Stop must clear stale pending_prompts");
+            let mut genuine = json!({ *sess_key: sess, *prompt_key: "Continue" });
+            if *prompt_ev == "PreInvocation" {
+                genuine["invocationNum"] = json!(0);
+            }
+            hook(&mut core, prompt_ev, app, &block, &genuine).unwrap();
+            assert_eq!(core.store.state(&d).unwrap().unwrap().prompts, 1, "{app}: genuine prompt after Stop must record");
+
+            // 3. Subagent SessionStart/Prompt/Stop and foreign Stop never release or pollute the docket.
+            hook(&mut core, "SessionStart", app, &block, sub_payload).unwrap();
+            hook(&mut core, prompt_ev, app, &block, sub_payload).unwrap();
+            hook(&mut core, "Stop", app, &block, sub_payload).unwrap();
+            hook(&mut core, "Stop", app, &block, &json!({ *sess_key: "foreign-sess", "last_assistant_message": "Foreign turn" })).unwrap();
+            assert_eq!(docket_of(&core, &block).as_deref(), Some(d.as_str()), "{app}: subagent must not release parent docket");
+            assert_eq!(core.store.state(&d).unwrap().unwrap().prompts, 1, "{app}: subagent prompt must not be recorded");
+            assert_eq!(core.agents.turns.get(&block).and_then(|t| t.message.as_deref()), Some("Turn done."), "{app}: foreign Stop must not overwrite turn");
+        }
     }
 }
 

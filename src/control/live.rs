@@ -1060,6 +1060,7 @@ pub fn hook_adopted(
                 v.state = Some("idle".into());
                 v.state_since = Some(at.clone());
                 v.turn_at = Some(at.clone());
+                v.pending_prompt = None;
                 if summary.is_some() {
                     v.last_turn = summary.clone();
                 }
@@ -1155,7 +1156,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
                     v.session = agent.session.clone();
                 }
                 let pending = v.pending_prompt.take();
-                pending.as_deref().is_some_and(|x| crate::agents::holds(x, prompt) || x.trim() == prompt)
+                pending.as_deref().is_some_and(|x| crate::agents::holds(x, prompt) || crate::runtime::plain(x).trim() == crate::runtime::plain(prompt).trim())
             });
             // The run's own prompt, on the record already from A11.
             if started {
@@ -1198,6 +1199,7 @@ pub fn hook(tx: &mut Tx<'_>, s: &mut Signer<'_>, live: &Bindings, a: AttemptRef,
                 v.state = Some("idle".into());
                 v.state_since = Some(at.clone());
                 v.turn_at = Some(at.clone());
+                v.pending_prompt = None;
                 if summary.is_some() {
                     v.last_turn = summary.clone();
                 }

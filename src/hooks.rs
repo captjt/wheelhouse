@@ -45,6 +45,8 @@ pub fn run(agent: &str, event: &str) -> Result<()> {
     let mut payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
     if agent == "agy" {
         prepare_agy_payload(event, &mut payload);
+    } else if agent == "codex" {
+        prepare_codex_payload(&mut payload);
     }
     // Subagent hooks never belong on the parent pane's docket, locally or remotely.
     if crate::memory::is_subagent_hook(&payload) {
@@ -191,6 +193,52 @@ fn agy_is_subagent(payload: &Value, env_conv: Option<&str>, env_root: Option<&st
     false
 }
 
+/// Inspect Codex hook payloads on the agent's machine (where `state_*.sqlite`
+/// lives) to tag `thread_spawn` subagent hooks (`wh_subagent: true`) even when
+/// Codex omits `agent_id`.
+pub(crate) fn prepare_codex_payload(payload: &mut Value) {
+    let dir = std::env::var_os("CODEX_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".codex"));
+    prepare_codex_payload_with(payload, &dir);
+}
+
+pub(crate) fn prepare_codex_payload_with(payload: &mut Value, codex_dir: &Path) {
+    if !payload.is_object() || crate::memory::is_subagent_hook(payload) {
+        return;
+    }
+    let Some(thread) = payload["thread_id"].as_str().or_else(|| payload["thread-id"].as_str()).or_else(|| payload["session_id"].as_str()).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if codex_thread_is_subagent(codex_dir, thread)
+        && let Some(o) = payload.as_object_mut()
+    {
+        o.insert("wh_subagent".into(), json!(true));
+    }
+}
+
+fn codex_thread_is_subagent(codex_dir: &Path, thread: &str) -> bool {
+    let mut dbs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(codex_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("state_") && n.ends_with(".sqlite")))
+        .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
+        .collect();
+    dbs.sort();
+    let Some((_, db)) = dbs.pop() else { return false };
+    let ro = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+    let query = |c: rusqlite::Connection| -> Option<bool> {
+        let _ = c.busy_timeout(Duration::from_millis(50));
+        c.query_row("SELECT 1 FROM threads WHERE id = ?1 AND source LIKE '{\"subagent\"%' LIMIT 1", [thread], |r| r.get::<_, i64>(0)).ok().map(|v| v == 1)
+    };
+    rusqlite::Connection::open_with_flags(&db, ro)
+        .ok()
+        .and_then(query)
+        .or_else(|| rusqlite::Connection::open_with_flags(format!("file:{}?immutable=1", db.display()), ro).ok().and_then(query))
+        .unwrap_or(false)
+}
+
 /// Extract the raw user prompt body from an Antigravity `USER_INPUT` step's
 /// `content` (`<USER_REQUEST>\n...\n</USER_REQUEST>...`).
 fn extract_agy_user_request(content: &str) -> &str {
@@ -198,6 +246,13 @@ fn extract_agy_user_request(content: &str) -> &str {
     const CLOSE: &str = "</USER_REQUEST>";
     if let Some(start) = content.find(OPEN) {
         let after = &content[start + OPEN.len()..];
+        for boundary in
+            ["</USER_REQUEST>\n<ADDITIONAL_METADATA>", "</USER_REQUEST>\r\n<ADDITIONAL_METADATA>", "</USER_REQUEST>\n<SYSTEM_MESSAGE>", "</USER_REQUEST>\r\n<SYSTEM_MESSAGE>"]
+        {
+            if let Some(end) = after.rfind(boundary) {
+                return after[..end].trim();
+            }
+        }
         if let Some(end) = after.rfind(CLOSE) {
             return after[..end].trim();
         }
@@ -1196,5 +1251,36 @@ mod tests {
         assert!(crate::memory::is_subagent_hook(&json!({ "conversationId": "sub-1", "parentConversationId": "root-1" })));
         assert!(crate::memory::is_subagent_hook(&json!({ "conversationId": "sub-1", "rootConversationId": "root-1" })));
         assert!(!crate::memory::is_subagent_hook(&json!({ "conversationId": "root-1", "rootConversationId": "root-1" })));
+    }
+
+    #[test]
+    fn extract_agy_user_request_ignores_closing_tag_in_trailing_system_message() {
+        let content = "<USER_REQUEST>\nFix the hook bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime: now\n</ADDITIONAL_METADATA>\n<SYSTEM_MESSAGE>\nMemory mentioned </USER_REQUEST> tag\n</SYSTEM_MESSAGE>";
+        assert_eq!(extract_agy_user_request(content), "Fix the hook bug");
+    }
+
+    #[test]
+    fn codex_subagent_detection_checks_state_sqlite_and_explicit_fields() {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-codex-sub-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let db = rusqlite::Connection::open(dir.0.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, source TEXT NOT NULL)").unwrap();
+        db.execute("INSERT INTO threads (id, source) VALUES ('t-root', 'cli')", []).unwrap();
+        db.execute("INSERT INTO threads (id, source) VALUES ('t-sub', '{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"t-root\"}}}')", []).unwrap();
+        drop(db);
+
+        let mut p_root = json!({ "thread_id": "t-root", "prompt": "Ship it" });
+        prepare_codex_payload_with(&mut p_root, &dir.0);
+        assert!(!crate::memory::is_subagent_hook(&p_root), "root codex thread must not be flagged: {p_root}");
+
+        let mut p_sub = json!({ "thread_id": "t-sub", "prompt": "Subagent task" });
+        prepare_codex_payload_with(&mut p_sub, &dir.0);
+        assert_eq!(p_sub["wh_subagent"].as_bool(), Some(true), "codex thread_spawn subagent must be flagged: {p_sub}");
+        assert!(crate::memory::is_subagent_hook(&p_sub));
+
+        // Explicit payload fields catch Codex subagents even without local DB.
+        assert!(crate::memory::is_subagent_hook(&json!({ "thread_id": "t-sub", "parent_thread_id": "t-root" })));
+        assert!(crate::memory::is_subagent_hook(&json!({ "thread_id": "t-sub", "source": { "subagent": { "thread_spawn": { "parent_thread_id": "t-root" } } } })));
+        assert!(!crate::memory::is_subagent_hook(&json!({ "thread_id": "t-root", "parent_thread_id": "t-root" })));
     }
 }

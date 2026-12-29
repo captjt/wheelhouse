@@ -933,10 +933,10 @@ fn agent_error(code: ErrorCode, message: &str) -> Response {
 /// `HOOK_TEXT_MAX`: what `control::live::hook` reads, and an event fits
 /// an event's 64 KiB.
 pub fn hook_data(agent: &str, p: &Value) -> Value {
-    const KEEP: [&str; 20] = [
+    const KEEP: [&str; 22] = [
         "session_id", "thread_id", "thread-id", "conversationId", "source", "prompt", "lastUserInput", "invocationNum", "last_assistant_message", "last-assistant-message",
         "stop_hook_active", "continuationActive", "terminationReason", "cwd", "hook_event_name", "agent_id", "wh_reactive_wakeup", "wh_subagent", "parentConversationId",
-        "rootConversationId",
+        "rootConversationId", "parent_thread_id", "parentThreadId",
     ];
     let max = crate::control::live::HOOK_TEXT_MAX;
     let mut out = serde_json::Map::new();

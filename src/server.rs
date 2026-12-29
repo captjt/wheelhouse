@@ -2093,10 +2093,8 @@ impl Drop for PendingPromptGuard {
             return;
         }
         let mut core = self.shared.lock();
-        if let Some(t) = core.agents.by_block.get_mut(&self.block)
-            && t.pending_prompt.as_deref() == Some(self.text.as_str())
-        {
-            t.pending_prompt = None;
+        if let Some(t) = core.agents.by_block.get_mut(&self.block) {
+            t.remove_pending_prompt(&self.text);
         }
     }
 }
@@ -2236,13 +2234,16 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
     }
     if steer {
         let pending = crate::runtime::plain(&text).trim().to_string();
-        // Arm pending_prompt BEFORE awaiting runtime.steer() so a prompt hook
-        // (e.g. Antigravity PreInvocation) firing while steer() is still
-        // awaiting alt+m sees it and does not write a duplicate note.
+        // Arm pending_prompts BEFORE awaiting runtime.steer() so a prompt hook
+        // (Claude Code/Codex UserPromptSubmit or Antigravity PreInvocation)
+        // firing while steer() is still awaiting sees it and does not write a
+        // duplicate note, even across back-to-back steers.
         let armed = {
             let mut core = shared.lock();
-            if let Some(t) = core.agents.by_block.get_mut(&block) {
-                t.pending_prompt = Some(pending.clone());
+            if let Some(t) = core.agents.by_block.get_mut(&block)
+                && !pending.is_empty()
+            {
+                t.push_pending_prompt(&pending);
                 true
             } else {
                 false
@@ -2254,13 +2255,7 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
             guard.armed = false;
             let mut core = shared.lock();
             let consumed = match core.agents.by_block.get_mut(&block) {
-                Some(t) if t.pending_prompt.as_deref() == Some(guard.text.as_str()) => {
-                    t.pending_prompt = None;
-                    false
-                }
-                // A prompt hook already consumed pending_prompt while steer()
-                // was awaiting, so the prompt did reach the agent.
-                Some(t) if armed && t.pending_prompt.is_none() => true,
+                Some(t) if armed => !t.remove_pending_prompt(&guard.text),
                 _ => false,
             };
             if consumed {
@@ -2278,16 +2273,14 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
         }
         guard.armed = false;
         let mut core = shared.lock();
-        // On the record as yours, sent mid-turn; pending_prompt was armed
+        // On the record as yours, sent mid-turn; pending_prompts was armed
         // before steer() so the agent's hook deduplicates whether it fired
         // before or after steer() returned.
         if let Err(e) =
             core.append(&id, "note", &Who::Owner, Some(text.clone()), json!({ "via": "prompt", "session": agent_session, "block": block, "from": "wheelhouse", "steer": true }))
         {
-            if let Some(t) = core.agents.by_block.get_mut(&block)
-                && t.pending_prompt.as_deref() == Some(guard.text.as_str())
-            {
-                t.pending_prompt = None;
+            if let Some(t) = core.agents.by_block.get_mut(&block) {
+                t.remove_pending_prompt(&guard.text);
             }
             return Err(internal(e));
         }
@@ -7452,14 +7445,14 @@ esac
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt.is_none(), "hook consumed pending_prompt mid-steer");
+        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt().is_none(), "hook consumed pending_prompt mid-steer");
         std::fs::write(&release, "").unwrap();
         let (ok_v,) = (steer_task.await.unwrap().unwrap().0,);
         assert_eq!((ok_v["ok"].as_bool(), ok_v["steered"].as_bool()), (Some(true), Some(true)));
         let found_a = notes_for("Check the steer race");
         assert_eq!(found_a.len(), 1, "mid-steer hook must not produce a second note: {found_a:?}");
         assert_eq!((found_a[0].data["from"].as_str(), found_a[0].data["steer"].as_bool()), (Some("wheelhouse"), Some(true)));
-        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt.is_none(), "pending_prompt must stay cleared, not re-armed");
+        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt().is_none(), "pending_prompt must stay cleared, not re-armed");
 
         // A later legitimate repeat of the exact same words is still recorded.
         let (st, _) = post_json(
@@ -7511,7 +7504,7 @@ esac
             .filter(|e| e.kind == "note" && e.data["via"] == "prompt" && e.body.as_deref().map(str::trim) == Some("Check after steer"))
             .collect();
         assert_eq!(found_b.len(), 1, "post-steer hook must deduplicate against pre-armed pending_prompt: {found_b:?}");
-        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt.is_none());
+        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt().is_none());
 
         // Case C: steer() fails (pane blocked on permission prompt) -> 409, zero notes, pending_prompt cleared cleanly.
         std::fs::write(&blocked, "").unwrap();
@@ -7519,7 +7512,7 @@ esac
             send_to(&shared, docket.clone(), SendReq { text: "Failed steer".into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None }, None).await;
         assert_eq!(err.unwrap_err().0, StatusCode::CONFLICT);
         assert!(notes_for("Failed steer").is_empty(), "failed steer must not record a note");
-        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt.is_none(), "failed steer must clear pending_prompt");
+        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompt().is_none(), "failed steer must clear pending_prompt");
         // Subsequent genuine prompt with the same text is NOT swallowed.
         let (st, _) = post_json(
             &app,
@@ -7535,5 +7528,32 @@ esac
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(notes_for("Failed steer").len(), 1, "prompt after failed steer must record");
+
+        // Case D: Two consecutive steers before either hook fires deduplicate BOTH cleanly.
+        let _ = std::fs::remove_file(&blocked);
+        for text in ["First consecutive steer", "Second consecutive steer"] {
+            let res = send_to(&shared, docket.clone(), SendReq { text: text.into(), queue: false, block: Some("block:agy-steer".into()), steer: true, nonce: None }, None)
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(res["steered"].as_bool(), Some(true));
+        }
+        for text in ["First consecutive steer", "Second consecutive steer"] {
+            let (st, _) = post_json(
+                &app,
+                "/api/hook",
+                json!({
+                    "event": "PreInvocation",
+                    "agent": "agy",
+                    "block": "block:agy-steer",
+                    "payload": { "conversationId": "conv-steer", "invocationNum": 0, "lastUserInput": text },
+                    "memory": "off",
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(notes_for(text).len(), 1, "consecutive steer {text:?} must record exactly once");
+        }
+        assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompts.is_empty());
     }
 }

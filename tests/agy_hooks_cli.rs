@@ -261,3 +261,70 @@ fn wh_hook_agy_cli_filters_subagents_and_tags_reactive_wakeups_on_local_and_remo
     shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wh_hook_cli_filters_subagents_and_passes_root_prompts_across_claude_codex_and_pi() {
+    let dir = std::path::PathBuf::from(format!("/tmp/wh-all-hooks-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("wh.sock");
+    let codex_home = dir.join("codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+
+    // Seed Codex state_5.sqlite with one root thread and one thread_spawn subagent thread.
+    let db = rusqlite::Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, source TEXT NOT NULL)").unwrap();
+    db.execute("INSERT INTO threads (id, source) VALUES ('cx-root', 'cli')", []).unwrap();
+    db.execute("INSERT INTO threads (id, source) VALUES ('cx-sub', '{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"cx-root\"}}}')", []).unwrap();
+    drop(db);
+
+    let (seen, shutdown) = start_mock_socket(&sock, r#"{"docket":"D-1","context":"Keep tests green"}"#);
+
+    let run_hook = |agent: &str, event: &str, payload: &Value| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_wh"));
+        c.args(["hook", "--agent", agent, event])
+            .env("HOME", &dir)
+            .env("CODEX_HOME", &codex_home)
+            .env("WH_STATE", dir.join("state"))
+            .env("WH_SOCKET", &sock)
+            .env("WH_SETTINGS", dir.join("settings.json"))
+            .env("REX_BLOCK", format!("block:{agent}"))
+            .env_remove("WH_RUN_TOKEN")
+            .env_remove("WH_RUN_TOKEN_FILE")
+            .env_remove("WH_CONTROL")
+            .env_remove("WH_MEMORY_MODE")
+            .env_remove("WH_MEMORY_AUTO")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "wh hook --agent {agent} {event} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // 1. Subagent hooks for Claude Code (agent_id), Codex (DB thread_spawn without agent_id, plus parent_thread_id), and Pi (agent_id)
+    //    never reach /api/hook.
+    assert_eq!(run_hook("claude-code", "UserPromptSubmit", &json!({ "session_id": "cc-sub", "agent_id": "a1", "prompt": "sub" })), "");
+    assert_eq!(run_hook("codex", "SessionStart", &json!({ "thread_id": "cx-sub" })), "");
+    assert_eq!(run_hook("codex", "UserPromptSubmit", &json!({ "thread_id": "cx-sub", "prompt": "sub" })), "");
+    assert_eq!(run_hook("codex", "UserPromptSubmit", &json!({ "thread_id": "cx-sub2", "parent_thread_id": "cx-root", "prompt": "sub" })), "");
+    assert_eq!(run_hook("pi", "UserPromptSubmit", &json!({ "session_id": "pi-sub", "agent_id": "p1", "prompt": "sub" })), "");
+    assert!(seen.lock().unwrap().is_empty(), "subagent hooks across claude-code/codex/pi must not call /api/hook");
+
+    // 2. Root prompts for Claude Code, Codex, and Pi reach /api/hook and format memory context in each harness's output schema.
+    let cc_out: Value = serde_json::from_str(&run_hook("claude-code", "UserPromptSubmit", &json!({ "session_id": "cc-root", "prompt": "Ship it" }))).unwrap();
+    assert_eq!(cc_out["hookSpecificOutput"]["additionalContext"], "Keep tests green");
+
+    let cx_out: Value = serde_json::from_str(&run_hook("codex", "UserPromptSubmit", &json!({ "thread_id": "cx-root", "prompt": "Ship it" }))).unwrap();
+    assert_eq!(cx_out["hookSpecificOutput"]["additionalContext"], "Keep tests green");
+
+    let pi_out: Value = serde_json::from_str(&run_hook("pi", "UserPromptSubmit", &json!({ "session_id": "pi-root", "prompt": "Ship it" }))).unwrap();
+    assert_eq!(pi_out["context"], "Keep tests green");
+
+    assert_eq!(seen.lock().unwrap().len(), 3, "all three root harness prompts reached /api/hook");
+
+    shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

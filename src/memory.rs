@@ -1834,8 +1834,8 @@ pub fn is_prompt_event(event: &str) -> bool {
 }
 
 /// Whether a hook payload came from a subagent rather than the pane's root
-/// agent (Claude Code/Codex `agent_id`, or Antigravity `parentConversationId`,
-/// `rootConversationId != conversationId`, or `wh_subagent`).
+/// agent (Claude Code/Codex `agent_id` or `parent_thread_id`, or Antigravity
+/// `parentConversationId`, `rootConversationId != conversationId`, or `wh_subagent`).
 pub fn is_subagent_hook(payload: &Value) -> bool {
     if payload["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
         return true;
@@ -1851,7 +1851,15 @@ pub fn is_subagent_hook(payload: &Value) -> bool {
     {
         return true;
     }
-    false
+    let thread = payload["thread_id"].as_str().or_else(|| payload["thread-id"].as_str()).or_else(|| payload["session_id"].as_str()).filter(|s| !s.is_empty());
+    for key in ["parent_thread_id", "parentThreadId"] {
+        if let Some(parent) = payload[key].as_str().filter(|s| !s.is_empty())
+            && thread.is_none_or(|t| parent != t)
+        {
+            return true;
+        }
+    }
+    payload["source"].is_object() && payload["source"].get("subagent").is_some()
 }
 
 /// Whether a hook payload is an Antigravity reactive wakeup `PreInvocation`
