@@ -47,6 +47,42 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(t)
 }
 
+/// Validate a local `worker.json` file, returning `Ok(None)` when absent,
+/// `Ok(Some(parsed))` when present and valid, or `Err(reason)` when unreadable,
+/// malformed JSON, containing unknown keys, or violating field bounds.
+pub fn validate_local_file(path: &Path) -> Result<Option<LocalWorkerFile>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("couldn't read {}: {e}", crate::paths::tilde(&path.display().to_string()))),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Some(LocalWorkerFile::default()));
+    }
+    let val: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err("expected a JSON object".into());
+    };
+    for key in obj.keys() {
+        if !crate::execution::worker::WORKER_CONFIG_KEYS.contains(&key.as_str()) && !matches!(key.as_str(), "locked_keys" | "slots_ceiling" | "revision" | "$schema") {
+            return Err(format!("unknown key {key:?}"));
+        }
+    }
+    let parsed: LocalWorkerFile = serde_json::from_value(val).map_err(|e| format!("invalid field value: {e}"))?;
+    parsed.config.validate()?;
+    if let Some(cap) = parsed.slots_ceiling
+        && cap > 10_000
+    {
+        return Err(format!("slots_ceiling must be 0 to 10000, not {cap}"));
+    }
+    for k in &parsed.locked_keys {
+        if !crate::execution::worker::WORKER_CONFIG_KEYS.contains(&k.as_str()) {
+            return Err(format!("unknown locked_keys entry {k:?}"));
+        }
+    }
+    Ok(Some(parsed))
+}
+
 /// Load local worker configuration from `worker.json` layered over legacy
 /// fallbacks in `settings.json` (`execution.*`, `power.*`, `build/review.repos.*.checkout`).
 pub fn load_local(worker_file: &Path, settings_val: &Value) -> LocalWorkerFile {
@@ -304,5 +340,53 @@ mod tests {
         assert!(check_folder_allowed(&outside, Some(&allow)).is_err());
         assert!(check_folder_allowed(&outside, None).is_ok());
         assert!(check_folder_allowed(&outside, Some(&[])).is_ok());
+    }
+
+    #[test]
+    fn validate_local_file_checks_syntax_unknown_keys_and_bounds() {
+        let tmp = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-cfg-val-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&tmp.0).unwrap();
+
+        // Missing file -> Ok(None).
+        let missing = tmp.join("missing.json");
+        assert_eq!(validate_local_file(&missing), Ok(None));
+
+        // Empty file -> Ok(Some(default)).
+        let empty = tmp.join("empty.json");
+        std::fs::write(&empty, "  \n").unwrap();
+        assert_eq!(validate_local_file(&empty), Ok(Some(LocalWorkerFile::default())));
+
+        // Valid worker.json -> Ok(Some(..)).
+        let valid = tmp.join("valid.json");
+        std::fs::write(&valid, r#"{ "slots": 4, "slots_ceiling": 6, "locked_keys": ["path_dirs"], "checkouts": { "acme/api": "~/git/acme-api" }, "rex": "auto" }"#).unwrap();
+        let parsed = validate_local_file(&valid).unwrap().expect("parsed");
+        assert_eq!(parsed.config.slots, Some(4));
+        assert_eq!(parsed.slots_ceiling, Some(6));
+        assert!(parsed.locked_keys.contains("path_dirs"));
+
+        // Malformed JSON -> Err.
+        let bad_json = tmp.join("bad.json");
+        std::fs::write(&bad_json, r#"{ "slots": 4, "#).unwrap();
+        let err = validate_local_file(&bad_json).unwrap_err();
+        assert!(err.contains("invalid JSON"), "{err}");
+
+        // Unknown top-level key -> Err.
+        let typo = tmp.join("typo.json");
+        std::fs::write(&typo, r#"{ "sltos": 4 }"#).unwrap();
+        let err = validate_local_file(&typo).unwrap_err();
+        assert!(err.contains("unknown key") && err.contains("sltos"), "{err}");
+
+        // Invalid field value / bounds -> Err.
+        let bad_rex = tmp.join("bad_rex.json");
+        std::fs::write(&bad_rex, r#"{ "rex": "bogus" }"#).unwrap();
+        assert!(validate_local_file(&bad_rex).unwrap_err().contains("rex"));
+
+        let bad_lock = tmp.join("bad_lock.json");
+        std::fs::write(&bad_lock, r#"{ "locked_keys": ["not_a_key"] }"#).unwrap();
+        assert!(validate_local_file(&bad_lock).unwrap_err().contains("unknown locked_keys"));
+
+        let bad_cap = tmp.join("bad_cap.json");
+        std::fs::write(&bad_cap, r#"{ "slots_ceiling": 99999 }"#).unwrap();
+        assert!(validate_local_file(&bad_cap).unwrap_err().contains("slots_ceiling"));
     }
 }

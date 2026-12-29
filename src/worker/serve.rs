@@ -381,6 +381,8 @@ async fn mode_route(State(st): State<AppState>) -> Response {
         "version": env!("CARGO_PKG_VERSION"),
         "commit": env!("WH_COMMIT"),
         "branch": env!("WH_BRANCH"),
+        "pid": std::process::id(),
+        "uptime_secs": st.worker.uptime_secs(),
     }))
     .into_response()
 }
@@ -616,23 +618,49 @@ async fn keep_awake_loop(w: Worker) {
     let mut child: Option<tokio::process::Child> = None;
     loop {
         let (keep_awake, on_battery) = w.effective_power();
+        let ac_power = match tokio::task::spawn_blocking(crate::power::current_source).await.unwrap_or(crate::power::Source::Unknown) {
+            crate::power::Source::Ac => Some(true),
+            crate::power::Source::Battery => Some(false),
+            crate::power::Source::Unknown => None,
+        };
         let active = w.read(|t| super::open_launches(t).map(|v| !v.is_empty())).unwrap_or(false);
-        let want = keep_awake && active && (on_battery || on_ac_power());
-        if want {
-            let alive = child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
-            if !alive {
-                child = tokio::process::Command::new("/usr/bin/caffeinate").args(["-i", "-s"]).kill_on_drop(true).spawn().ok();
+        let power_ok = on_battery || ac_power.unwrap_or(true);
+        let want = keep_awake && active && power_ok;
+        let (holding, last_error) = if want {
+            let alive = match child.as_mut().map(|c| c.try_wait()) {
+                Some(Ok(None)) => true,
+                Some(Ok(Some(status))) => {
+                    child = None;
+                    say!("worker: caffeinate exited unexpectedly ({status}); respawning");
+                    false
+                }
+                Some(Err(e)) => {
+                    child = None;
+                    say!("worker: checking caffeinate failed ({e}); respawning");
+                    false
+                }
+                None => false,
+            };
+            if alive {
+                (true, None)
+            } else {
+                match tokio::process::Command::new("/usr/bin/caffeinate").args(["-i", "-s"]).kill_on_drop(true).spawn() {
+                    Ok(c) => {
+                        child = Some(c);
+                        (true, None)
+                    }
+                    Err(e) => (false, Some(format!("spawning /usr/bin/caffeinate failed: {e}"))),
+                }
             }
-        } else if let Some(mut c) = child.take() {
-            let _ = c.kill().await;
-        }
+        } else {
+            if let Some(mut c) = child.take() {
+                let _ = c.kill().await;
+            }
+            (false, None)
+        };
+        w.set_power_status(super::status::WorkerPowerStatus { enabled: keep_awake, on_battery, ac_power, holding_caffeinate: holding, last_error });
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
-}
-
-#[cfg(target_os = "macos")]
-fn on_ac_power() -> bool {
-    std::process::Command::new("/usr/bin/pmset").args(["-g", "batt"]).output().ok().is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("AC Power"))
 }
 
 #[cfg(test)]

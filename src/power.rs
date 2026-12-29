@@ -51,6 +51,11 @@ impl Source {
     }
 }
 
+/// Read this Mac's current power source (`Ac`, `Battery`, or `Unknown`) via IOKit.
+pub fn current_source() -> Source {
+    sys::source()
+}
+
 /// What the hub should be doing, and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Want {

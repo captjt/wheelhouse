@@ -17,7 +17,7 @@ pub fn force_local(on: bool) {
     FORCE_LOCAL.store(on, Ordering::Relaxed);
 }
 
-fn is_forced_local() -> bool {
+pub(crate) fn is_forced_local() -> bool {
     if FORCE_LOCAL.load(Ordering::Relaxed) {
         return true;
     }

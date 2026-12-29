@@ -127,6 +127,18 @@ In Wheelhouse.app, it's the **Workers** tab of Settings:
     https://studio.<tailnet>.ts.net:7500 as mbp · linked · last exchange 4 s ago · enrollment 1
   ```
 
+- On the laptop, `wh doctor` (strictly read-only; detects thin-worker mode
+  locally): checks the thin worker daemon (`dev.wheelhouse.worker`, build
+  commit, and `worker/journal.db`), Studio link health, `whown1_` owner-token
+  auth and permissions, local Rex and per-harness hooks (`claude`, `codex`,
+  `agy`, `pi`, plus Codex `/hooks` trust guidance), `~/.config/wheelhouse/worker.json`
+  syntax and worker-local checkouts, live `/usr/bin/caffeinate` keep-awake
+  status, and `Wheelhouse.app`'s `hubAddress` (warning if unset or still
+  pointing at `127.0.0.1`). Control-plane-only checks (`gh`, `luajit`,
+  tailnet publish, and Studio repo paths) are skipped, and restart hints
+  always suggest `wh up --worker` rather than `wh up`. Run `wh --local
+  doctor` to run the local worker checks without contacting the Studio.
+
 - Start a run on it, from the Studio:
 
   ```sh
@@ -343,7 +355,8 @@ On the worker:
 | `wh up --worker`, `wh down --worker`, `wh logs --worker` | Run, stop, or read logs for the thin worker LaunchAgent (`dev.wheelhouse.worker`) at login |
 | `wh worker serve` | Run the lightweight thin worker daemon in the foreground (no local `wheelhouse.db`, no `:7500` Web UI) |
 | `wh worker enroll --server URL [--name NAME]` | Enroll with the Studio. It asks for the code; `--code -` reads it from stdin |
-| `wh worker status` | Its build version/commit, link to the Studio, Rex backend and why, what it holds and runs |
+| `wh worker status` | Its build version/commit, link to the Studio, Rex backend and why, journal, live keep-awake state, `config_report`, what it holds and runs |
+| `wh doctor` / `wh --local doctor` | Role-aware local diagnostics for the thin worker (daemon, plist, journal, Studio link & auth, local Rex & per-harness hooks, `worker.json` & local checkouts, `caffeinate` keep-awake, and `Wheelhouse.app` `hubAddress`) |
 | `git pull && just update` | Role-safe source upgrade on either a thin worker (`just setup-worker`) or control-plane hub (`just setup`) |
 | `wh worker rotate` | Take a new key, with a code from `wh workers invite NAME --rotate` |
 | `wh worker leave [--new-key]` | Stop taking the Studio's work. `--new-key` also makes it a new key, for a copied Mac |

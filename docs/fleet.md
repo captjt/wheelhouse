@@ -1084,7 +1084,8 @@ into a full hub (pass `WH_FORCE_HUB=1 just setup` to convert intentionally).
 | --- | --- |
 | Every worker: kind, state, last heard, pools, slots, Rex backend, live runs | `wh workers ls`, `wh workers show mbp` |
 | Every provider: state, link, pools and grant | `wh providers ls`, `wh providers show yard` |
-| A worker's own view: its links, Rex backend and why, journal, what it holds, its workspaces | `wh worker status` on that Mac (it reads its own journal, not the Studio) |
+| A worker's own view: its links, Rex backend and why, journal, live keep-awake power telemetry, `config_report`, what it holds, its workspaces | `wh worker status` on that Mac (it reads its own journal and local daemon, not the Studio) |
+| Role-aware health check (control plane, dual-brain hub, thin worker, or client-only Mac) | `wh doctor` (add `--local` on a thin worker or client-only Mac to skip remote Studio probes) |
 | Why a run waits, or went where it did | `wh run why S-12/r1`, `wh run start --preview` |
 | A run and its attempts | `wh run show S-12/r1` |
 | The pools | `wh pools ls` |
@@ -1092,13 +1093,44 @@ into a full hub (pass `WH_FORCE_HUB=1 just setup` to convert intentionally).
 | What needs you | `wh attention` |
 | The hub's log | `wh logs`. The control plane's lines start with `runs:`, the workers' link with `workers:` ("workers: mbp hasn't exchanged for 30 s: its 4 live attempt(s) are unreachable"), and providers' with `providers:` |
 
-`wh doctor` has a **Fleet** group, from `GET /api/v1/doctor`, each line
-with its fix:
+`wh doctor` is strictly read-only and determines this Mac's role locally
+first (via local `GET /api/v1/worker/mode`, falling back to LaunchAgent
+plists, `worker/journal.db`, `worker.json`, `wheelhouse.db`, and remote
+client config) before contacting any remote URL:
+
+- **Control plane / dual-brain hub:** reads the local hub API directly,
+  notes if its worker is also enrolled with another Studio, probes every
+  installed local agent CLI (`claude`, `codex`, `agy`, `pi`) for Wheelhouse
+  hooks (including Codex `/hooks` trust guidance), checks `gh`, `luajit`,
+  tailnet publish, IOKit power, and prints the **Fleet** group from
+  `GET /api/v1/doctor`.
+- **Thin worker (`dev.wheelhouse.worker`):** checks the local worker
+  daemon (`version`, `commit`, `branch`, `pid`, `uptime_secs` from
+  `/api/v1/worker/mode` and `/api/v1/worker/status`), `dev.wheelhouse.worker.plist`
+  (warning on a competing hub plist; always recommending `wh up --worker`,
+  never `wh up`), `worker/journal.db`, enrolled links and key rotation,
+  local Rex and per-harness hooks + Codex `/hooks`, `~/.config/wheelhouse/worker.json`
+  syntax/schema validation, worker-local `effective.checkouts`,
+  `allowed_folders`, `path_dirs`, `locked_keys`/`slots_ceiling`, live
+  `/usr/bin/caffeinate` keep-awake telemetry (`WorkerStatus.power`),
+  `owner.token` `0600` permissions, `Wheelhouse.app` `hubAddress` (warning
+  if unset or loopback), and Studio reachability, `whown1_` auth, commit
+  skew, and non-ok fleet summary (skipped under `--local`). Control-plane-only
+  checks (`gh`, `luajit`, `tailnet` publish, `wheelhouse.db`, and Studio
+  repo paths) are skipped.
+- **Client-only Mac:** skips local daemon and tool checks; verifies
+  `owner.token` `0600` permissions, remote control-plane reachability and
+  `whown1_` auth, CLI-vs-control-plane commit, `Wheelhouse.app` `hubAddress`,
+  and shell completion.
+
+On a control plane, `wh doctor`'s **Fleet** group maps every check from
+`GET /api/v1/doctor` with its fix:
 
 | Shown as | Warns when |
 | --- | --- |
 | control | The hub has no control plane ID, or its own worker isn't enrolled or linked (the fix: restart the hub; `wh logs` says why) |
-| workers | A worker unreachable for 10 minutes (bad after a day), one quarantined, one under `execution.min_disk`, one with over 1,000 commands waiting, or an online/recent worker on a different build commit than the control plane (`worker_version`) |
+| workers | A worker unreachable for 10 minutes (bad after a day), one quarantined, one under `execution.min_disk`, one with over 1,000 commands waiting, one whose managed `config.v1` revision has not applied or whose probed agent CLI is missing hooks (`worker_config`), or an online/recent worker on a different build commit than the control plane (`worker_version`) |
+| providers | A provider unreachable, quarantined, draining, or failing offers |
 | rex | A Rex two workers report; a worker on the command while `auto` should use the API; the API failing under `api` |
 | key | This Mac's worker's new key is stuck mid-rotation |
 | clocks | A worker refused for its clock in the last hour |
@@ -1106,13 +1138,11 @@ with its fix:
 | accounts | An account full for 30 minutes with runs waiting on it |
 | events | A stream stopped by a conflict, `exec_events` over 1 GB, or resends below a floor |
 | feed | A client's cursor passed by the floor, or an object the feed can't build |
+| auth | `hub.require_owner_token` enabled with zero active `whown1_` owner tokens (or count of active tokens) |
+| repos | A configured Review/Build repo that has neither a local checkout nor a bare mirror on the control plane yet (`control_repos`) |
 | invites | Unused invites past their time |
 | effects | An effect unknown for over 10 minutes |
 | lineages | A lineage parked, or moving for 10 minutes without restoring |
-| providers | A provider unreachable, quarantined, or failing offers |
-| worker_config | A worker whose managed `config.v1` revision has not applied, or whose probed agent CLI is missing Wheelhouse hooks |
-| auth | `hub.require_owner_token` enabled with zero active `whown1_` owner tokens (or count of active tokens) |
-| control_repos | A configured Review/Build repo that has neither a local checkout nor a bare mirror on the control plane yet |
 
 The bad ones that need you show in the Inbox's Attention too.
 
