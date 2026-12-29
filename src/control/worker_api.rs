@@ -68,7 +68,7 @@ pub const MAX_REGISTERS: usize = 8;
 /// Events held past a hole, per stream.
 pub const HOLD_MAX: usize = 64;
 /// What this control plane says it can do, for the Register's negotiation.
-pub const FEATURES: [&str; 14] = [
+pub const FEATURES: [&str; 15] = [
     "activation.exec_gate",
     "activation.delivery_gate",
     "inputs.v1",
@@ -83,6 +83,7 @@ pub const FEATURES: [&str; 14] = [
     wire::INTERACTIVE_FEATURE,
     wire::CONFIG_FEATURE,
     wire::UNMANAGED_FEATURE,
+    wire::TERMINAL_FEATURE,
 ];
 
 // ---- signed requests -------------------------------------------------------------------
@@ -569,7 +570,7 @@ pub struct BodyHash(pub Option<String>);
 
 /// Whether `body` is the one its request's signature named: if not, 400.
 /// The request was already remembered as seen, so it isn't taken again.
-fn body_ok(named: &BodyHash, body: &[u8]) -> std::result::Result<(), Response> {
+pub(crate) fn body_ok(named: &BodyHash, body: &[u8]) -> std::result::Result<(), Response> {
     match &named.0 {
         None => Ok(()),
         Some(expected) if body_hash(body) == *expected => Ok(()),
@@ -625,7 +626,7 @@ async fn sign_refusals(State(shared): State<Shared>, req: axum::extract::Request
     let request_sig = req.headers().get("x-wh-sig").map(|v| v.as_bytes().to_vec());
     let res = next.run(req).await;
     let (Some(peer), Some(request_sig)) = (peer, request_sig) else { return res };
-    if res.status().is_success() {
+    if res.status().is_success() || res.status() == StatusCode::SWITCHING_PROTOCOLS {
         return res;
     }
     let (mut parts, body) = res.into_parts();
@@ -1564,17 +1565,29 @@ pub fn routes(shared: Shared) -> Router<Shared> {
     // refusal is signed and bound to it: what tells the worker it never
     // committed. A first enrollment's carries none, and
     // nothing changes for it.
-    let enroll = post(enroll_route).route_layer(axum::middleware::from_fn_with_state(shared, sign_refusals));
-    Router::new().route("/worker/v1/enroll", enroll).merge(signed).route_layer(axum::middleware::from_fn(slow_client))
+    let enroll = post(enroll_route).route_layer(axum::middleware::from_fn_with_state(shared.clone(), sign_refusals));
+    // Long-lived worker-initiated live terminal WebSockets (`terminal.v1`):
+    // authenticated by the exact same `pre_check` + `sign_refusals` layers,
+    // but exempt from the 40 s `slow_client` request deadline (enforcing its
+    // own keepalive pings, idle timeout, and per-worker stream caps).
+    let terminal_ws = Router::new()
+        .route("/worker/v1/terminal/{stream_id}", get(super::terminal::ws_route))
+        .route_layer(axum::middleware::from_fn_with_state(shared.clone(), pre_check))
+        .route_layer(axum::middleware::from_fn_with_state(shared, sign_refusals));
+    Router::new().route("/worker/v1/enroll", enroll).merge(signed).route_layer(axum::middleware::from_fn(slow_client)).merge(terminal_ws)
 }
 
 /// Whether `path` is one of the worker transport's routes, exactly
-/// (`/worker/v1/blobs/{digest}` with one segment): what the tailnet
-/// listener and the site check let through unchecked.
+/// (`/worker/v1/blobs/{digest}` with one segment, or
+/// `/worker/v1/terminal/{stream_id}` with one CommandId segment): what the
+/// tailnet listener and the site check let through unchecked.
 pub fn is_route(path: &str) -> bool {
     match path {
         "/worker/v1/enroll" | "/worker/v1/register" | "/worker/v1/exchange" | "/worker/v1/tokens/claim" | "/worker/v1/memory/context" => true,
         p => {
+            if let Some(rest) = p.strip_prefix("/worker/v1/terminal/") {
+                return crate::execution::ids::CommandId::parse(rest).is_ok();
+            }
             let Some(rest) = p.strip_prefix("/worker/v1/blobs/") else { return false };
             if Digest::parse(rest).is_ok() {
                 return true;

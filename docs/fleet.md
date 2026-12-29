@@ -242,6 +242,8 @@ its Rex. Everything goes over these routes:
 | `POST /worker/v1/exchange` | Steady state: a long poll of up to 10 s that brings commands one way and events the other. It's also the heartbeat |
 | `GET`, `PUT /worker/v1/blobs/{digest}` | Files a run needs (a bundle, an image) and files it hands back (a receipt, a result, a checkpoint), up to 25 MiB each |
 | `POST /worker/v1/tokens/claim` | A run's token for its agent's `wh` |
+| `POST /worker/v1/memory/context` | Centralized memory lookup for adopted or hand-opened panes on a host worker |
+| `GET /worker/v1/terminal/{stream_id}` | Worker-initiated authenticated WebSocket (`terminal.v1`) bridging a live remote `rex.data.terminal.v1` pane stream to the control plane's browser SSE, plus fast-path PTY input |
 
 **Signed both ways.** Each request carries the worker's ID and a signature
 by its Ed25519 key over the Studio's ID, the worker's ID and enrollment, the
@@ -748,7 +750,9 @@ powering full remote interaction across both apps:
   Code multi-option pickers remotely, including custom text answers.
 - **Live screen capture (`CaptureScreen`):**
   `GET /api/dockets/{id}/screen` and `GET /api/v1/bindings/{binding}/screen`
-  read the remote pane's live terminal output.
+  read the remote pane's live terminal output (default `"text"` strips ANSI
+  escapes; optional `?format=vt` under `terminal.v1` preserves ANSI VT color
+  sequences bounded to 64 KiB).
 - **Focus on worker (`FocusPane`):**
   `POST /api/v1/bindings/{binding}/focus` (owner-gated) focuses the pane on
   the worker Mac.
@@ -759,6 +763,50 @@ powering full remote interaction across both apps:
 - **Live remote git diff (`GitDiff`):** `GET /api/dockets/{id}/diff` fetches
   live committed and uncommitted changes directly from the remote worker's
   worktree (bounded to 512 KiB per reply).
+
+**Interactive remote Ghostty terminal (`terminal.v1`):** Remote Fleet v2
+bindings (managed runs and adopted hand-opened panes) on workers that
+negotiate `terminal.v1` get the same direct Ghostty terminal experience in
+the web and phone app as local panes — direct keyboard typing, `Esc`,
+`Ctrl+C`, `Shift+Tab`, arrows, bracketed paste, and the mobile 7-key
+accessory bar — while keeping the compose/steer bar toggleable (and
+automatic for unreachable or older pre-`terminal.v1` workers):
+
+- **Phase 1 (RPC input, keys, and ANSI VT snapshots over `/worker/v1/exchange`):**
+  `POST /api/dockets/{id}/terminal/input` dispatches `RpcRequest::TerminalWrite`
+  (capped at 4,096 bytes), writing via `::rex::Terminal::write` in API mode
+  or falling back through `translate_vt_input` (`rex send-key` / `paste`) in
+  CLI mode. `POST /api/dockets/{id}/keys` dispatches `RpcRequest::SendKeys`
+  (same strict allowlist, max 8 keys). `CaptureScreen { format: Some("vt") }`
+  preserves ANSI colors without stripping escapes.
+- **Phase 2 (worker-initiated live WebSocket stream):** The control plane
+  never connects outbound to a worker. When a browser opens
+  `GET /api/dockets/{id}/terminal/stream`, the control plane reserves a
+  single-use, expiring `stream_id` and dispatches
+  `RpcRequest::OpenTerminalStream`. On an API-mode worker, the worker
+  acquires a refcounted `session.attach` + `rex.data.terminal.v1` stream
+  (opening an ephemeral client when concurrent viewers share one block),
+  dials `GET /worker/v1/terminal/{stream_id}` signed with the shared
+  `wh-worker-req/v1` (or sandbox `whsbx1.`) request authenticator, and
+  streams binary VT chunks (<= 48 KiB per frame), resize, theme, and exit
+  frames into the browser's SSE stream (`mode: "live"`). While a live stream
+  is open for a binding, `POST /terminal/input` forwards keystrokes directly
+  down that WebSocket for sub-10ms round trips, falling back to
+  `RpcRequest::TerminalWrite` when no live stream is attached.
+- **Graceful fallbacks & limits:** CLI-mode workers refuse
+  `OpenTerminalStream` immediately with a typed fallback so the browser
+  switches to `mode: "poll"` full-color VT snapshots with zero hang;
+  buffering proxies (`wh share`) fall back to HTTP `?format=vt` snapshot
+  polling; older workers without `terminal.v1` degrade to read-only + compose
+  bar (and answer `422` naming `terminal.v1` on direct input/keys). The
+  WebSocket route is exempt from the 40 s `slow_client` request deadline and
+  enforces 15 s keepalive pings, 45 s idle timeout, 64 KiB max frame size,
+  at most 8 concurrent streams per worker, clean teardown on slow-consumer
+  backpressure, and immediate `session.detach` cleanup on viewer close,
+  binding end, or worker revocation.
+- **Authoritative remote PTY dimensions:** Browser and phone Ghostty viewports
+  fit locally and never resize the remote Rex PTY, so viewing a pane from a
+  phone never crushes a desktop TUI.
 
 **Claude Code's trust dialog** ("Do you trust the contents of this
 project?" on a new folder) is answered the same way. Its keys come from

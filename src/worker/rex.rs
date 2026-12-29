@@ -693,6 +693,21 @@ impl RexAdapter {
         }
     }
 
+    /// The last `lines` lines of the pane's screen and scrollback, preserving
+    /// ANSI VT sequences (`format: "vt"`).
+    pub async fn capture_vt(&self, session: &str, block: &str, lines: usize) -> Result<String> {
+        match self.via().await? {
+            Some(c) => {
+                let term = ::rex::Terminal::new(c, ::rex::BlockRef::new(session, block));
+                let params = ::rex::api::terminal::Format { format: Some("vt".into()), trim: Some(true), ..Default::default() };
+                let vt = within(self.0.api.0.waits.capture, term.format(params)).await.map_err(anyhow::Error::new).context("rex-rs com.superlogical.terminal.format (vt)")?;
+                let all: Vec<&str> = vt.trim_end_matches('\n').lines().collect();
+                Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+            }
+            None => self.0.cli.capture_vt(session, block, lines).await,
+        }
+    }
+
     /// The program status and the screen, classified.
     pub async fn readiness(&self, session: &str, block: &str, app: AgentApp) -> (InputReadiness, Vec<String>) {
         let records = self.records(session, block).await.unwrap_or_default();

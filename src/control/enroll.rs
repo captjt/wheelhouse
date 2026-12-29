@@ -1198,6 +1198,7 @@ pub fn command(shared: &Shared, name: &str, cmd: &WorkerCommand) -> std::result:
                 // The host follower looks again: a revoked worker's Rex is a
                 // basic host once its attempts have ended.
                 if cmd.action == WorkerAction::Revoke {
+                    core.terminal_streams.close_for_worker(worker);
                     core.rex_hosts_changed.notify_one();
                     let cleared = core.live.clear_worker(worker);
                     if !cleared.is_empty() {

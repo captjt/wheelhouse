@@ -37,6 +37,8 @@ export type RemoteAgent = {
   blockedBy?: { delivery: string; state: string } | null;
   /** Whether the worker advertised `"interactive.v1"` (screen, picker, pick, focus, steer). */
   interactive?: boolean;
+  /** Whether the remote binding supports interactive Ghostty (`"terminal.v1"` negotiated and reachable). */
+  terminalInteractive?: boolean;
 };
 
 /** Whether a remote agent's app supports mid-turn steering. */
@@ -62,6 +64,7 @@ export function remoteAgentFromState(rl: RemoteLive): RemoteAgent {
     why: unreachable ? notHeardWords(rl.worker, rl.since ?? rl.state_since) : null,
     liveState: rl.state ?? null,
     stateSince: rl.state_since ?? rl.since ?? null,
+    terminalInteractive: !unreachable && !!rl.terminal_interactive,
     prompt: rl.prompt
       ? {
           record: rl.prompt.record ?? "",
@@ -113,6 +116,7 @@ export function mergeRemoteState(base: RemoteAgent[], stateRemotes?: readonly Re
       blockedBy: rl.blocked_by?.delivery ? { delivery: rl.blocked_by.delivery, state: rl.blocked_by.state } : rl.blocked_by === null ? null : r.blockedBy,
       ready: !unreachable && r.ready,
       why: unreachable ? notHeardWords(r.worker, (r.observation && "since" in r.observation ? r.observation.since : null) ?? rl.since ?? rl.state_since) : r.why,
+      terminalInteractive: !unreachable && (rl.terminal_interactive ?? r.terminalInteractive ?? false),
     };
     if (unreachable && !next.observation) {
       next.observation = { quality: "unreachable", since: rl.since ?? rl.state_since ?? undefined };
@@ -145,7 +149,10 @@ export const isUnreachable = (r: Pick<RemoteAgent, "observation">): boolean => r
  * isn't this hub's own (`kind` other than `embedded`). With the workers not
  * read yet, none: a local agent is never taken for a remote one.
  */
-export function remoteAgents(runs: RunState[] | undefined, workers: Pick<WorkerView, "worker" | "kind" | "label" | "capabilities">[] | null | undefined): RemoteAgent[] {
+export function remoteAgents(
+  runs: RunState[] | undefined,
+  workers: (Pick<WorkerView, "worker" | "kind" | "label" | "capabilities"> & { link?: WorkerView["link"] })[] | null | undefined,
+): RemoteAgent[] {
   if (!runs || !workers) return [];
   const out: RemoteAgent[] = [];
   for (const r of runs) {
@@ -168,7 +175,11 @@ export function remoteAgents(runs: RunState[] | undefined, workers: Pick<WorkerV
           : `${r.alias} on ${worker} is still opening its pane: it takes no messages yet`;
     const item: RemoteAgent = { run: r.run, alias: r.alias, binding: b.binding, generation: b.generation ?? 1, worker, ready, why };
     if (b.block) item.block = b.block;
-    if (w.capabilities?.features) item.interactive = w.capabilities.features.includes("interactive.v1");
+    const features = w.link?.features ?? w.capabilities?.features;
+    if (features) {
+      item.interactive = features.includes("interactive.v1");
+      item.terminalInteractive = !unreachable && features.includes("terminal.v1");
+    }
     if (obs && obs.quality !== "current") item.observation = obs;
     if (r.live) {
       item.liveState = r.live.state ?? null;
@@ -478,8 +489,9 @@ export function remotePromptFromAsk(a: Ask, d?: Pick<Docket, "remote_agents">): 
   };
 }
 
-/** Interactive `"interactive.v1"` binding routes (`src/control/bindings.rs`). */
-export const bindingScreenPath = (binding: string, lines = 400) => `/api/v1/bindings/${encodeURIComponent(binding)}/screen?lines=${encodeURIComponent(String(lines))}`;
+/** Interactive `"interactive.v1"` / `"terminal.v1"` binding routes (`src/control/bindings.rs`). */
+export const bindingScreenPath = (binding: string, lines = 400, format?: "text" | "vt") =>
+  `/api/v1/bindings/${encodeURIComponent(binding)}/screen?lines=${encodeURIComponent(String(lines))}${format ? `&format=${encodeURIComponent(format)}` : ""}`;
 export const bindingPickerPath = (binding: string) => `/api/v1/bindings/${encodeURIComponent(binding)}/picker`;
 export const bindingPickPath = (binding: string) => `/api/v1/bindings/${encodeURIComponent(binding)}/pick`;
 export const bindingFocusPath = (binding: string) => `/api/v1/bindings/${encodeURIComponent(binding)}/focus`;

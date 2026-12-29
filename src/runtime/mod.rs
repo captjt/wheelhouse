@@ -587,6 +587,15 @@ impl Runtime {
         }
     }
 
+    /// The last `lines` lines of the pane, preserving ANSI VT control sequences.
+    pub async fn capture_vt(&self, session: &str, block: &str, lines: usize) -> Result<String> {
+        match self {
+            Runtime::RexApi(a) if !Self::is_remote_host(session, block) => a.capture_vt(session, block, lines).await,
+            Runtime::RexApi(_) => rex::Rex::default().capture_vt(session, block, lines).await,
+            Runtime::Rex(r) => r.capture_vt(session, block, lines).await,
+        }
+    }
+
     /// The pane's status records, read from the runtime now rather than
     /// from the mirror (the approval guard).
     pub async fn records(&self, session: &str, block: &str) -> Result<Vec<Record>> {
@@ -750,6 +759,23 @@ pub fn screen_text(raw: &str) -> String {
         start += 1;
     }
     clean[start..].to_string()
+}
+
+/// A pane's screen preserving ANSI VT escapes, bounded to its last [`MAX_SCREEN`]
+/// bytes. When truncating, advances past the next newline so neither UTF-8
+/// characters nor escape sequences are split mid-sequence.
+pub fn screen_vt(raw: &str) -> String {
+    if raw.len() <= MAX_SCREEN {
+        return raw.to_string();
+    }
+    let mut start = raw.len() - MAX_SCREEN;
+    while !raw.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(nl) = raw[start..].find('\n') {
+        start += nl + 1;
+    }
+    raw[start..].to_string()
 }
 
 /// Whether a pane's records, read now, are an agent between turns: its root

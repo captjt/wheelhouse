@@ -1474,3 +1474,111 @@ async fn m4_q_r2_owner_reply_guard_blocks_percent_encoded_message_id() {
     assert_eq!(core.store.message(n).unwrap().unwrap().status, "open", "owner ask must stay open");
     assert!(core.store.messages_where("reply_to = ?1", [n]).unwrap().is_empty(), "no reply may be written to owner ask");
 }
+
+async fn get_sock_head(sock: &std::path::Path, path: &str) -> (u16, String) {
+    let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nhost: 127.0.0.1:7500\r\nconnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await.expect("socket GET response").unwrap();
+    let out = String::from_utf8_lossy(&buf[..n]).into_owned();
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out)
+}
+
+async fn get_http_head(addr: SocketAddr, path: &str) -> (u16, String) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nhost: 127.0.0.1:{}\r\nconnection: close\r\n\r\n", addr.port());
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf)).await.expect("http GET response").unwrap();
+    let out = String::from_utf8_lossy(&buf[..n]).into_owned();
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out)
+}
+
+#[test]
+fn s167_terminal_routes_are_guarded_and_classified() {
+    let bid = "8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8b";
+    for (m, p, want_guard, want_classify) in [
+        (Method::POST, "/api/dockets/D-12/keys", Some(Guarded::Terminal), true),
+        (Method::POST, "/api/dockets/D-12/keys/", Some(Guarded::Terminal), true),
+        (Method::POST, "/api/dockets/D-12/terminal/input", Some(Guarded::Terminal), true),
+        (Method::POST, "/api/dockets/D-12/terminal/input/", Some(Guarded::Terminal), true),
+        (Method::GET, "/api/dockets/D-12/terminal/stream", Some(Guarded::Terminal), true),
+        (Method::GET, "/api/dockets/D-12/terminal/stream/", Some(Guarded::Terminal), true),
+        (Method::POST, &format!("/api/v1/bindings/{bid}/keys"), Some(Guarded::Terminal), true),
+        (Method::POST, &format!("/api/v1/bindings/{bid}/terminal/input"), Some(Guarded::Terminal), true),
+        (Method::GET, &format!("/api/v1/bindings/{bid}/terminal/stream"), Some(Guarded::Terminal), true),
+        (Method::GET, "/api/dockets/D-12/keys", None, false),
+        (Method::GET, "/api/dockets/D-12/terminal/input", None, false),
+        (Method::POST, "/api/dockets/D-12/terminal/stream", None, false),
+    ] {
+        assert_eq!(guarded(&m, p), want_guard, "guarded({m}, {p})");
+        assert_eq!(needs_caller_classification(&m, p), want_classify, "needs_caller_classification({m}, {p})");
+    }
+}
+
+/// Phase 0 (S-167): an agent pane caller is refused with 403 on live
+/// `/keys`, `/terminal/input`, and `GET /terminal/stream` requests on both
+/// the Unix socket and loopback HTTP, while a non-agent owner caller passes
+/// the middleware and reaches the route handler.
+#[tokio::test(flavor = "multi_thread")]
+async fn s167_agent_refused_on_terminal_keys_input_and_stream() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let agent_hub = Hub::new(std::process::id()).await;
+    let d = {
+        let mut core = agent_hub.shared.lock();
+        core.open(&crate::hub::Who::Owner, "term-guard", json!({ "protocol": "agent" })).unwrap()
+    };
+
+    // 1. Agent caller over Unix socket -> 403 on /keys, /terminal/input, /terminal/stream.
+    let (st, resp) = post(&agent_hub.sock, &format!("/api/dockets/{d}/keys"), &json!({ "keys": ["escape"] }).to_string()).await;
+    assert_eq!(st, 403, "socket agent /keys must 403: {resp}");
+    assert!(resp.contains(AGENT_TERMINAL.trim_end_matches('.')), "{resp}");
+
+    let (st, resp) = post(&agent_hub.sock, &format!("/api/dockets/{d}/terminal/input"), &json!({ "data": "ls\r" }).to_string()).await;
+    assert_eq!(st, 403, "socket agent /terminal/input must 403: {resp}");
+    assert!(resp.contains(AGENT_TERMINAL.trim_end_matches('.')), "{resp}");
+
+    let (st, resp) = get_sock_head(&agent_hub.sock, &format!("/api/dockets/{d}/terminal/stream")).await;
+    assert_eq!(st, 403, "socket agent /terminal/stream must 403: {resp}");
+    assert!(resp.contains(AGENT_TERMINAL.trim_end_matches('.')), "{resp}");
+
+    // 2. Agent caller over loopback HTTP -> 403 on all three terminal routes.
+    let (st, resp) = post_http(agent_hub.http_addr, &format!("/api/dockets/{d}/keys"), &json!({ "keys": ["escape"] }).to_string()).await;
+    assert_eq!(st, 403, "loopback agent /keys must 403: {resp}");
+    assert!(resp.contains(AGENT_TERMINAL.trim_end_matches('.')), "{resp}");
+
+    let (st, resp) = post_http(agent_hub.http_addr, &format!("/api/dockets/{d}/terminal/input"), &json!({ "data": "ls\r" }).to_string()).await;
+    assert_eq!(st, 403, "loopback agent /terminal/input must 403: {resp}");
+    assert!(resp.contains(AGENT_TERMINAL.trim_end_matches('.')), "{resp}");
+
+    let (st, resp) = get_http_head(agent_hub.http_addr, &format!("/api/dockets/{d}/terminal/stream")).await;
+    assert_eq!(st, 403, "loopback agent /terminal/stream must 403: {resp}");
+    assert!(resp.contains(AGENT_TERMINAL.trim_end_matches('.')), "{resp}");
+
+    // 3. Unix socket with OnSocket and missing Peer fails closed (403) on GET /terminal/stream too.
+    let app = crate::server::router(agent_hub.shared.clone()).layer(axum::Extension(OnSocket));
+    let req = axum::http::Request::builder().method("GET").uri(format!("/api/dockets/{d}/terminal/stream")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "OnSocket without Peer must fail closed on /terminal/stream");
+
+    // 4. Non-agent owner caller passes peer middleware (reaches handler -> 409 because no pane is bound to `d`, never 403).
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let owner_hub = Hub::new(other.id()).await;
+    let pd = {
+        let mut core = owner_hub.shared.lock();
+        core.open(&crate::hub::Who::Owner, "term-owner", json!({ "protocol": "agent" })).unwrap()
+    };
+    let (st_k, resp_k) = post(&owner_hub.sock, &format!("/api/dockets/{pd}/keys"), &json!({ "keys": ["escape"] }).to_string()).await;
+    let (st_i, resp_i) = post(&owner_hub.sock, &format!("/api/dockets/{pd}/terminal/input"), &json!({ "data": "ls\r" }).to_string()).await;
+    let (st_s, resp_s) = get_sock_head(&owner_hub.sock, &format!("/api/dockets/{pd}/terminal/stream")).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(st_k, 409, "owner /keys passes guard (409 no pane): {resp_k}");
+    assert_eq!(st_i, 409, "owner /terminal/input passes guard (409 no pane): {resp_i}");
+    assert_eq!(st_s, 409, "owner /terminal/stream passes guard (409 no pane): {resp_s}");
+}

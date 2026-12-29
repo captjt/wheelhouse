@@ -1091,16 +1091,86 @@ fn rpc_target(core: &Core, b: BindingId) -> std::result::Result<(Target, Value),
     Ok((t, live))
 }
 
-/// Capture the pane screen of binding `b` via `"interactive.v1"` RPC.
+/// Whether `worker` has negotiated `feature` on its current link.
+pub fn worker_supports_feature(core: &Core, worker: WorkerId, feature: &str) -> bool {
+    cs::principal_features(core.store.conn(), &cs::worker_principal(worker)).ok().is_some_and(|f| f.contains(feature))
+}
+
+/// Capture the pane screen of binding `b` via `"interactive.v1"` (or `"terminal.v1"` for `format = Some("vt")`) RPC.
 pub async fn screen(shared: &Shared, b: BindingId, lines: usize) -> std::result::Result<Value, ApiError> {
+    screen_with_format(shared, b, lines, None).await
+}
+
+/// Capture the pane screen of binding `b` in `"text"` (default) or `"vt"` (ANSI color) format.
+pub async fn screen_with_format(shared: &Shared, b: BindingId, lines: usize, format: Option<&str>) -> std::result::Result<Value, ApiError> {
+    let wire_format = match format {
+        None | Some("text") => None,
+        Some("vt") => Some("vt".to_string()),
+        Some(other) => return Err(refuse(ErrorCode::Malformed, format!("Unknown screen capture format {other:?}."))),
+    };
     let (t, live) = rpc_target(&shared.lock(), b)?;
-    let mut payload =
-        super::rpc::call(shared, t.binding.worker_id, crate::execution::wire::RpcRequest::CaptureScreen { binding: b, lines: lines.clamp(1, 600) }, super::rpc::DEFAULT_TIMEOUT)
-            .await?;
+    let mut payload = super::rpc::call(
+        shared,
+        t.binding.worker_id,
+        crate::execution::wire::RpcRequest::CaptureScreen { binding: b, lines: lines.clamp(1, 600), format: wire_format },
+        super::rpc::DEFAULT_TIMEOUT,
+    )
+    .await?;
     if let Some(o) = payload.as_object_mut() {
         o.insert("binding".into(), json!(b));
         o.insert("live".into(), live);
         o.insert("remote".into(), json!(true));
+    }
+    Ok(payload)
+}
+
+/// Write raw terminal input bytes into remote binding `b` (`terminal.v1`).
+/// Uses the fast-path live terminal WebSocket when one is attached for `b`,
+/// falling back cleanly to `RpcRequest::TerminalWrite` over `/worker/v1/exchange`.
+pub async fn terminal_write(shared: &Shared, b: BindingId, data: &str) -> std::result::Result<Value, ApiError> {
+    if data.is_empty() {
+        return Err(refuse(ErrorCode::Malformed, "empty terminal input"));
+    }
+    if data.len() > crate::server::MAX_TERMINAL_INPUT {
+        return Err(refuse(ErrorCode::Malformed, "terminal input chunk is too large"));
+    }
+    let (t, streams) = {
+        let core = shared.lock();
+        let (t, _) = rpc_target(&core, b)?;
+        (t, core.terminal_streams.clone())
+    };
+    match streams.try_fast_input(t.binding.worker_id, b, data).await {
+        super::terminal::FastInputOutcome::Sent => {
+            return Ok(json!({ "ok": true, "binding": b, "via": "ws" }));
+        }
+        super::terminal::FastInputOutcome::WorkerError(msg) => {
+            return Err(refuse(ErrorCode::InvalidState, msg));
+        }
+        super::terminal::FastInputOutcome::NoStream => {}
+    }
+    let mut payload =
+        super::rpc::call(shared, t.binding.worker_id, crate::execution::wire::RpcRequest::TerminalWrite { binding: b, data: data.to_string() }, super::rpc::DEFAULT_TIMEOUT)
+            .await?;
+    streams.poke_poll(b);
+    if let Some(o) = payload.as_object_mut() {
+        o.insert("binding".into(), json!(b));
+    }
+    Ok(payload)
+}
+
+/// Press validated interactive terminal keys into remote binding `b` (`terminal.v1`).
+pub async fn send_keys(shared: &Shared, b: BindingId, keys: Vec<String>) -> std::result::Result<Value, ApiError> {
+    let valid = crate::server::validate_terminal_keys(&keys).map_err(|e| refuse(ErrorCode::Malformed, e))?;
+    let (t, streams) = {
+        let core = shared.lock();
+        let (t, _) = rpc_target(&core, b)?;
+        (t, core.terminal_streams.clone())
+    };
+    let mut payload = super::rpc::call(shared, t.binding.worker_id, crate::execution::wire::RpcRequest::SendKeys { binding: b, keys: valid }, super::rpc::DEFAULT_TIMEOUT).await?;
+    streams.poke_poll(b);
+    shared.lock().live_changed();
+    if let Some(o) = payload.as_object_mut() {
+        o.insert("binding".into(), json!(b));
     }
     Ok(payload)
 }
@@ -1200,6 +1270,8 @@ pub fn routes() -> Router<Shared> {
 struct ScreenQuery {
     #[serde(default)]
     lines: Option<usize>,
+    #[serde(default)]
+    format: Option<String>,
 }
 
 async fn screen_get(State(shared): State<Shared>, Path(binding): Path<String>, Query(q): Query<ScreenQuery>) -> Response {
@@ -1207,7 +1279,7 @@ async fn screen_get(State(shared): State<Shared>, Path(binding): Path<String>, Q
         Ok((b, _)) => b,
         Err(e) => return error(e),
     };
-    match screen(&shared, b, q.lines.unwrap_or(400)).await {
+    match screen_with_format(&shared, b, q.lines.unwrap_or(400), q.format.as_deref()).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(e) => error(e),
     }

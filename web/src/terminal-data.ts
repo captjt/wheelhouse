@@ -277,3 +277,40 @@ export function matchSlashCommands(input: string): readonly SlashCmd[] {
   const q = trimmed.toLowerCase();
   return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
 }
+
+// ---- Terminal Interactivity & Bar Visibility -------------------------------
+
+/** Whether direct Ghostty PTY typing + keys are enabled for this terminal pane.
+ * True for live local panes and reachable remote bindings whose worker negotiated `terminal.v1`. */
+export function isTerminalInteractive(opts: {
+  isRemote: boolean;
+  remoteTerminalInteractive?: boolean;
+  staleWhy: string | null;
+  gone: boolean;
+  state: string | null;
+}): boolean {
+  if (opts.staleWhy || opts.gone || !opts.state) return false;
+  if (opts.isRemote) return !!opts.remoteTerminalInteractive;
+  return true;
+}
+
+/** Show the compose bar automatically for unreachable or older (non-`terminal.v1`) remote
+ * workers, or whenever toggled open by the user. */
+export function shouldShowComposeBar(opts: {
+  isRemote: boolean;
+  terminalInteractive: boolean;
+  composeOpen: boolean;
+}): boolean {
+  if (opts.isRemote && !opts.terminalInteractive) return true;
+  return opts.composeOpen;
+}
+
+/** Show the mobile 7-key accessory bar on phone viewports for local panes and
+ * interactive (`terminal.v1`) remote panes. */
+export function shouldShowMobileAccessoryBar(opts: {
+  phone: boolean;
+  isRemote: boolean;
+  terminalInteractive: boolean;
+}): boolean {
+  return opts.phone && (!opts.isRemote || opts.terminalInteractive);
+}

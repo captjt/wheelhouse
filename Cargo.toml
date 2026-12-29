@@ -28,12 +28,13 @@ tower = { version = "0.5", features = ["util"] }
 [dependencies]
 anyhow = "1.0.104"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"] }
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 fastembed = { version = "7.8.0", default-features = false, features = ["ort-download-binaries-rustls-tls", "fancy-regex"] }
 flate2 = "1.1"
+futures-util = "0.3"
 include_dir = "0.7.4"
 libc = "0.2"
 # The Rex API client: exact, as it speaks exactly one
@@ -43,12 +44,15 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 rpassword = "7"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.10.9"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tower = { version = "0.5", features = ["util"], optional = true }
 tower-http = { version = "0.6.11", features = ["compression-gzip"] }
 web-push-native = "0.5.0"
+webpki-roots = "1.0"

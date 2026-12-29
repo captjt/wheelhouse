@@ -1364,6 +1364,8 @@ fn pane_of(core: &crate::hub::Core, id: &str, want: Option<&str>) -> std::result
 struct ScreenQuery {
     block: Option<String>,
     lines: Option<usize>,
+    #[serde(default)]
+    format: Option<String>,
 }
 
 const DEFAULT_SCREEN_LINES: usize = 400;
@@ -1374,18 +1376,23 @@ fn clamp_screen_lines(lines: Option<usize>) -> usize {
     lines.unwrap_or(DEFAULT_SCREEN_LINES).clamp(MIN_SCREEN_LINES, MAX_SCREEN_LINES)
 }
 
-/// The pane's screen and recent scrollback, as text, for a phone or any
-/// screen that isn't next to the pane's runtime.
+/// The pane's screen and recent scrollback, as text (or ANSI VT when `format=vt`),
+/// for a phone or any screen that isn't next to the pane's runtime.
 async fn screen(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<ScreenQuery>) -> ApiResult {
     let lines = clamp_screen_lines(q.lines);
-    screen_of_lines(&shared, &id, q.block.as_deref(), lines).await
+    let format = match q.format.as_deref() {
+        None | Some("text") => None,
+        Some("vt") => Some("vt"),
+        Some(other) => return Err(fail(StatusCode::BAD_REQUEST, format!("unknown screen format {other:?}"))),
+    };
+    screen_of_lines(&shared, &id, q.block.as_deref(), lines, format).await
 }
 
 /// A docket's pane's screen now: falls back to the active Fleet v2 remote binding via RPC.
-async fn screen_of_lines(shared: &Shared, id: &str, want: Option<&str>, lines: usize) -> ApiResult {
+async fn screen_of_lines(shared: &Shared, id: &str, want: Option<&str>, lines: usize, format: Option<&str>) -> ApiResult {
     let remote = crate::control::bindings::remote_on(&shared.lock(), id, want).map_err(|e| fail(StatusCode::CONFLICT, e))?;
     if let Some(b) = remote {
-        return crate::control::bindings::screen(shared, b.binding_id, lines).await.map(Json).map_err(api_err);
+        return crate::control::bindings::screen_with_format(shared, b.binding_id, lines, format).await.map(Json).map_err(api_err);
     }
     let (session, block, live) = {
         let core = shared.lock();
@@ -1396,8 +1403,13 @@ async fn screen_of_lines(shared: &Shared, id: &str, want: Option<&str>, lines: u
         let live = agents::live(&core, &b);
         (s, b, live)
     };
-    let text = crate::runtime::for_id(&block).capture(&session, &block, lines).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
-    Ok(Json(json!({ "text": text, "live": live, "at": crate::time::now_ms(), "lines": lines })))
+    let text = if format == Some("vt") {
+        let raw = crate::runtime::for_id(&block).capture_vt(&session, &block, lines).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+        crate::runtime::screen_vt(&raw)
+    } else {
+        crate::runtime::for_id(&block).capture(&session, &block, lines).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?
+    };
+    Ok(Json(json!({ "text": text, "format": format.unwrap_or("text"), "live": live, "at": crate::time::now_ms(), "lines": lines })))
 }
 
 #[derive(Deserialize)]
@@ -1441,17 +1453,19 @@ pub(crate) fn validate_terminal_keys(keys: &[String]) -> std::result::Result<Vec
 }
 
 /// Press interactive terminal keys (Esc, Ctrl+C, arrows, Tab, prompt digits) in
-/// a docket's local pane, serialized with typing so keystrokes never race a paste.
+/// a docket's local or remote (`terminal.v1`) pane, serialized with typing so
+/// keystrokes never race a paste.
 async fn send_keys(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<KeysReq>) -> ApiResult {
     if agent.is_some() {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "An agent can't send keys as you; use wh msg to message another agent", "code": "forbidden" }))));
     }
     let valid = validate_terminal_keys(&req.keys).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        return crate::control::bindings::send_keys(&shared, b.binding_id, valid).await.map(Json).map_err(api_err);
+    }
     let (session, block) = {
         let core = shared.lock();
-        if crate::control::bindings::remote_on(&core, &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?.is_some() {
-            return Err(fail(StatusCode::CONFLICT, "Direct terminal keys are only available on this Mac's panes right now. Use Approve, Deny, or Send instead."));
-        }
         let (s, b) = pane_of(&core, &id, req.block.as_deref())?;
         if !core.mirror.connected_for(&b) {
             return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now, so it won't send keys to the pane", crate::runtime::of(&b).title())));
@@ -1473,17 +1487,17 @@ struct TerminalInputReq {
     block: Option<String>,
 }
 
-const MAX_TERMINAL_INPUT: usize = 4096;
+pub(crate) const MAX_TERMINAL_INPUT: usize = 4096;
 
 /// Translate a single VT input chunk for CLI / stand-in Rex fallback when the
 /// live `rex-rs` API socket isn't in use.
 #[derive(Debug, PartialEq, Eq)]
-enum FallbackInput<'a> {
+pub(crate) enum FallbackInput<'a> {
     Key(&'static str),
     Paste(&'a str),
 }
 
-fn translate_vt_input(data: &str) -> Option<FallbackInput<'_>> {
+pub(crate) fn translate_vt_input(data: &str) -> Option<FallbackInput<'_>> {
     match data {
         "" => None,
         "\r" | "\n" => Some(FallbackInput::Key("enter")),
@@ -1532,11 +1546,12 @@ async fn terminal_input(
     if req.data.len() > MAX_TERMINAL_INPUT {
         return Err(fail(StatusCode::BAD_REQUEST, "terminal input chunk is too large"));
     }
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    if let Some(b) = remote {
+        return crate::control::bindings::terminal_write(&shared, b.binding_id, &req.data).await.map(Json).map_err(api_err);
+    }
     let (session, block) = {
         let core = shared.lock();
-        if crate::control::bindings::remote_on(&core, &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?.is_some() {
-            return Err(fail(StatusCode::CONFLICT, "Direct terminal typing is only available on this Mac's panes right now. Use the compose bar to message remote workers."));
-        }
         let (s, b) = pane_of(&core, &id, req.block.as_deref())?;
         if !core.mirror.connected_for(&b) {
             return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now", crate::runtime::of(&b).title())));
@@ -1667,11 +1682,62 @@ async fn terminal_stream(
             }
         }
 
-        // 2. Fallback snapshot stream (CLI / stand-in Rex / Fleet v2 remote binding).
+        // 2. Live remote worker WebSocket stream (`terminal.v1` Phase 2) when available.
+        if let Some(ref b) = remote
+            && let Some(mut attached) = crate::control::terminal::open_remote_stream(&shared_bg, b.worker_id, b.binding_id).await
+        {
+            let hello = Event::default().event("hello").data(json!({ "mode": "live" }).to_string());
+            if tx.send(Ok(hello)).await.is_err() {
+                drop(attached);
+                return;
+            }
+            loop {
+                let next = tokio::select! {
+                    _ = tx.closed() => break,
+                    ev = attached.event_rx.recv() => ev,
+                };
+                match next {
+                    Some(crate::control::terminal::TerminalEvent::Output(bytes)) => {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        let ev = Event::default().event("data").data(json!({ "b64": b64 }).to_string());
+                        if tx.send(Ok(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(crate::control::terminal::TerminalEvent::Resize { cols, rows }) => {
+                        let ev = Event::default().event("resize").data(json!({ "cols": cols, "rows": rows }).to_string());
+                        if tx.send(Ok(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(crate::control::terminal::TerminalEvent::Theme { fg, bg, cursor, palette, scheme }) => {
+                        let ev = Event::default().event("theme").data(json!({ "fg": fg, "bg": bg, "cursor": cursor, "palette": palette, "scheme": scheme }).to_string());
+                        if tx.send(Ok(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(crate::control::terminal::TerminalEvent::Exit { code }) => {
+                        let ev = Event::default().event("exit").data(json!({ "code": code }).to_string());
+                        if tx.send(Ok(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(crate::control::terminal::TerminalEvent::End) | None => break,
+                }
+            }
+            drop(attached);
+            if !tx.is_closed() {
+                let _ = tx.send(Ok(Event::default().event("end").data("{}"))).await;
+            }
+            return;
+        }
+
+        // 3. Fallback snapshot stream (CLI / stand-in Rex / Fleet v2 remote binding).
         let hello = Event::default().event("hello").data(json!({ "mode": "poll" }).to_string());
         if tx.send(Ok(hello)).await.is_err() {
             return;
         }
+        let poll_notify = remote.as_ref().map(|b| shared_bg.lock().terminal_streams.poll_notify(b.binding_id));
         let mut last = String::new();
         let mut first = true;
         loop {
@@ -1679,9 +1745,10 @@ async fn terminal_stream(
                 break;
             }
             let captured = if let Some(ref b) = remote {
-                crate::control::bindings::screen(&shared_bg, b.binding_id, 400).await.ok().and_then(|v| v["text"].as_str().map(str::to_string))
+                let want_vt = crate::control::bindings::worker_supports_feature(&shared_bg.lock(), b.worker_id, crate::execution::wire::TERMINAL_FEATURE);
+                crate::control::bindings::screen_with_format(&shared_bg, b.binding_id, 400, want_vt.then_some("vt")).await.ok().and_then(|v| v["text"].as_str().map(str::to_string))
             } else if let Some((ref session, ref block)) = local_target {
-                crate::runtime::for_id(block).capture(session, block, 400).await.ok()
+                crate::runtime::for_id(block).capture_vt(session, block, 400).await.ok().map(|raw| crate::runtime::screen_vt(&raw))
             } else {
                 None
             };
@@ -1699,9 +1766,23 @@ async fn terminal_stream(
                     break;
                 }
             }
-            tokio::select! {
-                _ = tx.closed() => break,
-                _ = tokio::time::sleep(Duration::from_millis(550)) => {}
+            if let Some(ref notify) = poll_notify {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = notify.notified() => {
+                        // Brief pause for the remote program to echo keystrokes before capturing.
+                        tokio::select! {
+                            _ = tx.closed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(550)) => {}
+                }
+            } else {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(550)) => {}
+                }
             }
         }
     });

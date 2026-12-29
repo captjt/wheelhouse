@@ -46,6 +46,7 @@ pub mod signer;
 pub mod status;
 pub mod subagents;
 pub mod telemetry;
+pub mod terminal;
 #[cfg(test)]
 mod tests;
 pub mod workspace;
@@ -310,6 +311,8 @@ pub struct Inner {
     creates: tokio::sync::watch::Sender<usize>,
     /// Its remote control planes' links.
     pub remote: remote::Remotes,
+    /// Outgoing worker-initiated live terminal WebSockets (`terminal.v1`).
+    pub terminal_streams: terminal::WorkerTerminalStreams,
 }
 
 /// The worker: a cheap handle, shared by its endpoint, its link and its sweep.
@@ -412,6 +415,7 @@ impl Worker {
             path_env: OnceLock::new(),
             creates: tokio::sync::watch::Sender::new(0),
             remote: remote::Remotes::default(),
+            terminal_streams: terminal::WorkerTerminalStreams::default(),
         }));
         w.sync_rex_setting();
         Ok(w)
@@ -744,6 +748,7 @@ impl Worker {
     /// Clear in-memory remote config, adopted pane holds, and cached state for `control`
     /// when leaving it (`wh worker leave`), recomputing effective config/Rex/power/probes.
     pub(super) fn clear_control_state(&self, control: ControlId) {
+        self.terminal_streams.close_for_control(control);
         let power_ov = {
             let mut lc = self.live_config.write().unwrap_or_else(|e| e.into_inner());
             lc.remote_by_control.remove(&control);

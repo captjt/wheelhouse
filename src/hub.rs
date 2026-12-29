@@ -49,6 +49,8 @@ pub struct Core {
     pub workers: crate::control::worker_api::Links,
     /// Transient in-memory broker for `"interactive.v1"` worker RPCs.
     pub rpc: crate::control::rpc::RpcHub,
+    /// In-memory broker for `"terminal.v1"` worker-initiated live terminal WebSockets.
+    pub terminal_streams: crate::control::terminal::TerminalStreams,
     /// Remote bindings' views, fed by their workers' events
     /// (`control::live`); a remote block never enters `agents.by_block`.
     pub live: crate::control::live::Bindings,
@@ -265,6 +267,7 @@ impl Core {
             runs: Default::default(),
             workers: crate::control::worker_api::Links::with_clock(clock.clone()),
             rpc: Default::default(),
+            terminal_streams: Default::default(),
             live: Default::default(),
             clock,
             previews: Default::default(),

@@ -84,6 +84,7 @@ pub mod sim;
 #[cfg(any(test, feature = "faults"))]
 pub mod sim_provider;
 pub mod store;
+pub mod terminal;
 pub mod views;
 pub mod wire;
 pub mod worker_api;
