@@ -89,7 +89,11 @@ in `review.lua`. The hub reloads automatically whenever a file changes, and
 <Aside type="note">
 Leaving `reviewers` out means `{ "claude" }`: Claude Code alone. Codex, Antigravity
 (`agy`) and Pi work as reviewers and checkers, each needing its CLI on your
-PATH. Claude Code is the one most tested in live rounds so far.
+PATH. Any repo can override the global `reviewers` and `checker` with its own
+`review.repos.<owner/name>.reviewers` and `review.repos.<owner/name>.checker`
+in **Settings → Repos**, `settings.json`, or `review.lua` — useful when
+different repos run on different workers or call for specific reviewer/checker
+agents.
 </Aside>
 
 ## How a round goes

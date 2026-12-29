@@ -22,8 +22,11 @@ return {
 Run `just test` for the unit tests and `just lint` before a finding about style.
 Migrations live in db/migrations/ and must be reversible.
 ]],
-      -- This repo's own effort, guides and posting win over the ones
-      -- further down.
+      -- This repo's own reviewers, checker, placement, effort, guides and
+      -- posting win over the ones further down.
+      -- reviewers = { "claude", "agy" },
+      -- checker = "claude",
+      -- placement = "pin:studio", -- auto, pool:<name>, or pin:<label>
       -- effort = { review = "high" },
       -- guides = { review = "Check every new handler for an auth check." },
       -- post = "ask",

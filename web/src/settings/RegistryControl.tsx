@@ -1232,7 +1232,9 @@ function ListControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
   const [problem, setProblem] = useState<string | null>(null);
 
   if (itemKind === "agent") {
-    const isReviewers = entry.key === "review.reviewers";
+    const isRepoReviewers = entry.key.startsWith("review.repos.") && entry.key.endsWith(".reviewers");
+    const isReviewers = entry.key === "review.reviewers" || isRepoReviewers;
+    const isInherited = isRepoReviewers && (entry.value === null || entry.value === undefined);
     const agentKey = (x: unknown): string =>
       typeof x === "string" ? x : x && typeof x === "object" && typeof (x as { agent?: unknown }).agent === "string" ? String((x as { agent: string }).agent) : "";
     const activeKeys = current.map(agentKey).filter(Boolean);
@@ -1241,6 +1243,11 @@ function ListControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
       let next: unknown[];
       if (has) {
         next = current.filter((x) => agentKey(x) !== k);
+        if (isRepoReviewers && next.length === 0) {
+          setProblem(null);
+          c.change(where, patchAt(path, null), `Reset ${entry.label} to global`);
+          return;
+        }
         if (isReviewers && next.length === 0) {
           setProblem("Keep at least one reviewer.");
           return;
@@ -1257,21 +1264,39 @@ function ListControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
     };
     return (
       <div className="set-field-col">
-        <span className="set-chips" role="group" aria-label={entry.label} title={lock ?? undefined}>
-          {AGENTS.map((a) => (
-            <button
-              type="button"
-              key={a.key}
-              className={`set-chip${activeKeys.includes(a.key) ? " on" : ""}`}
-              aria-pressed={activeKeys.includes(a.key)}
-              disabled={c.busy === where || !!lock}
-              title={lock ?? undefined}
-              onClick={() => toggle(a.key)}
-            >
-              {a.label}
-            </button>
-          ))}
-        </span>
+        <div className="set-inline-wrap">
+          <span className="set-chips" role="group" aria-label={entry.label} title={lock ?? undefined}>
+            {AGENTS.map((a) => (
+              <button
+                type="button"
+                key={a.key}
+                className={`set-chip${activeKeys.includes(a.key) ? " on" : ""}`}
+                aria-pressed={activeKeys.includes(a.key)}
+                disabled={c.busy === where || !!lock}
+                title={lock ?? undefined}
+                onClick={() => toggle(a.key)}
+              >
+                {a.label}
+              </button>
+            ))}
+          </span>
+          {isRepoReviewers &&
+            (isInherited ? (
+              <span className="muted small">Using global</span>
+            ) : (
+              <button
+                type="button"
+                className="set-link"
+                disabled={c.busy === where || !!lock}
+                onClick={() => {
+                  setProblem(null);
+                  c.change(where, patchAt(path, null), `Reset ${entry.label} to global`);
+                }}
+              >
+                Use global
+              </button>
+            ))}
+        </div>
         {problem && <div className="set-err">{problem}</div>}
         <InlineErr c={c} where={where} />
       </div>
@@ -1347,8 +1372,10 @@ function AgentControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
   const lock = c.lockFor(entry.key);
   const path = pathFromKey(entry.key);
   const v = entry.value;
+  const isOptionalOverride = entry.default === null && (entry.key.startsWith("review.repos.") || entry.key.startsWith("build.repos."));
+  const isInherited = isOptionalOverride && (v === null || v === undefined);
   const curObj = v && typeof v === "object" && !Array.isArray(v) ? (v as { agent?: string; extra_args?: string[]; effort?: unknown }) : null;
-  const curAgent = typeof v === "string" ? v : (curObj?.agent ?? "claude");
+  const curAgent = typeof v === "string" ? v : (curObj?.agent ?? (isOptionalOverride ? null : "claude"));
   const curExtra = Array.isArray(curObj?.extra_args) ? curObj!.extra_args.join(" ") : "";
 
   const [openExtra, setOpenExtra] = useState(false);
@@ -1360,6 +1387,7 @@ function AgentControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
   };
 
   const saveExtra = () => {
+    if (!curAgent) return;
     const parts = extraDraft
       .trim()
       .split(/\s+/)
@@ -1386,19 +1414,38 @@ function AgentControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
             </button>
           ))}
         </span>
-        <button
-          type="button"
-          className="set-link"
-          disabled={!!lock}
-          onClick={() => {
-            setExtraDraft(curExtra);
-            setOpenExtra((o) => !o);
-          }}
-        >
-          {openExtra ? "Hide args" : curExtra ? `Args: ${curExtra}` : "Extra args"}
-        </button>
+        {isInherited ? (
+          <span className="muted small">Using global</span>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="set-link"
+              disabled={!!lock}
+              onClick={() => {
+                setExtraDraft(curExtra);
+                setOpenExtra((o) => !o);
+              }}
+            >
+              {openExtra ? "Hide args" : curExtra ? `Args: ${curExtra}` : "Extra args"}
+            </button>
+            {isOptionalOverride && (
+              <button
+                type="button"
+                className="set-link"
+                disabled={c.busy === where || !!lock}
+                onClick={() => {
+                  setOpenExtra(false);
+                  c.change(where, patchAt(path, null), `Reset ${entry.label} to global`);
+                }}
+              >
+                Use global
+              </button>
+            )}
+          </>
+        )}
       </div>
-      {openExtra && (
+      {openExtra && !isInherited && (
         <div className="set-inline-wrap">
           <input
             className="set-input mono-s set-input-wide"

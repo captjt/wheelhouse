@@ -416,13 +416,13 @@ pub fn dispatched_reviewer(cfg: &Config, agent: &str, extra_args: &[String], eff
 /// own isolated workspace reading admitted drafts from `.tmp/inputs/draft/`,
 /// with no cross-worktree access and no `wh review post` permission (the
 /// publisher posts through effects).
-pub fn dispatched_checker(cfg: &Config, effort: Option<&str>, title: &str) -> Vec<String> {
-    let agent = cfg.checker.as_str();
+pub fn dispatched_checker(cfg: &Config, repo: &str, effort: Option<&str>, title: &str) -> Vec<String> {
+    let agent = cfg.checker_for(repo);
     let mut extra = Vec::new();
     if agent == "codex" {
         extra.extend(["-c".to_string(), "sandbox_workspace_write.network_access=true".to_string()]);
     }
-    extra.extend(cfg.checker_extra_args.iter().cloned());
+    extra.extend(cfg.checker_extra_args_for(repo).iter().cloned());
     let args = with_effort(agent, &base_args(cfg, agent, &extra), effort);
     let mut argv = vec![dispatched_program(cfg, agent)];
     match agent {
@@ -556,14 +556,14 @@ pub fn reviewer(cfg: &Config, l: &ReviewerLaunch) -> Launch {
 
 /// The checker: always a fresh session, allowed to preview (and in auto
 /// mode, post) through `wh`, never to dismiss.
-pub fn checker(cfg: &Config, worktree: &Path, others: &[PathBuf], effort: Option<&str>, auto: bool, title: &str) -> Launch {
-    let agent = cfg.checker.as_str();
+pub fn checker(cfg: &Config, repo: &str, worktree: &Path, others: &[PathBuf], effort: Option<&str>, auto: bool, title: &str) -> Launch {
+    let agent = cfg.checker_for(repo);
     let mut extra = Vec::new();
     if agent == "codex" {
         // The sandbox needs the network to reach the hub's socket.
         extra.extend(["-c".to_string(), "sandbox_workspace_write.network_access=true".to_string()]);
     }
-    extra.extend(cfg.checker_extra_args.iter().cloned());
+    extra.extend(cfg.checker_extra_args_for(repo).iter().cloned());
     let args = with_effort(agent, &base_args(cfg, agent, &extra), effort);
     let mut argv = env_wrapper(worktree, &cfg.path_dirs);
     if agent == "pi" {
@@ -1650,10 +1650,10 @@ mod tests {
         assert!(a.contains("GIT_CONFIG_KEY_2=url.wheelhouse-agents-never-push:///.pushInsteadOf GIT_CONFIG_VALUE_2=https://"), "{a}");
         assert!(a.contains(" GH_CONFIG_DIR=/w/pr-7/.tmp/gh-empty GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=false"), "{a}");
         assert!(a.contains(&format!("/bin/claude --session-id {} --permission-mode auto --model claude-opus-5-5 --effort xhigh --add-dir /r/.git/worktrees --settings {{\"permissions\":{{\"additionalDirectories\":[\"/c/npm\"]}}}} --strict-mcp-config -n", l.session.as_deref().unwrap())), "{a}");
-        let c = checker(&cfg, &wt, &[], Some("high"), false, "t");
+        let c = checker(&cfg, "o/api", &wt, &[], Some("high"), false, "t");
         let a = c.argv.join(" ");
         assert!(a.contains("--allowedTools Bash(wh review preview:*) --disallowedTools Bash(wh review dismiss:*) Bash(wh review post:*) --strict-mcp-config -n t"), "{a}");
-        let c = checker(&cfg, &wt, &[], None, true, "t");
+        let c = checker(&cfg, "o/api", &wt, &[], None, true, "t");
         assert!(c.argv.join(" ").contains("--allowedTools Bash(wh review preview:*) Bash(wh review post:*) --disallowedTools Bash(wh review dismiss:*) --strict-mcp-config -n"));
     }
 
@@ -1700,10 +1700,10 @@ mod tests {
         assert!(r.argv.join(" ").contains("/bin/pi --session-id 01a21302-9d46 "));
 
         let deny = |c: &Launch| c.argv.iter().find_map(|x| x.strip_prefix("WH_PI_DENY=")).map(|j| serde_json::from_str::<Vec<String>>(j).unwrap()).unwrap();
-        let c = checker(&cfg, &wt, &[PathBuf::from("/w/other")], Some("high"), false, "t");
+        let c = checker(&cfg, "o/api", &wt, &[PathBuf::from("/w/other")], Some("high"), false, "t");
         assert_eq!(deny(&c), ["wh review dismiss", "wh review post"]);
         assert!(c.session.is_some(), "a checker's session is known up front");
-        assert_eq!(deny(&checker(&cfg, &wt, &[], None, true, "t")), ["wh review dismiss"], "on auto, it posts");
+        assert_eq!(deny(&checker(&cfg, "o/api", &wt, &[], None, true, "t")), ["wh review dismiss"], "on auto, it posts");
     }
 
     #[test]
@@ -1731,7 +1731,7 @@ mod tests {
         assert!(pi_rev.windows(2).any(|w| w[0] == "--name" && w[1] == "wheelhouse review o/api#7 pi"), "{pi_rev:?}");
 
         // Pi dispatched checker keeps its full wall.
-        let pi_chk = dispatched_checker(&cfg, Some("high"), "wheelhouse review o/api#7 check");
+        let pi_chk = dispatched_checker(&cfg, "o/api", Some("high"), "wheelhouse review o/api#7 check");
         assert_eq!(pi_chk[0], "pi", "{pi_chk:?}");
         assert!(pi_chk.contains(&"--no-extensions".to_string()), "{pi_chk:?}");
         assert!(pi_chk.contains(&"--no-approve".to_string()), "{pi_chk:?}");
@@ -1840,7 +1840,7 @@ mod tests {
         let s = settings_of(&l.argv);
         assert_eq!(s["trustedWorkspaces"], json!(["/w/pr-7"]), "{s}");
         assert_eq!(s["permissions"]["deny"], json!(["mcp(*)"]), "{s}");
-        let c = checker(&cfg, &wt, &[], Some("high"), false, "t");
+        let c = checker(&cfg, "o/api", &wt, &[], Some("high"), false, "t");
         let s = settings_of(&c.argv);
         assert_eq!(s["trustedWorkspaces"], json!(["/w/pr-7"]), "{s}");
         let a = c.argv.join(" ");

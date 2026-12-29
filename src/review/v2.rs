@@ -302,7 +302,7 @@ fn round_reviewers_v2(e: &Pr, cfg: &Config) -> Vec<Reviewer> {
             return rs;
         }
     }
-    cfg.reviewers
+    cfg.reviewers_for(&e.repo)
         .iter()
         .map(|cr| Reviewer {
             name: cr.name.clone(),
@@ -460,7 +460,7 @@ fn submit_reviewer_run(
     let schema_md = brief("review-draft.md");
     let brief_name = format!("{}.md", r.name);
 
-    let extra_args = cfg.reviewer(&r.name).map(|c| c.extra_args.clone()).unwrap_or_default();
+    let extra_args = cfg.reviewer_for(&e.repo, &r.name).map(|c| c.extra_args.clone()).unwrap_or_default();
     let title = format!("wheelhouse review {}{}", e.key(), if r.primary { String::new() } else { format!(" {}", r.name) });
     let argv = agentcli::dispatched_reviewer(cfg, &r.agent, &extra_args, r.effort.as_deref(), &title);
     let pane_label = r.pane.clone().unwrap_or_else(|| rounds::label(e, cfg, if r.primary { None } else { Some(&r.name) }));
@@ -921,6 +921,7 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
     let schema_md = brief("review-draft.md");
     let merge_risk_md = cfg.merge_risk_enabled(&e.repo, &serde_json::to_value(&e)?).then(|| render(&brief("merge-risk.md"), &v));
 
+    let checker_agent = cfg.checker_for(&e.repo);
     let (inputs, placement, prev_checker) = {
         let mut core = shared.lock();
         let mut inputs = context_inputs(&e);
@@ -933,7 +934,7 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
         for (name, bytes) in &extra_briefs {
             inputs.push(put_input_blob(&mut core, name, "brief", bytes)?);
         }
-        if cfg.checker == "pi" {
+        if checker_agent == "pi" {
             inputs.push(put_input_blob(&mut core, "pi-wall.ts", "brief", agentcli::pi_wall_source().as_bytes())?);
         }
         // Admitted drafts as `purpose = "draft"`.
@@ -967,7 +968,7 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
 
     let check_label = rounds::label(&e, &cfg, Some("check"));
     let title = format!("wheelhouse review {} round {round} check", e.key());
-    let argv = agentcli::dispatched_checker(&cfg, e.checker_effort.as_deref(), &title);
+    let argv = agentcli::dispatched_checker(&cfg, &e.repo, e.checker_effort.as_deref(), &title);
     let verified_spec = ResultSpec {
         name: "verified".into(),
         files: vec![format!(".tmp/rounds/{round}/review.verified.json")],
@@ -988,7 +989,7 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
                 label: Some("checker".into()),
                 round: u32::try_from(round).ok(),
             },
-            agent: RawAgent { app: agent_app_name(&cfg.checker), model: None, effort: e.checker_effort.clone() },
+            agent: RawAgent { app: agent_app_name(checker_agent), model: None, effort: e.checker_effort.clone() },
             prompt: Some(PromptSpec { text: CHECKER_PROMPT_V2.into(), images: Vec::new() }),
             workspace: WorkspaceSpec::Git { repo: e.repo.clone(), base: base_oid, head: head_oid, mode: IsolationMode::Isolated, lineage: None }.into(),
             placement: Some(placement),
@@ -1009,14 +1010,14 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
         results: vec![verified_spec],
         features: review_features(),
         unset: launch_unset(),
-        env: agentcli::dispatched_checker_env(&cfg.checker),
-        disable_codex_mcp: !matches!(cfg.checker.as_str(), "claude" | "agy" | "pi"),
+        env: agentcli::dispatched_checker_env(checker_agent),
+        disable_codex_mcp: !matches!(checker_agent, "claude" | "agy" | "pi"),
     };
     let accepted = dispatch::submit(shared, &Submitter::Controller(ControllerKind::Review), req, Origin::Review, policy)
         .map_err(|err| anyhow!("submitting checker run: {} ({:?})", err.message, err.code))?;
 
     e.checker_run = Some(accepted.run.hex());
-    e.checker_agent = Some(cfg.checker.clone());
+    e.checker_agent = Some(checker_agent.to_string());
     e.checker_post = Some(mode.to_string());
     e.checker_pane = Some(check_label);
     e.checker_block = None;

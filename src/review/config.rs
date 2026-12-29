@@ -49,6 +49,10 @@ pub struct Repo {
     pub placement: String,
     /// Required worker tools/labels/tags for v2 roles.
     pub requires: Vec<String>,
+    /// Per-repo blind reviewers overriding global `review.reviewers`, if set.
+    pub reviewers: Option<Vec<ReviewerCfg>>,
+    /// Per-repo checker overriding global `review.checker`, if set (`(agent, extra_args)`).
+    pub checker: Option<(String, Vec<String>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -174,7 +178,61 @@ pub fn load() -> Result<Config> {
     from_value(path, raw)
 }
 
+fn parse_reviewers_list(list: &[Value], at: &str) -> Result<Vec<ReviewerCfg>> {
+    if list.is_empty() || list.len() > MAX_REVIEWERS {
+        bail!("{at}: one to {MAX_REVIEWERS}");
+    }
+    let mut reviewers: Vec<ReviewerCfg> = Vec::new();
+    for (i, r) in list.iter().enumerate() {
+        let (name, agent, extra) = match r {
+            Value::String(s) => (s.clone(), s.clone(), Vec::new()),
+            Value::Object(_) => {
+                let agent = r["agent"].as_str().or(r["name"].as_str()).unwrap_or("codex").to_string();
+                let name = r["name"].as_str().map(str::to_string).unwrap_or_else(|| agent.clone());
+                (name, agent, strings(&r["extra_args"]))
+            }
+            _ => bail!("{at}[{}] must be an agent name or a table", i + 1),
+        };
+        if !AGENTS.contains(&agent.as_str()) {
+            bail!("{at}[{}]: agent must be codex, claude, agy or pi, not {agent}", i + 1);
+        }
+        let ok_name = name.len() <= 12 && name.starts_with(|c: char| c.is_ascii_lowercase()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !ok_name || name == "check" {
+            bail!("{at}[{}]: name {name:?} must be a-z, 0-9 and -, start with a letter, be at most 12 long, and not be \"check\"", i + 1);
+        }
+        if reviewers.iter().any(|x| x.name == name) {
+            bail!("{at}: {name} is listed twice");
+        }
+        reviewers.push(ReviewerCfg { name, agent, extra_args: extra, index: i + 1 });
+    }
+    Ok(reviewers)
+}
+
+fn parse_checker_value(v: &Value, default_agent: &str, at: &str) -> Result<(String, Vec<String>)> {
+    let (checker, extra) = match v {
+        Value::Null => (default_agent.to_string(), Vec::new()),
+        Value::String(s) => (s.clone(), Vec::new()),
+        Value::Object(_) => (v["agent"].as_str().unwrap_or(default_agent).to_string(), strings(&v["extra_args"])),
+        _ => bail!("{at} must be an agent name or a table"),
+    };
+    if !AGENTS.contains(&checker.as_str()) {
+        bail!("{at} must be codex, claude, agy or pi, not {checker}");
+    }
+    Ok((checker, extra))
+}
+
 pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
+    let list: Vec<Value> = match (&raw["reviewers"], &raw["reviewer"]) {
+        (Value::Array(a), _) => a.clone(),
+        (other, _) if !other.is_null() => bail!("reviewers must be a list"),
+        (_, Value::String(s)) => vec![Value::String(s.clone())],
+        (_, other) if !other.is_null() => bail!("reviewer must be an agent name"),
+        // Claude Code by default; Codex is one line away in review.lua.
+        _ => vec![Value::String("claude".into())],
+    };
+    let reviewers = parse_reviewers_list(&list, "reviewers")?;
+    let (checker, checker_extra_args) = parse_checker_value(&raw["checker"], "claude", "checker")?;
+
     let mut repos = BTreeMap::new();
     for (slug, r) in raw["repos"].as_object().into_iter().flatten() {
         if r.is_null() || r == &Value::Bool(false) {
@@ -200,53 +258,23 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
             _ => bail!("repos[\"{slug}\"].placement must be a string (auto, pool:<name>, or pin:<label>)"),
         };
         let requires = strings(&r["requires"]);
-        repos.insert(slug.clone(), Repo { checkout, notes: r["notes"].as_str().unwrap_or("").to_string(), post, placement, requires });
+        let repo_reviewers = match (&r["reviewers"], &r["reviewer"]) {
+            (Value::Array(a), _) => Some(parse_reviewers_list(a, &format!("repos[\"{slug}\"].reviewers"))?),
+            (other, _) if !other.is_null() => bail!("repos[\"{slug}\"].reviewers must be a list"),
+            (_, Value::String(s)) => Some(parse_reviewers_list(&[Value::String(s.clone())], &format!("repos[\"{slug}\"].reviewer"))?),
+            (_, other) if !other.is_null() => bail!("repos[\"{slug}\"].reviewer must be an agent name"),
+            _ => None,
+        };
+        let repo_checker = if r["checker"].is_null() { None } else { Some(parse_checker_value(&r["checker"], &checker, &format!("repos[\"{slug}\"].checker"))?) };
+        repos.insert(
+            slug.clone(),
+            Repo { checkout, notes: r["notes"].as_str().unwrap_or("").to_string(), post, placement, requires, reviewers: repo_reviewers, checker: repo_checker },
+        );
     }
     if repos.is_empty() {
         bail!("the config lists no repos");
     }
 
-    let list: Vec<Value> = match (&raw["reviewers"], &raw["reviewer"]) {
-        (Value::Array(a), _) => a.clone(),
-        (_, Value::String(s)) => vec![Value::String(s.clone())],
-        // Claude Code by default; Codex is one line away in review.lua.
-        _ => vec![Value::String("claude".into())],
-    };
-    if list.is_empty() || list.len() > MAX_REVIEWERS {
-        bail!("reviewers: one to {MAX_REVIEWERS}");
-    }
-    let mut reviewers: Vec<ReviewerCfg> = Vec::new();
-    for (i, r) in list.iter().enumerate() {
-        let (name, agent, extra) = match r {
-            Value::String(s) => (s.clone(), s.clone(), Vec::new()),
-            Value::Object(_) => {
-                let agent = r["agent"].as_str().or(r["name"].as_str()).unwrap_or("codex").to_string();
-                let name = r["name"].as_str().map(str::to_string).unwrap_or_else(|| agent.clone());
-                (name, agent, strings(&r["extra_args"]))
-            }
-            _ => bail!("reviewers[{}] must be an agent name or a table", i + 1),
-        };
-        if !AGENTS.contains(&agent.as_str()) {
-            bail!("reviewers[{}]: agent must be codex, claude, agy or pi, not {agent}", i + 1);
-        }
-        let ok_name = name.len() <= 12 && name.starts_with(|c: char| c.is_ascii_lowercase()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-        if !ok_name || name == "check" {
-            bail!("reviewers[{}]: name {name:?} must be a-z, 0-9 and -, start with a letter, be at most 12 long, and not be \"check\"", i + 1);
-        }
-        if reviewers.iter().any(|x| x.name == name) {
-            bail!("reviewers: {name} is listed twice");
-        }
-        reviewers.push(ReviewerCfg { name, agent, extra_args: extra, index: i + 1 });
-    }
-
-    let (checker, checker_extra_args) = match &raw["checker"] {
-        Value::String(s) => (s.clone(), Vec::new()),
-        Value::Object(_) => (raw["checker"]["agent"].as_str().unwrap_or("claude").to_string(), strings(&raw["checker"]["extra_args"])),
-        _ => ("claude".to_string(), Vec::new()),
-    };
-    if !AGENTS.contains(&checker.as_str()) {
-        bail!("checker must be codex, claude, agy or pi, not {checker}");
-    }
     let post = posting::parse(&raw["post"], "post")?.unwrap_or(Post::Ask);
     let mut caches: Vec<String> = if raw["caches"].is_array() { strings(&raw["caches"]) } else { DEFAULT_CACHES.iter().map(|s| s.to_string()).collect() };
     caches.extend(strings(&raw["extra_caches"]));
@@ -294,8 +322,30 @@ impl Config {
         self.repos.keys().cloned().collect()
     }
 
-    pub fn reviewer(&self, name: &str) -> Option<&ReviewerCfg> {
-        self.reviewers.iter().find(|r| r.name == name)
+    /// Blind reviewers configured for `repo`: its own `reviewers`, or the global list.
+    pub fn reviewers_for(&self, repo: &str) -> &[ReviewerCfg] {
+        self.repos.get(repo).and_then(|r| r.reviewers.as_deref()).unwrap_or(&self.reviewers)
+    }
+
+    /// One configured reviewer for `repo` by name, respecting per-repo overrides.
+    pub fn reviewer_for(&self, repo: &str, name: &str) -> Option<&ReviewerCfg> {
+        self.reviewers_for(repo).iter().find(|r| r.name == name)
+    }
+
+    /// Checker agent for `repo`: its own `checker`, or the global one.
+    pub fn checker_for(&self, repo: &str) -> &str {
+        self.repos.get(repo).and_then(|r| r.checker.as_ref().map(|(a, _)| a.as_str())).unwrap_or(&self.checker)
+    }
+
+    /// Extra args for `repo`'s checker: its own `checker.extra_args`, or the global ones.
+    pub fn checker_extra_args_for(&self, repo: &str) -> &[String] {
+        self.repos.get(repo).and_then(|r| r.checker.as_ref().map(|(_, args)| args.as_slice())).unwrap_or(&self.checker_extra_args)
+    }
+
+    /// Raw JSON entry for `reviewer` on `repo`, checking `repos[repo].reviewers` when the repo overrides reviewers.
+    fn raw_reviewer(&self, repo: &str, reviewer: &str) -> Option<&Value> {
+        let arr = if self.repos.get(repo).is_some_and(|r| r.reviewers.is_some()) { self.raw["repos"][repo]["reviewers"].as_array() } else { self.raw["reviewers"].as_array() };
+        arr.and_then(|a| a.iter().find(|r| r["name"].as_str().or(r["agent"].as_str()) == Some(reviewer)))
     }
 
     /// Who posts a checked review in `repo`: its own `post`, or the config's.
@@ -316,11 +366,13 @@ impl Config {
     }
 
     /// The effort for `slot` (`review` or `check`) on this PR: the reviewer's
-    /// own, the repo's, then the global one. `None`: the agent's own setting.
+    /// (or repo checker's) own, the repo's, then the global one. `None`: the agent's own setting.
     pub fn effort(&self, repo: &str, slot: &str, view: &Value, reviewer: Option<&str>) -> Result<Option<String>> {
-        let rv = reviewer.and_then(|n| self.raw["reviewers"].as_array().and_then(|a| a.iter().find(|r| r["name"].as_str().or(r["agent"].as_str()) == Some(n))));
+        let rv = reviewer.and_then(|n| self.raw_reviewer(repo, n));
+        let checker_effort =
+            if !self.raw["repos"][repo]["checker"].is_null() { self.raw["repos"][repo]["checker"]["effort"].clone() } else { self.raw["checker"]["effort"].clone() };
         let candidates = [
-            if slot == "review" { rv.map(|r| r["effort"].clone()) } else { Some(self.raw["checker"]["effort"].clone()) },
+            if slot == "review" { rv.map(|r| r["effort"].clone()) } else { Some(checker_effort) },
             Some(self.raw["repos"][repo]["effort"][slot].clone()),
             Some(self.raw["effort"][slot].clone()),
         ];
@@ -342,7 +394,7 @@ impl Config {
 
     /// A guide resolved either to a local file on the control plane or to inline text.
     pub fn guide_source(&self, repo: &str, slot: &str, reviewer: Option<&str>, entry: &Value) -> Result<Option<GuideSource>> {
-        let rv = reviewer.and_then(|n| self.raw["reviewers"].as_array().and_then(|a| a.iter().find(|r| r["name"].as_str().or(r["agent"].as_str()) == Some(n))));
+        let rv = reviewer.and_then(|n| self.raw_reviewer(repo, n));
         let default = match slot {
             "style" | "merge_risk" => Value::String("bundled".into()),
             _ => Value::Bool(false),
@@ -497,5 +549,72 @@ mod tests {
         v["effort"]["review"] = json!("huge");
         let c = from_value("/x".into(), v).unwrap();
         assert!(c.effort("o/api", "review", &json!({ "pr": 3 }), None).unwrap_err().to_string().contains("returned \"huge\""));
+    }
+
+    #[test]
+    fn per_repo_reviewers_and_checker_override_global_and_validate() {
+        let mut v = sample();
+        v["reviewers"] = json!([{ "agent": "codex", "name": "codex", "effort": "medium" }, { "agent": "agy", "name": "agy", "effort": "high" }]);
+        v["checker"] = json!({ "agent": "claude", "extra_args": ["--model", "opus"], "effort": "high" });
+        v["repos"]["o/studio"] = json!({
+            "checkout": "~/git/studio",
+            "reviewers": [
+                { "agent": "claude", "extra_args": ["--model", "sonnet"], "effort": "xhigh", "guides": { "review": "Check Rust lifetimes." } },
+                "agy"
+            ],
+            "checker": { "agent": "codex", "extra_args": ["--model", "gpt-5.6"], "effort": "max" }
+        });
+        v["repos"]["o/inherit-agent"] = json!({
+            "checkout": "~/git/inherit",
+            "checker": { "extra_args": ["--model", "haiku"], "effort": "low" }
+        });
+
+        let c = from_value("/x".into(), v).unwrap();
+        let view = json!({ "pr": 1, "additions": 20, "deletions": 5 });
+
+        // o/api inherits global reviewers and checker.
+        assert_eq!(c.reviewers_for("o/api").iter().map(|r| (r.name.as_str(), r.agent.as_str())).collect::<Vec<_>>(), [("codex", "codex"), ("agy", "agy")]);
+        assert_eq!(c.checker_for("o/api"), "claude");
+        assert_eq!(c.checker_extra_args_for("o/api"), ["--model", "opus"]);
+        assert_eq!(c.effort("o/api", "review", &view, Some("agy")).unwrap().as_deref(), Some("high"));
+        assert_eq!(c.effort("o/api", "check", &view, None).unwrap().as_deref(), Some("high"));
+
+        // o/studio uses its own reviewers, extra_args, guides, and checker without leaking global reviewer effort.
+        assert_eq!(c.reviewers_for("o/studio").iter().map(|r| (r.name.as_str(), r.agent.as_str())).collect::<Vec<_>>(), [("claude", "claude"), ("agy", "agy")]);
+        assert_eq!(c.reviewer_for("o/studio", "claude").unwrap().extra_args, ["--model", "sonnet"]);
+        assert!(c.reviewer_for("o/studio", "codex").is_none());
+        assert_eq!(c.checker_for("o/studio"), "codex");
+        assert_eq!(c.checker_extra_args_for("o/studio"), ["--model", "gpt-5.6"]);
+        assert_eq!(c.effort("o/studio", "review", &view, Some("claude")).unwrap().as_deref(), Some("xhigh"));
+        // o/studio's plain "agy" falls back to global effort.review ("high" in sample()), not global reviewers' agy effort.
+        assert_eq!(c.effort("o/studio", "review", &view, Some("agy")).unwrap().as_deref(), Some("high"));
+        assert_eq!(c.effort("o/studio", "check", &view, None).unwrap().as_deref(), Some("max"));
+        assert_eq!(c.guide("o/studio", "review", Some("claude"), &view).unwrap().as_deref(), Some("Check Rust lifetimes."));
+
+        // o/inherit-agent overrides checker extra_args/effort while inheriting global checker agent ("claude").
+        assert_eq!(c.checker_for("o/inherit-agent"), "claude");
+        assert_eq!(c.checker_extra_args_for("o/inherit-agent"), ["--model", "haiku"]);
+        assert_eq!(c.effort("o/inherit-agent", "check", &view, None).unwrap().as_deref(), Some("low"));
+
+        // Invalid per-repo overrides are refused cleanly.
+        let mut bad = sample();
+        bad["repos"]["o/api"]["reviewers"] = json!([]);
+        assert!(from_value("/x".into(), bad).unwrap_err().to_string().contains("one to 4"));
+
+        let mut bad = sample();
+        bad["repos"]["o/api"]["reviewers"] = json!(["claude", "claude"]);
+        assert!(from_value("/x".into(), bad).unwrap_err().to_string().contains("twice"));
+
+        let mut bad = sample();
+        bad["repos"]["o/api"]["reviewers"] = json!("claude");
+        assert!(from_value("/x".into(), bad).unwrap_err().to_string().contains("must be a list"));
+
+        let mut bad = sample();
+        bad["repos"]["o/api"]["checker"] = json!("bogus");
+        assert!(from_value("/x".into(), bad).unwrap_err().to_string().contains("codex, claude, agy or pi"));
+
+        let mut bad = sample();
+        bad["repos"]["o/api"]["checker"] = json!(123);
+        assert!(from_value("/x".into(), bad).unwrap_err().to_string().contains("must be an agent name or a table"));
     }
 }

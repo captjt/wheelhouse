@@ -620,6 +620,77 @@ async fn config_placement_and_requires_and_fixture_parity() {
     }
 }
 
+/// Per-repo `reviewers` and `checker` override the global config during v2
+/// reviewer and checker dispatch (agent app, argv, effort, and Codex MCP wall).
+#[tokio::test]
+async fn per_repo_reviewers_and_checker_override_global_in_v2_dispatch() {
+    let _g = crate::settings::ENV_LOCK.lock().await;
+    let h = ReviewHarness::new(
+        "repo-agents",
+        json!({
+            "reviewers": ["codex"],
+            "checker": "claude",
+            "repo_extra": {
+                "reviewers": [
+                    { "agent": "claude", "extra_args": ["--model", "opus"], "effort": "high" },
+                    { "agent": "agy", "effort": "medium" }
+                ],
+                "checker": { "agent": "codex", "extra_args": ["--model", "gpt-5.6"], "effort": "xhigh" }
+            }
+        }),
+    );
+    h.seed_pr(Some("v2"));
+    prep(&h.shared, "acme/api#61").await.unwrap();
+    start(&h.shared, "acme/api#61").await.unwrap();
+
+    let pr = crate::review::get(&h.shared.lock(), "acme/api#61").unwrap().unwrap();
+    assert_eq!(pr.round_reviewers, vec!["claude", "agy"], "repo reviewers override global codex");
+    assert!(!pr.reviewers.contains_key("codex"));
+
+    // Verify both dispatched reviewer runs match per-repo agents, effort, and extra_args.
+    let claude_run = RunId::parse(pr.reviewers["claude"].run.as_deref().unwrap()).unwrap();
+    let agy_run = RunId::parse(pr.reviewers["agy"].run.as_deref().unwrap()).unwrap();
+    {
+        let core = h.shared.lock();
+        let c = core.store.conn();
+        let claude_row = cs::run(c, claude_run).unwrap().unwrap();
+        assert_eq!(claude_row.spec().unwrap().agent.app, AgentApp::ClaudeCode);
+        assert_eq!(claude_row.spec().unwrap().agent.effort.as_deref(), Some("high"));
+        let claude_argv = claude_row.policy().launch.as_ref().unwrap().argv.clone();
+        assert!(claude_argv.windows(2).any(|w| w == ["--model", "opus"]), "claude argv: {claude_argv:?}");
+
+        let agy_row = cs::run(c, agy_run).unwrap().unwrap();
+        assert_eq!(agy_row.spec().unwrap().agent.app, AgentApp::Agy);
+        assert_eq!(agy_row.spec().unwrap().agent.effort.as_deref(), Some("medium"));
+    }
+
+    // Admit one draft and start checker; verify per-repo Codex checker overrides global Claude checker.
+    h.bind_run(claude_run, h.w_hub);
+    let draft = json!({
+        "verdict": "APPROVE",
+        "summary": "Looks clean",
+        "findings": []
+    })
+    .to_string();
+    h.admit_draft(claude_run, h.w_hub, 1, 1, &draft, "# Report\nClean.", "READY_TO_POST");
+    let cfg = crate::review::config(&h.shared).unwrap();
+    let pr_now = crate::review::get(&h.shared.lock(), "acme/api#61").unwrap().unwrap();
+    let _ = step_reviewing(&h.shared, &cfg, pr_now).await.unwrap();
+    check_now(&h.shared, "acme/api#61").await.unwrap();
+
+    let pr_chk = crate::review::get(&h.shared.lock(), "acme/api#61").unwrap().unwrap();
+    assert_eq!(pr_chk.checker_agent.as_deref(), Some("codex"));
+    assert_eq!(pr_chk.checker_effort.as_deref(), Some("xhigh"));
+    let chk_run = RunId::parse(pr_chk.checker_run.as_deref().unwrap()).unwrap();
+    let core = h.shared.lock();
+    let chk_row = cs::run(core.store.conn(), chk_run).unwrap().unwrap();
+    assert_eq!(chk_row.spec().unwrap().agent.app, AgentApp::Codex);
+    assert_eq!(chk_row.spec().unwrap().agent.effort.as_deref(), Some("xhigh"));
+    let chk_launch = chk_row.policy().launch.as_ref().unwrap().clone();
+    assert!(chk_launch.disable_codex_mcp, "codex checker must disable MCP");
+    assert!(chk_launch.argv.windows(2).any(|w| w == ["--model", "gpt-5.6"]), "checker argv: {:?}", chk_launch.argv);
+}
+
 /// T14 end-to-end on stand-ins: two blind reviewers across two workers ->
 /// mid-round push (`Command::Refresh` + `Refreshed` + `Deliver` delta for live
 /// reviewer; superseded fresh run for ended reviewer) -> admitted drafts ->

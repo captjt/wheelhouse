@@ -750,6 +750,25 @@ private func docket(_ json: String) throws -> Docket { Docket(j: try JSON.parse(
     let effort3 = try #require(repo3["effort"] as? [String: Any])
     #expect(effort3["review"] as? String == "high")
 
+    let pRev = SettingsLive.patchForDottedKey("review.repos.acme/foo.bar.reviewers", value: ["claude", "agy"])
+    let rev4 = try #require(pRev["review"] as? [String: Any])
+    let repos4 = try #require(rev4["repos"] as? [String: Any])
+    let repo4 = try #require(repos4["acme/foo.bar"] as? [String: Any])
+    #expect(repo4["reviewers"] as? [String] == ["claude", "agy"])
+
+    let pChk = SettingsLive.patchForDottedKey("review.repos.acme/foo.bar.checker", value: ["agent": "codex"])
+    let rev5 = try #require(pChk["review"] as? [String: Any])
+    let repos5 = try #require(rev5["repos"] as? [String: Any])
+    let repo5 = try #require(repos5["acme/foo.bar"] as? [String: Any])
+    let chk5 = try #require(repo5["checker"] as? [String: Any])
+    #expect(chk5["agent"] as? String == "codex")
+
+    let pChkClear = SettingsLive.patchForDottedKey("review.repos.acme/foo.bar.checker", value: nil)
+    let rev6 = try #require(pChkClear["review"] as? [String: Any])
+    let repos6 = try #require(rev6["repos"] as? [String: Any])
+    let repo6 = try #require(repos6["acme/foo.bar"] as? [String: Any])
+    #expect(repo6["checker"] is NSNull)
+
     // Top-level & normal nested keys
     let pTop = SettingsLive.patchForDottedKey("prices", value: "custom")
     #expect(pTop["prices"] as? String == "custom")

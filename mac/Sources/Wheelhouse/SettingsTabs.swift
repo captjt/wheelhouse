@@ -2955,9 +2955,17 @@ private struct ListSettingRow: View {
     }
 
     private var agentListBody: some View {
+        let isRepoReviewers = key.hasPrefix("review.repos.") && key.hasSuffix(".reviewers")
+        let isReviewers = key == "review.reviewers" || isRepoReviewers
         let minItems = key == "review.reviewers" ? 1 : 0
-        let maxItems = key == "review.reviewers" ? 4 : 8
+        let maxItems = isReviewers ? 4 : 8
+        let isInherited = isRepoReviewers && entry["value"].isNull
         return VStack(alignment: .leading, spacing: 6) {
+            if isInherited {
+                Text("Using global")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
             ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                 let agentId = item.str ?? item["agent"].str ?? "claude"
                 let customName = item["name"].text
@@ -2986,18 +2994,28 @@ private struct ListSettingRow: View {
                     .help(items.count <= minItems ? "At least \(minItems) reviewer is required" : "Remove")
                 }
             }
-            if items.count < maxItems {
-                Menu {
-                    ForEach(reviewAgents, id: \.self) { a in
-                        Button(appName(a)) { appendAgent(a) }
+            HStack(spacing: 8) {
+                if items.count < maxItems {
+                    Menu {
+                        ForEach(reviewAgents, id: \.self) { a in
+                            Button(appName(a)) { appendAgent(a) }
+                        }
+                    } label: {
+                        Label("Add Agent", systemImage: "plus")
                     }
-                } label: {
-                    Label("Add Agent", systemImage: "plus")
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(model.isBusy(key) || lock != nil)
+                    .help(lock ?? "")
                 }
-                .controlSize(.small)
-                .fixedSize()
-                .disabled(model.isBusy(key) || lock != nil)
-                .help(lock ?? "")
+                if isRepoReviewers && !isInherited {
+                    Button("Use global") {
+                        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: nil)) }
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .disabled(model.isBusy(key) || lock != nil)
+                }
             }
         }
     }
@@ -3069,7 +3087,19 @@ private struct ListSettingRow: View {
 
     private func appendAgent(_ agent: String) {
         var next: [Any] = items.map(\.any)
-        next.append(agent)
+        let isReviewers = key == "review.reviewers" || (key.hasPrefix("review.repos.") && key.hasSuffix(".reviewers"))
+        if isReviewers {
+            let used = Set(items.compactMap { $0["name"].text ?? $0["agent"].text ?? $0.str })
+            if used.contains(agent) {
+                var n = 2
+                while used.contains("\(agent)-\(n)") { n += 1 }
+                next.append(["agent": agent, "name": "\(agent)-\(n)"])
+            } else {
+                next.append(agent)
+            }
+        } else {
+            next.append(agent)
+        }
         Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: next)) }
     }
 
@@ -3077,7 +3107,9 @@ private struct ListSettingRow: View {
         var next: [Any] = items.map(\.any)
         guard next.indices.contains(index) else { return }
         next.remove(at: index)
-        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: next)) }
+        let isRepoReviewers = key.hasPrefix("review.repos.") && key.hasSuffix(".reviewers")
+        let value: Any? = (isRepoReviewers && next.isEmpty) ? nil : next
+        Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: value)) }
     }
 }
 
@@ -3091,11 +3123,18 @@ private struct AgentSettingRow: View {
     var body: some View {
         let key = entry["key"].str ?? ""
         let options = entry["type"]["options"].strings.isEmpty ? reviewAgents : entry["type"]["options"].strings
-        let current = entry["value"].str ?? entry["value"]["agent"].str ?? "claude"
+        let isOptionalOverride = entry["default"].isNull && (key.hasPrefix("review.repos.") || key.hasPrefix("build.repos."))
+        let current = isOptionalOverride
+            ? (entry["value"].str ?? entry["value"]["agent"].str ?? "")
+            : (entry["value"].str ?? entry["value"]["agent"].str ?? "claude")
         Picker(selection: Binding(get: { current }, set: { next in
             guard next != current else { return }
-            Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: ["agent": next])) }
+            let val: Any? = (isOptionalOverride && next.isEmpty) ? nil : ["agent": next]
+            Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: val)) }
         })) {
+            if isOptionalOverride {
+                Text("Global (inherit)").tag("")
+            }
             ForEach(options, id: \.self) { a in Text(appName(a)).tag(a) }
         } label: {
             Described(title: label, text: help)

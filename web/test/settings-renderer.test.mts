@@ -259,6 +259,10 @@ test("pathFromKey preserves dotted repo slugs and Lua/repo/price helpers validat
   assert.deepEqual(pathFromKey("build.repos.acme/my.service.notes"), ["build", "repos", "acme/my.service", "notes"]);
   assert.deepEqual(pathFromKey("review.repos.acme/my.service.effort.review"), ["review", "repos", "acme/my.service", "effort", "review"]);
   assert.deepEqual(pathFromKey("review.repos.acme/my.service.guides.merge_risk"), ["review", "repos", "acme/my.service", "guides", "merge_risk"]);
+  assert.deepEqual(pathFromKey("review.repos.acme/my.service.reviewers"), ["review", "repos", "acme/my.service", "reviewers"]);
+  assert.deepEqual(pathFromKey("review.repos.acme/my.service.checker"), ["review", "repos", "acme/my.service", "checker"]);
+  assert.deepEqual(pathFromKey("review.repos.acme/my.service.placement"), ["review", "repos", "acme/my.service", "placement"]);
+  assert.deepEqual(pathFromKey("review.repos.acme/my.service.requires"), ["review", "repos", "acme/my.service", "requires"]);
 
   assert.equal(luaChangedInEvent("review.lua", new Set(["file:review.lua"])), true);
   assert.equal(luaChangedInEvent("build.lua", new Set(["file:review.lua"])), false);
