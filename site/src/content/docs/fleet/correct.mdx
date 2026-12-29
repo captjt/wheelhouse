@@ -61,11 +61,11 @@ between the Studio and its workers. What Wheelhouse protects is in
   sizes, leaving no extra outbox rows behind.
 - **Owner-gated adoption (`unmanaged.v1`) and centralized memory.**
   Adopting a hand-opened laptop Rex pane (`POST
-  /api/v1/workers/{worker}/adopt`) is owner-gated, and remote Claude Code
-  and Codex memory hand-outs run synchronously on the Studio for both
-  managed runs (`/agent/v1/memory/context`, under the run's scoped token)
-  and hand-opened Rex panes on a thin worker (`/worker/v1/memory/context`,
-  under the worker's signed session).
+  /api/v1/workers/{worker}/adopt`) is owner-gated, and remote Claude Code,
+  Codex, Antigravity, and Pi memory hand-outs run synchronously on the
+  Studio for both managed runs (`/agent/v1/memory/context`, under the run's
+  scoped token) and hand-opened Rex panes on a thin worker
+  (`/worker/v1/memory/context`, under the worker's signed session).
 - **An agent can't act as you.** Inviting, enrolling, revoking, live worker
   config, remote browse, pane adoption, pools, providers, owner tokens,
   effects and lineages are yours: an agent asking for them is refused, on
@@ -73,10 +73,11 @@ between the Studio and its workers. What Wheelhouse protects is in
 
 ## Limits today
 
-- **One control plane, and no stand-in.** While the Studio is off, an
-  enrolled laptop starts nothing new: remote-first CLI calls fail to
-  connect, and a full-hub laptop's own `D-` dockets keep working. Nothing
-  moves the control plane to another Mac.
+- **One control plane, and no stand-in.** While the Studio is off, no new
+  fleet work starts: remote-first CLI calls fail to connect and worker
+  offers wait until the Studio is back. A Mac keeping a full hub can still
+  work locally on its own `D-` dockets. Nothing moves the control plane to
+  another Mac.
 - **CLI `--head` vs app branch picker.** Web, Wheelhouse.app, phone, and
   `POST /api/v1/runs` resolve branch names or the default branch
   server-side; `wh run start --repo OWNER/NAME` on the CLI still requires

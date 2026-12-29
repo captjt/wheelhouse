@@ -64,8 +64,8 @@ Wheelhouse doesn't add raw Rex hosts: set them up in Rex, and they appear.
   daemon (`wh worker serve`, with no local `wheelhouse.db` or `:7500` web UI).
   It starts and watches agents in its own Rex, reports hand-opened Rex panes
   over `unmanaged.v1` (with `wh join` adopting a pane onto an existing Studio
-  docket and Claude Code and Codex hooks fetching Studio memory over
-  `POST /worker/v1/memory/context`), syncs subagents (`subagents.v1`) and usage
+  docket and Claude Code, Codex, Antigravity, and Pi hooks fetching Studio
+  memory over `POST /worker/v1/memory/context`), syncs subagents (`subagents.v1`) and usage
   (`telemetry.v1`), and proxies remote-first `wh` CLI calls to the Studio. A
   worker's Rex is its own: the Studio doesn't follow it as a raw Rex host.
 - **A Rex host:** the agent opens on that host's Rex server, and the hub follows

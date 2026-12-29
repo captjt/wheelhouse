@@ -298,7 +298,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: runs_cli::RunCmd,
     },
-    /// The workers runs go to: ls, show, invite, grant, drain, undrain, revoke.
+    /// The workers runs go to: ls, show, invite, grant, config, drain, undrain, revoke.
     Workers {
         #[command(subcommand)]
         cmd: runs_cli::WorkersCmd,
@@ -570,10 +570,10 @@ enum MemoryCmd {
     },
     /// Accept an agent's memory as yours: one waiting (proposed, quarantined) is then handed out.
     Accept { id: String },
-    /// Settle a conflict (two live versions of one memory, from two Macs or
-    /// two agents): keep this version, forget the others, and overrule a
-    /// forget of the memory they replace. Or write the version that stands:
-    /// `wh remember "…" --replaces ID`.
+    /// Settle a conflict (two live versions of one memory, from two agents or
+    /// historical multi-Mac records): keep this version, forget the others, and
+    /// overrule a forget of the memory they replace. Or write the version that
+    /// stands: `wh remember "…" --replaces ID`.
     Keep { id: String },
     /// Keep a Claude Code memory folder's files (~/.claude/projects/X/memory)
     /// as this repo's memories. Again later: a changed file supersedes what it

@@ -37,11 +37,14 @@ with the Studio once using a one-use code. From then on it connects out to
 the Studio over Tailscale, signed with its own key, and runs what the Studio
 places on it.
 
-On a thin worker Mac, `wh` talks directly to the Studio over HTTPS
+On a thin worker Mac (`wh up --worker` / `wh worker serve`), or whenever
+`WH_CONTROL` is set, `wh` talks directly to the Studio over HTTPS
 (remote-first CLI, authenticated with a `whown1_` owner token or your
 Tailscale user), and hand-opened Rex panes can appear automatically on the
-Studio (`unmanaged.v1`). A laptop keeping a full hub finishes any older
-`D-` dockets locally while new dockets start on the Studio.
+Studio (`unmanaged.v1`). A laptop keeping a full hub keeps its local `D-`
+dockets on its own hub (with local Review and Build intake disabled while
+`execution.control` is set); switch to a thin worker or set `WH_CONTROL`
+to target the Studio directly from `wh`.
 
 ## What you get
 

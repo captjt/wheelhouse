@@ -44,9 +44,10 @@ Macs awake.
   { "fleet": { "node": "studio", "prefix": "S" } }
   ```
 
-  If both Macs already number `D-`, it still works: a run's name on
-  the laptop means the laptop's own first, and a name both Macs have is
-  refused, asking for the run's ID.
+  A thin worker (`wh worker serve`) has no local hub or docket prefix, so
+  enrolling works with any Studio prefix. If you enroll a Mac running a full
+  hub, give the Studio its own `fleet.prefix` (such as `S`), because
+  `wh worker enroll` refuses when both hubs share the same prefix.
 
 ## Enroll the MacBook Pro
 
@@ -145,19 +146,26 @@ In Wheelhouse.app, it's the **Workers** tab of Settings:
 - **Hand-opened Rex panes (`unmanaged.v1`).** Thin workers default
   `report_unmanaged` to `true`: an agent opened by hand in Rex on the laptop
   gets a docket on the Studio automatically, forwards prompts to your Inbox
-  and phone, fetches centralized Studio memory in Claude Code and Codex hooks
-  over `POST /worker/v1/memory/context`, and can be moved onto an existing
-  Studio docket with `wh join S-12`. Full dual-brain hubs default
-  `report_unmanaged` to `false` so they never open duplicate dockets; toggle
-  it any time with `wh workers config mbp --report-unmanaged true|false`.
-- **New work is the Studio's.** A new docket, `wh start`, or `wh run start`
-  without a `--docket` the laptop writes: each is made on the Studio, and,
-  unless you place it elsewhere, runs here on the laptop. So a docket you
-  start on the laptop is `S-13`, not `D-13`.
-- **Its own dockets stay its own.** On a full-hub laptop, a run on a `D-`
-  docket the laptop writes stays with the laptop's own hub, as before.
-- **New work needs the Studio.** While the laptop can't reach the Studio, a
-  new docket or a start is refused, and nothing starts on the laptop alone.
+  and phone, fetches centralized Studio memory in Claude Code, Codex,
+  Antigravity, and Pi hooks over `POST /worker/v1/memory/context`, and can
+  be moved onto an existing Studio docket with `wh join S-12`. Full
+  dual-brain hubs default `report_unmanaged` to `false` so they never open
+  duplicate dockets; toggle it any time with `wh workers config mbp
+  --report-unmanaged true|false`.
+- **Thin worker vs. full hub.** On a thin worker (`wh up --worker` /
+  `wh worker serve`), or whenever `WH_CONTROL` is set, new dockets and
+  starts go straight to the Studio, so a docket you start from the laptop
+  is `S-13` (pass `--on mbp` to pin a folder run to the laptop). On a Mac
+  keeping a full hub beside its enrolled worker, local `wh` commands
+  without `WH_CONTROL` stay on that Mac's own hub and its `D-` dockets;
+  set `WH_CONTROL` or switch to a thin worker to target the Studio
+  directly.
+- **When the Studio is unreachable.** On a thin worker (or with
+  `WH_CONTROL` set), `wh` fails to connect to the Studio rather than making
+  a duplicate local docket, while runs already on the laptop keep running
+  and spool their events in `worker/journal.db`. On a full-hub laptop,
+  local commands (without `WH_CONTROL`, or with `--local`) keep working on
+  its own hub.
 - **Review and Build take new work on the Studio.** On the laptop, `wh review
   on` and `wh build resume` are refused: "Review and Build take new work on
   the Studio (studio): turn them on there". See [Review and Build in a

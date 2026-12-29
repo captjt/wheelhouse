@@ -44,17 +44,16 @@ Wheelhouse starts is a run (`wh start`, Start an agent in the apps,
 Review's and Build's agents), placed on that hub's embedded worker. With
 `execution.slots` at 0, the default, nothing queues that didn't before.
 
-Enrolling a Mac adds a link to the Studio beside its own. The laptop's
-worker then takes runs from both, and its journal counts slots and
-workspace locks across both, so neither control plane can overbook the
-Mac. A start made on the laptop goes:
-
-- to the laptop's own control plane, when its docket is one the laptop
-  writes (its own `D-` dockets). It runs on the laptop, as before;
-- to the Studio otherwise: a new docket or an `S-` docket. The laptop's hub sends it to the Studio's `POST
-  /api/v1/runs` as you, with the same request ID, and relays the answer.
-  So a docket started on the laptop is `S-13`, and its run is placed on
-  the laptop unless you say otherwise.
+Enrolling a Mac links its worker to the Studio. On a thin worker
+(`wh up --worker` / `wh worker serve`), or whenever `WH_CONTROL` is set,
+`wh` talks directly to the Studio over HTTP/HTTPS (remote-first CLI), so
+new dockets and runs go straight to the Studio. On a Mac running a full
+hub beside its enrolled worker, the worker takes runs from both control
+planes and its journal counts slots and workspace locks across both, so
+neither can overbook the Mac. Without `WH_CONTROL`, local `wh` commands on
+that full-hub Mac talk to its own hub (for its own `D-` dockets), while
+`execution.control` disables local Review and Build intake so new PRs and
+issues stay on the Studio.
 
 One kind of start makes no run, and takes the path it always has: a Teams
 workspace's shared docket (`ACME-12`). A start, `wh join` or `wh leave` on
@@ -100,9 +99,11 @@ wh worker enroll --server https://studio.<tailnet>.ts.net:7500             # on 
   worker leave` for it. A used, expired or unknown code gets 403 and
   nothing more.
 
-Enrolling doesn't depend on node ids or on `rex hosts`. If both Macs number `D-`, it still works: a run's name on the
-laptop means the laptop's own first, and a name both Macs have is refused,
-asking for the run's ID.
+Enrolling doesn't depend on node ids or on `rex hosts`. A thin worker
+(`wh worker serve`) has no local hub or docket prefix, so enrolling works
+with any Studio prefix. If you enroll a Mac running a full hub, give the
+Studio its own `fleet.prefix` (such as `S`), because `wh worker enroll`
+refuses when both hubs share the same prefix.
 
 **Grants.** A worker's grant says what the Studio may send it: repos
 (`--projects`, folders only when empty), roles (`agent` unless set;
@@ -194,9 +195,9 @@ dockets, overridable via `worker.json` or `wh workers config`). When a
 reported pane is active or waiting on a prompt, the Studio opens one
 docket, pushes `Command::AdoptPane` (never restarting the pane), projects
 its live status and prompts into the Inbox, notifications, and phone push,
-and records its hooks through `/api/hook`. Claude Code and Codex hooks in
-hand-opened Rex panes on a thin worker (adopted or newly started unmanaged
-panes) fetch centralized Studio memory synchronously via
+and records its hooks through `/api/hook`. Claude Code, Codex, Antigravity,
+and Pi hooks in hand-opened Rex panes on a thin worker (adopted or newly
+started unmanaged panes) fetch centralized Studio memory synchronously via
 `POST /worker/v1/memory/context` using the worker's signed session. Running
 `wh join S-12` inside a hand-opened Rex pane on an enrolled worker moves
 that pane onto `S-12` via `POST /api/v1/workers/{worker}/adopt`
@@ -390,8 +391,8 @@ for that run alone (`whrun1_…`, in a 0600 file; the Studio keeps its hash
 in `exec_tokens`). The token supports full `/agent/v1/*` CLI parity for its
 own docket and repo (`brief`, `show`, `intent`, `set`, `whoami`, `note`,
 `attach`, `images`, `share`, `send`, `reply`, `inbox`, `read`, `wait`,
-`recall`, `remember`, `forget`, and `check` reported as said). On
-`SessionStart` and `UserPromptSubmit`, Claude Code and Codex hooks
+`recall`, `remember`, `forget`, and `check` reported as said). On session
+start and each prompt, Claude Code, Codex, Antigravity, and Pi hooks
 synchronously fetch centralized Studio memory via `POST
 /agent/v1/memory/context`. The token can't approve, change Settings, or start or cancel a run. It's renewed while the run lives, for 12
 hours at a time, and dies with the attempt or the worker's revocation. On a
@@ -533,10 +534,12 @@ A run goes `uncertain` only when the worker, back, can't account for it:
 its Rex restarted while it slept and its pane can't be found, say. Then the
 stall rules above apply.
 
-**The laptop can't reach the Studio.** A new docket or a start that would
-go to the Studio is refused, and nothing starts on the laptop alone. The
-laptop's own dockets keep working. Runs already on it keep running, and
-their events wait in its journal.
+**The laptop can't reach the Studio.** On a thin worker (or when
+`WH_CONTROL` is set), `wh` fails to connect to the Studio rather than
+making a duplicate local docket. Runs already on the laptop keep running,
+and spool their events in `worker/journal.db`. On a Mac keeping a full
+hub, local commands (without `WH_CONTROL`, or with `--local`) keep working
+on its local hub.
 
 **The Studio is off.** There's no stand-in: nothing new starts on any
 worker, and no prompt can be answered. Workers keep their agents running

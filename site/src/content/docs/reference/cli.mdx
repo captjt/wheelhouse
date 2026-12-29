@@ -10,7 +10,8 @@ import Experimental from "../../../components/Experimental.astro";
 use it from their panes. On a single Mac, every command talks to the hub on
 this Mac over its Unix socket (`wh up` runs it at login). In a fleet, `wh` is
 remote-first: it targets the Studio control plane directly when `WH_CONTROL`
-is set, when this Mac runs the thin worker daemon (`wh worker serve`), or when
+is set, when this Mac runs the thin worker daemon (`wh up --worker` /
+`wh worker serve`), or when no local hub socket is running and
 `execution.control` is set (authenticating with `WH_OWNER_TOKEN`,
 `WH_OWNER_TOKEN_FILE`, or `~/.config/wheelhouse/owner.token`). Pass `--local`
 (or set `WH_LOCAL=1`) to force talking to this Mac's local socket.

@@ -255,7 +255,7 @@ them. [DESIGN.md](../DESIGN.md) has the full design and its milestones.
 - [x] Memory in both apps: the list, a memory's page, the map by meaning,
       what an agent would get for a question, and each docket's
 - [ ] Memory shared with a team's workspace
-- [ ] Hand-outs for Codex, Antigravity and Pi
+- [x] Hand-outs for Codex, Antigravity and Pi
 
 ## Next
 

@@ -42,9 +42,9 @@ starts that agent in place of Claude Code.
 | Flag | Where |
 | --- | --- |
 | `--on mbp` | That worker, by name (`wh workers ls`). It waits for it if it's away |
-| `--auto` | A Git workspace goes wherever it fits. A folder is on one Mac, so it stays on the Mac the run is made on: the Studio, for a run sent from the laptop |
+| `--auto` | A Git workspace goes wherever it fits. A folder stays on the control plane's Mac (the Studio's embedded worker in remote-first mode); pass `--on mbp` to pin a folder run to the laptop |
 | `--pool mac` | One of the pool's workers. A Git workspace only |
-| None of these | A folder runs on this Mac, where the folder is. A Git workspace goes wherever it fits |
+| None of these | A folder runs on this Mac on a single hub, or on the Studio's embedded worker in remote-first mode (pass `--on mbp` to pin a folder run to the laptop). A Git workspace goes wherever it fits |
 
 Narrow it with `--requires`: a tool the worker has (`--requires rust`), its
 OS (`os:macos`), or a label you gave it (`label:gpu`). Repeat it for more.
@@ -99,18 +99,18 @@ On a phone, **Where** opens a sheet of its own:
 
 ## Start from the laptop
 
-On a thin worker Mac (`wh worker serve`) or when `WH_CONTROL` is set, `wh`
-runs in remote-first mode and reaches the Studio directly, so `wh run start
---on studio`, `--on mbp`, `--auto`, and `--pool` all target any enrolled
-worker on the Studio. Pass `--local` (or `WH_LOCAL=1`) when you want a
-command to hit the laptop's own socket.
+On a thin worker Mac (`wh up --worker` / `wh worker serve`) or when
+`WH_CONTROL` is set, `wh` runs in remote-first mode and reaches the Studio
+directly, so `wh run start --on studio`, `--on mbp`, `--auto`, and `--pool`
+all target any enrolled worker on the Studio. Pass `--local` (or
+`WH_LOCAL=1`) when you want a command to hit the laptop's own socket.
 
-On a laptop running a full dual-brain hub, `wh run start` without a
-`--docket` the laptop writes relays to the Studio and defaults to the
-laptop; use `--auto` or run from a remote-first shell (`WH_CONTROL`) to pick
-any worker. Hand-opened Rex panes on a thin worker (`unmanaged.v1`) get a
-Studio docket automatically and can be moved onto another docket with
-`wh join S-12`.
+On a laptop running a full hub beside its enrolled worker, `wh run start`
+does not relay to the Studio: without `WH_CONTROL`, it talks to the
+laptop's own hub. Set `WH_CONTROL` (or switch the laptop to the thin worker
+daemon with `wh up --worker`) to target the Studio directly from `wh`.
+Hand-opened Rex panes on a thin worker (`unmanaged.v1`) get a Studio docket
+automatically and can be moved onto another docket with `wh join S-12`.
 
 ## Follow it
 
@@ -196,8 +196,9 @@ repo: `wh brief`, `wh show`, `wh intent`, `wh set`, `wh whoami`, `wh note`,
 `wh check`. On a worker, its `wh` reaches the Studio through its worker
 socket, with a token for that run alone:
 
-- Claude Code and Codex hooks fetch centralized Studio memory synchronously
-  on `SessionStart` and `UserPromptSubmit` (`/agent/v1/memory/context`);
+- Claude Code, Codex, Antigravity, and Pi hooks fetch centralized Studio
+  memory synchronously on session start and each prompt
+  (`/agent/v1/memory/context`);
 - remote worker transcript usage (`telemetry.v1`) flows into Studio
   **Recap**, and subagents (`subagents.v1`) stream live and persist as
   `subagents` record entries;

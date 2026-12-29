@@ -95,9 +95,9 @@ pub fn run() -> Result<()> {
         }
     }
     if status["hooks"] == true {
-        r.ok("hooks", "Claude Code's hooks are on: prompts, turns and /clear reach the record");
+        r.ok("hooks", "agent hooks are on: prompts, turns, /clear, and automatic memory reach the record");
     } else {
-        r.warn("hooks", "Claude Code's hooks are off: dockets get no prompts, turns or names", "wh hooks install");
+        r.warn("hooks", "agent hooks are off: dockets get no prompts, turns, names, or automatic memory", "wh hooks install");
     }
 
     println!("\nTools");
