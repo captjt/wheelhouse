@@ -22,6 +22,13 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
   ends, or press **Send now** (⌘⇧↩) to steer Claude Code, Codex, or
   Antigravity mid-turn; its reply comes back as a push. Switch to **Docket**
   for tabbed Activity, Intent, Calls, Decisions, Verify, and Artifacts.
+- **Live Ghostty terminal (web and phone).** Open any agent's live terminal
+  right inside the web app with `ghostty-web` (Ghostty VT100 in WebAssembly)
+  streaming live VT output from Rex over SSE. Desktop gets a resizable bottom
+  drawer plus a full **Terminal** tab (`T`) with side-by-side **Split** on
+  multi-agent dockets; phones open full-screen with touch scrollback, inline
+  Approve/Deny when blocked, and a thin key accessory row (`Esc`, `Tab`,
+  `⇧Tab`, `^C`, `↑`, `↓`, `↵`) plus a **Send** bar for dictation.
 - **Make it yours.** Tune list or board layout, grouping, ordering, density,
   font size, row fields, saved views, sidebar order, and docket tabs (synced
   between Wheelhouse.app and the web app), plus customizable phone tabs and
@@ -94,8 +101,10 @@ On top of the record, Wheelhouse runs the work you'd otherwise babysit:
 ## Built on Rex
 
 Wheelhouse is built around [Rex](https://www.superlogical.com/rex).
-Wheelhouse follows Rex's sessions and panes behind one runtime adapter
-([docs/runtimes.md](docs/runtimes.md)), and never draws a terminal itself:
+Rex owns the sessions and PTYs behind one runtime adapter
+([docs/runtimes.md](docs/runtimes.md)). On the Mac, **Open in Rex** jumps
+straight to the native pane; in a browser or on a phone, **Terminal** streams
+the pane live into an embedded Ghostty (`ghostty-web`) canvas:
 
 - **One list of agents.** Every agent in a Rex pane gets a docket, in the
   Inbox, Active list, Agents view and sessions.
@@ -464,7 +473,7 @@ works from any app, and ⌘/ lists them all.
 | `C` | New docket |
 | `G` then `I`, `R`, `B`, `A`, `D`, `X`, `N`, `F`, `E`, `T`, `M`, `P`, `S` | Inbox, Reviews, Builds, Active, All, Done, Agents, Traffic, Effects, Team, Memory, Recap, Settings |
 | `J`, `K`, `↩`, `Esc` | Move, open, back |
-| `O`, `R`, `⇧R`, `S`, `D`, `E`, `I` | On a docket: open pane, reply/composer, rename, status, Changes, mark Done (5s Undo), toggle inspector |
+| `O`, `T`, `R`, `⇧R`, `S`, `D`, `E`, `I` | On a docket: open pane, toggle **Terminal** tab (web app), reply/composer, rename, status, Changes, mark Done (5s Undo), toggle inspector |
 | `A`, `X`, `R`, `P`, `S`, `E`, `1`–`6` | In the Inbox: approve, deny (5s Undo; `D` never denies), reply, post review (5s Undo), snooze 30m, done/file (5s Undo), pick option |
 | `⌘,`, `G` then `S` | Settings |
 

@@ -170,8 +170,9 @@ docket's lead: the agent that needs you most.
 | identify | the pane a process runs in | `REX_BLOCK` |
 | observe | keep the mirror current, and reconcile the dockets | `rex events`, `session.list`, `program_status` |
 | submit | type text and press Enter | `block.event` paste, `send-key enter` |
-| keys | press keys by Wheelhouse's names (`enter`, `escape`, `1`) | `rex send-key` |
+| keys | press keys by Wheelhouse's names (`enter`, `escape`, `shift+tab`, `1`) | `rex send-key` |
 | capture | the pane's last lines | `rex capture` |
+| stream / write | live VT byte stream and raw PTY input for the web app's Ghostty terminal | `rex.data.terminal.v1` (`Terminal::stream`, `Terminal::write`), falling back to `capture` / `send-key` / `paste` on CLI or remote bindings |
 | records | the status records, read now | `program_status` |
 | open | a pane in a tab, or beside another | `rex new`, `rex run` |
 | close, rename, focus | | `block close`, `block rename`, `focus` |

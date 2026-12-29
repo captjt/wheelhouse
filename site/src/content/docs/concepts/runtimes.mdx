@@ -8,8 +8,10 @@ import Shot from "../../../components/Shot.astro";
 import Experimental from "../../../components/Experimental.astro";
 
 Your agents run in terminals, and [Rex](https://www.superlogical.com/rex) is
-the terminal multiplexer that holds them. Wheelhouse follows Rex's sessions and
-panes and never draws a terminal itself: **Open in Rex** takes you to the pane.
+the terminal multiplexer that holds them. Rex owns every session and PTY:
+**Open in Rex** jumps to the native pane on your Mac, and **Terminal** in the
+web app streams live VT output from Rex into an embedded Ghostty
+(`ghostty-web`) canvas.
 
 <Shot name="agents" alt="The Agents view: agents in Rex's acme-api and storefront sessions, each agent with its state and docket" />
 
@@ -83,7 +85,7 @@ command. `execution.rex`, in Settings → **Agents**, picks:
 
 | Value | Means |
 | --- | --- |
-| `auto` (the default) | The API when Rex answers on it, and the `rex` command otherwise, or when `WH_REX` names a `rex` binary. After 3 failed reconnects to the API, it goes back to the command |
+| `auto` (the default) | The API when Rex answers on it (including live VT terminal streaming via `rex.data.terminal.v1`), and the `rex` command otherwise, or when `WH_REX` names a `rex` binary. After 3 failed reconnects to the API, it goes back to the command |
 | `cli` | Always the `rex` command |
 | `api` | Always the API, with no fallback |
 

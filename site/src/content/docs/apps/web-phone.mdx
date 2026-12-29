@@ -13,7 +13,7 @@ gives you the same lists, saved views, dockets, Chat, Agents, Traffic,
 with a live badge), Reviews, Builds, Memory, Recap, and Settings as
 Wheelhouse.app, on the same record.
 
-Across Inbox, Agents, Docket, Chat, Pane peek, QuestionPicker, Changes, and
+Across Inbox, Agents, Docket, Chat, Terminal, QuestionPicker, Changes, and
 Start Agent, remote Fleet v2 worker agents and local agents share one
 unified view: browse folders on enrolled Owner workers, start Git runs by
 repo and branch/ref, preview outward **Effects** payloads, download run
@@ -31,6 +31,42 @@ one of its own hosts. `WH_HTTP` moves it, or `off` turns it off: see
 [Configuration](/reference/configuration/).
 
 <Shot name="docket" alt="The web app: the sidebar with built-in views and saved views, and a docket with its tabbed Activity, Intent, Calls, Decisions, Verify, and Artifacts views" />
+
+## Live Ghostty terminal
+
+Open any agent's live terminal directly inside the web app without leaving
+your docket. It runs [ghostty-web](https://github.com/coder/ghostty-web)
+(Ghostty's VT100 parser compiled to WebAssembly, lazy-loaded only when a
+terminal opens) backed by a live Rex VT stream over SSE
+(`GET /api/dockets/{id}/terminal/stream`) and ordered raw PTY input
+(`POST /api/dockets/{id}/terminal/input`). Its palette follows Wheelhouse's
+Light and Dark themes and applies live Rex theme updates.
+
+- **Desktop bottom drawer.** Click **Terminal** on any docket or agent row to
+  open a resizable bottom drawer aligned to the main panel, leaving the
+  sidebar visible with no dimmed scrim. Drag the top edge to resize (height
+  is remembered per browser), double-click the top edge or click expand to
+  maximize, and use **Switch** in the 36 px header to jump between running
+  agents. While the terminal canvas is focused, `Esc`, `Shift+Tab`, and
+  normal keystrokes go straight to the agent (`Cmd+C` copies selections;
+  `Cmd+K` and `Cmd+,` stay Wheelhouse shortcuts). On the Mac, **Open in Rex**
+  stays one click away.
+- **Docket Terminal tab and Split.** On any agent docket, switch between
+  **Chat**, **Terminal** (`T`), and **Docket**. Opening the **Terminal** tab
+  closes the floating drawer automatically. When a docket has several agents,
+  pick any agent tab or click **Split** on desktop to watch two Ghostty
+  terminals side by side.
+- **Full-screen on a phone.** Below 760 px, **Terminal** opens full-screen
+  pinned to the visual viewport instead of a cramped bottom drawer. Swipe
+  vertically with one finger to read scrollback without popping up the iOS
+  keyboard, tap to type without Safari zoom, act on inline **Approve** and
+  **Deny** prompts whenever an agent blocks, and use the thin bottom key row
+  (`Esc`, `Tab`, `⇧Tab`, `^C`, `↑`, `↓`, `↵`) plus **Send** to toggle a
+  single-line compose bar for voice dictation or pasting prompts.
+- **Remote workers and proxied previews.** Fleet v2 remote bindings stream
+  their screen into the same Ghostty canvas and show the inline compose bar
+  for sending or steering messages. Behind buffering proxies such as
+  `wh share`, the canvas falls back cleanly to fast `/screen` snapshots.
 
 ## Make it yours
 
@@ -96,9 +132,10 @@ own tailnet, answering only your Tailscale user.
 Anyone else on your tailnet gets a 403. Every request must carry your
 Tailscale login (or a `whown1_` owner bearer token when
 `hub.require_owner_token` is enabled). Over the tailnet listener, eligible
-API JSON responses and web assets are compressed automatically with gzip
-while `/api/events` (SSE) and signed `/fleet/v1/*`, `/worker/v1/*`, and
-`/agent/v1/*` routes bypass compression and ETags.
+API JSON responses and static web assets (including `.wasm`) are compressed
+automatically with gzip while `/api/events`,
+`/api/dockets/{id}/terminal/stream` (SSE), and signed `/fleet/v1/*`,
+`/worker/v1/*`, and `/agent/v1/*` routes bypass compression and ETags.
 
 <Aside type="tip">
 `wh doctor` says whether Tailscale is seen and the app is published, and
@@ -147,7 +184,10 @@ On a phone the app is built for touch, not as a shrunken desktop:
   snooze off the row so docket titles get the full width.
 - **A docket slides onto its list.** Swipe right to go back. An agent's docket
   opens on **Chat**, where queued messages wait for the turn to end and replies
-  come back as push notifications.
+  come back as push notifications. Tap **Terminal** for a full-screen Ghostty
+  terminal with touch scrollback, contextual Approve/Deny, a thin key
+  accessory row (`Esc`, `Tab`, `⇧Tab`, `^C`, `↑`, `↓`, `↵`), and a **Send**
+  toggle for voice dictation.
 - **Kept files and images.** Kept files open in a sheet, pinned by their hash,
   and previews from `wh share` open directly. Add images from Photos or the
   camera to caption, mark up, and send to agents. Installed on Android,

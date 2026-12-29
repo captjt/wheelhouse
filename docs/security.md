@@ -15,9 +15,10 @@ gap.
   must present a verified `whown1_` owner token for every `/api/*` request
   (`GET`/`HEAD` reads and writes alike).
 - On your tailnet, `wh web --publish` serves it through `tailscale serve`
-  with gzip compression on eligible API JSON and static assets (skipping
-  `/api/events` SSE and signed `/fleet/v1/*`, `/worker/v1/*`, and
-  `/agent/v1/*` routes). Every request must carry your Tailscale login or a
+  with gzip compression on eligible API JSON and static assets (including
+  `.wasm` as `application/wasm`, while skipping `/api/events`,
+  `/api/dockets/{id}/terminal/stream` SSE, and signed `/fleet/v1/*`,
+  `/worker/v1/*`, and `/agent/v1/*` routes). Every request must carry your Tailscale login or a
   valid `Authorization: Bearer whown1_...` owner token; anyone else on the
   tailnet gets a 403. When `hub.require_owner_token`
   (`WH_REQUIRE_OWNER_TOKEN`) is enabled, ALL tailnet `/api/*` and
@@ -36,7 +37,9 @@ gap.
   through your browser.
 - No other site can frame the app (`frame-ancestors 'none'`), so it can't
   trick you into clicking Approve or Post.
-- The app's content security policy runs only its own scripts.
+- The app's content security policy runs only its own scripts
+  (`script-src 'self' 'wasm-unsafe-eval'`, permitting Ghostty's local
+  WebAssembly module loaded from `'self'` while refusing `'unsafe-eval'`).
 
 **An approval answers only the prompt you saw.** Before a key goes in,
 the hub reads the prompt from Rex again, and sends nothing if it
@@ -111,11 +114,17 @@ routes:
   `POST /api/memory/forget`, and composer notes or `/ask`, a
   caller classified as an agent is always attributed to its verified pane, never
   `me` or `source: "person"` (or refused with 403 if it has no live agent pane).
-  Owner-only typing, task prompts, pen moves, and memory acceptance or conflict
-  resolution (`POST /api/dockets/{id}/send`,
+  Owner-only typing, terminal streaming and raw key input, task prompts, pen
+  moves, and memory acceptance or conflict resolution
+  (`GET /api/dockets/{id}/terminal/stream`,
+  `POST /api/dockets/{id}/terminal/input`,
+  `POST /api/dockets/{id}/keys`, `POST /api/dockets/{id}/send`,
   `POST /api/dockets/{id}/pen`, `POST /api/dockets/{id}/work`,
   `POST /api/memory/accept`, `POST /api/memory/keep`, composer `@agent`
-  and `/task`) are refused with 403 for agents. On `POST /api/messages/{n}/done`,
+  and `/task`) are refused with 403 for agents. `terminal/input` caps each
+  write at 4,096 bytes and refuses remote, away, or disconnected panes;
+  `/keys` enforces a strict allowlist rejecting control characters and more
+  than 8 keys per request. On `POST /api/messages/{n}/done`,
   an agent may close only messages addressed to it or sent by it, and never asks
   addressed to `me`.
 

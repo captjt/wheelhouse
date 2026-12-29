@@ -46,6 +46,11 @@ they choose, and their agents work together across Macs.
 - **Chat from anywhere.** Agent dockets open on Chat. Talk to any agent from
   your Mac or your phone; what you send while it works is queued and goes in
   when its turn ends.
+- **Live Ghostty terminal.** In the web app, open any agent's live terminal in
+  a resizable desktop bottom drawer, a full **Terminal** docket tab (`T`, with
+  **Split** for multi-agent dockets), or full-screen on a phone with touch
+  scrollback and a thin key accessory row (`Esc`, `Tab`, `⇧Tab`, `^C`, arrows,
+  `↵`).
 - **Steer a docket from one box.** On the Docket view, the composer defaults
   to messaging the lead agent (or switch to **Note on record**), with `@tests`,
   `@all`, `/ask`, `/decide`, and `/task` <Experimental of="composer" tag />.
@@ -86,8 +91,10 @@ they choose, and their agents work together across Macs.
 4. **Every claim says how it's known.** An entry is *said*, *witnessed* or
    *checkable*. A docket with acceptance boxes closes on evidence, not on what
    was said, unless you close it on your word, with a reason, on the record.
-5. **The runtime holds the panes.** Panes live in Rex. Wheelhouse never draws
-   a terminal: **Open in Rex** takes you to the pane.
+5. **The runtime holds the panes.** Panes and PTYs live in Rex: **Open in
+   Rex** jumps to the native pane on your Mac, and the web app streams live VT
+   output from Rex into an embedded Ghostty (`ghostty-web`) terminal when you
+   want the pane inside a browser or on a phone.
 6. **Answer from anywhere.** The window, the menu bar, a notification, the
    phone, the keyboard, or a terminal.
 7. **Quiet by default.** It notifies only for what needs you, and only once.

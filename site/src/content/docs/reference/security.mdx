@@ -26,9 +26,10 @@ prompts are still the real line of defense.
   must present a verified `whown1_` owner token for every `/api/*` request
   (`GET`/`HEAD` reads and writes alike).
 - **On your tailnet,** `wh web --publish` serves it through `tailscale serve`
-  with gzip compression on eligible API JSON and static assets (skipping
-  `/api/events` SSE and signed `/fleet/v1/*`, `/worker/v1/*`, and
-  `/agent/v1/*` routes). Every request must carry your Tailscale login or a
+  with gzip compression on eligible API JSON and static assets (including
+  `.wasm` as `application/wasm`, while skipping `/api/events`,
+  `/api/dockets/{id}/terminal/stream` SSE, and signed `/fleet/v1/*`,
+  `/worker/v1/*`, and `/agent/v1/*` routes). Every request must carry your Tailscale login or a
   valid `Authorization: Bearer whown1_...` owner token; anyone else on the
   tailnet gets a 403. When `hub.require_owner_token`
   (`WH_REQUIRE_OWNER_TOKEN`) is on, all tailnet `/api/*` and non-GET/HEAD
@@ -46,8 +47,9 @@ prompts are still the real line of defense.
   site can't act through your browser.
 - **Not in a frame.** No other site can frame the app, so it can't trick you
   into clicking Approve or Post.
-- **Only its own scripts.** The app's content security policy runs nothing
-  else.
+- **Only its own scripts.** The app's content security policy runs only its
+  own scripts (`script-src 'self' 'wasm-unsafe-eval'` for Ghostty's local
+  WebAssembly module, without `'unsafe-eval'`).
 
 ### An approval answers only the prompt you saw
 
@@ -223,6 +225,9 @@ to:
   (`/api/v1/bindings/{binding}/{pick,focus}`), or type into another Mac's agent;
 - stop the hub, change Setup, push subscriptions or a team, pair or unpair a
   Mac, or enroll this Mac's worker or take it out;
+- stream a pane's terminal or send raw keystrokes (`GET /api/dockets/{id}/terminal/stream`,
+  `POST /api/dockets/{id}/terminal/input` capped at 4,096 bytes, or
+  `POST /api/dockets/{id}/keys` with an allowlist of safe keys);
 - reply to a message addressed to you, or decide for you in the composer.
 
 What it writes (notes, messages, memory, the intent) is always under its own
