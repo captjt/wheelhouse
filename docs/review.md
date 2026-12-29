@@ -147,9 +147,9 @@ points the hub at another file.
 
 | Key | What | Default |
 | --- | --- | --- |
-| `repos["owner/name"]` | `checkout` (optional on a Fleet v2 control plane, which falls back to `<WH_STATE>/mirrors/<owner>/<name>.git`), `notes` for the briefs, `guides`, `effort`, `post` | |
-| `reviewers` | one to four: `"claude"`, `"codex"`, `"agy"`, `"pi"`, or `{ name, agent, extra_args, guides, effort }` | `{ "codex" }` |
-| `checker` | `"claude"`, `"codex"`, `"agy"`, `"pi"`, or `{ agent, extra_args, effort }` | `"claude"` |
+| `repos["owner/name"]` | `checkout` (optional on a Fleet v2 control plane, which falls back to `<WH_STATE>/mirrors/<owner>/<name>.git`), `notes` for the briefs, `reviewers` and `checker` (override the global agents for this repo), `placement` (`auto`, `pool:<name>`, `pin:<label>`), `requires`, `guides`, `effort`, `post`, `on_push` | |
+| `reviewers` | one to four: `"claude"`, `"codex"`, `"agy"`, `"pi"`, or `{ name, agent, extra_args, guides, effort }`; a repo's own `repos[slug].reviewers` overrides this | `{ "claude" }` |
+| `checker` | `"claude"`, `"codex"`, `"agy"`, `"pi"`, or `{ agent, extra_args, effort }`; a repo's own `repos[slug].checker` overrides this | `"claude"` |
 | `post` | `"ask"` (you post), `"auto"` (the checker posts), a rule `{ auto = { … } }`, or a function ([Who posts](#who-posts)) | `"ask"` |
 | `max_rounds` | rounds at once (waiting on you doesn't count) | 3 |
 | `poll_seconds` | how often to check GitHub (at least 30) | 180 |

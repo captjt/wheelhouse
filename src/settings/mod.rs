@@ -1942,6 +1942,29 @@ fn orders_from_snap(snap: &ViewSnap, b: Option<&crate::build::config::Config>, r
                 out.push(json!({ "protocol": "review", "on": on, "paused": on && snap.review_paused, "text": format!("In {slug}, a checked review {}.", p.outcome()) }));
             }
         }
+        // A repo that overrides reviewers or checker.
+        for (slug, x) in &r.repos {
+            if x.reviewers.is_none() && x.checker.is_none() {
+                continue;
+            }
+            let rs = r.reviewers_for(slug);
+            let mut names: Vec<String> = Vec::new();
+            for rv in rs {
+                let a = app(&rv.agent).to_string();
+                if !names.contains(&a) {
+                    names.push(a);
+                }
+            }
+            out.push(json!({
+                "protocol": "review", "on": on, "paused": on && snap.review_paused,
+                "text": format!(
+                    "In {slug}, Review uses {}{}, checked by {}.",
+                    and(&names),
+                    if rs.len() > names.len() { format!(" ({} reviewers)", rs.len()) } else { String::new() },
+                    app(r.checker_for(slug))
+                ),
+            }));
+        }
     }
     if let Some(b) = b {
         let asked: Vec<String> = ["plan", "preview", "open", "address", "push"].iter().filter(|g| b.gate(g) == "ask").map(|g| g.to_string()).collect();
@@ -2036,6 +2059,8 @@ pub fn view_from_snap(
             "repos": c.repos.iter().map(|(slug, x)| (slug.clone(), json!({
                 "checkout": crate::paths::tilde(&x.checkout.display().to_string()), "notes": x.notes, "guides": c.raw["repos"][slug]["guides"].clone(),
                 "post": x.post.as_ref().map(|p| p.json()),
+                "reviewers": x.reviewers.as_ref().map(|rs| rs.iter().map(|rv| json!({ "name": rv.name, "agent": rv.agent })).collect::<Vec<_>>()),
+                "checker": x.checker.as_ref().map(|(a, _)| a.clone()),
             }))).collect::<Map<String, Value>>(),
         }),
         Err(_) => Value::Null,

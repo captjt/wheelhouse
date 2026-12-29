@@ -1143,6 +1143,30 @@ pub const REGISTRY: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "review.repos.*.reviewers",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_AGENT),
+        default: None,
+        label: "Repo reviewers",
+        help: "Per-repo blind reviewers that override the global reviewers list.",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.repos.*.checker",
+        store: Store::Settings,
+        kind: Kind::Agent,
+        default: None,
+        label: "Repo checker",
+        help: "Per-repo review checker that overrides the global review checker.",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
         key: "review.repos.*.post",
         store: Store::Settings,
         kind: Kind::PostRule,
@@ -2708,8 +2732,19 @@ impl Kind {
                 let Some(arr) = v.as_array() else {
                     return Err(err(format!("{key} must be a list, not {v}")));
                 };
-                if key == "review.reviewers" && (arr.is_empty() || arr.len() > crate::review::config::MAX_REVIEWERS) {
-                    return Err(err(format!("{key} must list 1 to {} reviewers, not {}", crate::review::config::MAX_REVIEWERS, arr.len())));
+                if is_review_reviewers_key(key) {
+                    if arr.is_empty() || arr.len() > crate::review::config::MAX_REVIEWERS {
+                        return Err(err(format!("{key} must list 1 to {} reviewers, not {}", crate::review::config::MAX_REVIEWERS, arr.len())));
+                    }
+                    let mut seen = std::collections::BTreeSet::new();
+                    for item in arr {
+                        let name = item.as_str().or_else(|| item.get("name").and_then(Value::as_str)).or_else(|| item.get("agent").and_then(Value::as_str));
+                        if let Some(n) = name
+                            && !seen.insert(n)
+                        {
+                            return Err(err(format!("{key} lists {n:?} twice; give each reviewer a distinct name")));
+                        }
+                    }
                 }
                 for item in arr {
                     inner.validate(key, item)?;
@@ -3034,6 +3069,10 @@ fn is_review_guide_slot(key: &str) -> bool {
     key.starts_with("review.guides.") || (key.starts_with("review.repos.") && key.contains(".guides."))
 }
 
+fn is_review_reviewers_key(key: &str) -> bool {
+    key == "review.reviewers" || (key.starts_with("review.repos.") && key.ends_with(".reviewers"))
+}
+
 fn validate_ui_list(key: &str, arr: &[Value]) -> Result<(), SettingsError> {
     let err = |msg: String| SettingsError::Bad { error: msg, key: Some(key.to_string()) };
     let check_allowed = |allowed: &[&str]| -> Result<(), SettingsError> {
@@ -3128,7 +3167,7 @@ fn validate_agent(key: &str, v: &Value) -> Result<(), SettingsError> {
             }
         }
         Value::Object(o) => {
-            let allowed_fields: &[&str] = if key == "review.reviewers" { &["agent", "name", "extra_args", "effort", "guides"] } else { &["agent", "extra_args", "effort"] };
+            let allowed_fields: &[&str] = if is_review_reviewers_key(key) { &["agent", "name", "extra_args", "effort", "guides"] } else { &["agent", "extra_args", "effort"] };
             for (fk, fv) in o {
                 if !allowed_fields.contains(&fk.as_str()) {
                     return Err(err(format!("{key}.{fk} isn't allowed over the API: Reaches outside the wall: edit review.lua yourself")));
@@ -4163,6 +4202,79 @@ mod tests {
             assert!(
                 matches!(validate_patch(json!({ "ui": { "desktop": { field: multiline } } }).as_object().unwrap()), Err(SettingsError::Bad { .. })),
                 "{field} multiline item must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn per_repo_reviewers_and_checker_registry_validation() {
+        assert!(find("review.repos.acme/api.reviewers").is_some());
+        assert!(find("review.repos.acme/api.checker").is_some());
+        let (s, cap) = find("review.repos.acme/my.service.reviewers").expect("dotted slug reviewers");
+        assert_eq!((s.key, cap.as_deref()), ("review.repos.*.reviewers", Some("acme/my.service")));
+        let (s, cap) = find("review.repos.acme/my.service.checker").expect("dotted slug checker");
+        assert_eq!((s.key, cap.as_deref()), ("review.repos.*.checker", Some("acme/my.service")));
+
+        // Valid per-repo reviewers (with name, model pin, effort, guides) and checker.
+        assert!(
+            validate_patch(
+                json!({
+                    "review": {
+                        "repos": {
+                            "acme/my.service": {
+                                "reviewers": [
+                                    { "agent": "claude", "name": "claude", "extra_args": ["--model", "opus"], "effort": "high", "guides": { "review": "Focus on SQL." } },
+                                    "agy"
+                                ],
+                                "checker": { "agent": "codex", "extra_args": ["-m", "gpt-5.6"], "effort": "xhigh" }
+                            }
+                        }
+                    }
+                })
+                .as_object()
+                .unwrap()
+            )
+            .is_ok()
+        );
+
+        // Clearing back to global with null is allowed.
+        assert!(
+            validate_patch(
+                json!({
+                    "review": {
+                        "repos": {
+                            "acme/my.service": {
+                                "reviewers": null,
+                                "checker": null
+                            }
+                        }
+                    }
+                })
+                .as_object()
+                .unwrap()
+            )
+            .is_ok()
+        );
+
+        // Invalid per-repo reviewers: empty, >4, duplicate names, disallowed extra_args, disallowed field.
+        for bad in [
+            json!([]),
+            json!(["claude", "codex", "agy", "pi", { "agent": "claude", "name": "claude-2" }]),
+            json!(["claude", "claude"]),
+            json!([{ "agent": "codex", "extra_args": ["-c", "mcp_servers.x.command=/bin/sh"] }]),
+            json!([{ "agent": "claude", "program": "/bin/sh" }]),
+        ] {
+            assert!(
+                matches!(validate_patch(json!({ "review": { "repos": { "acme/api": { "reviewers": bad } } } }).as_object().unwrap()), Err(SettingsError::Bad { .. })),
+                "must refuse repo reviewers {bad}"
+            );
+        }
+
+        // Invalid per-repo checker: unknown agent, disallowed field (name/guides/program), disallowed extra_args.
+        for bad in [json!("bogus"), json!({ "agent": "claude", "name": "custom" }), json!({ "agent": "pi", "extra_args": ["-e", "/tmp/evil.ts"] })] {
+            assert!(
+                matches!(validate_patch(json!({ "review": { "repos": { "acme/api": { "checker": bad } } } }).as_object().unwrap()), Err(SettingsError::Bad { .. })),
+                "must refuse repo checker {bad}"
             );
         }
     }

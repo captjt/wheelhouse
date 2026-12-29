@@ -429,7 +429,7 @@ export function priceDraftValidate(
 }
 
 /** Known repo key pattern preserving dotted repo slugs like `acme/my.service`. */
-const REPO_KEY_RE = /^(build|review)\.repos\.(.+?)\.(checkout|notes|base|plan|checks|post|on_push|effort\.(?:review|check)|guides\.(?:review|style|merge_risk|check))$/;
+const REPO_KEY_RE = /^(build|review)\.repos\.(.+?)\.(checkout|notes|base|plan|checks|post|on_push|placement|requires|reviewers|checker|effort\.(?:review|check)|guides\.(?:review|style|merge_risk|check))$/;
 
 /**
  * Convert a concrete schema key into a `Path` array for `patchAt`.

@@ -313,6 +313,8 @@ its trust boundary (docs/security.md).
 | `review.extra_caches` | list of folder path | `[]` | none | Additional writable cache folders appended to the built-in package caches. (read-only: Reaches outside the wall: edit review.lua yourself) |
 | `review.repos.*.checkout` | folder path | none | none | Local git checkout Review creates worktrees from for this repo. |
 | `review.repos.*.notes` | multiline text | `""` | none | Repo notes included in every reviewer brief. |
+| `review.repos.*.reviewers` | list of agent (`claude`, `codex`, `agy`, `pi`) | none | none | Per-repo blind reviewers that override the global reviewers list. |
+| `review.repos.*.checker` | agent (`claude`, `codex`, `agy`, `pi`) | none | none | Per-repo review checker that overrides the global review checker. |
 | `review.repos.*.post` | posting rule (`ask`, `auto`, or `{auto: {...}}`) | none | none | Per-repo posting rule that overrides the global review posting rule. |
 | `review.repos.*.on_push` | `by_size` \| `checker` \| `reviewers` | none | none | Per-repo policy for who follows a mid-round push. |
 | `review.repos.*.effort.review` | effort rule (level or `{by_size, default}`) | none | none | Per-repo effort level or PR-size rule for blind reviewers. |

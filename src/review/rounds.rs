@@ -451,7 +451,7 @@ fn prefix(repo: &str) -> String {
 }
 
 pub(super) fn label(e: &Pr, cfg: &Config, suffix: Option<&str>) -> String {
-    let longest = cfg.reviewers.iter().map(|r| r.name.len()).chain(std::iter::once("check".len())).max().unwrap_or(5);
+    let longest = cfg.reviewers_for(&e.repo).iter().map(|r| r.name.len()).chain(std::iter::once("check".len())).max().unwrap_or(5);
     let room = 32usize.saturating_sub(format!("-{}-", e.pr).len() + longest).max(1);
     let mut p = prefix(&e.repo);
     if p.len() > room {
@@ -476,7 +476,8 @@ fn round_reviewers(e: &Pr, cfg: &Config) -> Vec<Reviewer> {
             return rs;
         }
     }
-    let list: Vec<_> = if e.state == "reviewing" { cfg.reviewers.iter().take(1).collect() } else { cfg.reviewers.iter().collect() };
+    let repo_reviewers = cfg.reviewers_for(&e.repo);
+    let list: Vec<_> = if e.state == "reviewing" { repo_reviewers.iter().take(1).collect() } else { repo_reviewers.iter().collect() };
     list.into_iter()
         .map(|cr| {
             let mut r = match e.reviewers.get(&cr.name) {
@@ -828,7 +829,7 @@ async fn open_reviewer(
     let checkout = &cfg.repos[&e.repo].checkout;
     let dirs: Vec<PathBuf> = [checkout.join(".git/worktrees")].into_iter().filter(|d| d.exists()).collect();
     let caches = shared_caches(cfg);
-    let extra = cfg.reviewer(&r.name).map(|c| c.extra_args.clone()).unwrap_or_default();
+    let extra = cfg.reviewer_for(&e.repo, &r.name).map(|c| c.extra_args.clone()).unwrap_or_default();
     let title = format!("wheelhouse review {}{}", e.key(), if r.primary { String::new() } else { format!(" {}", r.name) });
     let l = agentcli::reviewer(
         cfg,
@@ -1172,8 +1173,9 @@ pub async fn start_checker(shared: &Shared, key: &str) -> Result<()> {
     if let (Some(b), Some(s)) = (pane_block(shared, &e, e.checker_block.as_deref(), Some(&check_label)), e.session_id.clone().or_else(|| panes::session(shared))) {
         panes::close(&s, &b).await;
     }
+    let checker_agent = cfg.checker_for(&e.repo);
     let title = format!("wheelhouse review {} round {round} check", e.key());
-    let l = agentcli::checker(&cfg, &primary, &others, e.checker_effort.as_deref(), mode == "auto", &title);
+    let l = agentcli::checker(&cfg, &e.repo, &primary, &others, e.checker_effort.as_deref(), mode == "auto", &title);
     let primary_block = rs.first().and_then(|r| pane_block(shared, &e, r.block.as_deref(), r.pane.as_deref()));
     let place = match &primary_block {
         Some(b) => Place::Beside { anchor: b, dir: "left" },
@@ -1183,7 +1185,7 @@ pub async fn start_checker(shared: &Shared, key: &str) -> Result<()> {
     let since = epoch();
     let created = panes::open(shared, &check_label, &primary.to_string_lossy(), &l.argv, place).await?;
     let prompt = CHECKER_PROMPT.replace("{n}", &round.to_string());
-    adopt(shared, &e, &docket, &cfg.checker, &created, &check_label, &primary, &prompt, "checker", round, None);
+    adopt(shared, &e, &docket, checker_agent, &created, &check_label, &primary, &prompt, "checker", round, None);
     let ok = match panes::settled(shared, &created.block_id, Duration::from_secs(120)).await {
         Ok(s) if s == "blocked" => Err(anyhow!("it's waiting on a prompt")),
         Ok(_) => panes::deliver(shared, &created.session_id, &created.block_id, &prompt).await,
@@ -1192,24 +1194,24 @@ pub async fn start_checker(shared: &Shared, key: &str) -> Result<()> {
     if let Err(why) = ok {
         let tail = panes::tail(&created.session_id, &created.block_id).await;
         panes::close(&created.session_id, &created.block_id).await;
-        bail!("the checker ({}) didn't start: {why:#}\n{}", program(&cfg.checker), last_lines(&tail, 6));
+        bail!("the checker ({}) didn't start: {why:#}\n{}", program(checker_agent), last_lines(&tail, 6));
     }
     // The checker is at work: VERIFYING is its status now.
     status_held.keep();
-    let session = if cfg.checker == "codex" {
+    let session = if checker_agent == "codex" {
         wait_codex_thread(&primary, since).await
-    } else if cfg.checker == "agy" {
+    } else if checker_agent == "agy" {
         panes::agy_session(shared, &created.block_id, &primary, since).await
     } else {
         l.session.or_else(|| shared.lock().agents.by_block.get(&created.block_id).and_then(|t| t.session.clone()))
     };
-    if cfg.checker == "codex"
+    if checker_agent == "codex"
         && let Some(t) = &session
     {
         e.checker_threads.push(t.clone());
     }
     e.checker_session = session;
-    e.checker_agent = Some(cfg.checker.clone());
+    e.checker_agent = Some(checker_agent.to_string());
     e.checker_post = Some(mode.to_string());
     e.post_decision = None;
     e.phase = Some("checking".into());

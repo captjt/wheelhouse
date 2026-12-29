@@ -65,8 +65,9 @@ fn collect_data(
         if v.is_null() {
             continue;
         }
-        // Normalize legacy `reviewer = "claude"` -> `reviewers = ["claude"]`.
-        if path.is_empty() && k == "reviewer" {
+        // Normalize legacy `reviewer = "claude"` -> `reviewers = ["claude"]` (global or per-repo).
+        let is_repo_level = path.len() == 2 && path[0] == "repos";
+        if (path.is_empty() || is_repo_level) && k == "reviewer" {
             if obj.contains_key("reviewers") {
                 continue;
             }
@@ -74,7 +75,8 @@ fn collect_data(
                 let already = set_val.and_then(|sv| sv.get("reviewers")).is_some_and(|x| !x.is_null());
                 if !already {
                     out.insert("reviewers".into(), json!([s]));
-                    keys.push("review.reviewers".into());
+                    let target = if is_repo_level { format!("review.repos.{}.reviewers", path[1]) } else { "review.reviewers".into() };
+                    keys.push(target);
                 }
             }
             continue;

@@ -564,6 +564,8 @@ pub fn status(shared: &Shared) -> Value {
             "reviewers": c.reviewers.iter().map(|r| json!({ "name": r.name, "agent": r.agent })).collect::<Vec<_>>(),
             "checker": c.checker, "post": c.post.kind(), "max_rounds": c.max_rounds, "poll_seconds": c.poll_seconds,
             "repo_posts": c.repos.iter().filter_map(|(slug, r)| r.post.as_ref().map(|p| (slug.clone(), p.json()))).collect::<serde_json::Map<String, Value>>(),
+            "repo_reviewers": c.repos.iter().filter_map(|(slug, r)| r.reviewers.as_ref().map(|rs| (slug.clone(), json!(rs.iter().map(|x| json!({ "name": x.name, "agent": x.agent })).collect::<Vec<_>>())))).collect::<serde_json::Map<String, Value>>(),
+            "repo_checkers": c.repos.iter().filter_map(|(slug, r)| r.checker.as_ref().map(|(a, _)| (slug.clone(), json!(a)))).collect::<serde_json::Map<String, Value>>(),
         })),
         "config_error": top["config_error"],
         "last_scan_at": top["last_scan_at"],
