@@ -394,12 +394,14 @@ pub fn command(shared: &Shared, name: &str, cmd: &ProviderCommand) -> std::resul
 ///   retires the old key, revokes old tokens, and reactivates a `revoked` row.
 /// - Never reactivates a `revoked` row when the key is unchanged or absent.
 /// - Returns the row's current `EnrollmentGen`.
+#[allow(clippy::too_many_arguments)]
 pub fn upsert_sandbox_worker(
     c: &Connection,
     provider: ProviderId,
     sandbox: &str,
     worker: WorkerId,
     receipt_key: Option<&str>,
+    receipt_pubkey: Option<&str>,
     pool_caps: Option<&Capabilities>,
     at: &str,
 ) -> Result<crate::execution::ids::EnrollmentGen> {
@@ -447,25 +449,26 @@ pub fn upsert_sandbox_worker(
                 let wp = cs::worker_principal(worker);
                 c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&wp])?;
                 enroll::archive_principal(c, &wp, row.enrollment)?;
-                enroll::worker_keys(c, worker, Some((row.enrollment, row.key.as_deref())), next, receipt_key.unwrap(), at)?;
+                enroll::worker_keys(c, worker, Some((row.enrollment, row.key.as_deref(), row.pubkey.as_deref())), next, receipt_key.unwrap(), receipt_pubkey, at)?;
                 super::agent_api::revoke_worker(c, worker, at)?;
                 c.execute(
-                    "UPDATE exec_workers SET label = ?2, key = ?3, enrollment = ?4, state = 'active', grant_json = ?5,
-                       capabilities = COALESCE(?6, capabilities), provider_id = ?7, sandbox = ?8,
+                    "UPDATE exec_workers SET label = ?2, key = ?3, pubkey = ?4, enrollment = ?5, state = 'active', grant_json = ?6,
+                       capabilities = COALESCE(?7, capabilities), provider_id = ?8, sandbox = ?9,
                        session_id = NULL, boot_id = NULL, connection = 0, commands_acked = 0, inventory_rev = 0,
-                       obs_quality = 'unknown', volume_released_at = NULL, updated_at = ?9 WHERE worker_id = ?1",
-                    params![worker.hex(), label, receipt_key, i64::from(next), grant_s, caps_s, provider.hex(), sandbox, at],
+                       obs_quality = 'unknown', volume_released_at = NULL, updated_at = ?10 WHERE worker_id = ?1",
+                    params![worker.hex(), label, receipt_key, receipt_pubkey, i64::from(next), grant_s, caps_s, provider.hex(), sandbox, at],
                 )?;
                 next
             } else {
                 let new_key = receipt_key.map(str::to_string).or(row.key.clone());
+                let new_pub = if receipt_key.is_some() { receipt_pubkey.map(str::to_string) } else { row.pubkey.clone() };
                 c.execute(
-                    "UPDATE exec_workers SET label = ?2, key = COALESCE(?3, key), grant_json = ?4,
-                       capabilities = COALESCE(?5, capabilities), provider_id = ?6, sandbox = ?7, updated_at = ?8 WHERE worker_id = ?1",
-                    params![worker.hex(), label, new_key, grant_s, caps_s, provider.hex(), sandbox, at],
+                    "UPDATE exec_workers SET label = ?2, key = COALESCE(?3, key), pubkey = ?4, grant_json = ?5,
+                       capabilities = COALESCE(?6, capabilities), provider_id = ?7, sandbox = ?8, updated_at = ?9 WHERE worker_id = ?1",
+                    params![worker.hex(), label, new_key, new_pub, grant_s, caps_s, provider.hex(), sandbox, at],
                 )?;
                 if let Some(k) = receipt_key {
-                    enroll::worker_keys(c, worker, None, row.enrollment, k, at)?;
+                    enroll::worker_keys(c, worker, None, row.enrollment, k, receipt_pubkey, at)?;
                 }
                 row.enrollment
             };
@@ -473,12 +476,12 @@ pub fn upsert_sandbox_worker(
         }
         None => {
             c.execute(
-                "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, capabilities, provider_id, sandbox, created_at, updated_at)
-                 VALUES (?1, 'sandbox', ?2, ?3, 1, 'active', ?4, ?5, ?6, ?7, ?8, ?8)",
-                params![worker.hex(), label, receipt_key, grant_s, caps_s, provider.hex(), sandbox, at],
+                "INSERT INTO exec_workers (worker_id, kind, label, key, pubkey, enrollment, state, grant_json, capabilities, provider_id, sandbox, created_at, updated_at)
+                 VALUES (?1, 'sandbox', ?2, ?3, ?4, 1, 'active', ?5, ?6, ?7, ?8, ?9, ?9)",
+                params![worker.hex(), label, receipt_key, receipt_pubkey, grant_s, caps_s, provider.hex(), sandbox, at],
             )?;
             if let Some(k) = receipt_key {
-                enroll::worker_keys(c, worker, None, 1, k, at)?;
+                enroll::worker_keys(c, worker, None, 1, k, receipt_pubkey, at)?;
             }
             Ok(1)
         }
@@ -685,7 +688,16 @@ mod tests {
         let key = Key::from_seed("prov", &[seed; 32]).unwrap();
         let enrolled = enroll::enroll(
             shared,
-            &enroll::Enroll { v: 1, code: inv.code, kind: enroll::EnrollKind::Provider, key: key.keyid(), label: label.into(), capabilities: None, prior: None },
+            &enroll::Enroll {
+                v: 1,
+                code: inv.code,
+                kind: enroll::EnrollKind::Provider,
+                key: key.keyid(),
+                pubkey: key.pubkey_base64(),
+                label: label.into(),
+                capabilities: None,
+                prior: None,
+            },
         )
         .unwrap();
         (ProviderId(enrolled.worker.0), key)
@@ -703,7 +715,7 @@ mod tests {
                 let open = s.sign(tx, &docket, "open", &Who::Owner, Some("test".into()), json!({ "title": "test" }), Vec::new())?;
                 tx.append_staged(&open)?;
                 let c = tx.conn();
-                upsert_sandbox_worker(c, provider, sandbox, worker, Some(&sbx_key.keyid()), None, &at)?;
+                upsert_sandbox_worker(c, provider, sandbox, worker, Some(&sbx_key.keyid()), sbx_key.pubkey_base64().as_deref(), None, &at)?;
                 let mut spec = crate::control::admit::tests::spec_a();
                 spec.placement = crate::execution::spec::Placement::Pool { pool: "yard:rex-claude".into(), requires: Default::default() };
                 let run_id = RunId(cs::new_id());
@@ -900,7 +912,16 @@ mod tests {
         let key = Key::from_seed("prov", &[seed; 32]).unwrap();
         let enrolled = enroll::enroll(
             shared,
-            &enroll::Enroll { v: 1, code: inv.code, kind: enroll::EnrollKind::Provider, key: key.keyid(), label: label.into(), capabilities: None, prior: None },
+            &enroll::Enroll {
+                v: 1,
+                code: inv.code,
+                kind: enroll::EnrollKind::Provider,
+                key: key.keyid(),
+                pubkey: key.pubkey_base64(),
+                label: label.into(),
+                capabilities: None,
+                prior: None,
+            },
         )
         .unwrap();
         (ProviderId(enrolled.worker.0), key)
@@ -1127,7 +1148,7 @@ mod tests {
         {
             let at = crate::time::now_ms();
             let core = shared.lock();
-            upsert_sandbox_worker(core.store.conn(), provider, "sb-rel", wid, Some(&sbx_key.keyid()), None, &at).unwrap();
+            upsert_sandbox_worker(core.store.conn(), provider, "sb-rel", wid, Some(&sbx_key.keyid()), sbx_key.pubkey_base64().as_deref(), None, &at).unwrap();
         }
         // Revoke while provider is NOT parked in an exchange.
         let rev = cs::provider(shared.lock().store.conn(), provider).unwrap().unwrap().revision;
@@ -1194,16 +1215,16 @@ mod tests {
         {
             let core = shared.lock();
             let c = core.store.conn();
-            upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k1.keyid()), None, &at).unwrap();
+            upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k1.keyid()), k1.pubkey_base64().as_deref(), None, &at).unwrap();
             // Push a pending command on enrollment 1's stream (cmd_seq = 1).
             cs::outbox_push(c, &cs::worker_principal(wid), Lane::Control, None, None, Command::Drain(wire::Drain { reason: "old".into() }), &at).unwrap();
             // Mark revoked, then upsert with SAME key -> stays revoked!
             c.execute("UPDATE exec_workers SET state = 'revoked' WHERE worker_id = ?1", [wid.hex()]).unwrap();
-            let _ = upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k1.keyid()), None, &at);
+            let _ = upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k1.keyid()), k1.pubkey_base64().as_deref(), None, &at);
             assert_eq!(cs::worker(c, wid).unwrap().unwrap().state, "revoked", "same key must not reactivate revoked sandbox");
 
             // Upsert with NEW key -> reactivates, raises enrollment to 2, archives old outbox so next cmd_seq is 1!
-            upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k2.keyid()), None, &at).unwrap();
+            upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k2.keyid()), k2.pubkey_base64().as_deref(), None, &at).unwrap();
             let row = cs::worker(c, wid).unwrap().unwrap();
             assert_eq!(row.state, "active");
             assert_eq!(row.enrollment, 2, "new receipt_key must raise sandbox enrollment");
@@ -1215,7 +1236,7 @@ mod tests {
             // Quarantined row must NEVER be cleared by upsert, even with a new key.
             let k3 = Key::from_seed("sbx-k3", &[13u8; 32]).unwrap();
             c.execute("UPDATE exec_workers SET state = 'quarantined' WHERE worker_id = ?1", [wid.hex()]).unwrap();
-            let _ = upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k3.keyid()), None, &at);
+            let _ = upsert_sandbox_worker(c, provider, "sb-recreate", wid, Some(&k3.keyid()), k3.pubkey_base64().as_deref(), None, &at);
             assert_eq!(cs::worker(c, wid).unwrap().unwrap().state, "quarantined", "upsert must never clear quarantined");
         }
 
@@ -1229,13 +1250,31 @@ mod tests {
         let inv = enroll::invite(&shared, enroll::InviteRequest { label: "yard".into(), kind: enroll::EnrollKind::Provider, rotate: false, grant: None, ttl_s: None }).unwrap();
         let same_res = enroll::enroll(
             &shared,
-            &enroll::Enroll { v: 1, code: inv.code.clone(), kind: enroll::EnrollKind::Provider, key: pkey.keyid(), label: "yard".into(), capabilities: None, prior: None },
+            &enroll::Enroll {
+                v: 1,
+                code: inv.code.clone(),
+                kind: enroll::EnrollKind::Provider,
+                key: pkey.keyid(),
+                pubkey: pkey.pubkey_base64(),
+                label: "yard".into(),
+                capabilities: None,
+                prior: None,
+            },
         );
         assert!(same_res.is_err(), "re-enrolling a revoked provider with its old key must be refused");
         let new_key = Key::from_seed("prov-new", &[75u8; 32]).unwrap();
         let ok_res = enroll::enroll(
             &shared,
-            &enroll::Enroll { v: 1, code: inv.code, kind: enroll::EnrollKind::Provider, key: new_key.keyid(), label: "yard".into(), capabilities: None, prior: None },
+            &enroll::Enroll {
+                v: 1,
+                code: inv.code,
+                kind: enroll::EnrollKind::Provider,
+                key: new_key.keyid(),
+                pubkey: new_key.pubkey_base64(),
+                label: "yard".into(),
+                capabilities: None,
+                prior: None,
+            },
         );
         assert!(ok_res.is_ok(), "re-enrolling a revoked provider with a new key must succeed: {ok_res:?}");
     }
@@ -1277,7 +1316,8 @@ mod tests {
         let (provider, pkey) = r2_enroll_provider(&shared, "yard", 77);
         let now_ms = crate::time::unix_ms();
         let now_s = now_ms / 1000;
-        let check = enroll::SandboxCheck { control, provider, provider_key: &pkey.keyid(), gone: false, now_ms };
+        let pkey_pub = pkey.pubkey_base64();
+        let check = enroll::SandboxCheck { control, provider, provider_key: &pkey.keyid(), provider_pubkey: pkey_pub.as_deref(), gone: false, now_ms };
 
         // Invalid sandbox names refused by verify_sandbox.
         for bad in ["", "bad\nname", "has space", "a/b", &"x".repeat(129)] {
@@ -1335,7 +1375,7 @@ mod tests {
         {
             let at = crate::time::now_ms();
             let core = shared.lock();
-            upsert_sandbox_worker(core.store.conn(), provider, "sb-drain", wid, Some(&sbx_key.keyid()), None, &at).unwrap();
+            upsert_sandbox_worker(core.store.conn(), provider, "sb-drain", wid, Some(&sbx_key.keyid()), sbx_key.pubkey_base64().as_deref(), None, &at).unwrap();
         }
         // Drain the provider.
         command(

@@ -1144,6 +1144,7 @@ impl SimWorker {
             code: code.to_string(),
             kind: EnrollKind::Host,
             key: new_key.keyid(),
+            pubkey: new_key.pubkey_base64(),
             label: self.label.clone(),
             capabilities: Some(self.capabilities()),
             prior: Some(Prior { worker: self.worker_id, enrollment: old_enrollment, sig }),
@@ -1252,9 +1253,11 @@ impl SimWorld {
         let inv_req: InviteRequest = serde_json::from_value(json!({ "label": label, "grant": grant_json }))?;
         let inv = enroll::invite(&self.shared, inv_req).map_err(|d| anyhow!("invite {label}: {d:?}"))?;
         let key = Key::from_seed("worker", &self.rng.seed32())?;
-        let enrolled =
-            enroll::enroll(&self.shared, &Enroll { v: 1, code: inv.code, kind: EnrollKind::Host, key: key.keyid(), label: label.to_string(), capabilities: None, prior: None })
-                .map_err(|d| anyhow!("enroll {label}: {d:?}"))?;
+        let enrolled = enroll::enroll(
+            &self.shared,
+            &Enroll { v: 1, code: inv.code, kind: EnrollKind::Host, key: key.keyid(), pubkey: key.pubkey_base64(), label: label.to_string(), capabilities: None, prior: None },
+        )
+        .map_err(|d| anyhow!("enroll {label}: {d:?}"))?;
 
         let wdir = self.dir.0.join(format!("worker-{label}-{idx}"));
         let (mut journal, _) = Journal::open(&wdir)?;
@@ -1707,7 +1710,16 @@ mod tests {
             let inv = enroll::invite(&w.shared, inv_req).unwrap();
             let enrolled = enroll::enroll(
                 &w.shared,
-                &Enroll { v: 1, code: inv.code, kind: EnrollKind::Host, key: real_w.signer.keyid(), label: "real-w1".into(), capabilities: None, prior: None },
+                &Enroll {
+                    v: 1,
+                    code: inv.code,
+                    kind: EnrollKind::Host,
+                    key: real_w.signer.keyid(),
+                    pubkey: real_w.signer.key().pubkey_base64(),
+                    label: "real-w1".into(),
+                    capabilities: None,
+                    prior: None,
+                },
             )
             .unwrap();
             let real_link = SimLink::new(w.shared.clone(), w.control, enrolled.worker, enrolled.enrollment, real_w.signer.clone(), w.clock.clone());

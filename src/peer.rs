@@ -199,6 +199,7 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
 /// - `POST /api/v1/effects/{effect}/commands`
 /// - `POST /api/v1/lineages/{lineage}/commands`
 /// - `PUT` / `DELETE /api/v1/pools/{name}`
+/// - `POST /api/v1/control/rotate-key`
 /// - `POST /api/v1/workers/invites`
 /// - `POST /api/v1/workers/{worker}/commands`
 /// - `POST /api/v1/workers/{worker}/adopt`
@@ -220,6 +221,7 @@ pub fn acts_on_owner_gate(method: &Method, path: &str) -> bool {
             parts.as_slice(),
             ["", "api", "v1", "effects", _, "commands"]
                 | ["", "api", "v1", "lineages", _, "commands"]
+                | ["", "api", "v1", "control", "rotate-key"]
                 | ["", "api", "v1", "workers", "invites"]
                 | ["", "api", "v1", "workers", _, "commands"]
                 | ["", "api", "v1", "workers", _, "adopt"]

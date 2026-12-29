@@ -609,4 +609,53 @@ mod tests {
         assert!(hex_part.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
         assert_eq!(std::fs::metadata(&setup_path).unwrap().permissions().mode() & 0o777, 0o600);
     }
+
+    #[test]
+    fn mldsa65_envelopes_paginate_cleanly_within_page_bytes_and_max_envelope() {
+        let jordan = Key::generate_alg("owner", crate::crypto::Algorithm::MlDsa65);
+        let mut l = create(&jordan);
+        let sam = Key::generate_alg("owner", crate::crypto::Algorithm::MlDsa65);
+        invite_and_join(&mut l, ("jordan", &jordan), "sam", "member", &sam).unwrap();
+
+        let setup = std::env::temp_dir().join(format!("wh-test-page-setup-{}", crate::record::hex::encode(&crate::crypto::random32()[..8])));
+        let _gone = crate::hub::TestDir(setup.clone());
+        let mut ws = Ws::open(Store::in_memory().unwrap(), setup).unwrap();
+        ws.roster = Some(l.roster.clone());
+        ws.reserved.insert("ACME-1".into(), "jordan".into());
+
+        // Order a share plus 180 ~28 KiB ML-DSA-65 notes (~5 MiB total > PAGE_BYTES = 4 MiB)
+        // so `page()` splits cleanly across multiple pages while keeping every envelope << MAX_ENVELOPE.
+        let mut share = Entry::new("ACME-1", "share", &now_at(), Actor::new("person", "jordan"));
+        share.data = json!({ "owners": ["jordan"], "title": "PQ pagination" });
+        let share_env = Envelope::sign(&share.to_bytes(), &jordan).to_string_compact();
+        assert!(share_env.len() < roster::MAX_ENVELOPE);
+        ws.order_shared("ACME-1", &share_env).unwrap();
+
+        let body_chunk = "p".repeat(20_000);
+        for i in 0..180 {
+            let mut e = Entry::new("ACME-1", "note", &now_at(), Actor::new("person", "jordan"));
+            e.body = Some(format!("note-{i}:{body_chunk}"));
+            let env = Envelope::sign(&e.to_bytes(), &jordan).to_string_compact();
+            assert!(env.len() > 4_400 && env.len() < roster::MAX_ENVELOPE);
+            ws.order_shared("ACME-1", &env).unwrap();
+        }
+
+        let mut after = 0i64;
+        let mut collected = Vec::new();
+        let mut pages = 0usize;
+        while after < 181 {
+            let p = page(&ws.store, "ACME-1", after).unwrap();
+            let batch: Vec<Stored> = serde_json::from_value(p["entries"].clone()).unwrap();
+            assert!(!batch.is_empty());
+            let page_bytes: usize = batch.iter().map(|s| s.envelope.len()).sum();
+            assert!(page_bytes <= PAGE_BYTES || batch.len() == 1, "page exceeded PAGE_BYTES: {page_bytes}");
+            after = batch.last().unwrap().seq;
+            collected.extend(batch);
+            pages += 1;
+        }
+        assert!(pages >= 2, "expected multiple pages over 4 MiB boundary (got {pages})");
+        assert_eq!(collected.len(), 181);
+        let rep = crate::record::verify::verify_with("ACME-1", &collected, |k| l.roster.pubkey_of(k));
+        assert!(rep.ok, "re-assembled ML-DSA-65 pages failed verify: {:?}", rep.problems);
+    }
 }

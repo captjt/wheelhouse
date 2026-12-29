@@ -905,6 +905,9 @@ pub const M5_COLUMNS: &[(&str, &str)] = &[
     ("exec_workers", "volume_released_at TEXT"),
     ("exec_workers", "config_json TEXT NOT NULL DEFAULT '{}'"),
     ("exec_workers", "config_report_json TEXT"),
+    ("exec_workers", "pubkey TEXT"),
+    ("exec_worker_keys", "pubkey TEXT"),
+    ("exec_providers", "pubkey TEXT"),
 ];
 
 /// M5's indexes and additive tables (closed-docket sandbox sweep + owner tokens).
@@ -1238,17 +1241,19 @@ pub struct WorkerRow {
     pub kind: String,
     pub label: String,
     pub key: Option<String>,
+    pub pubkey: Option<String>,
     pub enrollment: u32,
     pub state: String,
 }
 
 pub fn worker(c: &Connection, w: WorkerId) -> Result<Option<WorkerRow>> {
-    let row: Option<(String, String, String, Option<String>, u32, String)> = c
-        .query_row("SELECT worker_id, kind, label, key, enrollment, state FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+    type Raw = (String, String, String, Option<String>, Option<String>, u32, String);
+    let row: Option<Raw> = c
+        .query_row("SELECT worker_id, kind, label, key, pubkey, enrollment, state FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
         })
         .optional()?;
-    row.map(|(w, kind, label, key, enrollment, state)| Ok(WorkerRow { worker_id: id(&w, WorkerId)?, kind, label, key, enrollment, state })).transpose()
+    row.map(|(w, kind, label, key, pubkey, enrollment, state)| Ok(WorkerRow { worker_id: id(&w, WorkerId)?, kind, label, key, pubkey, enrollment, state })).transpose()
 }
 
 /// Read the current `Grant` for `w`, if present.
@@ -1276,6 +1281,7 @@ pub struct ProviderRow {
     pub kind: String,
     pub label: String,
     pub key: String,
+    pub pubkey: Option<String>,
     pub enrollment: u32,
     pub state: String,
     pub revision: u64,
@@ -1286,20 +1292,21 @@ pub struct ProviderRow {
 }
 
 pub fn provider(c: &Connection, p: crate::execution::ids::ProviderId) -> Result<Option<ProviderRow>> {
-    type Raw = (String, String, String, String, u32, String, i64, String, Option<String>, Option<String>, String);
+    type Raw = (String, String, String, String, Option<String>, u32, String, i64, String, Option<String>, Option<String>, String);
     let row: Option<Raw> = c
         .query_row(
-            "SELECT provider_id, kind, label, key, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality FROM exec_providers WHERE provider_id = ?1",
+            "SELECT provider_id, kind, label, key, pubkey, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality FROM exec_providers WHERE provider_id = ?1",
             [p.hex()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
         )
         .optional()?;
-    row.map(|(pid, kind, label, key, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality)| {
+    row.map(|(pid, kind, label, key, pubkey, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality)| {
         Ok(ProviderRow {
             provider_id: id(&pid, crate::execution::ids::ProviderId)?,
             kind,
             label,
             key,
+            pubkey,
             enrollment,
             state,
             revision: revision.max(0) as u64,
@@ -1324,12 +1331,13 @@ pub fn sandbox_worker_info(c: &Connection, w: WorkerId) -> Result<Option<(crate:
 
 /// The sandbox worker row for `(provider, sandbox)`, if one exists.
 pub fn sandbox_worker_by(c: &Connection, p: crate::execution::ids::ProviderId, sandbox: &str) -> Result<Option<WorkerRow>> {
-    let row: Option<(String, String, String, Option<String>, u32, String)> = c
-        .query_row("SELECT worker_id, kind, label, key, enrollment, state FROM exec_workers WHERE provider_id = ?1 AND sandbox = ?2", params![p.hex(), sandbox], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+    type Raw = (String, String, String, Option<String>, Option<String>, u32, String);
+    let row: Option<Raw> = c
+        .query_row("SELECT worker_id, kind, label, key, pubkey, enrollment, state FROM exec_workers WHERE provider_id = ?1 AND sandbox = ?2", params![p.hex(), sandbox], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
         })
         .optional()?;
-    row.map(|(w, kind, label, key, enrollment, state)| Ok(WorkerRow { worker_id: id(&w, WorkerId)?, kind, label, key, enrollment, state })).transpose()
+    row.map(|(w, kind, label, key, pubkey, enrollment, state)| Ok(WorkerRow { worker_id: id(&w, WorkerId)?, kind, label, key, pubkey, enrollment, state })).transpose()
 }
 
 /// The embedded worker, once the control plane has enrolled it.
@@ -1348,6 +1356,12 @@ const META_EMBEDDED_PROJECTS_MIGRATED: &str = "exec.embedded_projects_migrated";
 /// label and key are kept up to date. A worker ID other than the one named
 /// is refused: one embedded worker per control plane.
 pub fn enroll_embedded(c: &Connection, worker: WorkerId, label: &str, key: &str, at: &str) -> Result<()> {
+    enroll_embedded_with_pub(c, worker, label, key, None, at)
+}
+
+/// Like [`enroll_embedded`], also storing the optional base64 raw public key
+/// (`Some` for ML-DSA-65, `None` for legacy Ed25519).
+pub fn enroll_embedded_with_pub(c: &Connection, worker: WorkerId, label: &str, key: &str, pubkey: Option<&str>, at: &str) -> Result<()> {
     if let Some(had) = embedded_worker(c)?
         && had != worker
     {
@@ -1361,10 +1375,10 @@ pub fn enroll_embedded(c: &Connection, worker: WorkerId, label: &str, key: &str,
         "trust": "owner",
     });
     c.execute(
-        "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at)
-         VALUES (?1, 'embedded', ?2, ?3, 1, 'active', ?4, ?5, ?5)
-         ON CONFLICT (worker_id) DO UPDATE SET label = ?2, key = ?3, updated_at = ?5",
-        params![worker.hex(), label, key, grant.to_string(), at],
+        "INSERT INTO exec_workers (worker_id, kind, label, key, pubkey, enrollment, state, grant_json, created_at, updated_at)
+         VALUES (?1, 'embedded', ?2, ?3, ?4, 1, 'active', ?5, ?6, ?6)
+         ON CONFLICT (worker_id) DO UPDATE SET label = ?2, key = ?3, pubkey = ?4, updated_at = ?6",
+        params![worker.hex(), label, key, pubkey, grant.to_string(), at],
     )?;
     let migrated: Option<String> = c.query_row("SELECT v FROM meta WHERE k = ?1", [META_EMBEDDED_PROJECTS_MIGRATED], |r| r.get(0)).optional()?;
     if migrated.is_none() {

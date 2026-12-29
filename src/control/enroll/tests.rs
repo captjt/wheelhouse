@@ -14,7 +14,7 @@ fn invite_req(label: &str) -> InviteRequest {
 }
 
 fn enroll_req(code: &str, key: &Key) -> Enroll {
-    Enroll { v: 1, code: code.into(), kind: EnrollKind::Host, key: key.keyid(), label: "mbp".into(), capabilities: None, prior: None }
+    Enroll { v: 1, code: code.into(), kind: EnrollKind::Host, key: key.keyid(), pubkey: key.pubkey_base64(), label: "mbp".into(), capabilities: None, prior: None }
 }
 
 fn cmd(action: &str, enrollment: EnrollmentGen, reason: Option<&str>) -> WorkerCommand {
@@ -88,10 +88,15 @@ async fn a_code_enrolls_once_and_anything_else_is_403_with_nothing_more() {
     let key = laptop_key();
     let e = enroll(&shared, &enroll_req(&i.code, &key)).unwrap();
     let (_, fp) = parse_code(&i.code).unwrap();
-    assert_eq!(fingerprint(&e.control_key).unwrap(), fp);
-    assert!(verify_lines(&e.control_key, &e.signed_lines(&key.keyid(), &i.code), &e.signature));
-    assert!(!verify_lines(&e.control_key, &e.signed_lines(&Key::from_seed("worker", &[1u8; 32]).unwrap().keyid(), &i.code), &e.signature), "it names the worker's key");
-    assert!(!verify_lines(&e.control_key, &e.signed_lines(&key.keyid(), &format!("{}x", i.code)), &e.signature), "it names the code it answers");
+    assert!(e.control_key.starts_with("mldsa65:"), "default control key is ML-DSA-65: {}", e.control_key);
+    assert!(e.control_pubkey.is_some(), "ML-DSA-65 Enrolled carries control_pubkey");
+    assert_eq!(fingerprint_wire(&e.control_key, e.control_pubkey.as_deref()).unwrap(), fp);
+    assert!(verify_wire(&e.control_key, e.control_pubkey.as_deref(), &e.signed_lines(&key.keyid(), &i.code), &e.signature));
+    assert!(
+        !verify_wire(&e.control_key, e.control_pubkey.as_deref(), &e.signed_lines(&Key::from_seed("worker", &[1u8; 32]).unwrap().keyid(), &i.code), &e.signature),
+        "it names the worker's key"
+    );
+    assert!(!verify_wire(&e.control_key, e.control_pubkey.as_deref(), &e.signed_lines(&key.keyid(), &format!("{}x", i.code)), &e.signature), "it names the code it answers");
     assert_eq!((e.enrollment, e.authority), (1, 1));
     // Expired: an invite whose time passed.
     let old = invite(&shared, invite_req("mini")).unwrap();
@@ -264,7 +269,7 @@ fn a_sandbox_credential_checks_as_the_contract_says() {
         exp,
     };
     let key = provider_key.keyid();
-    let check = SandboxCheck { control, provider, provider_key: &key, gone: false, now_ms };
+    let check = SandboxCheck { control, provider, provider_key: &key, provider_pubkey: None, gone: false, now_ms };
     let good = claim("sb-d12", now_ms / 1000 + 600);
     let cred = sandbox_credential(&provider_key, &good);
     assert!(cred.starts_with(SANDBOX_PREFIX));
@@ -300,7 +305,7 @@ fn a_sandbox_credential_checks_as_the_contract_says() {
 }
 
 fn check_clone<'a>(c: &SandboxCheck<'a>) -> SandboxCheck<'a> {
-    SandboxCheck { control: c.control, provider: c.provider, provider_key: c.provider_key, gone: c.gone, now_ms: c.now_ms }
+    SandboxCheck { control: c.control, provider: c.provider, provider_key: c.provider_key, provider_pubkey: c.provider_pubkey, gone: c.gone, now_ms: c.now_ms }
 }
 
 /// A sandbox credential with `exp > now + 600 s` is
@@ -314,7 +319,7 @@ fn sandbox_credential_total_life_is_at_most_15_minutes() {
     let provider = ProviderId(cs::new_id());
     let t0_s = 1_800_000_000i64;
     let key = provider_key.keyid();
-    let check_at = |s: i64| SandboxCheck { control, provider, provider_key: &key, gone: false, now_ms: s * 1000 };
+    let check_at = |s: i64| SandboxCheck { control, provider, provider_key: &key, provider_pubkey: None, gone: false, now_ms: s * 1000 };
     let rk = receipt_key_fingerprint(&Key::from_seed("sbx-bound-rk", &[23u8; 32]).unwrap().keyid());
     let mint = |exp: i64| {
         sandbox_credential(
@@ -536,4 +541,250 @@ fn premerge_adopt_pane_rejects_closed_held_protocol_dockets_and_preserves_pendin
         let ended_after: Option<String> = core.store.conn().query_row("SELECT ended_at FROM exec_adopted_panes WHERE binding_id = ?1", [&bid_s], |r| r.get(0)).unwrap();
         assert!(ended_after.is_some(), "after AdoptPane is acked, missing pane must expire");
     }
+}
+
+/// S-173: Mixed legacy Ed25519 + ML-DSA-65 host workers on the same ML-DSA-65
+/// control plane, ML-DSA-65 `whsbx1.` sandbox credentials (< 8 KiB), and
+/// ML-DSA-65 sandbox DSSE receipt verification through `admit::verified_receipt`.
+#[tokio::test]
+async fn s173_mixed_ed25519_and_mldsa65_workers_and_sandbox_receipts() {
+    use crate::execution::ids::{OfferId, RunId};
+    use crate::execution::receipt::{Receipt, ReceiptClass};
+    use crate::execution::state::AttemptPhase;
+    use crate::execution::transition::AttemptKind;
+
+    let shared = hub();
+
+    // 1. Legacy Ed25519 worker and ML-DSA-65 worker coexist on the same control plane.
+    let ed_key = Key::from_seed("worker-ed", &[0x21u8; 32]).unwrap();
+    let pq_key = Key::generate("worker-pq");
+    assert!(ed_key.keyid().starts_with("ed25519:"));
+    assert!(pq_key.keyid().starts_with("mldsa65:"));
+
+    let c_ed = Caller::new(&shared, "legacy-mac", ed_key.clone());
+    let c_pq = Caller::new(&shared, "pq-mac", pq_key.clone());
+
+    // Tampered or missing pubkey on ML-DSA-65 enroll must be rejected.
+    let inv_bad = invite(&shared, invite_req("bad-pq")).unwrap();
+    let mut missing_pub = enroll_req(&inv_bad.code, &Key::generate("bad-pq"));
+    missing_pub.pubkey = None;
+    assert!(enroll(&shared, &missing_pub).is_err(), "mldsa65 enroll without pubkey must fail");
+    let mut wrong_pub = enroll_req(&inv_bad.code, &Key::generate("bad-pq2"));
+    wrong_pub.pubkey = Key::generate("other-pq").pubkey_base64();
+    assert!(enroll(&shared, &wrong_pub).is_err(), "mldsa65 enroll with mismatched pubkey must fail");
+
+    // Both workers register and exchange cleanly (ML-DSA-65 x-wh-sig > 128 chars works!).
+    let w_ed = register_http(&shared, &c_ed, BootId(cs::new_id()), "host-ed").await;
+    let w_pq = register_http(&shared, &c_pq, BootId(cs::new_id()), "host-pq").await;
+    let ex_pq_req = c_pq.request("POST", "/worker/v1/exchange", &exchange_body(&w_pq.header, 0, vec![], 0));
+    let pq_sig_len = ex_pq_req.headers().get("x-wh-sig").unwrap().to_str().unwrap().len();
+    assert!(pq_sig_len > 128 && pq_sig_len <= crate::crypto::MAX_SIG_B64_LEN, "ML-DSA-65 x-wh-sig len {pq_sig_len}");
+    assert_eq!(send(&shared, ex_pq_req).await.0, StatusCode::OK);
+    assert_eq!(send(&shared, c_ed.request("POST", "/worker/v1/exchange", &exchange_body(&w_ed.header, 0, vec![], 0))).await.0, StatusCode::OK);
+
+    // WorkerViews report accurate key_algorithm for each worker.
+    {
+        let core = shared.lock();
+        let v_ed = crate::control::views::worker_view(core.store.conn(), c_ed.worker, &crate::control::views::NoLinks, &core.clock.wall()).unwrap().unwrap();
+        let v_pq = crate::control::views::worker_view(core.store.conn(), c_pq.worker, &crate::control::views::NoLinks, &core.clock.wall()).unwrap().unwrap();
+        assert_eq!(v_ed.key_algorithm.as_deref(), Some("ed25519"));
+        assert_eq!(v_pq.key_algorithm.as_deref(), Some("mldsa65"));
+    }
+
+    // 2. ML-DSA-65 provider + ML-DSA-65 whsbx1. sandbox credential + ML-DSA-65 receipt verification.
+    let prov_key = Key::generate("provider-pq");
+    let prov_inv = invite(
+        &shared,
+        serde_json::from_value(json!({ "label": "yard", "kind": "provider", "grant": { "pools": ["yard:pq"], "projects": ["acme/*"], "roles": ["agent"] } })).unwrap(),
+    )
+    .unwrap();
+    let prov_enr = enroll(
+        &shared,
+        &Enroll {
+            v: 1,
+            code: prov_inv.code,
+            kind: EnrollKind::Provider,
+            key: prov_key.keyid(),
+            pubkey: prov_key.pubkey_base64(),
+            label: "yard".into(),
+            capabilities: None,
+            prior: None,
+        },
+    )
+    .unwrap();
+    let provider_id = ProviderId(prov_enr.worker.0);
+    {
+        let core = shared.lock();
+        let pv = crate::control::views::provider_view(core.store.conn(), provider_id, &crate::control::views::NoLinks, &core.clock.wall()).unwrap().unwrap();
+        assert_eq!(pv.key_algorithm.as_deref(), Some("mldsa65"));
+    }
+
+    let sbx_rk_key = Key::generate("sbx-receipt-pq");
+    let sbx_worker = sandbox_worker(provider_id, "sbx-pq-1");
+    let now_ms = crate::time::unix_ms();
+    let rk_fp = receipt_key_fingerprint_pk(sbx_rk_key.public_key());
+    let claim = SandboxClaim {
+        v: 1,
+        control: prov_enr.control,
+        provider: provider_id,
+        sandbox: "sbx-pq-1".into(),
+        worker: sbx_worker,
+        boot: BootId(cs::new_id()),
+        rk: rk_fp,
+        exp: now_ms / 1000 + 300,
+    };
+    let cred = sandbox_credential(&prov_key, &claim);
+    assert!(cred.starts_with(SANDBOX_PREFIX));
+    assert!(cred.len() < 8192, "ML-DSA-65 whsbx1. credential must fit under 8 KiB (got {})", cred.len());
+    let prov_kid = prov_key.keyid();
+    let prov_pub = prov_key.pubkey_base64();
+    let sbx_check = SandboxCheck { control: prov_enr.control, provider: provider_id, provider_key: &prov_kid, provider_pubkey: prov_pub.as_deref(), gone: false, now_ms };
+    assert_eq!(verify_sandbox(&cred, &sbx_check).unwrap(), claim);
+    // Tampered payload rejected.
+    let (p, s) = cred[SANDBOX_PREFIX.len()..].split_once('.').unwrap();
+    let mut tampered = B64URL.decode(p).unwrap();
+    tampered[0] ^= 0xff;
+    assert!(verify_sandbox(&format!("{SANDBOX_PREFIX}{}.{s}", B64URL.encode(&tampered)), &sbx_check).is_err());
+
+    // Register the sandbox worker with ML-DSA-65 receipt_key + receipt_pubkey and verify DSSE receipt via admit::verified_receipt.
+    let run_id = RunId(cs::new_id());
+    let attempt = AttemptRef { run: run_id, n: 1 };
+    let at = crate::time::now_ms();
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let enrollment =
+            crate::control::providers::upsert_sandbox_worker(c, provider_id, "sbx-pq-1", sbx_worker, Some(&sbx_rk_key.keyid()), sbx_rk_key.pubkey_base64().as_deref(), None, &at)
+                .unwrap();
+        assert_eq!(enrollment, 1);
+    }
+    let real_attempt = {
+        let mut core = shared.lock();
+        let acc =
+            crate::control::accept::submit_in(&mut core, &crate::control::admit::tests::submission(crate::control::admit::tests::spec_a(), "12121212121212121212121212121212"))
+                .unwrap();
+        let me = AttemptRef { run: acc.run, n: 1 };
+        cs::insert_attempt(
+            core.store.conn(),
+            &cs::NewAttempt {
+                run_id: acc.run,
+                n: 1,
+                worker_id: sbx_worker,
+                kind: AttemptKind::Remote,
+                phase: AttemptPhase::Running,
+                offer_id: Some(OfferId(cs::new_id())),
+                workspace_key: Some("folder:/tmp/sbx"),
+                placement: None,
+                at: &at,
+            },
+        )
+        .unwrap();
+        me
+    };
+    let receipt = Receipt {
+        v: 1,
+        control: prov_enr.control,
+        attempt: real_attempt,
+        worker: sbx_worker,
+        enrollment: 1,
+        boot: BootId(cs::new_id()),
+        binding: None,
+        class: ReceiptClass::ObservedExit,
+        outcome: Outcome::Exited,
+        reason: ReasonCode::AgentExited,
+        exit: Some(0),
+        events_through: 1,
+        workspace: wire::WorkspaceDisposition::Kept,
+        outputs: vec![],
+        at: at.clone(),
+    };
+    let signer = crate::worker::signer::ReceiptSigner::new(sbx_rk_key);
+    let env_json = signer.sign(&receipt);
+    let verified = crate::control::admit::verified_receipt(shared.lock().store.conn(), sbx_worker, real_attempt, &env_json).unwrap();
+    let got = verified.expect("ML-DSA-65 sandbox receipt must verify through admit::verified_receipt");
+    assert_eq!((got.attempt, got.worker, got.enrollment, got.outcome), (real_attempt, sbx_worker, 1, Outcome::Exited));
+    // A receipt signed by a different ML-DSA-65 key is refused.
+    let rogue_signer = crate::worker::signer::ReceiptSigner::new(Key::generate("rogue-sbx"));
+    let rogue_env = rogue_signer.sign(&receipt);
+    assert!(crate::control::admit::verified_receipt(shared.lock().store.conn(), sbx_worker, real_attempt, &rogue_env).unwrap().is_none());
+    let _ = attempt;
+}
+
+/// S-173: `rotate_control_key` and `POST /api/v1/control/rotate-key` upgrade a
+/// legacy Ed25519 `exec-control` key to ML-DSA-65 with a valid dual-signed
+/// `ControlKeyRollover`, notify only `crypto.pq.v1` workers, and enforce the owner gate.
+#[tokio::test]
+async fn s173_control_key_rollover_dual_signature_and_api() {
+    let shared = hub();
+    // Replace exec-control with a legacy Ed25519 key to simulate a pre-S-173 hub.
+    let old_ed = Key::from_seed(crate::hub::CONTROL_KEY, &[0x44u8; 32]).unwrap();
+    {
+        let mut core = shared.lock();
+        core.keys.insert(old_ed.clone());
+        let at = crate::time::now_ms();
+        core.store.put_key(&old_ed.keyid(), crate::hub::CONTROL_KEY, &at).unwrap();
+    }
+    let pq_worker = Caller::new(&shared, "pq-mbp", Key::generate("pq-mbp"));
+    let mut reg_pq = pq_worker.register_body(BootId(cs::new_id()), "host-pq");
+    reg_pq.minor_max = 1;
+    if let Some(caps) = reg_pq.capabilities.as_mut() {
+        caps.protocol.minor_max = 1;
+        caps.features.insert(wire::PQ_CRYPTO_FEATURE.into());
+    }
+    let (reg_st, _, _) = send(&shared, pq_worker.request("POST", "/worker/v1/register", &serde_json::to_vec(&reg_pq).unwrap())).await;
+    assert_eq!(reg_st, StatusCode::OK);
+    // Also insert a legacy non-PQ worker without `crypto.pq.v1`.
+    let old_worker = Caller::new(&shared, "old-mbp", Key::from_seed("old-mbp", &[0x55u8; 32]).unwrap());
+    {
+        let core = shared.lock();
+        core.store.conn_for_tests().execute("UPDATE exec_workers SET features = '[\"config.v1\"]' WHERE worker_id = ?1", [old_worker.worker.hex()]).unwrap();
+    }
+
+    // Owner gate: POST /api/v1/control/rotate-key is owner-gated and socket calls without peer credentials fail closed 403.
+    assert!(crate::peer::acts_on_owner_gate(&axum::http::Method::POST, "/api/v1/control/rotate-key"));
+    assert_eq!(crate::peer::guarded(&axum::http::Method::POST, "/api/v1/control/rotate-key"), Some(crate::peer::Guarded::OwnerGate));
+    let sock_no_peer = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/v1/control/rotate-key")
+        .header("host", "127.0.0.1:7500")
+        .header("x-wheelhouse", "cli")
+        .extension(crate::peer::OnSocket)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (st, _, _) = send(&shared, sock_no_peer).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "rotate-key must fail closed without owner peer");
+
+    // Owner call succeeds, upgrades exec-control to ML-DSA-65, and queues RotateControlKey only for pq-mbp.
+    let owner_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/v1/control/rotate-key")
+        .header("host", "127.0.0.1:7500")
+        .header("x-wheelhouse", "cli")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (st, _, body) = send(&shared, owner_req).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let rot: ControlKeyRotated = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rot.old_key, old_ed.keyid());
+    assert_eq!(rot.old_algorithm, "ed25519");
+    assert!(rot.new_key.starts_with("mldsa65:"));
+    assert_eq!(rot.new_algorithm, "mldsa65");
+    assert_eq!(rot.notified_workers, vec!["pq-mbp".to_string()]);
+    assert_eq!(rot.unsupported_workers, vec!["old-mbp".to_string()]);
+
+    // Verify dual signatures on the rollover proof and tamper resistance.
+    let lines = rot.rollover.signed_lines();
+    assert!(verify_lines_with(old_ed.public_key(), &lines, &rot.rollover.old_sig));
+    let new_pk = crate::crypto::PublicKey::from_wire(&rot.rollover.new_key, rot.rollover.new_pubkey.as_deref()).unwrap();
+    assert!(verify_lines_with(&new_pk, &lines, &rot.rollover.new_sig));
+    let mut forged = rot.rollover.clone();
+    forged.new_key = Key::generate("forged").keyid();
+    assert!(!verify_lines_with(old_ed.public_key(), &forged.signed_lines(), &forged.old_sig));
+
+    // Pending RotateControlKey queued only for pq-mbp, not old-mbp.
+    let core = shared.lock();
+    let pq_cmds = cs::outbox_pending(core.store.conn(), &cs::worker_principal(pq_worker.worker)).unwrap();
+    assert!(pq_cmds.iter().any(|c| matches!(&c.body, Command::RotateControlKey(r) if r.new_key == rot.new_key)));
+    let old_cmds = cs::outbox_pending(core.store.conn(), &cs::worker_principal(old_worker.worker)).unwrap();
+    assert!(old_cmds.is_empty(), "non-PQ worker must not receive RotateControlKey");
 }

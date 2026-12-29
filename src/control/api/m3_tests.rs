@@ -34,9 +34,9 @@ async fn get(shared: &Shared, uri: &str) -> (StatusCode, Value) {
 }
 
 /// `WorkerView`, every field present.
-const WORKER_FIELDS: [&str; 18] = [
+const WORKER_FIELDS: [&str; 19] = [
     "worker", "label", "kind", "state", "enrollment", "revision", "observation", "capacity", "charged", "slots", "capabilities", "grant", "pools", "runtimes", "link", "attempts",
-    "quarantine_reason", "last_seen_at",
+    "quarantine_reason", "last_seen_at", "key_algorithm",
 ];
 
 /// `GET /api/v1/workers` and `…/{worker}` serve the complete

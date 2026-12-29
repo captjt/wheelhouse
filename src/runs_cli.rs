@@ -1932,11 +1932,26 @@ pub fn worker(cmd: WorkerCmd) -> Result<()> {
     }
 }
 
+/// Human-readable signing key algorithm label (`ML-DSA-65` vs `Ed25519 (legacy)`).
+fn key_alg_label(alg_or_keyid: &str) -> Option<&'static str> {
+    if alg_or_keyid == "mldsa65" || alg_or_keyid.starts_with("mldsa65:") {
+        Some("ML-DSA-65")
+    } else if alg_or_keyid == "ed25519" || alg_or_keyid.starts_with("ed25519:") {
+        Some("Ed25519 (legacy)")
+    } else {
+        None
+    }
+}
+
 /// What `wh worker status` prints: the worker, its build, its Rex backend and
 /// why, each link, a rotation under way, what it holds, its worktrees.
 pub fn worker_status_text(v: &Value) -> String {
     let short = |v: &Value| v.as_str().map(|w| w[..8.min(w.len())].to_string()).unwrap_or_else(|| "?".into());
-    let mut out = format!("Worker {} · {} live\n", short(&v["worker"]), v["live"].as_u64().unwrap_or(0));
+    let key_alg = v["key_algorithm"].as_str().or_else(|| v["key"].as_str()).and_then(key_alg_label);
+    let mut out = match key_alg {
+        Some(alg) => format!("Worker {} · {} live · key {alg}\n", short(&v["worker"]), v["live"].as_u64().unwrap_or(0)),
+        None => format!("Worker {} · {} live\n", short(&v["worker"]), v["live"].as_u64().unwrap_or(0)),
+    };
     let ver = v["version"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let commit = v["commit"].as_str().and_then(usable_commit);
     let branch = v["branch"].as_str().and_then(usable_commit);
@@ -1970,7 +1985,8 @@ pub fn worker_status_text(v: &Value) -> String {
         let l = &c["link"];
         let state = l["state"].as_str().filter(|s| !s.is_empty()).unwrap_or(if c["stopped"].is_string() { "stopped" } else { "starting" });
         let ago = l["last_exchange_ms"].as_u64().map(|ms| format!(" · last exchange {} s ago", ms / 1000)).unwrap_or_default();
-        out.push_str(&format!("  {} as {} · {state}{ago} · enrollment {}\n", c["endpoint"].as_str().unwrap_or("?"), c["label"].as_str().unwrap_or("?"), c["enrollment"]));
+        let ctrl_alg = c["key"].as_str().and_then(key_alg_label).map(|alg| format!(" · control key {alg}")).unwrap_or_default();
+        out.push_str(&format!("  {} as {} · {state}{ago} · enrollment {}{ctrl_alg}\n", c["endpoint"].as_str().unwrap_or("?"), c["label"].as_str().unwrap_or("?"), c["enrollment"]));
         if l["draining"] == true {
             out.push_str("    drained: it sends no new runs\n");
         }
@@ -2140,7 +2156,8 @@ pub fn worker_text(w: &Value) -> String {
 pub fn worker_text_with_control(w: &Value, control_commit: Option<&str>) -> String {
     let mut out = format!("{}\n{}\n", worker_header(), worker_line_with_control(w, control_commit));
     let id = w["worker"].as_str().unwrap_or_default();
-    out.push_str(&format!("    {id} · enrollment {} · revision {}\n", w["enrollment"], w["revision"]));
+    let key_alg = w["key_algorithm"].as_str().and_then(key_alg_label).map(|alg| format!(" · key {alg}")).unwrap_or_default();
+    out.push_str(&format!("    {id} · enrollment {} · revision {}{key_alg}\n", w["enrollment"], w["revision"]));
     out.push_str(&format!("    takes {} · trust {}\n", grant_words(&w["grant"]), w["grant"]["trust"].as_str().unwrap_or("?")));
     if let Some(why) = w["quarantine_reason"].as_str() {
         out.push_str(&format!("    quarantined: {why}\n"));
@@ -3589,6 +3606,59 @@ mod tests {
         .unwrap();
         assert_eq!(rest.len(), 1);
         assert_eq!(end_next, None);
+    }
+
+    #[test]
+    fn s173_worker_key_algorithm_cli_formatting() {
+        let pq_worker = json!({
+            "worker": "0123456789abcdef0123456789abcdef",
+            "label": "mbp",
+            "kind": "host",
+            "state": "active",
+            "enrollment": 2,
+            "key_algorithm": "mldsa65",
+            "observation": { "quality": "current", "age_ms": 100 },
+            "grant": { "roles": ["agent"], "projects": [], "pools": [], "labels": [], "trust": "owner" },
+            "attempts": []
+        });
+        let wt = worker_text(&pq_worker);
+        assert!(wt.contains("· key ML-DSA-65"), "{wt}");
+
+        let ed_worker = json!({
+            "worker": "0123456789abcdef0123456789abcdef",
+            "label": "old-mac",
+            "kind": "host",
+            "state": "active",
+            "enrollment": 1,
+            "key_algorithm": "ed25519",
+            "observation": { "quality": "current", "age_ms": 100 },
+            "grant": { "roles": ["agent"], "projects": [], "pools": [], "labels": [], "trust": "owner" },
+            "attempts": []
+        });
+        let wt_ed = worker_text(&ed_worker);
+        assert!(wt_ed.contains("· key Ed25519 (legacy)"), "{wt_ed}");
+
+        let status = json!({
+            "worker": "0123456789abcdef0123456789abcdef",
+            "key": "mldsa65:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "key_algorithm": "mldsa65",
+            "boot": "fedcba9876543210fedcba9876543210",
+            "backend": "socket",
+            "live": 0,
+            "controls": [{
+                "control": "11111111111111111111111111111111",
+                "endpoint": "https://studio.tailnet.ts.net:7500",
+                "label": "mbp",
+                "worker": "0123456789abcdef0123456789abcdef",
+                "enrollment": 2,
+                "key": "ed25519:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "link": { "state": "linked", "connection": 1, "draining": false },
+                "outbox": { "unacked": 0, "limit": 1000, "full": false }
+            }]
+        });
+        let st = worker_status_text(&status);
+        assert!(st.contains("· key ML-DSA-65"), "{st}");
+        assert!(st.contains("· control key Ed25519 (legacy)"), "{st}");
     }
 
     /// `wh workers ls`, `show`, `config`, and `wh worker status` render build

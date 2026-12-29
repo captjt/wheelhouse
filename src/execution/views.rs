@@ -40,6 +40,9 @@ pub struct WorkerView {
     /// Last config/telemetry report sent by the worker (`config.v1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_report: Option<WorkerConfigReport>,
+    /// Signing key algorithm (`"mldsa65"` or `"ed25519"`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_algorithm: Option<String>,
 }
 
 /// One of a worker's runtimes (`RuntimeCap`), as a client shows it.
@@ -93,6 +96,9 @@ pub struct ProviderView {
     pub attempts: Vec<AttemptBrief>,
     pub quarantine_reason: Option<String>,
     pub last_seen_at: Option<String>,
+    /// Signing key algorithm (`"mldsa65"` or `"ed25519"`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_algorithm: Option<String>,
 }
 
 /// A pool: a host pool an owner defined, or a provider's.

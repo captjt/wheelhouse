@@ -1747,6 +1747,8 @@ struct WorkerView: Hashable, Sendable, Codable, Identifiable {
     var config: WorkerConfig?
     /// Worker-reported applied revision, local overrides, locks, and runtime info.
     var configReport: WorkerConfigReport?
+    /// Signing key algorithm (`mldsa65` or legacy `ed25519`).
+    var keyAlgorithm: String?
 
     var id: String { worker }
 
@@ -1755,6 +1757,7 @@ struct WorkerView: Hashable, Sendable, Codable, Identifiable {
         case quarantineReason = "quarantine_reason"
         case lastSeenAt = "last_seen_at"
         case configReport = "config_report"
+        case keyAlgorithm = "key_algorithm"
     }
 
     init(from decoder: Decoder) throws {
@@ -1780,6 +1783,7 @@ struct WorkerView: Hashable, Sendable, Codable, Identifiable {
         live = try c.decodeIfPresent([AttemptState].self, forKey: .live)
         config = try c.decodeIfPresent(WorkerConfig.self, forKey: .config)
         configReport = try c.decodeIfPresent(WorkerConfigReport.self, forKey: .configReport)
+        keyAlgorithm = try c.decodeIfPresent(String.self, forKey: .keyAlgorithm)
     }
 
     var configSyncStatus: WorkerConfigSyncStatus {
@@ -2452,6 +2456,7 @@ struct LocalWorkerLinkStatus: Hashable, Sendable, Codable, Identifiable {
     let unackedEvents: UInt32
     let outboxFull: Bool
     let draining: Bool
+    var keyAlgorithm: String?
 
     var id: String { control }
 
@@ -2460,6 +2465,7 @@ struct LocalWorkerLinkStatus: Hashable, Sendable, Codable, Identifiable {
         case lastExchangeAt = "last_exchange_at"
         case unackedEvents = "unacked_events"
         case outboxFull = "outbox_full"
+        case keyAlgorithm = "key_algorithm"
     }
 
     init(from decoder: Decoder) throws {
@@ -2476,6 +2482,7 @@ struct LocalWorkerLinkStatus: Hashable, Sendable, Codable, Identifiable {
         unackedEvents = try c.decodeIfPresent(UInt32.self, forKey: .unackedEvents) ?? 0
         outboxFull = try c.decodeIfPresent(Bool.self, forKey: .outboxFull) ?? false
         draining = try c.decodeIfPresent(Bool.self, forKey: .draining) ?? false
+        keyAlgorithm = try c.decodeIfPresent(String.self, forKey: .keyAlgorithm)
     }
 
     var tone: ExecutionTone {
@@ -2493,6 +2500,7 @@ struct LocalWorkerLinkStatus: Hashable, Sendable, Codable, Identifiable {
 struct LocalWorkerStatus: Hashable, Sendable, Codable {
     let worker: String
     let key: String
+    var keyAlgorithm: String?
     let boot: String
     var version: String?
     var commit: String?
@@ -2502,12 +2510,16 @@ struct LocalWorkerStatus: Hashable, Sendable, Codable {
     var links: [LocalWorkerLinkStatus]
     let live: UInt64
 
-    enum CodingKeys: String, CodingKey { case worker, key, boot, version, commit, branch, backend, rex, links, live }
+    enum CodingKeys: String, CodingKey {
+        case worker, key, boot, version, commit, branch, backend, rex, links, live
+        case keyAlgorithm = "key_algorithm"
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         worker = try c.decode(String.self, forKey: .worker)
         key = try c.decode(String.self, forKey: .key)
+        keyAlgorithm = try c.decodeIfPresent(String.self, forKey: .keyAlgorithm)
         boot = try c.decode(String.self, forKey: .boot)
         version = try c.decodeIfPresent(String.self, forKey: .version)
         commit = try c.decodeIfPresent(String.self, forKey: .commit)
@@ -2569,6 +2581,7 @@ struct ProviderView: Hashable, Sendable, Codable, Identifiable {
     var attempts: [AttemptBrief]
     var quarantineReason: String?
     var lastSeenAt: String?
+    var keyAlgorithm: String?
 
     var id: String { provider }
 
@@ -2576,6 +2589,7 @@ struct ProviderView: Hashable, Sendable, Codable, Identifiable {
         case provider, label, kind, state, enrollment, revision, observation, grant, pools, link, attempts
         case quarantineReason = "quarantine_reason"
         case lastSeenAt = "last_seen_at"
+        case keyAlgorithm = "key_algorithm"
     }
 
     init(from decoder: Decoder) throws {
@@ -2593,6 +2607,7 @@ struct ProviderView: Hashable, Sendable, Codable, Identifiable {
         attempts = try c.decodeIfPresent([AttemptBrief].self, forKey: .attempts) ?? []
         quarantineReason = try c.decodeIfPresent(String.self, forKey: .quarantineReason)
         lastSeenAt = try c.decodeIfPresent(String.self, forKey: .lastSeenAt)
+        keyAlgorithm = try c.decodeIfPresent(String.self, forKey: .keyAlgorithm)
     }
 
     var seenWords: String {

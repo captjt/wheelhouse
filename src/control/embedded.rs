@@ -42,7 +42,9 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
     let control = {
         let mut core = shared.lock();
         let label = core.fleet.node().unwrap_or("this-mac").to_string();
-        let key = w.signer.keyid();
+        let k = w.signer.key();
+        let key = k.keyid();
+        let pubkey = k.pubkey_base64();
         let at = crate::time::now_ms();
         let control = core.store.write(|tx| {
             let c = tx.conn();
@@ -50,11 +52,11 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
             // A key made while the hub was down is a rekey too:
             // never a key changed in place under its enrollment.
             if cs::embedded_worker(c)? == Some(w.worker) {
-                rekey(c, w.worker, &key, &at)?;
+                rekey_with_pub(c, w.worker, &key, pubkey.as_deref(), &at)?;
             }
-            cs::enroll_embedded(c, w.worker, &label, &key, &at)?;
+            cs::enroll_embedded_with_pub(c, w.worker, &label, &key, pubkey.as_deref(), &at)?;
             let n = cs::worker(c, w.worker)?.map_or(1, |r| r.enrollment);
-            c.execute("INSERT OR IGNORE INTO exec_worker_keys (worker_id, enrollment, key) VALUES (?1, ?2, ?3)", params![w.worker.hex(), i64::from(n), key])?;
+            c.execute("INSERT OR IGNORE INTO exec_worker_keys (worker_id, enrollment, key, pubkey) VALUES (?1, ?2, ?3, ?4)", params![w.worker.hex(), i64::from(n), key, pubkey])?;
             Ok(control)
         })?;
         core.runs.worker = Some(w.clone());
@@ -73,19 +75,25 @@ pub fn install(shared: &Shared, w: &Worker) -> Result<()> {
 /// a rotation, so its receipts are checked by the key of
 /// their own enrollment from now on.
 pub fn rekeyed(shared: &Shared, w: &Worker) -> Result<()> {
-    rekeyed_to(shared, w, &w.signer.keyid())
+    let k = w.signer.key();
+    rekeyed_to_with_pub(shared, w, &k.keyid(), k.pubkey_base64().as_deref())
 }
 
 /// `rekeyed` with the key the worker is about to sign with: called before
 /// its signer swaps, so no tracker receipt names the old enrollment with
 /// the new key. The same key again changes nothing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rekeyed_to(shared: &Shared, w: &Worker, key: &str) -> Result<()> {
+    rekeyed_to_with_pub(shared, w, key, None)
+}
+
+pub fn rekeyed_to_with_pub(shared: &Shared, w: &Worker, key: &str, pubkey: Option<&str>) -> Result<()> {
     let mut core = shared.lock();
     if core.runs.worker.as_ref().is_none_or(|x| x.worker != w.worker) {
         return Ok(());
     }
     let at = crate::time::now_ms();
-    let moved = core.store.write(|tx| rekey(tx.conn(), w.worker, key, &at))?;
+    let moved = core.store.write(|tx| rekey_with_pub(tx.conn(), w.worker, key, pubkey, &at))?;
     if moved {
         core.runs.wake();
         say!("runs: this hub's own worker has a new key (enrollment raised)");
@@ -101,14 +109,19 @@ pub fn rekeyed_to(shared: &Shared, w: &Worker, key: &str) -> Result<()> {
 /// principal stream go on as they are: both ends are this process, so
 /// nothing from the old enrollment is sent again. The same key again
 /// changes nothing. True when it moved.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rekey(c: &rusqlite::Connection, worker: WorkerId, key: &str, at: &str) -> Result<bool> {
+    rekey_with_pub(c, worker, key, None, at)
+}
+
+pub fn rekey_with_pub(c: &rusqlite::Connection, worker: WorkerId, key: &str, pubkey: Option<&str>, at: &str) -> Result<bool> {
     let Some(row) = cs::worker(c, worker)? else { return Ok(false) };
     if row.key.as_deref() == Some(key) {
         return Ok(false);
     }
     let n = row.enrollment;
-    c.execute("UPDATE exec_workers SET key = ?2, enrollment = ?3, updated_at = ?4 WHERE worker_id = ?1", params![worker.hex(), key, i64::from(n + 1), at])?;
-    crate::control::enroll::worker_keys(c, worker, Some((n, row.key.as_deref())), n + 1, key, at)?;
+    c.execute("UPDATE exec_workers SET key = ?2, pubkey = ?3, enrollment = ?4, updated_at = ?5 WHERE worker_id = ?1", params![worker.hex(), key, pubkey, i64::from(n + 1), at])?;
+    crate::control::enroll::worker_keys(c, worker, Some((n, row.key.as_deref(), row.pubkey.as_deref())), n + 1, key, pubkey, at)?;
     crate::control::enroll::move_enrollment(c, worker, n, n + 1, false, at)?;
     crate::control::enroll::audit(c, "owner", "rotate", &cs::worker_principal(worker), Some("rekey"), at)?;
     Ok(true)
@@ -391,6 +404,7 @@ impl ControlLink for Embedded {
                 acks,
                 resume,
                 signature: None,
+                control_key_rollover: None,
             })
         })
     }

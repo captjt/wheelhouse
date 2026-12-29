@@ -6188,7 +6188,7 @@ mod tests {
         let shared = tailnet_shared();
         let tailnet = tailnet_router(shared.clone());
         let mut c = Caller::new(&shared, "mbp", laptop_key());
-        let control_key_id = enroll::control_key(&mut shared.lock()).unwrap().keyid();
+        let control_key = enroll::control_key(&mut shared.lock()).unwrap();
 
         // Worker routes enter tailnet_router with a tailnet Host and no Tailscale login.
         let send_worker = |mut req: HttpRequest<Body>, gzip: bool| {
@@ -6213,7 +6213,7 @@ mod tests {
         assert!(h.get(header::CONTENT_ENCODING).is_none(), "register must not compress");
         let welcome: Welcome = serde_json::from_slice(&bytes).expect("uncompressed Welcome JSON");
         let sig = h.get("x-wh-control-sig").expect("register reply signed").to_str().unwrap();
-        assert!(enroll::verify_lines(&control_key_id, &wire::register_reply_lines(c.control, welcome.header.session, &bytes), sig));
+        assert!(enroll::verify_lines_with(control_key.public_key(), &wire::register_reply_lines(c.control, welcome.header.session, &bytes), sig));
 
         // 2. /worker/v1/exchange (200 OK with > 2 KiB compressible JSON) on tailnet_router: uncompressed and valid x-wh-control-sig.
         let me = pinned(&shared, c.worker);
@@ -6228,7 +6228,7 @@ mod tests {
         assert!(bytes.len() > 2048, "exchange response must exceed 1 KiB threshold ({} bytes)", bytes.len());
         assert!(h.get(header::CONTENT_ENCODING).is_none(), "exchange must not compress");
         let sig = h.get("x-wh-control-sig").expect("exchange reply signed").to_str().unwrap();
-        assert!(enroll::verify_lines(&control_key_id, &wire::exchange_reply_lines(c.control, welcome.header.session, &bytes), sig));
+        assert!(enroll::verify_lines_with(control_key.public_key(), &wire::exchange_reply_lines(c.control, welcome.header.session, &bytes), sig));
         let ex: ExchangeResponse = serde_json::from_slice(&bytes).expect("uncompressed ExchangeResponse JSON");
         assert!(!ex.commands.is_empty());
 
@@ -6272,7 +6272,7 @@ mod tests {
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         assert!(h.get(header::CONTENT_ENCODING).is_none(), "register refusal must not compress");
         let sig = h.get("x-wh-control-sig").expect("register refusal signed").to_str().unwrap();
-        assert!(enroll::verify_lines(&control_key_id, &wire::refusal_lines(c2.control, &c2.worker.hex(), 1, st.as_u16(), &bytes, req_sig.as_bytes()), sig));
+        assert!(enroll::verify_lines_with(control_key.public_key(), &wire::refusal_lines(c2.control, &c2.worker.hex(), 1, st.as_u16(), &bytes, req_sig.as_bytes()), sig));
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["refusal"], "revoked");
 
         let ex2_body = exchange_body(&w2.header, 0, vec![], 0);
@@ -6282,7 +6282,7 @@ mod tests {
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         assert!(h.get(header::CONTENT_ENCODING).is_none(), "exchange refusal must not compress");
         let sig = h.get("x-wh-control-sig").expect("exchange refusal signed").to_str().unwrap();
-        assert!(enroll::verify_lines(&control_key_id, &wire::refusal_lines(c2.control, &c2.worker.hex(), 1, st.as_u16(), &bytes, req_sig.as_bytes()), sig));
+        assert!(enroll::verify_lines_with(control_key.public_key(), &wire::refusal_lines(c2.control, &c2.worker.hex(), 1, st.as_u16(), &bytes, req_sig.as_bytes()), sig));
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["refusal"], "revoked");
     }
 

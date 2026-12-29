@@ -48,6 +48,8 @@ pub struct WorkerStatus {
     pub worker: WorkerId,
     /// Its key's ID, as its control planes pinned it.
     pub key: String,
+    /// Its signing key algorithm (`"mldsa65"` or `"ed25519"`).
+    pub key_algorithm: String,
     pub boot: BootId,
     /// `api` or `cli`, and why: `cli: execution.rex is cli`.
     pub backend: String,
@@ -104,6 +106,9 @@ pub struct LinkStatus {
     pub label: String,
     pub worker: WorkerId,
     pub enrollment: u32,
+    /// Pinned control plane's signing key algorithm (`"mldsa65"` or `"ed25519"`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_algorithm: Option<String>,
     /// `registering`, `linked`, `backing_off` or `stopped`.
     pub state: String,
     /// Why it's backing off or stopped: revoked, not enrolled, a clone, an error.
@@ -145,6 +150,7 @@ pub fn links_of(controls: &[Value], now_ms: i64) -> Vec<LinkStatus> {
                 label: c["label"].as_str().unwrap_or_default().to_string(),
                 worker: serde_json::from_value(c["worker"].clone()).ok()?,
                 enrollment: c["enrollment"].as_u64().unwrap_or(0) as u32,
+                key_algorithm: c["key"].as_str().and_then(crate::crypto::Algorithm::from_keyid).map(|a| a.as_str().to_string()),
                 state: link_state(stopped.is_some(), l["state"].as_str().unwrap_or_default()).to_string(),
                 why,
                 connection: l["connection"].as_u64().unwrap_or(0),
@@ -202,6 +208,7 @@ pub fn status(w: &Worker) -> Result<WorkerStatus> {
         Ok((r, l))
     })?;
     let workspaces = super::workspace::list(w)?;
+    let signer_key = w.signer.key();
     Ok(WorkerStatus {
         version: env!("CARGO_PKG_VERSION").to_string(),
         commit: env!("WH_COMMIT").to_string(),
@@ -209,7 +216,8 @@ pub fn status(w: &Worker) -> Result<WorkerStatus> {
         pid: std::process::id(),
         uptime_secs: w.uptime_secs(),
         worker: w.worker,
-        key: w.signer.keyid(),
+        key: signer_key.keyid(),
+        key_algorithm: signer_key.algorithm().as_str().to_string(),
         boot: w.boot,
         backend: in_use.why.clone(),
         rex: RexStatus { instance: ids.instance, boot: ids.boot, backend: in_use.backend.to_string(), why: in_use.why, setting: setting.to_string() },

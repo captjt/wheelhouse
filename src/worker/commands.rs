@@ -123,6 +123,13 @@ impl Worker {
                 self.release_adopted(control, r.binding)?;
                 self.tx(|t| t.put_command(control, cmd, "accepted"))?;
             }
+            // S-173 (`crypto.pq.v1`): dual-signed `exec-control` key rollover.
+            Command::RotateControlKey(r) => {
+                if self.is_remote(control) {
+                    self.apply_control_key_rollover(r)?;
+                }
+                self.tx(|t| t.put_command(control, cmd, "accepted"))?;
+            }
         }
         Ok(())
     }

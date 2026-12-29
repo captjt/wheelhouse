@@ -555,9 +555,9 @@ fn a_basic_unknown_attempts_pane_is_adopted_by_its_label() {
     tick(&mut core);
     assert_eq!(end_of(&core, me), (AttemptPhase::Ended, Some(Outcome::Exited), Some(ReasonCode::PaneClosed)));
     let digest = attempt(&core, me).receipt.expect("a control_observed receipt");
-    let control = core.keys.iter().find(|k| k.name == crate::hub::CONTROL_KEY).map(|k| k.keyid()).unwrap();
+    let control = core.keys.iter().find(|k| k.name == crate::hub::CONTROL_KEY).cloned().unwrap();
     let env: Envelope = serde_json::from_slice(&core.store.blob(digest.hex()).unwrap().unwrap()).unwrap();
-    assert_eq!(env.verify_as(RECEIPT_PAYLOAD_TYPE, |k| k == control).unwrap(), control);
+    assert_eq!(env.verify_with(RECEIPT_PAYLOAD_TYPE, |k| (k == control.keyid()).then(|| control.public_key().clone())).unwrap(), control.keyid());
     let r: Receipt = serde_json::from_slice(&env.payload_bytes().unwrap()).unwrap();
     assert_eq!(r.class, ReceiptClass::ControlObserved);
     assert!(!at::commands(&core).iter().any(|c| matches!(c.body, Command::Settle(_))), "no worker holds a basic attempt");

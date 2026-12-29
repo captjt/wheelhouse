@@ -112,6 +112,8 @@ pub struct Facts {
     pub hub_require_owner_token: bool,
     pub control_repos: BTreeMap<String, std::path::PathBuf>,
     pub state_dir: std::path::PathBuf,
+    /// Signing algorithm of the hub's `exec-control` key, if created.
+    pub control_key_algorithm: Option<crate::crypto::Algorithm>,
 }
 
 impl Facts {
@@ -141,12 +143,29 @@ impl Facts {
                 control_repos.insert(slug, r.checkout);
             }
         }
-        let (now, links, linked, worker, control_id) = {
+        let (now, links, linked, worker, control_id, control_key_algorithm) = {
             let core = shared.lock();
-            (core.clock.wall(), core.workers.clone(), core.runs.linked(), core.runs.worker.clone(), cs::control_id(core.store.conn()).ok())
+            let ctrl_alg = core.keys.iter().find(|k| k.name == crate::hub::CONTROL_KEY).map(|k| k.algorithm());
+            (core.clock.wall(), core.workers.clone(), core.runs.linked(), core.runs.worker.clone(), cs::control_id(core.store.conn()).ok(), ctrl_alg)
         };
         let publisher_alerts = control_id.map(crate::control::publisher::attention_for).unwrap_or_default();
-        Facts { now, links, worker, linked, settings, unknown_stall, wh_rex, skew, unreadable, below_floor, publisher_alerts, hub_require_owner_token, control_repos, state_dir }
+        Facts {
+            now,
+            links,
+            worker,
+            linked,
+            settings,
+            unknown_stall,
+            wh_rex,
+            skew,
+            unreadable,
+            below_floor,
+            publisher_alerts,
+            hub_require_owner_token,
+            control_repos,
+            state_dir,
+            control_key_algorithm,
+        }
     }
 }
 
@@ -172,6 +191,7 @@ struct WorkerRow {
     id: WorkerId,
     label: String,
     kind: String,
+    key: Option<String>,
     state: String,
     obs_quality: String,
     last_seen_at: Option<String>,
@@ -182,20 +202,21 @@ struct WorkerRow {
 }
 
 fn workers(c: &Connection) -> Result<Vec<WorkerRow>> {
-    type Row = (String, String, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+    type Row = (String, String, String, Option<String>, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
     let mut st = c.prepare(
-        "SELECT worker_id, label, kind, state, obs_quality, last_seen_at, updated_at, capabilities, config_json, config_report_json
+        "SELECT worker_id, label, kind, key, state, obs_quality, last_seen_at, updated_at, capabilities, config_json, config_report_json
          FROM exec_workers WHERE state <> 'revoked' ORDER BY label",
     )?;
-    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)))?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, label, kind, state, obs_quality, last_seen_at, updated_at, caps, cfg_raw, rep_raw): Row = row?;
+        let (id, label, kind, key, state, obs_quality, last_seen_at, updated_at, caps, cfg_raw, rep_raw): Row = row?;
         let id = WorkerId::parse(&id).map_err(|e| anyhow!("{id:?}: {e}"))?;
         out.push(WorkerRow {
             id,
             label,
             kind,
+            key,
             state,
             obs_quality,
             last_seen_at,
@@ -218,6 +239,7 @@ pub fn checks(c: &Connection, f: &Facts) -> Result<Vec<Check>> {
     let mut out = Vec::new();
     let ws = workers(c)?;
     control_plane(c, f, &mut out)?;
+    fleet_crypto(c, &ws, f, &mut out)?;
     reporting(&ws, f, &mut out);
     providers(c, f, &mut out)?;
     worker_config(&ws, f, &mut out);
@@ -253,6 +275,61 @@ fn control_plane(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> 
         (_, None, ..) | (_, _, false, _) => out.push(Check::new("control_plane", Level::Bad, "this hub's own worker isn't enrolled, so runs take the old path", fix())),
         (_, _, true, false) => out.push(Check::new("control_plane", Level::Bad, "this hub's own worker isn't linked yet", fix())),
         (Some(id), Some(_), true, true) => out.push(Check::new("control_plane", Level::Ok, format!("control plane {}, its own worker linked", &id[..id.len().min(8)]), None)),
+    }
+    Ok(())
+}
+
+/// Fleet signing algorithms: note when `exec-control`, a host worker, or a
+/// provider still uses legacy Ed25519 so operators know how to upgrade to ML-DSA-65.
+fn fleet_crypto(c: &Connection, ws: &[WorkerRow], f: &Facts, out: &mut Vec<Check>) -> Result<()> {
+    let mut legacy_any = false;
+    let mut pq_any = false;
+    if let Some(alg) = f.control_key_algorithm {
+        if alg.is_legacy() {
+            legacy_any = true;
+            out.push(Check::new("fleet_crypto", Level::Note, "control plane exec-control key uses Ed25519 (legacy)", Some("wh control rotate-key".into())));
+        } else {
+            pq_any = true;
+        }
+    }
+    for w in ws.iter().filter(|w| w.kind == "host") {
+        let Some(alg) = w.key.as_deref().and_then(crate::crypto::Algorithm::from_keyid) else { continue };
+        if alg.is_legacy() {
+            legacy_any = true;
+            out.push(
+                Check::new(
+                    "fleet_crypto",
+                    Level::Note,
+                    format!("{} uses Ed25519 (legacy) signing key", w.label),
+                    Some(format!("wh workers invite {} --rotate, then run wh worker rotate on {}", w.label, w.label)),
+                )
+                .about(subject(w)),
+            );
+        } else {
+            pq_any = true;
+        }
+    }
+    let mut st = c.prepare("SELECT provider_id, label, key FROM exec_providers WHERE state <> 'revoked' ORDER BY label")?;
+    let provs: Vec<(String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (pid, label, key) in provs {
+        let Some(alg) = crate::crypto::Algorithm::from_keyid(&key) else { continue };
+        if alg.is_legacy() {
+            legacy_any = true;
+            out.push(
+                Check::new(
+                    "fleet_crypto",
+                    Level::Note,
+                    format!("provider {label} uses Ed25519 (legacy) signing key"),
+                    Some(format!("wh providers revoke {label} --reason upgrade, then re-enroll with ML-DSA-65")),
+                )
+                .about(format!("provider:{pid}")),
+            );
+        } else {
+            pq_any = true;
+        }
+    }
+    if !legacy_any && pq_any {
+        out.push(Check::new("fleet_crypto", Level::Ok, "fleet signing keys use ML-DSA-65 (FIPS 204)", None));
     }
     Ok(())
 }
@@ -988,6 +1065,7 @@ pub fn attention(core: &crate::hub::Core) -> Vec<Value> {
         hub_require_owner_token: false,
         control_repos: BTreeMap::new(),
         state_dir: std::path::PathBuf::new(),
+        control_key_algorithm: None,
     };
     let c = core.store.conn();
     let read = || -> Result<Vec<Check>> {

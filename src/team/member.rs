@@ -888,21 +888,28 @@ struct Code {
     h: String,
     /// The invite key's seed, hex: never sent to anyone.
     s: String,
+    /// Invite key algorithm (`"mldsa65"`; defaults to legacy `"ed25519"` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    a: Option<String>,
 }
 
 /// `wh team invite`: an invite for `handle`, as a code to hand them.
 pub async fn invite(shared: &Shared, handle: &str, role: &str, hours: i64) -> Result<Value> {
     ensure!(roster::handle_ok(handle), "{handle} isn't a handle");
     ensure!((1..=24 * 14).contains(&hours), "an invite lasts 1 hour to 14 days");
-    let seed = crate::record::keys::random32();
-    let ik = Key::from_seed("invite", &seed)?;
+    let seed = crate::crypto::ZeroizingSeed::random();
+    let ik = Key::from_seed_with_alg("invite", crate::crypto::Algorithm::MlDsa65, seed.as_bytes())?;
     let (envelope, url, wid) = {
         let mut core = shared.lock();
         let t = core.team.as_ref().ok_or_else(|| anyhow!("this hub isn't in a workspace"))?;
         let (log, me, url, wid) = (t.log_id(), t.config.handle.clone(), t.config.url.clone(), t.config.id.clone());
         let expires = crate::time::from_unix_ms(now_ms() + hours * 3_600_000).ok_or_else(|| anyhow!("a time out of range"))?;
         let mut e = Entry::new(&log, "invite", &crate::time::now_ms(), Actor::new("person", &me));
-        e.data = json!({ "handle": handle, "role": role, "pub": ik.keyid(), "expires": expires });
+        let mut data = json!({ "handle": handle, "role": role, "pub": ik.keyid(), "expires": expires });
+        if let Some(p) = ik.pubkey_base64() {
+            data["pubkey"] = json!(p);
+        }
+        e.data = data;
         // Checked here first, so a refusal says why in plain words.
         let keyid = core.keys.get_or_create("owner")?.0.keyid();
         core.team.as_ref().expect("checked").roster.check(&e, &keyid, "")?;
@@ -916,7 +923,7 @@ pub async fn invite(shared: &Shared, handle: &str, role: &str, hours: i64) -> Re
             admit(&mut core, &stored)?;
         }
     }
-    let code = Code { u: url, w: wid, i: stored.id.clone(), h: handle.to_string(), s: hex::encode(&seed) };
+    let code = Code { u: url, w: wid, i: stored.id.clone(), h: handle.to_string(), s: hex::encode(seed.as_bytes()), a: Some(ik.algorithm().as_str().to_string()) };
     Ok(json!({ "code": format!("whi1.{}", B64URL.encode(serde_json::to_vec(&code)?)), "handle": handle, "role": role, "hours": hours }))
 }
 
@@ -927,7 +934,11 @@ pub async fn join(shared: &Shared, code: &str, login: Option<String>, name: Opti
     let c: Code =
         serde_json::from_slice(&B64URL.decode(raw).map_err(|_| anyhow!("that invite code is cut off or changed"))?).map_err(|_| anyhow!("that invite code doesn't read"))?;
     let seed = hex::decode(&c.s).filter(|s| s.len() == 32).ok_or_else(|| anyhow!("that invite code's secret doesn't read"))?;
-    let ik = Key::from_seed("invite", &seed)?;
+    let alg = match c.a.as_deref() {
+        None => crate::crypto::Algorithm::Ed25519,
+        Some(name) => crate::crypto::Algorithm::from_name(name).ok_or_else(|| anyhow!("that invite code names an unsupported algorithm {name:?}"))?,
+    };
+    let ik = Key::from_seed_with_alg("invite", alg, &seed)?;
     let hello = call_open(&c.u, "GET", "/team/v1/hello", None).await?;
     ensure!(hello["id"].as_str() == Some(c.w.as_str()), "{} is another workspace than the invite's", c.u);
     let prefix = hello["prefix"].as_str().ok_or_else(|| anyhow!("the workspace didn't say its prefix"))?.to_string();

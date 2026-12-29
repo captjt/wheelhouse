@@ -59,8 +59,12 @@ pub struct Pin {
     /// The worker ID that control plane gave it.
     pub worker: WorkerId,
     pub enrollment: EnrollmentGen,
-    /// The control plane's key, `ed25519:<hex>`: every reply is checked by it.
+    /// The control plane's key, `mldsa65:<hex>` (with `pubkey`) or legacy
+    /// `ed25519:<hex>`: every reply is checked by it.
     pub key: String,
+    /// Standard-base64 raw public key for compact ML-DSA-65 control keys (`None` for Ed25519).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey: Option<String>,
     pub endpoint: String,
     pub label: String,
     pub authority: AuthorityGen,
@@ -74,6 +78,39 @@ pub struct Pin {
 }
 
 impl Pin {
+    /// Verified public key for this pinned control plane (`mldsa65:` or `ed25519:`).
+    pub fn public_key(&self) -> Result<crate::crypto::PublicKey> {
+        crate::crypto::PublicKey::from_wire(&self.key, self.pubkey.as_deref())
+    }
+
+    /// Unified 128-bit fingerprint of this pinned control key.
+    pub fn fingerprint(&self) -> Option<String> {
+        self.public_key().ok().map(|pk| pk.fingerprint())
+    }
+
+    /// Verify a base64 signature over `lines` against this pinned control key.
+    pub fn verify_lines(&self, lines: &str, sig: &str) -> bool {
+        enroll::verify_wire(&self.key, self.pubkey.as_deref(), lines, sig)
+    }
+
+    /// Verify a dual-signed `ControlKeyRollover` proof transitioning from this
+    /// pinned key (`self.key`) to `r.new_key`, returning the verified new
+    /// [`crate::crypto::PublicKey`].
+    pub fn verify_rollover(&self, r: &wire::ControlKeyRollover) -> Result<crate::crypto::PublicKey> {
+        anyhow::ensure!(r.control == self.control, "rollover names control {}, not {}", r.control, self.control);
+        anyhow::ensure!(r.old_key == self.key, "rollover old_key {} does not match pinned key {}", r.old_key, self.key);
+        let old_pk = self.public_key().context("pinned control key isn't valid")?;
+        if let Some(old_pub) = r.old_pubkey.as_deref() {
+            let claimed = crate::crypto::PublicKey::from_wire(&r.old_key, Some(old_pub)).context("rollover old_pubkey doesn't match old_key")?;
+            anyhow::ensure!(claimed == old_pk, "rollover old_pubkey doesn't match pinned public key");
+        }
+        let new_pk = crate::crypto::PublicKey::from_wire(&r.new_key, r.new_pubkey.as_deref()).context("rollover new control key isn't valid")?;
+        let lines = r.signed_lines();
+        anyhow::ensure!(enroll::verify_lines_with(&old_pk, &lines, &r.old_sig), "rollover old_sig does not verify under pinned control key");
+        anyhow::ensure!(enroll::verify_lines_with(&new_pk, &lines, &r.new_sig), "rollover new_sig does not verify under new control key");
+        Ok(new_pk)
+    }
+
     /// The pin, written whole in one journal transaction: none of its
     /// keys is ever left half written.
     pub(super) fn put(&self, j: &mut super::journal::Journal) -> Result<()> {
@@ -96,6 +133,9 @@ impl Pin {
     fn write_in(&self, t: &super::journal::Tx<'_>) -> Result<()> {
         let p = self.prefix();
         t.set_meta(&format!("{p}key"), &self.key)?;
+        if let Some(pk) = &self.pubkey {
+            t.set_meta(&format!("{p}pubkey"), pk)?;
+        }
         t.set_meta(&format!("{p}worker_id"), &self.worker.hex())?;
         t.set_meta(&format!("{p}enrollment"), &self.enrollment.to_string())?;
         t.set_meta(&format!("{p}endpoint"), &self.endpoint)?;
@@ -146,6 +186,7 @@ impl Pin {
                 worker,
                 enrollment: f.get("enrollment").and_then(|e| e.parse().ok()).unwrap_or(1),
                 key: key.clone(),
+                pubkey: f.get("pubkey").cloned(),
                 endpoint: endpoint.clone(),
                 label: f.get("label").cloned().unwrap_or_default(),
                 authority: f.get("authority").and_then(|e| e.parse().ok()).unwrap_or(1),
@@ -526,9 +567,19 @@ impl Worker {
         if self.settings.probe {
             let _ = self.path_env().await;
         }
-        let key = self.signer.keyid();
+        let signer_key = self.signer.key();
+        let key = signer_key.keyid();
         let label = name.map(str::to_string).unwrap_or_else(default_label);
-        let req = Enroll { v: 1, code: code.to_string(), kind: EnrollKind::Host, key: key.clone(), label: label.clone(), capabilities: Some(self.capabilities()), prior: None };
+        let req = Enroll {
+            v: 1,
+            code: code.to_string(),
+            kind: EnrollKind::Host,
+            key: key.clone(),
+            pubkey: signer_key.pubkey_base64(),
+            label: label.clone(),
+            capabilities: Some(self.capabilities()),
+            prior: None,
+        };
         let res = client()?.post(format!("{endpoint}/worker/v1/enroll")).json(&req).send().await.with_context(|| format!("reaching {endpoint}"))?;
         let status = res.status();
         let body = res.bytes().await?;
@@ -541,9 +592,10 @@ impl Worker {
         let e: Enrolled = serde_json::from_slice(&body).context("the control plane's reply isn't Enrolled")?;
         // Pinned only once its key is the one the code names, and it signed
         // this reply to this request: the code's hash is in its lines.
-        anyhow::ensure!(enroll::fingerprint(&e.control_key).as_deref() == Some(fp.as_str()), "the control plane's key isn't the one the code names: nothing was pinned");
+        let ctrl_pk = crate::crypto::PublicKey::from_wire(&e.control_key, e.control_pubkey.as_deref()).context("the control plane's key doesn't read: nothing was pinned")?;
+        anyhow::ensure!(ctrl_pk.fingerprint() == fp, "the control plane's key isn't the one the code names: nothing was pinned");
         anyhow::ensure!(
-            enroll::verify_lines(&e.control_key, &e.signed_lines(&key, code), &e.signature),
+            enroll::verify_lines_with(&ctrl_pk, &e.signed_lines(&key, code), &e.signature),
             "the control plane's reply isn't signed by its key for this code: nothing was pinned"
         );
         // Never this hub's own control plane, and never a control ID
@@ -575,7 +627,19 @@ impl Worker {
         }
         let retired = had.as_ref().map_or(e.enrollment.saturating_sub(1), |p| p.enrollment);
         let node = theirs.and_then(|(n, _)| n);
-        let pin = Pin { control: e.control, worker: e.worker, enrollment: e.enrollment, key: e.control_key, endpoint, label, authority: e.authority, stopped: None, node };
+        let control_pubkey = (ctrl_pk.alg == crate::crypto::Algorithm::MlDsa65).then(|| ctrl_pk.encode_base64());
+        let pin = Pin {
+            control: e.control,
+            worker: e.worker,
+            enrollment: e.enrollment,
+            key: e.control_key,
+            pubkey: control_pubkey,
+            endpoint,
+            label,
+            authority: e.authority,
+            stopped: None,
+            node,
+        };
         self.journal(|j| {
             j.tx(|t| {
                 t.retire(pin.control, retired)?;
@@ -632,6 +696,41 @@ impl Worker {
         Ok((Some(pin), key))
     }
 
+    /// Atomically verify a dual-signed `exec-control` key rollover proof and
+    /// update `control.<id>.key` / `control.<id>.pubkey` in `wj_meta` in a
+    /// single journal transaction (idempotent if already on `r.new_key`).
+    pub fn apply_control_key_rollover(&self, r: &wire::ControlKeyRollover) -> Result<Pin> {
+        self.journal(|j| {
+            let now = Pin::all(j)?.into_iter().find(|p| p.control == r.control).ok_or_else(|| anyhow!("{} isn't pinned here", r.control))?;
+            if now.key == r.new_key {
+                // Already rolled over to this key: verify pubkey consistency and stay idempotent.
+                let want = crate::crypto::PublicKey::from_wire(&r.new_key, r.new_pubkey.as_deref())?;
+                anyhow::ensure!(now.public_key()? == want, "pinned key {} does not match rollover public key", now.key);
+                return Ok(now);
+            }
+            let new_pk = now.verify_rollover(r)?;
+            let new_pubkey = (new_pk.alg == crate::crypto::Algorithm::MlDsa65).then(|| new_pk.encode_base64());
+            let updated = Pin { key: new_pk.keyid(), pubkey: new_pubkey, ..now.clone() };
+            j.tx(|t| {
+                let flag = format!("{META}{}.draining", now.control);
+                let draining = t.meta(&flag)?;
+                updated.put_in(t)?;
+                if let Some(v) = draining {
+                    t.set_meta(&flag, &v)?;
+                }
+                Ok(())
+            })?;
+            say!(
+                "worker: updated pinned control key for {} ({}) from {} to {}",
+                updated.endpoint,
+                updated.control.short(),
+                crate::crypto::short_keyid(&now.key),
+                crate::crypto::short_keyid(&updated.key)
+            );
+            Ok(updated)
+        })
+    }
+
     /// A new key for this worker, in `worker.seed`, signing from now on.
     /// The hub's own control plane takes it before the signer swaps to it.
     fn new_key(&self) -> Result<String> {
@@ -639,7 +738,7 @@ impl Worker {
         let id = key.keyid();
         let hook = lock(&self.remote.rekey_hook).clone();
         if let Some(h) = hook {
-            h(self, &id);
+            h(self, &key);
         }
         self.signer.replace(key);
         say!("worker: made a new key ({id}): enroll it as a machine of its own");
@@ -705,7 +804,16 @@ impl Worker {
             "pending": self.rotation_pending().map(|p| p.endpoint),
             "stopped": lock(&self.remote.rotation_note).clone(),
         });
-        Ok(json!({ "worker": self.worker, "key": self.signer.keyid(), "boot": self.boot, "live": live, "controls": out, "rotation": rotation }))
+        let worker_key = self.signer.key();
+        Ok(json!({
+            "worker": self.worker,
+            "key": worker_key.keyid(),
+            "key_algorithm": worker_key.algorithm().as_str(),
+            "boot": self.boot,
+            "live": live,
+            "controls": out,
+            "rotation": rotation,
+        }))
     }
 }
 
@@ -715,7 +823,7 @@ impl Worker {
 /// long poll, every request signed and every reply checked.
 pub struct RemoteLink {
     w: Worker,
-    pin: Pin,
+    pin: Arc<Mutex<Pin>>,
     key: Key,
     client: reqwest::Client,
     session: Mutex<Option<SessionId>>,
@@ -723,27 +831,36 @@ pub struct RemoteLink {
 
 impl RemoteLink {
     pub fn new(w: &Worker, pin: Pin) -> Result<RemoteLink> {
+        Self::new_shared(w, Arc::new(Mutex::new(pin)))
+    }
+
+    fn new_shared(w: &Worker, pin: Arc<Mutex<Pin>>) -> Result<RemoteLink> {
         Ok(RemoteLink { w: w.clone(), key: w.signer.key(), pin, client: client()?, session: Mutex::new(None) })
+    }
+
+    fn pin(&self) -> Pin {
+        lock(&self.pin).clone()
     }
 
     /// POST a signed body; the status, headers and body of a 2xx, or
     /// `Refused`, checked against the pin when it's signed.
     async fn post(&self, path: &str, body: Vec<u8>) -> Result<(reqwest::header::HeaderMap, axum::body::Bytes)> {
+        let pin = self.pin();
         let now = crate::time::unix_ms();
-        let signed = sign_request(&self.key, self.pin.control, self.pin.worker, self.pin.enrollment, "POST", path, &body, now);
+        let signed = sign_request(&self.key, pin.control, pin.worker, pin.enrollment, "POST", path, &body, now);
         let request_sig = signed.iter().find(|(k, _)| *k == "x-wh-sig").map(|(_, v)| v.clone()).unwrap_or_default();
-        let mut rb = self.client.post(format!("{}{path}", self.pin.endpoint)).header("content-type", "application/json").body(body);
+        let mut rb = self.client.post(format!("{}{path}", pin.endpoint)).header("content-type", "application/json").body(body);
         for (k, v) in signed {
             rb = rb.header(k, v);
         }
-        let res = rb.send().await.with_context(|| format!("reaching {}", self.pin.endpoint))?;
+        let res = rb.send().await.with_context(|| format!("reaching {}", pin.endpoint))?;
         let status = res.status();
         let headers = res.headers().clone();
         let bytes = res.bytes().await?;
         if !status.is_success() {
             let mut r = Refused::of(status.as_u16(), &bytes);
             r.signed = headers.contains_key("x-wh-control-sig");
-            r.verified = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).is_some_and(|sig| self.refusal_signed(status.as_u16(), &bytes, &request_sig, sig));
+            r.verified = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).is_some_and(|sig| self.refusal_signed(&pin, status.as_u16(), &bytes, &request_sig, sig));
             return Err(r.into());
         }
         Ok((headers, bytes))
@@ -752,58 +869,81 @@ impl RemoteLink {
     /// Whether `sig` is the pinned key's over this refusal of this request:
     /// at this worker's enrollment, or at 0 when the control plane holds
     /// none for it.
-    fn refusal_signed(&self, status: u16, body: &[u8], request_sig: &str, sig: &str) -> bool {
-        [self.pin.enrollment, 0].iter().any(|&n| {
-            let lines = wire::refusal_lines(self.pin.control, &self.pin.worker.hex(), n, status, body, request_sig.as_bytes());
-            enroll::verify_lines(&self.pin.key, &lines, sig)
+    fn refusal_signed(&self, pin: &Pin, status: u16, body: &[u8], request_sig: &str, sig: &str) -> bool {
+        [pin.enrollment, 0].iter().any(|&n| {
+            let lines = wire::refusal_lines(pin.control, &pin.worker.hex(), n, status, body, request_sig.as_bytes());
+            pin.verify_lines(&lines, sig)
         })
     }
 }
 
 impl ControlLink for RemoteLink {
     fn control(&self) -> ControlId {
-        self.pin.control
+        self.pin().control
     }
 
     fn enrollment(&self) -> EnrollmentGen {
-        self.pin.enrollment
+        self.pin().enrollment
     }
 
     fn worker(&self) -> Option<WorkerId> {
-        Some(self.pin.worker)
+        Some(self.pin().worker)
     }
 
     fn remote(&self) -> bool {
         true
     }
 
-    /// The Welcome, once its signature checks against the pinned key, for
-    /// this control plane, at its authority or a newer one.
+    /// The Welcome, once its signature checks against the pinned key (or a
+    /// verified dual-signed `control_key_rollover`), for this control plane,
+    /// at its authority or a newer one.
     fn register(&self, r: Register) -> BoxFut<'_, Result<Welcome>> {
         Box::pin(async move {
-            self.w.link_state(self.pin.control, |l| l.state = "connecting".into());
+            let mut pin = self.pin();
+            self.w.link_state(pin.control, |l| l.state = "connecting".into());
             let (headers, body) = self.post("/worker/v1/register", serde_json::to_vec(&r)?).await?;
             let w: Welcome = serde_json::from_slice(&body).context("the control plane's reply isn't a Welcome")?;
             // The whole reply is signed, before any verdict, ack,
             // grant, tuning or feature in it is acted on.
             let reply_sig = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("a Welcome with no x-wh-control-sig: refused"))?;
-            anyhow::ensure!(
-                enroll::verify_lines(&self.pin.key, &wire::register_reply_lines(self.pin.control, w.header.session, &body), reply_sig),
-                "a Welcome whose body the pinned control key didn't sign: refused"
-            );
             let sig = w.signature.as_deref().ok_or_else(|| anyhow!("the Welcome isn't signed: refused"))?;
-            anyhow::ensure!(enroll::verify_lines(&self.pin.key, &w.signed_lines(), sig), "the Welcome isn't signed by the pinned control key: refused");
-            anyhow::ensure!(w.header.control == self.pin.control, "a Welcome from another control plane ({}): refused", w.header.control);
-            anyhow::ensure!(w.header.authority >= self.pin.authority, "a Welcome from an older authority ({} < {}): refused", w.header.authority, self.pin.authority);
+            let reply_lines = wire::register_reply_lines(pin.control, w.header.session, &body);
+            let welcome_lines = w.signed_lines();
+            let direct_ok = pin.verify_lines(&reply_lines, reply_sig) && pin.verify_lines(&welcome_lines, sig);
+            if !direct_ok {
+                // If the control plane rotated its `exec-control` key while we
+                // were away, accept ONLY if `Welcome.control_key_rollover` carries
+                // a valid dual-signed proof from our pinned key AND both reply
+                // signatures verify under the new control key.
+                let rolled = if let Some(ref rollover) = w.control_key_rollover
+                    && rollover.old_key == pin.key
+                {
+                    let new_pk = pin.verify_rollover(rollover).context("a Welcome with an invalid control-key rollover proof: refused")?;
+                    anyhow::ensure!(enroll::verify_lines_with(&new_pk, &reply_lines, reply_sig), "a Welcome whose body the rolled-over control key didn't sign: refused");
+                    anyhow::ensure!(enroll::verify_lines_with(&new_pk, &welcome_lines, sig), "the Welcome isn't signed by the rolled-over control key: refused");
+                    let updated = self.w.apply_control_key_rollover(rollover)?;
+                    *lock(&self.pin) = updated.clone();
+                    pin = updated;
+                    true
+                } else {
+                    false
+                };
+                if !rolled {
+                    anyhow::ensure!(pin.verify_lines(&reply_lines, reply_sig), "a Welcome whose body the pinned control key didn't sign: refused");
+                    anyhow::ensure!(pin.verify_lines(&welcome_lines, sig), "the Welcome isn't signed by the pinned control key: refused");
+                }
+            }
+            anyhow::ensure!(w.header.control == pin.control, "a Welcome from another control plane ({}): refused", w.header.control);
+            anyhow::ensure!(w.header.authority >= pin.authority, "a Welcome from an older authority ({} < {}): refused", w.header.authority, pin.authority);
             anyhow::ensure!(w.header.principal == r.principal && w.header.boot == r.boot, "a Welcome for another worker or boot: refused");
             *lock(&self.session) = Some(w.header.session);
             if let Some(g) = &w.grant {
-                self.w.set_grant(self.pin.control, self.pin.enrollment, g.clone());
+                self.w.set_grant(pin.control, pin.enrollment, g.clone());
             }
-            self.w.link_state(self.pin.control, |l| {
+            self.w.link_state(pin.control, |l| {
                 l.state = "linked".into();
                 l.error = None;
-                l.enrollment = Some(self.pin.enrollment);
+                l.enrollment = Some(pin.enrollment);
                 l.session = Some(w.header.session);
                 l.connection = w.header.connection;
                 l.last = Some(Instant::now());
@@ -814,24 +954,43 @@ impl ControlLink for RemoteLink {
     }
 
     /// The reply, once its `x-wh-control-sig` checks against the pinned key
-    /// over this session and its exact bytes.
+    /// (or a verified dual-signed `Command::RotateControlKey` inside it) over
+    /// this session and its exact bytes.
     fn exchange(&self, r: ExchangeRequest) -> BoxFut<'_, Result<ExchangeResponse>> {
         Box::pin(async move {
+            let mut pin = self.pin();
             let session = r.header.session;
             let (headers, body) = self.post("/worker/v1/exchange", serde_json::to_vec(&r)?).await?;
             let sig = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("an exchange reply with no x-wh-control-sig: refused"))?;
-            anyhow::ensure!(
-                enroll::verify_lines(&self.pin.key, &wire::exchange_reply_lines(self.pin.control, session, &body), sig),
-                "an exchange reply the pinned control key didn't sign: refused"
-            );
-            let reply: ExchangeResponse = serde_json::from_slice(&body).context("the control plane's reply isn't an exchange")?;
-            anyhow::ensure!(reply.header.session == session && reply.header.control == self.pin.control, "an exchange reply for another session: refused");
+            let reply_lines = wire::exchange_reply_lines(pin.control, session, &body);
+            let reply: ExchangeResponse = if pin.verify_lines(&reply_lines, sig) {
+                serde_json::from_slice(&body).context("the control plane's reply isn't an exchange")?
+            } else {
+                // Check whether the reply carries a dual-signed `Command::RotateControlKey`
+                // from our currently pinned control key, and whether the new key signed
+                // this reply's exact bytes before trusting anything else in it.
+                let candidate: ExchangeResponse = serde_json::from_slice(&body).map_err(|_| anyhow!("an exchange reply the pinned control key didn't sign: refused"))?;
+                let rollover = candidate.commands.iter().find_map(|c| match &c.body {
+                    wire::Command::RotateControlKey(rot) if rot.old_key == pin.key => Some(rot),
+                    _ => None,
+                });
+                let Some(rollover) = rollover else {
+                    bail!("an exchange reply the pinned control key didn't sign: refused");
+                };
+                let new_pk = pin.verify_rollover(rollover).context("an exchange reply with an invalid control-key rollover: refused")?;
+                anyhow::ensure!(enroll::verify_lines_with(&new_pk, &reply_lines, sig), "an exchange reply the rolled-over control key didn't sign: refused");
+                let updated = self.w.apply_control_key_rollover(rollover)?;
+                *lock(&self.pin) = updated.clone();
+                pin = updated;
+                candidate
+            };
+            anyhow::ensure!(reply.header.session == session && reply.header.control == pin.control, "an exchange reply for another session: refused");
             // The grant first: the pump applies the reply's commands only
             // once this returns, so an Offer in it is judged by this grant.
             if let Some(g) = &reply.grant {
-                self.w.set_grant(self.pin.control, self.pin.enrollment, g.clone());
+                self.w.set_grant(pin.control, pin.enrollment, g.clone());
             }
-            self.w.link_state(self.pin.control, |l| l.last = Some(Instant::now()));
+            self.w.link_state(pin.control, |l| l.last = Some(Instant::now()));
             Ok(reply)
         })
     }
@@ -842,8 +1001,8 @@ impl ControlLink for RemoteLink {
 /// plane's too, taken before the signer swaps to it.
 pub async fn run_installed(shared: crate::hub::Shared) {
     if let Some(w) = super::installed() {
-        let rekeyed: super::rotate::Rekeyed = Arc::new(move |w: &Worker, key: &str| {
-            if let Err(e) = crate::control::embedded::rekeyed_to(&shared, w, key) {
+        let rekeyed: super::rotate::Rekeyed = Arc::new(move |w: &Worker, key: &Key| {
+            if let Err(e) = crate::control::embedded::rekeyed_to_with_pub(&shared, w, &key.keyid(), key.pubkey_base64().as_deref()) {
                 say!("worker: this hub's control plane didn't take the new key: {e:#}");
             }
         });
@@ -882,14 +1041,18 @@ pub async fn run(w: Worker) {
         // A link whose pin changed (enrolled again) starts again on the new
         // one: a stale link never acts for it.
         running.retain(|c, (pin, h)| {
-            let keep = live.get(c).is_some_and(|p| same_pin(p, pin)) && !h.is_finished();
+            let keep = live.get(c).is_some_and(|p| same_pin(p, &lock(pin))) && !h.is_finished();
             if !keep {
                 h.abort();
             }
             keep
         });
         for (control, p) in live {
-            running.entry(control).or_insert_with(|| (p.clone(), tokio::spawn(link_loop(w.clone(), p))));
+            running.entry(control).or_insert_with(|| {
+                let shared_pin = Arc::new(Mutex::new(p));
+                let h = tokio::spawn(link_loop_shared(w.clone(), shared_pin.clone()));
+                (shared_pin, h)
+            });
         }
         tokio::select! {
             _ = changed => {}
@@ -921,7 +1084,7 @@ fn hint_routing(w: &Worker) {
 /// The links `run` keeps, each with the pin it started on: stopped with it
 /// (a task aborted drops this).
 #[derive(Default)]
-struct Running(HashMap<ControlId, (Pin, tokio::task::JoinHandle<()>)>);
+struct Running(HashMap<ControlId, (Arc<Mutex<Pin>>, tokio::task::JoinHandle<()>)>);
 
 /// The task finishing a pending rotation, stopped with `run`.
 struct Finisher(Option<tokio::task::JoinHandle<()>>);
@@ -944,7 +1107,7 @@ impl Drop for Running {
 
 /// Whether two pins are the same enrollment with the same control plane.
 fn same_pin(a: &Pin, b: &Pin) -> bool {
-    a.control == b.control && a.enrollment == b.enrollment && a.key == b.key && a.endpoint == b.endpoint && a.worker == b.worker
+    a.control == b.control && a.enrollment == b.enrollment && a.key == b.key && a.pubkey == b.pubkey && a.endpoint == b.endpoint && a.worker == b.worker
 }
 
 impl Worker {
@@ -977,11 +1140,16 @@ impl Worker {
 /// with backoff (1 s, doubling to 30 s); a 429 waits what it says; a
 /// Register refused 401 stops it.
 pub async fn link_loop(w: Worker, pin: Pin) {
-    let control = pin.control;
-    let link = match RemoteLink::new(&w, pin.clone()) {
+    link_loop_shared(w, Arc::new(Mutex::new(pin))).await;
+}
+
+async fn link_loop_shared(w: Worker, shared_pin: Arc<Mutex<Pin>>) {
+    let initial = lock(&shared_pin).clone();
+    let control = initial.control;
+    let link = match RemoteLink::new_shared(&w, shared_pin) {
         Ok(l) => Arc::new(l),
         Err(e) => {
-            say!("worker: the link to {} can't start: {e:#}", pin.endpoint);
+            say!("worker: the link to {} can't start: {e:#}", initial.endpoint);
             return;
         }
     };
@@ -993,6 +1161,7 @@ pub async fn link_loop(w: Worker, pin: Pin) {
         let seen = w.rex.switch_count();
         let r = w.rex.until_switched_from(seen, w.pump(link.clone())).await;
         let Err(e) = r else { continue };
+        let pin = link.pin();
         if w.remote_stopped(control) && lock(&w.remote.links).get(&control).is_some_and(|l| l.revoked) {
             say!("worker: {} revoked this worker: its link stops", pin.endpoint);
             w.stop_pin(&pin, "revoked");
@@ -1445,7 +1614,7 @@ async fn enroll_route(State(shared): State<crate::hub::Shared>, axum::Json(b): a
                 .ok()
                 .and_then(|c| ControlId::parse(&c).ok()),
             // Read, never made: a hub with no control key has none to match.
-            fingerprint: core.keys.iter().find(|k| k.name == crate::hub::CONTROL_KEY).and_then(|k| enroll::fingerprint(&k.keyid())),
+            fingerprint: core.keys.iter().find(|k| k.name == crate::hub::CONTROL_KEY).map(|k| k.public_key().fingerprint()),
             prefix: Some(core.fleet.prefix().to_string()),
         }
     };

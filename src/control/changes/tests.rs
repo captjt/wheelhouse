@@ -48,12 +48,11 @@ async fn get(app: &Router, path: &str) -> (StatusCode, Value) {
     call(app, path, None).await
 }
 
-/// A page with every observation's age left out: ages count to the
-/// moment of the read (they're untracked on purpose). Nothing
-/// else is left out.
+/// A page with every observation's age (untracked on purpose) and additive
+/// S-173 `key_algorithm` left out when replaying against the frozen M3 fixture.
 fn ageless(v: &Value) -> Value {
     match v {
-        Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k.as_str() != "age_ms").map(|(k, x)| (k.clone(), ageless(x))).collect()),
+        Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| !matches!(k.as_str(), "age_ms" | "key_algorithm")).map(|(k, x)| (k.clone(), ageless(x))).collect()),
         Value::Array(a) => Value::Array(a.iter().map(ageless).collect()),
         x => x.clone(),
     }

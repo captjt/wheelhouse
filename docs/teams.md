@@ -64,10 +64,10 @@ open invites.
 
 | Kind | Signed by | `data` |
 | --- | --- | --- |
-| `workspace` | the creator | `id` (random, 16 bytes hex), `name`, `prefix` (`ACME`), `handle` and `login` of the creator, the first admin |
-| `invite` | an admin | `handle`, `role` (`member` or `admin`), `pub` (an invite key's id), `expires` |
-| `join` | the joiner | `invite` (the invite entry's id), `handle`, `key` (their member key, which signs this entry), `login`, `name`, `proof` |
-| `key` | a member | `keyid`, `use` (`hub` or `agent`), `name` (`hub`, `agent-codex`), `proof`: the named key's signature over `wh-key/v1\n<workspace id>\n<handle>\n<keyid>`, so nobody names a key they don't hold |
+| `workspace` | the creator | `id` (random, 16 bytes hex), `name`, `prefix` (`ACME`), `handle` and `login` of the creator (the first admin), and optional `pub` (base64 ML-DSA-65 public key when the creator uses ML-DSA-65) |
+| `invite` | an admin | `handle`, `role` (`member` or `admin`), `pub` (the invite key's compact id: `mldsa65:<64 hex>` or legacy `ed25519:<64 hex>`), optional `pubkey` (base64 ML-DSA-65 public key), `expires` |
+| `join` | the joiner | `invite` (the invite entry's id), `handle`, `key` (their member key id, which signs this entry), optional `pub` (base64 ML-DSA-65 public key), `login`, `name`, `proof` |
+| `key` | a member | `keyid`, optional `pub` (base64 ML-DSA-65 public key), `use` (`hub`, `agent`, or `member` to rotate/upgrade the member's own key), `name` (`hub`, `agent-codex`, `owner`), `proof`: the named key's signature over `wh-key/v1\n<workspace id>\n<handle>\n<keyid>`, so nobody names a key they don't hold |
 | `role` | an admin | `handle`, `role` |
 | `remove` | an admin, or the member themselves | `handle`, `reason` |
 
@@ -83,7 +83,11 @@ The rules every hub checks, in order:
   The invite's secret never leaves the joiner's Mac, so the workspace hub
   can't hand the invite to a key of its own.
 - A `key` is signed by an active member's key, and the key it names is
-  new.
+  new (with valid `pub` binding when the key is ML-DSA-65). A `key` entry
+  with `use: "member"` upgrades that member's active member key (for
+  example from legacy Ed25519 to ML-DSA-65), retiring their previous member
+  key at `entry.at` while preserving historical `as_of` verification for
+  entries signed before the rotation.
 - A removed member's keys are revoked at the removal: refused from then
   on, even if the same handle is invited again (that joins with new keys).
   What they signed before it still verifies, against the roster as it
@@ -98,13 +102,17 @@ The rules every hub checks, in order:
 
 ### Invites
 
-`wh team invite sam` makes a 32-byte secret. The invite key is the
-Ed25519 key with that seed, and its id goes into the `invite` entry. The
-**invite code** is `whi1.<base64url of {"u":url,"w":workspace id,"s":seed}>`,
-which you hand to Sam however you like. `wh team join CODE` on Sam's Mac
-signs the proof with the seed and the `join` entry with Sam's key, then
-sends the `key` entries for Sam's hub and agents. An invite expires in 24
-hours by default.
+`wh team invite sam` makes a 32-byte random seed and derives a FIPS 204
+**ML-DSA-65** invite key from it. The invite's compact key id (`mldsa65:<64
+hex>`) goes into `data.pub` and its base64 public key into `data.pubkey` on
+the `ACME-0` `invite` entry. The **invite code** is
+`whi1.<base64url of {"u":url,"w":workspace id,"s":seed,"a":"mldsa65"}>`,
+which you hand to Sam however you like (legacy `whi1.` codes without `"a"`
+still decode as Ed25519 for backward compatibility). `wh team join CODE` on
+Sam's Mac derives the invite key from the seed, signs the join proof, signs
+the `join` entry with Sam's member key (carrying `"pub"` for ML-DSA-65),
+then sends the `key` entries for Sam's hub and agents. An invite expires in
+24 hours by default.
 
 ### Creating a workspace
 
@@ -227,8 +235,11 @@ Permission prompts go only to the agent's own person.
 ## The workspace hub's API
 
 Everything is under `/team/v1`, JSON, on the workspace hub's one
-listener. A member request carries `x-wh-key` (the member key),
-`x-wh-time` (Unix ms) and `x-wh-sig`: base64 of an Ed25519 signature over
+listener. A member request carries `x-wh-key` (the member's compact 72-char
+key id, `mldsa65:<64 hex>` or legacy `ed25519:<64 hex>`), `x-wh-time`
+(Unix ms), and `x-wh-sig`: base64 of the member key's signature (ML-DSA-65
+or legacy Ed25519, bounded by `MAX_SIG_B64_LEN = 8192`, keeping total auth
+headers under 5 KiB per request) over
 
 ```
 wh-team-req/v1
@@ -239,8 +250,13 @@ wh-team-req/v1
 <hex sha256 of the body>
 ```
 
-The time must be within 5 minutes of the workspace hub's, and a
-signature is accepted once.
+The workspace hub resolves the public key for `x-wh-key` from the folded
+`ACME-0` roster (`KeyInfo.pubkey` for ML-DSA-65, inline key id for legacy
+Ed25519). The time must be within 5 minutes of the workspace hub's, and a
+signature is accepted once. Paginated log and docket responses (`GET
+/team/v1/log`, `GET /team/v1/dockets/{id}`) bound each page to 2 MiB and
+each envelope to 256 KiB, accommodating ~6–8 KiB ML-DSA-65 DSSE envelopes
+cleanly across page boundaries.
 
 | Route | Who | What |
 | --- | --- | --- |

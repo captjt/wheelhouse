@@ -591,7 +591,7 @@ impl Worker {
         // Signed as an exchange's reply is, for this link's session.
         let sig = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow::anyhow!("a token's reply with no x-wh-control-sig: refused"))?;
         anyhow::ensure!(
-            crate::control::enroll::verify_lines(&pin.key, &crate::execution::wire::exchange_reply_lines(pin.control, session, &bytes), sig),
+            pin.verify_lines(&crate::execution::wire::exchange_reply_lines(pin.control, session, &bytes), sig),
             "a token's reply the pinned control key didn't sign: refused"
         );
         let c: crate::control::agent_api::Claimed = serde_json::from_slice(&bytes)?;
@@ -1303,7 +1303,7 @@ impl Agents {
                 let sig_ok = headers
                     .get("x-wh-control-sig")
                     .and_then(|v| v.to_str().ok())
-                    .is_some_and(|sig| crate::control::enroll::verify_lines(&pin.key, &crate::execution::wire::exchange_reply_lines(pin.control, session, &bytes), sig));
+                    .is_some_and(|sig| pin.verify_lines(&crate::execution::wire::exchange_reply_lines(pin.control, session, &bytes), sig));
                 if !sig_ok {
                     say!("worker: memory context for {} had missing or invalid x-wh-control-sig; refusing untrusted context", l.attempt);
                     return (StatusCode::OK, Json(json!({}))).into_response();

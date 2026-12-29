@@ -1274,6 +1274,7 @@ async fn the_link_applies_commands_once_and_resends_until_acked() {
                     acks: vec![],
                     resume: vec![],
                     signature: None,
+                    control_key_rollover: None,
                 })
             })
         }
@@ -1742,6 +1743,7 @@ impl super::link::ControlLink for R2Link {
                 acks: vec![],
                 resume: self.resume.clone(),
                 signature: None,
+                control_key_rollover: None,
             })
         })
     }

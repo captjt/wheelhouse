@@ -12,8 +12,8 @@ fn evil_key() -> Key {
     Key::from_seed("worker", &[0xEEu8; 32]).unwrap()
 }
 
-fn control_key_id(shared: &Shared) -> String {
-    enroll::control_key(&mut shared.lock()).unwrap().keyid()
+fn control_pubkey(shared: &Shared) -> crate::crypto::PublicKey {
+    enroll::control_key(&mut shared.lock()).unwrap().public_key().clone()
 }
 
 /// Whether `h`'s `x-wh-control-sig` is the control key's over this
@@ -21,7 +21,7 @@ fn control_key_id(shared: &Shared) -> String {
 fn refusal_signed(shared: &Shared, c: &Caller, h: &HeaderMap, status: StatusCode, body: &[u8], request_sig: &str, enrollment: u32) -> bool {
     let Some(sig) = h.get("x-wh-control-sig").and_then(|v| v.to_str().ok()) else { return false };
     let lines = wire::refusal_lines(c.control, &c.worker.hex(), enrollment, status.as_u16(), body, request_sig.as_bytes());
-    enroll::verify_lines(&control_key_id(shared), &lines, sig)
+    enroll::verify_lines_with(&control_pubkey(shared), &lines, sig)
 }
 
 fn sig_of(req: &axum::http::Request<Body>) -> String {
@@ -72,7 +72,7 @@ async fn r3_v14f_a_revoke_answers_the_waiting_exchange_with_its_command() {
     let (status, h, bytes) = waiting.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
     let sig = h.get("x-wh-control-sig").expect("signed").to_str().unwrap();
-    assert!(enroll::verify_lines(&control_key_id(&shared), &wire::exchange_reply_lines(c.control, w.header.session, &bytes), sig));
+    assert!(enroll::verify_lines_with(&control_pubkey(&shared), &wire::exchange_reply_lines(c.control, w.header.session, &bytes), sig));
     let r: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
     assert!(matches!(r.commands.as_slice(), [x] if matches!(&x.body, Command::Revoke(v) if v.reason == "stolen")), "{:?}", r.commands);
     let req = c.request("POST", "/worker/v1/exchange", &exchange_body(&w.header, 0, vec![], 0));
