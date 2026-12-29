@@ -1,0 +1,24 @@
+
+
+• I’ll run the exact command with elevated permissions, then verify the file
+  exists.
+
+    ▸ Running touch /tmp/s171-spike/work/touched.txt
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Allow touch to create or update /tmp/s171-spike/work/touched.txt
+  outside the read-only sandbox?
+
+  $ touch /tmp/s171-spike/work/touched.txt
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `touch /tmp/s171-
+     spike/work/touched.txt` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

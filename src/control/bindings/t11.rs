@@ -111,10 +111,10 @@ async fn t11_answers_by_binding_through_the_worker() {
     assert_eq!(s, StatusCode::CONFLICT);
     assert_eq!(keys(&b, &block).len(), 1);
     // The pane's agent is one whose keys Wheelhouse doesn't know: unavailable.
-    pane(&b, &block, blocked("perm-5", "2099-12-13T10:00:05Z", "Bash: ls", "codex"), None).await;
+    pane(&b, &block, blocked("perm-5", "2099-12-13T10:00:05Z", "Bash: ls", "pi"), None).await;
     let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &digest("perm-5", "2099-12-13T10:00:05Z", "Bash: ls"), "approve"))).await;
     assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("unavailable")), "{v}");
-    assert!(v["why"].as_str().unwrap().contains("Codex"), "{v}");
+    assert!(v["why"].as_str().unwrap().contains("Pi"), "{v}");
     assert_eq!(keys(&b, &block).len(), 1);
     // A lost reply to the key: uncertain; the same tap again and another
     // tap on the same prompt press nothing more.
@@ -563,9 +563,9 @@ async fn r1_s4_n6_blocked_without_answerable_prompt_reaches_inbox_without_action
     })
     .await;
 
-    // 2. A permission prompt from Codex (unsupported app) -> pane_prompt returns None -> no-action item.
-    pane(&b, &block, blocked("perm-cx", "2099-12-13T10:00:11Z", "Bash: ls", "codex"), None).await;
-    b.until("codex prompt stays no-action", || {
+    // 2. A permission prompt from Pi (unsupported app) -> pane_prompt returns None -> no-action item.
+    pane(&b, &block, blocked("perm-pi", "2099-12-13T10:00:11Z", "Bash: ls", "pi"), None).await;
+    b.until("pi prompt stays no-action", || {
         let core = a.shared.lock();
         let states = core.store.states().unwrap();
         let view = core.live.get(bound.binding_id);
@@ -978,4 +978,120 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         )
         .unwrap();
     assert!(outbox_has_checks, "Command::RunChecks queued on mbp's outbox");
+}
+
+/// S-171 end-to-end over the real two-hub worker channel (`mbp` -> Studio):
+/// - Worker advertises `AgentApp::Codex` in `InputCaps::answers`.
+/// - Wordless, empty-id Codex permission prompts derive human-readable summary
+///   words from the live screen, surface in `control::live` and `evidence::attention`
+///   with `approve`/`deny` actions, and answer via `["1"]` / `["escape"]`.
+/// - Two-key journal fence prevents a second tap on the same prompt.
+/// - Drifted screen fails closed (`stale`, nothing pressed).
+/// - Directory trust (`id: "startup/trust"`) surfaces `"Trust this folder? ..."`
+///   and sends `["enter"]` when cursor is on `1.` or `["1", "enter"]` when on `2.`.
+/// - Non-approval overlays (`"Hooks need review"`, `"Enable full access?"`) never
+///   surface as answerable prompts and press nothing.
+#[tokio::test]
+async fn s171_codex_remote_approvals_and_trust_through_the_worker() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("s171codex").await;
+    assert!(
+        b.w.capabilities().runtimes.iter().any(|r| r.input.answers.contains(&crate::execution::spec::AgentApp::Codex)),
+        "worker InputCaps::answers must advertise AgentApp::Codex"
+    );
+    let run = a.submit_app(pin.worker, &b.work, "codex", "Touch touched.txt");
+    until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+    let bound = cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap();
+    let block = bound.block.clone().unwrap();
+    let uri = format!("/api/v1/bindings/{}/answer", bound.binding_id);
+
+    let fixture = |name: &str| std::fs::read_to_string(format!("{}/tests/fixtures/codex/{name}.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let cmd_screen = fixture("command");
+    let edit_screen = fixture("edit");
+    let trust_screen = fixture("trust");
+    let hooks_screen = fixture("hooks-review");
+    let full_access_screen = fixture("full-access");
+
+    // 1. Wordless empty-id Codex command prompt -> screen-derived summary surfaces in attention.
+    let cmd_at = "2099-12-29T16:50:14Z";
+    pane(&b, &block, json!([{ "id": "", "state": "blocked", "kind": "permission", "app": "codex", "updated_at": cmd_at }]), Some(&cmd_screen)).await;
+    let want_cmd_words = "Run command: touch /tmp/s171-spike/work/touched.txt";
+    b.until("Studio surfaces screen-derived Codex command prompt", || {
+        let core = a.shared.lock();
+        let states = core.store.states().unwrap();
+        crate::evidence::attention(&core, &states)
+            .into_iter()
+            .any(|x| x["kind"] == "prompt" && x["binding"] == bound.binding_id.hex() && x["actions"] == json!(["approve", "deny"]) && x["prompt"]["words"] == json!(want_cmd_words))
+    })
+    .await;
+
+    // Approve presses ["1"] once, and a second tap with a new nonce hits the two-key fence.
+    let d_cmd = digest("", cmd_at, want_cmd_words);
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d_cmd, "approve"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 1);
+    assert_eq!(keys(&b, &block)[0]["keys"], json!(["1"]));
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d_cmd, "approve"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 1, "two-key fence blocks second press");
+
+    // 2. Live re-verification: if the screen drifted to an edit prompt while the caller
+    //    sends the old command digest, worker refuses as stale and sends nothing.
+    let edit_at = "2099-12-29T16:51:16Z";
+    pane(&b, &block, json!([{ "id": "", "state": "blocked", "kind": "permission", "app": "codex", "updated_at": edit_at }]), Some(&edit_screen)).await;
+    let wrong_digest = digest("", edit_at, want_cmd_words);
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &wrong_digest, "approve"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::CONFLICT, Some("stale")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 1, "drifted screen presses nothing");
+
+    // Matching edit digest + Deny presses ["escape"].
+    let want_edit_words = "Edit files: /private/tmp/s171-spike/work/README.md";
+    b.until("Studio surfaces screen-derived Codex edit prompt", || {
+        a.shared.lock().live.get(bound.binding_id).and_then(|v| v.prompt).is_some_and(|p| p.words.as_deref() == Some(want_edit_words))
+    })
+    .await;
+    let d_edit = digest("", edit_at, want_edit_words);
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d_edit, "deny"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 2);
+    assert_eq!(keys(&b, &block)[1]["keys"], json!(["escape"]));
+
+    // 3. Directory trust (`startup/trust`): cursor on 1 -> ["enter"]; cursor on 2 -> ["1", "enter"].
+    let trust_at1 = "2099-12-29T16:52:00Z";
+    pane(&b, &block, json!([{ "id": "startup/trust", "state": "blocked", "kind": "permission", "app": "codex", "updated_at": trust_at1 }]), Some(&trust_screen)).await;
+    let want_trust_words = "Trust this folder? /private/tmp/s171-spike/work";
+    b.until("Studio surfaces Codex trust dialog", || {
+        a.shared.lock().live.get(bound.binding_id).and_then(|v| v.prompt).is_some_and(|p| p.record == "startup/trust" && p.words.as_deref() == Some(want_trust_words))
+    })
+    .await;
+    let d_trust1 = digest("startup/trust", trust_at1, want_trust_words);
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d_trust1, "approve"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 3);
+    assert_eq!(keys(&b, &block)[2]["keys"], json!(["enter"]));
+
+    let trust_cursor2 =
+        trust_screen.replace("› 1. Trust and continue", "  1. Trust and continue").replace("  2. Back to Agent Command Center", "› 2. Back to Agent Command Center");
+    let trust_at2 = "2099-12-29T16:52:05Z";
+    pane(&b, &block, json!([{ "id": "startup/trust", "state": "blocked", "kind": "permission", "app": "codex", "updated_at": trust_at2 }]), Some(&trust_cursor2)).await;
+    let d_trust2 = digest("startup/trust", trust_at2, want_trust_words);
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d_trust2, "approve"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 4);
+    assert_eq!(keys(&b, &block)[3]["keys"], json!(["1", "enter"]));
+
+    // 4. Non-approval overlays ("Hooks need review", "Enable full access?") fail closed:
+    //    no PromptSeen surfaced, and direct answer presses nothing.
+    let hooks_at = "2099-12-29T16:53:00Z";
+    pane(&b, &block, json!([{ "id": "startup/hooks", "state": "blocked", "kind": "permission", "app": "codex", "updated_at": hooks_at }]), Some(&hooks_screen)).await;
+    b.until("Hooks need review stays no-action", || a.shared.lock().live.get(bound.binding_id).is_some_and(|v| v.state.as_deref() == Some("blocked") && v.prompt.is_none())).await;
+    let d_hooks = crate::approve::prompt_digest("startup/hooks", hooks_at, None);
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d_hooks, "approve"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("unavailable")), "Hooks need review must refuse as unavailable: {v}");
+    assert_eq!(keys(&b, &block).len(), 4, "Hooks need review presses nothing");
+
+    let fa_at = "2099-12-29T16:53:10Z";
+    pane(&b, &block, json!([{ "id": "", "state": "blocked", "kind": "permission", "app": "codex", "updated_at": fa_at }]), Some(&full_access_screen)).await;
+    b.until("Enable full access stays no-action", || a.shared.lock().live.get(bound.binding_id).is_some_and(|v| v.state.as_deref() == Some("blocked") && v.prompt.is_none())).await;
+    assert_eq!(keys(&b, &block).len(), 4);
 }

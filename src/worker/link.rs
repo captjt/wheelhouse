@@ -123,11 +123,12 @@ pub(super) fn pane_state(records: &[crate::mirror::Record]) -> Option<String> {
     records.iter().filter(|r| !r.is_wrapper()).max_by_key(|r| (crate::mirror::urgency(&r.state), r.is_root())).map(|r| r.state.clone())
 }
 
-/// The single waiting permission prompt on a pane, with `approve::digest_of`
-/// so the control plane's answer route checks against the exact Rex record.
+/// The single waiting permission prompt on a pane, with `approve::digest_of_with_words`
+/// so the control plane's answer route checks against the exact Rex record (plus
+/// screen-derived summary words for Codex's wordless OSC 7501 records).
 /// Surfaced only for apps Wheelhouse answers; others take the no-action
 /// attention item.
-pub(super) fn pane_prompt(records: &[crate::mirror::Record]) -> Option<PromptSeen> {
+pub(super) fn pane_prompt_with(records: &[crate::mirror::Record], fallback_app: Option<&str>, derived_words: Option<&str>) -> Option<PromptSeen> {
     let waiting: Vec<&crate::mirror::Record> = records.iter().filter(|r| !r.is_wrapper() && r.state == "blocked").collect();
     if waiting.len() != 1 {
         return None;
@@ -141,14 +142,60 @@ pub(super) fn pane_prompt(records: &[crate::mirror::Record]) -> Option<PromptSee
         .as_deref()
         .or(r.app.as_deref())
         .or_else(|| records.iter().filter(|x| !x.is_wrapper()).find_map(|x| x.effective_app.as_deref().or(x.app.as_deref())))
+        .or(fallback_app)
         .map(crate::mirror::canonical_app);
     if !app.is_some_and(crate::approve::answers) {
         return None;
     }
-    let digest = crate::approve::digest_of(r)?;
+    if app == Some("codex") && crate::approve::codex_non_approval_record(&r.id) {
+        return None;
+    }
+    let words = if !crate::approve::wordless(r.msg.as_deref()) {
+        r.msg.clone()
+    } else if app == Some("codex") {
+        // Wordless Codex prompts stay hidden/unanswerable until screen capture
+        // positively verifies a Codex approval or trust overlay and derives
+        // plain, short summary words.
+        let s = derived_words.filter(|m| !crate::approve::wordless(Some(m)) && crate::approve::plain(Some(m)))?;
+        Some(s.to_string())
+    } else {
+        None
+    };
+    let digest = crate::approve::digest_of_with_words(r, words.as_deref())?;
     let updated_at = r.updated_at.clone()?;
-    let words = (!crate::approve::wordless(r.msg.as_deref())).then(|| r.msg.clone().unwrap_or_default());
     Some(PromptSeen { record: r.id.clone(), updated_at, kind: "permission".into(), words, digest })
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn pane_prompt(records: &[crate::mirror::Record]) -> Option<PromptSeen> {
+    pane_prompt_with(records, None, None)
+}
+
+/// Cache key `(block, record_id, updated_at)` when `p` is a Codex pane waiting
+/// on a single wordless permission prompt that needs screen-derived summary words.
+pub(super) fn codex_prompt_key(p: &super::observe::PaneView) -> Option<(String, String, String)> {
+    let waiting: Vec<&crate::mirror::Record> = p.records.iter().filter(|r| !r.is_wrapper() && r.state == "blocked").collect();
+    if waiting.len() != 1 {
+        return None;
+    }
+    let r = waiting[0];
+    if r.kind.as_deref() != Some("permission") || !crate::approve::wordless(r.msg.as_deref()) || crate::approve::codex_non_approval_record(&r.id) {
+        return None;
+    }
+    let app = r
+        .effective_app
+        .as_deref()
+        .or(r.app.as_deref())
+        .or_else(|| p.records.iter().filter(|x| !x.is_wrapper()).find_map(|x| x.effective_app.as_deref().or(x.app.as_deref())))
+        .map(crate::mirror::canonical_app)
+        .map(str::to_string)
+        .or_else(|| pane_app(p));
+    if app.as_deref() != Some("codex") {
+        return None;
+    }
+    let updated_at = r.updated_at.as_deref()?;
+    Some((p.block.clone(), r.id.clone(), updated_at.to_string()))
 }
 
 /// Extract the canonical agent app name (`claude-code`, `codex`, `agy`, `pi`)
@@ -165,6 +212,62 @@ pub(super) fn pane_app(p: &super::observe::PaneView) -> Option<String> {
 }
 
 impl Worker {
+    /// Read `p`'s waiting permission prompt using the worker's cached
+    /// screen-derived summary for wordless Codex prompts (lock-free, no I/O).
+    pub(super) fn pane_prompt_for(&self, p: &super::observe::PaneView) -> Option<PromptSeen> {
+        let derived = codex_prompt_key(p).and_then(|k| self.mem(|m| m.codex_prompts.get(&k).and_then(|c| c.summary.clone())));
+        pane_prompt_with(&p.records, pane_app(p).as_deref(), derived.as_deref())
+    }
+
+    /// Asynchronously capture & parse screens for any local Codex panes waiting
+    /// on a wordless `blocked`/`permission` prompt, updating `Memory.codex_prompts`
+    /// and pruning stale entries. Never holds a lock across Rex I/O.
+    pub(super) async fn refresh_codex_prompts(&self) {
+        let panes = self.observe.panes();
+        self.refresh_codex_prompts_for(&panes).await;
+    }
+
+    pub(super) async fn refresh_codex_prompts_for(&self, panes: &[super::observe::PaneView]) {
+        let mut active: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
+        let mut todo: Vec<(String, (String, String, String))> = Vec::new();
+        for p in panes {
+            if let Some(key) = codex_prompt_key(p) {
+                active.insert(key.clone());
+                todo.push((p.session.clone(), key));
+            }
+        }
+        let fetch: Vec<(String, (String, String, String))> = self.mem(|m| {
+            m.codex_prompts.retain(|k, _| active.contains(k));
+            todo.into_iter()
+                .filter(|(_, k)| match m.codex_prompts.get(k) {
+                    None => true,
+                    Some(c) => c.summary.is_none() && c.attempts < 2,
+                })
+                .collect()
+        });
+        if fetch.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (session, key) in fetch {
+            let summary = self.rex.capture(&session, &key.0, 60).await.ok().and_then(|s| crate::approve::codex_prompt_summary(&s));
+            let moved = self.mem(|m| {
+                let entry = m.codex_prompts.entry(key).or_default();
+                entry.attempts = entry.attempts.saturating_add(1);
+                if entry.summary != summary {
+                    entry.summary = summary;
+                    true
+                } else {
+                    false
+                }
+            });
+            changed |= moved;
+        }
+        if changed {
+            self.events.notify_waiters();
+        }
+    }
+
     /// Collect hand-opened local Rex agent panes eligible for `unmanaged.v1`
     /// reporting to `control`.
     pub(super) fn unmanaged_panes_for(&self, control: ControlId, panes: &[super::observe::PaneView]) -> Result<Vec<UnmanagedPane>> {
@@ -183,7 +286,7 @@ impl Worker {
                 app: pane_app(p),
                 cwd: p.cwd.clone(),
                 state: pane_state(&p.records),
-                prompt: pane_prompt(&p.records),
+                prompt: self.pane_prompt_for(p),
                 session_id: None,
             })
             .collect();
@@ -211,7 +314,7 @@ impl Worker {
             let Some(b) = l.block() else { continue };
             if let Some(p) = panes.iter().find(|p| p.block == b) {
                 let state = pane_state(&p.records);
-                let prompt = pane_prompt(&p.records);
+                let prompt = self.pane_prompt_for(p);
                 seen.push(PaneSeen {
                     block: p.block.clone(),
                     session: p.session.clone(),
@@ -231,7 +334,7 @@ impl Worker {
             }
             if let Some(p) = panes.iter().find(|p| p.block == a.block) {
                 let state = pane_state(&p.records);
-                let prompt = pane_prompt(&p.records);
+                let prompt = self.pane_prompt_for(p);
                 seen.push(PaneSeen {
                     block: p.block.clone(),
                     session: p.session.clone(),
@@ -459,6 +562,7 @@ impl Worker {
             let _ = self.path_env().await;
         }
         refresh_disk(crate::paths::state_dir()).await;
+        self.refresh_codex_prompts().await;
         let reg = self.register_message(link.as_ref())?;
         let reg_caps_json = reg.capabilities.as_ref().and_then(|c| serde_json::to_string(c).ok());
         let reg_report_json = reg.config_report.as_ref().and_then(|r| serde_json::to_string(r).ok());
@@ -594,6 +698,7 @@ impl Worker {
         o: &mut Outgoing,
     ) -> Result<(Vec<crate::execution::wire::WireEvent>, Option<Inventory>, u32)> {
         refresh_disk(crate::paths::state_dir()).await;
+        self.refresh_codex_prompts().await;
         if o.revision == 0 {
             // Register sent revision 1, in full.
             o.revision = 1;

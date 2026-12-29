@@ -392,11 +392,11 @@ struct RemotePromptAsk: Hashable, Sendable, Identifiable {
 
     var digest: String { prompt.digest ?? "" }
 
-    /// Whether the prompt looks like Claude Code's workspace trust dialog.
+    /// Whether the prompt looks like a workspace trust dialog (Claude Code, Codex, or Antigravity).
     var isTrustDialog: Bool {
-        if prompt.kind == "trust" { return true }
+        if prompt.kind == "trust" || prompt.record == "startup/trust" { return true }
         let w = (prompt.words ?? "").lowercased()
-        return w.contains("trust this folder") || w.contains("do you trust the files")
+        return w.contains("trust this folder") || w.contains("do you trust the files") || w.contains("folder access")
     }
 
     var wordsText: String {

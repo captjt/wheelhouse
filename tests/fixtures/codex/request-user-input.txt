@@ -1,0 +1,23 @@
+› Call request_user_input to ask me whether to deploy to staging or production,
+  then wait for my answer.
+
+
+• I’ll ask for the deployment target and wait for your answer.
+
+? Which environment should we deploy to?
+
+  • Staging
+  • Production
+
+• Working (3s • esc to interrupt)
+
+• Queued follow-up inputs
+
+
+  Which environment should we deploy to?
+
+  › 1. Staging
+    2. Production
+    3. Other
+
+  enter submit   ⌃] skip   ⇧→ main prompt

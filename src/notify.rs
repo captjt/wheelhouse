@@ -239,10 +239,11 @@ pub fn still_due(shared: &Shared, ev: &Value) -> Option<Note> {
             let title = core.store.state(&docket).ok()??.title;
             let app = crate::mirror::app_name(p.app().unwrap_or("agent")).to_string();
             let what = if h.state == "error" { "failed".to_string() } else { h.kind.clone().map(|k| format!("waits on you ({k})")).unwrap_or("waits on you".into()) };
+            let msg = p.prompt_msg(h);
             Some(Note {
                 title: format!("{app} {what}"),
                 subtitle: format!("{docket} · {title}"),
-                body: h.msg.clone().unwrap_or_default(),
+                body: msg.clone().unwrap_or_default(),
                 path: format!("{base}/#/d/{docket}"),
                 group: format!("wh-{docket}"),
                 kind: "needs",
@@ -253,7 +254,7 @@ pub fn still_due(shared: &Shared, ev: &Value) -> Option<Note> {
                 // Approve and Deny on the banner only for a prompt it shows
                 // whole; otherwise it opens the docket, where it's shown in full.
                 seen: if crate::agents::live(&core, &p.block_id).is_some_and(|l| l.short) {
-                    serde_json::json!({ "record": h.id, "updated_at": h.updated_at, "msg": h.msg.clone().or_else(|| h.title.clone()), "block": p.block_id })
+                    serde_json::json!({ "record": h.id, "updated_at": h.updated_at, "msg": msg.or_else(|| h.title.clone()), "block": p.block_id })
                 } else {
                     Value::Null
                 },
@@ -812,5 +813,40 @@ mod tests {
         // Ending the adopted pane stops further notifications.
         shared.lock().store.conn_for_tests().execute("UPDATE exec_adopted_panes SET ended_at = ?2 WHERE binding_id = ?1", rusqlite::params![binding.hex(), now]).unwrap();
         assert!(still_due(&shared, &ev).is_none(), "ended adopted pane must not produce notifications");
+    }
+
+    #[test]
+    fn local_codex_notification_uses_screen_derived_summary() {
+        let mut core = crate::hub::test_core();
+        let fg = serde_json::json!({ "foreground": { "name": "codex", "cwd": "/Users/you/git/api" } });
+        let at = "2026-12-29T16:50:14Z";
+        let rec = crate::mirror::Record {
+            id: String::new(),
+            state: "blocked".into(),
+            kind: Some("permission".into()),
+            app: Some("codex".into()),
+            updated_at: Some(at.into()),
+            ..Default::default()
+        };
+        core.mirror.apply_pane_status("s1", "cx-note", vec![rec], Some(&fg), None);
+        crate::agents::reconcile(&mut core, ["cx-note".to_string()]);
+        let docket = crate::agents::docket_of(&core, "cx-note").unwrap();
+        let screen = std::fs::read_to_string(format!("{}/tests/fixtures/codex/command.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        core.mirror.panes.get_mut("cx-note").unwrap().prompt_screen =
+            Some(crate::mirror::PromptScreen { record_id: String::new(), updated_at: Some(at.into()), summary: crate::approve::codex_prompt_summary(&screen) });
+        let shared = Shared::new(core);
+        let ev = serde_json::json!({
+            "type": "needs",
+            "docket": docket,
+            "block": "cx-note",
+            "what": "blocked",
+            "updated_at": at,
+        });
+        let note = still_due(&shared, &ev).expect("codex local prompt notification");
+        assert_eq!(note.title, "Codex waits on you (permission)");
+        assert_eq!(note.body, "Run command: touch /tmp/s171-spike/work/touched.txt");
+        assert_eq!(note.seen["msg"], "Run command: touch /tmp/s171-spike/work/touched.txt");
+        assert_eq!(note.seen["record"], "");
+        assert_eq!(note.seen["updated_at"], at);
     }
 }

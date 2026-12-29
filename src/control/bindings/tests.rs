@@ -422,18 +422,18 @@ async fn a_binding_thats_gone_is_stale_at_once() {
 }
 
 /// T11, "a provider is unsupported": an agent whose prompts Wheelhouse
-/// doesn't answer (Codex) gets `unavailable`, naming it, and nothing is
+/// doesn't answer (Pi) gets `unavailable`, naming it, and nothing is
 /// sent: answer it in Rex.
 #[tokio::test]
 async fn an_agent_whose_prompts_arent_answered_is_unavailable() {
     let shared = hub();
     let b = Stand::new(&shared, "mbp", 1, "host-mbp").await;
-    let (_, bb, _) = running(&shared, b.c.worker, AgentApp::Codex, "D-7", "block:1", "host-mbp", None);
+    let (_, bb, _) = running(&shared, b.c.worker, AgentApp::Pi, "D-7", "block:1", "host-mbp", None);
     let (s, v) =
         owner(&shared, "POST", &format!("/api/v1/bindings/{bb}/answer"), Some(json!({ "nonce": cs::new_id(), "generation": 1, "prompt": prompt("t1"), "choice": "approve" })))
             .await;
     assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("unavailable")), "{v}");
-    assert!(v["why"].as_str().unwrap().contains("Codex"), "{v}");
+    assert!(v["why"].as_str().unwrap().contains("Pi"), "{v}");
     assert!(input_commands(&shared, b.c.worker).is_empty());
 }
 

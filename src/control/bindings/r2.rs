@@ -51,7 +51,7 @@ async fn r2_the_ttl_is_checked_again_right_before_the_key() {
 }
 
 /// The keys are the matched prompt's own agent's. The pane's first
-/// record says Claude Code; the prompt is Codex's: nothing is pressed.
+/// record says Claude Code; the prompt is Pi's: nothing is pressed.
 #[tokio::test]
 async fn r2_the_keys_are_the_matched_prompts_own_agents() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -62,7 +62,7 @@ async fn r2_the_keys_are_the_matched_prompts_own_agents() {
         &block,
         json!([
             { "id": "a-root", "state": "idle", "app": "claude-code", "updated_at": "2099-12-13T10:00:02Z" },
-            { "id": "perm-2", "state": "blocked", "kind": "permission", "app": "codex", "msg": "Bash: ls", "updated_at": "2099-12-13T10:00:02Z" },
+            { "id": "perm-2", "state": "blocked", "kind": "permission", "app": "pi", "msg": "Bash: ls", "updated_at": "2099-12-13T10:00:02Z" },
         ]),
         None,
     )
@@ -70,7 +70,7 @@ async fn r2_the_keys_are_the_matched_prompts_own_agents() {
     let uri = format!("/api/v1/bindings/{}/answer", bound.binding_id);
     let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), digest("perm-2", "2099-12-13T10:00:02Z", "Bash: ls")))).await;
     assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("unavailable")), "{v}");
-    assert!(v["why"].as_str().unwrap().contains("Codex"), "{v}");
+    assert!(v["why"].as_str().unwrap().contains("Pi"), "{v}");
     assert_eq!(keys(&b, &block).len(), base);
 }
 

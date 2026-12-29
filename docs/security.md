@@ -44,11 +44,24 @@ gap.
 **An approval answers only the prompt you saw.** Before a key goes in,
 the hub reads the prompt from Rex again, and sends nothing if it
 changed, has no time to tell it from a later one, or isn't the only
-prompt waiting in that pane (a subagent's included). Antigravity's keys
-depend on its prompt, so its screen is read too, and nothing is sent
-unless it shows a prompt Wheelhouse knows: a tool's, whose "1." is a
-"Yes" (never one that always allows) and whose last option is a "No", or
-trusting a folder with the cursor on "Yes". One answer goes into
+prompt waiting in that pane (a subagent's included). Antigravity's and
+Codex's keys depend on the prompt, so their screen is read too, and
+nothing is sent unless it shows a prompt Wheelhouse positively verifies:
+for Antigravity, a tool prompt whose "1." is a "Yes" (never one that
+always allows) and whose last option is a "No", or trusting a folder with
+the cursor on "Yes"; for Codex, either an approval overlay ending in
+`Press enter to confirm or esc to cancel` with a known approval header,
+consecutive numbered options `1..=N` with one cursor, a strictly one-time
+allow on `1.` (never persistent, session, `don't ask again`, or full
+access) and a final `"No,"` row, or its directory trust dialog (`Folder
+access` / `Trust this folder?`) with `1. Trust and continue` and a known
+decline row. Because Codex omits prompt words in OSC 7501, both local
+projection and remote workers derive a concise single-line plain summary
+from the verified screen and re-derive it live from `capture(60)` before
+pressing any key; non-approval overlays (`Enable full access?`, `Hooks need
+review`, `request_user_input`), startup non-approval records
+(`startup/hooks`, `startup/update`), drifted screens, and any unrecognized
+overlay fail closed. One answer goes into
 a pane at a time, so approving from two screens at once can't send a
 second key to the next prompt. A prompt whose text has characters that
 don't show (bidirectional overrides, zero-width or control characters)

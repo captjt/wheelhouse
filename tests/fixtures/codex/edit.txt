@@ -1,0 +1,24 @@
+
+
+› Use apply_patch to append a line 'world' to README.md.
+
+
+• I’ll check the end of README.md, then use apply_patch to append world.
+    ▸ Read README.md
+
+• Edited README.md (+1 -0)
+    2 +world
+    + Show details
+
+
+  Would you like to make the following edits?
+
+  Description: Apply proposed file edits
+  Destination: /private/tmp/s171-spike/work/README.md
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for these files (a)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

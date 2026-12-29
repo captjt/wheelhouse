@@ -384,6 +384,7 @@ impl Worker {
         let launches: Vec<Launch> = launches.into_iter().filter(|l| only.is_none_or(|c| l.control == c)).collect();
         let (panes, complete) = (self.observe.panes(), self.observe.coverage() == Coverage::Complete);
         self.prune_gone_adopted(&panes, complete);
+        self.refresh_codex_prompts_for(&panes).await;
         self.notify_remote_panes(&launches, &panes, only);
         if launches.is_empty() {
             if only.is_none() {
@@ -420,7 +421,7 @@ impl Worker {
             let Some(b) = l.block() else { continue };
             if let Some(p) = panes.iter().find(|p| p.block == b) {
                 let state = super::link::pane_state(&p.records);
-                let prompt = super::link::pane_prompt(&p.records);
+                let prompt = self.pane_prompt_for(p);
                 by_control.entry(l.control).or_default().push((l.binding, state, prompt));
             }
         }
@@ -431,7 +432,7 @@ impl Worker {
             }
             if let Some(p) = panes.iter().find(|p| p.block == a.block) {
                 let state = super::link::pane_state(&p.records);
-                let prompt = super::link::pane_prompt(&p.records);
+                let prompt = self.pane_prompt_for(p);
                 by_control.entry(a.control).or_default().push((a.binding, state, prompt));
             }
         }

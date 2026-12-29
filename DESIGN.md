@@ -483,8 +483,7 @@ Each milestone is usable on its own and takes over from one tool.
    *Status: built, with messages between agents, previews (`wh share`),
    starting agents (`wh start`), Mac notifications and Web Push, and the
    phone app with Chat, and Wheelhouse.app (the window, the menu bar,
-   notifications answered in place). Herdr was added beside Rex in feat/runtimes and later retired in favor of Rex alone. Still to come: runtimes on other machines,
-   Codex's permission prompts, and importing rex-inbox's history.*
+   notifications answered in place). Herdr was added beside Rex in feat/runtimes and later retired in favor of Rex alone. Still to come: runtimes on other machines and importing rex-inbox's history.*
 2. **Review. Replaces rex-reviewer.** The Review protocol, the GitHub
    source, standing orders for review requests, several reviewers and a
    checker, the post action, the Review tab, and Recap for reviews.

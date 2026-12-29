@@ -664,6 +664,73 @@ impl Src {
             Src::Api(_) => Ok(records_of(&self.block_call(sid, bid, "program_status").await?)),
         }
     }
+
+    async fn capture(&self, sid: &str, bid: &str, lines: usize) -> Result<String> {
+        match self {
+            Src::Cli(r) => r.capture(sid, bid, lines).await,
+            Src::Api(c) => {
+                let term = ::rex::Terminal::new(c.clone(), ::rex::BlockRef::new(sid, bid));
+                let params = ::rex::api::terminal::Format { format: Some("text".into()), trim: Some(true), ..Default::default() };
+                let text =
+                    tokio::time::timeout(API_WAIT, term.format(params)).await.map_err(|_| anyhow::anyhow!("rex-rs terminal.format timed out"))?.map_err(anyhow::Error::new)?;
+                let all: Vec<&str> = text.trim_end_matches('\n').lines().collect();
+                Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+            }
+        }
+    }
+}
+
+type CodexEnrichKey = (String, String, Option<String>);
+
+/// Keys `(block, record_id, updated_at)` currently being captured for local
+/// Codex prompt screen enrichment, preventing duplicate concurrent captures.
+static ENRICHING_CODEX: std::sync::Mutex<Option<std::collections::HashSet<CodexEnrichKey>>> = std::sync::Mutex::new(None);
+
+fn codex_enrich_take(key: &CodexEnrichKey) -> bool {
+    ENRICHING_CODEX.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key.clone())
+}
+
+fn codex_enrich_release(key: &CodexEnrichKey) {
+    if let Some(s) = ENRICHING_CODEX.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        s.remove(key);
+    }
+}
+
+/// Off-lock screen capture for local Codex panes that just entered a wordless
+/// `blocked`/`permission` state: populates `Pane::prompt_screen` and broadcasts
+/// `live_changed()` once verified (or records rejection so non-approval
+/// overlays fail closed).
+fn spawn_codex_prompt_enrichment(shared: &Shared, src: &Src, blocks: &[String]) {
+    let targets: Vec<(String, String, String, Option<String>)> = {
+        let core = shared.lock();
+        blocks.iter().filter_map(|b| core.mirror.panes.get(b)?.needs_codex_prompt_screen()).collect()
+    };
+    for (session, block, record_id, updated_at) in targets {
+        let key = (block.clone(), record_id.clone(), updated_at.clone());
+        if !codex_enrich_take(&key) {
+            continue;
+        }
+        let shared = shared.clone();
+        let src = src.clone();
+        tokio::spawn(async move {
+            let mut summary = src.capture(&session, &block, 60).await.ok().and_then(|s| crate::approve::codex_prompt_summary(&s));
+            // Retry once briefly in case OSC 7501 arrived ahead of the TUI frame.
+            if summary.is_none() {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                summary = src.capture(&session, &block, 60).await.ok().and_then(|s| crate::approve::codex_prompt_summary(&s));
+            }
+            {
+                let mut core = shared.lock();
+                if let Some(p) = core.mirror.panes.get_mut(&block)
+                    && p.headline().is_some_and(|h| h.state == "blocked" && h.kind.as_deref() == Some("permission") && h.id == record_id && h.updated_at == updated_at)
+                {
+                    p.prompt_screen = Some(crate::mirror::PromptScreen { record_id, updated_at, summary });
+                    core.live_changed();
+                }
+            }
+            codex_enrich_release(&key);
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,12 +1163,19 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
             return Err(e);
         }
     };
-    let coverage = install_at(&mut shared.lock(), snap, server, Some(read_gen));
+    let (coverage, blocks) = {
+        let mut core = shared.lock();
+        let cov = install_at(&mut core, snap, server, Some(read_gen));
+        let blocks: Vec<String> = core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server).map(|p| p.block_id.clone()).collect();
+        (cov, blocks)
+    };
+    let src = Src::Cli(rex.clone());
+    spawn_codex_prompt_enrichment(shared, &src, &blocks);
     match server {
         None => say!("following Rex"),
         Some(h) => say!("following Rex on {h}"),
     }
-    let res = follow_feed(shared, &Src::Cli(rex.clone()), Feed::Cli(lines), coverage).await;
+    let res = follow_feed(shared, &src, Feed::Cli(lines), coverage).await;
     if let Some(task) = stderr_task {
         let _ = tokio::time::timeout(Duration::from_millis(50), task).await;
     }
@@ -1123,7 +1197,13 @@ pub(crate) async fn follow_api_once(shared: &Shared, client: ::rex::Client) -> R
     let src = Src::Api(client);
     let read_gen = shared.lock().mirror.begin_full_read(Kind::Rex, None);
     let snap = snapshot(&src, None).await?;
-    let coverage = install_at(&mut shared.lock(), snap, None, Some(read_gen));
+    let (coverage, blocks) = {
+        let mut core = shared.lock();
+        let cov = install_at(&mut core, snap, None, Some(read_gen));
+        let blocks: Vec<String> = core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.is_none()).map(|p| p.block_id.clone()).collect();
+        (cov, blocks)
+    };
+    spawn_codex_prompt_enrichment(shared, &src, &blocks);
     say!("following Rex (its API)");
     follow_feed(shared, &src, Feed::Api { events, floor }, coverage).await
 }
@@ -1217,21 +1297,35 @@ async fn follow_feed(shared: &Shared, src: &Src, mut feed: Feed, coverage: Cover
                         *floor = attach_all(c).await?;
                         let read_gen = shared.lock().mirror.begin_full_read(Kind::Rex, server);
                         let snap = snapshot(src, None).await?;
-                        let coverage = install_at(&mut shared.lock(), snap, server, Some(read_gen));
+                        let (coverage, blocks) = {
+                            let mut core = shared.lock();
+                            let cov = install_at(&mut core, snap, server, Some(read_gen));
+                            let blocks: Vec<String> =
+                                core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server).map(|p| p.block_id.clone()).collect();
+                            (cov, blocks)
+                        };
+                        spawn_codex_prompt_enrichment(shared, src, &blocks);
                         (pending, pending_all, deadline) = (BTreeSet::new(), false, None);
                         retry.after(coverage);
                         continue;
                     }
                 };
-                let mut core = shared.lock();
-                let changes = apply_event_on(&mut core.mirror, &ev, server);
-                if !changes.panes.is_empty() {
-                    agents::reconcile(&mut core, changes.panes);
-                }
-                if !changes.resync.is_empty() || changes.resync_all {
-                    pending.extend(changes.resync);
-                    pending_all |= changes.resync_all;
-                    deadline.get_or_insert(Instant::now() + Duration::from_millis(300));
+                let changed_panes: Vec<String> = {
+                    let mut core = shared.lock();
+                    let changes = apply_event_on(&mut core.mirror, &ev, server);
+                    let panes_list: Vec<String> = changes.panes.iter().cloned().collect();
+                    if !changes.panes.is_empty() {
+                        agents::reconcile(&mut core, changes.panes);
+                    }
+                    if !changes.resync.is_empty() || changes.resync_all {
+                        pending.extend(changes.resync);
+                        pending_all |= changes.resync_all;
+                        deadline.get_or_insert(Instant::now() + Duration::from_millis(300));
+                    }
+                    panes_list
+                };
+                if !changed_panes.is_empty() {
+                    spawn_codex_prompt_enrichment(shared, src, &changed_panes);
                 }
             }
             _ = wake.notified() => {
@@ -1567,32 +1661,39 @@ async fn resync(shared: &Shared, src: impl Into<Src>, what: Fetch) -> Result<()>
         }
     };
     let snap = snapshot(&rex, Some((sessions, known))).await?;
-    let mut core = shared.lock();
-    let before = core.mirror.coverage_on(Kind::Rex, server);
-    let mut changed = apply_snapshot(&mut core.mirror, snap, server);
-    // A list that failed before still counts until one is read; only a real
-    // session-list read (`fresh_list`) clears `events_lost`.
-    let fresh_list = listed;
-    let listed = listed || before != Coverage::Failed;
-    let after = core.mirror.settle_coverage_list(Kind::Rex, server, listed, fresh_list);
-    if let Some(g) = read_gen
-        && core.mirror.layout_read_on(Kind::Rex, server)
-    {
-        core.mirror.finish_full_read(Kind::Rex, server, g);
+    let enrich_blocks: Vec<String> = {
+        let mut core = shared.lock();
+        let before = core.mirror.coverage_on(Kind::Rex, server);
+        let mut changed = apply_snapshot(&mut core.mirror, snap, server);
+        // A list that failed before still counts until one is read; only a real
+        // session-list read (`fresh_list`) clears `events_lost`.
+        let fresh_list = listed;
+        let listed = listed || before != Coverage::Failed;
+        let after = core.mirror.settle_coverage_list(Kind::Rex, server, listed, fresh_list);
+        if let Some(g) = read_gen
+            && core.mirror.layout_read_on(Kind::Rex, server)
+        {
+            core.mirror.finish_full_read(Kind::Rex, server, g);
+        }
+        note_terminal(&core.mirror, server);
+        // Every layout read again, or read in full again, or a full read landed
+        // (confirming panes adopted before it): judge tracked panes on this server.
+        if (!laid_out && core.mirror.layout_read_on(Kind::Rex, server))
+            || (before != Coverage::Complete && after == Coverage::Complete)
+            || (read_gen.is_some() && core.mirror.layout_read_on(Kind::Rex, server))
+        {
+            changed.extend(mine_tracked(&core, server));
+        }
+        if before != after {
+            core.live_changed();
+        }
+        let blocks: Vec<String> = changed.iter().cloned().collect();
+        agents::reconcile(&mut core, changed);
+        blocks
+    };
+    if !enrich_blocks.is_empty() {
+        spawn_codex_prompt_enrichment(shared, &rex, &enrich_blocks);
     }
-    note_terminal(&core.mirror, server);
-    // Every layout read again, or read in full again, or a full read landed
-    // (confirming panes adopted before it): judge tracked panes on this server.
-    if (!laid_out && core.mirror.layout_read_on(Kind::Rex, server))
-        || (before != Coverage::Complete && after == Coverage::Complete)
-        || (read_gen.is_some() && core.mirror.layout_read_on(Kind::Rex, server))
-    {
-        changed.extend(mine_tracked(&core, server));
-    }
-    if before != after {
-        core.live_changed();
-    }
-    agents::reconcile(&mut core, changed);
     Ok(())
 }
 
@@ -1870,6 +1971,7 @@ fn apply_block_event(m: &mut Mirror, sid: &str, p: &Value, changes: &mut Changes
             }
             if pane.records.get(&rec.id) != Some(&rec) {
                 pane.records.insert(rec.id.clone(), rec);
+                pane.prune_prompt_screen();
                 changes.panes.insert(block);
             }
         }
@@ -1882,6 +1984,7 @@ fn apply_block_event(m: &mut Mirror, sid: &str, p: &Value, changes: &mut Changes
                 }
                 None => pane.records.clear(),
             }
+            pane.prune_prompt_screen();
             changes.panes.insert(block);
         }
         "child_exited" => {

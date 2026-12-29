@@ -289,7 +289,41 @@ impl Worker {
             Err(e) => return settle(refused(format!("Wheelhouse can't read that pane's prompt now ({e:#}). Nothing was sent."))),
         };
         let waiting: Vec<&Record> = records.iter().filter(|r| r.state == "blocked").collect();
-        let Some(now) = waiting.iter().find(|r| crate::approve::digest_of(r).as_ref() == Some(&a.prompt)) else {
+        let pane_app = self.app_named(&block);
+        let app_of_rec = |r: &Record| r.effective_app.as_deref().or(r.app.as_deref()).map(crate::mirror::canonical_app).map(str::to_string).or_else(|| pane_app.clone());
+        let mut captured_screen: Option<String> = None;
+        let matched = match waiting.iter().find(|r| crate::approve::digest_of(r).as_ref() == Some(&a.prompt)) {
+            Some(r) => Some((*r, None)),
+            None => {
+                // Wordless Codex permission prompts carry a digest over the
+                // screen-derived summary: capture live now and re-derive so
+                // any drift or unrecognized overlay fails closed as Stale.
+                let has_wordless_codex = waiting.iter().any(|r| {
+                    r.kind.as_deref() == Some("permission")
+                        && crate::approve::wordless(r.msg.as_deref())
+                        && !crate::approve::codex_non_approval_record(&r.id)
+                        && app_of_rec(r).as_deref() == Some("codex")
+                });
+                if has_wordless_codex {
+                    let screen = self.rex.capture(&session, &block, 60).await.unwrap_or_default();
+                    let summary = crate::approve::codex_prompt_summary(&screen);
+                    captured_screen = Some(screen);
+                    summary.and_then(|sum| {
+                        waiting
+                            .iter()
+                            .find(|r| {
+                                app_of_rec(r).as_deref() == Some("codex")
+                                    && !crate::approve::codex_non_approval_record(&r.id)
+                                    && crate::approve::digest_of_with_words(r, Some(&sum)).as_ref() == Some(&a.prompt)
+                            })
+                            .map(|r| (*r, Some(sum)))
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+        let Some((now, derived_msg)) = matched else {
             // Answered meanwhile, gone, or replaced by another: not the one seen.
             return settle(DeliveryDisposition::Stale);
         };
@@ -299,40 +333,33 @@ impl Worker {
         if now.kind.as_deref() != Some("permission") {
             return settle(refused("That isn't a permission prompt. Answer it in Rex."));
         }
-        if !crate::approve::plain(now.msg.as_deref()) {
+        if !crate::approve::plain(now.msg.as_deref()) || !crate::approve::plain(derived_msg.as_deref()) {
             return settle(refused("That prompt has characters in it that don't show, so what you'd approve isn't what you read. Answer it in Rex."));
         }
         // Only an agent whose prompt keys Wheelhouse knows: never a guess.
         // The prompt's own agent, as its record says; the pane's when it
         // says none.
-        let named = now.effective_app.clone().or(now.app.clone()).map(|a| crate::mirror::canonical_app(&a).to_string());
-        let Some(app) = named.or_else(|| self.app_named(&block)) else {
+        let Some(app) = app_of_rec(now) else {
             return settle(refused("Wheelhouse can't tell which agent runs in that pane. Answer it in Rex."));
         };
         if !crate::approve::answers(&app) {
             return settle(refused(format!("Wheelhouse doesn't answer {}'s prompts yet. Answer it in Rex.", crate::mirror::app_name(&app))));
         }
-        let (yes, no) = match crate::approve::prompt_keys(&app) {
-            // Claude Code's trust dialog takes other keys, read off the screen
-            // (an empty one, when the read fails, gives "1" as before).
-            Some(_) if app == "claude-code" => {
-                let screen = self.rex.capture(&session, &block, 60).await.unwrap_or_default();
-                let Some(k) = crate::approve::claude_keys(&screen) else {
-                    return settle(refused("Wheelhouse can't read Claude Code's trust question on the pane's screen, so it won't press keys there. Answer it in Rex."));
-                };
-                k
-            }
-            Some(k) => k,
-            None => {
-                let screen = self.rex.capture(&session, &block, 60).await.unwrap_or_default();
-                let Some(k) = crate::approve::agy_keys(&screen) else {
-                    return settle(refused(format!(
-                        "Wheelhouse can't read {}'s prompt on the pane's screen, so it won't press keys there. Answer it in Rex.",
-                        crate::mirror::app_name(&app)
-                    )));
-                };
-                k
-            }
+        if app == "codex" && crate::approve::codex_non_approval_record(&now.id) {
+            return settle(refused("Wheelhouse can't read Codex's prompt on the pane's screen, so it won't press keys there. Answer it in Rex."));
+        }
+        let screen = match captured_screen {
+            Some(s) => s,
+            None if crate::approve::needs_screen(&app) => self.rex.capture(&session, &block, 60).await.unwrap_or_default(),
+            None => String::new(),
+        };
+        let Some((yes, no)) = crate::approve::keys_for(&app, &screen) else {
+            let why = if app == "claude-code" {
+                "Wheelhouse can't read Claude Code's trust question on the pane's screen, so it won't press keys there. Answer it in Rex.".to_string()
+            } else {
+                format!("Wheelhouse can't read {}'s prompt on the pane's screen, so it won't press keys there. Answer it in Rex.", crate::mirror::app_name(&app))
+            };
+            return settle(refused(why));
         };
         let keys = if a.choice == AnswerChoice::Approve { yes } else { no };
         // Once per nonce and once per prompt, journaled before the key: a

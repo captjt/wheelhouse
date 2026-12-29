@@ -74,3 +74,24 @@ import Testing
     #expect(said(["to": "s", "work": ["branch": 5, "snapshot": "true"]]).text == "handed the pen to s, with its work on its branch")
 }
 
+@Test func remotePromptAskRecognizesCodexAndClaudeTrustDialogs() {
+    let mk = { (record: String, words: String?) in
+        RemotePromptAsk(
+            docket: "S-171",
+            run: "run-1",
+            alias: "codex",
+            binding: "bind-1",
+            generation: 1,
+            worker: "mbp",
+            prompt: RunLive.Prompt(record: record, updatedAt: "2026-12-29T16:47:47Z", kind: "permission", words: words, digest: "sha256:abc"),
+            at: "2026-12-29T16:47:47Z"
+        )
+    }
+    #expect(mk("startup/trust", "Trust this folder? /tmp/work").isTrustDialog)
+    #expect(mk("startup/trust", nil).isTrustDialog)
+    #expect(mk("", "Trust this folder? /tmp/work").isTrustDialog)
+    #expect(mk("", "Folder access: /tmp/work").isTrustDialog)
+    #expect(mk("perm-1", "Do you trust the files in this folder?").isTrustDialog)
+    #expect(!mk("", "Run command: touch /tmp/work/touched.txt").isTrustDialog)
+}
+
