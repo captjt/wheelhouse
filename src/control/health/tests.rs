@@ -674,3 +674,71 @@ fn control_repos_doctor_checks() {
     assert_eq!(cr2[0].level, Level::Ok);
     assert!(cr2[0].text.contains("1 control-plane repo ready"));
 }
+
+/// `wh doctor` `worker_version` check warns when an online/recent worker lags
+/// behind the control plane's commit, notes legacy workers omitting `commit`,
+/// skips matching/prefix-matching/unknown commits, embedded workers, and stale
+/// offline workers past 24 h.
+#[test]
+fn worker_version_doctor_checks() {
+    let shared = crate::control::worker_api::tests::hub();
+    let skewed = host(&shared, "mbp", 21);
+    let legacy = host(&shared, "mini", 22);
+    let matching = host(&shared, "air", 23);
+    let old_offline = host(&shared, "imac", 24);
+    let core = shared.lock();
+
+    // Skewed online worker
+    sql(
+        &core,
+        "UPDATE exec_workers SET obs_quality = 'current', last_seen_at = '2026-12-13T11:59:30.000Z', config_report_json = ?2 WHERE worker_id = ?1",
+        [skewed.hex(), json!({ "version": "0.1.0", "commit": "b1c7cf6", "branch": "main" }).to_string()],
+    );
+    // Legacy recent worker (config_report present, commit omitted)
+    sql(
+        &core,
+        "UPDATE exec_workers SET obs_quality = 'unreachable', last_seen_at = '2026-12-13T10:00:00.000Z', config_report_json = ?2 WHERE worker_id = ?1",
+        [legacy.hex(), json!({ "version": "0.1.0" }).to_string()],
+    );
+    // Matching worker (7-char prefix of control commit)
+    sql(
+        &core,
+        "UPDATE exec_workers SET obs_quality = 'current', last_seen_at = '2026-12-13T11:59:30.000Z', config_report_json = ?2 WHERE worker_id = ?1",
+        [matching.hex(), json!({ "version": "0.1.0", "commit": "f231cc4", "branch": "main" }).to_string()],
+    );
+    // Offline > 24 h skewed worker -> skipped
+    sql(
+        &core,
+        "UPDATE exec_workers SET obs_quality = 'unreachable', last_seen_at = '2026-12-11T10:00:00.000Z', config_report_json = ?2 WHERE worker_id = ?1",
+        [old_offline.hex(), json!({ "version": "0.1.0", "commit": "deadbee" }).to_string()],
+    );
+
+    let ws = workers(core.store.conn()).unwrap();
+    let f = facts(&core);
+    let mut out = Vec::new();
+    worker_version_against(&ws, &f, "f231cc413a", &mut out);
+    assert_eq!(out.len(), 2, "{out:?}");
+
+    let w_mbp = out.iter().find(|c| c.subject.as_deref() == Some(format!("worker:{}", skewed.hex()).as_str())).unwrap();
+    assert_eq!(w_mbp.level, Level::Warn);
+    assert_eq!(w_mbp.text, "mbp is on commit b1c7cf6 (control plane is f231cc413a)");
+    assert_eq!(w_mbp.fix.as_deref(), Some("On mbp: git pull && just update"));
+
+    let w_mini = out.iter().find(|c| c.subject.as_deref() == Some(format!("worker:{}", legacy.hex()).as_str())).unwrap();
+    assert_eq!(w_mini.level, Level::Note);
+    assert!(w_mini.text.contains("mini") && w_mini.text.contains("f231cc413a"), "{}", w_mini.text);
+    assert_eq!(w_mini.fix.as_deref(), Some("On mini: git pull && just update"));
+
+    // Control commit "unknown" skips the check entirely.
+    let mut unknown_out = Vec::new();
+    worker_version_against(&ws, &f, "unknown", &mut unknown_out);
+    assert!(unknown_out.is_empty(), "{unknown_out:?}");
+
+    // End-to-end via checks() when WH_COMMIT is known (non-unknown).
+    if env!("WH_COMMIT") != "unknown" {
+        let found = run(&core, &f);
+        let wv = of(&found, "worker_version");
+        assert!(wv.iter().any(|c| c.level == Level::Warn && c.text.starts_with("mbp is on commit b1c7cf6")), "{wv:?}");
+        assert!(wv.iter().any(|c| c.level == Level::Note && c.text.starts_with("mini ")), "{wv:?}");
+    }
+}

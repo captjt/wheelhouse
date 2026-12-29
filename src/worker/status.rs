@@ -31,6 +31,10 @@ pub struct WorkerStatus {
     /// Its key's ID, as its control planes pinned it.
     pub key: String,
     pub boot: BootId,
+    /// Build version (`CARGO_PKG_VERSION`), commit (`WH_COMMIT`), and branch (`WH_BRANCH`).
+    pub version: String,
+    pub commit: String,
+    pub branch: String,
     /// `api` or `cli`, and why: `cli: execution.rex is cli`.
     pub backend: String,
     pub rex: RexStatus,
@@ -186,6 +190,9 @@ pub fn status(w: &Worker) -> Result<WorkerStatus> {
         worker: w.worker,
         key: w.signer.keyid(),
         boot: w.boot,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        commit: env!("WH_COMMIT").to_string(),
+        branch: env!("WH_BRANCH").to_string(),
         backend: in_use.why.clone(),
         rex: RexStatus { instance: ids.instance, boot: ids.boot, backend: in_use.backend.to_string(), why: in_use.why, setting: setting.to_string() },
         coverage: coverage_of(w.observe.coverage()),
@@ -240,7 +247,13 @@ pub fn routes() -> Router<crate::hub::Shared> {
 }
 
 async fn mode_route() -> Response {
-    axum::Json(json!({ "mode": "hub" })).into_response()
+    axum::Json(json!({
+        "mode": "hub",
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env!("WH_COMMIT"),
+        "branch": env!("WH_BRANCH"),
+    }))
+    .into_response()
 }
 
 async fn status_route(State(shared): State<crate::hub::Shared>) -> Response {

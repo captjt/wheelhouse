@@ -80,13 +80,97 @@ fmt:
 install: web
     cargo install --path . --locked
 
+# Put `wh` on your PATH (~/.cargo/bin) without building the web bundle (for thin workers).
+install-worker:
+    cargo install --path . --locked
+
 # Install, then run the hub at login (a LaunchAgent), with the agents'
-# hooks and skill, and the Mac app. Run it again after pulling to update.
-setup: install
+# hooks and skill, and the Mac app. Refuses to overwrite an active thin
+# worker unless WH_FORCE_HUB=1 is set; use `just update` after pulling.
+[doc("Install and run the control-plane hub LaunchAgent, hooks, skill, and Mac app.")]
+setup:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    worker_plist="$HOME/Library/LaunchAgents/dev.wheelhouse.worker.plist"
+    sock="${WH_SOCKET:-${WH_STATE:-$HOME/.local/state/wheelhouse}/wh.sock}"
+    live_mode=""
+    if [ -S "$sock" ]; then
+      live_mode=$(curl -fsS --max-time 2 --unix-socket "$sock" http://localhost/api/v1/worker/mode 2>/dev/null || true)
+    fi
+    if [ "${WH_FORCE_HUB:-}" != "1" ] && { [ -f "$worker_plist" ] || [[ "$live_mode" == *'"mode":"worker"'* ]] || [[ "$live_mode" == *'"mode": "worker"'* ]]; }; then
+      echo "setup: refusing to run 'just setup' on a thin worker Mac." >&2
+      echo "  'wh up' would stop and remove dev.wheelhouse.worker.plist and start a full hub." >&2
+      echo "  Use 'just update' (or 'just setup-worker') to upgrade a thin worker." >&2
+      echo "  To intentionally convert this Mac into a full hub, run: WH_FORCE_HUB=1 just setup" >&2
+      exit 1
+    fi
+    just install
     wh up
     wh hooks install
     wh skill install
     just app
+
+# Install `wh` without building the web bundle, restart the thin worker
+# LaunchAgent (`wh up --worker`), refresh hooks and skill, and rebuild
+# Wheelhouse.app only if already installed.
+[doc("Install wh without web bundle, run the thin worker LaunchAgent, hooks, and skill.")]
+setup-worker: install-worker
+    #!/usr/bin/env bash
+    set -euo pipefail
+    wh up --worker
+    wh hooks install
+    wh skill install
+    if [ -d "/Applications/Wheelhouse.app" ] || [ -d "$HOME/Applications/Wheelhouse.app" ]; then
+      just app
+    fi
+
+# Upgrade this Mac in place while preserving its role: thin worker
+# (`dev.wheelhouse.worker.plist` or running worker daemon) runs `just setup-worker`;
+# control-plane hub (`dev.wheelhouse.hub.plist` or running hub) runs `just setup`.
+[doc("Upgrade this Mac in place while preserving its role (hub vs thin worker).")]
+update:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    hub_plist="$HOME/Library/LaunchAgents/dev.wheelhouse.hub.plist"
+    worker_plist="$HOME/Library/LaunchAgents/dev.wheelhouse.worker.plist"
+    has_hub=0
+    [ -f "$hub_plist" ] && has_hub=1
+    has_worker=0
+    [ -f "$worker_plist" ] && has_worker=1
+    if [ "$has_hub" -eq 1 ] && [ "$has_worker" -eq 1 ]; then
+      echo "update: both LaunchAgents exist on this Mac:" >&2
+      echo "  - $hub_plist" >&2
+      echo "  - $worker_plist" >&2
+      echo "Remove the unintended plist or pick the role explicitly:" >&2
+      echo "  - thin worker:       just setup-worker" >&2
+      echo "  - control-plane hub: WH_FORCE_HUB=1 just setup" >&2
+      exit 1
+    fi
+    if [ "$has_worker" -eq 1 ]; then
+      echo "update: detected thin worker ($worker_plist); running just setup-worker"
+      exec just setup-worker
+    fi
+    if [ "$has_hub" -eq 1 ]; then
+      echo "update: detected control-plane hub ($hub_plist); running just setup"
+      exec just setup
+    fi
+    sock="${WH_SOCKET:-${WH_STATE:-$HOME/.local/state/wheelhouse}/wh.sock}"
+    live_mode=""
+    if [ -S "$sock" ]; then
+      live_mode=$(curl -fsS --max-time 2 --unix-socket "$sock" http://localhost/api/v1/worker/mode 2>/dev/null || true)
+    fi
+    if [[ "$live_mode" == *'"mode":"worker"'* ]] || [[ "$live_mode" == *'"mode": "worker"'* ]]; then
+      echo "update: detected running thin worker on $sock; running just setup-worker"
+      exec just setup-worker
+    fi
+    if [[ "$live_mode" == *'"mode":"hub"'* ]] || [[ "$live_mode" == *'"mode": "hub"'* ]]; then
+      echo "update: detected running control-plane hub on $sock; running just setup"
+      exec just setup
+    fi
+    echo "update: could not detect whether this Mac is a control-plane hub or a thin worker." >&2
+    echo "  Neither $hub_plist nor $worker_plist exists, and no daemon answered on $sock." >&2
+    echo "  Run 'just setup' (control-plane hub) or 'just setup-worker' (thin worker) explicitly." >&2
+    exit 1
 
 # On a copy of your dockets with nothing live: wh-dev, :7600, Wheelhouse
 # Dev.app and ⇧⌥⌘K, never meeting the daily ones (scripts/dev-install.sh).

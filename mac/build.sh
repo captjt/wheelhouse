@@ -37,8 +37,12 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/$name"
 plist="$app/Contents/Info.plist"
 sed -e "s/@VERSION@/${version:-0.1.0}/" -e "s/@BUILD@/$build/" Info.plist > "$plist"
+pb() { /usr/libexec/PlistBuddy -c "$1" "$plist"; }
+# Stamp branch + short commit on both release and --dev builds.
+wh_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
+wh_commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+pb "Add :WHBuild string $wh_branch $wh_commit"
 if [[ -n "$dev" ]]; then
-  pb() { /usr/libexec/PlistBuddy -c "$1" "$plist"; }
   pb "Set :CFBundleName $name"
   pb "Set :CFBundleDisplayName $name"
   pb "Set :CFBundleExecutable $name"
@@ -50,8 +54,6 @@ if [[ -n "$dev" ]]; then
   pb "Add :WHURLScheme string $scheme"
   pb "Add :WHDefaultHub string ${WH_DEV_HUB:-http://127.0.0.1:7600}"
   pb "Add :WHCommand string ${WH_DEV_COMMAND:-~/.local/bin/wh-dev}"
-  # The build, for its DEV badge: branch and commit.
-  pb "Add :WHBuild string $(git rev-parse --abbrev-ref HEAD 2>/dev/null) $(git rev-parse --short HEAD 2>/dev/null)"
 fi
 
 # The icon, drawn by Icon.swift at every size macOS asks for (blue for Dev).

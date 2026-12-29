@@ -334,6 +334,8 @@ export type WorkerConfigReport = {
   locked_keys?: string[];
   slots_ceiling?: number | null;
   version?: string | null;
+  commit?: string | null;
+  branch?: string | null;
   rex_backend?: string | null;
   rex_reason?: string | null;
 };

@@ -331,4 +331,109 @@ struct Sprint3WorkerConfigTests {
             "POST /api/v1/worker/leave",
         ])
     }
+
+    @Test("WorkerConfigReport commit/branch decoding, versionDisplay, and WorkerView buildSkew")
+    func workerCommitSkewAndBuildDisplay() throws {
+        func makeWorker(id: String, label: String, kind: String, report: [String: Any]?) throws -> WorkerView {
+            var obj: [String: Any] = [
+                "worker": id,
+                "label": label,
+                "kind": kind,
+                "state": "active",
+                "enrollment": 1,
+                "revision": 1,
+                "observation": ["quality": "current", "age_ms": 0],
+                "charged": 0,
+                "grant": [
+                    "revision": 1,
+                    "projects": [],
+                    "roles": ["agent"],
+                    "pools": [],
+                    "max_slots": 4,
+                    "trust": "owner",
+                    "labels": [],
+                ],
+                "pools": [],
+                "runtimes": [],
+                "attempts": [],
+            ]
+            if let report {
+                obj["config_report"] = report
+            }
+            return try JSONDecoder().decode(WorkerView.self, from: try jsonData(obj))
+        }
+
+        let studio = try makeWorker(
+            id: "w-studio",
+            label: "studio",
+            kind: "embedded",
+            report: ["applied_revision": 0, "version": "0.1.0", "commit": "f231cc413a", "branch": "main"]
+        )
+        let mbpSkew = try makeWorker(
+            id: "w-mbp",
+            label: "mbp",
+            kind: "host",
+            report: ["applied_revision": 0, "version": "0.1.0", "commit": "b1c7cf6999", "branch": "main"]
+        )
+        let mbpPrefixMatch = try makeWorker(
+            id: "w-air",
+            label: "air",
+            kind: "host",
+            report: ["applied_revision": 0, "version": "0.1.0", "commit": "f231cc4"]
+        )
+        let mbpLegacy = try makeWorker(
+            id: "w-mini",
+            label: "mini",
+            kind: "host",
+            report: ["applied_revision": 0, "version": "0.1.0"]
+        )
+        let mbpUnknown = try makeWorker(
+            id: "w-dev",
+            label: "dev",
+            kind: "host",
+            report: ["applied_revision": 0, "version": "0.1.0", "commit": "unknown", "branch": "unknown"]
+        )
+        let mbpNoReport = try makeWorker(id: "w-fresh", label: "fresh", kind: "host", report: nil)
+
+        #expect(studio.configReport?.commit == "f231cc413a")
+        #expect(studio.configReport?.branch == "main")
+        #expect(studio.configReport?.shortCommit == "f231cc4")
+        #expect(studio.configReport?.versionDisplay == "0.1.0 (f231cc4) · main")
+        #expect(mbpPrefixMatch.configReport?.versionDisplay == "0.1.0 (f231cc4)")
+        #expect(mbpLegacy.configReport?.versionDisplay == "0.1.0")
+        #expect(mbpUnknown.configReport?.versionDisplay == "0.1.0")
+
+        let controlCommit = [mbpSkew, studio].controlPlaneCommit
+        #expect(controlCommit == "f231cc413a")
+        #expect(studio.buildSkew(against: controlCommit) == .current)
+        #expect(mbpPrefixMatch.buildSkew(against: controlCommit) == .current)
+        #expect(mbpUnknown.buildSkew(against: controlCommit) == .unknown)
+        #expect(mbpNoReport.buildSkew(against: controlCommit) == .unknown)
+
+        let skew = mbpSkew.buildSkew(against: controlCommit)
+        #expect(skew == .skewed(workerCommit: "b1c7cf6999", controlCommit: "f231cc413a"))
+        #expect(skew.isOutdated)
+
+        let legacy = mbpLegacy.buildSkew(against: controlCommit)
+        #expect(legacy == .legacy(controlCommit: "f231cc413a"))
+        #expect(legacy.isOutdated)
+        #expect(WorkerBuildSkew.updateCommand == "git pull && just update")
+
+        // LocalWorkerStatus decodes optional version/commit/branch fields cleanly.
+        let statusData = try jsonData([
+            "worker": "w-local",
+            "key": "ed25519:abc",
+            "boot": "b1",
+            "version": "0.1.0",
+            "commit": "f231cc413a",
+            "branch": "main",
+            "backend": "api: socket",
+            "links": [],
+            "live": 0,
+        ])
+        let localStatus = try JSONDecoder().decode(LocalWorkerStatus.self, from: statusData)
+        #expect(localStatus.version == "0.1.0")
+        #expect(localStatus.commit == "f231cc413a")
+        #expect(localStatus.branch == "main")
+    }
 }

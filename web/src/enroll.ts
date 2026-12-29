@@ -1000,3 +1000,78 @@ export function probedAgents(caps?: Capabilities | null): AgentCap[] {
   if (!caps?.agents) return [];
   return caps.agents.map((a) => (typeof a === "string" ? { app: a, hooks: true } : a));
 }
+
+// ---- worker build commit-skew helpers ----
+
+export const WORKER_UPDATE_COMMAND = "git pull && just update";
+
+function usableCommit(raw?: string | null): string | null {
+  const s = raw?.trim();
+  if (!s || s.toLowerCase() === "unknown") return null;
+  return s;
+}
+
+/** 7-character display prefix of a commit SHA, or null if absent/unknown. */
+export function shortCommit(commit?: string | null): string | null {
+  const s = usableCommit(commit);
+  return s ? s.slice(0, 7) : null;
+}
+
+/** True when both commits are known and disagree (7+ char hex prefix matches count as equal). */
+export function commitsDiffer(workerCommit?: string | null, controlCommit?: string | null): boolean {
+  const w = usableCommit(workerCommit)?.toLowerCase();
+  const c = usableCommit(controlCommit)?.toLowerCase();
+  if (!w || !c) return false;
+  if (w === c) return false;
+  const isHex = (s: string) => s.length >= 7 && /^[0-9a-f]+$/.test(s);
+  if (isHex(w) && isHex(c) && (w.startsWith(c) || c.startsWith(w))) return false;
+  return true;
+}
+
+/** Derive the control plane's build commit from the embedded worker's `config_report.commit` (or an explicit fallback). */
+export function controlPlaneCommit(
+  workers: readonly Pick<WorkerView, "kind" | "config_report">[] | null | undefined,
+  fallbackCommit?: string | null,
+): string | null {
+  const embedded = workers?.find((w) => w.kind === "embedded");
+  return usableCommit(embedded?.config_report?.commit) ?? usableCommit(fallbackCommit);
+}
+
+export type WorkerBuildSkew =
+  | { outdated: false; status: "current" | "unknown"; workerCommit: string | null; controlCommit: string | null }
+  | { outdated: true; status: "skewed"; workerCommit: string; controlCommit: string }
+  | { outdated: true; status: "legacy"; workerCommit: null; controlCommit: string };
+
+/** Compare a worker's reported commit against the control plane's commit. */
+export function workerBuildSkew(
+  w: Pick<WorkerView, "kind" | "config_report">,
+  controlCommit?: string | null,
+): WorkerBuildSkew {
+  const cc = usableCommit(controlCommit);
+  if (w.kind === "embedded") {
+    return { outdated: false, status: "current", workerCommit: usableCommit(w.config_report?.commit), controlCommit: cc };
+  }
+  if (!cc || !w.config_report) {
+    return { outdated: false, status: "unknown", workerCommit: usableCommit(w.config_report?.commit), controlCommit: cc };
+  }
+  if (w.config_report.commit == null) {
+    return { outdated: true, status: "legacy", workerCommit: null, controlCommit: cc };
+  }
+  const wc = usableCommit(w.config_report.commit);
+  if (!wc) {
+    return { outdated: false, status: "unknown", workerCommit: null, controlCommit: cc };
+  }
+  if (commitsDiffer(wc, cc)) {
+    return { outdated: true, status: "skewed", workerCommit: wc, controlCommit: cc };
+  }
+  return { outdated: false, status: "current", workerCommit: wc, controlCommit: cc };
+}
+
+/** Format a worker's reported version and short commit (`0.1.0 (f231cc4)`). */
+export function workerVersionText(report?: Pick<WorkerConfigReport, "version" | "commit"> | null): string | null {
+  if (!report) return null;
+  const ver = report.version?.trim() || null;
+  const sha = shortCommit(report.commit);
+  if (ver && sha) return `${ver} (${sha})`;
+  return ver ?? sha;
+}

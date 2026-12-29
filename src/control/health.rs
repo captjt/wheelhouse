@@ -221,6 +221,7 @@ pub fn checks(c: &Connection, f: &Facts) -> Result<Vec<Check>> {
     reporting(&ws, f, &mut out);
     providers(c, f, &mut out)?;
     worker_config(&ws, f, &mut out);
+    worker_version(&ws, f, &mut out);
     quarantined(c, &ws, &mut out)?;
     duplicate_rex(&ws, &mut out);
     rex_backend(f, &mut out);
@@ -391,6 +392,68 @@ fn worker_config(ws: &[WorkerRow], f: &Facts, out: &mut Vec<Check>) {
                     .about(subject(w)),
                 );
             }
+        }
+    }
+}
+
+fn usable_commit(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    (!s.is_empty() && !s.eq_ignore_ascii_case("unknown")).then_some(s)
+}
+
+/// True when a worker commit and control-plane commit are both known and differ
+/// (prefix-compatible hex SHAs of 7+ chars count as the same commit).
+pub(crate) fn commits_differ(worker_commit: &str, control_commit: &str) -> bool {
+    let (Some(w), Some(c)) = (usable_commit(worker_commit), usable_commit(control_commit)) else {
+        return false;
+    };
+    let (wl, cl) = (w.to_ascii_lowercase(), c.to_ascii_lowercase());
+    if wl == cl {
+        return false;
+    }
+    let hex = |s: &str| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    !(hex(&wl) && hex(&cl) && (wl.starts_with(&cl) || cl.starts_with(&wl)))
+}
+
+/// Worker build commit skew: compares every online/recent non-embedded worker's
+/// `config_report.commit` against the control plane's `WH_COMMIT`.
+fn worker_version(ws: &[WorkerRow], f: &Facts, out: &mut Vec<Check>) {
+    worker_version_against(ws, f, env!("WH_COMMIT"), out);
+}
+
+fn worker_version_against(ws: &[WorkerRow], f: &Facts, control_commit: &str, out: &mut Vec<Check>) {
+    let Some(cc) = usable_commit(control_commit) else { return };
+    for w in ws.iter().filter(|w| w.kind != "embedded" && matches!(w.state.as_str(), "active" | "draining")) {
+        let online = w.obs_quality == "current" || w.obs_quality == "stale" || f.links.registered(w.id);
+        let recent = w.last_seen_at.as_deref().and_then(|at| age_ms(at, &f.now)).is_some_and(|a| a < 24 * 3600 * 1000);
+        if !(online || recent) {
+            continue;
+        }
+        let Some(rep) = &w.config_report else { continue };
+        match rep.commit.as_deref() {
+            None => {
+                out.push(
+                    Check::new(
+                        "worker_version",
+                        Level::Note,
+                        format!("{} runs an older build that doesn't report its commit (control plane is {cc})", w.label),
+                        Some(format!("On {}: git pull && just update", w.label)),
+                    )
+                    .about(subject(w)),
+                );
+            }
+            Some(wc) if commits_differ(wc, cc) => {
+                out.push(
+                    Check::new(
+                        "worker_version",
+                        Level::Warn,
+                        format!("{} is on commit {} (control plane is {cc})", w.label, wc.trim()),
+                        Some(format!("On {}: git pull && just update", w.label)),
+                    )
+                    .about(subject(w)),
+                );
+            }
+            Some(_) => {}
         }
     }
 }
