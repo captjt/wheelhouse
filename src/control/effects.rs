@@ -942,9 +942,9 @@ pub fn propose_at(tx: &mut Tx<'_>, s: &mut Signer<'_>, p: &Proposal, at: &str) -
         Payload::ReviewersRequest { .. } => {}
     }
 
-    // 2. Check docket is writable here or queues its entries (pen away is allowed).
+    // 2. Check docket is writable here.
     match s.writable(tx, &p.docket) {
-        Ok(()) | Err(Unwritable::PenAway { .. }) => {}
+        Ok(()) => {}
         Err(Unwritable::Shared { docket }) => {
             return Err(refused(ErrorCode::DocketNotWritable, format!("{docket} is a shared docket and cannot take effects here.")));
         }

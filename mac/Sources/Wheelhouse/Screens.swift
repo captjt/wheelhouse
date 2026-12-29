@@ -225,7 +225,7 @@ struct InboxScreen: View {
     @ViewBuilder
     private func inboxDetail(concern: Concern?, current: InboxItem?, concerns: [Concern]) -> some View {
         if let c = concern ?? (current == nil ? concerns.first : nil) {
-            if c.kind == "quarantined", c.remoteQuarantinedWords == nil, let runId = c.targetRunId {
+            if c.kind == "quarantined", let runId = c.targetRunId {
                 let selectedAction = Binding<RunAction?>(
                     get: { inboxRunAction?.runId == runId ? inboxRunAction?.action : nil },
                     set: { next in inboxRunAction = next.map { (runId, $0) } }
@@ -265,9 +265,7 @@ struct InboxScreen: View {
                 ContentUnavailableView(c.title, systemImage: c.symbol, description: Text(inlineMarkdown(c.text)))
             }
         } else if let it = current {
-            if let m = it.fleetMsg {
-                ScrollView { FleetMessageCard(m: m).padding(24).frame(maxWidth: 760) }.id(m.id)
-            } else if let d = it.docket, d.entries > 0 {
+            if let d = it.docket, d.entries > 0 {
                 DocketView(id: d.id, embedded: true).id(d.id)
             } else if let m = it.msg {
                 ScrollView { MessageCard(m: m).padding(24).frame(maxWidth: 760) }
@@ -296,7 +294,7 @@ struct InboxScreen: View {
             } else if let l = item?.live, l.remote, let b = l.binding, !l.stale {
                 store.focusRemote(binding: b, worker: l.worker ?? "worker")
             } else if let d, let l = item?.live ?? d.live, !l.stale {
-                if store.hub.isLocalHub && d.penAway == nil {
+                if store.hub.isLocalHub {
                     store.openInRex(d.id, block: d.blockFor(item?.agent))
                 } else {
                     nav.peek(d.id, block: d.blockFor(item?.agent))
@@ -329,11 +327,8 @@ struct InboxScreen: View {
             guard let it = item, it.kind == .blocked, it.docket != nil, let l = it.live ?? it.docket?.live, l.answerable, !l.stale else { return .ignored }
             scheduleDeny(it)
         case "r":
-            guard let it = item, it.fleetReview == nil else { return .ignored }
-            if it.fleetMsg != nil {
-                // Answered in its card: select it, and its detail has the reply box.
-                return .ignored
-            } else if let m = it.msg {
+            guard let it = item else { return .ignored }
+            if let m = it.msg {
                 NotificationCenter.default.post(name: .focusMessageReply, object: m.id)
                 if let d = it.docket {
                     NotificationCenter.default.post(name: .focusReplyComposer, object: d.id)
@@ -357,10 +352,7 @@ struct InboxScreen: View {
                 snooze(it, for: 30 * 60, label: "30m")
             }
         case "e":
-            if item?.fleetMsg != nil || item?.fleetReview != nil {
-                // The other Mac's: nothing to close from here.
-                return .ignored
-            } else if let m = item?.msg {
+            if let m = item?.msg {
                 store.file(m)
             } else if let d, d.isOpen {
                 store.setStatus(d.id, .done, undo: d.status)
@@ -369,10 +361,6 @@ struct InboxScreen: View {
             }
         // A message with options: 1 to 6 picks one, respecting Revise-with-words & Discard 5s undo.
         default:
-            if let n = Int(press.characters), let fm = item?.fleetMsg, fm.answerableHere, n >= 1, n <= fm.options.count {
-                Task { _ = await store.replyThere(fm, "", choice: fm.options[n - 1]) }
-                return .handled
-            }
             guard let n = Int(press.characters), let m = item?.msg, n >= 1, n <= m.options.count else { return .ignored }
             let choice = m.options[n - 1]
             if isReviseOption(choice) {
@@ -508,7 +496,7 @@ struct InboxScreen: View {
     private func trailing(_ it: InboxItem, isSnoozed: Bool) -> some View {
         if let m = it.msg {
             Button { store.file(m) } label: { Label("File", systemImage: "checkmark") }.tint(K.accent)
-        } else if it.kind != .review, it.fleetMsg == nil, let d = it.docket, d.entries > 0 {
+        } else if it.kind != .review, let d = it.docket, d.entries > 0 {
             Button { store.setStatus(d.id, .done, undo: d.status) } label: { Label("Done", systemImage: "checkmark") }.tint(K.accent)
         }
         if isSnoozed {
@@ -691,7 +679,7 @@ struct InboxRow: View {
         let staleReason = store.state?.staleReason(for: live)
         HStack(alignment: .top, spacing: 10) {
             ZStack(alignment: .bottomTrailing) {
-                if it.pr != nil || it.fleetReview != nil {
+                if it.pr != nil {
                     Image(systemName: "arrow.triangle.pull").font(.system(size: 12)).foregroundStyle(K.muted).frame(width: 24, height: 24).background(K.recessed, in: RoundedRectangle(cornerRadius: 6))
                 } else if it.msg?.from == "wheelhouse" {
                     HubAvatar(size: 24)
@@ -712,14 +700,10 @@ struct InboxRow: View {
                             .buttonStyle(.link)
                             .font(.system(size: 11))
                     }
-                    NodeChip(node: it.node)
-                    if it.fleetMsg?.away == true || it.fleetReview?.away == true {
-                        AsleepChip(node: it.node)
+                    if let w = it.remoteWorker {
+                        Chip(text: "on \(w)", color: K.muted)
                     }
-                    // Another Mac's message or review is about itself, not its docket's pane.
-                    if it.fleetMsg == nil, it.fleetReview == nil {
-                        StaleChip(live: live, reason: staleReason)
-                    }
+                    StaleChip(live: live, reason: staleReason)
                     Text(ago(it.at)).font(.system(size: 11.5)).foregroundStyle(.tertiary)
                 }
                 (Text(it.docketId).font(.system(size: 11.5, design: .monospaced)) + Text("  ") + Text(prefix) + Text(it.line))
@@ -743,12 +727,6 @@ struct InboxRow: View {
                 if let rp = it.remotePrompt {
                     PromptCard(ask: rp, row: true, onPeek: { nav.peek(rp.docket, block: rp.binding) })
                         .padding(.top, 2)
-                } else if let fm = it.fleetMsg {
-                    FleetMessageCard(m: fm, compact: true).padding(.top, 2)
-                } else if let fr = it.fleetReview {
-                    Text("Read only here: answer it on \(macName(fr.node))\(fr.away ? ", \(Fleet.waitingOn(fr.node))" : "").")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(K.muted)
                 } else if let p = it.pr, p.attention?.kind == "ready" {
                     ReviewActions(p: p, small: true)
                 } else if let m = it.msg, !m.options.isEmpty {
@@ -774,10 +752,6 @@ struct InboxRow: View {
                             }
                         }
                         .padding(.top, 2)
-                    } else if !l.answerable, let on = l.answerOn, !l.away {
-                        Text("Answer it on \(macName(on)): there's nothing here to check its words against.")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(K.muted)
                     } else if l.short {
                         AnswerButtons(d: d, block: d.blockFor(it.agent), live: it.live, small: true)
                     } else if l.answerable {
@@ -918,10 +892,6 @@ struct ConcernRow: View {
                 HStack(alignment: .firstTextBaseline) {
                     Text(c.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     Spacer(minLength: 4)
-                    NodeChip(node: c.node ?? c.docket.flatMap { Fleet.node(of: $0, presence: store.state?.j["presence"] ?? JSON(any: NSNull())) })
-                    if c.away {
-                        AsleepChip(node: c.node)
-                    }
                     Text(ago(c.at)).font(.system(size: 11.5)).foregroundStyle(.tertiary)
                 }
                 (Text(c.docket ?? "").font(.system(size: 11.5, design: .monospaced)) + Text(c.docket == nil ? "" : "  ") + Text(inlineMarkdown(c.text)))
@@ -929,12 +899,7 @@ struct ConcernRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                 if c.kind == "quarantined" {
-                    if let remote = c.remoteQuarantinedWords {
-                        Text(remote)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(K.muted)
-                            .lineLimit(2)
-                    } else if let runId = c.targetRunId {
+                    if let runId = c.targetRunId {
                         let openRun: (RunAction?) -> Void = { action in
                             if let onRunAction {
                                 onRunAction(runId, action)

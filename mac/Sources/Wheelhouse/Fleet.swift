@@ -15,23 +15,6 @@ enum Fleet {
     /// capital letter is ignored.
     static func set(_ j: JSON) {
         if let p = prefix(of: j) { prefix = p }
-        if let n = names(of: j) { names = n }
-    }
-
-    /// Each Mac's name to show, as the hub has it (`fleet.names`): "on
-    /// MacBook Pro's pen". An older hub says none: they stay as they were.
-    nonisolated(unsafe) static var names: [String: String] = [:]
-
-    /// The names `fleet` says: strings only, one line, at most 40 characters.
-    static func names(of j: JSON) -> [String: String]? {
-        guard let o = j["names"].object else { return nil }
-        var out: [String: String] = [:]
-        for (node, v) in o {
-            if case let .string(name) = v, !name.isEmpty, name.count <= 40, !name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) {
-                out[node] = name
-            }
-        }
-        return out
     }
 
     /// The prefix `fleet` says, when it's one a hub can have.
@@ -63,31 +46,6 @@ enum Fleet {
         guard let d = parse(id) else { return false }
         return d.prefix.count == 1 && d.n >= 1
     }
-
-    /// The Mac a docket is on, when it's another Mac's: by its prefix, from
-    /// `presence` in /api/state. Nil for this hub's own and a team's.
-    static func node(of id: String, presence: JSON) -> String? {
-        guard let d = parse(id), d.prefix.count == 1, d.prefix != prefix else { return nil }
-        return presence.array.first { $0["prefix"].str == d.prefix }?["node"].text
-    }
-
-    /// "Mac Studio asleep": the badge on an item on a Mac that isn't heard
-    /// from, by its name (its node id when the hub has none).
-    static func asleepBadge(_ node: String?) -> String { "\(node.map(macName) ?? "Other Mac") asleep" }
-    /// "waiting on Mac Studio (asleep)".
-    static func waitingOn(_ node: String?) -> String { "waiting on \(node.map(macName) ?? "the other Mac") (asleep)" }
-
-    /// What a message to an agent in `state` does on a docket whose pen is
-    /// `penAway` (nil: this Mac's): sent, queued for the turn's end, or, to
-    /// an agent at work on another Mac, it waits: that Mac's hub takes one
-    /// from here only between turns, never queued (Send now still steers).
-    enum Compose: Equatable { case send, queue, wait }
-    static func compose(_ state: LiveState?, penAway: String?) -> Compose {
-        guard state == .working || state == .starting || state == .blocked else { return .send }
-        return penAway == nil ? .queue : .wait
-    }
-    /// The box's hint while it waits.
-    static func waitsWords(_ app: String, on node: String) -> String { "\(app) is busy on \(macName(node)): message it when its turn ends" }
 
     /// What an agent did when it came off a docket: "left", with the reason
     /// when it gave one (`wh leave --reason`). With none, the hub writes "left".

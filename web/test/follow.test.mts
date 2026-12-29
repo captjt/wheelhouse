@@ -263,19 +263,13 @@ test("a run event names its run for the views of runs, and makes nothing else re
   assert.equal(m.runs.get(RUN)?.revision, 9);
 });
 
-test("r2 item 2: the hub's state reads again for a run its attention names, and for a run on a docket whose pen is away", () => {
+test("r2 item 2: the hub's state reads again for a run its attention names", () => {
   const held: StateLike = {
     attention: [{ run: RUN }],
-    dockets: [
-      { id: "D-57", written_here: true, writer: "mbp" },
-      { id: "D-61", written_here: false, writer: "studio" },
-    ],
   };
   const hub = stateDeps(() => held);
   // Mark lost or Retry from anywhere takes its item away: the run's revision says so.
   assert.equal(affects(hub, burst({ type: "run", run: RUN, docket: "D-57", revision: 9 })), true);
-  // With the pen away, a quarantine's record entries wait and send no docket event.
-  assert.equal(affects(hub, burst({ type: "run", run: "b".repeat(32), docket: "D-61", revision: 6 })), true);
   // Any other run's revision: no read of the state.
   assert.equal(affects(hub, burst({ type: "run", run: "c".repeat(32), docket: "D-57", revision: 2 })), false);
   // Every other event, as before.

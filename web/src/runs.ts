@@ -1861,21 +1861,6 @@ export function runHref(alias: string): string {
   return `#/d/${docket}/run/${n}`;
 }
 
-// ---- the Inbox's quarantined item ----
-
-/**
- * Where a quarantined attention item's run is acted on. This hub's own (no
- * `base`): Inspect, Retry and Mark lost here. Another Mac's (fleet phase 8:
- * `base` is that hub's address, `mac` its name): this hub has no such run,
- * so no actions here, and words that say where it is and what works there.
- */
-export function quarantinedPlace(a: { text: string; actions?: string[] | null }, base: string, mac: string): { here: true } | { here: false; words: string } {
-  if (!base) return { here: true };
-  const show = (a.actions ?? []).find((x) => x.startsWith("wh run show "));
-  const alias = show ? show.slice("wh run show ".length).trim() : (a.text.split(/[\s:]/)[0] ?? "").replace(/\.\d+$/, "");
-  return { here: false, words: alias ? `It's on ${mac}: wh run show ${alias} there, and retry or mark it lost there.` : `It's on ${mac}: settle it there.` };
-}
-
 /** Human-readable byte size for result files (`34 B`, `2.4 KB`, `1.2 MB`). */
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";

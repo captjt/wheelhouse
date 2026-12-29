@@ -206,7 +206,6 @@ export function NotificationsSection({
       lockReason={lockReason}
     >
       <RegistryRows c={c} entries={entries} />
-      {push?.route && <div className="set-sentence">{push.route}</div>}
       {push && (
         <div className="set-card set-setup-card">
           <div className="set-card-head">

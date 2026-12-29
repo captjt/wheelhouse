@@ -1093,9 +1093,7 @@ async fn subagents_v1_negotiation_live_inventory_durable_finish_outbox_and_wrong
     use axum::body::Body;
     use tower::ServiceExt;
 
-    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-subagents-v1-{}", cs::new_id().short())));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let (mut core, studio_key) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+    let mut core = crate::hub::test_core();
     core.ready_control_key().unwrap();
     let shared = Shared::new(core);
     let c = Caller::new(&shared, "mbp", laptop_key());
@@ -1358,79 +1356,16 @@ async fn subagents_v1_negotiation_live_inventory_durable_finish_outbox_and_wrong
     assert_eq!(v_after["agents"][0]["subagents"][1]["parent"], json!("sub-live"));
     assert_eq!(v_after["agents"][0]["subagents"][1]["depth"], json!(2));
 
-    // 7. Pen away: EventBody::Subagents queues in `exec_record_outbox`, dedupes while queued, and drains cleanly on pen return.
-    {
-        let mut core = shared.lock();
-        crate::hub::fleet_tests::pen_to_studio(&mut core, &docket);
-    }
-    let ev_body_pen = EventBody::Subagents {
-        app: "claude".into(),
-        session: "sess-mbp".into(),
-        cwd: Some("~/acme".into()),
-        subagents: vec![json!({
-            "id": "sub-three",
-            "name": "research",
-            "task": "Check pen outbox",
-            "model": "Opus 5.5",
-            "state": "done",
-            "tokens": 90,
-            "started_at": "2026-12-20T10:01:00Z",
-            "last_at": "2026-12-20T10:01:10Z",
-            "words": "Queued while pen away.",
-            "depth": 1,
-            "parent": "sess-mbp"
-        })],
-    };
-    let ev3 = mk_ev(3, Stream::Attempt { attempt: me }, &ev_body_pen);
-    let ev4 = mk_ev(4, Stream::Attempt { attempt: me }, &ev_body_pen);
-    let ex_pen = ExchangeRequest {
-        header: w1.header.clone(),
-        ack_commands: 0,
-        events: vec![ev3, ev4],
-        inventory: None,
-        wait_ms: 0,
-        rpc_replies: vec![],
-        config_report: None,
-        capabilities: None,
-    };
-    let (st, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_pen).unwrap())).await;
-    assert_eq!(st, StatusCode::OK);
-    let back = {
-        let core = shared.lock();
-        let queued = crate::control::record_outbox::queued(core.store.conn(), &docket).unwrap();
-        assert_eq!(queued.len(), 1, "pen away queues once and dedupes repeat while queued: {queued:?}");
-        assert_eq!(queued[0].kind, "subagents");
-        assert_eq!(queued[0].data["reported_by"]["label"], json!("mbp"));
-        let head = core.store.state(&docket).unwrap().unwrap();
-        let mut e = crate::record::Entry::new(&docket, "pen", "2026-12-20T10:02:00.000Z", crate::record::entry::Actor::new("hub", "hub@studio"));
-        e.data = json!({ "to": "mbp", "request": { "by": "you", "on": "studio", "how": "give" } });
-        let env = crate::record::Envelope::sign(&e.to_bytes(), &studio_key).to_string_compact();
-        let chain =
-            crate::record::hex::encode(&crate::record::chain::next(&crate::record::chain::parse_chain(&head.head).unwrap(), &crate::record::chain::entry_id(env.as_bytes())));
-        crate::fleet::store::Wire { journal: 1, docket: docket.clone(), node: "studio".into(), seq: head.entries + 1, chain, envelope: env }
-    };
-    crate::fleet::follow::take(&shared, "studio", vec![back]).await.unwrap();
-    {
-        let mut core = shared.lock();
-        assert!(crate::control::record_outbox::queued(core.store.conn(), &docket).unwrap().is_empty(), "pen return drained record_outbox");
-        let report = core.verify(&docket).unwrap();
-        assert!(report.ok, "verify failed after pen return drain: {:?}", report.problems);
-        let sub_entries: Vec<_> = core.store.entries(&docket).unwrap().iter().filter_map(|s| s.entry().ok()).filter(|e| e.kind == "subagents").collect();
-        assert_eq!(sub_entries.len(), 2);
-        assert_eq!(crate::record::mark(&sub_entries[1]), "said");
-        assert_eq!(sub_entries[1].data["subagents"][0]["id"], json!("sub-three"));
-    }
-
-    // 8. Wrong-worker EventBody::Subagents is refused with IdentityConflict, and Stream::Principal is refused with NoEdge.
+    // 7. Wrong-worker EventBody::Subagents is refused with IdentityConflict, and Stream::Principal is refused with NoEdge.
     {
         let mut core = shared.lock();
         let live = core.live.clone();
         let at = crate::time::now_ms();
-        let bad_ev = mk_ev(5, Stream::Attempt { attempt: me }, &ev_body_pen);
+        let bad_ev = mk_ev(3, Stream::Attempt { attempt: me }, &ev_body);
         let (res, _) = core.commit(&[Who::Hub, Who::Owner], |tx, s| crate::control::admit::admit_one_for_test(tx, s, &live, other_worker, &bad_ev, &at)).unwrap();
         assert_eq!((res.0, res.1), (crate::control::admit::Disposition::Refused, Some(ReasonCode::IdentityConflict)));
 
-        let principal_ev = mk_ev(1, Stream::Principal, &ev_body_pen);
+        let principal_ev = mk_ev(1, Stream::Principal, &ev_body);
         let b_prin = crate::control::admit::batch(&mut core, &Principal::Worker { worker: c.worker, enrollment: 1 }, &[principal_ev]).unwrap();
         assert_eq!((b_prin.taken[0].disposition, b_prin.taken[0].reason), (crate::control::admit::Disposition::Refused, Some(ReasonCode::NoEdge)));
 

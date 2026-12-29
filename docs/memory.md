@@ -55,43 +55,13 @@ synchronously on session start and each prompt via
 hand-opened Rex panes on a thin worker). Entries written by remote worker
 agents carry `reported_by {worker, label}` attribution.
 
-In a legacy paired-hub fleet ([fleet.md](fleet.md)) each Mac writes only
-its own memory dockets: `D-` on one, `S-` on another, one per repo per Mac.
-What's written on a Mac (a memory, a newer version, a forget, an accept)
-goes on that Mac's memory docket, even when the memory it names came from
-another Mac's: a forget there is an entry here naming it.
-
-Each Mac's memory is one fold over every memory entry it holds, from every
-Mac, by repo. The same entries make the same table in any order they
-arrive: a newer version that comes before the one it replaces retires it
-when it comes. Everything a peer sends is checked as if it were written
-here (repo, size, ids, hidden characters), and an entry on a docket that
-isn't that repo's memory docket is passed over.
-
-Who signed a version decides what it may do, never what its entry says it
-is. The fleet log's roster gives each key's role (owner, agent or hub), and
-a key signs only on its own Mac's strand; a key it doesn't name is
-`unknown`. The role is read again whenever the fleet log changes, so a key
-named late, or revoked, gives the same table either way. What a key signed
-before it was revoked stands.
-
-| Signed by | Retires | Its version is |
-| --- | --- | --- |
-| An owner key (a person) | Anything | `accepted` |
-| An agent key | What an agent may retire: its own tier, not a person's | `agent`; `proposed` when it replaces a person's |
-| A hub key, or a key no roster names | Nothing | `quarantined` |
-
-Two versions of one memory written apart (on two Macs, before either saw
-the other's) are a conflict: both stay live and are handed out together,
-the person's first, each marked as one of two live versions. So is a
-correction raced by a forget: the correction stays live. Each conflict is
-an item in the Inbox. A person settles it: `wh memory keep ID` (or **Keep
-this one** on the memory's page) forgets the other versions, on this Mac's
-docket; or `wh remember "…" --replaces ID` writes the one that stands. An
-agent can't settle one.
-
-Every hit says where it came from: the docket and entry, the Mac, and the
-signer, as in `(gotcha, S-9#3, studio, agent)`.
+Historical memory records written across earlier paired hubs (`D-`, `S-`,
+and `F-0` roster entries) still fold and recall cleanly on read. If a
+memory has conflicting live versions, both stay live and are handed out
+together (the person's first) until a person settles the conflict with
+`wh memory keep ID` (or **Keep this one** on the memory's page), which
+forgets the other versions, or writes the version that stands with
+`wh remember "…" --replaces ID`. An agent can't settle a conflict.
 
 ## How sure a memory is
 

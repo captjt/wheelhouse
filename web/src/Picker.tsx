@@ -48,7 +48,7 @@ export function QuestionPicker({
   const toast = useToast();
   const l = live ?? d.live;
   const remoteBinding = binding ?? (l && "remote" in l && l.remote ? l.binding || l.block : null);
-  const on = remoteBinding ? !l?.away && !(l && "unreachable" in l && l.unreachable) : !!l?.pickable && l.state === "blocked";
+  const on = remoteBinding ? !l?.unreachable : !!l?.pickable && l.state === "blocked";
   const [read, setRead] = useState<Read | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [text, setText] = useState("");

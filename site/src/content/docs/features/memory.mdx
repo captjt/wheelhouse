@@ -70,19 +70,9 @@ repo:
   (`/agent/v1/memory/forget`) reach the Studio directly. Entries written
   from a worker carry `reported_by {worker, label}` attribution.
 
-### On two Macs
-
-With your [hubs paired](/fleet/pair/) <Experimental of="fleet" tag />, each Mac's agents write to that
-Mac's memory, and every Mac recalls all of it. Each Mac serves the other
-every repo's memory unless you
-[say otherwise](/fleet/pair/#choose-what-each-mac-serves). A memory from another Mac says so:
-`(gotcha, S-9#3, studio, agent)` is entry 3 of the Studio's docket S-9,
-kept by an agent there. What a memory may change is set by the kind of key
-that signed it, so an agent on either Mac can't overrule what you wrote.
-
-When two versions of one memory were written apart, one on each Mac, both
-are handed out, marked, and the Inbox shows the conflict. Keep the one that
-stands with **Keep this one** on its page, or `wh memory keep ID`.
+Historical multi-Mac memory records still fold and recall cleanly, and any
+conflicting live versions can be settled with **Keep this one** or `wh memory
+keep ID`.
 
 ## How agents get it
 

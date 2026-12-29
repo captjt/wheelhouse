@@ -134,8 +134,8 @@ Tailscale login (or a `whown1_` owner bearer token when
 `hub.require_owner_token` is enabled). Over the tailnet listener, eligible
 API JSON responses and static web assets (including `.wasm`) are compressed
 automatically with gzip while `/api/events`,
-`/api/dockets/{id}/terminal/stream` (SSE), and signed `/fleet/v1/*`,
-`/worker/v1/*`, and `/agent/v1/*` routes bypass compression and ETags.
+`/api/dockets/{id}/terminal/stream` (SSE), and signed `/worker/v1/*` and
+`/agent/v1/*` routes bypass compression and ETags.
 
 <Aside type="tip">
 `wh doctor` says whether Tailscale is seen and the app is published, and

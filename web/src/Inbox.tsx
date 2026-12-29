@@ -29,24 +29,11 @@ import {
   waitsWhy,
 } from "./Reviews";
 import {
-  FleetMessageCard,
   MessageCard,
   msgFrom,
   msgTitle,
   scheduleDiscardMessage,
 } from "./Messages";
-import {
-  asleepBadge,
-  macName,
-  fleetMessageKey,
-  fleetReviewKey,
-  answerableThere,
-  nodeOfDocket,
-  waitingOn,
-  type FleetItems,
-  type FleetMessage,
-  type FleetReview,
-} from "./fleet";
 import { DocketScreen } from "./Docket";
 import {
   AppAvatar,
@@ -75,16 +62,14 @@ import {
 import { rowMenu, swipeEnd } from "./views";
 import { DisplayMenu } from "./Display";
 import { LargeTitle, SwipeRow, type SwipeAction } from "./mobile";
-import { AwayMacs } from "./Away";
 import { RunDetail } from "./RunViews";
 import { EffectDetail } from "./EffectViews";
 import { effectActionView } from "./effects";
 import type { EffectAction } from "./runs";
 import { PromptCard } from "./Remote";
 import { promptOf, remotePromptFromAsk, type PromptAsk } from "./bindings";
-import { docketFrom } from "./hubs";
-import { quarantinedPlace, type Action } from "./runs";
-import { NodeChip, StaleChip, usePane } from "./Pane";
+import type { Action } from "./runs";
+import { StaleChip, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import {
   UNDO_MS,
@@ -114,14 +99,8 @@ export type Item = {
   at?: string | null;
   m?: Msg;
   p?: ReviewPr;
-  /** An agent's message to you on another Mac. */
-  fm?: FleetMessage;
-  /** A review on another Mac that needs you: read only here. */
-  fr?: FleetReview;
   /** A Fleet v2 remote binding's answerable permission prompt (`POST /api/v1/bindings/{b}/answer`). */
   rp?: PromptAsk;
-  /** Raw remote prompt attention item when unanswerable/unreachable or on another hub. */
-  rpAtt?: Attention;
   /** Worker label for a Fleet v2 remote item (`on mbp`). */
   worker?: string | null;
   key: string;
@@ -166,7 +145,6 @@ export function inboxItems(
   dockets: Docket[],
   messages: Msg[] = [],
   prs: ReviewPr[] = [],
-  fleet?: FleetItems | null,
   attention: Attention[] = [],
   asks: Ask[] = [],
 ): Item[] {
@@ -183,7 +161,6 @@ export function inboxItems(
     line: string,
     at: string | null | undefined,
     rp: PromptAsk | null,
-    rpAtt: Attention | undefined,
     opts: { binding?: string | null; run?: string | null; alias?: string | null; generation?: number | null; kind?: string | null; unreachable?: boolean; app?: string | null },
   ) => {
     if (seenRemote.has(key)) return;
@@ -193,7 +170,7 @@ export function inboxItems(
     const app = opts.app || rl?.app || d.agent?.app || "claude-code";
     const kind = opts.kind ?? rp?.prompt.kind ?? rl?.prompt?.kind ?? "permission";
     const unreachable = !!opts.unreachable || !!rl?.unreachable;
-    const answerable = !!rp && !unreachable && !docketFrom(docketId);
+    const answerable = !!rp && !unreachable;
     const pickable = !unreachable && !answerable && kind === "question" && !!(opts.binding || rl?.binding);
     const live: Item["live"] = {
       block: opts.binding || rl?.binding || "",
@@ -204,7 +181,6 @@ export function inboxItems(
       short: answerable && (rp?.prompt.words ? rp.prompt.words.split("\n").length <= 4 : true),
       pickable,
       stale: false,
-      away: unreachable,
       app,
       state: "blocked",
       kind,
@@ -226,7 +202,6 @@ export function inboxItems(
       line,
       at: at ?? null,
       rp: answerable ? rp ?? undefined : undefined,
-      rpAtt,
       worker,
       key,
       live,
@@ -236,25 +211,25 @@ export function inboxItems(
   for (const a of attention) {
     if (a.kind !== "prompt") continue;
     const docketId = a.docket || a.alias?.split("/")[0] || a.title || "remote";
-    const rp = docketFrom(docketId) ? null : promptOf(a);
+    const rp = promptOf(a);
     const worker = a.worker || rp?.worker || "worker";
     const line = rp?.prompt.words?.trim() || a.prompt?.words?.trim() || a.text || "Waiting on a prompt";
-    pushRemotePrompt(remotePromptKey(a), docketId, a.title, worker, line, a.at ?? rp?.at, rp, a, {
+    pushRemotePrompt(remotePromptKey(a), docketId, a.title, worker, line, a.at ?? rp?.at, rp, {
       binding: a.binding ?? rp?.binding,
       run: a.run ?? rp?.run,
       alias: a.alias ?? rp?.alias,
       generation: a.generation ?? rp?.generation,
       kind: a.prompt?.kind ?? rp?.prompt.kind,
-      unreachable: !!a.away || (Array.isArray(a.actions) && a.actions.length === 0 && !rp),
+      unreachable: Array.isArray(a.actions) && a.actions.length === 0 && !rp,
     });
   }
   for (const ask of asks) {
     if (!ask.remote || ask.what !== "blocked") continue;
     const d = byId.get(ask.docket);
-    const rp = docketFrom(ask.docket) ? null : remotePromptFromAsk(ask, d);
+    const rp = remotePromptFromAsk(ask, d);
     const worker = ask.worker || "worker";
     const line = ask.msg?.trim() || rp?.prompt.words?.trim() || `${appName(ask.app)} needs you`;
-    pushRemotePrompt(remotePromptKey(ask), ask.docket, ask.title || ask.docket, worker, line, ask.updated_at ?? ask.since, rp, undefined, {
+    pushRemotePrompt(remotePromptKey(ask), ask.docket, ask.title || ask.docket, worker, line, ask.updated_at ?? ask.since, rp, {
       binding: ask.binding,
       run: ask.run,
       alias: ask.alias,
@@ -262,45 +237,6 @@ export function inboxItems(
       kind: ask.kind,
       unreachable: !!ask.unreachable,
       app: ask.app,
-    });
-  }
-  // The other Macs': read only (a review), or answered through their hub (a message).
-  for (const r of fleet?.reviews ?? []) {
-    const d =
-      byId.get(r.docket) ||
-      placeholder(
-        r.docket,
-        `Review ${r.key ?? r.docket}${r.title ? `: ${r.title}` : ""}`,
-        r.updated_at || "",
-      );
-    const kind = r.attention.kind
-      ? (ATTENTION[r.attention.kind] ?? "Needs you")
-      : "Needs you";
-    const round = r.attention.round ? ` (round ${r.attention.round})` : "";
-    items.push({
-      d,
-      kind: "review",
-      fr: r,
-      line: `${kind}${round}: ${r.attention.text || r.title || ""} · answer on ${macName(r.node)}`,
-      at: r.updated_at,
-      key: fleetReviewKey(r),
-    });
-  }
-  for (const m of fleet?.messages ?? []) {
-    const d =
-      byId.get(m.docket) ||
-      placeholder(
-        m.docket,
-        m.title || m.subject || m.docket,
-        m.created_at || "",
-      );
-    items.push({
-      d,
-      kind: "message",
-      fm: m,
-      line: `${m.from_app ? appName(m.from_app) : m.from} on ${macName(m.node)}: ${m.subject || firstLine(m.body)}`,
-      at: m.created_at,
-      key: fleetMessageKey(m),
     });
   }
   for (const p of prs) {
@@ -708,7 +644,6 @@ export function InboxView() {
         hub.state?.dockets ?? [],
         hub.state?.messages ?? [],
         hub.state?.review?.prs ?? [],
-        hub.state?.fleet_items,
         hub.state?.attention ?? [],
         hub.state?.asks ?? [],
       ),
@@ -942,11 +877,11 @@ export function InboxView() {
         full: false,
       };
     }
-    if (it.kind === "review" || it.fm)
+    if (it.kind === "review")
       return { leading: [], trailing: [snoozeAct], full: false };
     const live = it.live ?? it.d.live;
     const leading: SwipeAction[] =
-      it.kind === "blocked" && live?.answerable && !live.stale
+      it.kind === "blocked" && live?.answerable && !live.stale && !live.unreachable
         ? [
             {
               key: "approve",
@@ -1000,15 +935,13 @@ export function InboxView() {
     },
     o: () => {
       const l = current?.live ?? current?.d.live;
-      if (!currentId || !current?.d.entries || l?.stale || l?.away) return;
+      if (!currentId || !current?.d.entries || l?.stale || l?.unreachable) return;
       if (l && "remote" in l && l.remote) pane.view(currentId, l.binding || l.block);
       else pane.act(currentId, current?.live?.block);
     },
     e: () => {
       if (current?.kind === "message" && current.m) {
         scheduleFileMessage(current.m);
-      } else if (current?.fm || current?.fr) {
-        // The other Mac's: nothing to close from here.
       } else if (current && current.d.entries) {
         void hub.setStatus(current.d.id, "done", current.d.status);
       } else if (shownAtt?.docket) {
@@ -1023,7 +956,7 @@ export function InboxView() {
         current.kind === "blocked" &&
         l?.answerable &&
         !l.stale &&
-        !l.away
+        !l.unreachable
       )
         void hub.answer(current.d, true, current.live);
     },
@@ -1035,7 +968,7 @@ export function InboxView() {
         current.kind === "blocked" &&
         l?.answerable &&
         !l.stale &&
-        !l.away
+        !l.unreachable
       )
         scheduleDenyItem(current);
     },
@@ -1069,13 +1002,7 @@ export function InboxView() {
       [1, 2, 3, 4, 5, 6].map((n) => [
         String(n),
         () => {
-          if (
-            current?.fm &&
-            answerableThere(current.fm) &&
-            current.fm.options[n - 1] !== undefined
-          ) {
-            void hub.replyThere(current.fm, "", current.fm.options[n - 1]);
-          } else if (current?.m && current.m.options[n - 1] !== undefined) {
+          if (current?.m && current.m.options[n - 1] !== undefined) {
             const choice = current.m.options[n - 1];
             if (isReviseOption(choice)) {
               setReviseTrigger({ id: current.m.id, choice, seq: Date.now() });
@@ -1154,7 +1081,7 @@ export function InboxView() {
         }}
       >
         <span className="inbox-avatar">
-          {it.p || it.fr ? (
+          {it.p ? (
             <span className="inbox-pr">
               <IconPR size={14} />
             </span>
@@ -1177,25 +1104,12 @@ export function InboxView() {
             <span className="inbox-title">
               <TitleText d={it.d} />
             </span>
-            <NodeChip
-              node={
-                it.fm?.node ??
-                it.fr?.node ??
-                (it.worker ? undefined : nodeOfDocket(it.d.id, hub.state?.presence))
-              }
-            />
             {it.worker && (
               <span className="node-chip" title={`Running on ${it.worker}`}>
                 on {it.worker}
               </span>
             )}
-            {(it.fm?.away || it.fr?.away) && (
-              <span className="stale-chip">
-                {asleepBadge(it.fm?.node ?? it.fr?.node)}
-              </span>
-            )}
-            {/* Another Mac's message or review is about itself, not its docket's pane. */}
-            {!it.fm && !it.fr && <StaleChip live={l} />}
+            <StaleChip live={l} />
             <span className="inbox-age">{ago(it.at)}</span>
             {!phone && (
               <button
@@ -1224,17 +1138,6 @@ export function InboxView() {
                 : ""}
             <InlineMd text={it.line} links={false} />
           </span>
-          {it.fm && (
-            <span className="inbox-actions inbox-msg-wrap">
-              <FleetMessageCard m={it.fm} compact />
-            </span>
-          )}
-          {it.fr && (
-            <span className="inbox-stale-note">
-              Read only here: answer it on {macName(it.fr.node)}
-              {it.fr.away ? `, ${waitingOn(it.fr.node)}` : ""}.
-            </span>
-          )}
           {it.p?.attention?.kind === "ready" && (
             <span className="inbox-actions">
               <ReviewActions p={it.p} small />
@@ -1290,10 +1193,6 @@ export function InboxView() {
           )}
           {it.rp ? (
             <PromptCard key={`${it.rp.binding}:${it.rp.generation}`} p={it.rp} row />
-          ) : it.rpAtt && it.d.id && docketFrom(it.d.id) ? (
-            <span className="inbox-stale-note att-run-there">
-              It's on {macName(it.rpAtt.node ?? nodeOfDocket(it.d.id, hub.state?.presence) ?? "")}: answer it there.
-            </span>
           ) : isPickable ? (
             <span className="inbox-actions inbox-picker-wrap">
               <QuestionPicker
@@ -1350,16 +1249,6 @@ export function InboxView() {
               )}
             </div>
           )}
-          {it.kind === "blocked" &&
-            !isPickable &&
-            !l?.answerable &&
-            l?.answer_on &&
-            !l.away && (
-              <span className="inbox-stale-note">
-                Answer it on {macName(l.answer_on)}: there's nothing here to check its
-                words against.
-              </span>
-            )}
           {!it.rp && isShortPrompt && (
             <>
               <span className="inbox-actions">
@@ -1452,17 +1341,6 @@ export function InboxView() {
             <span className="inbox-title">
               {d ? <TitleText d={d} /> : a.title}
             </span>
-            <NodeChip
-              node={
-                a.node ??
-                nodeOfDocket(a.docket, hub.state?.presence)
-              }
-            />
-            {a.away && (
-              <span className="stale-chip">
-                {asleepBadge(a.node)}
-              </span>
-            )}
             <span className="inbox-age">{ago(a.at)}</span>
           </span>
           <span className="inbox-line">
@@ -1471,54 +1349,24 @@ export function InboxView() {
             )}
             <InlineMd text={a.text} links={false} />
           </span>
-          {a.kind === "quarantined" &&
-            a.run &&
-            (() => {
-              // Another Mac's run (fleet phase 8) isn't on this hub: say where it is.
-              const place = quarantinedPlace(
-                a,
-                a.docket ? docketFrom(a.docket) : "",
-                macName(a.node ?? nodeOfDocket(a.docket, hub.state?.presence) ?? ""),
-              );
-              if (!place.here)
-                return (
-                  <span className="inbox-stale-note att-run-there">
-                    {place.words}
-                  </span>
-                );
-              return (
-                <span className="inbox-actions att-run-actions">
-                  {QUARANTINED_ACTIONS.map((x) => (
-                    <button
-                      key={x.label}
-                      type="button"
-                      className={`btn btn-small${x.action === "retry" ? " btn-primary" : ""}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setRunAsk({ id: a.run!, action: x.action });
-                      }}
-                    >
-                      {x.label}
-                    </button>
-                  ))}
-                </span>
-              );
-            })()}
-            {a.kind === "prompt" &&
-              (() => {
-                // Another Mac's docket (fleet phase 8): its binding isn't this hub's to answer.
-                if (a.docket && docketFrom(a.docket))
-                  return (
-                    <span className="inbox-stale-note att-run-there">
-                      It's on {macName(a.node ?? nodeOfDocket(a.docket, hub.state?.presence) ?? "")}: answer it there.
-                    </span>
-                  );
-                if (Array.isArray(a.actions) && a.actions.length === 0) return null;
-                const p = promptOf(a);
-                if (!p) return <span className="inbox-stale-note att-run-there">Wheelhouse can't tell which prompt this is: answer it in Rex.</span>;
-                return <PromptCard key={`${p.binding}:${p.generation}`} p={p} row />;
-              })()}
+          {a.kind === "quarantined" && a.run && (
+            <span className="inbox-actions att-run-actions">
+              {QUARANTINED_ACTIONS.map((x) => (
+                <button
+                  key={x.label}
+                  type="button"
+                  className={`btn btn-small${x.action === "retry" ? " btn-primary" : ""}`}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setRunAsk({ id: a.run!, action: x.action });
+                  }}
+                >
+                  {x.label}
+                </button>
+              ))}
+            </span>
+          )}
             {fleetTarget && (
               <span className="inbox-actions att-run-actions">
                 <button
@@ -1642,7 +1490,6 @@ export function InboxView() {
         {!phone && <DisplayMenu />}
       </header>
       <LargeTitle title="Inbox" count={counts.waiting} />
-      <AwayMacs />
       {showToolbar &&
         (phone ? (
           <div
@@ -1888,14 +1735,6 @@ export function InboxView() {
                 id={shownAtt.docket}
                 embedded
               />
-            ) : current?.fm ? (
-              <div className="docket embedded">
-                <div className="docket-main">
-                  <div className="docket-col">
-                    <FleetMessageCard key={current.key} m={current.fm} />
-                  </div>
-                </div>
-              </div>
             ) : current && current.d.entries > 0 ? (
               <DocketScreen key={current.d.id} id={current.d.id} embedded />
             ) : current?.m ? (
@@ -1941,21 +1780,15 @@ export function InboxView() {
           title={
             sheetItem.m
               ? msgTitle(sheetItem.m)
-              : sheetItem.fm
-                ? sheetItem.fm.subject || `From ${sheetItem.fm.node}`
-                : sheetItem.p
-                  ? `Review ${sheetItem.p.key}`
-                  : sheetItem.d.title
+              : sheetItem.p
+                ? `Review ${sheetItem.p.key}`
+                : sheetItem.d.title
           }
           className="inbox-detail-sheet"
         >
           {sheetItem.m ? (
             <div className="inbox-sheet-msg">
               <MessageCard m={sheetItem.m} />
-            </div>
-          ) : sheetItem.fm ? (
-            <div className="inbox-sheet-msg">
-              <FleetMessageCard m={sheetItem.fm} />
             </div>
           ) : sheetItem.p ? (
             <DocketlessReviewDetail p={sheetItem.p} />

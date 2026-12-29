@@ -507,16 +507,6 @@ impl Rex {
         Ok(v["hosts"].as_array().into_iter().flatten().filter(|h| !is_this_server(h, &status)).cloned().collect())
     }
 
-    /// The host names this Mac's Rex server is reached at, other than its
-    /// own socket and loopback: what a peer hub keeps off (fleet).
-    pub async fn own_hosts(&self) -> Result<Vec<String>> {
-        if !rex_bin().is_file() {
-            return Ok(Vec::new());
-        }
-        let status = self.api(None, "server.status", &json!({})).await?;
-        Ok(own_hosts_of(&status))
-    }
-
     /// The folders in `path` on the host `server`, through a terminal there
     /// (Rex lists a folder only from a terminal on its machine): any of the
     /// host's the hub follows. It can't say which are git checkouts.
@@ -539,46 +529,6 @@ impl Rex {
     pub fn has_terminal(server: &str) -> bool {
         HOST_TERMINALS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(server)
     }
-}
-
-/// The host name in an endpoint (`https://studio-rex.ts.net:443/x` →
-/// `studio-rex.ts.net`), lowercased; none for a socket or loopback.
-pub fn endpoint_host(e: &str) -> Option<String> {
-    let rest = match e.split_once("://") {
-        Some(("unix", _)) => return None,
-        Some((_, r)) => r,
-        None => e,
-    };
-    let host = rest.split('/').next().unwrap_or("");
-    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-    let host = match host.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(""),
-        None => host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h),
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let plain = host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
-    (plain && !host.is_empty() && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")).then_some(host)
-}
-
-/// The host names a server is reached at, from its `server.status`: its
-/// listeners' (on a Mac, only its socket, which has none) and its tailnet
-/// node's, the name another Mac's `rex hosts` reaches it by. Each once.
-pub fn own_hosts_of(status: &Value) -> Vec<String> {
-    let listeners = status["listeners"].as_array().into_iter().flatten().filter_map(|l| l["endpoint"].as_str());
-    let tailnet = [&status["tailscale"]["dns_name"], &status["tailscale"]["https"]["url"]].into_iter().filter_map(Value::as_str);
-    let mut out: Vec<String> = Vec::new();
-    for h in listeners.chain(tailnet).filter_map(endpoint_host) {
-        if !out.contains(&h) {
-            out.push(h);
-        }
-    }
-    out
-}
-
-/// The host names a `rex hosts` entry is reached at.
-pub fn entry_hosts(h: &Value) -> Vec<String> {
-    let field = |k: &str| if h[k].is_null() { &h["host"][k] } else { &h[k] };
-    field("endpoints").as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(endpoint_host).collect()
 }
 
 /// Whether a `rex hosts` entry is the server `status` (its `server.status`):
@@ -1729,19 +1679,11 @@ pub async fn follow_hosts(shared: Shared) {
             say!("{s}");
         }
         if let Ok(hosts) = listed {
-            // A Mac in the fleet with its own hub runs its own panes: this hub
-            // keeps off its Rex, even when it's still in rex hosts (fleet).
-            // So does an enrolled worker's Rex: its worker drives it, and one
-            // driver per Rex holds.
-            let (foreign, enrolled) = {
-                let core = shared.lock();
-                (core.link.foreign("rex"), enrolled_instances(core.store.conn()))
-            };
+            // An enrolled worker drives its own Rex: one driver per Rex holds.
+            let enrolled = enrolled_instances(shared.lock().store.conn());
             let workers: BTreeSet<String> = hosts.iter().filter(|h| entry_host_id(h).is_some_and(|i| enrolled.contains(i))).filter_map(host_label).map(str::to_string).collect();
-            let theirs: BTreeSet<String> =
-                hosts.iter().filter(|h| entry_hosts(h).iter().any(|e| foreign.contains(e))).filter_map(host_label).map(str::to_string).chain(workers.iter().cloned()).collect();
             let labels: BTreeSet<String> =
-                hosts.iter().filter_map(host_label).filter(|l| crate::hosts::Host::parse(&format!("rex:{l}")).is_ok() && !theirs.contains(*l)).map(str::to_string).collect();
+                hosts.iter().filter_map(host_label).filter(|l| crate::hosts::Host::parse(&format!("rex:{l}")).is_ok() && !workers.contains(*l)).map(str::to_string).collect();
             for l in &labels {
                 missing.remove(l);
                 running.entry(l.clone()).or_insert_with(|| tokio::spawn(follow_server(shared.clone(), Some(l.clone()))));
@@ -1752,7 +1694,7 @@ pub async fn follow_hosts(shared: Shared) {
                 // missing from three in a row, minutes apart, is let go.
                 let n = missing.entry(l.clone()).or_insert(0);
                 *n += 1;
-                if *n < HOST_MISSES && !theirs.contains(&l) {
+                if *n < HOST_MISSES && !workers.contains(&l) {
                     continue;
                 }
                 missing.remove(&l);
@@ -1761,13 +1703,7 @@ pub async fn follow_hosts(shared: Shared) {
                     // Done before its part goes, so it can't put it back.
                     let _ = t.await;
                 }
-                let why = if workers.contains(&l) {
-                    "it's an enrolled worker's, and its worker drives it"
-                } else if theirs.contains(&l) {
-                    "it's another Mac's in the fleet, with its own hub"
-                } else {
-                    "it's no longer in rex hosts"
-                };
+                let why = if workers.contains(&l) { "it's an enrolled worker's, and its worker drives it" } else { "it's no longer in rex hosts" };
                 {
                     let mut core = shared.lock();
                     drop_host(&mut core, &l, why);
@@ -1971,38 +1907,6 @@ mod tests {
 
     /// The local follower on rex-rs.
     mod api;
-
-    /// A Mac's Rex as `rex server status --json` says it (ids, paths and
-    /// names made up): its only listener its socket, its tailnet node in
-    /// `tailscale`. That node is what another Mac's `rex hosts` reaches.
-    #[test]
-    fn a_servers_own_hosts_include_its_tailnet_node() {
-        let status = json!({
-            "endpoint": "unix:///Users/you/Library/Application%20Support/rex/serve",
-            "host_id": "00000000-0000-0000-0000-000000000000",
-            "rex_version": "1.0.2",
-            "tailscale": {
-                "state": "running",
-                "dns_name": "Studio-Rex.tail0.ts.net.",
-                "tailnet_name": "you@example.com",
-                "https": { "state": "available", "url": "https://studio-rex.tail0.ts.net" }
-            },
-            "listeners": [{
-                "endpoint": "unix:///Users/you/Library/Application%20Support/rex/serve",
-                "addresses": ["/Users/you/Library/Application Support/rex/server.sock"],
-                "transport": "unix",
-                "primary": true
-            }]
-        });
-        assert_eq!(own_hosts_of(&status), ["studio-rex.tail0.ts.net"]);
-        // A listener on the network too: its host as well, each once.
-        let mut more = status.clone();
-        more["listeners"].as_array_mut().unwrap().push(json!({ "endpoint": "https://rex.example.net:8443/api" }));
-        assert_eq!(own_hosts_of(&more), ["rex.example.net", "studio-rex.tail0.ts.net"]);
-        // No tailnet (off, or never set up): the listeners' alone.
-        assert!(own_hosts_of(&json!({ "listeners": status["listeners"], "tailscale": { "state": "stopped" } })).is_empty());
-        assert!(own_hosts_of(&json!({})).is_empty());
-    }
 
     #[test]
     fn a_call_goes_to_the_server_its_session_or_pane_is_on() {

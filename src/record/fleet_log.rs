@@ -131,12 +131,6 @@ impl Roster {
         self.keys.iter().filter(|(_, k)| k.node == n.node && k.use_ == use_ && live(&k.revoked_at)).map(|(id, _)| id.as_str()).collect()
     }
 
-    /// What a node's actor ids say after `@`: its node id, and `local` for
-    /// the node whose entries from before the fleet say so.
-    pub fn suffix_is(&self, suffix: &str, node: &str) -> bool {
-        suffix == node || (suffix == crate::identity::LOCAL && node == self.local_is)
-    }
-
     fn key_is_new(&self, keyid: &str) -> Result<()> {
         ensure!(keyid_ok(keyid), "{keyid} isn't an Ed25519 key id");
         ensure!(keyid != self.root, "the root key signs the fleet log only: it's never a node's");

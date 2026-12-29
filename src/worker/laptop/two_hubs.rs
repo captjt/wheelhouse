@@ -173,7 +173,9 @@ fn run_id(v: &Value) -> RunId {
     RunId::parse(v.as_str().unwrap_or_else(|| panic!("a run: {v}"))).unwrap()
 }
 
-/// J1 steps 1–4 on stand-ins, both directions.
+/// Each run stays on its own control plane: B's local runs stay on B,
+/// A's runs pinned to B execute on B's worker, B lists A's runs in
+/// `elsewhere`, and hooks from A's panes reach A without creating a docket on B.
 #[tokio::test]
 async fn j1_both_ways_each_run_on_its_own_control_plane() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
@@ -193,41 +195,17 @@ async fn j1_both_ways_each_run_on_its_own_control_plane() {
     assert!(cs::run(a.shared.lock().store.conn(), local).unwrap().is_none(), "A never hears of it");
     assert_eq!(cs::attempt(b.s.shared.lock().store.conn(), AttemptRef { run: local, n: 1 }).unwrap().unwrap().kind, crate::execution::transition::AttemptKind::Embedded);
 
-    // 2. A new docket started on B (`wh start`) is A's S- docket, placed by
-    //    A on B's worker (a pin), with B's request ID; it runs on B's Rex,
-    //    and B's answer is the legacy route's, naming the Studio.
-    let request = cs::new_id().hex();
-    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Ship the release notes" }), Some(&request)).await;
-    assert_eq!(status, 200, "{v}");
-    let s1 = v["docket"].as_str().unwrap().to_string();
-    assert!(s1.starts_with("S-"), "the Studio's docket: {v}");
-    assert_eq!((v["request_id"].as_str(), v["control"].as_str()), (Some(request.as_str()), Some(h.pin.name().as_str())));
-    assert!(v["pane"].as_str().unwrap().starts_with("wheelhouse/"), "{v}");
-    let remote = run_id(&v["run"]);
-    let r = h.a_run(remote);
-    assert_eq!(r.docket, s1);
+    // 2. A run started on A, pinned to B, runs on B's worker and appears on B's Rex.
+    let remote = a.submit(h.pin.worker, &b.s.work, "Ship the release notes");
+    h.until_a_phase(remote, AttemptPhase::Running).await;
+    let s1 = h.a_run(remote).docket;
+    assert!(s1.starts_with("S-"), "the Studio's docket: {s1}");
     let at = a.attempt(remote, 1);
     assert_eq!((at.kind, at.worker_id), (crate::execution::transition::AttemptKind::Remote, Some(h.pin.worker)), "placed on B's worker by A");
-    let req_row: String = a.shared.lock().store.conn().query_row("SELECT request_id FROM exec_requests WHERE run_id = ?1", [remote.hex()], |r| r.get(0)).unwrap();
-    assert_eq!(req_row, request, "the same request ID");
-    // The same request again is the same run, from A.
-    let (status, again) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Ship the release notes" }), Some(&request)).await;
-    assert_eq!((status, again["run"].as_str()), (200, Some(remote.hex().as_str())), "{again}");
     assert_eq!(b.dockets(), std::slice::from_ref(&d), "B never makes a docket for A's run");
     assert_eq!(b.runs(), 1, "nor a run");
-    let block = v["block"].as_str().unwrap().to_string();
+    let block = cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run: remote, n: 1 }).unwrap().unwrap().block.unwrap();
     assert!(b.panes().iter().any(|p| p["block_id"] == block.as_str()), "on B's Rex");
-
-    // `wh run start` on B (the owner API): A's too, its 202 relayed.
-    let body = json!({ "v": 1, "request_id": cs::new_id().hex(), "spec": {
-        "v": 1, "target": { "kind": "new_docket" }, "role": { "kind": "agent" }, "agent": { "app": "claude-code" },
-        "prompt": { "text": "Second" }, "workspace": { "kind": "folder", "path": work }, "placement": { "mode": "this_device" } } });
-    let (status, v, headers) = b.call_h("POST", "/api/v1/runs", Some(body)).await;
-    assert_eq!(status, 202, "{v}");
-    assert!(v["run"]["alias"].as_str().unwrap().starts_with("S-"), "{v}");
-    assert_eq!(headers.get("x-wh-control").and_then(|h| h.to_str().ok()), Some(h.pin.name().as_str()));
-    let second = run_id(&v["run"]["run"]);
-    h.until_a_phase(second, AttemptPhase::Running).await;
 
     // B's clients show A's runs placed on this Mac, from the journal,
     // labeled with A's name.
@@ -236,29 +214,6 @@ async fn j1_both_ways_each_run_on_its_own_control_plane() {
     assert!(here.iter().any(|e| e["run"] == remote.hex().as_str() && e["name"] == h.pin.name().as_str() && e["state"] == "running"), "{ls}");
     assert!(ls["runs"].as_array().unwrap().iter().all(|r| r["run"] != remote.hex().as_str()), "never as B's own run");
 
-    // 3. A run started on A, pinned to B, runs on B.
-    let third = a.submit(h.pin.worker, &b.s.work, "From the Studio");
-    h.until_a_phase(third, AttemptPhase::Running).await;
-    let third_block = cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run: third, n: 1 }).unwrap().unwrap().block.unwrap();
-    assert!(b.panes().iter().any(|p| p["block_id"] == third_block.as_str()));
-
-    // 4. B's `wh run show` and `wh run cancel` reach A for A's runs: by ID
-    //    and by alias.
-    let alias = h.a_run(third).alias();
-    let (status, shown, headers) = b.call_h("GET", &format!("/api/v1/runs/{}", crate::enc(&alias)), None).await;
-    assert_eq!((status, shown["run"].as_str()), (200, Some(third.hex().as_str())), "{shown}");
-    assert_eq!(headers.get("x-wh-control").and_then(|h| h.to_str().ok()), Some(h.pin.name().as_str()));
-    let (status, v) = b
-        .call(
-            "POST",
-            &format!("/api/v1/runs/{}/commands", third.hex()),
-            Some(json!({ "action": "cancel", "command_id": cs::new_id().hex(), "expected_revision": shown["revision"] })),
-        )
-        .await;
-    assert_eq!(status, 200, "{v}");
-    h.until_a_phase(third, AttemptPhase::Ended).await;
-    assert_eq!(a.attempt(third, 1).outcome, Some(crate::execution::codes::Outcome::Canceled));
-    b.s.until("its pane closed on B", || !b.panes().iter().any(|p| p["block_id"] == third_block.as_str())).await;
     // B's own run is still found on B.
     let (status, mine) = b.call("GET", &format!("/api/v1/runs/{}", local.hex()), None).await;
     assert_eq!((status, mine["docket"].as_str()), (200, Some(d.as_str())));
@@ -266,6 +221,7 @@ async fn j1_both_ways_each_run_on_its_own_control_plane() {
     // B's own hub never makes a docket for A's panes; a hook from
     // one without peer credentials is refused 403, and one from the pane's
     // own process (it lost WH_SOCKET) reaches A as a Hook event on its stream.
+    b.s.until("B observes A's pane with its foreground pid", || matches!(b.s.w.observe.pane(&block), crate::worker::observe::Seen::Here(v) if v.pid.is_some())).await;
     let hook = json!({ "event": "UserPromptSubmit", "agent": "claude-code", "block": block, "payload": { "session_id": "s-r1", "prompt": "And the changelog", "cwd": work } });
     let (status, v) = b.call("POST", "/api/hook", Some(hook.clone())).await;
     assert_eq!(status, 403, "no peer credentials: {v}");
@@ -313,21 +269,17 @@ impl TwoHubs {
 
 /// The lid closes on stand-ins (J1 step 4): B can't be reached
 /// mid-run. A's attempt stays Running with an `unreachable` observation,
-/// never ended; a new docket started on B meanwhile waits (it's refused,
-/// saying so, and nothing is made). B comes back: it registers again, the
-/// Welcome says continue, and nothing starts twice. Closed again, the
-/// agent quits while B is away: its end is spooled on B and reaches A
-/// once B is back, once.
+/// never ended. B comes back: it registers again, the Welcome says continue,
+/// and nothing starts twice. Closed again, the agent quits while B is away:
+/// its end is spooled on B and reaches A once B is back, once.
 #[tokio::test]
 async fn the_lid_closes_mid_run_and_nothing_starts_twice() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
     let h = TwoHubs::new("lid", json!({})).await;
     let (a, b) = (&h.a, &h.b);
-    let work = b.s.work.to_string_lossy().into_owned();
-    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "A long task" }), None).await;
-    assert_eq!(status, 200, "{v}");
-    let run = run_id(&v["run"]);
-    let block = v["block"].as_str().unwrap().to_string();
+    let run = a.submit(h.pin.worker, &b.s.work, "A long task");
+    h.until_a_phase(run, AttemptPhase::Running).await;
+    let block = cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().block.unwrap();
     let connection = a.worker_row(h.pin.worker).3;
 
     h.close_lid();
@@ -336,17 +288,6 @@ async fn the_lid_closes_mid_run_and_nothing_starts_twice() {
     crate::control::worker_api::sweep_after(&a.shared, Duration::from_millis(1000)).unwrap();
     assert!(matches!(h.a_observation(run, 1), crate::execution::state::Observation::Unreachable { .. }), "{:?}", h.a_observation(run, 1));
     assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Running, "never ended for a closed lid");
-    // New coordinated work waits: refused here, saying so, and nothing
-    // made. Through the test's proxy the request goes out and its answer
-    // never comes, so it's `outcome_unknown`; with nothing to connect to,
-    // `unavailable`.
-    let dockets = b.dockets();
-    let waiting = cs::new_id().hex();
-    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "While away" }), Some(&waiting)).await;
-    assert!(matches!((status, v["code"].as_str()), (400, Some("unavailable")) | (502, Some("outcome_unknown"))), "{v}");
-    assert_eq!(v["request_id"].as_str(), Some(waiting.as_str()), "{v}");
-    assert_eq!(b.dockets(), dockets, "no docket made on B for it");
-    assert_eq!(b.panes().len(), 1, "no pane made for it");
 
     h.open_lid();
     b.s.until("B registers again", || a.worker_row(h.pin.worker).3 > connection).await;
@@ -355,12 +296,6 @@ async fn the_lid_closes_mid_run_and_nothing_starts_twice() {
     b.s.until("A sees it current again", || matches!(h.a_observation(run, 1), crate::execution::state::Observation::Current { .. })).await;
     assert_eq!(a.attempt(run, 1).phase, AttemptPhase::Running);
     assert_eq!((h.a_run(run).current_n, h.a_binds(run), b.panes().len()), (Some(1), 1, 1), "one attempt, one create, one pane");
-    // The start that waited, sent again with its request ID: one run, now.
-    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "While away" }), Some(&waiting)).await;
-    assert_eq!(status, 200, "{v}");
-    let (status, again) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "While away" }), Some(&waiting)).await;
-    assert_eq!((status, again["run"].as_str()), (200, v["run"].as_str()), "the same run: {again}");
-    assert_eq!(b.panes().len(), 2, "one pane for it");
 
     // Closed again; the agent quits while B is away.
     let connection = a.worker_row(h.pin.worker).3;
@@ -405,15 +340,10 @@ async fn t21_mixed_panes_one_driver_no_duplicate_docket() {
     assert!(enrolled.contains("host-here"), "A records B's Rex: {enrolled:?}");
     b.s.until("B follows its basic host", || b.s.shared.lock().mirror.host_links.get("mini").is_some_and(|l| l.connected)).await;
 
-    // A managed worker: A's run on B, started from B (a new docket) and its alias.
-    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Managed" }), None).await;
-    assert_eq!(status, 200, "{v}");
-    let (run, managed) = (run_id(&v["run"]), v["block"].as_str().unwrap().to_string());
-    let alias = h.a_run(run).alias();
-    let (status, shown) = b.call("GET", &format!("/api/v1/runs/{}", crate::enc(&alias)), None).await;
-    assert_eq!((status, shown["run"].as_str()), (200, Some(run.hex().as_str())), "B shows A's run by its alias");
-    let (status, shown) = b.call("GET", &format!("/api/v1/runs/{}", crate::enc(&format!("{alias}.1"))), None).await;
-    assert_eq!((status, shown["run"].as_str()), (200, Some(run.hex().as_str())), "and by its attempt's alias");
+    // A managed worker: A's run on B.
+    let run = a.submit(h.pin.worker, &b.s.work, "Managed");
+    h.until_a_phase(run, AttemptPhase::Running).await;
+    let managed = cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().block.unwrap();
 
     // B's own run, on its own docket.
     let d = b.s.shared.lock().open(&crate::hub::Who::Hub, "Own", json!({ "protocol": "agent" })).unwrap();
@@ -487,11 +417,9 @@ async fn t02_a_failed_read_on_the_laptop_never_ends_the_studios_run() {
     let _lock = crate::settings::ENV_LOCK.lock().await;
     let h = TwoHubs::new("t02", json!({})).await;
     let (a, b) = (&h.a, &h.b);
-    let work = b.s.work.to_string_lossy().into_owned();
-    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Keep at it" }), None).await;
-    assert_eq!(status, 200, "{v}");
-    let run = run_id(&v["run"]);
-    let block = v["block"].as_str().unwrap().to_string();
+    let run = a.submit(h.pin.worker, &b.s.work, "Keep at it");
+    h.until_a_phase(run, AttemptPhase::Running).await;
+    let block = cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap().block.unwrap();
     let session = b.s.world.read()["sessions"]
         .as_array()
         .unwrap()
@@ -525,29 +453,6 @@ async fn t02_a_failed_read_on_the_laptop_never_ends_the_studios_run() {
     h.until_a_phase(run, AttemptPhase::Ended).await;
     assert_eq!(h.a_events(run, 1, "ended").iter().filter(|e| e["disposition"] == "admitted").count(), 1);
     assert_eq!(b.dockets(), dockets);
-}
-
-/// A start on the laptop for a docket that's the Studio's
-/// goes there with its request ID; the Studio's admission answers 429, and
-/// the laptop's legacy route passes on that 429 and its wait, so `wh start`
-/// sends the same request again. Nothing starts on either Mac.
-#[tokio::test(flavor = "multi_thread")]
-async fn m3f_the_studios_429_reaches_the_laptops_start() {
-    let _lock = crate::settings::ENV_LOCK.lock().await;
-    let h = TwoHubs::new("adm", json!({})).await;
-    let (a, b) = (&h.a, &h.b);
-    let off = crate::settings::registry::AdmissionSetting { submit_per_s: 1, submit_burst: 1, queued_max: 0, queued_per_project: 0 };
-    a.shared.admission().pin(off);
-    let _ = a.shared.admission().take("owner", 1, 1);
-    let panes = b.panes().len();
-    let work = b.s.work.to_string_lossy().into_owned();
-    let (status, v) = b.s.post_start(json!({ "app": "claude", "cwd": work, "prompt": "Ship the release notes" }), Some(&cs::new_id().hex())).await;
-    assert_eq!(status, 429, "{v}");
-    assert_eq!(v["code"], "admission_pressure");
-    assert!(v["error"].as_str().unwrap().contains("faster than Wheelhouse takes them"), "{v}");
-    let ms = v["retry_after_ms"].as_u64().unwrap();
-    assert!((1..=1250).contains(&ms), "{ms}");
-    assert_eq!((b.panes().len(), b.runs()), (panes, 0), "nothing started");
 }
 
 /// Enrolling while a review round is running on the laptop: the pin is

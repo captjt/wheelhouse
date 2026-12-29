@@ -182,7 +182,6 @@ pub fn status(shared: &Shared) -> Value {
     let cfg = core.build.config.as_ref().map(|(c, _, _, _)| c.clone());
     json!({
         "paused": super::paused(&core),
-        "held": crate::fleet::controllers::held(&core, crate::control::role::Ctl::Build),
         "doing": core.build.doing,
         "config": cfg.as_ref().map(|c| json!({
             "path": c.path.as_ref().map(|p| crate::paths::tilde(&p.to_string_lossy())),

@@ -845,11 +845,11 @@ struct DocketList: View {
             case "j": move(1)
             case "k": move(-1)
             case "o":
-                // Another Mac's docket or remote Fleet v2 worker: focus or peek its pane.
+                // Remote Fleet v2 worker or remote hub: focus or peek its pane.
                 if let id = nav.selected(section), let d = store.docket(id), let l = d.effectiveLive, !l.stale {
                     if l.remote, let b = l.binding {
                         store.focusRemote(binding: b, worker: l.worker ?? "worker")
-                    } else if d.penAway == nil, store.hub.isLocalHub {
+                    } else if store.hub.isLocalHub {
                         store.openInRex(id)
                     } else {
                         nav.peek(id)
@@ -947,7 +947,7 @@ struct DocketMenu: View {
                     let b = d.blockFor(a)
                     let l = x.live
                     Menu("\(a.label) · \(l.state.word)") {
-                        if d.penAway == nil, store.hub.isLocalHub { Button("Open in \(a.runtime)") { store.openInRex(d.id, block: b) }.disabled(l.stale) }
+                        if store.hub.isLocalHub { Button("Open in \(a.runtime)") { store.openInRex(d.id, block: b) }.disabled(l.stale) }
                         Button("Peek at Pane") { nav.peek(d.id, block: b) }.disabled(l.stale)
                         if l.state == .blocked, l.short {
                             Divider()
@@ -959,7 +959,7 @@ struct DocketMenu: View {
             }
         } else if let l = d.live {
             Divider()
-            if d.penAway == nil, store.hub.isLocalHub { Button("Open in \(d.runtime)") { store.openInRex(d.id) }.disabled(l.stale) }
+            if store.hub.isLocalHub { Button("Open in \(d.runtime)") { store.openInRex(d.id) }.disabled(l.stale) }
             Button("Peek at Pane") { nav.peek(d.id) }.disabled(l.stale)
             if l.short {
                 Button("Approve\(l.msg.map { ": \($0.prefix(40))" } ?? "")") { Task { await store.answer(d, approve: true) } }.disabled(l.stale)

@@ -18,7 +18,7 @@ use crate::execution::receipt::{RECEIPT_PAYLOAD_TYPE, Receipt};
 use crate::execution::state::{AttemptPhase, Desired, RunStatus};
 use crate::execution::transition::{self as tr, Actor, AttemptKind, Edge, Event, Step};
 use crate::execution::wire::{self, Command, EventBody, Lane, Principal, Stream, StreamCursor, WireEvent};
-use crate::hub::{Core, Signer, Unwritable, Who};
+use crate::hub::{Core, Signer, Who};
 use crate::record::Envelope;
 use crate::store::Tx;
 
@@ -414,9 +414,6 @@ pub struct Started {
 /// Why `/exec` refuses. The wrapper exits without exec.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NotStarted {
-    /// The docket's pen is away: 409, and the worker closes the pane with
-    /// proof (`NotAdmitted`, A12).
-    PenAway { docket: String, holder: String },
     /// The run was canceled meanwhile: 409, and the worker reports
     /// `Stopped {never_started: true}` (A21).
     Canceled,
@@ -463,9 +460,6 @@ pub fn started_embedded_with(core: &mut Core, x: Exec, fill: Option<Fill>) -> Re
     }
     if run.desired == Desired::Cancel {
         return Ok(Err(NotStarted::Canceled));
-    }
-    if let Some(holder) = core.pen_away(&run.docket) {
-        return Ok(Err(NotStarted::PenAway { docket: run.docket.clone(), holder }));
     }
     let step = match tr::step(&a.attempt(), &Event::Started, Actor::Worker) {
         Ok(s) => s,
@@ -543,11 +537,6 @@ pub fn started_embedded_with(core: &mut Core, x: Exec, fill: Option<Fill>) -> Re
     });
     let (run, applied) = match res {
         Ok((v, _)) => v,
-        // The pen moved between the check and the commit.
-        Err(e) if matches!(e.downcast_ref::<Unwritable>(), Some(Unwritable::PenAway { .. })) => {
-            let Some(Unwritable::PenAway { docket, holder }) = e.downcast_ref::<Unwritable>().cloned() else { unreachable!() };
-            return Ok(Err(NotStarted::PenAway { docket, holder }));
-        }
         Err(e) => return Err(e),
     };
     crate::agents::adopt(core, &run.docket, &agent, prompt.as_deref());

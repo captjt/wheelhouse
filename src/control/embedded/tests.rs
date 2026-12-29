@@ -74,17 +74,6 @@ async fn admission_answers_as_the_exec_handler_reads_it() {
     )
     .unwrap();
     assert_eq!(HubAdmit(shared.clone()).started(&x), Admission::Refused { reason: ReasonCode::CanceledByOwner, canceled: true });
-    // The docket's pen left.
-    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-d1-admit-{}", cs::new_id().short())));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
-    crate::control::admit::tests::enroll(&mut core);
-    let (acc, me, _, _) = registered(&mut core, "6b1f0e2d3c4a59687a6b5c4d3e2f1a0b", "block:93");
-    crate::hub::fleet_tests::pen_to_studio(&mut core, &acc.docket);
-    let x = exec_start(&core, me);
-    let shared = Shared::new(core);
-    assert_eq!(HubAdmit(shared.clone()).started(&x), Admission::Refused { reason: ReasonCode::DocketNotWritable, canceled: false });
-    assert_eq!(cs::attempt(shared.lock().store.conn(), me).unwrap().unwrap().phase, AttemptPhase::Starting, "nothing admitted");
 }
 
 /// Settle's wake: a tracker release of an embedded
@@ -306,7 +295,7 @@ async fn an_exchange_admits_events_and_waits_for_commands() {
 /// A file-backed hub at `dir`, as `wh serve` opens one: mbp's.
 fn reopen(dir: &std::path::Path) -> crate::hub::Core {
     let store = crate::store::Store::open(&dir.join("wheelhouse.db")).unwrap();
-    let s = crate::identity::Settings { node: Some("mbp".into()), prefix: Some("D".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+    let s = crate::identity::Settings { node: Some("mbp".into()), prefix: Some("D".into()) };
     let id = crate::identity::resolve(&s, &store.fleet_recorded().unwrap()).unwrap();
     crate::hub::Core::new_as(store, crate::record::Keyring::open(&dir.join("keys")).unwrap(), "you", id).unwrap()
 }
@@ -321,7 +310,7 @@ async fn t05_what_the_dispatcher_committed_reaches_the_worker_after_a_restart() 
     let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-d1-t05-{}", cs::new_id().short())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let (offered, activated) = {
-        let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
+        let mut core = reopen(&dir.0);
         crate::control::admit::tests::enroll(&mut core);
         let acc = crate::control::accept::submit_in(&mut core, &submission(crate::control::admit::tests::spec_a(), REQ)).unwrap();
         crate::control::dispatch::place(&mut core, acc.run).unwrap();

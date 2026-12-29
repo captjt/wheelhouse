@@ -28,8 +28,8 @@ prompts are still the real line of defense.
 - **On your tailnet,** `wh web --publish` serves it through `tailscale serve`
   with gzip compression on eligible API JSON and static assets (including
   `.wasm` as `application/wasm`, while skipping `/api/events`,
-  `/api/dockets/{id}/terminal/stream` SSE, and signed `/fleet/v1/*`,
-  `/worker/v1/*`, and `/agent/v1/*` routes). Every request must carry your Tailscale login or a
+  `/api/dockets/{id}/terminal/stream` SSE, and signed `/worker/v1/*` and
+  `/agent/v1/*` routes). Every request must carry your Tailscale login or a
   valid `Authorization: Bearer whown1_...` owner token; anyone else on the
   tailnet gets a 403. When `hub.require_owner_token`
   (`WH_REQUIRE_OWNER_TOKEN`) is on, all tailnet `/api/*` and non-GET/HEAD
@@ -223,8 +223,8 @@ to:
   manage sandbox providers (`/api/v1/providers/{provider}/commands`), manage
   owner tokens (`/api/v1/auth/tokens*`), pick or focus a remote binding
   (`/api/v1/bindings/{binding}/{pick,focus}`), or type into another Mac's agent;
-- stop the hub, change Setup, push subscriptions or a team, pair or unpair a
-  Mac, or enroll this Mac's worker or take it out;
+- stop the hub, change Setup, push subscriptions or a team, or enroll this
+  Mac's worker or take it out;
 - stream a pane's terminal or send raw keystrokes (`GET /api/dockets/{id}/terminal/stream`,
   `POST /api/dockets/{id}/terminal/input` capped at 4,096 bytes, or
   `POST /api/dockets/{id}/keys` with an allowlist of safe keys);
@@ -263,25 +263,6 @@ decides and the workers run:
 
 See [How it stays correct](/fleet/correct/).
 
-### Paired hubs
-
-[Paired hubs](/fleet/pair/) <Experimental of="fleet" tag /> trust each other only as far as you set:
-
-- **Every entry is signed** and checked against the fleet log's keys before
-  the other Mac keeps it. Each docket has one writer, the Mac holding its
-  pen, and both Macs refuse anything else.
-- **Only what you serve leaves a Mac**, with `fleet.serve`. The default is
-  memory only. A served docket is copied whole, to be kept on the other
-  Mac's disk.
-- **The other Mac answers your agents only when you let it**, with
-  `fleet.answer`. Each answer names the prompt you saw, counts once, and
-  expires in 30 seconds. A message from it can't start with `!`, `/` or `#`.
-- **Pairing is checked by a person.** You read six words off one Mac's
-  screen and type them on the other. The root key's backup is sealed under
-  your passphrase, and kept offline.
-
-See [How it stays correct](/fleet/correct/).
-
 ## What it doesn't protect
 
 **Agents run as you, so a determined agent can do what you can.** The wall
@@ -310,12 +291,8 @@ reviews. Running as you, an agent can:
   each save replaces in `~/.config/wheelhouse/.history/`, but it can't tell
   such a call from yours.
 
-A Mac you name in `fleet.answer` can do to your agents what you can from
-this Mac's app: approve, deny, and type to them. Who pressed is that Mac's
-word. Name only a Mac you'd let sit at this one.
-
-The same goes for a fleet's workers: unless `hub.require_owner_token` is on,
-anything on your tailnet signed in as you counts as you on the Studio. Turn on
+In a fleet, unless `hub.require_owner_token` is on, anything on your tailnet
+signed in as you counts as you on the Studio. Turn on
 `hub.require_owner_token` (`WH_REQUIRE_OWNER_TOKEN`) to require a `whown1_`
 bearer token on all tailnet `/api/*` and non-GET/HEAD requests. Enroll only
 your own Macs. A worker runs the agents the Studio gives it, as you, with your

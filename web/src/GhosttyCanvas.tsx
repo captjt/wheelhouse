@@ -9,7 +9,6 @@ import {
 import { FitAddon, Ghostty, Terminal } from "ghostty-web";
 import wasmUrl from "ghostty-web/ghostty-vt.wasm?url";
 import { get, post } from "./api";
-import { routed } from "./hubs";
 import { IconDown } from "./icons";
 import {
   GHOSTTY_DARK_THEME,
@@ -199,7 +198,7 @@ export const GhosttyCanvas = forwardRef<
     pollPulseRef.current = () => {};
 
     const qs = block ? `?block=${encodeURIComponent(block)}` : "";
-    const streamUrl = routed(`/api/dockets/${encodeURIComponent(docketId)}/terminal/stream${qs}`, "GET");
+    const streamUrl = `/api/dockets/${encodeURIComponent(docketId)}/terminal/stream${qs}`;
     const fallbackUrl =
       screenUrl ??
       `/api/dockets/${encodeURIComponent(docketId)}/screen?${block ? `block=${encodeURIComponent(block)}&` : ""}lines=400`;

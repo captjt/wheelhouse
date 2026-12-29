@@ -178,7 +178,7 @@ struct AppCommands: Commands {
             } else {
                 Button(Docket.openTitle(for: d)) { if let d { store.openInRex(d.id) } }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
-                    .disabled(!store.hub.isLocalHub || d?.live == nil || d?.live?.stale == true || d?.penAway != nil)
+                    .disabled(!store.hub.isLocalHub || d?.live == nil || d?.live?.stale == true)
                 Button("Peek at Pane") { if let d { here.peek(d.id) } }
                     .keyboardShortcut("p", modifiers: [.command, .shift])
                     .disabled(d?.live == nil || d?.live?.stale == true)
@@ -205,12 +205,6 @@ struct AppCommands: Commands {
             }
             Button(d?.onAgents.isEmpty == false ? "Add an Agent…" : "Start an Agent…") { if let d { here.starting = d.id } }
                 .keyboardShortcut("a", modifiers: [.command, .shift]).disabled(d?.canStartAgent != true)
-            // Its pen, in a fleet: hand it to the other Mac, or ask for it.
-            if let d, let away = d.penAway {
-                Button("Ask \(macName(away)) for Its Pen") { store.askPen(d.id, from: away) }
-            } else if let d, let to = focused?.handTo {
-                Button("Hand to \(macName(to))…") { here.handPen(d.id, to: to, store: store) }
-            }
             Divider()
             Button("Verify Every Record") { store.verifyAll() }
         }

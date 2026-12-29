@@ -17,7 +17,6 @@ import {
   endWords,
   kindWords,
   orderRuns,
-  quarantinedPlace,
   RunBook,
   runHref,
   runTone,
@@ -443,31 +442,6 @@ test("r2 expected_attempt: a command names the attempt shown when its form opene
   assert.equal((h.asked[0].body as Record<string, unknown>).expected_attempt, 1);
   assert.ok(out.kind === "stale");
   assert.equal(out.again, false, "a run on attempt 2 that's running doesn't take mark lost");
-});
-
-test("r2 item 3: another Mac's quarantined item offers no actions here, and says where it lives", () => {
-  const item = { docket: "S-61", title: "Fix it", kind: "quarantined", run: "a".repeat(32), text: "S-61/r1.1 stalled starting: inspect it, retry it, or mark it lost", actions: ["wh run show S-61/r1", "wh run retry S-61/r1 --supersede", "wh run mark-lost S-61/r1 --reason TEXT"] };
-  assert.deepEqual(quarantinedPlace(item, "", "Mac Studio"), { here: true });
-  assert.deepEqual(quarantinedPlace(item, "http://studio.local:7437", "Mac Studio"), {
-    here: false,
-    words: "It's on Mac Studio: wh run show S-61/r1 there, and retry or mark it lost there.",
-  });
-  // Without its actions, the alias comes from its text.
-  assert.deepEqual(quarantinedPlace({ ...item, actions: undefined }, "http://studio.local:7437", "Mac Studio"), {
-    here: false,
-    words: "It's on Mac Studio: wh run show S-61/r1 there, and retry or mark it lost there.",
-  });
-});
-
-test("r2 item 3: another Mac's run event reads nothing on this hub", async () => {
-  const c = emptyChange();
-  addEvent(c, JSON.stringify({ type: "run", run: RUN, docket: "S-61", revision: 4 }), 100, true);
-  assert.equal(c.runs.size, 0);
-  assert.equal(c.all, false);
-  const { b, asked } = book({});
-  b.showList("S-61");
-  await Promise.all(b.follow(c));
-  assert.equal(asked.length, 0);
 });
 
 test("r2 nits: past five runs in one burst, the list is read once instead of each run", async () => {

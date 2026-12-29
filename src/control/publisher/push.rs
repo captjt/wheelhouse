@@ -1286,7 +1286,7 @@ mod r5_tests {
 
         // Dynamic node name in auth-expired alerts (no hardcoded "studio").
         let store = crate::store::Store::in_memory().unwrap();
-        let fs = crate::identity::Settings { node: Some("hqlinux".into()), prefix: Some("H".into()), serve: Vec::new(), answer: Vec::new(), phone_origin: None };
+        let fs = crate::identity::Settings { node: Some("hqlinux".into()), prefix: Some("H".into()) };
         let id = crate::identity::resolve(&fs, &store.fleet_recorded().unwrap()).unwrap();
         let core = crate::hub::Core::new_as(store, crate::record::Keyring::open(&dir.0.join("keys")).unwrap(), "you", id).unwrap();
         let shared = crate::hub::Shared::new(core);

@@ -22,7 +22,6 @@ import {
 } from "./api";
 import { focusBinding } from "./bindings";
 import { fetchV1 } from "./book";
-import { macName, penAway } from "./fleet";
 import {
   AppAvatar,
   IconBack,
@@ -48,10 +47,8 @@ import { usePhone, useToast } from "./ui";
 export const onThisMac = () =>
   ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
 
-/** Whether "Open in Rex" is for a docket here: on the Mac, and not another Mac's docket. */
-export const focusHere = (
-  d?: { writer?: string | null; written_here?: boolean } | null,
-) => onThisMac() && !penAway(d ?? {});
+/** Whether "Open in Rex" is for a docket here: on the Mac. */
+export const focusHere = () => onThisMac();
 
 type PaneCtx = {
   view: (id: string, block?: string) => void;
@@ -96,7 +93,7 @@ export function PaneProvider({ children }: { children: ReactNode }) {
 
   const act = useCallback(
     (id: string, block?: string) =>
-      focusHere(hub.byId.get(id)) ? hub.openInRex(id, block) : setTarget({ id, block }),
+      focusHere() ? hub.openInRex(id, block) : setTarget({ id, block }),
     [hub],
   );
 
@@ -134,16 +131,6 @@ export function StaleChip({ live }: { live?: Live | null }) {
   return (
     <span className="stale-chip" title={staleReason(hub.state, live) ?? undefined}>
       {badge}
-    </span>
-  );
-}
-
-/** Which Mac an item is on, when it's another Mac's: a quiet neutral chip. */
-export function NodeChip({ node }: { node?: string | null }) {
-  if (!node) return null;
-  return (
-    <span className="node-chip" title={`On ${macName(node)}`}>
-      {macName(node)}
     </span>
   );
 }
@@ -204,7 +191,7 @@ export function PaneButton({
       </span>
     );
   }
-  if (!focusHere(d))
+  if (!focusHere())
     return (
       <button
         className={cls}

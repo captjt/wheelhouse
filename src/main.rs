@@ -30,7 +30,6 @@ mod fault;
 // Fleet v2's execution contracts. Not all of them are used yet.
 #[allow(dead_code)]
 mod execution;
-mod fleet;
 
 mod calls;
 // One injectable clock for every timer Fleet v2 reads. The dispatcher and
@@ -101,43 +100,6 @@ struct Cli {
     local: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
-}
-
-#[derive(Subcommand)]
-enum PenCmd {
-    /// Give a docket's pen, held on this Mac, to the other: it writes the
-    /// docket from then, until it gives the pen back or you ask for it.
-    Give {
-        #[arg(add = complete::dockets())]
-        docket: String,
-        /// The Mac it goes to: the fleet's other one (a pen passes
-        /// between two Macs only).
-        #[arg(long)]
-        to: Option<String>,
-        /// Give it while an agent here works the docket: it's told, and
-        /// what it writes on the docket after is counted, not kept.
-        #[arg(long)]
-        force: bool,
-        /// Give it without its work: for when the work the pen brought
-        /// can't be taken in here. What's on the other Mac stays there.
-        #[arg(long)]
-        without_work: bool,
-    },
-    /// Ask the Mac holding a docket's pen for it: it comes here now, or
-    /// fails at once when that Mac is asleep.
-    Ask {
-        #[arg(add = complete::dockets())]
-        docket: String,
-    },
-    /// Where a docket's work is on this Mac: the worktree it handed off,
-    /// the one it took in, or what's still to come and why.
-    Work {
-        #[arg(add = complete::dockets())]
-        docket: String,
-        /// Take in now the work its pen brought here, not taken in yet.
-        #[arg(long)]
-        retry: bool,
-    },
 }
 
 #[derive(Subcommand)]
@@ -232,12 +194,6 @@ enum Cmd {
     Team {
         #[command(subcommand)]
         cmd: Option<TeamCmd>,
-    },
-    /// The fleet: your Macs, each with its own hub, following each other
-    /// read only (docs/fleet.md). Alone, how it is.
-    Fleet {
-        #[command(subcommand)]
-        cmd: Option<fleet::cli::FleetCmd>,
     },
     /// Link a Linear issue to a docket.
     Link {
@@ -409,15 +365,6 @@ enum Cmd {
         /// With `on`: even though rex-reviewer still runs.
         #[arg(long)]
         force: bool,
-        /// With `on`, in a fleet: the other Mac is gone. Review runs here
-        /// without its hand-over; if that Mac comes back with Review on, it
-        /// holds there, as this turn-on is later.
-        #[arg(long)]
-        peer_away: bool,
-        /// With `on`, in a fleet: although the other Mac reviews repos this
-        /// one's config doesn't. Their PRs stop being reviewed.
-        #[arg(long)]
-        drop_repos: bool,
         #[arg(long)]
         json: bool,
     },
@@ -438,15 +385,6 @@ enum Cmd {
         args: Vec<String>,
         #[arg(long)]
         repo: Option<String>,
-        /// With `resume`, in a fleet: the other Mac is gone. Build's intake
-        /// runs here without its hand-over; if that Mac comes back with it
-        /// on, it holds there, as this turn-on is later.
-        #[arg(long)]
-        peer_away: bool,
-        /// With `resume`, in a fleet: although the other Mac takes in repos
-        /// or Linear teams this one's build.lua doesn't.
-        #[arg(long)]
-        drop_repos: bool,
         #[arg(long)]
         json: bool,
     },
@@ -539,14 +477,6 @@ enum Cmd {
         docket: String,
         #[arg(long)]
         wait: bool,
-    },
-    /// Which Mac writes a docket now (its pen), or move the pen: give it
-    /// to the other Mac, or ask that Mac for it. Yours, never an agent's.
-    Pen {
-        #[command(subcommand)]
-        cmd: Option<PenCmd>,
-        #[arg(add = complete::dockets())]
-        docket: Option<String>,
     },
     /// Hold a docket: its protocol takes no steps until you resume it
     /// (--off). The reason goes on the record.
@@ -799,7 +729,6 @@ fn main() {
             t.and_then(|t| client::json("POST", "/api/team/new", Some(&json!({ "title": t })))).map(|v| println!("{}", v["docket"].as_str().unwrap_or("?")))
         }
         Some(Cmd::Team { cmd }) => team_cmd(cmd),
-        Some(Cmd::Fleet { cmd }) => fleet::cli::run(cmd),
         Some(Cmd::Recall { words, id, repo, limit, all, json }) => memory_cli::recall(words, id, repo, limit, all, json),
         Some(Cmd::Remember { text, subject, summary, typ, cites, taint, replaces, aka, repo }) => {
             memory_cli::remember(text, subject, summary, typ, cites, taint, replaces, aka, repo)
@@ -857,17 +786,13 @@ fn main() {
             }),
             other => Err(anyhow::anyhow!("wh import takes rex-reviewer, not {other}")),
         },
-        Some(Cmd::Build { action, args, repo, peer_away, drop_repos, json: as_json }) => {
-            build_cmd(action.as_deref().unwrap_or("status"), &args, repo, Move { peer_away, drop_repos }, as_json)
-        }
+        Some(Cmd::Build { action, args, repo, json: as_json }) => build_cmd(action.as_deref().unwrap_or("status"), &args, repo, as_json),
         Some(Cmd::Recap { period }) => {
             let p = period.as_deref().unwrap_or("week");
             client::json("GET", &format!("/api/recap?period={}", enc(p)), None).map(|v| print!("{}", v["markdown"].as_str().unwrap_or("")))
         }
         Some(Cmd::Settings { cmd }) => settings_cli::run(cmd),
-        Some(Cmd::Review { action, args, force, peer_away, drop_repos, json }) => {
-            review_cmd(action.as_deref().unwrap_or("status"), &args, force, Move { peer_away, drop_repos }, json)
-        }
+        Some(Cmd::Review { action, args, force, json }) => review_cmd(action.as_deref().unwrap_or("status"), &args, force, json),
         Some(Cmd::Share { port, title, ask, options, stop }) if client::run_token().is_some() => {
             // A remote run's pane: the preview opens on its worker.
             if stop {
@@ -979,7 +904,6 @@ fn main() {
                 .map(|v| println!("{}", placed(&d, &v)))
         }
         Some(Cmd::Check { docket, wait }) => check(&normalize(&docket), wait),
-        Some(Cmd::Pen { cmd, docket }) => pen(cmd, docket),
         Some(Cmd::Hold { docket, reason, off }) => {
             let d = normalize(&docket);
             client::json("POST", &format!("/api/dockets/{d}/hold"), Some(&json!({ "reason": reason, "off": off }))).map(|v| {
@@ -1405,108 +1329,6 @@ async fn strands_failed(note: &std::path::Path, e: &anyhow::Error) -> Result<()>
     Ok(())
 }
 
-/// `wh pen`: which Mac writes a docket, or move its pen.
-fn pen(cmd: Option<PenCmd>, docket: Option<String>) -> Result<()> {
-    let block = crate::runtime::pane_from_env();
-    let (d, body) = match cmd {
-        None => {
-            let d = normalize(&docket.ok_or_else(|| anyhow::anyhow!("name a docket: wh pen D-12"))?);
-            let v = client::json("GET", &format!("/api/dockets/{d}"), None)?;
-            match (v["docket"]["writer"].as_str(), v["docket"]["written_here"].as_bool()) {
-                (Some(w), Some(true)) => println!("{d} is written here, on {w}: give its pen with wh pen give {d}"),
-                (Some(w), _) => println!("{d} is written on {w}: ask for its pen with wh pen ask {d}"),
-                _ => println!("{d} is written here: outside a fleet it has no pen to pass"),
-            }
-            return Ok(());
-        }
-        Some(PenCmd::Give { docket, to, force, without_work }) => {
-            (normalize(&docket), json!({ "action": "give", "to": to, "force": force, "without_work": without_work, "block": block }))
-        }
-        Some(PenCmd::Ask { docket }) => (normalize(&docket), json!({ "action": "ask", "block": block })),
-        Some(PenCmd::Work { docket, retry }) => {
-            let d = normalize(&docket);
-            let v = if retry {
-                let r = client::json("POST", &format!("/api/dockets/{d}/work"), Some(&json!({ "block": block })))?;
-                println!("{}", r["said"].as_str().unwrap_or_default());
-                r["work"].clone()
-            } else {
-                client::json("GET", &format!("/api/dockets/{d}/work"), None)?
-            };
-            print_work(&d, &v);
-            return Ok(());
-        }
-    };
-    let v = client::json("POST", &format!("/api/dockets/{d}/pen"), Some(&body))?;
-    if let Some(to) = v["to"].as_str() {
-        println!("{d}'s pen went to {to} (#{}): {to} writes it now", v["seq"]);
-        let here: Vec<&str> = v["agents_here"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        if !here.is_empty() {
-            println!("Told {} that {d} isn't written here now: what they write on it is counted, not kept", here.join(", "));
-        }
-        match v["starting"].as_u64().unwrap_or(0) {
-            0 => {}
-            n => println!(
-                "{} starting on {d} here: said on {d}'s record. What {} on it here is counted, not kept",
-                if n == 1 { "An agent was".to_string() } else { format!("{n} agents were") },
-                if n == 1 { "it writes" } else { "they write" }
-            ),
-        }
-        if let Some(kept) = v["kept"].as_str() {
-            println!("Its work went too ({}); the worktree here is kept as it was: {kept}", work_words(&v["work"]));
-        }
-    } else if v["here"] == true {
-        println!("{d}'s pen is here now, from {}: this Mac writes it", v["from"].as_str().unwrap_or("the other Mac"));
-    } else {
-        println!("{} passed {d}'s pen (#{}): it's on its way here", v["from"].as_str().unwrap_or("the other Mac"), v["seq"]);
-    }
-    if v["to"].is_null() && v["work"].is_object() {
-        println!("Its work comes too ({}): {d}'s record says where it's put, in a moment", work_words(&v["work"]));
-    }
-    Ok(())
-}
-
-/// Where a docket's work is on this Mac, as `/api/dockets/{id}/work` says.
-fn print_work(d: &str, v: &Value) {
-    let noted = v["noted"].as_array().cloned().unwrap_or_default();
-    if noted.is_empty() && v["pending"].is_null() {
-        println!("{d} has no work handed over on this Mac");
-        return;
-    }
-    if let Some(p) = v["pending"].as_object() {
-        let from = p["from"].as_str().unwrap_or("the other Mac");
-        println!("Still to come from {from}: {}", work_words(&p["work"]));
-        if let Some(why) = p["why"].as_str() {
-            let again = p["again_in_s"].as_u64().map(|s| format!("; tried again in {} min", s.div_ceil(60))).unwrap_or_default();
-            let tries = match p["tries"].as_u64().unwrap_or(0) {
-                1 => "once".to_string(),
-                n => format!("{n} times"),
-            };
-            println!("  tried {tries}: {why}{again}");
-        } else if p["running"] == true {
-            println!("  being taken in now");
-        }
-        println!("  take it in now: wh pen work {d} --retry");
-    }
-    for n in &noted {
-        let branch = n["branch"].as_str().filter(|b| !b.is_empty()).unwrap_or("detached");
-        let at = n["at"].as_str().unwrap_or_default();
-        match n["way"].as_str() {
-            Some("gave") => println!("Handed off to {} ({at}), kept as it was: {} on {branch}", n["node"].as_str().unwrap_or("?"), n["path"].as_str().unwrap_or("?")),
-            _ => println!("Taken in from {} ({at}): {} on {branch}", n["node"].as_str().unwrap_or("?"), n["path"].as_str().unwrap_or("?")),
-        }
-    }
-}
-
-/// What a pen's work carries, in a few words.
-fn work_words(w: &Value) -> String {
-    let branch = w["branch"].as_str().map(|b| format!("{b}, ")).unwrap_or_default();
-    let changes = if w["snapshot"] == true { " with its changes not committed" } else { "" };
-    match w["bytes"].as_u64().unwrap_or(0) {
-        0 => format!("{branch}all pushed{changes}"),
-        n => format!("{branch}{} KB not pushed{changes}", n.div_ceil(1024)),
-    }
-}
-
 fn serve() -> Result<()> {
     alone()?;
     setup::warn_if_test_keychain_dir();
@@ -1632,7 +1454,6 @@ fn serve() -> Result<()> {
         supervise("logs", shared.clone(), service::trim_logs);
         supervise("token snapshots", shared.clone(), recap::snapshot_loop);
         supervise("the workspace", shared.clone(), team::member::follow);
-        supervise("the fleet", shared.clone(), fleet::follow::run);
         server::serve(shared).await
     })
 }
@@ -1671,33 +1492,7 @@ fn call(file: Option<String>, docket: Option<String>, title: Option<String>, aga
     Ok(())
 }
 
-/// How a controller is turned on in a fleet: `--peer-away`, `--drop-repos`.
-#[derive(Clone, Copy, Default)]
-struct Move {
-    peer_away: bool,
-    drop_repos: bool,
-}
-
-/// What a turn-on took from the other Mac, said once.
-fn print_handover(v: &Value) {
-    for h in v["handover"].as_array().into_iter().flatten() {
-        let Some(from) = h["from"].as_str() else { continue };
-        let n = h["rows"].as_u64().unwrap_or(0) + h["keys"].as_u64().unwrap_or(0);
-        let what = match (h["controller"] == "review", n == 1) {
-            (true, true) => "PR",
-            (true, false) => "PRs",
-            (false, true) => "issue already handled",
-            (false, false) => "issues already handled",
-        };
-        println!("Took {from}'s working state: {n} {what}.");
-        let dropped: Vec<&str> = h["dropped"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        if !dropped.is_empty() {
-            println!("Let go (--drop-repos): {}", dropped.join(", "));
-        }
-    }
-}
-
-fn build_cmd(action: &str, args: &[String], repo: Option<String>, mv: Move, as_json: bool) -> Result<()> {
+fn build_cmd(action: &str, args: &[String], repo: Option<String>, as_json: bool) -> Result<()> {
     let v = match action {
         "status" => client::json("GET", "/api/build", None)?,
         "start" => {
@@ -1717,18 +1512,7 @@ fn build_cmd(action: &str, args: &[String], repo: Option<String>, mv: Move, as_j
         }
         "discard" => client::json("POST", "/api/build/discard", Some(&json!({ "docket": args.first().ok_or_else(|| anyhow::anyhow!("discard which? wh build discard D-12"))? })))?,
         "pause" => client::json("POST", "/api/build/settings", Some(&json!({ "paused": true })))?,
-        "resume" => {
-            let v = client::json_within(
-                "POST",
-                "/api/build/settings",
-                Some(&json!({ "paused": false, "peer_away": mv.peer_away, "drop_repos": mv.drop_repos })),
-                std::time::Duration::from_secs(90),
-            )?;
-            if !as_json {
-                print_handover(&v);
-            }
-            v
-        }
+        "resume" => client::json_within("POST", "/api/build/settings", Some(&json!({ "paused": false })), std::time::Duration::from_secs(90))?,
         other => bail!("wh build takes start, discard, pause or resume, not {other}"),
     };
     if as_json || action != "status" {
@@ -1739,9 +1523,6 @@ fn build_cmd(action: &str, args: &[String], repo: Option<String>, mv: Move, as_j
         println!("config   {e}");
     }
     println!("Build    {}{}", if v["paused"] == true { "paused" } else { "on" }, v["doing"].as_str().map(|d| format!(" · {d}")).unwrap_or_default());
-    if let Some(h) = v["held"].as_str() {
-        println!("held     {h}");
-    }
     for t in v["tasks"].as_array().into_iter().flatten() {
         let mut bits: Vec<String> = Vec::new();
         if let Some(p) = t["phase"].as_str() {
@@ -1783,23 +1564,12 @@ fn pr_key(args: &[String]) -> Result<String> {
     review::pr::parse_key(&key).map(|(r, n)| format!("{r}#{n}")).ok_or_else(|| anyhow::anyhow!("give the PR as OWNER/NAME N, such as: acme/api 12"))
 }
 
-fn review_cmd(action: &str, args: &[String], force: bool, mv: Move, as_json: bool) -> Result<()> {
+fn review_cmd(action: &str, args: &[String], force: bool, as_json: bool) -> Result<()> {
     let block = crate::runtime::pane_from_env();
     let settings = |body: Value| client::json("POST", "/api/review/settings", Some(&body));
     let out = match action {
         "status" => client::json("GET", "/api/review", None)?,
-        "on" => {
-            let v = client::json_within(
-                "POST",
-                "/api/review/settings",
-                Some(&json!({ "enabled": true, "force": force, "peer_away": mv.peer_away, "drop_repos": mv.drop_repos })),
-                std::time::Duration::from_secs(90),
-            )?;
-            if !as_json {
-                print_handover(&v);
-            }
-            v
-        }
+        "on" => client::json_within("POST", "/api/review/settings", Some(&json!({ "enabled": true, "force": force })), std::time::Duration::from_secs(90))?,
         "off" => settings(json!({ "enabled": false }))?,
         "pause" => settings(json!({ "paused": true }))?,
         "resume" => settings(json!({ "paused": false }))?,
@@ -1864,9 +1634,6 @@ fn print_review_status(v: &Value) {
         if on { "on" } else { "off (wh review on turns it on; docs/review.md)" },
         if on && paused { " · paused: no new rounds start (wh review resume)" } else { "" }
     );
-    if let Some(h) = v["held"].as_str() {
-        println!("held     {h}");
-    }
     if let Some(e) = v["config_error"].as_str() {
         println!("config   {e}");
     } else if let Some(c) = v["config"].as_object() {

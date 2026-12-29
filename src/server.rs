@@ -109,8 +109,6 @@ fn router_inner(shared: Shared, compress: bool) -> Router {
         .route("/api/dockets/{id}/set", post(set))
         .route("/api/dockets/{id}/open", post(open_in_rex))
         .route("/api/dockets/{id}/hold", post(hold))
-        .route("/api/dockets/{id}/pen", post(pen))
-        .route("/api/dockets/{id}/work", get(pen_work).post(pen_work_retry))
         .route("/api/dockets/{id}/standing", post(standing))
         .route("/api/dockets/{id}/check", post(run_checks))
         .route("/api/dockets/{id}/screen", get(screen))
@@ -201,7 +199,6 @@ fn router_inner(shared: Shared, compress: bool) -> Router {
         .route("/api/memory/preview", post(memory_preview))
         .route("/api/memory/map", get(memory_map))
         .merge(crate::team::api::routes())
-        .merge(crate::fleet::api::app_routes())
         .merge(crate::control::api::routes())
         .merge(crate::control::auth::routes())
         .merge(crate::control::changes::routes())
@@ -221,11 +218,10 @@ fn router_inner(shared: Shared, compress: bool) -> Router {
         app_routes = app_routes.layer(compression_layer());
     }
 
-    // Streaming and signed peer/worker/agent routes bypass etag and compression.
+    // Streaming and signed worker/agent routes bypass etag and compression.
     let raw_routes = Router::new()
         .route("/api/events", get(events))
         .route("/api/dockets/{id}/terminal/stream", get(terminal_stream))
-        .merge(crate::fleet::api::peer_routes())
         .merge(crate::control::worker_api::routes(shared.clone()))
         .merge(crate::control::agent_api::routes(shared.clone()));
 
@@ -361,10 +357,9 @@ pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, n
     }
     let auth_cfg = shared.auth_cfg();
     let path = req.uri().path();
-    let is_fleet_peer = path.starts_with("/fleet/v1/");
     let is_api = path == "/api" || path.starts_with("/api/");
-    let is_static_ui = !is_api && !is_fleet_peer && matches!(*req.method(), Method::GET | Method::HEAD);
-    if auth_cfg.require_owner_token && !is_static_ui && !is_fleet_peer {
+    let is_static_ui = !is_api && matches!(*req.method(), Method::GET | Method::HEAD);
+    if auth_cfg.require_owner_token && !is_static_ui {
         return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for API/CLI access on this hub").into_response();
     }
     let login = req.headers().get("tailscale-user-login").and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -381,19 +376,17 @@ pub(crate) async fn owner_only(State(shared): State<Shared>, mut req: Request, n
 
 // ---- the guard ----
 
-/// Our own host names only (DNS rebinding), and no cross-site writes but
-/// another fleet member's app's (`fleet::web`), on the routes it needs.
+/// Our own host names only (DNS rebinding), and no cross-site writes.
 async fn guard(State(shared): State<Shared>, mut req: Request, next: Next) -> Response {
     let via_tailnet = req.extensions().get::<ViaTailnet>().is_some() || req.extensions().get::<TailnetWorker>().is_some();
     let auth_cfg = shared.auth_cfg();
     if !host_ok(req.headers(), via_tailnet, &auth_cfg.allowed_hosts) {
         return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
     }
-    // A peer's call is signed by its hub key, checked on every route
-    // (`fleet::api`), and a worker's by its enrolled key (`/worker/v1`,
-    // `control::worker_api`): never a browser's, so neither carries a site
-    // to check.
-    let peer = req.uri().path().starts_with("/fleet/v1/") || is_worker_route(req.uri().path()) || crate::control::agent_api::is_route(req.uri().path());
+    // A worker's call is signed by its enrolled key (`/worker/v1`,
+    // `control::worker_api`), and an agent's by its run token: never a
+    // browser's, so neither carries a site to check.
+    let peer = is_worker_route(req.uri().path()) || crate::control::agent_api::is_route(req.uri().path());
     // Also verify `whown1_` owner tokens on the HTTP listener (for reverse-proxy
     // deployments matching `hub.allowed_hosts`); `peer::no_agent_answers` still
     // enforces local loopback anti-agent checks downstream.
@@ -408,16 +401,6 @@ async fn guard(State(shared): State<Shared>, mut req: Request, next: Next) -> Re
             }
             None => return (StatusCode::UNAUTHORIZED, "Invalid or revoked Wheelhouse owner token").into_response(),
         }
-    }
-    // The phone's one app, at another Mac's address (fleet phase 8): that
-    // exact address, as a live member's hello names it, and only on what a
-    // docket's page and the Inbox call. Anything else is as it always was.
-    // Only through the tailnet listener, past its owner check (a stand-in's loopback aside).
-    let cross = if peer || !(via_tailnet || crate::fleet::web::loopback_ok()) { None } else { member_app(&shared, &req) };
-    if let Some(origin) = &cross
-        && req.method() == Method::OPTIONS
-    {
-        return preflight(origin);
     }
     let h = req.headers();
     let api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
@@ -436,55 +419,16 @@ async fn guard(State(shared): State<Shared>, mut req: Request, next: Next) -> Re
             return (StatusCode::UNAUTHORIZED, "An owner token (Authorization: Bearer whown1_...) is required for remote access on this hub").into_response();
         }
     }
-    let writes_ok = same_site(h) || has_owner_token || (cross.is_some() && h.get("x-wheelhouse").is_some());
+    let writes_ok = same_site(h) || has_owner_token;
     if req.method() != Method::GET && req.method() != Method::HEAD && !peer && !writes_ok {
         return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
     }
     let mut res = next.run(req).await;
-    let rh = res.headers_mut();
     if api {
         // An answer that differs by who asks is never taken for another's.
-        rh.append(header::VARY, axum::http::HeaderValue::from_static("Origin"));
-    }
-    if let Some(origin) = cross
-        && let Ok(v) = axum::http::HeaderValue::from_str(&origin)
-    {
-        rh.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
-        rh.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, axum::http::HeaderValue::from_static("ETag"));
+        res.headers_mut().append(header::VARY, axum::http::HeaderValue::from_static("Origin"));
     }
     res
-}
-
-/// The origin of a browser call from another fleet member's app that this
-/// hub answers: one a live member's hello names exactly, to a route
-/// `fleet::web::cross_ok` lets through (for a preflight, the method it
-/// asks for). `None` for anything else, the hub's own app included.
-fn member_app(shared: &Shared, req: &Request) -> Option<String> {
-    let h = req.headers();
-    let origin = h.get(header::ORIGIN)?.to_str().ok()?;
-    // Its own app is same-site, as before; a name no member could have isn't looked up.
-    if same_origin(h, origin) || !crate::fleet::web::origin_ok(origin, true) {
-        return None;
-    }
-    let method = if req.method() == Method::OPTIONS { h.get(header::ACCESS_CONTROL_REQUEST_METHOD)?.to_str().ok()?.parse::<Method>().ok()? } else { req.method().clone() };
-    if !crate::fleet::web::cross_ok(&method, req.uri().path()) {
-        return None;
-    }
-    crate::fleet::web::allowed(&shared.lock()).into_iter().find(|o| o == origin)
-}
-
-/// A preflight from a member's app: that origin alone, the methods and
-/// headers the app sends, no credentials.
-fn preflight(origin: &str) -> Response {
-    let Ok(o) = axum::http::HeaderValue::from_str(origin) else { return (StatusCode::FORBIDDEN, "cross-site request refused").into_response() };
-    let mut r = StatusCode::NO_CONTENT.into_response();
-    let h = r.headers_mut();
-    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
-    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, axum::http::HeaderValue::from_static("GET, POST"));
-    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, axum::http::HeaderValue::from_static("content-type, x-wheelhouse"));
-    h.insert(header::ACCESS_CONTROL_MAX_AGE, axum::http::HeaderValue::from_static("600"));
-    h.insert(header::VARY, axum::http::HeaderValue::from_static("Origin, Access-Control-Request-Method, Access-Control-Request-Headers"));
-    r
 }
 
 /// Set on requests that came through the tailnet listener, after the owner check.
@@ -567,11 +511,8 @@ fn view(core: &crate::hub::Core, st: &DocketState) -> Value {
 }
 
 fn view_with(core: &crate::hub::Core, st: &DocketState, remotes: &[crate::control::live::ActiveRemote]) -> Value {
-    // Another Mac's docket: its agents as its hub last said (`fleet::answer`).
-    let peer = core.pen_away(&st.id).is_some();
-    let live_of = |b: &str| if peer { crate::fleet::answer::live_of(core, &st.id, b) } else { agents::live(core, b) };
-    let lead = if peer { crate::fleet::answer::lead(core, &st.id) } else { agents::lead(core, st) };
-    let live = lead.as_deref().and_then(live_of);
+    let lead = agents::lead(core, st);
+    let live = lead.as_deref().and_then(|b| agents::live(core, b));
     let quick = !st.is_open()
         && st.protocol == "agent"
         && st.prompts <= 1
@@ -600,10 +541,10 @@ fn view_with(core: &crate::hub::Core, st: &DocketState, remotes: &[crate::contro
         .iter()
         .map(|a| {
             let mut x = serde_json::to_value(a).unwrap_or_default();
-            let here = a.on() && !peer && agents::docket_of(core, &a.agent.block).as_deref() == Some(st.id.as_str());
+            let here = a.on() && agents::docket_of(core, &a.agent.block).as_deref() == Some(st.id.as_str());
             x["on"] = json!(a.on());
             x["runtime"] = json!(crate::runtime::of(&a.agent.block));
-            x["live"] = json!(if here || (peer && a.on()) { live_of(&a.agent.block) } else { None });
+            x["live"] = json!(if here { agents::live(core, &a.agent.block) } else { None });
             x["addr"] = json!(core.mirror.panes.get(&a.agent.block).filter(|_| here).map(|p| crate::messages::addr_of(core, p)));
             if a.on()
                 && a.agent.host.starts_with("worker:")
@@ -616,12 +557,6 @@ fn view_with(core: &crate::hub::Core, st: &DocketState, remotes: &[crate::contro
         .collect();
     v["quick"] = json!(quick);
     v["short_head"] = json!(st.short_head());
-    // Which Mac writes it now (its pen's, fleet phase 6): editing is
-    // there. Only in a fleet, for a fleet docket.
-    if core.link.in_fleet() && crate::identity::is_fleet(&st.id) {
-        v["writer"] = json!(crate::fleet::pen::holder(core, &st.id));
-        v["written_here"] = json!(!peer);
-    }
     v
 }
 
@@ -657,22 +592,18 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     // together (`listing` before the hub's lock, never after).
     let listing = shared.lock().listing.clone();
     let mut listing = listing.lock().unwrap_or_else(|e| e.into_inner());
-    let mut core = shared.lock();
+    let core = shared.lock();
     let revs = core.store.revs().map_err(internal)?;
-    // Another Mac's dockets whose agents it said something new of: taken
-    // once nothing here can fail before their rows are made again.
-    let moved = std::mem::take(&mut core.link.agents_moved);
     let remotes = crate::control::live::active_remotes(core.store.conn(), &core.live).map_err(internal)?;
     let mut remotes_by_docket: std::collections::HashMap<&str, Vec<&crate::control::live::ActiveRemote>> = std::collections::HashMap::new();
     for r in &remotes {
         remotes_by_docket.entry(r.docket.as_str()).or_default().push(r);
     }
     // Every client fetches this on every change: a docket's row is made
-    // again only when its state moved, it has agents (local or remote) on it,
-    // or another Mac's hub said what its agents do now.
+    // again only when its state moved or it has agents (local or remote) on it.
     listing.dockets(
         &revs,
-        |st| st.agents_on().next().is_some() || moved.contains(&st.id) || remotes_by_docket.contains_key(st.id.as_str()),
+        |st| st.agents_on().next().is_some() || remotes_by_docket.contains_key(st.id.as_str()),
         |st| {
             let rs: Vec<crate::control::live::ActiveRemote> = remotes_by_docket.get(st.id.as_str()).into_iter().flat_map(|v| v.iter().map(|r| (*r).clone())).collect();
             list_view_with(&core, st, &rs)
@@ -735,8 +666,6 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             "blocked_by": r.blocked_by,
         }));
     }
-    // Another Mac's agents that need you, on the dockets it serves this one.
-    asks.extend(crate::fleet::answer::asks(&core));
     asks.sort_by_key(|a| a["what"] != "blocked");
 
     let mut agents_now: Vec<Value> = core
@@ -768,9 +697,6 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
     let messages: Vec<Value> = core.store.messages_where("to_addr = 'me' AND status = 'open'", []).map_err(internal)?.iter().map(|m| crate::messages::view(&core, m)).collect();
     let mut attention = crate::team::member::attention(&core);
     attention.extend(crate::evidence::attention(&core, &core.store.states().map_err(internal)?));
-    attention.extend(crate::fleet::link::attention(&core));
-    attention.extend(crate::fleet::presence::attention(&core));
-    attention.extend(crate::fleet::controllers::attention(&core));
     attention.extend(crate::memory::attention(core.store.conn()));
     let parts = [
         ("review", review),
@@ -786,38 +712,24 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
         ("agents", json!(agents_now)),
         ("attention", json!(attention)),
         ("team", crate::team::member::status(&core)),
-        // Each peer awake or not, and when last heard: display only.
-        ("presence", json!(crate::fleet::presence::status(&core))),
-        // What waits on you in each peer's Inbox, on the dockets it serves this Mac.
-        ("fleet_items", crate::fleet::presence::items(&core)),
     ];
-    let mut fleet = core.fleet.json();
-    // Each Mac's name, as both apps show it ("on Mac Studio's pen"): a
-    // peer's as its hello said, this Mac's its computer name, else the node id.
-    fleet["names"] = Value::Object(crate::fleet::link::mac_names(&core));
-    // The phone's one app (fleet phase 8): its address, when this hub is the
-    // phone's origin. Only an app loaded from there reads the other Macs.
-    let origin = core.link.phone_origin.is_some() && core.link.phone_origin.as_deref() == core.fleet.node();
-    fleet["phone_app"] = json!(if origin { crate::fleet::web::own_web(&core) } else { None });
+    let fleet = core.fleet.json();
     drop(core);
     // Off the hub's lock: what changed, and the answer's text.
     for (k, v) in &parts {
         listing.part(k, v);
     }
-    // In every answer, a delta too: who this hub is (fleet phase 2).
+    // In every answer, a delta too: who this hub is.
     listing.always("fleet", &fleet);
     let body = listing.answer(q.since.as_deref());
     drop(listing);
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
-/// Who this hub is in the fleet: `{node, prefix, suffix}` (docs/fleet.md).
+/// Who this hub is: `{node, prefix, suffix}` (docs/fleet.md).
 /// `wh` reads the prefix to turn a bare `12` into this hub's `S-12`.
 async fn fleet(State(shared): State<Shared>) -> ApiResult {
-    let core = shared.lock();
-    let mut v = core.fleet.json();
-    v["fleet"] = crate::fleet::link::status(&core);
-    Ok(Json(v))
+    Ok(Json(shared.lock().fleet.json()))
 }
 
 /// Which hub this is: null for the daily one; for a second one (`WH_FLAVOR`,
@@ -939,10 +851,6 @@ async fn docket(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
     if let Some(a) = after {
         page["after"] = json!(a);
     }
-    // The Mac its pen can be handed to from here, for the apps' Hand to.
-    if let Some(to) = crate::fleet::pen::hand_target(&core, &id) {
-        page["docket"]["hand_to"] = json!(to);
-    }
     // Calls are kept on your own dockets only (never one shared with a team).
     if core.fleet.owns(&id) && st.shared_as.is_none() {
         let calls = crate::calls::view(&numbered, |c| crate::calls::is_listening(&id, c));
@@ -998,19 +906,9 @@ async fn new_docket(State(shared): State<Shared>, Json(req): Json<NewDocket>) ->
     if title.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "a docket needs a title"));
     }
-    // On a Mac whose worker serves the Studio too, a new docket is the
-    // Studio's (an `S-` docket), as a start's is: made there, or refused, saying so.
-    if let Some(s) = crate::control::forward::studio(&shared) {
-        return studio_answer(crate::control::forward::new_docket(&s, "/api/dockets", &json!({ "title": title })).await);
-    }
     let mut core = shared.lock();
     let id = core.open(&Who::Owner, title, json!({ "protocol": "none", "title_source": "person" })).map_err(internal)?;
     Ok(Json(json!({ "docket": id })))
-}
-
-/// The Studio's answer to a request this Mac sent it, as this hub answers.
-fn studio_answer((status, v): (StatusCode, Value)) -> ApiResult {
-    if status.is_success() { Ok(Json(v)) } else { Err((status, Json(v))) }
 }
 
 #[derive(Deserialize)]
@@ -1054,122 +952,13 @@ async fn note(State(shared): State<Shared>, Path(id): Path<String>, agent: Optio
         return Err(fail(StatusCode::BAD_REQUEST, "an empty note"));
     }
     let agent = agent.as_deref();
-    let missing = {
-        let core = shared.lock();
-        if agent.is_some() {
-            resolved_caller(&core, req.block.as_deref(), agent)?;
-        }
-        core.store.state(&id).map_err(internal)?.is_none()
-    };
-    // A docket only the Studio has (one it just made for this Mac):
-    // the note goes there, as the owner's (never for an agent caller).
-    if missing
-        && agent.is_none()
-        && let Some(s) = crate::control::forward::studio(&shared)
-    {
-        return studio_answer(crate::control::forward::docket_write(&s, &format!("/api/dockets/{}/note", crate::enc(&id)), &json!({ "body": body })).await);
-    }
-    let (home, by) = {
-        let core = shared.lock();
-        if core.store.state(&id).map_err(internal)?.is_none() {
-            return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
-        }
-        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
-        (core.pen_away(&id), crate::fleet::api::by_of(&core, from.block.as_deref()))
-    };
-    // A peer's docket: the note goes to it, now, and its hub writes it, as
-    // told by this one.
-    if let Some(home) = home {
-        let v = crate::fleet::api::send_live(&shared, &home, &id, "note", json!({ "kind": "note", "docket": id, "body": body, "by": by })).await.map_err(|(s, m)| fail(s, m))?;
-        return Ok(Json(json!({ "seq": v["seq"], "id": v["id"], "node": home })));
-    }
     let mut core = shared.lock();
     let from = resolved_caller(&core, req.block.as_deref(), agent)?;
-    let s = core.append(&id, "note", &from.who, Some(body.to_string()), Value::Null).map_err(internal)?;
-    Ok(Json(json!({ "seq": s.seq, "id": s.id })))
-}
-
-#[derive(Deserialize)]
-struct Pen {
-    /// give or ask.
-    action: String,
-    #[serde(default)]
-    to: Option<String>,
-    /// Give it while an agent here works the docket.
-    #[serde(default)]
-    force: bool,
-    /// Give it without its work, when the work it brought isn't here yet.
-    #[serde(default)]
-    without_work: bool,
-    #[serde(default)]
-    block: Option<String>,
-}
-
-/// Give a docket's pen to the other Mac, or ask it for the pen: a
-/// person's, from the app or a shell that isn't an agent's (`fleet::pen`).
-async fn pen(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<Pen>) -> ApiResult {
-    if agent.is_some() || matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
-        return Err(fail(StatusCode::FORBIDDEN, "a person passes a docket's pen: from the app, or a shell that isn't an agent's"));
-    }
-    let r = match req.action.as_str() {
-        "give" => {
-            // Agents at work on it here: refused, naming them, so the app
-            // can ask you to give it anyway (`force`). Agents starting on
-            // it: refused, counting them (`starting`), for the same.
-            let here = if req.force { Vec::new() } else { crate::fleet::pen::agents_here(&shared.lock(), &id) };
-            match crate::fleet::pen::give(&shared, &id, req.to.as_deref(), req.force, req.without_work).await {
-                Err((s, m)) if s == StatusCode::CONFLICT && m.contains("--force") => {
-                    let starting = shared.lock().starting.on(&id);
-                    if here.is_empty() && starting == 0 {
-                        return Err(fail(s, m));
-                    }
-                    let mut body = json!({ "error": m });
-                    if !here.is_empty() {
-                        body["agents"] = json!(here);
-                    }
-                    if starting > 0 {
-                        body["starting"] = json!(starting);
-                    }
-                    return Err((s, Json(body)));
-                }
-                r => r,
-            }
-        }
-        "ask" => crate::fleet::pen::ask(&shared, &id).await,
-        _ => return Err(fail(StatusCode::BAD_REQUEST, "a pen is given or asked for")),
-    };
-    r.map(Json).map_err(|(s, m)| fail(s, m))
-}
-
-/// Where a docket's work is on this Mac (`fleet::work`): the worktrees it
-/// gave and took, and what's still to come, with why it hasn't.
-async fn pen_work(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
-    let core = shared.lock();
     if core.store.state(&id).map_err(internal)?.is_none() {
         return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
     }
-    Ok(Json(crate::fleet::work::status(&core, &id)))
-}
-
-#[derive(Deserialize)]
-struct WorkRetry {
-    #[serde(default)]
-    block: Option<String>,
-}
-
-/// Take a docket's work in now, its pen passed here and the work not yet
-/// (`wh pen work D-12 --retry`): a person's.
-async fn pen_work_retry(State(shared): State<Shared>, Path(id): Path<String>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<WorkRetry>) -> ApiResult {
-    if agent.is_some() || matches!(who_in(&shared.lock(), req.block.as_deref()), Who::Agent { .. }) {
-        return Err(fail(StatusCode::FORBIDDEN, "a person takes a docket's work in: from the app, or a shell that isn't an agent's"));
-    }
-    match crate::fleet::work::retry_now(&shared, &id).await {
-        Some(said) => {
-            let core = shared.lock();
-            Ok(Json(json!({ "said": said, "work": crate::fleet::work::status(&core, &id) })))
-        }
-        None => Err(fail(StatusCode::CONFLICT, format!("no work of {id}'s is waiting to come here, or it's being taken in now: wh pen work {id}"))),
-    }
+    let s = core.append(&id, "note", &from.who, Some(body.to_string()), Value::Null).map_err(internal)?;
+    Ok(Json(json!({ "seq": s.seq, "id": s.id })))
 }
 
 #[derive(Deserialize)]
@@ -1523,9 +1312,6 @@ fn clamp_screen_lines(lines: Option<usize>) -> usize {
 /// screen that isn't next to the pane's runtime.
 async fn screen(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<ScreenQuery>) -> ApiResult {
     let lines = clamp_screen_lines(q.lines);
-    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "screen", json!({ "block": q.block })).await {
-        return relay(r);
-    }
     screen_of_lines(&shared, &id, q.block.as_deref(), lines).await
 }
 
@@ -1630,9 +1416,6 @@ async fn send_keys(State(shared): State<Shared>, Path(id): Path<String>, agent: 
     let valid = validate_terminal_keys(&req.keys).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     let (session, block) = {
         let core = shared.lock();
-        if let Some(home) = core.pen_away(&id) {
-            return Err(fail(StatusCode::CONFLICT, format!("That pane runs on {home}: open it from {home}'s Wheelhouse to send keys.")));
-        }
         if crate::control::bindings::remote_on(&core, &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?.is_some() {
             return Err(fail(StatusCode::CONFLICT, "Direct terminal keys are only available on this Mac's panes right now. Use Approve, Deny, or Send instead."));
         }
@@ -1718,9 +1501,6 @@ async fn terminal_input(
     }
     let (session, block) = {
         let core = shared.lock();
-        if let Some(home) = core.pen_away(&id) {
-            return Err(fail(StatusCode::CONFLICT, format!("That pane runs on {home}: open it from {home}'s Wheelhouse to type into it.")));
-        }
         if crate::control::bindings::remote_on(&core, &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?.is_some() {
             return Err(fail(StatusCode::CONFLICT, "Direct terminal typing is only available on this Mac's panes right now. Use the compose bar to message remote workers."));
         }
@@ -1775,9 +1555,6 @@ async fn terminal_stream(
     let remote = crate::control::bindings::remote_on(&shared.lock(), &id, q.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
     let local_target = if remote.is_none() {
         let core = shared.lock();
-        if let Some(home) = core.pen_away(&id) {
-            return Err(fail(StatusCode::CONFLICT, format!("That pane runs on {home}.")));
-        }
         let (s, b) = pane_of(&core, &id, q.block.as_deref())?;
         if !core.mirror.connected_for(&b) {
             return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now", crate::runtime::of(&b).title())));
@@ -2066,16 +1843,7 @@ async fn send(State(shared): State<Shared>, Path(id): Path<String>, agent: Optio
     if agent.is_some() {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "An agent can't send as you; use wh msg to message another agent", "code": "forbidden" }))));
     }
-    // Another Mac's agent: typed in by its hub, if it takes that from this one.
-    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "send", json!({ "text": req.text, "steer": req.steer, "block": req.block, "nonce": req.nonce })).await {
-        return relay(r);
-    }
-    send_to(&shared, id, req, None).await
-}
-
-/// What a peer's hub said to an action forwarded to it.
-fn relay(r: std::result::Result<Value, (StatusCode, String)>) -> ApiResult {
-    r.map(Json).map_err(|(s, m)| fail(s, m))
+    send_to(&shared, id, req).await
 }
 
 /// Clears a pre-armed `pending_prompt` if `send_to` with `steer: true` is
@@ -2101,11 +1869,7 @@ impl Drop for PendingPromptGuard {
 
 /// Type a message into one of a docket's agents (its lead, or `req.block`),
 /// or queue it while it works: the app's Chat, and `@agent` in the composer.
-///
-/// From a peer's hub (`via`): never queued (its Mac is told the agent is
-/// busy, as it would be here), nothing hidden in the text, and on the record
-/// by this hub, naming the Mac it came from.
-pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: Option<&crate::fleet::answer::Via>) -> ApiResult {
+pub(crate) async fn send_to(shared: &Shared, id: String, req: SendReq) -> ApiResult {
     let text = req.text.trim_end().to_string();
     if text.trim().is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "an empty message"));
@@ -2113,29 +1877,10 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
     if text.len() > 16_000 {
         return Err(fail(StatusCode::BAD_REQUEST, "that's too long to paste into a pane"));
     }
-    if via.is_some() {
-        req.queue = false;
-        if !crate::approve::plain(Some(&text)) {
-            return Err(fail(StatusCode::BAD_REQUEST, "That message has characters in it that don't show, so it isn't typed into the pane. Nothing was sent."));
-        }
-        // An agent runs one that starts so as a shell or its own command,
-        // not as words to read: never from another Mac.
-        if let Some(why) = crate::fleet::answer::a_command(&text) {
-            return Err(fail(StatusCode::BAD_REQUEST, why));
-        }
-    }
     // An agent another Mac's worker drives: typed by that worker, by its
     // binding, only once it's ready, and never kept for later.
     let remote = crate::control::bindings::remote_on(&shared.lock(), &id, req.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
     if let Some(b) = remote {
-        // Another Mac's forwarded message never takes this path: who sent
-        // it would be its word alone.
-        if via.is_some() {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "That agent runs on another Mac's worker: send it from this hub's own Wheelhouse, not one forwarded from another Mac. Nothing was sent.",
-            ));
-        }
         return crate::control::bindings::send_with_steer(shared, &b, &text, req.nonce.as_deref(), req.steer).await.map(Json).map_err(|(s, v)| (s, Json(v)));
     }
     let (session, block, app, agent_session, steer) = {
@@ -2172,66 +1917,6 @@ pub(crate) async fn send_to(shared: &Shared, id: String, mut req: SendReq, via: 
             (s, b, pane.app().unwrap_or("agent").to_string(), session, false)
         }
     };
-    if let Some(v) = via {
-        // Kept from before the first key, so the agent's own hook, reporting
-        // it, writes it as the other Mac's, never yours. Only a pane the
-        // docket tracks now takes another Mac's words.
-        let waiting = {
-            let core = shared.lock();
-            v.still(&core, &id, &block).map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
-            if !core.agents.by_block.get(&block).is_some_and(|t| t.docket == id) {
-                return Err(fail(StatusCode::CONFLICT, format!("{id}'s agent isn't on it now. Nothing was sent.")));
-            }
-            // Kept only for an agent whose hook reports its prompts, and not
-            // text the hook never reports (the harness's own).
-            if crate::hooks::installed_for(&app) && !agents::from_the_harness(text.trim()) {
-                let mut said = json!({ "steer": steer });
-                v.mark(&mut said);
-                let put = crate::fleet::store::typed_put(core.store.conn(), &block, text.trim(), &said, crate::time::unix_ms()).map_err(internal)?;
-                Some(put.ok_or_else(|| fail(StatusCode::CONFLICT, "Too many messages from another Mac are still to come in for that agent. Nothing was sent."))?)
-            } else {
-                None
-            }
-        };
-        // Perhaps typed: a 502, so the other Mac says it can't tell, and the
-        // message is still kept. Surely not typed: refused, forgotten.
-        let maybe = |e: anyhow::Error| fail(StatusCode::BAD_GATEWAY, format!("{e:#}. It may have gone in: look at the pane before sending it again."));
-        let typed = if steer { crate::runtime::for_id(&block).steer(&session, &block, &text).await } else { crate::runtime::for_id(&block).submit(&session, &block, &text).await };
-        let sent = typed.map_err(|e| if crate::runtime::pasted(&e) { maybe(e) } else { fail(StatusCode::CONFLICT, format!("{e:#}. Nothing was typed.")) });
-        let mut core = shared.lock();
-        // Surely not typed: forgotten, and the other Mac told so.
-        if let Err(e) = &sent
-            && e.0 == StatusCode::CONFLICT
-        {
-            if let Some(n) = waiting
-                && let Err(d) = crate::fleet::store::typed_drop(core.store.conn(), n)
-            {
-                say!("fleet: a message that wasn't typed couldn't be forgotten: {d:#}");
-            }
-            return sent.map(|_| Json(json!({})));
-        }
-        // Its sending, on the record now, as perhaps not gone in if typing
-        // it failed that way. The agent's hook, reporting it, adds that it
-        // was delivered, pointing at this (or before it, with nothing to
-        // point at, when the report comes first).
-        let note = agents::note_prompt_via(&mut core, &id, &text, agent_session.as_deref(), &block, v, steer, sent.is_err());
-        match (note, &sent) {
-            (Ok(note), _) => {
-                if let Some(n) = waiting
-                    && let Err(e) = crate::fleet::store::typed_noted(core.store.conn(), n, &note)
-                {
-                    say!("fleet: a message's note wasn't kept with it: {e:#}");
-                }
-            }
-            (Err(e), Ok(_)) => return Err(internal(e)),
-            (Err(e), Err(_)) => say!("{id}: a message from another Mac that may have gone in wasn't written: {e:#}"),
-        }
-        sent?;
-        say!("fleet: {} typed into {id}'s agent", v.node);
-        core.agents.remote.insert(block.clone());
-        core.live_changed();
-        return Ok(Json(json!({ "ok": true, "steered": steer })));
-    }
     if steer {
         let pending = crate::runtime::plain(&text).trim().to_string();
         // Arm pending_prompts BEFORE awaiting runtime.steer() so a prompt hook
@@ -2432,7 +2117,7 @@ async fn run_command_with(shared: &Shared, id: String, cmd: crate::compose::Comm
                             None => Err(fail(StatusCode::CONFLICT, "that agent's pane is gone")),
                         }
                     }
-                    None => send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false, nonce: None }, None).await,
+                    None => send_to(shared, id.clone(), SendReq { text, queue: true, block: Some(block), steer: false, nonce: None }).await,
                 };
                 sent.push(match r {
                     Ok(Json(v)) => json!({ "to": shown, "ok": true, "queued": v["queued"].is_number() }),
@@ -2587,9 +2272,6 @@ struct ProposalAct {
 fn own_calls(core: &crate::hub::Core, id: &str, st: &crate::record::fold::DocketState) -> Result<(), (StatusCode, Json<Value>)> {
     if st.shared_as.is_some() || !crate::identity::is_fleet(id) {
         return Err(fail(StatusCode::BAD_REQUEST, format!("{id} is shared with your team: calls stay on your own dockets")));
-    }
-    if let Some(h) = core.pen_away(id) {
-        return Err(fail(StatusCode::CONFLICT, format!("{id} is written on {h} now: its calls are worked there")));
     }
     if !core.fleet.owns(id) {
         return Err(fail(StatusCode::BAD_REQUEST, format!("{id} is another Mac's: calls stay on this Mac's own dockets")));
@@ -2763,28 +2445,11 @@ async fn deny(State(shared): State<Shared>, Path(id): Path<String>, Json(seen): 
 }
 
 async fn answer_prompt(shared: &Shared, id: &str, approve: bool, seen: crate::approve::Seen) -> ApiResult {
-    let verb = if approve { "approve" } else { "deny" };
-    // What you'd answer isn't what you read: never sent to another Mac.
-    let peer = {
-        let core = shared.lock();
-        core.pen_away(id)
-    };
-    if let Some(home) = peer
-        && !crate::approve::plain(seen.msg.as_deref())
-    {
-        return Err(fail(StatusCode::CONFLICT, format!("That prompt has characters in it that don't show, so what you'd approve isn't what you read. Answer it on {home}.")));
-    }
-    if let Some(r) = crate::fleet::answer::forward(shared, id, verb, json!({ "seen": seen })).await {
-        return relay(r);
-    }
-    crate::approve::answer(shared, id, approve, &seen, None).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
+    crate::approve::answer(shared, id, approve, &seen).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
 }
 
 /// The question picker on a docket's agent, read off its screen now.
 async fn picker_now(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<PaneQuery>) -> ApiResult {
-    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "picker", json!({ "block": q.block })).await {
-        return relay(r);
-    }
     let remote = crate::control::bindings::remote_on(&shared.lock(), &id, q.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
     if let Some(b) = remote {
         return crate::control::bindings::read_picker(&shared, b.binding_id).await.map(Json).map_err(api_err);
@@ -2794,14 +2459,11 @@ async fn picker_now(State(shared): State<Shared>, Path(id): Path<String>, axum::
 
 /// Answer it: an option, Next, or Back, checked against the pane now.
 async fn pick(State(shared): State<Shared>, Path(id): Path<String>, Json(act): Json<crate::picker::Act>) -> ApiResult {
-    if let Some(r) = crate::fleet::answer::forward(&shared, &id, "pick", json!({ "act": act })).await {
-        return relay(r);
-    }
     let remote = crate::control::bindings::remote_on(&shared.lock(), &id, act.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
     if let Some(b) = remote {
         return crate::control::bindings::pick(&shared, b.binding_id, &act).await.map(Json).map_err(api_err);
     }
-    crate::picker::answer(&shared, &id, &act, None).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
+    crate::picker::answer(&shared, &id, &act).await.map(Json).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))
 }
 
 async fn export(State(shared): State<Shared>, Path(id): Path<String>) -> Response {
@@ -2887,15 +2549,6 @@ fn linear_error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 /// A new docket from a Linear issue: its title, its link, its description as
 /// the intent, and its comments on the thread.
 async fn from_linear(State(shared): State<Shared>, Json(req): Json<LinearKey>) -> ApiResult {
-    // The Studio's, when this Mac's worker serves one, unless a
-    // docket here has that issue already.
-    if let Some(s) = crate::control::forward::studio(&shared) {
-        let here = crate::linear::docket_of_issue(&shared.lock(), &req.key.trim().to_ascii_uppercase()).map_err(internal)?;
-        if let Some(d) = here {
-            return Ok(Json(json!({ "docket": d, "existing": true })));
-        }
-        return studio_answer(crate::control::forward::new_docket(&s, "/api/dockets/from-linear", &json!({ "key": req.key.trim() })).await);
-    }
     let issue = crate::linear::issue(req.key.trim()).await.map_err(linear_error)?;
     let mut core = shared.lock();
     if let Some(d) = crate::linear::docket_of_issue(&core, &issue.identifier).map_err(internal)? {
@@ -2973,39 +2626,6 @@ fn bad(e: anyhow::Error) -> (StatusCode, Json<Value>) {
 
 async fn messages_send(State(shared): State<Shared>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<SendMsg>) -> ApiResult {
     let agent = agent.as_deref();
-    // To a peer's pane (`studio/<pane>`), or the agents on a peer's docket
-    // (`@S-3`): to that peer, now.
-    let (peer, by, from) = {
-        let core = shared.lock();
-        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
-        let by = crate::fleet::api::by_of(&core, from.block.as_deref());
-        let peer = match req.to.split_once('/') {
-            // A local session of that name keeps its own panes' addresses.
-            Some((node, rest))
-                if core.link.roster.as_ref().is_some_and(|r| r.nodes.contains_key(node))
-                    && Some(node) != core.fleet.node()
-                    && crate::messages::resolve(&core, &req.to, None).is_err() =>
-            {
-                Some((node.to_string(), rest.to_string(), String::new()))
-            }
-            _ => req.to.strip_prefix('@').and_then(|d| core.pen_away(d).map(|h| (h, req.to.clone(), d.to_string()))),
-        };
-        (peer, by, from)
-    };
-    if let Some((home, to, docket)) = peer {
-        let v = crate::fleet::api::send_live(
-            &shared,
-            &home,
-            &docket,
-            "message",
-            json!({ "kind": "message", "to": to, "subject": req.subject, "body": req.body, "by": by, "from": from.addr }),
-        )
-        .await
-        .map_err(|(s, m)| fail(s, m))?;
-        // A reply naming the entry it wrote comes back to who sent this.
-        sent_to_peer(&shared, &home, &v, &from);
-        return Ok(Json(json!({ "sent": true, "node": home, "n": v["n"] })));
-    }
     let mut core = shared.lock();
     let from = resolved_caller(&core, req.block.as_deref(), agent)?;
     let m = crate::messages::send(&mut core, &from, &req.to, req.subject, &req.body, req.options).map_err(bad)?;
@@ -3022,66 +2642,12 @@ struct ReplyMsg {
     block: Option<String>,
 }
 
-/// Keep that `from` sent `node` a message it wrote as `v["entry"]`: a reply
-/// from it naming that entry goes to `from`, and only there.
-fn sent_to_peer(shared: &Shared, node: &str, v: &Value, from: &crate::messages::Caller) {
-    let Some(entry) = v["entry"].as_str().filter(|e| e.len() <= 80 && e.starts_with("sha256:")) else { return };
-    let core = shared.lock();
-    // The docket its pane is on now: a reply reaches the pane only while it still is.
-    let docket = from.block.as_deref().and_then(|b| crate::agents::docket_of(&core, b));
-    if let Err(e) = crate::fleet::store::sent_put(core.store.conn(), node, entry, &from.addr, from.block.as_deref(), docket.as_deref(), crate::time::unix_ms()) {
-        say!("fleet: a reply from {node} to that message won't find its way back: {e:#}");
-    }
-}
-
 async fn messages_reply(State(shared): State<Shared>, Path(n): Path<i64>, agent: Option<axum::Extension<crate::peer::AgentCaller>>, Json(req): Json<ReplyMsg>) -> ApiResult {
     let agent = agent.as_deref();
-    // A reply to a message from another Mac goes back to it now, and is
-    // written here only once it took it: asleep, nothing is written.
-    let fleet = {
-        let core = shared.lock();
-        if agent.is_some() && core.store.message(n).map_err(internal)?.is_some_and(|m| m.to_addr == crate::messages::ME) {
-            return Err(fail(StatusCode::FORBIDDEN, crate::peer::AGENT_OWNER_REPLY.trim_end_matches('.')));
-        }
-        let from = resolved_caller(&core, req.block.as_deref(), agent)?;
-        let by = crate::fleet::api::by_of(&core, from.block.as_deref());
-        crate::messages::fleet_reply_to(&core, &from, n).map_err(bad)?.map(|(node, entry, subject)| (node, entry, subject, from, by))
-    };
-    if let Some((node, entry, subject, from, by)) = fleet {
-        if req.choice.is_some() {
-            return Err(fail(StatusCode::BAD_REQUEST, format!("#{n} came from {node} and offers no options: reply in words")));
-        }
-        if req.body.trim().is_empty() {
-            return Err(fail(StatusCode::BAD_REQUEST, "an empty reply"));
-        }
-        let docket = shared.lock().store.message(n).ok().flatten().and_then(|m| m.docket).unwrap_or_default();
-        let sent = crate::fleet::api::send_live(
-            &shared,
-            &node,
-            &docket,
-            "reply",
-            json!({ "kind": "reply", "in_reply_to": entry, "subject": subject, "body": req.body, "by": by, "from": from.addr }),
-        )
-        .await;
-        // Taken, then no answer: it may be there. Written here as perhaps
-        // delivered, so it never vanishes from both Macs.
-        if let Err((StatusCode::GATEWAY_TIMEOUT, why)) = &sent {
-            let mut core = shared.lock();
-            let m = crate::messages::reply_with(&mut core, &from, n, &req.body, None, json!({ "maybe": true }))
-                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{why}; and it wasn't written here: {e:#}")))?;
-            let _ = core.store.set_message_status(m.id, "maybe", Some(&format!("{node} took it and didn't answer: it may not have gone in")));
-            return Err(fail(StatusCode::GATEWAY_TIMEOUT, format!("{why}. It's written here as #{}, perhaps delivered.", m.id)));
-        }
-        let v = sent.map_err(|(s, m)| fail(s, m))?;
-        sent_to_peer(&shared, &node, &v, &from);
-        let mut core = shared.lock();
-        let m = crate::messages::reply(&mut core, &from, n, &req.body, None)
-            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{node} has your reply, but it wasn't written here: {e:#}")))?;
-        let mut view = crate::messages::view(&core, &m);
-        view["node"] = json!(node);
-        return Ok(Json(view));
-    }
     let mut core = shared.lock();
+    if agent.is_some() && core.store.message(n).map_err(internal)?.is_some_and(|m| m.to_addr == crate::messages::ME) {
+        return Err(fail(StatusCode::FORBIDDEN, crate::peer::AGENT_OWNER_REPLY.trim_end_matches('.')));
+    }
     let from = resolved_caller(&core, req.block.as_deref(), agent)?;
     let m = crate::messages::reply(&mut core, &from, n, &req.body, req.choice.as_deref()).map_err(bad)?;
     Ok(Json(crate::messages::view(&core, &m)))
@@ -3399,78 +2965,27 @@ async fn build_start(State(shared): State<Shared>, Json(req): Json<BuildStart>) 
 struct BuildSettings {
     #[serde(default)]
     paused: Option<bool>,
-    /// Resume with the other Mac asleep or gone: without its word or its
-    /// hand-over (`wh build resume --peer-away`).
-    #[serde(default)]
-    peer_away: bool,
-    /// Resume although the other Mac takes in repos or teams this one doesn't.
-    #[serde(default)]
-    drop_repos: bool,
 }
 
 async fn build_settings(State(shared): State<Shared>, Json(req): Json<BuildSettings>) -> ApiResult {
-    let mut change = crate::settings::MetaChange { build_paused: req.paused, ..Default::default() };
-    let opts = crate::fleet::controllers::Opts { peer_away: req.peer_away, drop_repos: req.drop_repos };
-    let took = apply_turning_on(&shared, &mut change, opts, None).await?;
+    let change = crate::settings::MetaChange { build_paused: req.paused, ..Default::default() };
+    apply_meta_change(&shared, change).await?;
     shared.lock().build.check_now.notify_one();
-    let mut v = crate::build::watch::status(&shared);
-    v["handover"] = took;
-    Ok(Json(v))
+    Ok(Json(crate::build::watch::status(&shared)))
 }
 
-/// Apply a change to Review's or Build's switches. One that turns either on,
-/// in a fleet, asks the other Mac first and takes its working state
-/// (`fleet::controllers`); refused, nothing changes. With `patch`, it's a
-/// Settings change (`POST /api/settings`) rather than a `MetaChange`.
-async fn apply_turning_on(
-    shared: &Shared,
-    change: &mut crate::settings::MetaChange,
-    opts: crate::fleet::controllers::Opts,
-    patch: Option<Value>,
-) -> Result<Value, (StatusCode, Json<Value>)> {
-    use crate::fleet::controllers as ctl;
-    // Build's intake as its config says now: whether resuming turns one on.
-    if change.build_paused == Some(false) {
-        let sh = shared.clone();
-        let _ = tokio::task::spawn_blocking(move || crate::build::config(&sh)).await;
-    }
+async fn apply_meta_change(shared: &Shared, change: crate::settings::MetaChange) -> Result<(), (StatusCode, Json<Value>)> {
     if change.review_enabled == Some(true) || change.build_paused == Some(false) {
-        ctl::refuse_if_linked(&shared.lock()).map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
-    }
-    let turns = {
-        let core = shared.lock();
-        if core.link.in_fleet() { crate::settings::turns_on(&core, change) } else { Vec::new() }
-    };
-    let mut taking = Vec::new();
-    for c in &turns {
-        let t = ctl::prepare_on(shared, *c, opts).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
-        taking.push((*c, t));
-    }
-    // Taken in the same write as the switch: refused, nothing's taken.
-    let handover: Option<crate::settings::Handover> = (!turns.is_empty()).then(|| std::sync::Arc::new(taking));
-    change.handover = handover.clone();
-    let shared_c = shared.clone();
-    let change = change.clone();
-    let h = handover.clone();
-    tokio::task::spawn_blocking(move || match (patch, h) {
-        (Some(p), Some(h)) => crate::settings::apply_change_checked(&shared_c, &p, h).map(|_| ()),
-        (Some(p), None) => crate::settings::apply_change(&shared_c, &p).map(|_| ()),
-        (None, _) => crate::settings::apply_meta(&shared_c, &change).map(|_| ()),
-    })
-    .await
-    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
-    .map_err(settings_err)?;
-    // The Mac it came from says so on its dockets.
-    let mut took = Vec::new();
-    for (c, t) in handover.iter().flat_map(|h| h.iter()) {
-        took.push(json!({ "controller": c.key(), "from": t.from, "rows": t.rows.len(), "keys": t.keys.len(), "dropped": t.dropped }));
-        if let Some(from) = t.from.clone() {
-            let keys: Vec<String> = t.rows.iter().map(|r| format!("{}#{}", r.repo, r.pr)).collect();
-            let (sh, c) = (shared.clone(), *c);
-            tokio::spawn(async move { ctl::tell_taken(&sh, c, &from, keys).await });
+        let refusal = crate::control::role::linked_refusal(&shared.lock());
+        if let Some(msg) = refusal {
+            return Err(fail(StatusCode::CONFLICT, msg));
         }
     }
-    Ok(json!(took))
+    let shared_c = shared.clone();
+    tokio::task::spawn_blocking(move || crate::settings::apply_meta(&shared_c, &change).map(|_| ()))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(settings_err)
 }
 
 #[derive(Deserialize)]
@@ -3525,25 +3040,12 @@ async fn recap(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
         }
     };
     // Off the async workers: it reads a month of entries, taking the hub's
-    // lock for one docket at a time, and the transcripts off it. Each
-    // peer's part is asked for meanwhile, each bounded (`fleet::recap`).
-    let asking = crate::fleet::recap::ask_all(&shared, &since, &until, crate::fleet::recap::TIMEOUT);
-    let mine = {
-        let shared = shared.clone();
-        let (since, until) = (since.clone(), until.clone());
-        tokio::task::spawn_blocking(move || crate::recap::part(&shared, &since, &until, None)).await
-    };
-    // Its own part made, the recap waits a little more for the others'.
-    let peers = asking.parts(&shared, tokio::time::Instant::now() + crate::fleet::recap::GRACE).await;
-    let mine = mine.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?.map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    let (me, in_fleet) = {
-        let core = shared.lock();
-        let node = core.fleet.node().unwrap_or_default().to_string();
-        let name = crate::fleet::link::mac_names(&core).get(&node).and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| "this Mac".into());
-        (crate::fleet::recap::Mac { node, name, me: true }, core.link.in_fleet())
-    };
-    let v = crate::recap::shown(crate::fleet::recap::combine(mine, me, peers, in_fleet), &label);
-    Ok(Json(v))
+    // lock for one docket at a time, and the transcripts off it.
+    let mine = tokio::task::spawn_blocking(move || crate::recap::part(&shared, &since, &until))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(crate::recap::shown(mine, &label)))
 }
 
 // ---- The Review protocol ----
@@ -3577,22 +3079,12 @@ struct ReviewSettings {
     /// Turn on even though rex-reviewer still runs.
     #[serde(default)]
     force: bool,
-    /// Turn on with the other Mac asleep or gone: without its word or its
-    /// hand-over (`wh review on --peer-away`).
-    #[serde(default)]
-    peer_away: bool,
-    /// Turn on although the other Mac reviews repos this one doesn't.
-    #[serde(default)]
-    drop_repos: bool,
 }
 
 async fn review_settings(State(shared): State<Shared>, Json(req): Json<ReviewSettings>) -> ApiResult {
-    let mut change = crate::settings::MetaChange { review_enabled: req.enabled, review_paused: req.paused, review_post: req.post, force: req.force, ..Default::default() };
-    let opts = crate::fleet::controllers::Opts { peer_away: req.peer_away, drop_repos: req.drop_repos };
-    let took = apply_turning_on(&shared, &mut change, opts, None).await?;
-    let mut v = crate::review::watch::status(&shared);
-    v["handover"] = took;
-    Ok(Json(v))
+    let change = crate::settings::MetaChange { review_enabled: req.enabled, review_paused: req.paused, review_post: req.post, force: req.force, ..Default::default() };
+    apply_meta_change(&shared, change).await?;
+    Ok(Json(crate::review::watch::status(&shared)))
 }
 
 // ---- Settings ----
@@ -3638,9 +3130,7 @@ async fn ui_views_get(State(shared): State<Shared>) -> ApiResult {
 /// Change settings: `{ "build": {…}, "review": {…}, "expect": {…} }`, laid over
 /// what's set. `null` removes a value; `expect` enables per-key compare-and-set.
 async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>) -> ApiResult {
-    // Review or Build's intake turned on here: the other Mac is asked first,
-    // as `wh review on` does (no `--peer-away` from Settings).
-    let mut change = crate::settings::patch_switches(&patch);
+    let change = crate::settings::patch_switches(&patch);
     let v22 = crate::control::role::control_change_refusal_for_patch(&shared.lock(), &patch);
     if let Some(msg) = v22 {
         return Err(fail(StatusCode::CONFLICT, msg));
@@ -3649,18 +3139,6 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
         && let Some(msg) = crate::control::role::linked_refusal_for_patch(&shared.lock(), &patch)
     {
         return Err(fail(StatusCode::CONFLICT, msg));
-    }
-    if change.build_paused == Some(false) {
-        let sh = shared.clone();
-        let _ = tokio::task::spawn_blocking(move || crate::build::config(&sh)).await;
-    }
-    let checks = {
-        let core = shared.lock();
-        core.link.in_fleet() && !crate::settings::turns_on(&core, &change).is_empty()
-    };
-    if checks {
-        apply_turning_on(&shared, &mut change, crate::fleet::controllers::Opts::default(), Some(patch)).await?;
-        return Ok(Json(tokio::task::spawn_blocking(move || settings_now(&shared)).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?));
     }
     let v = tokio::task::spawn_blocking(move || {
         let ui_only = patch.as_object().is_some_and(|o| o.contains_key("ui") && o.keys().all(|k| k == "ui" || k == "expect"));
@@ -4693,22 +4171,17 @@ async fn asset(State(shared): State<Shared>, uri: Uri) -> Response {
 
 /// The app's own scripts and nothing else run in it; no other site can
 /// frame it (a click on Approve or Post is always yours); the files agents
-/// keep open only in sandboxed frames of their own. In a fleet it may also
-/// connect to each other Mac's app address, exactly (`fleet::web::csp`);
-/// this is that policy with none.
-#[cfg_attr(not(test), allow(dead_code))]
+/// keep open only in sandboxed frames of their own.
 const APP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; \
      font-src 'self' data:; connect-src 'self'; frame-src 'self'; worker-src 'self'; manifest-src 'self'; \
      object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-fn page(name: &str, cache: &'static str, bytes: Vec<u8>, shared: &Shared) -> Response {
+fn page(name: &str, cache: &'static str, bytes: Vec<u8>, _shared: &Shared) -> Response {
     let ty = mime_of(name);
     let mut r = ([(header::CONTENT_TYPE, ty), (header::CACHE_CONTROL, cache), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response();
     if ty.starts_with("text/html") {
-        let csp = crate::fleet::web::csp(&shared.lock());
-        let Ok(csp) = axum::http::HeaderValue::from_str(&csp) else { return (StatusCode::INTERNAL_SERVER_ERROR, "the app's policy didn't make a header").into_response() };
         let h = r.headers_mut();
-        h.insert(header::CONTENT_SECURITY_POLICY, csp);
+        h.insert(header::CONTENT_SECURITY_POLICY, axum::http::HeaderValue::from_static(APP_CSP));
         h.insert(header::X_FRAME_OPTIONS, axum::http::HeaderValue::from_static("DENY"));
         h.insert(header::REFERRER_POLICY, axum::http::HeaderValue::from_static("same-origin"));
     }
@@ -4996,41 +4469,21 @@ mod tests {
         assert!(!res.headers().contains_key(header::ETAG));
     }
 
-    /// A docket's pen is a person's to pass: an agent's pane is refused
-    /// before anything is asked of the other Mac, and a docket outside a
-    /// fleet has no pen. The view says which Mac writes it only in a fleet.
+    /// Removed paired-hub pen and work routes return 404, and docket JSON carries
+    /// no writer/written_here fields.
     #[tokio::test]
-    async fn an_agent_never_passes_a_pen() {
-        use crate::mirror::Record;
+    async fn pen_and_work_routes_are_gone() {
         let shared = Shared::new(crate::hub::test_core());
         let app = router(shared.clone());
         let d = shared.lock().open(&Who::Owner, "Mine", json!({})).unwrap();
-        {
-            let mut core = shared.lock();
-            let fg = json!({ "foreground": { "name": "claude", "cwd": "/Users/you/git/api" } });
-            core.mirror.apply_pane_status("s1", "b1", vec![Record { state: "working".into(), app: Some("claude-code".into()), ..Default::default() }], Some(&fg), None);
-            crate::agents::reconcile(&mut core, ["b1".to_string()]);
-        }
-        for action in ["give", "ask"] {
-            let (st, v) = post_json(&app, &format!("/api/dockets/{d}/pen"), json!({ "action": action, "block": "b1" })).await;
-            assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
-            assert!(v["error"].as_str().unwrap().contains("a person passes"), "{v}");
-        }
-        let (st, v) = post_json(&app, &format!("/api/dockets/{d}/pen"), json!({ "action": "give" })).await;
-        assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("no pen to pass"), "{st} {v}");
-        let (st, _) = post_json(&app, &format!("/api/dockets/{d}/pen"), json!({ "action": "take" })).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
-        // Nor takes its work in: a person's too. Nothing to come here: said so.
-        let (st, _) = post_json(&app, &format!("/api/dockets/{d}/work"), json!({ "block": "b1" })).await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
-        let (st, v) = post_json(&app, &format!("/api/dockets/{d}/work"), json!({})).await;
-        assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("no work"), "{st} {v}");
-        let (st, v) = get_json(&app, &format!("/api/dockets/{d}/work")).await;
-        assert!(st == StatusCode::OK && v["pending"].is_null() && v["noted"] == json!([]), "{v}");
-        assert_eq!(get_json(&app, "/api/dockets/D-999/work").await.0, StatusCode::NOT_FOUND);
+        let (st, _) = post_json(&app, &format!("/api/dockets/{d}/pen"), json!({ "action": "give" })).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = post_json(&app, &format!("/api/dockets/{d}/work"), json!({})).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = get_json(&app, &format!("/api/dockets/{d}/work")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
         let (_, v) = get_json(&app, &format!("/api/dockets/{d}")).await;
         assert!(v["docket"].get("writer").is_none() && v["docket"].get("written_here").is_none(), "{v}");
-        assert!(shared.lock().store.entries(&d).unwrap().iter().all(|s| s.entry().unwrap().kind != "pen"));
     }
 
     /// Every app that asks by cursor holds, after folding each answer,
@@ -5055,9 +4508,7 @@ mod tests {
         let (st, full) = get_json(&app, "/api/state").await;
         assert_eq!(st, StatusCode::OK);
         // The whole answer: what it always had, and a cursor.
-        for k in [
-            "review", "build", "messages", "owner", "flavor", "hooks", "linear", "rex", "runtimes", "dockets", "asks", "agents", "attention", "team", "fleet", "presence", "cursor",
-        ] {
+        for k in ["review", "build", "messages", "owner", "flavor", "hooks", "linear", "rex", "runtimes", "dockets", "asks", "agents", "attention", "team", "fleet", "cursor"] {
             assert!(full.get(k).is_some(), "{k} is missing");
         }
         assert!(full.get("delta").is_none() && full.get("ids").is_none());
@@ -6172,170 +5623,6 @@ mod tests {
         assert!(!marker.exists(), "validation must never execute API-supplied Lua");
     }
 
-    /// The phone's one app (fleet phase 8): another Mac's app gets this
-    /// hub's answers only from its exact address, as a live member's hello
-    /// names it, on the routes the table lets through; every other origin
-    /// (a third Mac's, `null`, a lookalike, a revoked member's) is refused
-    /// exactly as before, preflight included.
-    #[tokio::test]
-    async fn another_macs_app_is_answered_only_from_its_exact_address() {
-        use crate::fleet::roster::tests::Log;
-        use crate::record::Key;
-        const MBP: &str = "https://mbp.tail1.ts.net:7500";
-        let mut core = crate::hub::test_core();
-        core.tailnet_owner = Some("you@example.com".into());
-        core.tailnet_host = Some("studio.tail1.ts.net".into());
-        let me = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()), ..Default::default() };
-        core.fleet = crate::identity::resolve(&me, &crate::identity::Recorded::default()).unwrap();
-        // This hub pushes through mbp: mbp's app, the phone's one, is answered here.
-        core.link.phone_origin = Some("mbp".into());
-        let (mut log, _) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
-        log.push("node", json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
-        log.push("node", json!({ "node": "old", "prefix": "O", "added_by": "root" })).unwrap();
-        log.push("node", json!({ "node": "mini", "prefix": "M", "added_by": "root" })).unwrap();
-        core.link.roster = Some(log.roster.clone());
-        let peer = |node: &str, web: &str| crate::fleet::store::Peer {
-            node: node.into(),
-            url: format!("https://{node}.tail1.ts.net:7500"),
-            journal_id: None,
-            cursor: 0,
-            hello: Some(json!({ "node": node, "web": web })),
-            skew_ms: None,
-            last_ok: None,
-            last_error: None,
-        };
-        crate::fleet::store::peer_put(core.store.conn(), &peer("mbp", MBP)).unwrap();
-        // A member revoked: what its hello said no longer counts.
-        crate::fleet::store::peer_put(core.store.conn(), &peer("old", "https://old.tail1.ts.net:7500")).unwrap();
-        core.link.roster.as_mut().unwrap().nodes.get_mut("old").unwrap().revoked_at = Some("2026-12-10T12:00:00.000Z".into());
-        let shared = Shared::new(core);
-        let local = router(shared.clone());
-        let tailnet = router(shared.clone()).layer(middleware::from_fn_with_state(shared.clone(), owner_only));
-        let call = |app: &Router, method: &str, uri: &str, origin: &str, extra: &[(&str, &str)]| {
-            // The loopback listener answers only loopback names; the tailnet one, its tailnet name.
-            let host = if std::ptr::eq(app, &local) { "127.0.0.1:7500" } else { "studio.tail1.ts.net:7500" };
-            let mut req = HttpRequest::builder().method(method).uri(uri).header("host", host).header("tailscale-user-login", "you@example.com");
-            if !origin.is_empty() {
-                req = req.header("origin", origin);
-            }
-            for (k, v) in extra {
-                req = req.header(*k, *v);
-            }
-            app.clone().oneshot(req.body(Body::from(if method == "POST" { "{}" } else { "" })).unwrap())
-        };
-        let acao = |r: &Response| r.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_string());
-        let pre = [("access-control-request-method", "POST"), ("access-control-request-headers", "content-type,x-wheelhouse")];
-        let write = [("x-wheelhouse", "web"), ("content-type", "application/json")];
-
-        // The member's app: preflight, read, write, each naming its one origin.
-        let r = call(&tailnet, "OPTIONS", "/api/dockets/D-1/approve", MBP, &pre).await.unwrap();
-        assert_eq!((r.status(), acao(&r).as_deref()), (StatusCode::NO_CONTENT, Some(MBP)));
-        assert_eq!(r.headers()["access-control-allow-methods"], "GET, POST");
-        assert_eq!(r.headers()["access-control-allow-headers"], "content-type, x-wheelhouse");
-        assert!(r.headers().get("access-control-allow-credentials").is_none(), "never credentials");
-        let r = call(&tailnet, "GET", "/api/state", MBP, &[]).await.unwrap();
-        assert_eq!((r.status(), acao(&r).as_deref()), (StatusCode::OK, Some(MBP)));
-        assert!(r.headers().get_all("vary").iter().any(|v| v == "Origin"));
-        assert_eq!(r.headers()["access-control-expose-headers"], "ETag");
-        let r = call(&tailnet, "POST", "/api/dockets/D-1/note", MBP, &write).await.unwrap();
-        assert_ne!(r.status(), StatusCode::FORBIDDEN, "a write from the member's app goes through the guard");
-        assert_eq!(acao(&r).as_deref(), Some(MBP));
-        // Every route on the table is one the hub has, with that method:
-        // not a 405, nor the router's own empty 404.
-        for (m, pat) in crate::fleet::web::CROSS {
-            if *pat == "/api/events" {
-                continue;
-            }
-            let uri = pat.replace("{id}", "D-1").replace("{n}", "1").replace("{digest}", &"a".repeat(64));
-            let r = call(&tailnet, m, &uri, MBP, if *m == "POST" { &write[..] } else { &[] }).await.unwrap();
-            let status = r.status();
-            assert_eq!(acao(&r).as_deref(), Some(MBP), "{m} {uri}");
-            let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
-            assert!(status != StatusCode::METHOD_NOT_ALLOWED && !(status == StatusCode::NOT_FOUND && body.is_empty()), "{m} {pat}: no such route ({status})");
-        }
-        // Still the x-wheelhouse header on a write, from any origin.
-        let r = call(&tailnet, "POST", "/api/dockets/D-1/note", MBP, &[("content-type", "application/json")]).await.unwrap();
-        assert_eq!(r.status(), StatusCode::FORBIDDEN);
-        // The owner check comes first, preflight and all.
-        let mut req = HttpRequest::builder()
-            .method("OPTIONS")
-            .uri("/api/state")
-            .header("host", "studio.tail1.ts.net:7500")
-            .header("origin", MBP)
-            .header("tailscale-user-login", "mallory@example.com");
-        for (k, v) in pre {
-            req = req.header(k, v);
-        }
-        let r = tailnet.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
-        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None));
-        // Off the table, even from the member's app: refused as before.
-        for (m, uri) in [("POST", "/api/settings"), ("POST", "/api/share"), ("POST", "/api/dockets/D-1/pen"), ("POST", "/api/hub/stop")] {
-            let r = call(&tailnet, "OPTIONS", uri, MBP, &pre).await.unwrap();
-            assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "{m} {uri}");
-            let r = call(&tailnet, m, uri, MBP, &write).await.unwrap();
-            assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "{m} {uri}");
-        }
-        let r = call(&tailnet, "GET", "/api/settings", MBP, &[]).await.unwrap();
-        assert_eq!(acao(&r), None, "a read off the table carries no allow");
-
-        // Anyone else: a third Mac, null, a lookalike, a revoked member, the same name on another port or scheme.
-        for other in [
-            "https://other.tail1.ts.net:7500",
-            "null",
-            "https://mbp.tail1.ts.net.evil.example",
-            "https://mbp.tail1.ts.net.evil.example:7500",
-            "https://old.tail1.ts.net:7500",
-            "https://mbp.tail1.ts.net:7501",
-            "https://mbp.tail1.ts.net",
-            "http://mbp.tail1.ts.net:7500",
-            "https://MBP.tail1.ts.net:7500",
-        ] {
-            for app in [&local, &tailnet] {
-                let r = call(app, "OPTIONS", "/api/dockets/D-1/approve", other, &pre).await.unwrap();
-                assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "{other}: preflight");
-                let r = call(app, "POST", "/api/dockets/D-1/approve", other, &write).await.unwrap();
-                assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "{other}: a write");
-                let r = call(app, "GET", "/api/state", other, &[]).await.unwrap();
-                assert_eq!((r.status(), acao(&r)), (StatusCode::OK, None), "{other}: a read runs, and the browser can't read it");
-            }
-        }
-
-        // This hub isn't the phone's origin: its app reads no other Mac.
-        let r = call(&tailnet, "GET", "/", "", &[]).await.unwrap();
-        assert_eq!(r.headers()["content-security-policy"], APP_CSP);
-        // As the origin, with mbp pushing through it: its app connects to mbp's address exactly, and no other.
-        shared.lock().link.phone_origin = Some("studio".into());
-        let mut said = peer("mbp", MBP);
-        said.hello = Some(json!({ "node": "mbp", "web": MBP, "phone_origin": "studio" }));
-        crate::fleet::store::peer_put(shared.lock().store.conn(), &said).unwrap();
-        let r = call(&tailnet, "GET", "/", "", &[]).await.unwrap();
-        let csp = r.headers()["content-security-policy"].to_str().unwrap().to_string();
-        assert!(csp.contains(&format!("connect-src 'self' {MBP};")), "{csp}");
-        assert!(!csp.contains("old.tail1") && csp.contains("script-src 'self' 'wasm-unsafe-eval';") && !csp.contains("'unsafe-eval'") && !csp.contains('*'), "{csp}");
-
-        // A live member that isn't the phone's origin: its app isn't answered.
-        const MINI: &str = "https://mini.tail1.ts.net:7500";
-        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer("mini", MINI)).unwrap();
-        let r = call(&tailnet, "OPTIONS", "/api/dockets/D-1/approve", MINI, &pre).await.unwrap();
-        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "not the origin");
-        // The origin's hello naming a host on another tailnet (a Funnel's): refused.
-        const AWAY: &str = "https://mbp.tail9.ts.net:7500";
-        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer("mbp", AWAY)).unwrap();
-        let r = call(&tailnet, "OPTIONS", "/api/dockets/D-1/approve", AWAY, &pre).await.unwrap();
-        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "another tailnet");
-        crate::fleet::store::peer_put(shared.lock().store.conn(), &peer("mbp", MBP)).unwrap();
-        // On the loopback listener (no owner check there), no member's app at all.
-        let r = call(&local, "OPTIONS", "/api/dockets/D-1/approve", MBP, &pre).await.unwrap();
-        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "loopback");
-
-        // The member leaves: its address is refused at once, its policy gone.
-        crate::fleet::store::peer_remove(shared.lock().store.conn(), "mbp").unwrap();
-        let r = call(&tailnet, "OPTIONS", "/api/dockets/D-1/approve", MBP, &pre).await.unwrap();
-        assert_eq!((r.status(), acao(&r)), (StatusCode::FORBIDDEN, None), "left");
-        let r = call(&tailnet, "GET", "/", "", &[]).await.unwrap();
-        assert_eq!(r.headers()["content-security-policy"], APP_CSP, "no member, the policy as it ever was");
-    }
-
     /// A reported check (`how: "said"`) appears in
     /// `evidence::of`, yet never satisfies the done gate on a docket with
     /// acceptance items; only a witnessed or checkable entry opens done.
@@ -6737,13 +6024,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_worker_and_fleet_pair_endpoints_bypass_compression_even_with_accept_encoding_gzip() {
+    async fn signed_worker_endpoints_bypass_compression_even_with_accept_encoding_gzip() {
         use crate::control::worker_api::tests::{Caller, exchange_body, laptop_key, pinned, register_http};
         use crate::control::{enroll, store as cs};
         use crate::execution::ids::{BootId, CommandId, Digest};
         use crate::execution::wire::{self, Command, Drain, ExchangeResponse, InputRef, Lane, Prepare, Welcome};
-        use crate::fleet::roster::tests::Log;
-        use crate::fleet::{store as fs, words};
         use crate::record::Key;
 
         let shared = tailnet_shared();
@@ -6845,72 +6130,6 @@ mod tests {
         let sig = h.get("x-wh-control-sig").expect("exchange refusal signed").to_str().unwrap();
         assert!(enroll::verify_lines(&control_key_id, &wire::refusal_lines(c2.control, &c2.worker.hex(), 1, st.as_u16(), &bytes, req_sig.as_bytes()), sig));
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["refusal"], "revoked");
-
-        // 5. /fleet/v1/pair/keys and /fleet/v1/pair/log on tailnet_router: uncompressed and valid x-wh-pair MAC.
-        let mut join_core = crate::hub::test_core();
-        join_core.tailnet_owner = Some("you@example.com".into());
-        let me_cfg = crate::identity::Settings { node: Some("studio".into()), prefix: Some("S".into()), ..Default::default() };
-        join_core.fleet = crate::identity::resolve(&me_cfg, &crate::identity::Recorded::default()).unwrap();
-        let joined = crate::fleet::link::join(&mut join_core, "https://studio.tail1.ts.net:7500").unwrap();
-        let (secret, _) = words::parse_code(joined["code"].as_str().unwrap()).unwrap();
-        let (mut log, _root) = Log::fleet(&[("mbp", "owner", &Key::generate("owner")), ("mbp", "hub", &Key::generate("hub"))]);
-        let fleet_id = log.roster.id.clone();
-        let join_tailnet = tailnet_router(Shared::new(join_core));
-
-        let pair_mac = |what: &str, path: &str, body: &[u8]| {
-            let mut msg = format!("wh-fleet-pair/v1\n{what}\n{path}\n").into_bytes();
-            msg.extend_from_slice(body);
-            record::hex::encode(&words::hmac(&secret, &msg))
-        };
-
-        let keys_req_body = json!({ "fleet": fleet_id, "node": "studio", "prefix": "S" }).to_string().into_bytes();
-        let keys_req = HttpRequest::builder()
-            .method("POST")
-            .uri("/fleet/v1/pair/keys")
-            .header("host", "studio.tail1.ts.net:7500")
-            .header("tailscale-user-login", "you@example.com")
-            .header("content-type", "application/json")
-            .header("accept-encoding", "gzip")
-            .header("x-wh-pair", pair_mac("ask", "/fleet/v1/pair/keys", &keys_req_body))
-            .body(Body::from(keys_req_body))
-            .unwrap();
-        let res = join_tailnet.clone().oneshot(keys_req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert!(res.headers().get(header::CONTENT_ENCODING).is_none(), "pair/keys must not compress");
-        let got_mac = res.headers().get("x-wh-pair").expect("pair/keys carries x-wh-pair").to_str().unwrap().to_string();
-        let raw_keys = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
-        assert_eq!(got_mac, pair_mac("answer", "/fleet/v1/pair/keys", &raw_keys), "x-wh-pair must match uncompressed bytes");
-        let keys_val: Value = serde_json::from_slice(&raw_keys).expect("uncompressed pair/keys JSON");
-        assert_eq!(keys_val["node"], "studio");
-
-        log.push("node", json!({ "node": "studio", "prefix": "S", "added_by": "root" })).unwrap();
-        for k in keys_val["keys"].as_array().unwrap() {
-            log.push("key", k.clone()).unwrap();
-        }
-        let wires: Vec<fs::Wire> = log
-            .entries
-            .iter()
-            .map(|s| fs::Wire { journal: 0, docket: s.docket.clone(), node: s.node.clone(), seq: s.seq, chain: s.chain.clone(), envelope: s.envelope.clone() })
-            .collect();
-        let log_req_body = json!({ "log": wires, "from": { "node": "mbp", "url": "https://mbp.tail1.ts.net:7500" } }).to_string().into_bytes();
-        let log_req = HttpRequest::builder()
-            .method("POST")
-            .uri("/fleet/v1/pair/log")
-            .header("host", "studio.tail1.ts.net:7500")
-            .header("tailscale-user-login", "you@example.com")
-            .header("content-type", "application/json")
-            .header("accept-encoding", "gzip")
-            .header("x-wh-pair", pair_mac("ask", "/fleet/v1/pair/log", &log_req_body))
-            .body(Body::from(log_req_body))
-            .unwrap();
-        let res = join_tailnet.oneshot(log_req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert!(res.headers().get(header::CONTENT_ENCODING).is_none(), "pair/log must not compress");
-        let got_mac = res.headers().get("x-wh-pair").expect("pair/log carries x-wh-pair").to_str().unwrap().to_string();
-        let raw_log = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
-        assert_eq!(got_mac, pair_mac("answer", "/fleet/v1/pair/log", &raw_log), "x-wh-pair must match uncompressed bytes");
-        let log_val: Value = serde_json::from_slice(&raw_log).expect("uncompressed pair/log JSON");
-        assert_eq!((log_val["ok"].as_bool(), log_val["node"].as_str()), (Some(true), Some("studio")));
     }
 
     #[tokio::test]
@@ -7176,26 +6395,9 @@ mod tests {
         let resp_ok = app.clone().oneshot(req_ok).await.unwrap();
         assert_eq!(resp_ok.status(), StatusCode::OK, "non-loopback peer with valid whown1_ token must pass");
 
-        // 2. Tailnet owner_only lets /fleet/v1/* fall through to tailscale-user-login + fleet signature
-        //    even when require_owner_token=true, and never treats GET /fleet/v1/* as static UI.
-        let tail = tailnet_router(shared.clone());
-        let fleet_post = Request::builder()
-            .method("POST")
-            .uri("/fleet/v1/hello")
-            .header("host", "studio.ts.net:7500")
-            .header("tailscale-user-login", "owner@example.com")
-            .header("content-type", "application/json")
-            .body(Body::from("{}"))
-            .unwrap();
-        let fp_resp = tail.clone().oneshot(fleet_post).await.unwrap();
-        assert_ne!(fp_resp.status(), StatusCode::UNAUTHORIZED, "POST /fleet/v1/* must not be blocked 401 by require_owner_token");
-
-        let fleet_get_unauth = Request::builder().method("GET").uri("/fleet/v1/status").header("host", "studio.ts.net:7500").body(Body::empty()).unwrap();
-        let fg_resp = tail.clone().oneshot(fleet_get_unauth).await.unwrap();
-        assert_eq!(fg_resp.status(), StatusCode::FORBIDDEN, "GET /fleet/v1/* without tailscale-user-login must return 403, not static UI");
-
-        // 3. Verified whown1_ owner token is accepted (not 403!) on Provider, Effect, and Lineage routes,
+        // 2. Verified whown1_ owner token is accepted (not 403!) on Provider, Effect, and Lineage routes,
         //    while run tokens (whrun1_) are still refused 403.
+        let tail = tailnet_router(shared.clone());
         let fake_id = crate::control::store::new_id().hex();
         let prov_list = Request::builder()
             .method("GET")

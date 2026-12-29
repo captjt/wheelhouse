@@ -3,7 +3,6 @@
 // Pure TypeScript (no React/JSX) so `npm test` runs it directly in Node.
 
 import { liveAgents, type Ask, type Attention, type Docket, type HubState, type Msg, type ReviewPr } from "./api.ts";
-import { fleetMessageKey, fleetReviewKey, type FleetItems } from "./fleet.ts";
 
 /** Launch / default route for empty hash or `/`. */
 export const DEFAULT_ROUTE = "/inbox" as const;
@@ -196,7 +195,6 @@ export function inboxEntries(
   dockets: readonly Docket[],
   messages: readonly Msg[] = [],
   prs: readonly ReviewPr[] = [],
-  fleet?: FleetItems | null,
   attention: readonly Attention[] = [],
   asks: readonly Ask[] = [],
 ): NeedsYouEntry[] {
@@ -206,11 +204,9 @@ export function inboxEntries(
     if (!p.attention) continue;
     items.push({ key: `rv:${p.full_key}`, kind: "review" });
   }
-  for (const r of fleet?.reviews ?? []) items.push({ key: fleetReviewKey(r), kind: "review" });
   for (const m of messages) {
     items.push({ key: `m${m.id}`, kind: "message" });
   }
-  for (const m of fleet?.messages ?? []) items.push({ key: fleetMessageKey(m), kind: "message" });
   for (const a of attention) {
     if (a.kind !== "prompt") continue;
     const key = remotePromptKey(a);
@@ -246,7 +242,7 @@ export function inboxEntries(
   return items;
 }
 
-export type NeedsYouState = (Pick<HubState, "dockets" | "messages" | "review"> & Partial<Pick<HubState, "fleet_items" | "attention" | "asks">>) | null | undefined;
+export type NeedsYouState = (Pick<HubState, "dockets" | "messages" | "review"> & Partial<Pick<HubState, "attention" | "asks">>) | null | undefined;
 
 /** Agents on other Macs waiting on a permission prompt (kind `prompt` attention items): asks, like a local agent's. */
 export const remotePrompts = (state: NeedsYouState): number => {
@@ -264,7 +260,7 @@ export function visibleNeedsYou(
 ): NeedsYouEntry[] {
   if (!state) return [];
   const map = snoozed ?? readSnoozed(now);
-  const all = inboxEntries(state.dockets ?? [], state.messages ?? [], state.review?.prs ?? [], state.fleet_items, state.attention ?? [], state.asks ?? []);
+  const all = inboxEntries(state.dockets ?? [], state.messages ?? [], state.review?.prs ?? [], state.attention ?? [], state.asks ?? []);
   return all.filter((it) => !((map[it.key] ?? 0) > now));
 }
 

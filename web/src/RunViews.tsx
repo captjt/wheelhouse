@@ -3,7 +3,6 @@ import { fetchV1, runBook, since, useDocketRuns, useEffects, useRun } from "./bo
 import { agentsOn, type Docket } from "./api";
 import { EffectChip, EffectDetail } from "./EffectViews";
 import { effectKindLabel } from "./effects";
-import { docketFrom } from "./hubs";
 import { IconEye } from "./icons";
 import { ago, go, useClock, useHub, useRoute } from "./live";
 import { usePane } from "./Pane";
@@ -77,10 +76,8 @@ const ENDED_SHOWN = 5;
 export function RunsPanel({ d }: { d: Docket }) {
   useClock();
   const route = useRoute();
-  // Another Mac's docket (fleet phase 8) has its runs on that Mac's hub, not this one.
-  const isRemote = !!docketFrom(d.id);
-  const { runs, more, resyncing } = useDocketRuns(isRemote ? null : d.id);
-  const { effects } = useEffects(isRemote ? null : d.id);
+  const { runs, more, resyncing } = useDocketRuns(d.id);
+  const { effects } = useEffects(d.id);
   const [open, setOpen] = useState<{ id: string; action?: Action } | null>(null);
   const [openEffect, setOpenEffect] = useState<string | null>(null);
   const [all, setAll] = useState(false);
@@ -608,7 +605,7 @@ function CommandForm({ r, action, onDone }: { r: RunState; action: Action; onDon
     setBusy(false);
     if (out.kind === "done") {
       runBook.put(out.run);
-      // Its attention item may go with it, and with the pen away no docket event says so.
+      // Its attention item may go with it.
       hub.reload();
       toast(`${out.run.alias} ${statusWord(out.run)}`);
       onDone();

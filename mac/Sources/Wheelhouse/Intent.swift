@@ -38,11 +38,11 @@ struct IntentSection: View {
                 if versions.count > 1, !editing {
                     Button("History", systemImage: "clock.arrow.circlepath") { history = true }.buttonStyle(.borderless).controlSize(.small)
                 }
-                if !editing, intent != nil, d.penAway == nil {
+                if !editing, intent != nil {
                     Button("Edit", systemImage: "pencil") { edit() }.buttonStyle(.borderless).controlSize(.small)
                 }
             }
-            if linearAhead, !editing, d.penAway == nil {
+            if linearAhead, !editing {
                 HStack(spacing: 8) {
                     Image(systemName: "circle.hexagongrid")
                     Text("\(d.linear?.key ?? "The issue")'s description in Linear has changed since this was edited here.")
@@ -133,8 +133,6 @@ struct IntentSection: View {
     }
 
     private func edit() {
-        // Written on the other Mac now (its pen is there): read here, changed there.
-        guard d.penAway == nil else { return }
         text = d.intent?.body ?? ""
         preview = false
         editing = true
@@ -151,10 +149,6 @@ struct IntentSection: View {
     }
 
     private func tick(_ line: Int, _ checked: Bool) {
-        if let away = d.penAway {
-            store.toast("On \(macName(away))'s pen: ask for it to change the intent", error: true)
-            return
-        }
         guard let body = d.intent?.body, let next = MD.toggleTask(body, line: line, checked: checked) else {
             store.toast("That box isn't plain in the text: edit the intent to change it", error: true)
             return

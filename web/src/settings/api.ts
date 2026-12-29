@@ -817,8 +817,6 @@ export type SetupInfo = {
     enabled: boolean;
     count: number;
     subscriptions: PushSubInfo[];
-    /** Where this Mac's pushes go (`fleet.phone_origin`): absent when it pushes its own. */
-    route?: string | null;
   };
   team: {
     joined: boolean;

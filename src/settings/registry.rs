@@ -1790,7 +1790,7 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Text { multiline: false },
         default: None,
         label: "Node id",
-        help: "This Mac's name in the fleet, in every entry it signs (hub@studio, claude-code@studio): 2 to 12 lowercase letters and digits, as mbp or studio, never the hostname. On a new Mac, write it with Docket prefix in settings.json before the hub's first start (docs/fleet.md). It's for life: once the hub has run under it, it can't change. Unset, the hub writes @local, as before the fleet (docs/fleet.md).",
+        help: "This Mac's name in the fleet, in every entry it signs (hub@studio, claude-code@studio): 2 to 12 lowercase letters and digits, as mbp or studio, never the hostname. On a new Mac, write it with Docket prefix in settings.json before the hub's first start (docs/fleet.md). It's for life: once the hub has run under it, it can't change. Unset, the hub writes @local.",
         section: "Hub",
         access: Access::Edit,
         restart: true,
@@ -1802,46 +1802,10 @@ pub const REGISTRY: &[Setting] = &[
         kind: Kind::Text { multiline: false },
         default: None,
         label: "Docket prefix",
-        help: "The capital letter this Mac numbers its dockets under: D on the MacBook Pro (D-12), S on the Studio (S-3); never F, the fleet log's. Unset means D; a new Mac's hub names it, with Node id, before its first start. Saved while the hub runs under another, it opens no docket until it starts again. It's for life: a hub won't start under another letter than its first (docs/fleet.md).",
+        help: "The capital letter this Mac numbers its dockets under: D on the MacBook Pro (D-12), S on the Studio (S-3); never F (historically reserved for F-0). Unset means D; a new Mac's hub names it, with Node id, before its first start. Saved while the hub runs under another, it opens no docket until it starts again. It's for life: a hub won't start under another letter than its first (docs/fleet.md).",
         section: "Hub",
         access: Access::Edit,
         restart: true,
-        env: None,
-    },
-    Setting {
-        key: "fleet.serve",
-        store: Store::Settings,
-        kind: Kind::List(&KIND_TEXT_LINE),
-        default: Some("[\"memory:*\"]"),
-        label: "Served to the fleet",
-        help: "Which of this Mac's dockets its other Macs copy (read only): memory:* (the default) for every repo's memory, memory:owner/name for one repo's, owner/name or owner/* for a repo's memory, review dockets and agents' dockets (by the repo of the agent's folder on this Mac), * for every docket. wh fleet repos lists the repos with open dockets. Empty, only the fleet log goes. Everything (*) or a repo's review dockets go only once you name them: an employer may say where its code and review text live (docs/fleet.md).",
-        section: "Hub",
-        access: Access::Edit,
-        restart: false,
-        env: None,
-    },
-    Setting {
-        key: "fleet.answer",
-        store: Store::Settings,
-        kind: Kind::List(&KIND_TEXT_LINE),
-        default: Some("[]"),
-        label: "Answered from",
-        help: "The other Macs (by node id, as mbp) that may answer this Mac's agents' prompts (approve, deny, a question's options), type into their panes and read their screens, on the dockets it serves them (never a memory docket). Empty (the default), its prompts are answered only on this Mac. Each answer is on the docket's record, with the Mac it came from (docs/fleet.md).",
-        section: "Hub",
-        access: Access::Edit,
-        restart: false,
-        env: None,
-    },
-    Setting {
-        key: "fleet.phone_origin",
-        store: Store::Settings,
-        kind: Kind::Text { multiline: false },
-        default: None,
-        label: "Phone through",
-        help: "The Mac (by node id, as studio) whose hub sends your phone the pushes of every Mac in the fleet, so the phone needs only that Mac's app. Set the same on each Mac. Each Mac sends it the pushes about the dockets it serves it; when that Mac is asleep, or for dockets it doesn't serve, a Mac pushes through its own app as before. It also pushes once when another Mac goes quiet with asks waiting. Unset (the default), each Mac pushes its own (docs/fleet.md).",
-        section: "Hub",
-        access: Access::Edit,
-        restart: false,
         env: None,
     },
     // ---- Hub access & owner authentication ----
@@ -2003,18 +1967,6 @@ pub const REGISTRY: &[Setting] = &[
         env: Some("WH_BUILD_DATA"),
     },
     Setting {
-        key: "hub.fleet_clock_ms",
-        store: Store::Env("WH_FLEET_CLOCK_MS"),
-        kind: Kind::Int { min: -86_400_000, max: 86_400_000 },
-        default: Some("0"),
-        label: "Fleet clock offset",
-        help: "Milliseconds added to this hub's clock in its fleet requests, for a test's stand-in hubs to show a skewed clock. Leave unset.",
-        section: "Hub",
-        access: Access::ReadOnly,
-        restart: true,
-        env: Some("WH_FLEET_CLOCK_MS"),
-    },
-    Setting {
         key: "hub.push_sink",
         store: Store::Env("WH_PUSH_SINK"),
         kind: Kind::Text { multiline: false },
@@ -2025,30 +1977,6 @@ pub const REGISTRY: &[Setting] = &[
         access: Access::ReadOnly,
         restart: true,
         env: Some("WH_PUSH_SINK"),
-    },
-    Setting {
-        key: "hub.fleet_web",
-        store: Store::Env("WH_FLEET_WEB"),
-        kind: Kind::Text { multiline: false },
-        default: None,
-        label: "App address (tests)",
-        help: "For tests only: the app address this hub names in its fleet hello (http://127.0.0.1:PORT on a stand-in), and it then also answers a peer's loopback app address. Read from the environment only. Leave unset: a hub names its tailnet address.",
-        section: "Hub",
-        access: Access::ReadOnly,
-        restart: true,
-        env: Some("WH_FLEET_WEB"),
-    },
-    Setting {
-        key: "hub.mac_name",
-        store: Store::Env("WH_MAC_NAME"),
-        kind: Kind::Text { multiline: false },
-        default: None,
-        label: "Mac's name (tests)",
-        help: "For tests only: the Mac's name a stand-in hub gives its peers and apps in place of this Mac's own. Read from the environment only, and only on a hub with WH_FLEET_WEB set. Leave unset: a hub gives this Mac's name.",
-        section: "Hub",
-        access: Access::ReadOnly,
-        restart: true,
-        env: Some("WH_MAC_NAME"),
     },
     Setting {
         key: "hub.fault",
@@ -3380,19 +3308,10 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
         ("fleet.node", Some(n)) if !crate::identity::node_ok(n) => {
             bad(format!("{n:?} isn't a node id: 2 to 12 lowercase letters and digits, starting with a letter, as mbp or studio (not local, hub, me…)"))
         }
-        ("fleet.phone_origin", Some(n)) if !n.is_empty() && !crate::identity::node_ok(n) => bad(format!("{n:?} isn't a node id: 2 to 12 lowercase letters and digits, as studio")),
         ("fleet.prefix", Some(p)) if !crate::identity::prefix_ok(p) => bad(format!("{p:?} isn't a docket prefix: one capital letter, as D or S (not F, the fleet log's)")),
-        ("fleet.serve", _) => match v.as_array().into_iter().flatten().find(|p| !p.as_str().is_some_and(crate::fleet::link::serve_pattern_ok)) {
-            Some(p) => bad(format!("{p} isn't a pattern: *, memory:*, memory:owner/name, owner/name or owner/*")),
-            None => Ok(()),
-        },
         ("execution.control", Some(u)) if !u.is_empty() && control_url(u).is_none() => {
             bad(format!("{u} isn't a control plane's address: an https:// URL with a host and no path, as https://studio.<tailnet>.ts.net:7500 (http:// only for a test hub)"))
         }
-        ("fleet.answer", _) => match v.as_array().into_iter().flatten().find(|n| !n.as_str().is_some_and(crate::identity::node_ok)) {
-            Some(n) => bad(format!("{n} isn't a node id: 2 to 12 lowercase letters and digits, as mbp")),
-            None => Ok(()),
-        },
         (k, Some(p)) if (k.starts_with("build.repos.") || k.starts_with("review.repos.")) && k.ends_with(".placement") && !placement_setting_ok(p) => {
             bad(format!("{p:?} isn't a placement: use auto, pool:<name>, or pin:<label>"))
         }

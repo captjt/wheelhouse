@@ -43,3 +43,34 @@ import Testing
     #expect(Fleet.isPrefix("D") && Fleet.isPrefix("S") && !Fleet.isPrefix("F") && !Fleet.isPrefix("ACME"))
 }
 
+// An agent that left with no reason just left (the hub writes "left").
+@Test func anAgentThatLeftWithNoReasonJustLeft() {
+    #expect(Fleet.leftWords("left") == "left")
+    #expect(Fleet.leftWords(nil) == "left")
+    #expect(Fleet.leftWords(" going on on the Mac Studio ") == "left: going on on the Mac Studio")
+}
+
+@Test func aPermissionPromptWithNoWordsSaysSoPlainly() {
+    let ask = { (extra: [String: Any]) in Live(j: JSON(any: ["block": "b", "state": "blocked", "kind": "permission", "app": "claude-code"].merging(extra) { $1 })) }
+    #expect(ask(["host": "studio"]).wordlessAsk() == "studio's agent asks permission; it didn't say for what")
+    #expect(ask(["msg": "  "]).wordlessAsk() == "Claude Code asks permission; it didn't say for what")
+    #expect(ask(["msg": "Bash: ls"]).wordlessAsk() == nil)
+    #expect(ask(["kind": "question"]).wordlessAsk() == nil)
+}
+
+@Test func aPenEntrySaysWhoMovedThePenWhereAndWhatWentWithIt() {
+    let said = { (o: Any) in penSaid(JSON(any: o)) }
+    let give = said(["to": "studio", "request": ["by": "you", "on": "mbp", "how": "give"], "work": ["branch": "feat/pen", "snapshot": true]])
+    #expect(!give.hub && give.text == "handed the pen to studio, with its work on feat/pen and changes not committed")
+    #expect(said(["to": "studio", "request": ["how": "ask"], "work": ["branch": "wh/D-6", "snapshot": false]]).text == "asked for the pen on studio, with its work on wh/D-6")
+    #expect(said(["to": "mbp", "request": ["how": "give"]]).text == "handed the pen to mbp")
+    let home = said(["to": "mbp", "request": ["by": "fleet log", "how": "reclaim", "revoked": "studio", "log": 4]])
+    #expect(home.hub && home.text == "brought the pen home to mbp: the fleet log revoked studio")
+    // A peer's bytes: anything out of shape reads as missing.
+    for bad: Any in [NSNull(), 7, "pen", [Any](), ["to": 3, "request": "give", "work": ["branch": ["x": 1], "snapshot": "yes"]] as [String: Any], ["to": ""] as [String: Any]] {
+        let s = said(bad)
+        #expect(!s.hub && s.text.hasPrefix("handed the pen to another Mac"))
+    }
+    #expect(said(["to": "s", "work": ["branch": 5, "snapshot": "true"]]).text == "handed the pen to s, with its work on its branch")
+}
+

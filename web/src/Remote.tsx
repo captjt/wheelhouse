@@ -15,7 +15,6 @@ import {
   type RemoteAgent,
 } from "./bindings";
 import type { Change } from "./follow";
-import { docketFrom } from "./hubs";
 import { useChanges, useData, useHub } from "./live";
 import { fetchV1, runBook, since, useDocketRuns } from "./book";
 import { currentAttempt, type RunState, type WorkerView } from "./runs";
@@ -36,8 +35,7 @@ const followRuns = (c: Change) => c.runs.size > 0 || c.changesSeq !== null;
  */
 export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: RemoteAgent[]; reload: () => void } {
   const hub = useHub();
-  const own = !docketFrom(d.id);
-  const { runs } = useDocketRuns(own ? d.id : null);
+  const { runs } = useDocketRuns(d.id);
   const feedActive = runBook.feedActive;
   const feedWorkers = runBook.workers();
   const bound = !!runs?.some((r) => r.status !== "ended" && !!currentAttempt(r)?.binding?.binding);
@@ -95,7 +93,7 @@ export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: Remo
       return { ...r, live: det.live ?? r.live, attempts: det.attempts ?? r.attempts };
     });
   }, [runs, details]);
-  const stateRemotes = own ? hub.byId.get(d.id)?.remote_agents : undefined;
+  const stateRemotes = hub.byId.get(d.id)?.remote_agents;
   const remote = useMemo(() => mergeRemoteState(remoteAgents(mergedRuns, workers), stateRemotes), [mergedRuns, workers, stateRemotes]);
   return { remote, reload };
 }
@@ -103,7 +101,7 @@ export function useRemoteAgentsWithReload(d: Pick<Docket, "id">): { remote: Remo
 /**
  * A docket's agents that another Mac's worker drives: its live runs bound
  * on a worker that isn't this hub's own. The workers are read only when a
- * live run has a binding; another Mac's docket (fleet phase 8) has none here.
+ * live run has a binding.
  */
 export function useRemoteAgents(d: Pick<Docket, "id">): RemoteAgent[] {
   return useRemoteAgentsWithReload(d).remote;

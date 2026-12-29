@@ -36,10 +36,15 @@ Macs awake.
   and note the address, such as `https://studio.<tailnet>.ts.net:7500`.
 - **A letter for the Studio's dockets.** The laptop keeps its own `D-`
   dockets. Your dockets are easier to tell apart when the Studio numbers
-  under its own letter: `S-12` there, `D-12` on the laptop. A hub's letter is
-  set before its first start, as [Give each Mac its
-  name](/fleet/pair/#give-each-mac-its-name) shows. You don't need to pair
-  the hubs. If both Macs already number `D-`, it still works: a run's name on
+  under its own letter: `S-12` there, `D-12` on the laptop. Before the
+  Studio's first start, set `fleet.node` and `fleet.prefix` in
+  `~/.config/wheelhouse/settings.json` (both are for life; `F` is reserved):
+
+  ```json
+  { "fleet": { "node": "studio", "prefix": "S" } }
+  ```
+
+  If both Macs already number `D-`, it still works: a run's name on
   the laptop means the laptop's own first, and a name both Macs have is
   refused, asking for the run's ID.
 

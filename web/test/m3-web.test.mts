@@ -110,9 +110,6 @@ test("follow.ts handles changes hint without triggering all/beyondRuns, while un
   assert.equal(isEmpty(c), false);
   assert.equal(affects("any", c), false, "a changes hint does not refetch /api/state");
   assert.equal(affects({ docket: "D-12" }, c), false, "a changes hint does not refetch docket pages");
-  // Peer changes hint is ignored
-  const peer = addEvent(emptyChange(), JSON.stringify({ type: "changes", seq: 9999 }), 100, true);
-  assert.equal(peer.changesSeq, null);
   // Merge keeps the max changesSeq
   const m = merge(emptyChange(), addEvent(emptyChange(), JSON.stringify({ type: "changes", seq: 10 }), 10));
   merge(m, addEvent(emptyChange(), JSON.stringify({ type: "changes", seq: 25 }), 20));
@@ -419,7 +416,7 @@ test("placement preview, targets, explanation and submit against m3/placement.js
   // RunsPanel queueLine: avoids doubling "Waiting ·", falls back to reasonWord
   assert.equal(queueLine({ status: "queued", queue: { code: "fair_share", text: "Waiting · other runs took the free slots first this pass", since: "t" } }), "Waiting · other runs took the free slots first this pass");
   assert.equal(queueLine({ status: "queued", queue: { code: "no_capacity", text: "", since: "t" } }), "Waiting · no free slot");
-  assert.equal(queueLine({ status: "queued", queue: { code: "pen_away", text: "D-65's pen is on mbp", since: "t" } }), "Waiting · D-65's pen is on mbp");
+  assert.equal(queueLine({ status: "queued", queue: { code: "pinned_worker_offline", text: "mbp isn't reporting", since: "t" } }), "Waiting · mbp isn't reporting");
   assert.equal(queueLine({ status: "running", queue: null }), null);
 
   // Submit sends RunRequest with v: 1 and request_id

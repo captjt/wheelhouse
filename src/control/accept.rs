@@ -278,13 +278,6 @@ fn check_docket(tx: &Tx<'_>, s: &Signer<'_>, docket: &str) -> Result<()> {
     let Some(st) = tx.state(docket)? else { return Err(refuse_on(ErrorCode::NotFound, format!("There's no docket {docket}."), docket)) };
     match s.writable(tx, docket) {
         Ok(()) => {}
-        Err(Unwritable::PenAway { holder, .. }) => {
-            return Err(refuse_on(
-                ErrorCode::DocketNotWritable,
-                format!("{docket} is written on {holder} now, and this Mac holds a copy: start its agent on {holder}, or ask {holder} for the pen first (wh pen ask {docket})."),
-                docket,
-            ));
-        }
         Err(Unwritable::Shared { .. }) => return Err(refuse_on(ErrorCode::InvalidSpec, "Shared dockets can't take runs yet.", docket)),
         Err(Unwritable::FleetLog) => return Err(refuse_on(ErrorCode::InvalidSpec, format!("{docket} is the fleet's log, not a docket to work on."), docket)),
         Err(Unwritable::NotOurs { .. }) => return Err(refuse_on(ErrorCode::DocketNotWritable, format!("{docket} isn't one of this hub's dockets."), docket)),

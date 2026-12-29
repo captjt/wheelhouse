@@ -1,16 +1,10 @@
 // The hub's API, as the app sees it. See src/server.rs.
 
 import {
-  asleepBadge,
-  macName,
   docketNumber,
   isFleetDocket,
-  waitingOn,
   type Fleet,
-  type FleetItems,
-  type PeerPresence,
 } from "./fleet.ts";
-import { routed } from "./hubs.ts";
 import { patientText } from "./patience.ts";
 
 /** A terminal multiplexer Wheelhouse's agents run in. See docs/runtimes.md. */
@@ -112,7 +106,6 @@ export function effectiveLive(d?: Pick<Docket, "live" | "remote_live"> | null): 
     pickable: !unreachable && rl.state === "blocked" && kind === "question",
     steer: !unreachable && supportsSteer(rl.app),
     stale: false,
-    away: unreachable,
     app: rl.app,
     state: rl.state,
     kind,
@@ -132,28 +125,23 @@ export function effectiveLive(d?: Pick<Docket, "live" | "remote_live"> | null): 
 
 /** The quiet badge on a stale pane ("Rex lost" or "<worker> unreachable"), or null when live. */
 export const staleBadge = (
-  live?: Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> & { unreachable?: boolean; worker?: string | null } | null,
+  live?: Pick<Live, "block" | "runtime" | "stale" | "host"> & { unreachable?: boolean; worker?: string | null } | null,
 ): string | null =>
   live?.unreachable
     ? `${live.worker || workerFromHost(live.host) || "worker"} unreachable`
-    : live?.away
-      ? workerFromHost(live.host)
-        ? `${workerFromHost(live.host)} unreachable`
-        : asleepBadge(live.host)
-      : live?.stale
-        ? `${runtimeTitle(live.runtime ?? runtimeOf(live.block))} lost`
-        : null;
+    : live?.stale
+      ? `${runtimeTitle(live.runtime ?? runtimeOf(live.block))} lost`
+      : null;
 
 /** Plain-text reason actions are disabled on a stale pane, from `runtimes[].error`. */
 export function staleReason(
   s: Pick<HubState, "runtimes"> | null | undefined,
-  live?: (Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> & { unreachable?: boolean; worker?: string | null }) | null,
+  live?: (Pick<Live, "block" | "runtime" | "stale" | "host"> & { unreachable?: boolean; worker?: string | null }) | null,
 ): string | null {
-  if (live?.unreachable || (live?.away && workerFromHost(live.host))) {
+  if (live?.unreachable) {
     const w = live.worker || workerFromHost(live.host) || "the worker";
     return `Not heard from ${w}: actions come back once it reconnects`;
   }
-  if (live?.away) return `${waitingOn(live.host)}: answer it once it's back`;
   if (!live?.stale) return null;
   const name = live.runtime ?? runtimeOf(live.block);
   const title = runtimeTitle(name);
@@ -169,14 +157,12 @@ export function staleReason(
 /** One-line muted reason inside a stale ask callout or phone ask row. */
 export function staleAnswerReason(
   s: Pick<HubState, "runtimes"> | null | undefined,
-  live?: (Pick<Live, "block" | "runtime" | "stale" | "away" | "host"> & { unreachable?: boolean; worker?: string | null }) | null,
+  live?: (Pick<Live, "block" | "runtime" | "stale" | "host"> & { unreachable?: boolean; worker?: string | null }) | null,
 ): string | null {
-  if (live?.unreachable || (live?.away && workerFromHost(live.host))) {
+  if (live?.unreachable) {
     const w = live.worker || workerFromHost(live.host) || "the worker";
     return `Not heard from ${w}: you can answer once it reconnects.`;
   }
-  if (live?.away)
-    return `${waitingOn(live.host)}: you can answer once it's back.`;
   if (!live?.stale) return null;
   const name = live.runtime ?? runtimeOf(live.block);
   const title = runtimeTitle(name);
@@ -192,8 +178,7 @@ export function paneActions(
   s: Pick<HubState, "runtimes"> | null | undefined,
   live?: Live | null,
 ) {
-  // Another Mac's pane that isn't heard from is held as last known: nothing to press.
-  const stale = !!live?.stale || !!live?.away;
+  const stale = !!live?.stale || !!live?.unreachable;
   const badge = staleBadge(live);
   const reason = staleReason(s, live);
   const state = live?.state;
@@ -352,7 +337,8 @@ export function wordlessAsk(
     (l.msg ?? "").trim()
   )
     return null;
-  return `${l.host ? `${macName(l.host)}'s agent` : appName(app ?? l.app)} asks permission; it didn't say for what`;
+  const host = workerFromHost(l.host) ?? l.host;
+  return `${host ? `${host}'s agent` : appName(app ?? l.app)} asks permission; it didn't say for what`;
 }
 
 /** The runtime the hub follows now, for people: "Rex". */
@@ -388,10 +374,6 @@ export type Live = {
   steer?: boolean;
   /** The runtime that owns this pane is disconnected: its state is kept, actions wait for it to come back. */
   stale?: boolean;
-  /** Another Mac's pane (`host` names it) that isn't heard from: kept as last known, greyed, nothing to press. */
-  away?: boolean;
-  /** Another Mac's prompt answered only there (no words to check from here): that Mac. */
-  answer_on?: string | null;
   app: string;
   state: string;
   kind?: string | null;
@@ -462,14 +444,6 @@ export type Docket = {
   entries: number;
   head: string;
   short_head: string;
-  /** In a fleet: the Mac that writes it now, its pen's (fleet phase 6). Older hubs leave it out. */
-  writer?: string | null;
-  /** Whether this Mac writes it now: false when its pen is on the other Mac. */
-  written_here?: boolean;
-  /** On the docket's page: the Mac its pen can be handed to from here now. */
-  hand_to?: string;
-  /** Where its pen last went, once it has moved. */
-  pen?: { to: string; from: string; seq: number; at: string; by?: string } | null;
   live: Live | null;
   /** Lead active Fleet v2 remote binding on this docket, when any. */
   remote_live?: RemoteLive | null;
@@ -585,10 +559,6 @@ export type Attention = {
   at?: string | null;
   /** Where it's settled, when that isn't a docket (a memory conflict: its memory). */
   href?: string | null;
-  /** Another Mac's, said by it (a build that stopped there): read only here. */
-  node?: string | null;
-  /** That Mac isn't heard from. */
-  away?: boolean;
   /** A quarantined run's (kind `quarantined`): its ID. One item per attempt. */
   run?: string | null;
   /**
@@ -910,10 +880,6 @@ export type HubState = {
   team?: TeamStatus;
   /** Who this hub is in the fleet: its node id and docket prefix (docs/fleet.md). Older hubs leave it out. */
   fleet?: Fleet;
-  /** Each other Mac: awake, or when it was last heard. Display only (docs/fleet.md, Presence). */
-  presence?: PeerPresence[];
-  /** What waits on you on the other Macs, on the dockets they serve this one. */
-  fleet_items?: FleetItems;
   dockets: Docket[];
   asks: Ask[];
   agents: HubAgent[];
@@ -1113,30 +1079,18 @@ async function handle<T>(res: Response): Promise<T> {
 }
 
 /**
- * The options of a fetch to `url`: another Mac's hub (fleet phase 8) is
- * asked with no credentials, and given up on after 10 s, so a Mac that's
- * asleep shows as away instead of a read that never ends.
- */
-function opts(url: string, init: RequestInit): RequestInit {
-  if (!/^https?:\/\//.test(url)) return init;
-  return { ...init, credentials: "omit", mode: "cors", signal: AbortSignal.timeout(10_000) };
-}
-
-/**
  * A GET's body as text, so a caller can tell an unchanged answer cheaply.
  * With `quiet`, a hub that says nothing for that long is given up on
  * (patience.ts), and `signal` drops the read at once.
  */
 export async function getText(path: string, patience: { quiet?: number; signal?: AbortSignal; onHeard?: () => void } = {}): Promise<string> {
-  const url = routed(path);
   const headers = { Accept: "application/json" };
   let res: Response;
   let text: string;
   if (patience.quiet !== undefined) {
-    const init: RequestInit = /^https?:\/\//.test(url) ? { headers, credentials: "omit", mode: "cors" } : { headers };
-    ({ res, text } = await patientText(url, init, patience.quiet, patience.signal, patience.onHeard));
+    ({ res, text } = await patientText(path, { headers }, patience.quiet, patience.signal, patience.onHeard));
   } else {
-    res = await fetch(url, opts(url, { headers }));
+    res = await fetch(path, { headers });
     text = await res.text();
   }
   if (!res.ok) {
@@ -1153,23 +1107,18 @@ export async function getText(path: string, patience: { quiet?: number; signal?:
 }
 
 export async function get<T>(path: string): Promise<T> {
-  const url = routed(path);
   return handle<T>(
-    await fetch(url, opts(url, { headers: { Accept: "application/json" } })),
+    await fetch(path, { headers: { Accept: "application/json" } }),
   );
 }
 
 export async function post<T>(path: string, body: unknown = {}): Promise<T> {
-  const url = routed(path, "POST");
   return handle<T>(
-    await fetch(
-      url,
-      opts(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Wheelhouse": "web" },
-        body: JSON.stringify(body),
-      }),
-    ),
+    await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Wheelhouse": "web" },
+      body: JSON.stringify(body),
+    }),
   );
 }
 

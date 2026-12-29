@@ -25,7 +25,6 @@ import {
   type EffectFilter,
   type EffectPayload,
 } from "./effects";
-import { docketFrom } from "./hubs";
 import { ago, go, useClock, useHub } from "./live";
 import { LargeTitle } from "./mobile";
 import { newCommandId, runHref, type EffectAction, type EffectView } from "./runs";
@@ -134,11 +133,10 @@ export function EffectsView({ initialId }: { initialId?: string }) {
 /** By-docket Effects panel on the Docket page (quiet when empty). */
 export function DocketEffectsPanel({ d }: { d: Docket }) {
   useClock();
-  const isRemoteDocket = !!docketFrom(d.id);
-  const { effects, resyncing } = useEffects(isRemoteDocket ? null : d.id);
+  const { effects, resyncing } = useEffects(d.id);
   const [open, setOpen] = useState<{ id: string; action?: EffectAction } | null>(null);
 
-  if (isRemoteDocket || resyncing || !effects || effects.length === 0) return null;
+  if (resyncing || !effects || effects.length === 0) return null;
   const ordered = orderEffects(effects);
   const needCount = ordered.filter((e) => effectNeedsAttention(e, ordered)).length;
 

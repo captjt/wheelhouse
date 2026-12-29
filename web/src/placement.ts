@@ -593,7 +593,6 @@ const REASON_WORDS: Record<string, string> = {
   no_eligible_worker: "no worker can take it now",
   declined_here: "declined recently",
   workspace_locked: "workspace held by earlier attempt",
-  pen_away: "pen is on another Mac",
   docket_not_writable: "docket isn't writable here",
 };
 

@@ -287,10 +287,6 @@
   color: var(--error);
   background: var(--danger-tint);
 }
-.att-run-there {
-  display: block;
-  margin-top: 6px;
-}
 .att-run-actions {
   display: flex;
   flex-wrap: wrap;

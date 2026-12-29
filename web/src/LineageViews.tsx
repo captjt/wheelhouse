@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchV1, runBook, since, useDocketLineages, useDocketRuns } from "./book";
 import type { Docket } from "./api";
-import { docketFrom } from "./hubs";
 import {
   describeLostAttempt,
   excludeWhyLabel,
@@ -27,13 +26,12 @@ export function LineageChip({ state }: { state: LineageView["state"] }) {
 /** Docket-level writable lineage cards (quiet when empty). */
 export function DocketLineagesPanel({ d }: { d: Docket }) {
   useClock();
-  const isRemote = !!docketFrom(d.id);
-  const { runs } = useDocketRuns(isRemote ? null : d.id);
-  const probeBuild = !isRemote && d.protocol === "build";
-  const { lineages, resyncing } = useDocketLineages(isRemote ? null : d.id, probeBuild);
+  const { runs } = useDocketRuns(d.id);
+  const probeBuild = d.protocol === "build";
+  const { lineages, resyncing } = useDocketLineages(d.id, probeBuild);
   const [modal, setModal] = useState<{ lineage: LineageView; mode: "move" | "restore" } | null>(null);
 
-  if (isRemote || resyncing || !lineages || lineages.length === 0) return null;
+  if (resyncing || !lineages || lineages.length === 0) return null;
 
   return (
     <section className="runs lineage-section" aria-label="Workspace lineage">

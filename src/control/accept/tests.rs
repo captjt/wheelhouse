@@ -128,26 +128,6 @@ fn a_refused_submission_leaves_nothing() {
     check(&mut core, on(&d), ErrorCode::DocketClosed, &format!("{d} is done: reopen it first."));
 }
 
-/// A docket whose pen is another Mac's is refused (`docket_not_writable`),
-/// as `start::admits` words it, and leaves nothing.
-#[test]
-fn a_docket_whose_pen_is_away_is_refused() {
-    let dir = std::env::temp_dir().join(format!("wh-test-accept-pen-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _gone = crate::hub::TestDir(dir.clone());
-    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
-    crate::control::admit::tests::enroll(&mut core);
-    let d = core.open(&Who::Owner, "Lent", json!({ "protocol": "agent" })).unwrap();
-    crate::hub::fleet_tests::pen_to_studio(&mut core, &d);
-    let mut s = spec_a();
-    s.target = Target::Docket { docket: d.clone() };
-    let n = core.store.entries(&d).unwrap().len();
-    let e = submit_in(&mut core, &submission(s, REQ)).unwrap_err();
-    assert_eq!((e.code, e.docket.as_deref()), (ErrorCode::DocketNotWritable, Some(d.as_str())));
-    assert!(e.message.starts_with(&format!("{d} is written on studio now")), "{}", e.message);
-    assert_eq!((rows(&core, "exec_runs"), core.store.entries(&d).unwrap().len()), (0, n));
-}
-
 /// A submission that supersedes the live run of its role instance: that
 /// run gives up the role and stops in the same commit; queued, with no
 /// attempt, it ends canceled (R2), with both entries.

@@ -82,40 +82,6 @@ enum K {
     }
 }
 
-/// Which Mac an item is on, when it's another Mac's: neutral, never orange.
-struct NodeChip: View {
-    let node: String?
-
-    var body: some View {
-        if let node {
-            Text(macName(node))
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(K.muted)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1.5)
-                .overlay(Capsule().strokeBorder(K.line2))
-                .fixedSize()
-                .help("On \(macName(node))")
-        }
-    }
-}
-
-/// "Mac Studio asleep": another Mac's item while that Mac isn't heard from.
-struct AsleepChip: View {
-    let node: String?
-
-    var body: some View {
-        Text(Fleet.asleepBadge(node))
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(K.blocked)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(K.warningTint, in: Capsule())
-            .fixedSize()
-            .help("\(Fleet.waitingOn(node)): you can answer once it's back")
-    }
-}
-
 /// Quiet amber stale badge ("Rex lost" or "<worker> unreachable") for a pane whose runtime is disconnected.
 struct StaleChip: View {
     let live: Live?

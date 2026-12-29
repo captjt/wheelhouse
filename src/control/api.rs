@@ -226,16 +226,6 @@ async fn runs_submit(State(shared): State<Shared>, Extension(d): Extension<Arc<d
         Ok(r) => r,
         Err(e) => return error(e),
     };
-    // A run for a docket this hub doesn't write is the Studio's,
-    // when this Mac's worker serves one: sent there with its request ID. A
-    // request this hub took already is its own, and replays here; one sent
-    // there before goes there again, or, the Studio not reached, is never
-    // started here.
-    match super::forward::route(&shared, Some(req.request_id), true, &req.spec.target, req.spec.placement.as_ref()) {
-        super::forward::Route::Here => {}
-        super::forward::Route::There(s) => return super::forward::submit(&shared, &s, req).await,
-        super::forward::Route::Refuse(e) => return error(e),
-    }
     let sh = shared.clone();
     let res = tokio::task::spawn_blocking(move || d.submit(&sh, req).map_err(Box::new)).await;
     match res {
@@ -354,22 +344,11 @@ async fn runs_result_file(State(shared): State<Shared>, Path((run, raw_digest)):
         };
         Ok(Lookup::Found { id, filename, bytes, is_bundle })
     });
-    let (id, filename, content, is_bundle) = match res {
+    let (_id, filename, content, is_bundle) = match res {
         Ok(Lookup::Found { id, filename, bytes, is_bundle }) => (id, filename, bytes, is_bundle),
-        Ok(Lookup::FileMissing(api)) => return error(api),
-        Ok(Lookup::RunMissing(api)) => {
-            if let Some(s) = super::forward::studio(&shared) {
-                let suffix = if q.download.is_some() { "?download=1" } else { "" };
-                let path = format!("/api/v1/runs/{}/results/{}{suffix}", crate::enc(&run), crate::enc(&raw_digest));
-                return super::forward::run_call(&s, reqwest::Method::GET, &path, None).await;
-            }
-            return error(api);
-        }
+        Ok(Lookup::FileMissing(api)) | Ok(Lookup::RunMissing(api)) => return error(api),
         Err(e) => return error(as_api(e)),
     };
-    if let Some(refused) = two_runs(&shared, &run, id).await {
-        return error(refused);
-    }
     let mut ty = if is_bundle { "application/octet-stream".to_string() } else { crate::artifacts::media_type(&filename).to_string() };
     if ty.starts_with("text/") || ty == "application/json" || ty == "image/svg+xml" {
         ty.push_str("; charset=utf-8");
@@ -409,35 +388,9 @@ async fn runs_one(State(shared): State<Shared>, Path(run): Path<String>) -> Resp
         Err(e) => Err(e),
     };
     match res {
-        Ok((id, v)) => {
-            // An alias both hubs gave (a docket whose pen moved between them)
-            // is asked about, never guessed.
-            if let Some(refused) = two_runs(&shared, &run, id).await {
-                return error(refused);
-            }
-            Json(v).into_response()
-        }
-        Err(e) => {
-            let e = as_api(e);
-            match (e.code, super::forward::studio(&shared)) {
-                // Any run this hub doesn't have is the Studio's to show.
-                (ErrorCode::NotFound, Some(s)) => super::forward::run_call(&s, reqwest::Method::GET, &format!("/api/v1/runs/{}", crate::enc(&run)), None).await,
-                _ => error(e),
-            }
-        }
+        Ok((_id, v)) => Json(v).into_response(),
+        Err(e) => error(as_api(e)),
     }
-}
-
-/// When `name` is an alias and the Studio has a run by it too: the refusal
-/// that asks which one is meant. Asked only for an alias, and
-/// only while this Mac's worker serves a Studio.
-async fn two_runs(shared: &Shared, name: &str, here: RunId) -> Option<ApiError> {
-    if !name.contains('/') {
-        return None;
-    }
-    let s = super::forward::studio(shared)?;
-    let there = super::forward::also_there(&s, name).await?;
-    (there != here.hex()).then(|| super::forward::two_runs(&s, name.trim(), &here.hex(), &there))
 }
 
 /// A run with its attempts and what's allowed now: the feed's run object
@@ -676,26 +629,6 @@ impl CommandBody {
 /// command ID with the same body answers its first bytes again, with
 /// `x-wh-replayed`.
 async fn runs_command(State(shared): State<Shared>, Extension(d): Extension<Arc<dyn Dispatch>>, Path(run): Path<String>, body: Bytes) -> Response {
-    // A command for a run this hub doesn't have goes to the Studio, as
-    // it was sent (`wh run cancel` and the rest).
-    if let Some(s) = super::forward::studio(&shared) {
-        let here = read(&shared, |c| {
-            let id = find_run(c, &run)?;
-            cs::run(c, id)?.ok_or_else(|| refused(ErrorCode::NotFound, format!("There's no run {run}.")))
-        })
-        .map_err(as_api);
-        match here {
-            Err(e) if e.code == ErrorCode::NotFound => {
-                return super::forward::run_call(&s, reqwest::Method::POST, &format!("/api/v1/runs/{}/commands", crate::enc(&run)), Some(body.to_vec())).await;
-            }
-            Ok(r) => {
-                if let Some(refused) = two_runs(&shared, &run, r.run_id).await {
-                    return error(refused);
-                }
-            }
-            Err(_) => {}
-        }
-    }
     let cmd: CommandBody = match serde_json::from_slice(&body) {
         Ok(c) => c,
         Err(e) => return error(api_error(ErrorCode::Malformed, format!("That isn't a run command: {e}."))),
@@ -1127,15 +1060,7 @@ async fn workers_one(State(shared): State<Shared>, Path(worker): Path<String>) -
     });
     match res {
         Ok(v) => Json(v).into_response(),
-        Err(e) => {
-            let e = as_api(e);
-            match (e.code, super::forward::studio(&shared)) {
-                // A worker this hub doesn't have is the Studio's to show,
-                // as a run is, so `wh run start --on studio` on the laptop pins.
-                (ErrorCode::NotFound, Some(s)) => super::forward::run_call(&s, reqwest::Method::GET, &format!("/api/v1/workers/{}", crate::enc(&worker)), None).await,
-                _ => error(e),
-            }
-        }
+        Err(e) => error(as_api(e)),
     }
 }
 
@@ -1164,18 +1089,7 @@ async fn workers_browse(State(shared): State<Shared>, Path(worker): Path<String>
     .map_err(as_api);
     let (wid, kind, label, state, grant_json) = match found {
         Ok(x) => x,
-        Err(e) => {
-            if e.code == ErrorCode::NotFound
-                && let Some(s) = super::forward::studio(&shared)
-            {
-                let mut url = format!("/api/v1/workers/{}/browse", crate::enc(&worker));
-                if !checked.is_empty() {
-                    url.push_str(&format!("?path={}", crate::enc(&checked)));
-                }
-                return super::forward::run_call(&s, reqwest::Method::GET, &url, None).await;
-            }
-            return error(e);
-        }
+        Err(e) => return error(e),
     };
     if kind == "embedded" {
         let p = checked.clone();

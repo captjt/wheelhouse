@@ -257,52 +257,6 @@ fn a_wait_whose_run_moved_is_skipped() {
 
 /// The pen hold is the one failed recheck that writes,
 /// as a wait in its own savepoint, and its docket is held: its runs leave
-/// the demand until a `docket` event for it, or 60 s. Another offer whose
-/// recheck fails in the same commit writes nothing.
-#[test]
-fn the_pen_hold_is_written_as_a_wait_and_holds_its_docket() {
-    let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-m3b-pen-{}", cs::new_id().short())));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let (mut core, _) = crate::hub::fleet_tests::mbp_with_studio(&dir);
-    at::enroll(&mut core);
-    let clock = Arc::new(crate::clock::FakeClock::at("2026-12-13T10:00:00.000Z"));
-    core.clock = clock.clone();
-    let mbp = host(&mut core, 0xa3, "mini", 4, &["acme/api"]);
-    let d = core.open(&Who::Owner, "Moving", json!({ "protocol": "agent" })).unwrap();
-    let mut on_d = at::spec_a();
-    on_d.target = Target::Docket { docket: d.clone() };
-    let held_run = queued(&mut core, on_d, "d0000000000000000000000000000001");
-    let other = queued(&mut core, git("acme/api", auto()), "d0000000000000000000000000000002");
-    let (snap, plan, f) = planned(&core, &[held_run, other]);
-    assert_eq!(plan.offers.len(), 2);
-    crate::hub::fleet_tests::pen_to_studio(&mut core, &d);
-    core.store.conn().execute("UPDATE exec_workers SET label = 'mini2' WHERE worker_id = ?1", [mbp.hex()]).unwrap();
-    let before = written(&core);
-    let done = commit_plan(&mut core, &plan, &snap, &f).unwrap();
-    assert_eq!((done.skipped, done.waited.clone()), (1, vec![held_run]));
-    after_commit(&mut core, done, &f);
-    assert_eq!(written(&core), before, "no attempt, allocation or command for either");
-    let q = run_of(&core, held_run).queue.unwrap();
-    assert_eq!((q.code, q.stage), (ReasonCode::PenAway, Some(crate::execution::placement::Stage::Held)));
-    assert!(q.text.contains("pen is on studio"), "{}", q.text);
-    assert_eq!(run_of(&core, other).queue, None, "the other failed recheck wrote nothing");
-    // Held: its runs aren't in the demand, and its explanation is the stored reason.
-    let f = facts(&core);
-    assert_eq!(f.held.get(&d), Some(&ReasonCode::PenAway));
-    let (_, demand) = snapshot_on(core.store.conn(), &f, &Settings::now()).unwrap();
-    assert!(demand.iter().all(|x| x.run != held_run) && demand.iter().any(|x| x.run == other));
-    let x = crate::control::placement::explain_on(core.store.conn(), &f, &Settings::now(), &held_run.hex()).unwrap();
-    assert_eq!((x.stage, x.code, x.text.as_str()), (crate::execution::placement::Stage::Held, Some(ReasonCode::PenAway), q.text.as_str()));
-    // A `docket` event lifts it; so does 60 s with none.
-    assert!(core.runs.unhold(&d));
-    assert!(!core.runs.unhold(&d));
-    core.runs.held.insert(d.clone(), (ReasonCode::PenAway, clock.mono_ms()));
-    clock.advance(HELD_FOR_MS);
-    let shared = Shared::new(core);
-    let _ = pass(&shared);
-    assert!(!shared.lock().runs.held().contains_key(&d) || shared.lock().runs.held()[&d] == ReasonCode::PenAway, "expired, then held again by this pass's own recheck");
-}
-
 /// The fast path: a lone submit is placed in the submit's own
 /// call; with another run queued it isn't, and the next pass places it in
 /// its turn. No start skips the queue.

@@ -271,13 +271,9 @@ to GitHub.
   </tr>
 </table>
 
-Paired hubs and the pen, the old way to make a fleet, still work for Macs
-paired today, until they're removed.
-
 [getwheelhouse.dev/fleet/overview](https://getwheelhouse.dev/fleet/overview/)
 is the guide, and [docs/fleet.md](docs/fleet.md) is how fleets work, for
-whoever runs one or works on the code: the control plane and its workers,
-and the legacy paired hubs.
+whoever runs one or works on the code.
 
 ## Teams
 
@@ -435,8 +431,6 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh auth token create [--label NAME] [--save]`, `ls`, `revoke ID` | Mint, list, or revoke `whown1_` owner bearer tokens for remote CLI and reverse-proxy API access |
 | `wh --local …` | Force this CLI invocation to talk to the local Unix socket instead of routing remotely to a control plane |
 | `wh effect ls\|show\|authorize\|deny\|lookup\|resolve\|retry`, `wh lineage show\|preview\|move\|restore` | (Experimental) The GitHub writes Review and Build make, each sent once; a Build's working copy, moved between Macs |
-| `wh fleet`, `wh fleet init\|backup-root\|restore-root\|join\|add\|repos\|controllers\|revoke\|leave` | (Experimental) Two paired hubs: pair them, choose what each serves, and remove a Mac gone for good ([docs/fleet.md](docs/fleet.md)) |
-| `wh pen D-4`, `wh pen give\|ask\|work D-4` | (Experimental) Which Mac writes a docket; hand it, and its work, to the other Mac, or ask for it back |
 | `wh team`, `wh team create\|invite\|join\|members\|share\|people\|trust\|role\|remove\|leave\|send\|drop\|sync\|follow` | Your workspace, and everything a team does with it ([docs/teams-guide.md](docs/teams-guide.md#commands)) |
 | `wh new --team "title"`, `wh serve --workspace`, `wh up --workspace` | Open a docket shared from the start; run a workspace hub |
 | `wh open [D-4]` | Open a docket (or the Inbox) in Wheelhouse.app, or the web app without it |

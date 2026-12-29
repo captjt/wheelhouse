@@ -559,23 +559,6 @@ async fn r2_remote_agents_are_named_by_binding_and_local_panes_as_before() {
     assert_eq!(remote_on(&core, &d, None).unwrap(), None, "a docket with a local agent: its own lead, as before");
 }
 
-/// A peer Mac's forwarded request (`via`) never takes the remote
-/// path, so its asker is never lost.
-#[tokio::test]
-async fn r2_a_peers_request_never_takes_the_remote_path() {
-    let shared = hub();
-    let b = Stand::new(&shared, "mbp", 1, "host-mbp").await;
-    let (_, _, d) = running(&shared, b.c.worker, AgentApp::ClaudeCode, "D-7", "block:1", "host-mbp", None);
-    let via = crate::fleet::answer::Via { node: "mini".into(), by: json!({ "type": "person" }), expires: None };
-    let seen = crate::approve::Seen { record: "perm-1".into(), updated_at: Some("t1".into()), msg: Some("Bash: ls".into()), block: None, prompt_sha256: None, nonce: None };
-    let e = crate::approve::answer(&shared, &d, true, &seen, Some(&via)).await.unwrap_err();
-    assert!(format!("{e:#}").contains("another Mac"), "{e:#}");
-    let req = crate::server::SendReq { text: "hi".into(), queue: false, block: None, steer: false, nonce: None };
-    let (s, _) = crate::server::send_to(&shared, d.clone(), req, Some(&via)).await.unwrap_err();
-    assert_eq!(s, StatusCode::CONFLICT);
-    assert!(input_commands(&shared, b.c.worker).is_empty(), "nothing sent for a peer");
-}
-
 /// An approval whose asker was lost (a restart between the tap and
 /// the worker's word) says `unknown`, never "you".
 #[tokio::test]
