@@ -262,20 +262,84 @@ export type MobileTermKey = {
   hint: string;
   seq: string;
   tone?: "danger" | "accent";
+  repeatable?: boolean;
 };
 
-/** Thin Rex-iOS style accessory bar shown only on phone screens, ordered for agent workflows. */
+/** Thin Rex-iOS style primary key strip shown on phone screens, ordered for agent workflows. */
 export const MOBILE_KEYS: readonly MobileTermKey[] = [
   { id: "escape", label: "Esc", hint: "Escape / interrupt", seq: "\x1b", tone: "danger" },
   { id: "tab", label: "Tab", hint: "Tab", seq: "\t" },
+  { id: "up", label: "↑", hint: "Up arrow (hold to repeat, drag to scrub)", seq: "\x1b[A", repeatable: true },
+  { id: "down", label: "↓", hint: "Down arrow (hold to repeat, drag to scrub)", seq: "\x1b[B", repeatable: true },
+  { id: "enter", label: "↵", hint: "Enter", seq: "\r", tone: "accent" },
   { id: "shift+tab", label: "⇧Tab", hint: "Switch agent mode (Shift+Tab)", seq: "\x1b[Z" },
   { id: "ctrl+c", label: "^C", hint: "Interrupt (Ctrl+C)", seq: "\x03", tone: "danger" },
-  { id: "up", label: "↑", hint: "Up arrow", seq: "\x1b[A" },
-  { id: "down", label: "↓", hint: "Down arrow", seq: "\x1b[B" },
-  { id: "enter", label: "↵", hint: "Enter", seq: "\r", tone: "accent" },
-  { id: "left", label: "←", hint: "Left arrow", seq: "\x1b[D" },
-  { id: "right", label: "→", hint: "Right arrow", seq: "\x1b[C" },
+  { id: "left", label: "←", hint: "Left arrow (hold to repeat, drag to scrub)", seq: "\x1b[D", repeatable: true },
+  { id: "right", label: "→", hint: "Right arrow (hold to repeat, drag to scrub)", seq: "\x1b[C", repeatable: true },
 ];
+
+/** Instant shell & coding symbols strip toggled from the mobile dock (avoids iOS 123 → #+= hops). */
+export const MOBILE_SYMBOL_KEYS: readonly MobileTermKey[] = [
+  { id: "sym-slash", label: "/", hint: "Forward slash", seq: "/" },
+  { id: "sym-dash", label: "-", hint: "Hyphen / flag", seq: "-" },
+  { id: "sym-pipe", label: "|", hint: "Pipe", seq: "|" },
+  { id: "sym-tilde", label: "~", hint: "Home directory (~)", seq: "~" },
+  { id: "sym-underscore", label: "_", hint: "Underscore", seq: "_" },
+  { id: "sym-backslash", label: "\\", hint: "Backslash", seq: "\\" },
+  { id: "sym-dquote", label: '"', hint: "Double quote", seq: '"' },
+  { id: "sym-squote", label: "'", hint: "Single quote", seq: "'" },
+  { id: "sym-backtick", label: "`", hint: "Backtick", seq: "`" },
+  { id: "sym-dollar", label: "$", hint: "Dollar ($)", seq: "$" },
+  { id: "sym-colon", label: ":", hint: "Colon", seq: ":" },
+  { id: "sym-semi", label: ";", hint: "Semicolon", seq: ";" },
+  { id: "sym-lbrace", label: "{", hint: "Left brace", seq: "{" },
+  { id: "sym-rbrace", label: "}", hint: "Right brace", seq: "}" },
+  { id: "sym-lbrack", label: "[", hint: "Left bracket", seq: "[" },
+  { id: "sym-rbrack", label: "]", hint: "Right bracket", seq: "]" },
+  { id: "sym-lt", label: "<", hint: "Less than", seq: "<" },
+  { id: "sym-gt", label: ">", hint: "Greater than", seq: ">" },
+  { id: "sym-amp", label: "&", hint: "Ampersand", seq: "&" },
+  { id: "sym-star", label: "*", hint: "Asterisk", seq: "*" },
+  { id: "sym-eq", label: "=", hint: "Equals", seq: "=" },
+  { id: "sym-at", label: "@", hint: "At sign (@)", seq: "@" },
+];
+
+const SMART_PUNCT_RE = /[\u2018\u2019\u201a\u201c\u201d\u201e\u2013\u2014\u2026\u00a0]/g;
+
+/** Normalize iOS smart quotes, em/en dashes, ellipsis, and NBSP back to ASCII for raw terminal input. */
+export function normalizeMobilePunctuation(input: string): string {
+  if (!input) return input;
+  let hasHigh = false;
+  for (let i = 0; i < input.length; i++) {
+    if (input.charCodeAt(i) >= 0x80) {
+      hasHigh = true;
+      break;
+    }
+  }
+  if (!hasHigh) return input;
+  return input.replace(SMART_PUNCT_RE, (ch) => {
+    switch (ch) {
+      case "\u2018":
+      case "\u2019":
+      case "\u201a":
+        return "'";
+      case "\u201c":
+      case "\u201d":
+      case "\u201e":
+        return '"';
+      case "\u2014":
+        return "--";
+      case "\u2013":
+        return "-";
+      case "\u2026":
+        return "...";
+      case "\u00a0":
+        return " ";
+      default:
+        return ch;
+    }
+  });
+}
 
 /** Apply a sticky mobile Ctrl modifier to the first character typed on a soft keyboard.
  * Returns the control sequence (e.g. "c" -> "\x03", "l" -> "\x0c") or null if not a Ctrl combo. */
@@ -290,6 +354,49 @@ export function applyStickyCtrl(input: string): string | null {
   if (ch === " ") return "\x00" + input.slice(1);
   if (ch === "?") return "\x7f" + input.slice(1);
   return null;
+}
+
+/** Apply a sticky mobile Alt/Option modifier to typed text or special terminal keys.
+ * Maps Alt+Backspace -> ESC DEL (word delete), Alt+Left/Right -> ESC b / ESC f (word jump),
+ * and printable ASCII -> ESC + char. */
+export function applyStickyAlt(input: string): string | null {
+  if (!input) return null;
+  if (input === "\x7f") return "\x1b\x7f";
+  if (input === "\x1b[D" || input === "\x1bOD") return "\x1bb";
+  if (input === "\x1b[C" || input === "\x1bOC") return "\x1bf";
+  if (input === "\x1b[A" || input === "\x1bOA") return "\x1b[1;3A";
+  if (input === "\x1b[B" || input === "\x1bOB") return "\x1b[1;3B";
+  const code = input.charCodeAt(0);
+  if (code >= 0x20 && code <= 0x7e) {
+    return "\x1b" + input;
+  }
+  return null;
+}
+
+/** Convert continuous touch-scrub distance on the mobile arrow trackpad into discrete arrow key bursts. */
+export function computeScrubSteps(
+  accumX: number,
+  accumY: number,
+  axis: "x" | "y" | null,
+  stepPx = 18,
+): { axis: "x" | "y" | null; seq: string; remX: number; remY: number } {
+  let nextAxis = axis;
+  if (!nextAxis && (Math.abs(accumX) >= 8 || Math.abs(accumY) >= 8)) {
+    nextAxis = Math.abs(accumX) >= Math.abs(accumY) ? "x" : "y";
+  }
+  if (nextAxis === "x") {
+    const steps = Math.trunc(accumX / stepPx);
+    if (steps === 0) return { axis: nextAxis, seq: "", remX: accumX, remY: 0 };
+    const seq = (steps > 0 ? "\x1b[C" : "\x1b[D").repeat(Math.abs(steps));
+    return { axis: nextAxis, seq, remX: accumX - steps * stepPx, remY: 0 };
+  }
+  if (nextAxis === "y") {
+    const steps = Math.trunc(accumY / stepPx);
+    if (steps === 0) return { axis: nextAxis, seq: "", remX: 0, remY: accumY };
+    const seq = (steps > 0 ? "\x1b[B" : "\x1b[A").repeat(Math.abs(steps));
+    return { axis: nextAxis, seq, remX: 0, remY: accumY - steps * stepPx };
+  }
+  return { axis: null, seq: "", remX: accumX, remY: accumY };
 }
 
 // ---- WebSocket Binary Framing & URL Helpers --------------------------------

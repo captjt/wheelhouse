@@ -34,9 +34,11 @@ import {
 } from "./ghostty-webgl";
 import {
   Osc8Stripper,
+  applyStickyAlt,
   applyStickyCtrl,
   computeFitGrid,
   computeMirrorLayout,
+  normalizeMobilePunctuation,
   type GhosttyTheme,
   type MirrorLayout,
   type TerminalSizeMode,
@@ -89,6 +91,9 @@ function createIsolatedGhostty(mod: WebAssembly.Module): { ghostty: Ghostty; exp
 }
 
 const CELL_BYTES = 16;
+// Invisible sentinel kept inside the hidden mobile textarea so iOS Safari
+// never stalls repeated/held Backspace on an empty buffer.
+const MOBILE_SENTINEL = "\u200B";
 
 // Precomputed zero-allocation ASCII glyph cache keys & single-char strings.
 const ASCII_CHARS: string[] = new Array(128);
@@ -174,6 +179,8 @@ export type SurfaceCallbacks = {
   onCopy?: (text: string) => void;
   onZoomStep?: (delta: number | "reset") => void;
   onStickyCtrlConsumed?: () => void;
+  onStickyAltConsumed?: () => void;
+  onFocusChange?: (focused: boolean) => void;
   onHoverUrl?: (url: string | null) => void;
   onOpenSearch?: () => void;
 };
@@ -237,6 +244,8 @@ export class GhosttySurface {
   private sizeMode: TerminalSizeMode;
   private readOnly: boolean;
   private stickyCtrl = false;
+  private stickyAlt = false;
+  private submitTimer = 0;
 
   private cellW = 8;
   private cellH = 16;
@@ -370,9 +379,10 @@ export class GhosttySurface {
     this.textarea = document.createElement("textarea");
     this.textarea.className = "gt-input";
     this.textarea.setAttribute("autocorrect", "off");
-    this.textarea.setAttribute("autocapitalize", "off");
+    this.textarea.setAttribute("autocapitalize", "none");
     this.textarea.setAttribute("autocomplete", "off");
     this.textarea.setAttribute("spellcheck", "false");
+    this.textarea.setAttribute("data-gramm", "false");
     this.textarea.setAttribute("aria-label", "Terminal input");
     this.textarea.setAttribute("enterkeyhint", "send");
     this.textarea.setAttribute("inputmode", this.readOnly ? "none" : "text");
@@ -741,6 +751,16 @@ export class GhosttySurface {
     this.stickyCtrl = active;
   }
 
+  setStickyAlt(active: boolean): void {
+    this.stickyAlt = active;
+  }
+
+  /** Send a terminal key or symbol from the mobile toolbar, honoring armed sticky Ctrl/Alt. */
+  sendKey(seq: string): void {
+    if (this.disposed || this.readOnly || !seq) return;
+    this.emitUserKey(seq);
+  }
+
   proposeFitDimensions(): { cols: number; rows: number } | null {
     this.measureContainer();
     return computeFitGrid(this.containerW, this.containerH, this.cellW, this.cellH, this.scrollbarGutter());
@@ -766,11 +786,24 @@ export class GhosttySurface {
     this.textarea.blur();
   }
 
-  pasteText(text: string): void {
+  pasteText(text: string, opts?: { submit?: boolean }): void {
     if (this.disposed || this.readOnly || !text) return;
     this.scrollToBottom();
-    const payload = this.wasmTerm.hasBracketedPaste() ? `\x1b[200~${text}\x1b[201~` : text;
+    const bracketed = this.wasmTerm.hasBracketedPaste();
+    const payload = bracketed ? `\x1b[200~${text}\x1b[201~` : text;
     this.callbacks.onInput(payload);
+    if (opts?.submit) {
+      window.clearTimeout(this.submitTimer);
+      if (bracketed) {
+        // Brief delay after closing bracketed paste so TUI agents treat CR as submit, not paste newline.
+        this.submitTimer = window.setTimeout(() => {
+          this.submitTimer = 0;
+          if (!this.disposed && !this.readOnly) this.callbacks.onInput("\r");
+        }, 45);
+      } else {
+        this.callbacks.onInput("\r");
+      }
+    }
   }
 
   scrollToBottom(): void {
@@ -1079,6 +1112,7 @@ export class GhosttySurface {
     window.clearTimeout(this.scrollbarHideTimer);
     window.clearTimeout(this.hscrollbarHideTimer);
     window.clearTimeout(this.contextLostFallbackTimer);
+    window.clearTimeout(this.submitTimer);
     this.resizeObserver.disconnect();
     if (this.dprMedia) {
       this.dprMedia.onchange = null;
@@ -1240,6 +1274,15 @@ export class GhosttySurface {
     this.syncCanvasGeometry();
     this.scheduleRender(true);
     if (this.sizeMode === "fit") {
+      // On phone normal-screen shells/agents (Claude Code, Antigravity, Codex),
+      // opening/closing the iOS keyboard or Prompt bar only changes height while
+      // `cols` stays identical. Keeping the viewport anchored to active content
+      // without firing a SIGWINCH height churn prevents Ink/TUI screen wipes and
+      // makes keyboard/Prompt show & hide instantaneous.
+      if (this.phone && this.hasWrittenData && !this.wasmTerm.isAlternateScreen()) {
+        const dims = this.proposeFitDimensions();
+        if (dims && dims.cols === this.ptyCols) return;
+      }
       window.clearTimeout(this.fitDebounceTimer);
       this.fitDebounceTimer = window.setTimeout(() => this.proposeFitNow(), 32);
     }
@@ -2175,12 +2218,16 @@ export class GhosttySurface {
 
     on(this.textarea, "focus", () => {
       this.focused = true;
+      this.resetTextareaBuffer();
       this.startCursorBlink();
+      this.callbacks.onFocusChange?.(true);
       this.scheduleRender(false);
     });
     on(this.textarea, "blur", () => {
       this.focused = false;
+      this.textarea.value = "";
       this.stopCursorBlink();
+      this.callbacks.onFocusChange?.(false);
       this.scheduleRender(false);
     });
 
@@ -2193,9 +2240,9 @@ export class GhosttySurface {
     on(this.textarea, "compositionend", (raw) => {
       this.composing = false;
       const ev = raw as CompositionEvent;
-      const text = ev.data || this.textarea.value;
-      this.textarea.value = "";
-      if (text) this.emitUserText(text);
+      const rawText = (ev.data || this.textarea.value).replace(/\u200B/g, "");
+      this.resetTextareaBuffer();
+      if (rawText) this.emitUserText(rawText);
     });
     on(this.textarea, "paste", (raw) => {
       const ev = raw as ClipboardEvent;
@@ -2260,17 +2307,42 @@ export class GhosttySurface {
     this.hscrollbarEl.classList.add("is-dragging", "is-visible");
   }
 
-  private emitUserText(text: string): void {
-    if (this.readOnly || !text) return;
-    let payload = text;
+  private resetTextareaBuffer(): void {
+    if (this.phone && this.focused && !this.readOnly && !this.composing) {
+      this.textarea.value = MOBILE_SENTINEL;
+      try {
+        this.textarea.setSelectionRange(1, 1);
+      } catch {
+        /* ignore */
+      }
+    } else {
+      this.textarea.value = "";
+    }
+  }
+
+  private emitUserKey(seq: string): void {
+    if (this.readOnly || !seq) return;
+    let payload = seq;
     if (this.stickyCtrl) {
       this.stickyCtrl = false;
       this.callbacks.onStickyCtrlConsumed?.();
-      const ctrlSeq = applyStickyCtrl(text);
+      const ctrlSeq = applyStickyCtrl(seq);
       if (ctrlSeq !== null) payload = ctrlSeq;
+    } else if (this.stickyAlt) {
+      this.stickyAlt = false;
+      this.callbacks.onStickyAltConsumed?.();
+      const altSeq = applyStickyAlt(seq);
+      if (altSeq !== null) payload = altSeq;
     }
     this.scrollToBottom();
     this.callbacks.onInput(payload);
+  }
+
+  private emitUserText(text: string): void {
+    if (this.readOnly || !text) return;
+    const normalized = this.phone ? normalizeMobilePunctuation(text) : text;
+    if (!normalized) return;
+    this.emitUserKey(normalized);
   }
 
   private handleKeyDown(ev: KeyboardEvent): void {
@@ -2398,12 +2470,12 @@ export class GhosttySurface {
     if (ev.key.length === 1 && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
       ev.preventDefault();
       this.handledInKeydown = true;
-      this.textarea.value = "";
+      this.resetTextareaBuffer();
       this.emitUserText(ev.key);
       return;
     }
 
-    // Simple common keys fast path (respecting application cursor mode).
+    // Simple common keys fast path (respecting application cursor mode & sticky mobile modifiers).
     const appCursor = this.wasmTerm.getMode(1, false);
     if (!ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey) {
       let simple: string | null = null;
@@ -2425,8 +2497,8 @@ export class GhosttySurface {
       if (simple !== null) {
         ev.preventDefault();
         this.handledInKeydown = true;
-        this.scrollToBottom();
-        this.callbacks.onInput(simple);
+        this.resetTextareaBuffer();
+        this.emitUserKey(simple);
         return;
       }
     }
@@ -2463,42 +2535,55 @@ export class GhosttySurface {
     if (this.readOnly || this.handledInKeydown || this.composing) return;
     if (ev.inputType === "deleteContentBackward") {
       ev.preventDefault();
-      this.textarea.value = "";
-      this.scrollToBottom();
-      this.callbacks.onInput("\x7f");
+      this.resetTextareaBuffer();
+      this.emitUserKey("\x7f");
       return;
     }
     if (ev.inputType === "insertLineBreak" || ev.inputType === "insertParagraph") {
       ev.preventDefault();
-      this.textarea.value = "";
-      this.scrollToBottom();
-      this.callbacks.onInput("\r");
+      this.resetTextareaBuffer();
+      this.emitUserKey("\r");
       return;
     }
     if (ev.inputType === "insertFromPaste") {
       const text = ev.dataTransfer?.getData("text/plain") ?? ev.data ?? "";
       if (text) {
         ev.preventDefault();
-        this.textarea.value = "";
+        this.resetTextareaBuffer();
         this.pasteText(text);
       }
       return;
     }
-    if (ev.inputType === "insertText" && ev.data) {
+    if ((ev.inputType === "insertText" || ev.inputType === "insertReplacementText") && ev.data) {
+      const clean = ev.data.replace(/\u200B/g, "");
       ev.preventDefault();
-      this.textarea.value = "";
-      this.emitUserText(ev.data);
+      this.resetTextareaBuffer();
+      if (clean) this.emitUserText(clean);
     }
   }
 
   private handleInput(): void {
     if (this.composing) return;
     const val = this.textarea.value;
-    this.textarea.value = "";
-    if (!val || this.handledInKeydown || this.readOnly) {
+    if (this.handledInKeydown || this.readOnly) {
       this.handledInKeydown = false;
+      this.resetTextareaBuffer();
       return;
     }
+    if (this.phone) {
+      // iOS Backspace deleted the sentinel character when beforeinput wasn't prevented.
+      if (val.length === 0) {
+        this.resetTextareaBuffer();
+        this.emitUserKey("\x7f");
+        return;
+      }
+      const clean = val.replace(/\u200B/g, "");
+      this.resetTextareaBuffer();
+      if (clean) this.emitUserText(clean.replace(/\r?\n/g, "\r"));
+      return;
+    }
+    this.textarea.value = "";
+    if (!val) return;
     this.emitUserText(val.replace(/\r?\n/g, "\r"));
   }
 
