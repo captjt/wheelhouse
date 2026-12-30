@@ -40,6 +40,7 @@ pub struct WorkerPowerStatus {
 /// The worker's status, with M2's per-pin view kept beside it.
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkerStatus {
+    /// Build version (`CARGO_PKG_VERSION`), commit (`WH_COMMIT`), and branch (`WH_BRANCH`).
     pub version: String,
     pub commit: String,
     pub branch: String,

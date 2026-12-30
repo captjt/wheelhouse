@@ -431,14 +431,12 @@ pub fn pi_installed() -> bool {
 }
 
 fn wh_exe() -> Result<String> {
-    let exe = std::env::current_exe()?;
-    Ok(exe.canonicalize().unwrap_or(exe).to_string_lossy().into_owned())
+    Ok(crate::paths::stable_exe()?.to_string_lossy().into_owned())
 }
 
-fn command(agent: &str, event: &str) -> Result<String> {
-    let exe = wh_exe()?;
-    let exe = if exe.contains([' ', '\'', '"']) { format!("'{}'", exe.replace('\'', r"'\''")) } else { exe };
-    Ok(format!("{exe} hook --agent {agent} {event}"))
+fn command_with_exe(exe: &str, agent: &str, event: &str) -> String {
+    let exe = if exe.contains([' ', '\'', '"']) { format!("'{}'", exe.replace('\'', r"'\''")) } else { exe.to_string() };
+    format!("{exe} hook --agent {agent} {event}")
 }
 
 fn is_ours_for(hook: &Value, agent: &str) -> bool {
@@ -513,9 +511,9 @@ pub fn any_installed() -> bool {
     claude_installed() || codex_installed() || agy_installed() || pi_installed()
 }
 
-/// Add ours for `agent` (or point them at this `wh`), leaving every other hook
+/// Add ours for `agent` (or point them at `exe`), leaving every other hook
 /// as it was. Our group goes last in each event's list.
-fn install_agent_into(config: &mut Value, agent: &str) -> Result<()> {
+fn install_agent_into_with(config: &mut Value, agent: &str, exe: &str) -> Result<()> {
     remove_from(config);
     let root = config.as_object_mut().ok_or_else(|| anyhow!("settings isn't a JSON object"))?;
     let hooks = root.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or_else(|| anyhow!("hooks isn't an object"))?;
@@ -523,9 +521,15 @@ fn install_agent_into(config: &mut Value, agent: &str) -> Result<()> {
         let list = hooks.entry(ev).or_insert_with(|| json!([]));
         list.as_array_mut()
             .ok_or_else(|| anyhow!("hooks.{ev} isn't a list"))?
-            .push(json!({ "hooks": [{ "type": "command", "command": command(agent, ev)?, "timeout": HOOK_TIMEOUT }] }));
+            .push(json!({ "hooks": [{ "type": "command", "command": command_with_exe(exe, agent, ev), "timeout": HOOK_TIMEOUT }] }));
     }
     Ok(())
+}
+
+/// Add ours for `agent` (or point them at this `wh`), leaving every other hook
+/// as it was. Our group goes last in each event's list.
+fn install_agent_into(config: &mut Value, agent: &str) -> Result<()> {
+    install_agent_into_with(config, agent, &wh_exe()?)
 }
 
 /// Add ours to Claude Code's settings, leaving other hooks untouched.
@@ -540,14 +544,18 @@ fn install_codex_into(config: &mut Value) -> Result<()> {
 
 /// Add Wheelhouse's named hook block to Antigravity's `hooks.json`, keeping
 /// all other named hooks untouched.
-fn install_agy_into(config: &mut Value) -> Result<()> {
+fn install_agy_into_with(config: &mut Value, exe: &str) -> Result<()> {
     let root = config.as_object_mut().ok_or_else(|| anyhow!("hooks.json isn't a JSON object"))?;
     let mut wh = serde_json::Map::new();
     for ev in AGY_EVENTS {
-        wh.insert(ev.to_string(), json!([{ "type": "command", "command": command("agy", ev)?, "timeout": HOOK_TIMEOUT }]));
+        wh.insert(ev.to_string(), json!([{ "type": "command", "command": command_with_exe(exe, "agy", ev), "timeout": HOOK_TIMEOUT }]));
     }
     root.insert("wheelhouse".into(), Value::Object(wh));
     Ok(())
+}
+
+fn install_agy_into(config: &mut Value) -> Result<()> {
+    install_agy_into_with(config, &wh_exe()?)
 }
 
 fn remove_agy_from(config: &mut Value) {
@@ -1282,5 +1290,50 @@ mod tests {
         assert!(crate::memory::is_subagent_hook(&json!({ "thread_id": "t-sub", "parent_thread_id": "t-root" })));
         assert!(crate::memory::is_subagent_hook(&json!({ "thread_id": "t-sub", "source": { "subagent": { "thread_spawn": { "parent_thread_id": "t-root" } } } })));
         assert!(!crate::memory::is_subagent_hook(&json!({ "thread_id": "t-root", "parent_thread_id": "t-root" })));
+    }
+
+    #[test]
+    fn all_four_harnesses_write_stable_homebrew_opt_exe() {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-hooks-opt-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let bin = dir.join("Cellar/wheelhouse/0.2.0/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("wh"), "").unwrap();
+        std::fs::create_dir_all(dir.join("opt")).unwrap();
+        std::os::unix::fs::symlink("../Cellar/wheelhouse/0.2.0", dir.join("opt/wheelhouse")).unwrap();
+
+        let stable = crate::paths::stable_exe_for(&bin.join("wh")).to_string_lossy().into_owned();
+        assert!(stable.ends_with("opt/wheelhouse/bin/wh") && !stable.contains("Cellar"), "{stable}");
+
+        // 1. Claude Code
+        let mut claude = json!({});
+        install_agent_into_with(&mut claude, "claude-code", &stable).unwrap();
+        for ev in EVENTS {
+            let cmd = claude["hooks"][ev][0]["hooks"][0]["command"].as_str().unwrap();
+            assert!(cmd.contains("opt/wheelhouse/bin/wh") && !cmd.contains("Cellar"), "claude {ev}: {cmd}");
+        }
+
+        // 2. Codex
+        let mut codex = json!({});
+        install_agent_into_with(&mut codex, "codex", &stable).unwrap();
+        for ev in EVENTS {
+            let cmd = codex["hooks"][ev][0]["hooks"][0]["command"].as_str().unwrap();
+            assert!(cmd.contains("opt/wheelhouse/bin/wh") && !cmd.contains("Cellar"), "codex {ev}: {cmd}");
+        }
+
+        // 3. Antigravity
+        let mut agy = json!({});
+        install_agy_into_with(&mut agy, &stable).unwrap();
+        for ev in AGY_EVENTS {
+            let cmd = agy["wheelhouse"][ev][0]["command"].as_str().unwrap();
+            assert!(cmd.contains("opt/wheelhouse/bin/wh") && !cmd.contains("Cellar"), "agy {ev}: {cmd}");
+        }
+
+        // 4. Pi
+        let pi_dir = dir.join("pi-agent");
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        let pi_file = install_pi(&pi_dir, &stable).unwrap().unwrap();
+        let pi_text = std::fs::read_to_string(&pi_file).unwrap();
+        assert!(pi_text.contains("opt/wheelhouse/bin/wh") && !pi_text.contains("Cellar"), "pi: {pi_text}");
     }
 }

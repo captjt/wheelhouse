@@ -45,7 +45,7 @@ pub struct Options {
 impl Options {
     /// Default CLI options for `wh worker serve` using `paths::state_dir()` and `paths::socket()`.
     pub fn from_env() -> Result<Self> {
-        let exe = std::env::current_exe().context("locating wh binary")?;
+        let exe = crate::paths::stable_exe().context("locating wh binary")?;
         let state_dir = crate::paths::state_dir();
         let socket = crate::paths::socket();
         let mut settings = Settings::new(exe, socket.clone());

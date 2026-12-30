@@ -39,8 +39,12 @@ fn second_hub_ok(label: &str, set: impl Fn(&str) -> bool) -> Result<()> {
 }
 
 /// The daily hub, not a second one.
-fn daily() -> bool {
+pub(crate) fn is_daily() -> bool {
     label() == LABEL
+}
+
+fn daily() -> bool {
+    is_daily()
 }
 /// The label early builds used: `wh up` and `wh down` retire it.
 const OLD_LABEL: &str = "io.github.captjt.wheelhouse";
@@ -54,6 +58,10 @@ fn retire_old(domain: &str) {
     }
 }
 
+pub(crate) fn hub_plist_path() -> PathBuf {
+    plist()
+}
+
 fn plist() -> PathBuf {
     home().join(format!("Library/LaunchAgents/{}.plist", label()))
 }
@@ -64,6 +72,10 @@ pub fn log() -> PathBuf {
 
 pub fn worker_log() -> PathBuf {
     home().join("Library/Logs/wheelhouse-worker.log")
+}
+
+pub(crate) fn worker_plist_path() -> PathBuf {
+    worker_plist()
 }
 
 fn worker_plist() -> PathBuf {
@@ -163,7 +175,7 @@ fn plist_xml(label: &str, args: &[&str], env: &str, log: &std::path::Path, inter
 pub fn up() -> Result<()> {
     let label = label();
     second_hub_ok(&label, |var| std::env::var_os(var).is_some())?;
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = crate::paths::stable_exe()?;
     if exe.components().any(|c| c.as_os_str() == "target") {
         eprintln!("wh: note: running from a build folder ({}); `cargo install --path .` gives a stable path", exe.display());
     }
@@ -262,7 +274,7 @@ pub fn up() -> Result<()> {
 /// and removes any competing full-hub LaunchAgent (`dev.wheelhouse.hub`) so
 /// both don't race over `wh.sock` on reboot.
 pub fn up_worker() -> Result<()> {
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = crate::paths::stable_exe()?;
     if exe.components().any(|c| c.as_os_str() == "target") {
         eprintln!("wh: note: running from a build folder ({}); `cargo install --path .` gives a stable path", exe.display());
     }
@@ -394,7 +406,7 @@ const WORKSPACE_LABEL: &str = "dev.wheelhouse.workspace";
 /// team on an always-on Mac (docs/teams.md). Its state and address are its
 /// own: `~/.local/state/wheelhouse-workspace` and 127.0.0.1:7700.
 pub fn up_workspace() -> Result<()> {
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = crate::paths::stable_exe()?;
     let addr = crate::team::workspace::http_addr()?;
     let log = home().join("Library/Logs/wheelhouse-workspace.log");
     let path = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");
@@ -501,5 +513,30 @@ mod tests {
         assert!(xml_doc.contains("<key>ProcessType</key><string>Interactive</string>"));
         assert!(xml_doc.contains("wheelhouse-worker.log"));
         assert!(worker_log().ends_with("Library/Logs/wheelhouse-worker.log"));
+    }
+
+    #[test]
+    fn hub_and_worker_plists_use_stable_homebrew_opt_exe() {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-svc-opt-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let bin = dir.join("Cellar/wheelhouse/0.2.0/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("wh"), "").unwrap();
+        std::fs::create_dir_all(dir.join("opt")).unwrap();
+        std::os::unix::fs::symlink("../Cellar/wheelhouse/0.2.0", dir.join("opt/wheelhouse")).unwrap();
+
+        let stable = crate::paths::stable_exe_for(&bin.join("wh"));
+        let stable_str = stable.display().to_string();
+        assert!(stable_str.ends_with("opt/wheelhouse/bin/wh"), "expected opt link, got {stable_str}");
+        assert!(!stable_str.contains("Cellar"), "Cellar path must not leak into plist: {stable_str}");
+
+        let env = format!("    <key>PATH</key><string>{}</string>\n", xml(&launch_path()));
+        let hub_xml = plist_xml(LABEL, &[&stable_str, "serve"], &env, std::path::Path::new("/Users/you/Library/Logs/wheelhouse.log"), true);
+        assert!(hub_xml.contains(&format!("<string>{stable_str}</string>\n    <string>serve</string>")));
+        assert!(!hub_xml.contains("Cellar"));
+
+        let worker_xml = plist_xml(WORKER_LABEL, &[&stable_str, "worker", "serve"], &env, std::path::Path::new("/Users/you/Library/Logs/wheelhouse-worker.log"), true);
+        assert!(worker_xml.contains(&format!("<string>{stable_str}</string>\n    <string>worker</string>\n    <string>serve</string>")));
+        assert!(!worker_xml.contains("Cellar"));
     }
 }

@@ -78,7 +78,7 @@ pub fn is_test_hub() -> bool {
     !same_path(&state_path, &default_state_dir()) && !same_path(&state_path, &crate::paths::home().join(".local/state/wheelhouse"))
 }
 
-fn home_is_isolated() -> bool {
+pub(crate) fn home_is_isolated() -> bool {
     match real_user_home() {
         Some(real) => !same_path(&crate::paths::home(), &real),
         None => false,
