@@ -775,3 +775,103 @@ async fn s167_ws_auth_ownership_caps_backpressure_and_revoke_cleanup() {
         assert!(mock.attached_sessions().is_empty(), "revoke close must release session.attach");
     }
 }
+
+/// Remote `terminal.v1` browser WebSocket (`/api/dockets/{id}/terminal/ws`):
+/// - Worker advertises `x-wh-terminal-caps: resize` + `x-wh-terminal-size`.
+/// - Browser receives `hello` with `mode: "live"`, `can_resize: true`, initial `cols`/`rows`.
+/// - Pipelined browser WS input reaches remote worker Rex directly.
+/// - Browser Fit `resize` + `disown` travel over worker WS and claim/resize/disown remote Rex.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_browser_terminal_ws_streams_binary_input_and_fit_resize() {
+    use tokio_tungstenite::tungstenite::Message as ClientMsg;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    let mock = MockRex::start(json!({
+        "host_id": "mock-remote",
+        "instance_id": "boot-remote-ws",
+        "sessions": [{
+            "session_id": "session:remote-1",
+            "label": "work",
+            "windows": [{
+                "window_id": "window:1",
+                "label": "pane",
+                "blocks": [{
+                    "block_id": "block:remote-1",
+                    "label": "pane",
+                    "cwd": "/tmp",
+                    "process": "claude",
+                    "pid": 4242,
+                    "cols": 120,
+                    "rows": 40,
+                    "stream_init": "\x1b[36mHELLO_LIVE\x1b[0m\r\n",
+                    "records": [{ "id": "r1", "state": "idle", "app": "claude-code", "updated_at": "2026-12-29T12:00:00.000Z" }]
+                }]
+            }]
+        }]
+    }))
+    .await;
+    let rex = RexAdapter::with_endpoint(RexSetting::Api, mock.server.endpoint());
+    rex.choose().await;
+    let env = setup_live_env("browser-ws", rex).await;
+
+    let ws_url = format!("ws://{}/api/dockets/{}/terminal/ws", env.addr, env.docket);
+    let mut req = ws_url.as_str().into_client_request().unwrap();
+    req.headers_mut().insert("origin", HeaderValue::from_str(&format!("http://{}", env.addr)).unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.expect("remote browser WS connects");
+
+    // 1. Hello carries mode: live, can_resize: true, and initial authoritative size (120x40).
+    let hello_msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+    let hello: Value = serde_json::from_str(hello_msg.to_text().unwrap()).unwrap();
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["mode"], "live");
+    assert_eq!(hello["can_resize"], true);
+    assert_eq!((hello["cols"].as_u64(), hello["rows"].as_u64()), (Some(120), Some(40)));
+
+    let _mock_stream = mock.next_terminal_stream().await;
+
+    // 2. Initial snapshot arrives as raw binary frame (0x00 tag).
+    let bin_msg = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+    let ClientMsg::Binary(bytes) = bin_msg else { panic!("expected binary VT frame, got {bin_msg:?}") };
+    assert_eq!(bytes[0], 0x00);
+    assert_eq!(String::from_utf8_lossy(&bytes[1..]), "\x1b[36mHELLO_LIVE\x1b[0m\r\n");
+
+    // 3. Pipelined input over browser WS -> worker WS -> remote Rex!
+    ws.send(ClientMsg::Text(json!({ "type": "input", "data": "remote-fast\r" }).to_string().into())).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let written = mock.read()["written"].as_array().cloned().unwrap_or_default();
+        if written.iter().any(|w| w["data"] == "remote-fast\r") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "remote pipelined input missing: {written:?}");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 4. Remote Fit resize -> worker claims block + resizes remote Rex -> browser receives resize!
+    ws.send(ClientMsg::Text(json!({ "type": "resize", "cols": 58, "rows": 25 }).to_string().into())).await.unwrap();
+    let resize_msg = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+    let resize: Value = serde_json::from_str(resize_msg.to_text().unwrap()).unwrap();
+    assert_eq!(resize, json!({ "type": "resize", "cols": 58, "rows": 25 }));
+    assert_eq!(mock.calls("session.own_block").len(), 1);
+
+    // 5. Explicit disown + close -> worker disowns and releases session.attach!
+    ws.send(ClientMsg::Text(json!({ "type": "disown" }).to_string().into())).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while mock.calls("session.disown_block").is_empty() {
+        assert!(Instant::now() < deadline, "remote disown_block did not run");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let _ = ws.close(None).await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (env.shared.lock().terminal_streams.active_count(env.pin.worker) > 0
+        || env.worker.terminal_streams.active_count(env.pin.control) > 0
+        || !mock.attached_sessions().is_empty())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(env.shared.lock().terminal_streams.active_count(env.pin.worker), 0);
+    assert_eq!(env.worker.terminal_streams.active_count(env.pin.control), 0);
+    assert!(mock.attached_sessions().is_empty());
+}

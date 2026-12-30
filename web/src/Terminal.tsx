@@ -34,10 +34,11 @@ import {
   type RemoteAgent,
 } from "./bindings";
 import { fetchV1 } from "./book";
-import type { GhosttyCanvasHandle } from "./GhosttyCanvas";
+import type { GhosttyCanvasHandle, StreamMeta } from "./GhosttyCanvas";
 import {
   AppAvatar,
   IconKeyboard,
+  IconSearch,
   IconSend,
   IconSplit,
   IconTerminal,
@@ -46,15 +47,20 @@ import {
   liveWord,
 } from "./icons";
 import { useHub } from "./live";
-import { AnswerButtons, StaleChip, onThisMac } from "./Pane";
+import { AnswerButtons, StaleChip, onThisMac, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import { DeliveryBlock, PromptCard, useRemoteAgentsWithReload, type Block } from "./Remote";
 import {
+  DEFAULT_DESKTOP_FONT_SIZE,
+  DEFAULT_MOBILE_FONT_SIZE,
   MOBILE_KEYS,
+  clampFontSize,
+  defaultSizeMode,
   isTerminalInteractive,
   matchSlashCommands,
   shouldShowComposeBar,
   shouldShowMobileAccessoryBar,
+  type TerminalSizeMode,
 } from "./terminal-data";
 import { Catch, usePhone, useToast } from "./ui";
 
@@ -70,6 +76,7 @@ export function AgentTerminal({
   id,
   block,
   embedded,
+  maximized,
   autoFocus,
   leadingExtra,
   headerExtra,
@@ -79,6 +86,7 @@ export function AgentTerminal({
   id: string;
   block?: string;
   embedded?: boolean;
+  maximized?: boolean;
   autoFocus?: boolean;
   leadingExtra?: ReactNode;
   headerExtra?: ReactNode;
@@ -86,6 +94,7 @@ export function AgentTerminal({
   onOpenDocket?: () => void;
 }) {
   const hub = useHub();
+  const pane = usePane();
   const toast = useToast();
   const phone = usePhone();
   const d = hub.byId.get(id);
@@ -172,7 +181,59 @@ export function AgentTerminal({
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [slashIdx, setSlashIdx] = useState(0);
-  const [streamState, setStreamState] = useState<string>("loading");
+  const [stickyCtrl, setStickyCtrl] = useState(false);
+  const [streamMeta, setStreamMeta] = useState<StreamMeta>({
+    status: "loading",
+    transport: "ws",
+    canResize: false,
+    cols: 80,
+    rows: 24,
+  });
+
+  // Adaptive PTY sizing mode: Mirror Rex on desktop drawer (never shrinks Rex.app),
+  // Fit/reflow on mobile, maximized drawer, and Docket Terminal tab (disowning on close).
+  const autoSizeMode = defaultSizeMode({ phone, embedded: !!embedded, maximized: !!maximized });
+  const [sizeModeOverride, setSizeModeOverride] = useState<TerminalSizeMode | null>(null);
+  useEffect(() => {
+    setSizeModeOverride(null);
+  }, [id, block, maximized, embedded, phone]);
+  const sizeMode: TerminalSizeMode = sizeModeOverride ?? autoSizeMode;
+
+  const fontSize = phone
+    ? (pane.prefs.mobileFontSize ?? DEFAULT_MOBILE_FONT_SIZE)
+    : (pane.prefs.fontSize ?? DEFAULT_DESKTOP_FONT_SIZE);
+
+  const handleZoomStep = useCallback(
+    (delta: number | "reset") => {
+      const def = phone ? DEFAULT_MOBILE_FONT_SIZE : DEFAULT_DESKTOP_FONT_SIZE;
+      const next = delta === "reset" ? def : clampFontSize(fontSize + delta, def);
+      pane.setPrefs(phone ? { mobileFontSize: next } : { fontSize: next });
+    },
+    [phone, fontSize, pane],
+  );
+
+  const handleMobilePaste = useCallback(() => {
+    if (readOnly) return;
+    if (!navigator.clipboard?.readText) {
+      toast("Tap the terminal and paste, or use Send to paste a message", "error");
+      return;
+    }
+    void navigator.clipboard.readText().then(
+      (clip) => {
+        if (!clip) {
+          toast("Clipboard is empty");
+          return;
+        }
+        canvasRef.current?.paste(clip);
+        toast("Pasted into terminal");
+      },
+      () => {
+        toast("Clipboard access blocked — tap Send to paste", "error");
+      },
+    );
+  }, [readOnly, toast]);
+
+  const streamState = streamMeta.status;
 
   // Show compose bar automatically for unreachable or older remote workers without `terminal.v1`,
   // and whenever toggled open for dictation, pasting prompts, or mid-turn steering.
@@ -313,6 +374,21 @@ export function AgentTerminal({
           {!phone && state && (
             <span className={`gt-state state-${state}`}>{liveWord(state)}</span>
           )}
+          {streamState === "live" && (
+            <span
+              className="gt-live-dot"
+              title={`Live ${streamMeta.transport === "ws" ? "WebSocket" : "SSE"} stream · ${streamMeta.cols}×${streamMeta.rows}`}
+              aria-label="Live stream"
+            />
+          )}
+          {streamState === "poll" && (
+            <span
+              className="gt-conn-pill is-poll"
+              title="Snapshot polling fallback (Rex API stream unavailable on this host/proxy)"
+            >
+              Poll
+            </span>
+          )}
           {streamState === "reconnecting" && <span className="gt-conn-pill">Reconnecting…</span>}
           {streamState === "exited" && <span className="gt-conn-pill">Exited</span>}
           <StaleChip live={dLive} />
@@ -320,6 +396,54 @@ export function AgentTerminal({
         </div>
 
         <div className="gt-head-right">
+          {streamMeta.canResize && (
+            <button
+              type="button"
+              className={`gt-mode-btn${sizeMode === "fit" ? " is-fit" : ""}`}
+              onClick={() => setSizeModeOverride(sizeMode === "fit" ? "mirror" : "fit")}
+              title={
+                sizeMode === "fit"
+                  ? `Fitted to this viewport (${streamMeta.cols}×${streamMeta.rows}). Click to mirror Rex's size and restore Rex.app.`
+                  : `Mirroring Rex's PTY (${streamMeta.cols}×${streamMeta.rows}) without resizing Rex.app. Click to reflow to this viewport.`
+              }
+            >
+              <span>{sizeMode === "fit" ? "Fit" : "Mirror"}</span>
+              {!phone && <span className="gt-mode-dims">{streamMeta.cols}×{streamMeta.rows}</span>}
+            </button>
+          )}
+          {!phone && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => canvasRef.current?.openSearch()}
+              title="Find in terminal (⌘F)"
+              aria-label="Find in terminal"
+            >
+              <IconSearch size={13} />
+            </button>
+          )}
+          {!phone && (
+            <span className="gt-font-group" role="group" aria-label="Terminal font size">
+              <button
+                type="button"
+                className="gt-font-btn"
+                onClick={() => handleZoomStep(-1)}
+                title="Smaller text (⌘−)"
+                aria-label="Decrease font size"
+              >
+                A−
+              </button>
+              <button
+                type="button"
+                className="gt-font-btn"
+                onClick={() => handleZoomStep(1)}
+                title="Larger text (⌘+)"
+                aria-label="Increase font size"
+              >
+                A+
+              </button>
+            </span>
+          )}
           {!phone &&
             (matchedRemote ? (
               <>
@@ -400,7 +524,12 @@ export function AgentTerminal({
               readOnly={readOnly}
               phone={phone}
               autoFocus={autoFocus}
-              onStatusChange={setStreamState}
+              sizeMode={sizeMode}
+              fontSize={fontSize}
+              stickyCtrl={stickyCtrl}
+              onStickyCtrlConsumed={() => setStickyCtrl(false)}
+              onZoomStep={handleZoomStep}
+              onMetaChange={setStreamMeta}
             />
           </Suspense>
         </Catch>
@@ -517,6 +646,20 @@ export function AgentTerminal({
       {shouldShowMobileAccessoryBar({ phone, isRemote, terminalInteractive }) && (
         <div className="gt-mobile-bar" role="toolbar" aria-label="Terminal keys">
           <div className="gt-mobile-keys">
+            <button
+              type="button"
+              className={`gt-mkey${stickyCtrl ? " is-armed" : ""}`}
+              disabled={readOnly}
+              title="Sticky Ctrl: tap then type any letter on the keyboard"
+              aria-pressed={stickyCtrl}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setStickyCtrl((v) => !v);
+                canvasRef.current?.focus();
+              }}
+            >
+              Ctrl
+            </button>
             {MOBILE_KEYS.map((k) => (
               <button
                 key={k.id}
@@ -525,11 +668,24 @@ export function AgentTerminal({
                 disabled={readOnly}
                 title={k.hint}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => canvasRef.current?.sendInput(k.seq)}
+                onClick={() => {
+                  setStickyCtrl(false);
+                  canvasRef.current?.sendInput(k.seq);
+                }}
               >
                 {k.label}
               </button>
             ))}
+            <button
+              type="button"
+              className="gt-mkey"
+              disabled={readOnly}
+              title="Paste clipboard into terminal"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={handleMobilePaste}
+            >
+              Paste
+            </button>
           </div>
           <button
             type="button"
@@ -680,7 +836,7 @@ export function DocketTerminalView({
       <div className={`gt-docket-panes${secondary ? " is-split" : ""}`}>
         <div className="gt-docket-pane">
           <AgentTerminal
-            key={`${primary.key}:${secondary ? "split" : "single"}`}
+            key={primary.key}
             id={d.id}
             block={primary.block}
             embedded

@@ -1507,12 +1507,16 @@ fn s167_terminal_routes_are_guarded_and_classified() {
         (Method::POST, "/api/dockets/D-12/terminal/input/", Some(Guarded::Terminal), true),
         (Method::GET, "/api/dockets/D-12/terminal/stream", Some(Guarded::Terminal), true),
         (Method::GET, "/api/dockets/D-12/terminal/stream/", Some(Guarded::Terminal), true),
+        (Method::GET, "/api/dockets/D-12/terminal/ws", Some(Guarded::Terminal), true),
+        (Method::GET, "/api/dockets/D-12/terminal/ws/", Some(Guarded::Terminal), true),
         (Method::POST, &format!("/api/v1/bindings/{bid}/keys"), Some(Guarded::Terminal), true),
         (Method::POST, &format!("/api/v1/bindings/{bid}/terminal/input"), Some(Guarded::Terminal), true),
         (Method::GET, &format!("/api/v1/bindings/{bid}/terminal/stream"), Some(Guarded::Terminal), true),
+        (Method::GET, &format!("/api/v1/bindings/{bid}/terminal/ws"), Some(Guarded::Terminal), true),
         (Method::GET, "/api/dockets/D-12/keys", None, false),
         (Method::GET, "/api/dockets/D-12/terminal/input", None, false),
         (Method::POST, "/api/dockets/D-12/terminal/stream", None, false),
+        (Method::POST, "/api/dockets/D-12/terminal/ws", None, false),
     ] {
         assert_eq!(guarded(&m, p), want_guard, "guarded({m}, {p})");
         assert_eq!(needs_caller_classification(&m, p), want_classify, "needs_caller_classification({m}, {p})");
@@ -1547,7 +1551,11 @@ async fn s167_agent_refused_on_terminal_keys_input_and_stream() {
     assert_eq!(st, 403, "socket agent /terminal/stream must 403: {resp}");
     assert!(resp.contains(AGENT_TERMINAL.trim_end_matches('.')), "{resp}");
 
-    // 2. Agent caller over loopback HTTP -> 403 on all three terminal routes.
+    let (st, resp) = get_sock_head(&agent_hub.sock, &format!("/api/dockets/{d}/terminal/ws")).await;
+    assert_eq!(st, 403, "socket agent /terminal/ws must 403: {resp}");
+    assert!(resp.contains(AGENT_TERMINAL.trim_end_matches('.')), "{resp}");
+
+    // 2. Agent caller over loopback HTTP -> 403 on all terminal routes.
     let (st, resp) = post_http(agent_hub.http_addr, &format!("/api/dockets/{d}/keys"), &json!({ "keys": ["escape"] }).to_string()).await;
     assert_eq!(st, 403, "loopback agent /keys must 403: {resp}");
     assert!(resp.contains(AGENT_TERMINAL.trim_end_matches('.')), "{resp}");
@@ -1558,6 +1566,10 @@ async fn s167_agent_refused_on_terminal_keys_input_and_stream() {
 
     let (st, resp) = get_http_head(agent_hub.http_addr, &format!("/api/dockets/{d}/terminal/stream")).await;
     assert_eq!(st, 403, "loopback agent /terminal/stream must 403: {resp}");
+    assert!(resp.contains(AGENT_TERMINAL.trim_end_matches('.')), "{resp}");
+
+    let (st, resp) = get_http_head(agent_hub.http_addr, &format!("/api/dockets/{d}/terminal/ws")).await;
+    assert_eq!(st, 403, "loopback agent /terminal/ws must 403: {resp}");
     assert!(resp.contains(AGENT_TERMINAL.trim_end_matches('.')), "{resp}");
 
     // 3. Unix socket with OnSocket and missing Peer fails closed (403) on GET /terminal/stream too.

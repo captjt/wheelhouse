@@ -1303,6 +1303,80 @@ async fn terminal_stream_failed_connect_and_drop_release_session_attach() {
     assert_eq!(m.calls("session.detach").len(), 2);
 }
 
+/// Live Fit resize and automatic disown on `LiveTerminalStream`:
+/// - `size()` reads Rex's authoritative initial `(cols, rows)`.
+/// - `fit_resize()` claims ownership via `session.own_block` (`mode: "take"`) once
+///   and calls `com.superlogical.terminal.resize`, emitting a `Resize` chunk.
+/// - `disown()` releases ownership via `session.disown_block`.
+/// - Closing or dropping a still-owned stream automatically calls `session.disown_block`
+///   before `session.detach` so Rex.app immediately takes its desktop dimensions back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_terminal_stream_fit_resize_and_auto_disown() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+
+    let mut s = a.terminal_stream("session:wh", "block:ship").await.unwrap().expect("live stream");
+    let _ms = m.next_terminal_stream().await;
+    assert_eq!(s.size().await.unwrap(), (120, 40));
+
+    // Fit resize claims block once and resizes PTY; subsequent resizes don't re-claim.
+    s.fit_resize(64, 28).await.unwrap();
+    s.fit_resize(72, 30).await.unwrap();
+    assert_eq!(m.calls("session.own_block").len(), 1);
+    assert_eq!(m.calls("com.superlogical.terminal.resize").len(), 2);
+    assert!(matches!(s.next().await.unwrap(), Some(::rex::data::TerminalChunk::Resize(r)) if r.cols == 64 && r.rows == 28));
+    assert!(matches!(s.next().await.unwrap(), Some(::rex::data::TerminalChunk::Resize(r)) if r.cols == 72 && r.rows == 30));
+
+    // Explicit disown releases ownership immediately; calling disown twice is a no-op.
+    s.disown().await.unwrap();
+    s.disown().await.unwrap();
+    assert_eq!(m.calls("session.disown_block").len(), 1);
+
+    // Re-claim via fit_resize, then close -> automatically disowns before detaching!
+    s.fit_resize(80, 24).await.unwrap();
+    assert_eq!(m.calls("session.own_block").len(), 2);
+    s.close().await.unwrap();
+    assert_eq!(m.calls("session.disown_block").len(), 2);
+    assert!(m.attached_sessions().is_empty());
+}
+
+/// `LiveTerminalStream::next_vt_chunk` strips Rex's binary `GHOSTSNP` initial
+/// snapshot (even split across chunks), reorders initial `Resize` + `Theme`
+/// ahead of a clean `com.superlogical.terminal.format(format="vt")` `Replace`
+/// snapshot, forwards live VT output untouched, and re-emits clean reflowed
+/// `Replace` snapshots on subsequent live `Resize` events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_terminal_stream_filters_ghostsnp_and_replaces_with_clean_vt() {
+    let mut w = world();
+    w["sessions"][0]["windows"][0]["blocks"][0]["screen_vt"] = json!("\x1b[32mclean-vt-snapshot\x1b[0m\r\n");
+    let m = MockRex::start(w).await;
+    let a = api(&m).await;
+
+    let mut s = a.terminal_stream("session:wh", "block:ship").await.unwrap().expect("live stream");
+    let ms = m.next_terminal_stream().await;
+
+    // Simulate real Rex wire sequence: split GHOSTSNP header + binary garbage -> Resize -> Theme -> live VT.
+    ms.push(b"GHOST");
+    ms.push(b"SNP\x01\x00\x00\x03\x04binary-struct-payload");
+    ms.push_rex_message(json!({ "type": "resize", "cols": 134, "rows": 69 }));
+    ms.push_rex_message(json!({ "type": "theme", "foreground": "#d6dee8", "background": "#0b0e14", "cursor": "#ff7a1a", "palette": ["0=#151b26"] }));
+    ms.push(b"live-vt-after-snap");
+
+    assert!(matches!(s.next_vt_chunk().await.unwrap(), Some(LiveTerminalEvent::Resize(r)) if r.cols == 134 && r.rows == 69));
+    assert!(matches!(s.next_vt_chunk().await.unwrap(), Some(LiveTerminalEvent::Theme(t)) if t.background.as_deref() == Some("#0b0e14")));
+    assert!(matches!(s.next_vt_chunk().await.unwrap(), Some(LiveTerminalEvent::Replace(b)) if b.as_ref() == b"\x1b[32mclean-vt-snapshot\x1b[0m\r\n"));
+    assert!(matches!(s.next_vt_chunk().await.unwrap(), Some(LiveTerminalEvent::Output(b)) if b.as_ref() == b"live-vt-after-snap"));
+
+    // Subsequent live resize streams cleanly as Resize (browser libghostty-vt
+    // reflows locally in <1ms without re-fetching a full format_vt snapshot).
+    ms.push_rex_message(json!({ "type": "resize", "cols": 80, "rows": 24 }));
+    ms.push(b"after-resize");
+    assert!(matches!(s.next_vt_chunk().await.unwrap(), Some(LiveTerminalEvent::Resize(r)) if r.cols == 80 && r.rows == 24));
+    assert!(matches!(s.next_vt_chunk().await.unwrap(), Some(LiveTerminalEvent::Output(b)) if b.as_ref() == b"after-resize"));
+
+    s.close().await.unwrap();
+}
+
 /// Concurrent `attach_session` callers serialize on the per-session lock so
 /// Rex only receives one `session.attach` RPC, and detaches only once all drop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

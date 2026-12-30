@@ -29,8 +29,8 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use super::Worker;
-use super::rex::LiveTerminalStream;
-use crate::control::terminal::{ControlWsMsg, MAX_WS_FRAME_BYTES, WorkerWsMsg};
+use super::rex::{LiveTerminalEvent, LiveTerminalStream};
+use crate::control::terminal::{ControlWsMsg, MAX_WS_FRAME_BYTES, TERMINAL_CAPS_HEADER, TERMINAL_SIZE_HEADER, WorkerWsMsg};
 use crate::control::worker_api::sign_request;
 use crate::execution::codes::ErrorCode;
 use crate::execution::ids::{BindingId, CommandId, ControlId};
@@ -202,6 +202,10 @@ pub async fn open_stream(w: &Worker, control: ControlId, rpc_id: CommandId, stre
         }
     };
 
+    // Query initial authoritative PTY size before opening WS so the browser sizes
+    // its WASM grid before painting frame 0 (ignored by older hubs).
+    let initial_size = live_stream.size().await.ok();
+
     // Sign the upgrade request using the exact shared `worker_api::sign_request` helper.
     let key = w.signer.key();
     let signed = sign_request(&key, pin.control, pin.worker, pin.enrollment, "GET", &path, &[], crate::time::unix_ms());
@@ -209,6 +213,12 @@ pub async fn open_stream(w: &Worker, control: ControlId, rpc_id: CommandId, stre
         if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
             req.headers_mut().insert(name, val);
         }
+    }
+    req.headers_mut().insert(HeaderName::from_static(TERMINAL_CAPS_HEADER), HeaderValue::from_static("resize"));
+    if let Some((cols, rows)) = initial_size
+        && let Ok(val) = HeaderValue::from_str(&format!("{cols}x{rows}"))
+    {
+        req.headers_mut().insert(HeaderName::from_static(TERMINAL_SIZE_HEADER), val);
     }
 
     let mut ws_cfg = WebSocketConfig::default();
@@ -247,7 +257,7 @@ async fn drive_worker_ws(
     control: ControlId,
     stream_id: CommandId,
     binding: BindingId,
-    session: String,
+    _session: String,
     block: String,
     mut live_stream: LiveTerminalStream,
     ws_stream: ClientWs,
@@ -282,9 +292,9 @@ async fn drive_worker_ws(
                     break;
                 }
             }
-            chunk = live_stream.next() => {
+            chunk = live_stream.next_vt_chunk() => {
                 match chunk {
-                    Ok(Some(::rex::data::TerminalChunk::Output(bytes))) => {
+                    Ok(Some(LiveTerminalEvent::Output(bytes) | LiveTerminalEvent::Replace(bytes))) => {
                         let mut failed = false;
                         for slice in bytes.chunks(OUTPUT_CHUNK_BYTES) {
                             if ws_tx.send(Message::Binary(slice.to_vec().into())).await.is_err() {
@@ -296,7 +306,7 @@ async fn drive_worker_ws(
                             break;
                         }
                     }
-                    Ok(Some(::rex::data::TerminalChunk::Resize(r))) => {
+                    Ok(Some(LiveTerminalEvent::Resize(r))) => {
                         let msg = WorkerWsMsg::Resize { cols: r.cols, rows: r.rows };
                         if let Ok(txt) = serde_json::to_string(&msg)
                             && ws_tx.send(Message::Text(txt.into())).await.is_err()
@@ -304,7 +314,7 @@ async fn drive_worker_ws(
                             break;
                         }
                     }
-                    Ok(Some(::rex::data::TerminalChunk::Theme(t))) => {
+                    Ok(Some(LiveTerminalEvent::Theme(t))) => {
                         let msg = WorkerWsMsg::Theme { fg: t.foreground, bg: t.background, cursor: t.cursor, palette: t.palette, scheme: t.scheme };
                         if let Ok(txt) = serde_json::to_string(&msg)
                             && ws_tx.send(Message::Text(txt.into())).await.is_err()
@@ -312,7 +322,7 @@ async fn drive_worker_ws(
                             break;
                         }
                     }
-                    Ok(Some(::rex::data::TerminalChunk::ChildExited { exit_code })) => {
+                    Ok(Some(LiveTerminalEvent::ChildExited { exit_code })) => {
                         let msg = WorkerWsMsg::Exit { code: exit_code };
                         if let Ok(txt) = serde_json::to_string(&msg)
                             && ws_tx.send(Message::Text(txt.into())).await.is_err()
@@ -320,7 +330,6 @@ async fn drive_worker_ws(
                             break;
                         }
                     }
-                    Ok(Some(_)) => {}
                     Ok(None) => {
                         if let Ok(txt) = serde_json::to_string(&WorkerWsMsg::End { reason: None }) {
                             let _ = ws_tx.send(Message::Text(txt.into())).await;
@@ -353,8 +362,9 @@ async fn drive_worker_ws(
                                 } else if data.len() > crate::server::MAX_TERMINAL_INPUT {
                                     Err(anyhow::anyhow!("terminal input chunk is too large"))
                                 } else {
-                                    match tokio::time::timeout(FAST_WRITE_TIMEOUT, super::rpc::write_terminal_input(&w.rex, &session, &block, &data)).await {
-                                        Ok(r) => r,
+                                    match tokio::time::timeout(FAST_WRITE_TIMEOUT, live_stream.write(&data)).await {
+                                        Ok(Ok(_)) => Ok(()),
+                                        Ok(Err(e)) => Err(e),
                                         Err(_) => Err(anyhow::anyhow!("writing to Rex pane timed out")),
                                     }
                                 };
@@ -367,6 +377,16 @@ async fn drive_worker_ws(
                                 {
                                     break;
                                 }
+                            }
+                            ControlWsMsg::Resize { cols, rows } => {
+                                if let Err(e) = tokio::time::timeout(FAST_WRITE_TIMEOUT, live_stream.fit_resize(cols, rows)).await {
+                                    say!("worker: live terminal fit_resize timed out for {block}: {e}");
+                                } else {
+                                    // Best-effort: Rex pushes a Resize chunk back on the stream when applied.
+                                }
+                            }
+                            ControlWsMsg::Disown => {
+                                let _ = tokio::time::timeout(FAST_WRITE_TIMEOUT, live_stream.disown()).await;
                             }
                             ControlWsMsg::Close => {
                                 let _ = ws_tx.send(Message::Close(None)).await;

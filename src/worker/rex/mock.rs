@@ -332,6 +332,49 @@ impl MockRex {
             }
             Ok(json!({}))
         });
+        self.on("session.own_block", |w, p| {
+            let sid = p["session_id"].as_str().unwrap_or_default().to_string();
+            let blocks: Vec<Value> = p["block_ids"].as_array().cloned().unwrap_or_default();
+            push(&mut w["owned_blocks"], json!({ "session": sid, "block_ids": blocks, "mode": p["mode"] }));
+            let listed: Vec<Value> = blocks.into_iter().filter_map(|b| b.as_str().map(|id| json!({ "block_id": id, "owner": "client:mock" }))).collect();
+            Ok(json!({ "blocks": listed }))
+        });
+        self.on("session.disown_block", |w, p| {
+            let sid = p["session_id"].as_str().unwrap_or_default().to_string();
+            let blocks: Vec<Value> = p["block_ids"].as_array().cloned().unwrap_or_default();
+            push(&mut w["disowned_blocks"], json!({ "session": sid, "block_ids": blocks }));
+            Ok(json!({}))
+        });
+        {
+            let streams = self.streams.clone();
+            self.on(&format!("{TERMINAL}.resize"), move |w, p| {
+                let (sid, bid) = (p["session_id"].as_str().unwrap_or_default().to_string(), p["block_id"].as_str().unwrap_or_default().to_string());
+                let blk = block_mut(w, &sid, &bid).ok_or_else(|| err(ErrorCode::NotFound, 404, "no such block"))?;
+                let cols = p["args"]["columns"].as_u64().unwrap_or(80);
+                let rows = p["args"]["rows"].as_u64().unwrap_or(24);
+                blk["cols"] = json!(cols);
+                blk["rows"] = json!(rows);
+                push(&mut w["resized"], json!({ "session": sid, "block": bid, "columns": cols, "rows": rows }));
+                for (s, b, stream) in streams.lock().unwrap().iter() {
+                    if *s == sid && *b == bid {
+                        stream.push_rex_message(json!({ "type": "resize", "cols": cols, "rows": rows }));
+                    }
+                }
+                Ok(json!({}))
+            });
+        }
+        self.on_block("size", |b, _, _| {
+            let cols = b["cols"].as_u64().unwrap_or(120);
+            let rows = b["rows"].as_u64().unwrap_or(40);
+            Ok(json!({
+                "columns": cols,
+                "rows": rows,
+                "cell_width_px": 8,
+                "cell_height_px": 16,
+                "owner": null,
+                "desired": [],
+            }))
+        });
         self.on("session.set_block_label", |w, p| {
             let b = block_mut(w, p["session_id"].as_str().unwrap_or_default(), p["block_id"].as_str().unwrap_or_default())
                 .ok_or_else(|| err(ErrorCode::NotFound, 404, "no such block"))?;

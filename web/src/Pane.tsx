@@ -37,6 +37,9 @@ import { go, useHub } from "./live";
 import { AgentTerminal } from "./Terminal";
 import {
   clampDrawerHeight,
+  clampFontSize,
+  DEFAULT_DESKTOP_FONT_SIZE,
+  DEFAULT_MOBILE_FONT_SIZE,
   loadTermPrefs,
   saveTermPrefs,
   type TermPrefs,
@@ -74,6 +77,25 @@ export function PaneProvider({ children }: { children: ReactNode }) {
   const [prefs, setPrefsState] = useState<TermPrefs>(() => loadTermPrefs());
   const [target, setTarget] = useState<{ id: string; block?: string } | null>(null);
 
+  // Pre-warm the Ghostty WASM module on idle so opening the first terminal is instant.
+  useEffect(() => {
+    const warm = () => {
+      void import("./ghostty-surface")
+        .then((m) => m.loadGhosttyModule())
+        .catch(() => {});
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === "function") {
+      const id = w.requestIdleCallback(warm, { timeout: 2000 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(warm, 1200);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   const setPrefs = useCallback((patch: Partial<TermPrefs>) => {
     setPrefsState((prev) => {
       const next: TermPrefs = {
@@ -84,6 +106,12 @@ export function PaneProvider({ children }: { children: ReactNode }) {
             ? clampDrawerHeight(patch.drawerHeight, typeof window !== "undefined" ? window.innerHeight : undefined)
             : prev.drawerHeight,
       };
+      if (patch.fontSize !== undefined) {
+        next.fontSize = clampFontSize(patch.fontSize, DEFAULT_DESKTOP_FONT_SIZE);
+      }
+      if (patch.mobileFontSize !== undefined) {
+        next.mobileFontSize = clampFontSize(patch.mobileFontSize, DEFAULT_MOBILE_FONT_SIZE);
+      }
       saveTermPrefs(next);
       return next;
     });
@@ -295,6 +323,7 @@ function TerminalDrawer({
   const [switcherPos, setSwitcherPos] = useState<{ top?: number; bottom?: number; left: number } | null>(null);
   const switcherRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const drawerRef = useRef<HTMLElement>(null);
   const dragging = useRef(false);
 
   // Escape closes the drawer ONLY when focus isn't inside the Ghostty terminal
@@ -308,7 +337,7 @@ function TerminalDrawer({
         return;
       }
       const active = document.activeElement as HTMLElement | null;
-      if (active?.closest(".gt-host") || active?.closest(".gt-compose")) return;
+      if (active?.closest(".gt-host") || active?.closest(".gt-compose") || active?.closest(".gt-search")) return;
       e.preventDefault();
       onClose();
     };
@@ -331,17 +360,26 @@ function TerminalDrawer({
     setMaximized(false);
     document.body.style.userSelect = "none";
     document.body.style.cursor = "ns-resize";
+    let latestH = prefs.drawerHeight;
+    let frame = 0;
     const onMove = (ev: MouseEvent) => {
       if (!dragging.current) return;
-      const nextH = window.innerHeight - ev.clientY - 8;
-      onPrefs({ drawerHeight: clampDrawerHeight(nextH, window.innerHeight) });
+      latestH = clampDrawerHeight(window.innerHeight - ev.clientY - 8, window.innerHeight);
+      if (!frame) {
+        frame = window.requestAnimationFrame(() => {
+          frame = 0;
+          if (drawerRef.current) drawerRef.current.style.height = `${latestH}px`;
+        });
+      }
     };
     const onUp = () => {
       dragging.current = false;
+      window.cancelAnimationFrame(frame);
       document.body.style.userSelect = "";
       document.body.style.cursor = "";
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      onPrefs({ drawerHeight: latestH });
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
@@ -413,6 +451,7 @@ function TerminalDrawer({
 
   return (
     <aside
+      ref={drawerRef}
       className={`gt-drawer${phone ? " is-phone" : maximized ? " is-max" : ""}`}
       style={phone || maximized ? undefined : { height: `${prefs.drawerHeight}px` }}
       role="dialog"
@@ -431,6 +470,7 @@ function TerminalDrawer({
         key={`${id}::${block ?? ""}`}
         id={id}
         block={block}
+        maximized={maximized}
         autoFocus={!phone}
         agentSwitcher={switcherNode}
         onOpenDocket={() => {

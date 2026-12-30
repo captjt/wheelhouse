@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Path, State};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -58,7 +59,13 @@ pub const FAST_INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded channel depth between worker WebSocket reader and browser SSE writer.
 pub const EVENT_CHANNEL_CAP: usize = 64;
 /// Bounded channel depth for fast-path input writes into one live WebSocket.
-pub const INPUT_CHANNEL_CAP: usize = 32;
+pub const INPUT_CHANNEL_CAP: usize = 128;
+/// Header sent by workers on `GET /worker/v1/terminal/{stream_id}` announcing
+/// optional stream control extensions (e.g. `resize`). Older hubs ignore it.
+pub const TERMINAL_CAPS_HEADER: &str = "x-wh-terminal-caps";
+/// Optional header carrying initial Rex PTY dimensions (`<cols>x<rows>`) on
+/// `GET /worker/v1/terminal/{stream_id}` so browser viewers size WASM before frame 0.
+pub const TERMINAL_SIZE_HEADER: &str = "x-wh-terminal-size";
 
 /// Text JSON frame sent from worker -> control plane over `/worker/v1/terminal/{stream_id}`.
 /// Raw VT output bytes travel in Binary WebSocket frames (chunked <= 48 KiB).
@@ -102,6 +109,8 @@ pub enum WorkerWsMsg {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlWsMsg {
     Input { seq: u64, data: String },
+    Resize { cols: u32, rows: u32 },
+    Disown,
     Close,
 }
 
@@ -126,9 +135,10 @@ pub enum FastInputOutcome {
     NoStream,
 }
 
-struct FastInput {
-    data: String,
-    ack_tx: oneshot::Sender<std::result::Result<(), String>>,
+enum StreamCmd {
+    Input { data: String, ack_tx: Option<oneshot::Sender<std::result::Result<(), String>>> },
+    Resize { cols: u32, rows: u32 },
+    Disown,
 }
 
 struct PendingStream {
@@ -141,7 +151,7 @@ struct PendingStream {
 struct ActiveStream {
     worker: WorkerId,
     binding: BindingId,
-    input_tx: mpsc::Sender<FastInput>,
+    cmd_tx: mpsc::Sender<StreamCmd>,
     close_tx: watch::Sender<bool>,
 }
 
@@ -188,8 +198,43 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct AttachedStream {
     pub stream_id: CommandId,
     pub event_rx: mpsc::Receiver<TerminalEvent>,
+    pub initial_size: Option<(u32, u32)>,
+    cmd_tx: mpsc::Sender<StreamCmd>,
+    supports_resize: bool,
     streams: TerminalStreams,
     close_tx: watch::Sender<bool>,
+}
+
+impl AttachedStream {
+    /// Whether the remote worker supports Fit `Resize` / `Disown` frames over
+    /// this live WebSocket (`x-wh-terminal-caps: resize`).
+    pub fn supports_resize(&self) -> bool {
+        self.supports_resize
+    }
+
+    /// Pipeline raw terminal input directly onto this stream's worker WebSocket
+    /// without blocking the browser on per-keystroke HTTP round-trips.
+    pub async fn send_input(&self, data: String) -> bool {
+        self.cmd_tx.send(StreamCmd::Input { data, ack_tx: None }).await.is_ok()
+    }
+
+    /// Request Fit resize on the remote worker's Rex pane (no-op if the worker
+    /// doesn't support live resize).
+    pub async fn send_resize(&self, cols: u32, rows: u32) -> bool {
+        if !self.supports_resize {
+            return false;
+        }
+        self.cmd_tx.send(StreamCmd::Resize { cols, rows }).await.is_ok()
+    }
+
+    /// Release Fit ownership on the remote worker's Rex pane so Rex.app takes
+    /// back its desktop size.
+    pub async fn send_disown(&self) -> bool {
+        if !self.supports_resize {
+            return false;
+        }
+        self.cmd_tx.send(StreamCmd::Disown).await.is_ok()
+    }
 }
 
 impl Drop for AttachedStream {
@@ -223,7 +268,7 @@ impl Drop for PendingGuard {
 struct ClaimedStream {
     stream_id: CommandId,
     event_tx: mpsc::Sender<TerminalEvent>,
-    input_rx: mpsc::Receiver<FastInput>,
+    cmd_rx: mpsc::Receiver<StreamCmd>,
     close_rx: watch::Receiver<bool>,
     cfg: Config,
 }
@@ -275,8 +320,8 @@ impl TerminalStreams {
     }
 
     /// Verify `worker` owns pending `stream_id`, promote it to active, and bridge
-    /// its event channel to the waiting browser SSE task.
-    fn claim(&self, stream_id: CommandId, worker: WorkerId) -> std::result::Result<ClaimedStream, ApiError> {
+    /// its event channel to the waiting browser SSE/WS task.
+    fn claim(&self, stream_id: CommandId, worker: WorkerId, supports_resize: bool, initial_size: Option<(u32, u32)>) -> std::result::Result<ClaimedStream, ApiError> {
         let now_ms = crate::time::unix_ms();
         let mut st = lock(&self.0);
         let Some(p) = st.pending.get(&stream_id) else {
@@ -296,14 +341,14 @@ impl TerminalStreams {
         }
         let cfg = st.cfg;
         let (event_tx, event_rx) = mpsc::channel(cfg.event_channel_cap);
-        let (input_tx, input_rx) = mpsc::channel(INPUT_CHANNEL_CAP);
+        let (cmd_tx, cmd_rx) = mpsc::channel(INPUT_CHANNEL_CAP);
         let (close_tx, close_rx) = watch::channel(false);
-        let attached = AttachedStream { stream_id, event_rx, streams: self.clone(), close_tx: close_tx.clone() };
+        let attached = AttachedStream { stream_id, event_rx, initial_size, cmd_tx: cmd_tx.clone(), supports_resize, streams: self.clone(), close_tx: close_tx.clone() };
         if p.attach_tx.send(attached).is_err() {
             return Err(api_error(ErrorCode::Gone, "The viewer closed before the terminal stream attached."));
         }
-        st.active.insert(stream_id, ActiveStream { worker, binding: p.binding, input_tx, close_tx });
-        Ok(ClaimedStream { stream_id, event_tx, input_rx, close_rx, cfg })
+        st.active.insert(stream_id, ActiveStream { worker, binding: p.binding, cmd_tx, close_tx });
+        Ok(ClaimedStream { stream_id, event_tx, cmd_rx, close_rx, cfg })
     }
 
     /// Close one stream cleanly (if pending or active).
@@ -342,15 +387,15 @@ impl TerminalStreams {
     /// Forward raw terminal input down an already-open live WebSocket for `(worker, binding)`
     /// to avoid an `/worker/v1/exchange` round trip.
     pub async fn try_fast_input(&self, worker: WorkerId, binding: BindingId, data: &str) -> FastInputOutcome {
-        let input_tx = {
+        let cmd_tx = {
             let st = lock(&self.0);
-            st.active.values().find(|a| a.worker == worker && a.binding == binding).map(|a| a.input_tx.clone())
+            st.active.values().find(|a| a.worker == worker && a.binding == binding).map(|a| a.cmd_tx.clone())
         };
-        let Some(input_tx) = input_tx else {
+        let Some(cmd_tx) = cmd_tx else {
             return FastInputOutcome::NoStream;
         };
         let (ack_tx, ack_rx) = oneshot::channel();
-        if input_tx.try_send(FastInput { data: data.to_string(), ack_tx }).is_err() {
+        if cmd_tx.try_send(StreamCmd::Input { data: data.to_string(), ack_tx: Some(ack_tx) }).is_err() {
             return FastInputOutcome::NoStream;
         }
         match tokio::time::timeout(FAST_INPUT_TIMEOUT, ack_rx).await {
@@ -461,6 +506,7 @@ pub async fn ws_route(
     Extension(who): Extension<Authed>,
     Extension(named): Extension<BodyHash>,
     Path(raw_stream_id): Path<String>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     if who.is_provider() {
@@ -473,8 +519,15 @@ pub async fn ws_route(
         Ok(id) => id,
         Err(_) => return deny(api_error(ErrorCode::Malformed, "Invalid terminal stream ID.").into()),
     };
+    let supports_resize = headers.get(TERMINAL_CAPS_HEADER).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|c| c.trim().eq_ignore_ascii_case("resize")));
+    let initial_size = headers.get(TERMINAL_SIZE_HEADER).and_then(|v| v.to_str().ok()).and_then(|s| {
+        let (c, r) = s.split_once('x')?;
+        let cols: u32 = c.trim().parse().ok()?;
+        let rows: u32 = r.trim().parse().ok()?;
+        if (20..=1000).contains(&cols) && (4..=500).contains(&rows) { Some((cols, rows)) } else { None }
+    });
     let streams = shared.lock().terminal_streams.clone();
-    let claimed = match streams.claim(stream_id, who.worker) {
+    let claimed = match streams.claim(stream_id, who.worker, supports_resize, initial_size) {
         Ok(c) => c,
         Err(e) => return deny(e.into()),
     };
@@ -490,7 +543,7 @@ async fn send_event_bounded(tx: &mpsc::Sender<TerminalEvent>, ev: TerminalEvent,
 }
 
 async fn drive_server_ws(streams: TerminalStreams, claimed: ClaimedStream, socket: WebSocket) {
-    let ClaimedStream { stream_id, event_tx, mut input_rx, mut close_rx, cfg } = claimed;
+    let ClaimedStream { stream_id, event_tx, mut cmd_rx, mut close_rx, cfg } = claimed;
     let _active = ActiveGuard { streams, stream_id };
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut keepalive = tokio::time::interval(cfg.keepalive_interval);
@@ -530,14 +583,23 @@ async fn drive_server_ws(streams: TerminalStreams, claimed: ClaimedStream, socke
                     break;
                 }
             }
-            fast = input_rx.recv() => {
-                let Some(fast) = fast else { continue };
-                let seq = next_seq;
-                next_seq = next_seq.wrapping_add(1).max(1);
-                let Ok(txt) = serde_json::to_string(&ControlWsMsg::Input { seq, data: fast.data }) else {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { continue };
+                let msg = match cmd {
+                    StreamCmd::Input { data, ack_tx } => {
+                        let seq = next_seq;
+                        next_seq = next_seq.wrapping_add(1).max(1);
+                        if let Some(tx) = ack_tx {
+                            pending_inputs.insert(seq, tx);
+                        }
+                        ControlWsMsg::Input { seq, data }
+                    }
+                    StreamCmd::Resize { cols, rows } => ControlWsMsg::Resize { cols, rows },
+                    StreamCmd::Disown => ControlWsMsg::Disown,
+                };
+                let Ok(txt) = serde_json::to_string(&msg) else {
                     continue;
                 };
-                pending_inputs.insert(seq, fast.ack_tx);
                 if ws_tx.send(Message::Text(txt.into())).await.is_err() {
                     // Dropping `pending_inputs` signals NoStream fallback.
                     break;

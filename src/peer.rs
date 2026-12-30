@@ -313,9 +313,11 @@ pub fn acts_on_admin(method: &Method, path: &str) -> bool {
 /// - `POST /api/dockets/{id}/keys`
 /// - `POST /api/dockets/{id}/terminal/input`
 /// - `GET /api/dockets/{id}/terminal/stream`
+/// - `GET /api/dockets/{id}/terminal/ws`
 /// - `POST /api/v1/bindings/{binding}/keys`
 /// - `POST /api/v1/bindings/{binding}/terminal/input`
 /// - `GET /api/v1/bindings/{binding}/terminal/stream`
+/// - `GET /api/v1/bindings/{binding}/terminal/ws`
 pub fn acts_on_terminal(method: &Method, path: &str) -> bool {
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
     match *method {
@@ -326,7 +328,13 @@ pub fn acts_on_terminal(method: &Method, path: &str) -> bool {
                 | ["", "api", "v1", "bindings", _, "keys"]
                 | ["", "api", "v1", "bindings", _, "terminal", "input"]
         ),
-        Method::GET => matches!(parts.as_slice(), ["", "api", "dockets", _, "terminal", "stream"] | ["", "api", "v1", "bindings", _, "terminal", "stream"]),
+        Method::GET => matches!(
+            parts.as_slice(),
+            ["", "api", "dockets", _, "terminal", "stream"]
+                | ["", "api", "dockets", _, "terminal", "ws"]
+                | ["", "api", "v1", "bindings", _, "terminal", "stream"]
+                | ["", "api", "v1", "bindings", _, "terminal", "ws"]
+        ),
         _ => false,
     }
 }

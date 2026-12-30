@@ -90,6 +90,15 @@
   color: var(--error);
 }
 
+.gt-live-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--working);
+  box-shadow: 0 0 0 2px color-mix(in oklch, var(--working) 22%, transparent);
+}
+
 .gt-conn-pill {
   flex: none;
   padding: 1px 6px;
@@ -98,6 +107,65 @@
   border: 1px solid var(--line);
   font-size: 10.5px;
   color: var(--muted);
+}
+.gt-conn-pill.is-poll {
+  color: var(--blocked);
+  border-color: color-mix(in oklch, var(--blocked) 40%, var(--line));
+  background: var(--warning-tint);
+}
+
+.gt-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--control);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.gt-mode-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+  border-color: var(--line-2);
+}
+.gt-mode-btn.is-fit {
+  color: var(--link);
+  border-color: color-mix(in oklch, var(--link) 45%, var(--line));
+  background: var(--accent-soft);
+}
+.gt-mode-dims {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  opacity: 0.85;
+}
+
+.gt-font-group {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  overflow: hidden;
+  margin-right: 2px;
+}
+.gt-font-btn {
+  height: 20px;
+  padding: 0 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--muted);
+  background: transparent;
+}
+.gt-font-btn + .gt-font-btn {
+  border-left: 1px solid var(--line);
+}
+.gt-font-btn:hover {
+  background: var(--hover);
+  color: var(--text);
 }
 
 .gt-head-right {
@@ -228,6 +296,7 @@
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+  overscroll-behavior: contain;
   background: #141416;
 }
 
@@ -236,14 +305,104 @@
   inset: 0;
   padding: 8px 10px 6px;
   overflow: hidden;
+  overscroll-behavior: contain;
   outline: none;
   cursor: text;
   touch-action: none;
 }
 
-/* Keep Ghostty's hidden input textarea at 16px so iOS Safari never auto-zooms on tap. */
-.gt-host textarea {
+.gt-canvas {
+  display: block;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Hidden 16px textarea pinned inside the terminal so iOS Safari never auto-zooms
+   or scrolls the viewport when opening the soft keyboard. */
+.gt-input {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  opacity: 0;
   font-size: 16px !important;
+  line-height: 1;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.gt-scrollbar {
+  position: absolute;
+  top: 4px;
+  right: 0;
+  bottom: 4px;
+  width: 12px;
+  padding: 0 3px;
+  cursor: default;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+  z-index: 3;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.gt-host:hover .gt-scrollbar.has-scroll,
+.gt-scrollbar.is-visible,
+.gt-scrollbar.is-dragging {
+  opacity: 1;
+}
+.gt-scroll-thumb {
+  width: 5px;
+  margin-left: auto;
+  border-radius: 999px;
+  background: color-mix(in oklch, var(--text) 30%, transparent);
+  transition: width 0.12s ease, background-color 0.12s ease;
+  will-change: transform;
+}
+.gt-scrollbar:hover .gt-scroll-thumb,
+.gt-scrollbar.is-dragging .gt-scroll-thumb {
+  width: 7px;
+  background: color-mix(in oklch, var(--text) 52%, transparent);
+}
+
+.gt-hscrollbar {
+  position: absolute;
+  left: 6px;
+  right: 14px;
+  bottom: 1px;
+  height: 10px;
+  padding: 3px 0;
+  cursor: default;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+  z-index: 3;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.gt-host:hover .gt-hscrollbar.has-scroll,
+.gt-hscrollbar.is-visible,
+.gt-hscrollbar.is-dragging {
+  opacity: 1;
+}
+.gt-hscroll-thumb {
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in oklch, var(--text) 32%, transparent);
+  transition: height 0.12s ease, background-color 0.12s ease;
+  will-change: transform;
+}
+.gt-hscrollbar:hover .gt-hscroll-thumb,
+.gt-hscrollbar.is-dragging .gt-hscroll-thumb {
+  height: 6px;
+  background: color-mix(in oklch, var(--text) 52%, transparent);
 }
 
 .gt-overlay {
@@ -270,19 +429,121 @@
   right: 14px;
   bottom: 12px;
   z-index: 5;
-  width: 30px;
+  min-width: 30px;
   height: 30px;
+  padding: 0 7px;
   border-radius: 999px;
-  display: inline-grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   background: var(--popover);
   border: 1px solid var(--line-2);
   color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
   box-shadow: var(--shadow);
+}
+.gt-jump.has-new {
+  padding: 0 11px;
+  border-color: color-mix(in oklch, var(--accent) 55%, var(--line-2));
+  color: var(--accent);
 }
 .gt-jump:hover {
   border-color: var(--focus);
   color: var(--accent);
+}
+
+/* ---- Floating ⌘F Terminal Search Bar & URL Hover Preview Pill ---- */
+
+.gt-search {
+  position: absolute;
+  top: 8px;
+  right: 12px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 5px 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  background: color-mix(in oklch, var(--popover) 94%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow);
+  color: var(--muted);
+  animation: pop 0.09s ease-out;
+}
+.gt-search-input {
+  width: 176px;
+  max-width: 44vw;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: 12.5px/1.3 var(--sans);
+  padding: 2px 2px;
+}
+.gt-search-input::placeholder {
+  color: var(--faint);
+}
+.gt-search-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  padding: 0 3px;
+  white-space: nowrap;
+}
+.gt-search-count.is-empty {
+  color: var(--error);
+}
+.gt-search-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  color: var(--text-2);
+}
+.gt-search-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.gt-search-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.gt-url-tip {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 5;
+  max-width: calc(100% - 88px);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line-2);
+  background: color-mix(in oklch, var(--popover) 92%, transparent);
+  backdrop-filter: blur(6px);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+}
+.gt-url-text {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gt-url-hint {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--muted);
 }
 
 /* ---- Contextual Blocked Action Strip (shown ONLY when agent is blocked) ---- */
@@ -413,6 +674,9 @@
   gap: 4px;
   overflow-x: auto;
   scrollbar-width: none;
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 14px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 14px), transparent 100%);
+  padding-right: 10px;
 }
 .gt-mobile-keys::-webkit-scrollbar {
   display: none;
@@ -436,6 +700,7 @@
 }
 .gt-mkey:active:not(:disabled) {
   background: var(--sel);
+  transform: scale(0.95);
 }
 .gt-mkey:disabled {
   opacity: 0.4;
@@ -444,6 +709,11 @@
   color: var(--error);
 }
 .gt-mkey.tone-accent {
+  color: var(--accent);
+}
+.gt-mkey.is-armed {
+  background: var(--accent-soft);
+  border-color: color-mix(in oklch, var(--accent) 60%, var(--line-2));
   color: var(--accent);
 }
 .gt-mkey-msg {
@@ -648,9 +918,23 @@
     border: 1px solid var(--line);
   }
 
+  .gt-shell.is-embedded.is-phone .gt-head {
+    height: 32px;
+    padding: 0 8px 0 10px;
+  }
+
+  .gt-shell.is-phone .gt-mode-btn {
+    min-height: 26px;
+    height: 26px;
+    padding: 0 9px;
+    font-size: 11.5px;
+  }
+
   .gt-drawer.is-phone .gt-mkey {
-    min-height: 36px;
-    height: 36px;
+    min-height: 34px;
+    height: 34px;
+    min-width: 32px;
+    padding: 0 7px;
   }
 
   .gt-drawer.is-phone .gt-blocked .btn {
