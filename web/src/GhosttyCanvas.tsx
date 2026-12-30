@@ -59,7 +59,8 @@ export type StreamMeta = {
 
 export type GhosttyCanvasHandle = {
   sendInput: (seq: string) => void;
-  paste: (text: string) => void;
+  sendKey: (seq: string) => void;
+  paste: (text: string, opts?: { submit?: boolean }) => void;
   focus: () => void;
   blur: () => void;
   scrollToBottom: () => void;
@@ -88,7 +89,10 @@ export const GhosttyCanvas = forwardRef<
     sizeMode?: TerminalSizeMode;
     fontSize?: number;
     stickyCtrl?: boolean;
+    stickyAlt?: boolean;
     onStickyCtrlConsumed?: () => void;
+    onStickyAltConsumed?: () => void;
+    onFocusChange?: (focused: boolean) => void;
     onZoomStep?: (delta: number | "reset") => void;
     onStatusChange?: (status: StreamStatus) => void;
     onMetaChange?: (meta: StreamMeta) => void;
@@ -105,7 +109,10 @@ export const GhosttyCanvas = forwardRef<
     sizeMode = "mirror",
     fontSize,
     stickyCtrl = false,
+    stickyAlt = false,
     onStickyCtrlConsumed,
+    onStickyAltConsumed,
+    onFocusChange,
     onZoomStep,
     onStatusChange,
     onMetaChange,
@@ -147,6 +154,10 @@ export const GhosttyCanvas = forwardRef<
   onMetaRef.current = onMetaChange;
   const onStickyConsumedRef = useRef(onStickyCtrlConsumed);
   onStickyConsumedRef.current = onStickyCtrlConsumed;
+  const onStickyAltConsumedRef = useRef(onStickyAltConsumed);
+  onStickyAltConsumedRef.current = onStickyAltConsumed;
+  const onFocusChangeRef = useRef(onFocusChange);
+  onFocusChangeRef.current = onFocusChange;
   const onZoomStepRef = useRef(onZoomStep);
   onZoomStepRef.current = onZoomStep;
 
@@ -276,7 +287,11 @@ export const GhosttyCanvas = forwardRef<
     ref,
     () => ({
       sendInput,
-      paste: (text: string) => surfaceRef.current?.pasteText(text),
+      sendKey: (seq: string) => {
+        if (surfaceRef.current) surfaceRef.current.sendKey(seq);
+        else sendInput(seq);
+      },
+      paste: (text: string, opts?: { submit?: boolean }) => surfaceRef.current?.pasteText(text, opts),
       focus: () => surfaceRef.current?.focus(),
       blur: () => surfaceRef.current?.blur(),
       scrollToBottom: () => surfaceRef.current?.scrollToBottom(),
@@ -664,6 +679,8 @@ export const GhosttyCanvas = forwardRef<
             onCopy: () => toastRef.current("Copied selection"),
             onZoomStep: (delta) => onZoomStepRef.current?.(delta),
             onStickyCtrlConsumed: () => onStickyConsumedRef.current?.(),
+            onStickyAltConsumed: () => onStickyAltConsumedRef.current?.(),
+            onFocusChange: (focused) => onFocusChangeRef.current?.(focused),
             onHoverUrl: (url) => setHoverUrl(url),
             onOpenSearch: () => openSearch(),
           },
@@ -729,10 +746,14 @@ export const GhosttyCanvas = forwardRef<
     surfaceRef.current?.setReadOnly(readOnly);
   }, [readOnly]);
 
-  // Sync sticky mobile Ctrl state live.
+  // Sync sticky mobile Ctrl & Alt modifier states live.
   useEffect(() => {
     surfaceRef.current?.setStickyCtrl(stickyCtrl);
   }, [stickyCtrl]);
+
+  useEffect(() => {
+    surfaceRef.current?.setStickyAlt(stickyAlt);
+  }, [stickyAlt]);
 
   // Sync font size live.
   useEffect(() => {

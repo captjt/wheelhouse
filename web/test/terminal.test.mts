@@ -14,14 +14,17 @@ import {
   MAX_DRAWER_HEIGHT,
   MIN_DRAWER_HEIGHT,
   MOBILE_KEYS,
+  MOBILE_SYMBOL_KEYS,
   Osc8Stripper,
   WS_BIN_DATA,
   WS_BIN_REPLACE,
+  applyStickyAlt,
   applyStickyCtrl,
   clampDrawerHeight,
   clampFontSize,
   computeFitGrid,
   computeMirrorLayout,
+  computeScrubSteps,
   decodeBase64Bytes,
   decodeBinaryFrame,
   defaultSizeMode,
@@ -30,6 +33,7 @@ import {
   isTerminalInteractive,
   matchSlashCommands,
   mergeRexTheme,
+  normalizeMobilePunctuation,
   normalizeTermPrefs,
   shouldShowComposeBar,
   shouldShowMobileAccessoryBar,
@@ -323,6 +327,32 @@ test("decodeBinaryFrame, terminalWsUrl, applyStickyCtrl, and clampFontSize work 
   assert.equal(applyStickyCtrl(" "), "\x00");
   assert.equal(applyStickyCtrl("?"), "\x7f");
   assert.equal(applyStickyCtrl("1"), null);
+
+  assert.equal(applyStickyAlt("\x7f"), "\x1b\x7f");
+  assert.equal(applyStickyAlt("\x1b[D"), "\x1bb");
+  assert.equal(applyStickyAlt("\x1b[C"), "\x1bf");
+  assert.equal(applyStickyAlt("b"), "\x1bb");
+  assert.equal(applyStickyAlt("."), "\x1b.");
+  assert.equal(applyStickyAlt("\n"), null);
+
+  assert.equal(normalizeMobilePunctuation("git commit -m “hello” —amend ‘ok’…"), 'git commit -m "hello" --amend \'ok\'...');
+  assert.equal(normalizeMobilePunctuation("ls -la /tmp\u00a0foo–bar"), "ls -la /tmp foo-bar");
+  assert.equal(normalizeMobilePunctuation("plain ascii --flag"), "plain ascii --flag");
+
+  assert.ok(MOBILE_SYMBOL_KEYS.some((k) => k.seq === "/"));
+  assert.ok(MOBILE_SYMBOL_KEYS.some((k) => k.seq === "|"));
+  assert.ok(MOBILE_SYMBOL_KEYS.some((k) => k.seq === "~"));
+  assert.ok(MOBILE_KEYS.filter((k) => k.repeatable).length === 4);
+
+  const sx = computeScrubSteps(40, 3, null, 18);
+  assert.equal(sx.axis, "x");
+  assert.equal(sx.seq, "\x1b[C\x1b[C");
+  assert.equal(sx.remX, 4);
+
+  const sy = computeScrubSteps(2, -20, null, 18);
+  assert.equal(sy.axis, "y");
+  assert.equal(sy.seq, "\x1b[A");
+  assert.equal(sy.remY, -2);
 
   assert.equal(clampFontSize(5), 9);
   assert.equal(clampFontSize(99), 20);

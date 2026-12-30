@@ -37,7 +37,9 @@ import { fetchV1 } from "./book";
 import type { GhosttyCanvasHandle, StreamMeta } from "./GhosttyCanvas";
 import {
   AppAvatar,
+  IconEdit,
   IconKeyboard,
+  IconKeyboardDown,
   IconSearch,
   IconSend,
   IconSplit,
@@ -54,17 +56,147 @@ import {
   DEFAULT_DESKTOP_FONT_SIZE,
   DEFAULT_MOBILE_FONT_SIZE,
   MOBILE_KEYS,
+  MOBILE_SYMBOL_KEYS,
   clampFontSize,
+  computeScrubSteps,
   defaultSizeMode,
   isTerminalInteractive,
   matchSlashCommands,
   shouldShowComposeBar,
   shouldShowMobileAccessoryBar,
+  type MobileTermKey,
   type TerminalSizeMode,
 } from "./terminal-data";
 import { Catch, usePhone, useToast } from "./ui";
 
 const GhosttyCanvas = lazy(() => import("./GhosttyCanvas"));
+
+const tapHaptic = (ms = 4) => (navigator as Navigator & { vibrate?: (n: number) => boolean }).vibrate?.(ms);
+
+/**
+ * Repeatable & touch-scrubbable arrow key button for the mobile terminal dock:
+ * - Quick tap sends one arrow press.
+ * - Press-and-hold repeats smoothly (340ms delay, 65ms cadence).
+ * - Touch-drag across the key scrubs cursor (left/right) or history (up/down)
+ *   like the iOS spacebar trackpad without triggering accidental clicks.
+ */
+function MobileRepeatKey({
+  k,
+  disabled,
+  onFire,
+}: {
+  k: MobileTermKey;
+  disabled: boolean;
+  onFire: (seq: string) => void;
+}) {
+  const [scrubbing, setScrubbing] = useState(false);
+  const onFireRef = useRef(onFire);
+  onFireRef.current = onFire;
+
+  const stateRef = useRef({
+    holdTimer: 0,
+    repeatTimer: 0,
+    didRepeat: false,
+    didScrub: false,
+    lastX: 0,
+    lastY: 0,
+    accumX: 0,
+    accumY: 0,
+    axis: null as "x" | "y" | null,
+    suppressClickUntil: 0,
+  });
+
+  const clearTimers = useCallback(() => {
+    const s = stateRef.current;
+    window.clearTimeout(s.holdTimer);
+    window.clearInterval(s.repeatTimer);
+    s.holdTimer = 0;
+    s.repeatTimer = 0;
+  }, []);
+
+  useEffect(() => clearTimers, [clearTimers]);
+
+  return (
+    <button
+      type="button"
+      className={`gt-mkey is-repeat${scrubbing ? " is-scrubbing" : ""}${k.tone ? ` tone-${k.tone}` : ""}`}
+      disabled={disabled}
+      title={k.hint}
+      aria-label={k.hint}
+      onMouseDown={(e) => e.preventDefault()}
+      onTouchStart={(e) => {
+        if (disabled || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        const s = stateRef.current;
+        clearTimers();
+        s.didRepeat = false;
+        s.didScrub = false;
+        s.lastX = t.clientX;
+        s.lastY = t.clientY;
+        s.accumX = 0;
+        s.accumY = 0;
+        s.axis = null;
+        s.holdTimer = window.setTimeout(() => {
+          s.didRepeat = true;
+          tapHaptic(4);
+          onFireRef.current(k.seq);
+          s.repeatTimer = window.setInterval(() => {
+            tapHaptic(3);
+            onFireRef.current(k.seq);
+          }, 65);
+        }, 340);
+      }}
+      onTouchMove={(e) => {
+        if (disabled || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        const s = stateRef.current;
+        const dx = t.clientX - s.lastX;
+        const dy = t.clientY - s.lastY;
+        s.lastX = t.clientX;
+        s.lastY = t.clientY;
+        s.accumX += dx;
+        s.accumY += dy;
+        const step = computeScrubSteps(s.accumX, s.accumY, s.axis, 18);
+        if (step.axis) {
+          if (!s.didScrub) {
+            clearTimers();
+            s.didScrub = true;
+            setScrubbing(true);
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          s.axis = step.axis;
+          s.accumX = step.remX;
+          s.accumY = step.remY;
+          if (step.seq) {
+            tapHaptic(3);
+            onFireRef.current(step.seq);
+          }
+        }
+      }}
+      onTouchEnd={(e) => {
+        const s = stateRef.current;
+        clearTimers();
+        setScrubbing(false);
+        s.suppressClickUntil = performance.now() + 450;
+        if (!disabled && !s.didRepeat && !s.didScrub) {
+          e.preventDefault();
+          onFireRef.current(k.seq);
+        }
+      }}
+      onTouchCancel={() => {
+        clearTimers();
+        setScrubbing(false);
+      }}
+      onClick={() => {
+        if (disabled || performance.now() < stateRef.current.suppressClickUntil) return;
+        onFireRef.current(k.seq);
+      }}
+    >
+      {k.label}
+    </button>
+  );
+}
 
 /**
  * Clean, minimal Ghostty web terminal for any Wheelhouse agent pane.
@@ -175,13 +307,18 @@ export function AgentTerminal({
     (matchedRemote.prompt?.kind === "question" || state === "blocked");
 
   const canvasRef = useRef<GhosttyCanvasHandle>(null);
-  const composeRef = useRef<HTMLInputElement>(null);
+  const composeRef = useRef<HTMLTextAreaElement>(null);
+  const mobileKeysRef = useRef<HTMLDivElement>(null);
 
   const [composeOpen, setComposeOpen] = useState(false);
+  const [composeTarget, setComposeTarget] = useState<"pty" | "send">(() => (phone ? "pty" : "send"));
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [slashIdx, setSlashIdx] = useState(0);
   const [stickyCtrl, setStickyCtrl] = useState(false);
+  const [stickyAlt, setStickyAlt] = useState(false);
+  const [kbFocused, setKbFocused] = useState(false);
+  const [mobileDeck, setMobileDeck] = useState<"keys" | "sym">("keys");
   const [streamMeta, setStreamMeta] = useState<StreamMeta>({
     status: "loading",
     transport: "ws",
@@ -189,6 +326,36 @@ export function AgentTerminal({
     cols: 80,
     rows: 24,
   });
+
+  const effectiveComposeTarget = terminalInteractive ? composeTarget : "send";
+
+  // Auto-grow the mobile/prompt textarea cleanly between 1 and 4 lines.
+  useEffect(() => {
+    const el = composeRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(96, Math.max(24, el.scrollHeight))}px`;
+  }, [text, composeOpen]);
+
+  const submitToPty = useCallback(
+    (pressEnter: boolean) => {
+      if (readOnly) return;
+      const payload = pressEnter ? text.trimEnd() : text;
+      if (!payload) return;
+      canvasRef.current?.paste(payload, { submit: pressEnter });
+      setText("");
+      if (phone && pressEnter) {
+        setComposeOpen(false);
+      } else if (!pressEnter) {
+        canvasRef.current?.focus();
+      }
+    },
+    [readOnly, text, phone],
+  );
+
+  const handleMobileKey = useCallback((seq: string) => {
+    canvasRef.current?.sendKey(seq);
+  }, []);
 
   // Adaptive PTY sizing mode: Mirror Rex on desktop drawer (never shrinks Rex.app),
   // Fit/reflow on mobile, maximized drawer, and Docket Terminal tab (disowning on close).
@@ -527,7 +694,10 @@ export function AgentTerminal({
               sizeMode={sizeMode}
               fontSize={fontSize}
               stickyCtrl={stickyCtrl}
+              stickyAlt={stickyAlt}
               onStickyCtrlConsumed={() => setStickyCtrl(false)}
+              onStickyAltConsumed={() => setStickyAlt(false)}
+              onFocusChange={setKbFocused}
               onZoomStep={handleZoomStep}
               onMetaChange={setStreamMeta}
             />
@@ -550,10 +720,10 @@ export function AgentTerminal({
         />
       )}
 
-      {/* ---- Optional Single-Line Compose / Dictate Bar (Mobile toggle or Remote worker) ---- */}
+      {/* ---- Auto-Growing Prompt / Dictate Bar (Full iOS Autocorrect, Swipe & Voice Dictation) ---- */}
       {showCompose && (
         <div className="gt-compose-wrap">
-          {slashSuggestions.length > 0 && !whyCompose && (
+          {slashSuggestions.length > 0 && (effectiveComposeTarget === "pty" || !whyCompose) && (
             <div className="gt-slash-pop" role="listbox" aria-label="Slash commands">
               {slashSuggestions.map((s, i) => (
                 <button
@@ -578,21 +748,43 @@ export function AgentTerminal({
             className="gt-compose"
             onSubmit={(e) => {
               e.preventDefault();
-              sendMessage(false);
+              if (effectiveComposeTarget === "pty") submitToPty(true);
+              else sendMessage(false);
             }}
           >
-            <input
+            {terminalInteractive && (
+              <button
+                type="button"
+                className={`gt-compose-mode${effectiveComposeTarget === "pty" ? " is-pty" : ""}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setComposeTarget((t) => (t === "pty" ? "send" : "pty"))}
+                title={
+                  effectiveComposeTarget === "pty"
+                    ? "Typing directly into the live terminal cursor. Tap to switch to Wheelhouse message queue."
+                    : "Sending via Wheelhouse message queue / Steer. Tap to switch to direct live terminal input."
+                }
+              >
+                {effectiveComposeTarget === "pty" ? "PTY" : "Queue"}
+              </button>
+            )}
+            <textarea
               ref={composeRef}
-              type="text"
+              rows={1}
               value={text}
-              disabled={!!whyCompose}
+              autoCorrect="on"
+              autoCapitalize="sentences"
+              spellCheck
+              enterKeyHint="send"
+              disabled={effectiveComposeTarget === "send" && !!whyCompose}
               placeholder={
-                whyCompose ||
-                (matchedRemote
-                  ? `Message ${matchedRemote.alias} on ${matchedRemote.worker}…`
-                  : queues
-                    ? `Queue follow-up for ${app}…`
-                    : `Message or dictate to ${app}…`)
+                effectiveComposeTarget === "pty"
+                  ? "Dictate, swipe-type, or paste into terminal…"
+                  : whyCompose ||
+                    (matchedRemote
+                      ? `Message ${matchedRemote.alias} on ${matchedRemote.worker}…`
+                      : queues
+                        ? `Queue follow-up for ${app}…`
+                        : `Message or dictate to ${app}…`)
               }
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
@@ -613,28 +805,52 @@ export function AgentTerminal({
                     return;
                   }
                 }
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  if (effectiveComposeTarget === "pty") submitToPty(true);
+                  else sendMessage(false);
+                  return;
+                }
                 if (e.key === "Escape" && (phone || terminalInteractive)) {
                   e.preventDefault();
                   setComposeOpen(false);
                 }
               }}
             />
-            {canSteer && (
+            {effectiveComposeTarget === "pty" ? (
               <button
                 type="button"
-                className="btn btn-small gt-steer-btn"
-                disabled={!text.trim() || busy || !!whyCompose}
-                onClick={() => sendMessage(true)}
-                title="Send immediately mid-turn"
+                className="btn btn-small gt-type-btn"
+                disabled={!text || readOnly}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => submitToPty(false)}
+                title="Insert at terminal cursor without pressing Enter"
               >
-                Steer
+                Type
               </button>
+            ) : (
+              canSteer && (
+                <button
+                  type="button"
+                  className="btn btn-small gt-steer-btn"
+                  disabled={!text.trim() || busy || !!whyCompose}
+                  onClick={() => sendMessage(true)}
+                  title="Send immediately mid-turn"
+                >
+                  Steer
+                </button>
+              )
             )}
             <button
               type="submit"
               className="btn btn-small btn-primary"
-              disabled={!text.trim() || busy || !!whyCompose}
-              aria-label="Send message"
+              disabled={
+                effectiveComposeTarget === "pty"
+                  ? !text.trim() || readOnly
+                  : !text.trim() || busy || !!whyCompose
+              }
+              aria-label={effectiveComposeTarget === "pty" ? "Send to terminal" : "Send message"}
+              title={effectiveComposeTarget === "pty" ? "Paste into terminal and press Enter" : "Send message"}
             >
               <IconSend size={13} />
             </button>
@@ -642,54 +858,134 @@ export function AgentTerminal({
         </div>
       )}
 
-      {/* ---- Mobile Thin Accessory Key Bar (Rex iOS style, phone only) ---- */}
+      {/* ---- Mobile Accessory Key Dock (Keys <-> Sym, Sticky Ctrl/Alt, Repeat/Scrub Arrows, KB Toggle) ---- */}
       {shouldShowMobileAccessoryBar({ phone, isRemote, terminalInteractive }) && (
         <div className="gt-mobile-bar" role="toolbar" aria-label="Terminal keys">
-          <div className="gt-mobile-keys">
+          <div className="gt-mobile-pin">
             <button
               type="button"
-              className={`gt-mkey${stickyCtrl ? " is-armed" : ""}`}
+              className={`gt-mkey gt-mkey-kb${kbFocused ? " is-open" : ""}`}
               disabled={readOnly}
-              title="Sticky Ctrl: tap then type any letter on the keyboard"
-              aria-pressed={stickyCtrl}
+              title={kbFocused ? "Hide keyboard" : "Show keyboard"}
+              aria-label={kbFocused ? "Hide keyboard" : "Show keyboard"}
+              aria-pressed={kbFocused}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
-                setStickyCtrl((v) => !v);
-                canvasRef.current?.focus();
+                if (kbFocused) {
+                  canvasRef.current?.blur();
+                } else {
+                  setComposeOpen(false);
+                  canvasRef.current?.focus();
+                }
               }}
             >
-              Ctrl
+              {kbFocused ? <IconKeyboardDown size={15} /> : <IconKeyboard size={15} />}
             </button>
-            {MOBILE_KEYS.map((k) => (
-              <button
-                key={k.id}
-                type="button"
-                className={`gt-mkey${k.tone ? ` tone-${k.tone}` : ""}`}
-                disabled={readOnly}
-                title={k.hint}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  setStickyCtrl(false);
-                  canvasRef.current?.sendInput(k.seq);
-                }}
-              >
-                {k.label}
-              </button>
-            ))}
             <button
               type="button"
-              className="gt-mkey"
+              className={`gt-mkey gt-mkey-deck${mobileDeck === "sym" ? " on" : ""}`}
               disabled={readOnly}
-              title="Paste clipboard into terminal"
+              title={mobileDeck === "sym" ? "Switch back to control & navigation keys" : "Switch to shell symbols (/ - | ~ _ \\)"}
+              aria-label={mobileDeck === "sym" ? "Switch to Keys" : "Switch to Symbols"}
+              aria-pressed={mobileDeck === "sym"}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={handleMobilePaste}
+              onClick={() => {
+                setMobileDeck((d) => (d === "keys" ? "sym" : "keys"));
+                if (mobileKeysRef.current) mobileKeysRef.current.scrollLeft = 0;
+              }}
             >
-              Paste
+              {mobileDeck === "sym" ? "Keys" : "Sym"}
             </button>
           </div>
+
+          <div ref={mobileKeysRef} className="gt-mobile-keys">
+            {mobileDeck === "keys" ? (
+              <>
+                <button
+                  type="button"
+                  className={`gt-mkey${stickyCtrl ? " is-armed" : ""}`}
+                  disabled={readOnly}
+                  title="Sticky Ctrl: tap then type any letter or key"
+                  aria-pressed={stickyCtrl}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setStickyAlt(false);
+                    setStickyCtrl((v) => {
+                      const next = !v;
+                      if (next) canvasRef.current?.focus();
+                      return next;
+                    });
+                  }}
+                >
+                  Ctrl
+                </button>
+                <button
+                  type="button"
+                  className={`gt-mkey${stickyAlt ? " is-armed" : ""}`}
+                  disabled={readOnly}
+                  title="Sticky Alt/Option: tap then press ⌫, ←, →, or a key"
+                  aria-pressed={stickyAlt}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setStickyCtrl(false);
+                    setStickyAlt((v) => {
+                      const next = !v;
+                      if (next) canvasRef.current?.focus();
+                      return next;
+                    });
+                  }}
+                >
+                  Alt
+                </button>
+                {MOBILE_KEYS.map((k) =>
+                  k.repeatable ? (
+                    <MobileRepeatKey key={k.id} k={k} disabled={readOnly} onFire={handleMobileKey} />
+                  ) : (
+                    <button
+                      key={k.id}
+                      type="button"
+                      className={`gt-mkey${k.tone ? ` tone-${k.tone}` : ""}`}
+                      disabled={readOnly}
+                      title={k.hint}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleMobileKey(k.seq)}
+                    >
+                      {k.label}
+                    </button>
+                  ),
+                )}
+                <button
+                  type="button"
+                  className="gt-mkey"
+                  disabled={readOnly}
+                  title="Paste clipboard into terminal"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={handleMobilePaste}
+                >
+                  Paste
+                </button>
+              </>
+            ) : (
+              MOBILE_SYMBOL_KEYS.map((k) => (
+                <button
+                  key={k.id}
+                  type="button"
+                  className="gt-mkey gt-mkey-sym"
+                  disabled={readOnly}
+                  title={k.hint}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleMobileKey(k.seq)}
+                >
+                  {k.label}
+                </button>
+              ))
+            )}
+          </div>
+
           <button
             type="button"
             className={`gt-mkey gt-mkey-msg${composeOpen ? " on" : ""}`}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
               setComposeOpen((open) => {
                 const next = !open;
@@ -697,11 +993,11 @@ export function AgentTerminal({
                 return next;
               });
             }}
-            title={composeOpen ? "Hide message bar" : "Type or dictate a message"}
+            title={composeOpen ? "Hide prompt / dictate bar" : "Open prompt & dictation bar (full iOS autocorrect)"}
             aria-pressed={composeOpen}
           >
-            <IconKeyboard size={14} />
-            <span>Send</span>
+            <IconEdit size={12} />
+            <span>Prompt</span>
           </button>
         </div>
       )}
