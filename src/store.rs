@@ -363,6 +363,26 @@ CREATE TABLE IF NOT EXISTS usage (  -- derived: each transcript's model calls by
 CREATE INDEX IF NOT EXISTS usage_minute ON usage(minute);
 ";
 
+/// The schema this `wh` writes, kept in SQLite's `user_version`. Raise it
+/// with every change to `SCHEMA` or `migrate`, so an older `wh` (a
+/// downgrade, or a backup put back under a newer database) refuses the
+/// database before writing anything to it.
+///
+/// - 0: unversioned pre-release databases (migrated cleanly on open)
+/// - 1: pre-Fleet-v2 release schema
+/// - 2: Fleet v2 (`exec_*` control-plane tables, strands, `usage.worker`)
+///   and ML-DSA-65 `keys.pubkey` column
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// Refuse a database a newer `wh` wrote, before anything else touches it.
+fn check_version(conn: &Connection, path: &str) -> Result<()> {
+    let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if v > SCHEMA_VERSION {
+        bail!("{path} was written by a newer wh (schema {v}; this wh knows {SCHEMA_VERSION}). Install that version again, or a newer one");
+    }
+    Ok(())
+}
+
 /// What every entry stored gets: its journal number, the next of this
 /// store's own count (`entries_journal`), never one used before, even by an
 /// entry since dropped; and, when it came in without one (`''`: an insert
@@ -844,10 +864,12 @@ impl Store {
             std::fs::create_dir_all(dir)?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        check_version(&conn, &path.display().to_string())?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         keep_before_strands(&conn, path)?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let own = own_strand(&conn)?;
         // A store copied from a backup isn't the one the file beside it
         // names: its feed's cursors are made stale before anything is
@@ -876,6 +898,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let own = own_strand(&conn)?;
         Ok(Store {
             conn,
@@ -946,6 +969,7 @@ impl Store {
             let c = Connection::open(&tmp)?;
             let check: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(|e| not_ours(e.to_string()))?;
             ensure!(check == "ok", not_ours(format!("SQLite's check says {check}")));
+            check_version(&c, &backup.display().to_string())?;
             for table in ["meta", "entries"] {
                 let has: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [table], |r| r.get(0))?;
                 ensure!(has, not_ours(format!("it has no {table} table")));
@@ -2931,5 +2955,70 @@ mod tests {
         s.put_review_pr("o/a#5", "o/a", 5, Some("D-5"), r#"{"repo":"o/a","pr":5,"integrated_at":null}"#).unwrap();
         let keys: Vec<String> = s.review_prs_to_integrate().unwrap().into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["o/a#1", "o/a#5"], "no docket, already integrated, or unreadable: left out");
+    }
+
+    #[test]
+    fn a_database_records_its_schema_version() {
+        let dir = scratch("version");
+        let db = dir.join("wheelhouse.db");
+        let s = Store::open(&db).unwrap();
+        // Verify Fleet v2 tables and ML-DSA-65 keys.pubkey column exist at SCHEMA_VERSION.
+        let has_exec: bool = s.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='exec_runs')", [], |r| r.get(0)).unwrap();
+        assert!(has_exec, "Fleet v2 exec_runs table missing");
+        let has_pubkey = s.conn.prepare("PRAGMA table_info(keys)").unwrap().query_map([], |r| r.get::<_, String>(1)).unwrap().any(|c| c.unwrap() == "pubkey");
+        assert!(has_pubkey, "keys.pubkey column missing");
+        drop(s);
+
+        let v: i64 = Connection::open(&db).unwrap().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+
+        // An unversioned (0) or older (1) database opens cleanly and is stamped to SCHEMA_VERSION.
+        for old in [0_i64, 1_i64] {
+            Connection::open(&db).unwrap().pragma_update(None, "user_version", old).unwrap();
+            drop(Store::open(&db).unwrap());
+            let v: i64 = Connection::open(&db).unwrap().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            assert_eq!(v, SCHEMA_VERSION);
+        }
+
+        // In-memory store also stamps SCHEMA_VERSION.
+        let mem = Store::in_memory().unwrap();
+        let mv: i64 = mem.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(mv, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_database_from_a_newer_wh_is_refused_untouched() {
+        let dir = scratch("newer");
+        let db = dir.join("wheelhouse.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch("CREATE TABLE future (x INTEGER)").unwrap();
+            c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        }
+        let bytes_before = std::fs::read(&db).unwrap();
+        let e = Store::open(&db).err().expect("refused");
+        assert!(format!("{e:#}").contains("newer wh"), "{e:#}");
+        // Nothing of this wh's schema, journal mode, or sidecar files was written.
+        assert_eq!(std::fs::read(&db).unwrap(), bytes_before, "newer DB bytes must not be mutated");
+        assert!(!db.with_extension("db-wal").exists(), "WAL file must not be created for refused DB");
+        let c = Connection::open(&db).unwrap();
+        let tables: Vec<String> = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(tables, ["future"]);
+        let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION + 1);
+        drop(c);
+
+        // restore_from also refuses a backup from a newer wh without touching the live store.
+        let live = dir.join("live.db");
+        drop(Store::open(&live).unwrap());
+        let future_backup = dir.join("future-backup.db");
+        {
+            let c = Connection::open(&future_backup).unwrap();
+            c.execute_batch("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL); CREATE TABLE entries (id TEXT);").unwrap();
+            c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        }
+        let err = Store::restore_from(&future_backup, &live).unwrap_err();
+        assert!(format!("{err:#}").contains("newer wh"), "{err:#}");
+        assert!(!dir.join("live.db.before-restore").exists(), "live store must not be moved aside");
     }
 }

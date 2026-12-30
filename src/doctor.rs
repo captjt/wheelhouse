@@ -156,11 +156,63 @@ fn detect_role(s: &HostSignals) -> HostRole {
 }
 
 fn hub_plist_path() -> PathBuf {
-    crate::paths::home().join(format!("Library/LaunchAgents/{}.plist", crate::service::label()))
+    crate::service::hub_plist_path()
 }
 
 fn worker_plist_path() -> PathBuf {
-    crate::paths::home().join(format!("Library/LaunchAgents/{}.plist", crate::service::WORKER_LABEL))
+    crate::service::worker_plist_path()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallKind {
+    /// Installed via Homebrew (`opt/wheelhouse` / `Cellar/wheelhouse`).
+    Homebrew,
+    /// Installed from a release tarball (`scripts/install.sh`) with a bundled `Wheelhouse.app`.
+    Bundled,
+    /// Built from a local source checkout.
+    Source,
+}
+
+fn detect_install_kind() -> InstallKind {
+    if crate::paths::is_homebrew_install() {
+        InstallKind::Homebrew
+    } else if crate::app::bundled().is_some() {
+        InstallKind::Bundled
+    } else {
+        InstallKind::Source
+    }
+}
+
+fn app_fix(install: InstallKind, version_mismatch: bool) -> &'static str {
+    match install {
+        InstallKind::Homebrew if version_mismatch => "wh setup (or brew upgrade wheelhouse && wh setup)",
+        InstallKind::Homebrew | InstallKind::Bundled => "wh setup",
+        InstallKind::Source => "just app (needs Xcode 26)",
+    }
+}
+
+fn hub_restart_fix(install: InstallKind) -> &'static str {
+    match install {
+        InstallKind::Homebrew | InstallKind::Bundled => "wh setup restarts the hub and updates Wheelhouse.app (or wh up)",
+        InstallKind::Source => "wh up restarts it on this one",
+    }
+}
+
+fn worker_restart_fix(install: InstallKind) -> &'static str {
+    match install {
+        InstallKind::Homebrew | InstallKind::Bundled => "wh setup restarts the thin worker and updates Wheelhouse.app (or wh up --worker)",
+        InstallKind::Source => "wh up --worker restarts it on this build",
+    }
+}
+
+fn remote_upgrade_fix(install: InstallKind, is_thin_worker: bool) -> &'static str {
+    match (install, is_thin_worker) {
+        (InstallKind::Homebrew, _) => "brew upgrade wheelhouse && wh setup",
+        (InstallKind::Bundled, true) => "re-run install.sh (or wh setup)",
+        (InstallKind::Bundled, false) => "re-run install.sh to stay on the same build",
+        (InstallKind::Source, true) => "update this Mac's build and restart with `wh up --worker`",
+        (InstallKind::Source, false) => "update this Mac's wh binary to stay on the same build",
+    }
 }
 
 fn worker_journal_path() -> PathBuf {
@@ -263,11 +315,12 @@ fn run_control_plane(r: &mut Report, signals: &HostSignals) {
         r.ok("role", &format!("control plane (dual-brain hub; worker also enrolled with {})", dual_endpoints.join(", ")));
     }
 
+    let install = detect_install_kind();
     let commit = status["commit"].as_str().unwrap_or("unknown");
     let mine = env!("WH_COMMIT");
     r.ok("hub", &format!("running for {}m (pid {}), built from {commit}", status["uptime_secs"].as_u64().unwrap_or(0) / 60, status["pid"]));
     if commit != mine && commit != "unknown" && mine != "unknown" {
-        r.warn("version", &format!("the hub runs {commit}, but this wh is {mine}"), "wh up restarts it on this one");
+        r.warn("version", &format!("the hub runs {commit}, but this wh is {mine}"), hub_restart_fix(install));
     }
 
     check_hub_plists(r, signals.hub_plist, signals.worker_plist);
@@ -376,7 +429,7 @@ fn run_control_plane(r: &mut Report, signals: &HostSignals) {
     memory(r);
 
     r.section("Apps");
-    check_mac_app_local(r, find_mac_app().as_deref());
+    check_mac_app_local(r, crate::app::installed().as_deref(), install);
     completion(r);
     let attention = state["attention"].as_array().map_or(0, Vec::len);
     if attention > 0 {
@@ -405,6 +458,7 @@ struct ThinWorkerInputs<'a> {
     keep_awake_env_locked: bool,
     mac_app_path: Option<&'a Path>,
     mac_app_hub_address: Option<&'a str>,
+    install: InstallKind,
     check_shell_completion: bool,
 }
 
@@ -429,7 +483,7 @@ fn run_thin_worker(r: &mut Report, signals: &HostSignals, control_url: Option<&s
     } else {
         RemoteStatusResult::NoUrl
     };
-    let app_path = find_mac_app();
+    let app_path = crate::app::installed();
     let hub_addr = app_path.as_ref().and_then(|_| read_mac_app_hub_address());
     let state_dir = crate::paths::state_dir();
     let journal_path = worker_journal_path();
@@ -455,6 +509,7 @@ fn run_thin_worker(r: &mut Report, signals: &HostSignals, control_url: Option<&s
         keep_awake_env_locked: std::env::var_os(crate::power::ENV).is_some(),
         mac_app_path: app_path.as_deref(),
         mac_app_hub_address: hub_addr.as_deref(),
+        install: detect_install_kind(),
         check_shell_completion: true,
     };
     evaluate_thin_worker(r, &inputs);
@@ -477,7 +532,7 @@ fn evaluate_thin_worker(r: &mut Report, inp: &ThinWorkerInputs<'_>) {
     r.ok("worker", &format!("{id_prefix}running for {}m ({pid_text}), built from {commit}", uptime_secs / 60));
 
     if commit != inp.cli_commit && commit != "unknown" && inp.cli_commit != "unknown" {
-        r.warn("version", &format!("the worker daemon runs {commit}, but this wh is {}", inp.cli_commit), "wh up --worker restarts it on this build");
+        r.warn("version", &format!("the worker daemon runs {commit}, but this wh is {}", inp.cli_commit), worker_restart_fix(inp.install));
     }
 
     check_worker_plists(r, inp.worker_plist, inp.hub_plist);
@@ -506,7 +561,7 @@ fn evaluate_thin_worker(r: &mut Report, inp: &ThinWorkerInputs<'_>) {
         check_worker_links_and_rotation(r, ws);
     }
     let effective_local_commit = if commit != "unknown" { commit } else { inp.cli_commit };
-    apply_remote_control(r, inp.control_url, effective_local_commit, true, &inp.remote_result);
+    apply_remote_control(r, inp.control_url, effective_local_commit, true, inp.install, &inp.remote_result);
 
     // Local Rex & Agents.
     r.section("Agents");
@@ -550,7 +605,7 @@ fn evaluate_thin_worker(r: &mut Report, inp: &ThinWorkerInputs<'_>) {
 
     // Apps & Shell.
     r.section("Apps");
-    check_mac_app_remote(r, inp.mac_app_path, inp.mac_app_hub_address, inp.control_url);
+    check_mac_app_remote(r, inp.mac_app_path, inp.mac_app_hub_address, inp.control_url, inp.install);
     if inp.check_shell_completion {
         completion(r);
     }
@@ -569,6 +624,7 @@ struct ClientOnlyInputs<'a> {
     codex_config_toml: Option<&'a str>,
     mac_app_path: Option<&'a Path>,
     mac_app_hub_address: Option<&'a str>,
+    install: InstallKind,
     check_shell_completion: bool,
 }
 
@@ -582,7 +638,7 @@ fn run_client_only(r: &mut Report, control_url: Option<&str>) {
     };
     let probe = crate::worker::probe::probe_now(&local_probe_path(&[]));
     let codex_toml = std::fs::read_to_string(codex_config_path()).ok();
-    let app_path = find_mac_app();
+    let app_path = crate::app::installed();
     let hub_addr = app_path.as_ref().and_then(|_| read_mac_app_hub_address());
     let owner_token_path = crate::control::auth::owner_token_path();
 
@@ -597,6 +653,7 @@ fn run_client_only(r: &mut Report, control_url: Option<&str>) {
         codex_config_toml: codex_toml.as_deref(),
         mac_app_path: app_path.as_deref(),
         mac_app_hub_address: hub_addr.as_deref(),
+        install: detect_install_kind(),
         check_shell_completion: true,
     };
     evaluate_client_only(r, &inputs);
@@ -611,7 +668,7 @@ fn evaluate_client_only(r: &mut Report, inp: &ClientOnlyInputs<'_>) {
     check_owner_token_at(r, inp.owner_token_env, inp.owner_token_path, true);
 
     r.section("Control plane");
-    apply_remote_control(r, inp.control_url, inp.cli_commit, false, &inp.remote_result);
+    apply_remote_control(r, inp.control_url, inp.cli_commit, false, inp.install, &inp.remote_result);
 
     if inp.rex_installed || !inp.probe.agents.is_empty() {
         r.section("Agents");
@@ -624,7 +681,7 @@ fn evaluate_client_only(r: &mut Report, inp: &ClientOnlyInputs<'_>) {
     }
 
     r.section("Apps");
-    check_mac_app_remote(r, inp.mac_app_path, inp.mac_app_hub_address, inp.control_url);
+    check_mac_app_remote(r, inp.mac_app_path, inp.mac_app_hub_address, inp.control_url, inp.install);
     if inp.check_shell_completion {
         completion(r);
     }
@@ -649,6 +706,7 @@ struct OfflineThinWorkerInputs<'a> {
     caffeinate_exists: bool,
     mac_app_path: Option<&'a Path>,
     mac_app_hub_address: Option<&'a str>,
+    install: InstallKind,
     check_shell_completion: bool,
 }
 
@@ -664,7 +722,7 @@ fn offline_thin_worker(r: &mut Report, signals: &HostSignals, control_url: Optio
     } else {
         RemoteStatusResult::NoUrl
     };
-    let app_path = find_mac_app();
+    let app_path = crate::app::installed();
     let hub_addr = app_path.as_ref().and_then(|_| read_mac_app_hub_address());
     let state_dir = crate::paths::state_dir();
     let journal_path = worker_journal_path();
@@ -687,6 +745,7 @@ fn offline_thin_worker(r: &mut Report, signals: &HostSignals, control_url: Optio
         caffeinate_exists: Path::new("/usr/bin/caffeinate").exists(),
         mac_app_path: app_path.as_deref(),
         mac_app_hub_address: hub_addr.as_deref(),
+        install: detect_install_kind(),
         check_shell_completion: true,
     };
     evaluate_offline_thin_worker(r, &inputs);
@@ -703,7 +762,7 @@ fn evaluate_offline_thin_worker(r: &mut Report, inp: &OfflineThinWorkerInputs<'_
 
     if inp.control_url.is_some() || matches!(inp.remote_result, RemoteStatusResult::SkippedLocal) {
         r.section("Control plane");
-        apply_remote_control(r, inp.control_url, inp.cli_commit, false, &inp.remote_result);
+        apply_remote_control(r, inp.control_url, inp.cli_commit, false, inp.install, &inp.remote_result);
     }
 
     r.section("Agents");
@@ -728,7 +787,7 @@ fn evaluate_offline_thin_worker(r: &mut Report, inp: &OfflineThinWorkerInputs<'_
     }
 
     r.section("Apps");
-    check_mac_app_remote(r, inp.mac_app_path, inp.mac_app_hub_address, inp.control_url);
+    check_mac_app_remote(r, inp.mac_app_path, inp.mac_app_hub_address, inp.control_url, inp.install);
     if inp.check_shell_completion {
         completion(r);
     }
@@ -760,7 +819,7 @@ fn offline_control_plane_checks(r: &mut Report, signals: &HostSignals) {
     }
 
     r.section("Apps");
-    check_mac_app_local(r, find_mac_app().as_deref());
+    check_mac_app_local(r, crate::app::installed().as_deref(), detect_install_kind());
     completion(r);
 }
 
@@ -784,7 +843,7 @@ fn offline_unconfigured(r: &mut Report) {
         }
     }
     r.section("Apps");
-    check_mac_app_local(r, find_mac_app().as_deref());
+    check_mac_app_local(r, crate::app::installed().as_deref(), detect_install_kind());
     completion(r);
 }
 
@@ -1122,7 +1181,7 @@ fn probe_remote_control(url: &str, fetch_doctor: bool) -> RemoteStatusResult {
     }
 }
 
-fn apply_remote_control(r: &mut Report, url: Option<&str>, local_commit: &str, is_thin_worker: bool, res: &RemoteStatusResult) {
+fn apply_remote_control(r: &mut Report, url: Option<&str>, local_commit: &str, is_thin_worker: bool, install: InstallKind, res: &RemoteStatusResult) {
     let target = url.unwrap_or("control plane");
     match res {
         RemoteStatusResult::SkippedLocal => {
@@ -1137,18 +1196,11 @@ fn apply_remote_control(r: &mut Report, url: Option<&str>, local_commit: &str, i
             let remote_commit = status["commit"].as_str().unwrap_or("unknown");
             r.ok("remote", &format!("{target} reachable (built from {remote_commit})"));
             if local_commit != "unknown" && remote_commit != "unknown" && local_commit != remote_commit {
+                let fix = remote_upgrade_fix(install, is_thin_worker);
                 if is_thin_worker {
-                    r.warn(
-                        "skew",
-                        &format!("this worker runs {local_commit}, while control plane {target} runs {remote_commit}"),
-                        "update this Mac's build and restart with `wh up --worker`",
-                    );
+                    r.warn("skew", &format!("this worker runs {local_commit}, while control plane {target} runs {remote_commit}"), fix);
                 } else {
-                    r.note(
-                        "version",
-                        &format!("this wh is {local_commit}, while control plane {target} runs {remote_commit}"),
-                        "update this Mac's wh binary to stay on the same build",
-                    );
+                    r.note("version", &format!("this wh is {local_commit}, while control plane {target} runs {remote_commit}"), fix);
                 }
             }
             if is_thin_worker && let Some(doc) = doctor.as_ref().filter(|v| v["checks"].is_array()) {
@@ -1302,10 +1354,6 @@ fn check_harnesses_with(r: &mut Report, probe: &ProbeResult, codex_config_toml: 
 
 // ---- Wheelhouse.app & hubAddress check --------------------------------------------------
 
-fn find_mac_app() -> Option<PathBuf> {
-    [PathBuf::from("/Applications/Wheelhouse.app"), crate::paths::home().join("Applications/Wheelhouse.app")].into_iter().find(|p| p.exists())
-}
-
 fn read_mac_app_hub_address() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -1331,20 +1379,33 @@ fn is_loopback_url(raw: &str) -> bool {
     matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
 }
 
-fn check_mac_app_local(r: &mut Report, app: Option<&Path>) {
+fn check_mac_app_version(r: &mut Report, app: Option<&Path>, cli_version: &str, install: InstallKind) -> bool {
+    let missing_fix = app_fix(install, false);
+    let mismatch_fix = app_fix(install, true);
     match app {
-        Some(p) => r.ok("mac app", &crate::paths::tilde(&p.display().to_string())),
-        None => r.note("mac app", "Wheelhouse.app isn't installed", "just app (needs Xcode 26)"),
+        Some(p) => {
+            let shown = crate::paths::tilde(&p.display().to_string());
+            match crate::app::info(p).map(|i| i.version) {
+                Some(v) if v == cli_version => r.ok("mac app", &format!("{shown} {v}")),
+                Some(v) => r.warn("mac app", &format!("{shown} is {v}, but this wh is {cli_version}"), mismatch_fix),
+                None => r.warn("mac app", &format!("{shown} has no version it says"), mismatch_fix),
+            }
+            true
+        }
+        None => {
+            r.note("mac app", "Wheelhouse.app isn't installed", missing_fix);
+            false
+        }
     }
 }
 
-fn check_mac_app_remote(r: &mut Report, app: Option<&Path>, hub_address: Option<&str>, expected_control: Option<&str>) {
-    match app {
-        Some(p) => {
-            r.ok("mac app", &crate::paths::tilde(&p.display().to_string()));
-            check_mac_app_hub_address(r, hub_address, expected_control);
-        }
-        None => r.note("mac app", "Wheelhouse.app isn't installed", "just app (needs Xcode 26)"),
+fn check_mac_app_local(r: &mut Report, app: Option<&Path>, install: InstallKind) {
+    check_mac_app_version(r, app, env!("CARGO_PKG_VERSION"), install);
+}
+
+fn check_mac_app_remote(r: &mut Report, app: Option<&Path>, hub_address: Option<&str>, expected_control: Option<&str>, install: InstallKind) {
+    if check_mac_app_version(r, app, env!("CARGO_PKG_VERSION"), install) {
+        check_mac_app_hub_address(r, hub_address, expected_control);
     }
 }
 
@@ -1732,6 +1793,23 @@ mod tests {
         }
     }
 
+    fn write_app_bundle(app_dir: &Path, version: &str) {
+        std::fs::create_dir_all(app_dir.join("Contents")).unwrap();
+        std::fs::write(
+            app_dir.join("Contents/Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.wheelhouse.app</string>
+<key>CFBundleShortVersionString</key><string>{version}</string>
+<key>CFBundleVersion</key><string>100</string>
+</dict></plist>"#
+            ),
+        )
+        .unwrap();
+    }
+
     /// pen-away.json's `never_returns`: a docket's queued run entries
     /// are listed by docket, with how many and how old.
     #[test]
@@ -1902,7 +1980,7 @@ mod tests {
         std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let app_dir = tmp.join("Wheelhouse.app");
-        std::fs::create_dir_all(&app_dir).unwrap();
+        write_app_bundle(&app_dir, env!("CARGO_PKG_VERSION"));
 
         let ws = json!({
             "version": "0.1.0",
@@ -1972,6 +2050,7 @@ mod tests {
                 keep_awake_env_locked: false,
                 mac_app_path: Some(&app_dir),
                 mac_app_hub_address: Some("https://studio.tail.ts.net:7500"),
+                install: InstallKind::Source,
                 check_shell_completion: false,
             },
         );
@@ -2007,7 +2086,7 @@ mod tests {
         std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let app_dir = tmp.join("Wheelhouse.app");
-        std::fs::create_dir_all(&app_dir).unwrap();
+        write_app_bundle(&app_dir, env!("CARGO_PKG_VERSION"));
 
         let ws = json!({
             "version": "0.1.0",
@@ -2076,6 +2155,7 @@ mod tests {
                 keep_awake_env_locked: false,
                 mac_app_path: Some(&app_dir),
                 mac_app_hub_address: Some("http://127.0.0.1:7500"),
+                install: InstallKind::Source,
                 check_shell_completion: false,
             },
         );
@@ -2119,7 +2199,7 @@ mod tests {
         std::fs::write(&worker_json, r#"{ "slots": 2 }"#).unwrap();
 
         let app_dir = tmp.join("Wheelhouse.app");
-        std::fs::create_dir_all(&app_dir).unwrap();
+        write_app_bundle(&app_dir, env!("CARGO_PKG_VERSION"));
 
         let probe = ProbeResult { agents: vec![AgentCap { app: AgentApp::ClaudeCode, version: None, hooks: true, models: vec![] }], tools: BTreeSet::new() };
 
@@ -2143,6 +2223,7 @@ mod tests {
                 caffeinate_exists: true,
                 mac_app_path: Some(&app_dir),
                 mac_app_hub_address: None,
+                install: InstallKind::Source,
                 check_shell_completion: false,
             },
         );
@@ -2167,7 +2248,7 @@ mod tests {
         std::fs::write(&token_file, "whown1_deadbeef\n").unwrap();
         std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let app_dir = tmp.join("Wheelhouse.app");
-        std::fs::create_dir_all(&app_dir).unwrap();
+        write_app_bundle(&app_dir, env!("CARGO_PKG_VERSION"));
 
         let empty_probe = ProbeResult { agents: vec![], tools: BTreeSet::new() };
         let mut r = Report::quiet();
@@ -2184,6 +2265,7 @@ mod tests {
                 codex_config_toml: None,
                 mac_app_path: Some(&app_dir),
                 mac_app_hub_address: Some("http://localhost:7500"),
+                install: InstallKind::Source,
                 check_shell_completion: false,
             },
         );
@@ -2403,7 +2485,7 @@ mod tests {
                 { "check": "control_repos", "level": "warn", "text": "acme/api has no local checkout", "fix": "configure a checkout" },
             ] })),
         };
-        apply_remote_control(&mut r, Some("https://studio.tail.ts.net:7500"), "aaa1111111", true, &res);
+        apply_remote_control(&mut r, Some("https://studio.tail.ts.net:7500"), "aaa1111111", true, InstallKind::Source, &res);
 
         assert!(r.entries.iter().any(|e| e.what == "remote" && e.level == Level::Ok));
         assert!(r.entries.iter().any(|e| e.what == "skew" && e.level == Level::Warn && e.fix.as_deref().unwrap_or("").contains("wh up --worker")));
@@ -2416,15 +2498,23 @@ mod tests {
 
         // Also check 403, HTTP 500, and Unreachable error diagnostics.
         let mut r2 = Report::quiet();
-        apply_remote_control(&mut r2, Some("https://studio.tail.ts.net:7500"), "aaa1111111", true, &RemoteStatusResult::Unauthorized(403));
-        apply_remote_control(&mut r2, Some("https://studio.tail.ts.net:7500"), "aaa1111111", true, &RemoteStatusResult::HttpError(502));
-        apply_remote_control(&mut r2, Some("https://studio.tail.ts.net:7500"), "aaa1111111", true, &RemoteStatusResult::Unreachable("timed out".into()));
+        apply_remote_control(&mut r2, Some("https://studio.tail.ts.net:7500"), "aaa1111111", true, InstallKind::Source, &RemoteStatusResult::Unauthorized(403));
+        apply_remote_control(&mut r2, Some("https://studio.tail.ts.net:7500"), "aaa1111111", true, InstallKind::Source, &RemoteStatusResult::HttpError(502));
+        apply_remote_control(&mut r2, Some("https://studio.tail.ts.net:7500"), "aaa1111111", true, InstallKind::Source, &RemoteStatusResult::Unreachable("timed out".into()));
         assert_eq!((r2.bad, r2.warn), (1, 2));
         assert_never_suggests_bare_wh_up(&r2);
     }
 
     #[test]
     fn per_harness_hooks_and_mac_app_hub_address_cover_all_branches() {
+        let tmp = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-doc-app-{}", crate::control::store::new_id().short())));
+        let app_ok = tmp.join("ok/Wheelhouse.app");
+        write_app_bundle(&app_ok, env!("CARGO_PKG_VERSION"));
+        let app_old = tmp.join("old/Wheelhouse.app");
+        write_app_bundle(&app_old, "0.0.1");
+        let app_no_plist = tmp.join("empty/Wheelhouse.app");
+        std::fs::create_dir_all(&app_no_plist).unwrap();
+
         // Empty PATH -> note.
         let mut r = Report::quiet();
         check_harnesses_with(&mut r, &ProbeResult { agents: vec![], tools: BTreeSet::new() }, None);
@@ -2452,11 +2542,11 @@ mod tests {
 
         // Wheelhouse.app remote hubAddress matrix: missing app, unset, loopback, matching, mismatching.
         let mut r_app = Report::quiet();
-        check_mac_app_remote(&mut r_app, None, None, Some("https://studio.tail.ts.net:7500"));
+        check_mac_app_remote(&mut r_app, None, None, Some("https://studio.tail.ts.net:7500"), InstallKind::Source);
         assert_eq!(r_app.warn, 0, "uninstalled Wheelhouse.app should not warn on hubAddress");
 
         let mut r_app = Report::quiet();
-        check_mac_app_remote(&mut r_app, Some(Path::new("/Applications/Wheelhouse.app")), None, Some("https://studio.tail.ts.net:7500"));
+        check_mac_app_remote(&mut r_app, Some(&app_ok), None, Some("https://studio.tail.ts.net:7500"), InstallKind::Source);
         assert_eq!(r_app.warn, 1);
         assert!(
             r_app
@@ -2466,9 +2556,55 @@ mod tests {
         );
 
         let mut r_app = Report::quiet();
-        check_mac_app_remote(&mut r_app, Some(Path::new("/Applications/Wheelhouse.app")), Some("https://other.tail.ts.net:7500"), Some("https://studio.tail.ts.net:7500"));
+        check_mac_app_remote(&mut r_app, Some(&app_ok), Some("https://other.tail.ts.net:7500"), Some("https://studio.tail.ts.net:7500"), InstallKind::Source);
         assert_eq!(r_app.warn, 0);
         assert!(r_app.entries.iter().any(|e| e.what == "hubAddress" && e.level == Level::Note && e.text.contains("enrolled control plane is")));
+
+        // Wheelhouse.app vs wh version mismatch warns across hub (local) and thin-worker/client (remote),
+        // recommending `wh setup` / `brew upgrade wheelhouse && wh setup` on Homebrew installs.
+        let mut r_local_skew = Report::quiet();
+        check_mac_app_local(&mut r_local_skew, Some(&app_old), InstallKind::Homebrew);
+        assert_eq!(r_local_skew.warn, 1);
+        assert!(r_local_skew.entries.iter().any(|e| e.what == "mac app"
+            && e.level == Level::Warn
+            && e.text.contains("is 0.0.1")
+            && e.fix.as_deref().unwrap_or("").contains("brew upgrade wheelhouse && wh setup")));
+
+        let mut r_remote_skew = Report::quiet();
+        check_mac_app_remote(&mut r_remote_skew, Some(&app_old), Some("https://studio.tail.ts.net:7500"), Some("https://studio.tail.ts.net:7500"), InstallKind::Homebrew);
+        assert_eq!(r_remote_skew.warn, 1);
+        assert!(r_remote_skew.entries.iter().any(|e| e.what == "mac app" && e.level == Level::Warn && e.text.contains("is 0.0.1")));
+        assert!(r_remote_skew.entries.iter().any(|e| e.what == "hubAddress" && e.level == Level::Ok));
+        assert_never_suggests_bare_wh_up(&r_remote_skew);
+
+        let mut r_no_plist = Report::quiet();
+        check_mac_app_local(&mut r_no_plist, Some(&app_no_plist), InstallKind::Bundled);
+        assert_eq!(r_no_plist.warn, 1);
+        assert!(r_no_plist.entries.iter().any(|e| e.what == "mac app" && e.level == Level::Warn && e.text.contains("no version") && e.fix.as_deref() == Some("wh setup")));
+
+        // Homebrew installs recommend `brew upgrade wheelhouse && wh setup` on remote skew (thin worker & client-only).
+        let mut r_brew_tw = Report::quiet();
+        apply_remote_control(
+            &mut r_brew_tw,
+            Some("https://studio.tail.ts.net:7500"),
+            "aaa1111111",
+            true,
+            InstallKind::Homebrew,
+            &RemoteStatusResult::Ok { status: json!({ "commit": "bbb2222222" }), doctor: None },
+        );
+        assert!(r_brew_tw.entries.iter().any(|e| e.what == "skew" && e.level == Level::Warn && e.fix.as_deref() == Some("brew upgrade wheelhouse && wh setup")));
+        assert_never_suggests_bare_wh_up(&r_brew_tw);
+
+        let mut r_brew_client = Report::quiet();
+        apply_remote_control(
+            &mut r_brew_client,
+            Some("https://studio.tail.ts.net:7500"),
+            "aaa1111111",
+            false,
+            InstallKind::Homebrew,
+            &RemoteStatusResult::Ok { status: json!({ "commit": "bbb2222222" }), doctor: None },
+        );
+        assert!(r_brew_client.entries.iter().any(|e| e.what == "version" && e.level == Level::Note && e.fix.as_deref() == Some("brew upgrade wheelhouse && wh setup")));
 
         // Hub plist conflict matrix & offline control plane role.
         let mut r_hub = Report::quiet();

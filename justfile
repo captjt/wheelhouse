@@ -36,7 +36,8 @@ build: web
     cargo build --release
 
 # Every check a pull request needs to pass: formatting, the Rust tests and
-# clippy, the web app's types and tests, and the Mac app's build and tests.
+# clippy, the web app's types and tests, the docs site, the Mac app's build
+# and tests, and the release scripts and workflow.
 check: deps
     cargo fmt --check
     cargo test
@@ -44,6 +45,21 @@ check: deps
     cd ./web && npm run typecheck && npm test
     just check-site
     just check-app
+    just check-release
+
+# Lint the release scripts, the installer and the workflow (brew install shellcheck actionlint).
+check-release:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    shellcheck -x -P SCRIPTDIR/../.. scripts/release/*.sh
+    shellcheck -s sh scripts/install.sh
+    ruby -ryaml -e 'YAML.load_file(".github/workflows/release.yml")'
+    if command -v actionlint >/dev/null 2>&1; then
+      actionlint .github/workflows/release.yml
+    else
+      echo "check-release: note: actionlint not installed (brew install actionlint); verified YAML syntax only" >&2
+    fi
+    scripts/release/test-install.sh
 
 # The Mac app: its tests, and a release build. Needs Xcode 26 (Swift 6.2).
 check-app:
@@ -67,6 +83,22 @@ check-gcp:
     terraform fmt -check -recursive ./examples/workspace/gcp
     cd ./examples/workspace/gcp/module && terraform init -backend=false -input=false >/dev/null && terraform validate && terraform test
     cd ./examples/workspace/gcp/example && terraform init -backend=false -input=false >/dev/null && terraform validate
+
+# Set VERSION in Cargo, the web app and the CHANGELOG, for a release PR (docs/releasing.md).
+bump VERSION:
+    scripts/release/bump.sh "{{VERSION}}"
+
+# Tag VERSION on main once every check passes here; GitHub Actions builds and publishes it.
+release VERSION:
+    scripts/release/tag.sh "{{VERSION}}"
+
+# The whole release from this Mac instead of GitHub Actions (no build attestations).
+release-local VERSION:
+    scripts/release/local.sh "{{VERSION}}"
+
+# Build the macOS release tarball into dist/, without publishing anything.
+dist VERSION:
+    scripts/release/dist-macos.sh "{{VERSION}}" dist
 
 # Build Wheelhouse.app and put it in ~/Applications.
 app:
@@ -105,9 +137,7 @@ setup:
       exit 1
     fi
     just install
-    wh up
-    wh hooks install
-    wh skill install
+    wh setup --hub --no-app
     just app
 
 # Install `wh` without building the web bundle, restart the thin worker
@@ -117,9 +147,7 @@ setup:
 setup-worker: install-worker
     #!/usr/bin/env bash
     set -euo pipefail
-    wh up --worker
-    wh hooks install
-    wh skill install
+    wh setup --worker --no-app
     if [ -d "/Applications/Wheelhouse.app" ] || [ -d "$HOME/Applications/Wheelhouse.app" ]; then
       just app
     fi

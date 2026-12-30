@@ -1,0 +1,42 @@
+# Wheelhouse, from its GitHub Release. Written by scripts/release/tap.sh in
+# github.com/@REPO@: change it there, not in the tap.
+#
+# A formula, not a cask: Homebrew doesn't quarantine a formula's download,
+# so Wheelhouse.app, signed ad hoc, opens without a Gatekeeper prompt.
+class Wheelhouse < Formula
+  desc "Every piece of agent work as a docket, on a record you can check"
+  homepage "https://getwheelhouse.dev"
+  url "https://github.com/@REPO@/releases/download/v@VERSION@/wheelhouse-@VERSION@-macos-arm64.tar.gz"
+  version "@VERSION@"
+  sha256 "@SHA256@"
+  license "MIT"
+
+  depends_on arch: :arm64
+  depends_on macos: :sonoma
+  depends_on "gh"
+  depends_on "luajit"
+
+  def install
+    bin.install "bin/wh"
+    # Beside bin/, where `wh setup` looks for it.
+    prefix.install "Wheelhouse.app"
+  end
+
+  def caveats
+    <<~EOS
+      Run `wh setup` now (or `wh setup --worker` on a thin worker Mac), and
+      run `wh setup` again after every `brew upgrade wheelhouse`: it starts
+      or restarts the hub or thin worker at login (preserving your role),
+      installs hooks for Claude Code, Codex, Antigravity, and Pi plus the
+      agent skill, and puts Wheelhouse.app in ~/Applications.
+
+      Wheelhouse also needs Rex, and `gh auth login` on a control-plane hub.
+      `wh doctor` checks everything.
+    EOS
+  end
+
+  test do
+    assert_equal "wh #{version}", shell_output("#{bin}/wh --version").strip
+    assert_path_exists prefix/"Wheelhouse.app/Contents/Info.plist"
+  end
+end

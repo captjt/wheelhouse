@@ -315,37 +315,73 @@ every engineer's hub keeps a copy it checks entry by entry.
 
 ## Requirements
 
-- macOS and [Rex](https://www.superlogical.com/rex), with the `rex` CLI:
+- An Apple silicon Mac with macOS 14 or later
+- [Rex](https://www.superlogical.com/rex), with the `rex` CLI:
   see [docs/runtimes.md](docs/runtimes.md)
-- [Rust](https://rustup.rs) 1.88 or later, [Node](https://nodejs.org) 22.18
-  or later, and [just](https://github.com/casey/just) (`brew install just`)
-- Xcode 26 (Swift 6.2), for Wheelhouse.app
-- [LuaJIT](https://luajit.org) (`brew install luajit`), to read
-  `review.lua` and `build.lua`
 - [GitHub CLI](https://cli.github.com), signed in (`gh auth login`), for
   Review and Build
+- [LuaJIT](https://luajit.org), to read `review.lua` and `build.lua`
+  (Homebrew installs both `gh` and `luajit` with Wheelhouse; thin worker
+  Macs don't need either)
 - Claude Code, and Codex, Antigravity (`agy`) or [Pi](https://pi.dev) (`pi`)
   if you want them as reviewers or builders
 - Optional: [Tailscale](https://tailscale.com) with HTTPS on, for the app
-  on your phone and Web Push; `terminal-notifier`, for clickable Mac
-  notifications; a Linear API key, for linking issues
+  on your phone, Fleet, and Web Push; `terminal-notifier`, for clickable
+  Mac notifications; a Linear API key, for linking issues
 
 ## Install
+
+With [Homebrew](https://brew.sh):
+
+```sh
+brew install captjt/tap/wheelhouse
+wh setup             # control-plane hub (or: wh setup --worker on a thin worker Mac)
+```
+
+Or without Homebrew:
+
+```sh
+curl -fsSL https://github.com/captjt/wheelhouse/releases/latest/download/install.sh | sh
+# On a thin worker Mac:
+curl -fsSL https://github.com/captjt/wheelhouse/releases/latest/download/install.sh | sh -s -- --worker
+```
+
+The installer checks the download against the release's `SHA256SUMS` and,
+when `gh` is installed and signed in, against the build attestation that
+GitHub made for it. It puts `wh` and Wheelhouse.app in
+`~/.local/share/wheelhouse`, links `~/.local/bin/wh`, and runs `wh setup`
+(or `wh setup --worker`). Nothing needs sudo.
+
+`wh setup` starts the hub at login as a LaunchAgent (`wh up`; logs with
+`wh logs`) — or preserves thin-worker mode (`wh up --worker`) when
+`dev.wheelhouse.worker.plist` is already installed (or `--worker` is
+passed). It installs Claude Code's, Codex's, and Antigravity's hooks and
+Pi's extension (all pointing at a path that survives `brew upgrade`), plus
+the `wheelhouse` skill for agents, and atomically installs the
+`Wheelhouse.app` that shipped with this `wh` into Applications (leaving
+`Wheelhouse Dev.app` and `hubAddress` untouched). To upgrade either a hub
+or a thin worker, run `brew upgrade wheelhouse && wh setup`, or re-run the
+installer.
+
+Releases aren't notarized (there's no Apple Developer ID behind them).
+Neither Homebrew nor `curl` marks what it downloads for Gatekeeper, so
+the app opens without a prompt either way. A Mac managed to run only
+notarized apps won't run it. [docs/releasing.md](docs/releasing.md) says
+how releases are made and how to check one.
+
+**From source** ([Rust](https://rustup.rs) 1.88+, [Node](https://nodejs.org)
+22.18+, Xcode 26, and [just](https://github.com/casey/just)):
 
 ```sh
 git clone https://github.com/captjt/wheelhouse ~/src/wheelhouse
 cd ~/src/wheelhouse
-just setup
+just setup           # or `just setup-worker` on a thin worker Mac
 ```
 
-`just setup` builds the hub (`wh`, in `~/.cargo/bin`, with the web app
-built in), runs it at login as a LaunchAgent (`wh up`; logs with
-`wh logs`), installs Claude Code's, Codex's, and Antigravity's hooks and
-Pi's extension (names from your prompts, turns with their last message,
-automatic memory hand-outs, a new docket on `/clear` or
-Pi's `/new`) and the `wheelhouse` skill for agents, and puts Wheelhouse.app
-in `~/Applications`. Run it again after pulling to update (`just app`
-rebuilds only the Mac app).
+This builds `wh` into `~/.cargo/bin`, runs `wh setup --no-app`, and builds
+Wheelhouse.app into `~/Applications`. After pulling updates, run
+`just update` to preserve your Mac's role (hub vs. thin worker); `just app`
+rebuilds only the Mac app.
 
 Then:
 
@@ -445,6 +481,7 @@ approved: agents' panes have no GitHub token, and their pushes fail.
 | `wh memory list\|accept\|import\|stats\|model\|key` | A repo's memories; accept an agent's; import a Claude Code memory folder; what agents were handed; fetch the embedding model; a key for the pick |
 | `wh settings list\|get\|set\|edit\|history\|restore\|migrate` | Inspect, change, edit in `$EDITOR`, restore from `.history/`, or migrate `review.lua` data into `settings.json` ([docs/settings.md](docs/settings.md)) |
 | `wh up [--worker]`, `down [--worker]`, `logs [--worker]`, `status` | The hub (or thin worker daemon) at login; its log; what it sees in Rex |
+| `wh setup [--worker\|--hub\|--no-app]` | Set up this Mac or bring it up to an upgraded `wh`: preserves hub vs. thin-worker role, refreshes all 4 harness hooks and skill, and updates Wheelhouse.app |
 | `wh web [--publish]` | The app's address on your tailnet |
 | `wh hooks [install\|remove]`, `wh skill [install\|remove]` | Claude Code's, Codex's, and Antigravity's hooks, and Pi's extension; the agents' skill |
 | `wh setup-linear` | Store a Linear API key in the Keychain |
@@ -545,8 +582,11 @@ doesn't.
 
 ```sh
 just check          # what a pull request needs to pass (there's no CI: run it)
+just check-release  # lint release scripts, installer, workflow, and run installer + thin-worker setup checks
 just e2e            # a Build end to end, the Rex runtime, and several agents on one docket, with stand-ins for Rex, gh, GitHub and Linear, side by side
 just app            # build Wheelhouse.app into ~/Applications
+just bump 0.2.0     # set version and CHANGELOG entry for a release PR; then `just release 0.2.0` on main (docs/releasing.md)
+just dist 0.2.0     # build the macOS release tarball into dist/, without publishing anything
 just dev-install    # Wheelhouse Dev: this checkout beside your everyday one, never meeting it
 just dev            # the web app with hot reload on :5180, against a running hub
 just screenshots    # the README's images, from a made-up world

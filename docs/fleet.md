@@ -1112,9 +1112,28 @@ the authority raised, every authorized or sending effect goes back to
 unknown, and the publisher looks for each on GitHub before it sends
 anything.
 
-### Updating a fleet from source
+### Updating a fleet
 
-Run one role-preserving command on each Mac after pulling new commits:
+Both binary releases (Homebrew or `curl`) and source checkouts preserve
+each Mac's role (control-plane hub vs. thin worker) across upgrades:
+
+- **From Homebrew** ([docs/releasing.md](releasing.md)):
+  ```sh
+  brew upgrade wheelhouse && wh setup
+  ```
+  For a fresh thin-worker install, run `brew install captjt/tap/wheelhouse
+  && wh setup --worker` (or `curl -fsSL https://github.com/captjt/wheelhouse/releases/latest/download/install.sh | sh -s -- --worker`).
+  On upgrades, `wh setup` auto-detects `dev.wheelhouse.worker.plist` vs.
+  `dev.wheelhouse.hub.plist`, restarts the matching LaunchAgent (`wh up
+  --worker` on thin workers, `wh up` on hubs) using Homebrew's stable
+  `opt/wheelhouse/bin/wh` path (`paths::stable_exe`), refreshes hooks for
+  Claude Code, Codex, Antigravity, and Pi plus the skill, and atomically
+  updates `Wheelhouse.app` while keeping `Wheelhouse Dev.app` and
+  `hubAddress` untouched. If both plists exist, `wh setup` refuses and
+  asks you to pass `--worker` or `--hub`.
+
+- **From source:** run one role-preserving command on each Mac after
+  pulling new commits:
 
 ```sh
 git pull && just update
@@ -1125,11 +1144,11 @@ vs. `dev.wheelhouse.hub.plist` (falling back to probing local
 `/api/v1/worker/mode` on the Unix socket) and dispatches safely:
 
 - **Control-plane hub (`dev.wheelhouse.hub.plist`):** runs `just setup`
-  (builds the web bundle, installs `wh`, runs `wh up`, refreshes hooks and
-  skill, and rebuilds `Wheelhouse.app`).
+  (builds the web bundle, installs `wh`, runs `wh setup --hub --no-app`,
+  and rebuilds `Wheelhouse.app`).
 - **Thin worker (`dev.wheelhouse.worker.plist`):** runs `just setup-worker`
-  (`just install-worker` skips `just web`, runs `wh up --worker` to keep
-  `dev.wheelhouse.worker.plist` intact, refreshes hooks and skill, and
+  (`just install-worker` skips `just web`, runs `wh setup --worker --no-app`
+  to keep `dev.wheelhouse.worker.plist` intact and refresh hooks/skill, and
   rebuilds `Wheelhouse.app` only if `/Applications/Wheelhouse.app` or
   `~/Applications/Wheelhouse.app` already exists).
 - **Ambiguous state:** if both plists exist, `just update` refuses and asks
@@ -1177,15 +1196,18 @@ client config) before contacting any remote URL:
   syntax/schema validation, worker-local `effective.checkouts`,
   `allowed_folders`, `path_dirs`, `locked_keys`/`slots_ceiling`, live
   `/usr/bin/caffeinate` keep-awake telemetry (`WorkerStatus.power`),
-  `owner.token` `0600` permissions, `Wheelhouse.app` `hubAddress` (warning
-  if unset or loopback), and Studio reachability, `whown1_` auth, commit
-  skew, and non-ok fleet summary (skipped under `--local`). Control-plane-only
-  checks (`gh`, `luajit`, `tailnet` publish, `wheelhouse.db`, and Studio
-  repo paths) are skipped.
+  `owner.token` `0600` permissions, `Wheelhouse.app` version match against
+  `wh` and `hubAddress` (warning if versions diverge or `hubAddress` is
+  unset/loopback), and Studio reachability, `whown1_` auth, commit skew
+  (recommending `brew upgrade wheelhouse && wh setup` when installed via
+  Homebrew `opt/wheelhouse`), and non-ok fleet summary (skipped under
+  `--local`). Control-plane-only checks (`gh`, `luajit`, tailnet publish,
+  `wheelhouse.db`, and Studio repo paths) are skipped.
 - **Client-only Mac:** skips local daemon and tool checks; verifies
   `owner.token` `0600` permissions, remote control-plane reachability and
-  `whown1_` auth, CLI-vs-control-plane commit, `Wheelhouse.app` `hubAddress`,
-  and shell completion.
+  `whown1_` auth, CLI-vs-control-plane commit (recommending
+  `brew upgrade wheelhouse && wh setup` on Homebrew installs),
+  `Wheelhouse.app` version match and `hubAddress`, and shell completion.
 
 On a control plane, `wh doctor`'s **Fleet** group maps every check from
 `GET /api/v1/doctor` with its fix:

@@ -10,6 +10,7 @@ macro_rules! say {
 }
 
 mod agents;
+mod app;
 mod approve;
 mod artifacts;
 mod bench;
@@ -518,6 +519,20 @@ enum Cmd {
         #[arg(add = complete::words(complete::HOOKS))]
         action: Option<String>,
     },
+    /// Set up this Mac, or bring it up to this wh after an upgrade: the hub or
+    /// thin worker at login, the agents' hooks and skill, and the Wheelhouse.app
+    /// that shipped with this wh. Preserves thin-worker mode when installed.
+    Setup {
+        /// Set up (or convert to) a thin worker (`wh up --worker`) instead of a full hub.
+        #[arg(long, conflicts_with = "hub")]
+        worker: bool,
+        /// Set up (or convert to) a control-plane hub (`wh up`) even if a thin worker plist exists.
+        #[arg(long)]
+        hub: bool,
+        /// Leave Wheelhouse.app as it is.
+        #[arg(long)]
+        no_app: bool,
+    },
     /// Run the hub in the background, at login (a LaunchAgent);
     /// --worker runs the thin worker daemon instead (`wh worker serve`), and
     /// --workspace runs a workspace hub beside it (docs/teams.md).
@@ -749,6 +764,7 @@ fn main() {
         Some(Cmd::Serve { workspace: true }) => team::workspace::serve(),
         Some(Cmd::Hook { agent, event }) => hooks::run(&agent, &event),
         Some(Cmd::Hooks { action }) => hooks::cli(action.as_deref()),
+        Some(Cmd::Setup { worker, hub, no_app }) => setup_cmd(worker, hub, no_app),
         Some(Cmd::Up { workspace: false, worker: false }) => service::up(),
         Some(Cmd::Up { worker: true, .. }) => service::up_worker(),
         Some(Cmd::Up { workspace: true, .. }) => service::up_workspace(),
@@ -1224,7 +1240,7 @@ fn check_here(wait: bool) -> Result<()> {
 /// `wh open D-12`: the docket in Wheelhouse.app if it's installed, else the
 /// web app on this Mac.
 fn open(docket: Option<String>) -> Result<()> {
-    let app = ["/Applications/Wheelhouse.app".into(), crate::paths::home().join("Applications/Wheelhouse.app")].into_iter().any(|p: std::path::PathBuf| p.exists());
+    let app = app::installed().is_some();
     let url = match (&docket, app) {
         (Some(d), true) => format!("wheelhouse://docket/{d}"),
         (None, true) => "wheelhouse://inbox".to_string(),
@@ -1729,6 +1745,118 @@ fn print_review_status(v: &Value) {
     if done > 0 {
         println!("  … and {done} done this week (wh review --json lists them)");
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupRole {
+    Hub,
+    Worker,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SetupSignals {
+    is_daily: bool,
+    has_hub_plist: bool,
+    has_worker_plist: bool,
+    live_mode: Option<String>,
+    has_worker_journal: bool,
+    has_worker_json: bool,
+    has_hub_db: bool,
+}
+
+/// Decide whether `wh setup` should configure a control-plane hub (`wh up`)
+/// or a thin worker (`wh up --worker`). Explicit `--worker` / `--hub` always
+/// win; without flags, existing thin-worker signals preserve thin-worker mode
+/// so upgrades never clobber `dev.wheelhouse.worker.plist` with a full hub.
+fn resolve_setup_role(worker: bool, hub: bool, s: &SetupSignals) -> Result<SetupRole> {
+    if worker {
+        return Ok(SetupRole::Worker);
+    }
+    if hub {
+        return Ok(SetupRole::Hub);
+    }
+    if !s.is_daily {
+        return Ok(SetupRole::Hub);
+    }
+    if s.has_hub_plist && s.has_worker_plist {
+        bail!(
+            "both LaunchAgents exist on this Mac (dev.wheelhouse.hub.plist and dev.wheelhouse.worker.plist); pass `wh setup --worker` (thin worker) or `wh setup --hub` (control-plane hub)"
+        );
+    }
+    if s.has_worker_plist {
+        return Ok(SetupRole::Worker);
+    }
+    if s.has_hub_plist {
+        return Ok(SetupRole::Hub);
+    }
+    match s.live_mode.as_deref() {
+        Some("worker") => return Ok(SetupRole::Worker),
+        Some("hub") => return Ok(SetupRole::Hub),
+        _ => {}
+    }
+    if (s.has_worker_journal || s.has_worker_json) && !s.has_hub_db {
+        return Ok(SetupRole::Worker);
+    }
+    Ok(SetupRole::Hub)
+}
+
+fn gather_setup_signals() -> SetupSignals {
+    let live_mode = client::call_local("GET", "/api/v1/worker/mode", &[], None, std::time::Duration::from_secs(2))
+        .ok()
+        .filter(|(st, _)| *st == 200)
+        .and_then(|(_, bytes)| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|v| v["mode"].as_str().map(str::to_string));
+    SetupSignals {
+        is_daily: service::is_daily(),
+        has_hub_plist: service::hub_plist_path().exists(),
+        has_worker_plist: service::worker_plist_path().exists(),
+        live_mode,
+        has_worker_journal: paths::state_dir().join("worker/journal.db").exists(),
+        has_worker_json: worker::config::worker_config_path().exists(),
+        has_hub_db: paths::db().exists(),
+    }
+}
+
+/// `wh setup [--worker | --hub] [--no-app]`: starts or restarts the hub
+/// (`wh up`) or thin worker (`wh up --worker`), installs hooks for all four
+/// harnesses and the agent skill, and atomically updates `Wheelhouse.app`
+/// while leaving `Wheelhouse Dev.app` and `hubAddress` untouched.
+fn setup_cmd(worker: bool, hub: bool, no_app: bool) -> Result<()> {
+    let signals = if worker || hub { SetupSignals::default() } else { gather_setup_signals() };
+    let role = resolve_setup_role(worker, hub, &signals)?;
+    match role {
+        SetupRole::Worker => {
+            if !worker {
+                println!("setup: detected thin worker; preserving thin-worker mode (`wh up --worker`)");
+            }
+            service::up_worker()?;
+        }
+        SetupRole::Hub => {
+            service::up()?;
+        }
+    }
+    hooks::cli(Some("install"))?;
+    skill(Some("install"))?;
+    if no_app {
+        println!("Wheelhouse.app  left as it is (--no-app)");
+    } else if role == SetupRole::Hub && !service::is_daily() {
+        println!("Wheelhouse.app  left as it is: this is a second hub ({}), and the app is the daily one's", service::label());
+    } else {
+        match app::bundled() {
+            Some(src) => match app::install(&src)? {
+                app::Outcome::Current(p, i) => println!("Wheelhouse.app  {} is {} already", paths::tilde(&p.to_string_lossy()), i.version),
+                app::Outcome::Installed { path, info, reopened } => {
+                    println!("Wheelhouse.app  {} {} installed{}", paths::tilde(&path.to_string_lossy()), info.version, if reopened { ", and opened again" } else { "" })
+                }
+            },
+            None => println!("Wheelhouse.app  none ships with this wh: from a checkout, `just app` builds it"),
+        }
+    }
+    match role {
+        SetupRole::Worker => println!("\nNext: `wh doctor` checks the thin worker, hooks, and control-plane link (`wh worker enroll --server URL` to enroll)."),
+        SetupRole::Hub => println!("\nNext: `wh doctor` checks the rest (Rex, gh, LuaJIT, the phone)."),
+    }
+    Ok(())
 }
 
 /// `wh skill [show|install|remove]`: the agents' skill. With a shared
@@ -2516,6 +2644,42 @@ mod cli_tests {
         assert!(matches!(Cli::try_parse_from(["wh", "down", "--worker"]).unwrap().cmd, Some(Cmd::Down { workspace: false, worker: true })));
         assert!(Cli::try_parse_from(["wh", "down", "--worker", "--workspace"]).is_err());
         assert!(matches!(Cli::try_parse_from(["wh", "logs", "--worker", "-n", "25"]).unwrap().cmd, Some(Cmd::Logs { lines: 25, worker: true })));
+    }
+
+    #[test]
+    fn setup_flags_and_role_auto_detection_preserve_thin_workers() {
+        assert!(matches!(Cli::try_parse_from(["wh", "setup"]).unwrap().cmd, Some(Cmd::Setup { worker: false, hub: false, no_app: false })));
+        assert!(matches!(Cli::try_parse_from(["wh", "setup", "--worker"]).unwrap().cmd, Some(Cmd::Setup { worker: true, hub: false, no_app: false })));
+        assert!(matches!(Cli::try_parse_from(["wh", "setup", "--hub", "--no-app"]).unwrap().cmd, Some(Cmd::Setup { worker: false, hub: true, no_app: true })));
+        assert!(Cli::try_parse_from(["wh", "setup", "--worker", "--hub"]).is_err());
+
+        let daily = SetupSignals { is_daily: true, ..Default::default() };
+        // Fresh Mac defaults to control-plane hub.
+        assert_eq!(resolve_setup_role(false, false, &daily).unwrap(), SetupRole::Hub);
+        // Explicit --worker sets up thin worker even on a fresh Mac or over an existing hub plist.
+        assert_eq!(resolve_setup_role(true, false, &SetupSignals { is_daily: true, has_hub_plist: true, ..Default::default() }).unwrap(), SetupRole::Worker);
+        // Explicit --hub converts even when a worker plist exists.
+        assert_eq!(resolve_setup_role(false, true, &SetupSignals { is_daily: true, has_worker_plist: true, ..Default::default() }).unwrap(), SetupRole::Hub);
+        // Auto-detect: worker plist preserves thin worker!
+        assert_eq!(resolve_setup_role(false, false, &SetupSignals { is_daily: true, has_worker_plist: true, ..Default::default() }).unwrap(), SetupRole::Worker);
+        // Auto-detect: hub plist preserves hub!
+        assert_eq!(resolve_setup_role(false, false, &SetupSignals { is_daily: true, has_hub_plist: true, ..Default::default() }).unwrap(), SetupRole::Hub);
+        // Auto-detect: both plists refuses so we never silently clobber a thin worker.
+        let both = SetupSignals { is_daily: true, has_hub_plist: true, has_worker_plist: true, ..Default::default() };
+        let err = resolve_setup_role(false, false, &both).unwrap_err().to_string();
+        assert!(err.contains("--worker") && err.contains("--hub"), "{err}");
+        // Auto-detect: running thin worker without plists yet preserves thin worker.
+        assert_eq!(resolve_setup_role(false, false, &SetupSignals { is_daily: true, live_mode: Some("worker".into()), ..Default::default() }).unwrap(), SetupRole::Worker);
+        // Auto-detect: worker journal or worker.json without wheelhouse.db preserves thin worker.
+        assert_eq!(
+            resolve_setup_role(false, false, &SetupSignals { is_daily: true, has_worker_journal: true, has_hub_db: false, ..Default::default() }).unwrap(),
+            SetupRole::Worker
+        );
+        assert_eq!(resolve_setup_role(false, false, &SetupSignals { is_daily: true, has_worker_json: true, has_hub_db: false, ..Default::default() }).unwrap(), SetupRole::Worker);
+        // Auto-detect: hub DB + embedded worker journal stays hub.
+        assert_eq!(resolve_setup_role(false, false, &SetupSignals { is_daily: true, has_worker_journal: true, has_hub_db: true, ..Default::default() }).unwrap(), SetupRole::Hub);
+        // Second hub (WH_LABEL != dev.wheelhouse.hub) stays hub even if daily worker plist exists.
+        assert_eq!(resolve_setup_role(false, false, &SetupSignals { is_daily: false, has_worker_plist: true, ..Default::default() }).unwrap(), SetupRole::Hub);
     }
 
     /// `boot_and_supervise_publisher`
