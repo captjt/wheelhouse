@@ -297,6 +297,52 @@ until_ "didn't return to claude-code" has '.agents[] | select(.block == "block:b
 D_REX=$(docket_of block:builder-2)
 ok "Antigravity command (1), trust (enter), picker (2) and Send now (alt+m) passed"
 
+# --- Codex --------------------------------------------------------------------
+
+step "Codex: screen-derived prompts, command (1), edit deny (esc), trust (enter) and fail-closed overlays"
+cfx="$here/../tests/fixtures/codex"
+codex_rex() {
+  edit_rex '(.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2")) |= (.records = $r | .screen = $s | .foreground.name = "codex")' --argjson r "$1" --arg s "$(cat "$2")"
+}
+rec_codex() { jq -nc --arg id "$1" --arg s "$2" --arg k "$3" --arg at "$(now_iso)" '[{id: $id, state: $s, app: "codex", updated_at: $at} + (if $k == "" then {} else {kind: $k} end)]'; }
+
+# 1. Wordless empty-id command approval: summary derived from screen, approved with ["1"].
+codex_rex "$(rec_codex "" blocked permission)" "$cfx/command.txt"
+until_ "Codex command prompt isn't answerable with screen summary" has '.dockets[] | select(.live.block == "block:builder-2") | .live.answerable and .live.short and .live.app == "codex" and .live.msg == "Run command: touch /tmp/s171-spike/work/touched.txt"'
+D_CODEX=$(docket_of block:builder-2)
+answered "$D_CODEX" approve "$(live_of "$D_CODEX")" '.answer == "approve" and .cleared' || fail "Codex command wasn't approved: $(said)"
+rex_keys | jq -e '.[-1] == ["1"]' >/dev/null || fail "not 1 for Codex command"
+
+# 2. File edit approval: screen summary derived, denied cleanly with ["escape"].
+codex_rex "$(rec_codex "" blocked permission)" "$cfx/edit.txt"
+until_ "Codex edit prompt isn't seen" has ".dockets[] | select(.id == \"$D_CODEX\") | .live.answerable and .live.msg == \"Edit files: /private/tmp/s171-spike/work/README.md\""
+answered "$D_CODEX" deny "$(live_of "$D_CODEX")" '.answer == "deny" and .cleared' || fail "Codex edit wasn't denied: $(said)"
+rex_keys | jq -e '.[-1] == ["escape"]' >/dev/null || fail "not escape for Codex edit deny"
+
+# 3. Directory trust (`startup/trust`): summary derived, approved with ["enter"].
+codex_rex "$(rec_codex "startup/trust" blocked permission)" "$cfx/trust.txt"
+until_ "Codex trust prompt isn't seen" has ".dockets[] | select(.id == \"$D_CODEX\") | .live.answerable and .live.msg == \"Trust this folder? /private/tmp/s171-spike/work\""
+answered "$D_CODEX" approve "$(live_of "$D_CODEX")" '.answer == "approve"' || fail "Codex trust wasn't approved: $(said)"
+rex_keys | jq -e '.[-1] == ["enter"]' >/dev/null || fail "not enter for Codex directory trust"
+
+# 4. Non-approval overlays ("Hooks need review", "Enable full access?") fail closed.
+n=$(rex_keys | jq length)
+codex_rex "$(rec_codex "startup/hooks" blocked permission)" "$cfx/hooks-review.txt"
+until_ "Codex hooks review isn't blocked" has ".dockets[] | select(.id == \"$D_CODEX\") | .live.state == \"blocked\" and (.live.answerable | not)"
+[ "$(code -X POST "$base/api/dockets/$D_CODEX/approve" -d "$(live_of "$D_CODEX")")" = 409 ] || fail "Hooks need review was approved"
+[ "$(rex_keys | jq length)" = "$n" ] || fail "a key went in for Hooks need review"
+
+codex_rex "$(rec_codex "" blocked permission)" "$cfx/full-access.txt"
+until_ "Codex full-access isn't unanswerable" has ".dockets[] | select(.id == \"$D_CODEX\") | .live.state == \"blocked\" and (.live.answerable | not)"
+[ "$(code -X POST "$base/api/dockets/$D_CODEX/approve" -d "$(live_of "$D_CODEX")")" = 409 ] || fail "Enable full access was approved"
+[ "$(rex_keys | jq length)" = "$n" ] || fail "a key went in for Enable full access"
+
+edit_rex '(.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2")).foreground.name = "claude"'
+reset_agents
+until_ "didn't return to claude-code after Codex" has '.agents[] | select(.block == "block:builder-2" and .app == "claude-code" and .docket)'
+D_REX=$(docket_of block:builder-2)
+ok "Codex command (1), edit deny (esc), trust (enter) and fail-closed overlays passed"
+
 # --- Showing, reading, starting, closing, restart -----------------------------
 
 step "showing (/open), reading (/screen), starting and closing a pane"

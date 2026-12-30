@@ -1258,7 +1258,7 @@ fn status(core: &mut Core, p: &Pane) -> Result<()> {
         let seen = h.updated_at.clone().or_else(|| h.msg.clone());
         if state != t.state || seen != t.blocked_seen {
             let data = json!({ "what": h.state, "kind": h.kind, "record": h.id, "title": h.title, "block": p.block_id });
-            core.append(&t.docket, "observed", &Who::Hub, h.msg.clone(), data)?;
+            core.append(&t.docket, "observed", &Who::Hub, p.prompt_msg(h), data)?;
             let _ = core.events.send(json!({ "type": "needs", "docket": t.docket, "block": p.block_id, "what": h.state, "updated_at": h.updated_at }));
             if let Some(tt) = core.agents.by_block.get_mut(&p.block_id) {
                 tt.blocked_seen = seen;
@@ -2337,11 +2337,13 @@ pub struct Live {
 pub fn live(core: &Core, block: &str) -> Option<Live> {
     let p = core.mirror.panes.get(block)?;
     let h = p.headline();
+    let prompt_msg = h.and_then(|r| p.prompt_msg(r));
     // Answerable from Wheelhouse only when the prompt's text is what it
     // shows; `short` also from a banner or a menu, which cut it.
-    let answerable = h.is_some_and(|r| r.state == "blocked" && r.kind.as_deref() == Some("permission") && crate::approve::plain(r.msg.as_deref()))
+    let answerable = h
+        .is_some_and(|r| r.state == "blocked" && r.kind.as_deref() == Some("permission") && p.codex_prompt_answerable(r) && crate::approve::plain(prompt_msg.as_deref()))
         && p.app().is_some_and(crate::approve::answers);
-    let short = answerable && h.is_some_and(|r| crate::approve::short(r.msg.as_deref()));
+    let short = answerable && crate::approve::short(prompt_msg.as_deref());
     let pickable = h.is_some_and(|r| r.state == "blocked" && r.kind.as_deref() == Some("question")) && p.app().is_some_and(crate::picker::answers);
     Some(Live {
         block: block.to_string(),
@@ -2356,7 +2358,7 @@ pub fn live(core: &Core, block: &str) -> Option<Live> {
         app: p.app().unwrap_or("agent").to_string(),
         state: h.map_or("starting".into(), |r| r.state.clone()),
         kind: h.and_then(|r| r.kind.clone()),
-        msg: h.and_then(|r| r.msg.clone().or_else(|| r.title.clone())),
+        msg: prompt_msg.or_else(|| h.and_then(|r| r.title.clone())),
         since: h.and_then(|r| r.updated_at.clone()),
         rex_session: core.mirror.session_label(&p.session_id).to_string(),
         pane: p.label.clone(),
@@ -3369,6 +3371,52 @@ mod tests {
             assert_eq!(core.store.state(&d).unwrap().unwrap().prompts, 1, "{app}: subagent prompt must not be recorded");
             assert_eq!(core.agents.turns.get(&block).and_then(|t| t.message.as_deref()), Some("Turn done."), "{app}: foreign Stop must not overwrite turn");
         }
+    }
+
+    #[test]
+    fn local_codex_prompt_projection_uses_verified_screen_summary() {
+        let mut core = test_core();
+        let fg = json!({ "foreground": { "name": "codex", "cwd": "/Users/you/git/api" } });
+        let rec = Record {
+            id: String::new(),
+            state: "blocked".into(),
+            kind: Some("permission".into()),
+            app: Some("codex".into()),
+            updated_at: Some("2026-12-29T16:50:14Z".into()),
+            ..Default::default()
+        };
+        core.mirror.apply_pane_status("s1", "cx1", vec![rec], Some(&fg), None);
+
+        // Before screen enrichment: fails closed (not answerable while wordless/unverified).
+        let l0 = live(&core, "cx1").expect("live view");
+        assert!(!l0.answerable && !l0.short && l0.msg.is_none(), "unverified wordless codex prompt stays unanswerable: {l0:?}");
+        assert!(core.mirror.panes["cx1"].needs_codex_prompt_screen().is_some());
+
+        // Populating verified summary from real command fixture makes it answerable + short.
+        let screen = std::fs::read_to_string(format!("{}/tests/fixtures/codex/command.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let summary = crate::approve::codex_prompt_summary(&screen);
+        assert_eq!(summary.as_deref(), Some("Run command: touch /tmp/s171-spike/work/touched.txt"));
+        core.mirror.panes.get_mut("cx1").unwrap().prompt_screen =
+            Some(crate::mirror::PromptScreen { record_id: String::new(), updated_at: Some("2026-12-29T16:50:14Z".into()), summary });
+        let l1 = live(&core, "cx1").expect("live view");
+        assert!(l1.answerable && l1.short, "verified codex command prompt is answerable & short: {l1:?}");
+        assert_eq!(l1.msg.as_deref(), Some("Run command: touch /tmp/s171-spike/work/touched.txt"));
+        assert!(core.mirror.panes["cx1"].needs_codex_prompt_screen().is_none());
+
+        // Startup non-approval record (`startup/hooks`) fails closed immediately.
+        let hooks = Record {
+            id: "startup/hooks".into(),
+            state: "blocked".into(),
+            kind: Some("permission".into()),
+            app: Some("codex".into()),
+            updated_at: Some("2026-12-29T16:51:54Z".into()),
+            ..Default::default()
+        };
+        core.mirror.apply_pane_status("s1", "cx1", vec![hooks], Some(&fg), None);
+        assert!(core.mirror.panes["cx1"].prompt_screen.is_none(), "stale prompt_screen pruned on record change");
+        let l2 = live(&core, "cx1").expect("live view");
+        assert!(!l2.answerable && !l2.short, "startup/hooks must stay unanswerable: {l2:?}");
+        assert!(core.mirror.panes["cx1"].needs_codex_prompt_screen().is_none());
     }
 }
 

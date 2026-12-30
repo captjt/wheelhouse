@@ -143,6 +143,17 @@ pub fn app_name(app: &str) -> &str {
     }
 }
 
+/// Screen-derived prompt summary for a wordless Codex permission prompt,
+/// keyed by `(record_id, updated_at)`. `summary == Some(s)` means the captured
+/// screen showed a verified Codex approval or trust overlay; `summary == None`
+/// means it was checked and rejected (fail closed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptScreen {
+    pub record_id: String,
+    pub updated_at: Option<String>,
+    pub summary: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Pane {
     pub runtime: Kind,
@@ -167,6 +178,9 @@ pub struct Pane {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub records: BTreeMap<String, Record>,
+    /// Screen-derived prompt summary for a wordless Codex permission prompt.
+    #[serde(skip)]
+    pub prompt_screen: Option<PromptScreen>,
     /// How much of it was read: `failed` when its status couldn't be (its
     /// records are from before), `partial` when it's known only from its
     /// events so far.
@@ -192,6 +206,7 @@ impl Pane {
             process: None,
             pid: None,
             records: BTreeMap::new(),
+            prompt_screen: None,
             coverage: Coverage::Complete,
         }
     }
@@ -240,6 +255,63 @@ impl Pane {
 
     pub fn is_agent(&self) -> bool {
         self.app().is_some_and(is_agent_app)
+    }
+
+    /// Effective prompt text for `r`: Rex's own non-wordless `r.msg`, or the
+    /// matching screen-derived summary for a wordless Codex permission prompt.
+    pub fn prompt_msg(&self, r: &Record) -> Option<String> {
+        if !crate::approve::wordless(r.msg.as_deref()) {
+            return r.msg.clone();
+        }
+        self.prompt_screen.as_ref().filter(|ps| ps.record_id == r.id && ps.updated_at == r.updated_at).and_then(|ps| ps.summary.clone())
+    }
+
+    /// Whether a Codex permission prompt on `r` is currently answerable:
+    /// startup non-approval records (`startup/hooks`, `startup/update`) fail
+    /// closed, and wordless Codex prompts require a verified screen-derived
+    /// summary before offering Approve/Deny.
+    pub fn codex_prompt_answerable(&self, r: &Record) -> bool {
+        if self.app() != Some("codex") {
+            return true;
+        }
+        if crate::approve::codex_non_approval_record(&r.id) {
+            return false;
+        }
+        if crate::approve::wordless(r.msg.as_deref()) {
+            return self.prompt_msg(r).is_some();
+        }
+        true
+    }
+
+    /// If this pane is a Codex agent waiting on a wordless permission prompt
+    /// whose screen hasn't been checked yet for `(record_id, updated_at)`,
+    /// return `(session_id, block_id, record_id, updated_at)`.
+    pub fn needs_codex_prompt_screen(&self) -> Option<(String, String, String, Option<String>)> {
+        if self.app() != Some("codex") {
+            return None;
+        }
+        let h = self.headline()?;
+        if h.state != "blocked" || h.kind.as_deref() != Some("permission") {
+            return None;
+        }
+        if !crate::approve::wordless(h.msg.as_deref()) || crate::approve::codex_non_approval_record(&h.id) {
+            return None;
+        }
+        if self.prompt_screen.as_ref().is_some_and(|ps| ps.record_id == h.id && ps.updated_at == h.updated_at) {
+            return None;
+        }
+        Some((self.session_id.clone(), self.block_id.clone(), h.id.clone(), h.updated_at.clone()))
+    }
+
+    /// Drop any cached `prompt_screen` that no longer matches the current
+    /// blocked permission headline.
+    pub fn prune_prompt_screen(&mut self) {
+        let keep = self.prompt_screen.as_ref().is_some_and(|ps| {
+            self.headline().is_some_and(|h| h.state == "blocked" && h.kind.as_deref() == Some("permission") && h.id == ps.record_id && h.updated_at == ps.updated_at)
+        });
+        if !keep {
+            self.prompt_screen = None;
+        }
     }
 }
 
@@ -606,6 +678,7 @@ impl Mirror {
         p.coverage = if complete { Coverage::Complete } else { Coverage::Failed };
         if let Some(records) = records {
             p.records = records.into_iter().map(|r| (r.id.clone(), r)).collect();
+            p.prune_prompt_screen();
         }
         if let Some(fg) = process.and_then(|v| v.get("foreground")) {
             set_process(p, fg);

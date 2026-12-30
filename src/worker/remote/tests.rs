@@ -158,8 +158,13 @@ impl Plane {
 
     /// `POST /api/v1/runs`, pinned to `worker`, in `folder`.
     pub(crate) fn submit(&self, worker: WorkerId, folder: &Path, prompt: &str) -> RunId {
+        self.submit_app(worker, folder, "claude-code", prompt)
+    }
+
+    /// `POST /api/v1/runs`, pinned to `worker`, in `folder`, for `app`.
+    pub(crate) fn submit_app(&self, worker: WorkerId, folder: &Path, app: &str, prompt: &str) -> RunId {
         let spec = json!({
-            "v": 1, "target": { "kind": "new_docket" }, "role": { "kind": "agent" }, "agent": { "app": "claude-code" },
+            "v": 1, "target": { "kind": "new_docket" }, "role": { "kind": "agent" }, "agent": { "app": app },
             "prompt": { "text": prompt }, "workspace": { "kind": "folder", "path": folder }, "placement": { "mode": "pin", "worker": worker },
         });
         let req: crate::execution::spec::RunRequest = serde_json::from_value(json!({ "v": 1, "request_id": cs::new_id(), "spec": spec })).unwrap();
@@ -244,6 +249,7 @@ impl Mac {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&agent, bin.join("codex")).unwrap();
         let world_path = dir.0.join("world.json");
         std::fs::write(&world_path, json!({ "sessions": [], "exec_argv": true, "host_id": "host-mbp", "instance_id": "rex-boot-1", "home": dir.0 }).to_string()).unwrap();
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");

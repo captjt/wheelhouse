@@ -584,7 +584,7 @@ impl RexAdapter {
             // Rex's key, only once the creates carry it.
             create_idempotency: create_idempotency(self.on_api(), KEYS_WIRED),
             coverage: true,
-            input: InputCaps { readiness: true, paste: true, keys: true, answers: vec![AgentApp::ClaudeCode, AgentApp::Agy] },
+            input: InputCaps { readiness: true, paste: true, keys: true, answers: vec![AgentApp::ClaudeCode, AgentApp::Agy, AgentApp::Codex] },
         }
     }
 

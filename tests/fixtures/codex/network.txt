@@ -1,0 +1,24 @@
+
+
+› Run curl -sI https://example.com right now.
+
+
+• I’ll run the command now and report the response headers.
+    ▸ 2 tool calls · Running curl -sI https://example.com
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Allow curl to reach example.com outside the sandbox allowlist?
+
+  $ curl -sI https://example.com
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `curl -sI https://
+     example.com` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

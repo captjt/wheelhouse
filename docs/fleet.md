@@ -721,10 +721,11 @@ Both Wheelhouse.app (in local or remote control-plane mode) and the web app
 Menu bar, Notifications, Web Push, and Attention, marked with the worker. A
 worker reads what each of its panes waits on, and sends it with its
 inventory; the Studio keeps it in memory (`control::live`) and shows an
-in-place prompt for Claude Code and Antigravity permission prompts (with
-nothing hidden in the text) as well as Claude Code's interactive question
-picker. Codex and Pi interactive prompts show as "is waiting: answer it in
-its pane".
+in-place prompt for Claude Code, Antigravity, and Codex permission prompts
+and directory trust dialogs (with nothing hidden in the text, deriving
+concise single-line summaries from Codex's screen) as well as Claude Code's
+interactive question picker. Codex question pickers and Pi interactive
+prompts show as "is waiting: answer it in its pane".
 
 **Approve and Deny** go to the binding (`POST
 /api/v1/bindings/{binding}/answer`), naming the binding's generation, a
@@ -1166,10 +1167,11 @@ The bad ones that need you show in the Inbox's Attention too.
   against a real scratch Rex 1.0.1 server (`--ignored` scratch-Rex suite).
   Live Studio/`mbp` rollout under `execution.rex = "auto"` across Antigravity
   and Codex follows separately.
-- **Codex and Pi prompts stay in-pane.** Claude Code permission prompts,
-  trust dialogs, and question pickers, plus Antigravity permission prompts,
-  can be answered remotely from either app; Codex and Pi interactive prompts
-  stay in their pane.
+- **Codex question pickers and Pi prompts stay in-pane.** Claude Code
+  permission prompts, trust dialogs, and question pickers, plus Antigravity
+  and Codex permission prompts and directory trust dialogs, can be answered
+  remotely from either app; Codex question pickers and Pi interactive
+  prompts stay in their pane.
 - **Shared dockets have no runs.** A Teams workspace's dockets keep their
   own path.
 - **Agents run as you.** A host worker's agents can read the worker's key,

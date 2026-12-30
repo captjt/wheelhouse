@@ -54,16 +54,25 @@ pub fn prompt_digest(record: &str, updated_at: &str, words: Option<&str>) -> Dig
     Digest::of(format!("wh-prompt/v1\n{record}\n{updated_at}\n{}", words.unwrap_or("-")).as_bytes())
 }
 
-/// A prompt's digest as Rex's record says it: none without a report time
-/// (it can't be told from a later one), nor for a prompt with no words and
-/// no record id (nothing to tell it by).
-pub fn digest_of(r: &Record) -> Option<Digest> {
+/// A prompt's digest, using `r.msg` when present or `derived_words`
+/// (such as a screen-derived Codex prompt summary) when `r.msg` is wordless.
+/// None without a report time (it can't be told from a later one), nor when
+/// neither words nor a record id is present (nothing to tell it by).
+pub fn digest_of_with_words(r: &Record, derived_words: Option<&str>) -> Option<Digest> {
     let at = r.updated_at.as_deref()?;
-    let words = (!wordless(r.msg.as_deref())).then(|| prompt_sha256(r.msg.as_deref().unwrap_or_default()));
+    let effective = if !wordless(r.msg.as_deref()) { r.msg.as_deref() } else { derived_words.filter(|m| !wordless(Some(m))) };
+    let words = effective.map(prompt_sha256);
     if words.is_none() && r.id.is_empty() {
         return None;
     }
     Some(prompt_digest(&r.id, at, words.as_deref()))
+}
+
+/// A prompt's digest as Rex's record says it: none without a report time
+/// (it can't be told from a later one), nor for a prompt with no words and
+/// no record id (nothing to tell it by).
+pub fn digest_of(r: &Record) -> Option<Digest> {
+    digest_of_with_words(r, None)
 }
 
 /// The digest of the prompt the person saw, from what the app sent: its
@@ -104,13 +113,36 @@ type Keys = (&'static [&'static str], &'static [&'static str]);
 /// The agents whose permission prompts Wheelhouse answers: only those whose
 /// prompt was checked live.
 pub fn answers(app: &str) -> bool {
-    matches!(app, "claude-code" | "agy")
+    matches!(app, "claude-code" | "agy" | "codex")
+}
+
+/// Whether answering `app`'s prompt reads the pane's screen (to pick keys or
+/// fail closed on an unrecognized overlay).
+pub fn needs_screen(app: &str) -> bool {
+    matches!(app, "claude-code" | "agy" | "codex")
+}
+
+/// Unified key dispatch for every agent Wheelhouse answers, read off `screen`.
+/// Fails closed (`None`) on any unrecognized overlay or unsupported agent.
+pub fn keys_for(app: &str, screen: &str) -> Option<Keys> {
+    match app {
+        "claude-code" => claude_keys(screen),
+        "agy" => agy_keys(screen),
+        "codex" => codex_keys(screen),
+        _ => None,
+    }
+}
+
+/// Codex startup OSC 7501 record ids that report `blocked` + `kind=permission`
+/// but are not permission approvals (e.g. "Hooks need review", update notice).
+pub fn codex_non_approval_record(id: &str) -> bool {
+    matches!(id, "startup/hooks" | "startup/update")
 }
 
 /// The keys for an agent whose prompt always takes the same ones. Claude
 /// Code: "Do you want to proceed?" with "1. Yes" first and "Esc to cancel";
-/// a digit picks its option outright. Antigravity's depend on the prompt,
-/// so they're read off its screen ([`agy_keys`]).
+/// a digit picks its option outright. Antigravity's and Codex's depend on the
+/// prompt, so they're read off the screen ([`agy_keys`], [`codex_keys`]).
 pub fn prompt_keys(app: &str) -> Option<Keys> {
     match app {
         "claude-code" => Some((&["1"], &["escape"])),
@@ -203,6 +235,354 @@ pub fn agy_keys(screen: &str) -> Option<Keys> {
     let (first, last) = (opts.first()?.1, opts.last()?.1);
     (counts && opts.len() >= 2 && first.starts_with("Yes") && !first.contains("always") && last.starts_with("No") && ask.is_some_and(|q| q.trim_end().ends_with('?')))
         .then_some((&["1"], &["escape"]))
+}
+
+struct CodexOption {
+    num: u8,
+    selected: bool,
+    label: String,
+}
+
+enum CodexAskKind {
+    Command,
+    Edit,
+    Permissions,
+    Network(String),
+    TerminalInput(Option<String>),
+}
+
+struct CodexOverlay {
+    keys: Keys,
+    summary: String,
+}
+
+/// Parse one numbered option row from a Codex `ApprovalOverlay` or
+/// `TrustDirectoryWidget`: `(column, has_cursor, option_number, label_text)`.
+fn parse_codex_option_line(l: &str) -> Option<(usize, bool, u8, &str)> {
+    let spaces = l.bytes().take_while(|&b| b == b' ').count();
+    let rest = &l[spaces..];
+    let (selected, after_cursor, col) = if let Some(r) = rest.strip_prefix("› ") {
+        (true, r, spaces + 2)
+    } else if let Some(r) = rest.strip_prefix("> ") {
+        (true, r, spaces + 2)
+    } else {
+        (false, rest, spaces)
+    };
+    if col > 4 {
+        return None;
+    }
+    let digits = after_cursor.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=2).contains(&digits) {
+        return None;
+    }
+    let label = after_cursor[digits..].strip_prefix(". ")?;
+    let num: u8 = after_cursor[..digits].parse().ok()?;
+    Some((col, selected, num, label))
+}
+
+/// Parse consecutive numbered options `1..=N` immediately above the footer,
+/// joining indented wrapped continuation lines into their owning option's
+/// full label. Returns `(first_option_index_in_above, options)`.
+fn parse_codex_options(above: &[&str]) -> Option<(usize, Vec<CodexOption>)> {
+    let mut opts: Vec<CodexOption> = Vec::new();
+    let mut opt_col: Option<usize> = None;
+    let mut wrap: Vec<(usize, &str)> = Vec::new();
+    let mut first_idx: Option<usize> = None;
+
+    for (i, &l) in above.iter().enumerate().rev() {
+        if let Some((col, selected, num, text)) = parse_codex_option_line(l)
+            && opt_col.is_none_or(|c| c == col)
+        {
+            // Any wrapped lines buffered below this option must be indented
+            // strictly further right than the option's number column.
+            if wrap.iter().any(|(sp, _)| *sp <= col) {
+                return None;
+            }
+            opt_col = Some(col);
+            let mut full = text.trim().to_string();
+            for (_, cont) in wrap.drain(..).rev() {
+                let c = cont.trim();
+                if !c.is_empty() {
+                    if !full.is_empty() {
+                        full.push(' ');
+                    }
+                    full.push_str(c);
+                }
+            }
+            opts.push(CodexOption { num, selected, label: full });
+            if num == 1 {
+                first_idx = Some(i);
+                break;
+            }
+            continue;
+        }
+        // Not a numbered option line: only an indented continuation line (no
+        // cursor, indented past the option column) is permitted inside the
+        // option list.
+        let spaces = l.bytes().take_while(|&b| b == b' ').count();
+        let rest = &l[spaces..];
+        let has_cursor = rest.starts_with("› ") || rest.starts_with("> ");
+        let min_indent = opt_col.map_or(4, |c| c + 1);
+        if has_cursor || spaces < min_indent || wrap.len() >= 6 {
+            return None;
+        }
+        wrap.push((spaces, rest));
+    }
+
+    let first_idx = first_idx?;
+    if !wrap.is_empty() {
+        return None;
+    }
+    opts.reverse();
+    let consecutive = opts.iter().enumerate().all(|(i, o)| usize::from(o.num) == i + 1);
+    let cursor_count = opts.iter().filter(|o| o.selected).count();
+    if !consecutive || opts.len() < 2 || opts.len() > 6 || cursor_count != 1 {
+        return None;
+    }
+    Some((first_idx, opts))
+}
+
+/// Strictly verify that option `1.` of a Codex `ApprovalOverlay` is a
+/// one-time allow and never a persistent, session, or full-access rule.
+fn codex_one_time_allow(label: &str) -> bool {
+    let trimmed = label.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    const FORBIDDEN: [&str; 10] = ["don't ask again", "session", "future", "always", "forever", "permanently", "continue anyway", "full access", "conversation", "for these files"];
+    if FORBIDDEN.iter().any(|bad| lower.contains(bad)) {
+        return false;
+    }
+    // Permit only the one-time `(y)` shortcut hint or no suffix; reject `(p)`/`(a)`.
+    let core = trimmed.strip_suffix(" (y)").unwrap_or(trimmed).trim();
+    matches!(core, "Yes, proceed" | "Yes, just this once" | "Yes, grant these permissions for this turn")
+}
+
+fn codex_forbidden_header(line: &str) -> bool {
+    let t = line.trim();
+    t == "Enable full access?" || t == "Hooks need review" || t.starts_with("Hooks need review")
+}
+
+fn match_codex_approval_header(above: &[&str], idx: usize) -> Option<(CodexAskKind, usize)> {
+    let t = above[idx].trim();
+    if t == "Would you like to run the following command?" {
+        return Some((CodexAskKind::Command, idx + 1));
+    }
+    if t == "Would you like to make the following edits?" {
+        return Some((CodexAskKind::Edit, idx + 1));
+    }
+    if t == "Would you like to grant these permissions?" {
+        return Some((CodexAskKind::Permissions, idx + 1));
+    }
+    if t == "Would you like to send input to the existing terminal?" {
+        return Some((CodexAskKind::TerminalInput(None), idx + 1));
+    }
+    if let Some(rest) = t.strip_prefix("Would you like to send input to terminal ")
+        && let Some(target) = rest.strip_suffix('?')
+    {
+        let target = target.trim();
+        return Some((CodexAskKind::TerminalInput((!target.is_empty()).then(|| target.to_string())), idx + 1));
+    }
+    if let Some(rest) = t.strip_prefix("Do you want to approve network access to \"") {
+        if let Some(host) = rest.strip_suffix("\"?") {
+            return Some((CodexAskKind::Network(host.trim().to_string()), idx + 1));
+        }
+        // Handle a very long hostname wrapped onto the immediately following line.
+        if let Some(next) = above.get(idx + 1).map(|l| l.trim()) {
+            let joined = format!("{rest}{next}");
+            if let Some(host) = joined.strip_suffix("\"?") {
+                return Some((CodexAskKind::Network(host.trim().to_string()), idx + 2));
+            }
+        }
+    }
+    None
+}
+
+/// Collapse ASCII whitespace runs to a single space and cap to `SHORT` chars.
+fn cap_codex_summary(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= SHORT {
+        return collapsed;
+    }
+    let mut out: String = collapsed.chars().take(SHORT - 1).collect();
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+fn is_codex_meta_line(trimmed: &str) -> bool {
+    trimmed.starts_with("Environment:")
+        || trimmed.starts_with("Reason:")
+        || trimmed.starts_with("Description:")
+        || trimmed.starts_with("Destination:")
+        || trimmed.starts_with("Permission rule:")
+        || trimmed.starts_with("File:")
+        || trimmed.starts_with("Files:")
+        || trimmed.starts_with("$ ")
+}
+
+/// Extract a labeled field value (plus wrapped continuation lines up to the
+/// next metadata field) from a Codex overlay body.
+fn extract_codex_field(body: &[&str], prefix: &str) -> Option<String> {
+    let pos = body.iter().position(|l| l.trim_start().starts_with(prefix))?;
+    let first = body[pos].trim_start().strip_prefix(prefix)?.trim();
+    let mut parts: Vec<&str> = Vec::new();
+    if !first.is_empty() {
+        parts.push(first);
+    }
+    for &next in &body[pos + 1..] {
+        let t = next.trim();
+        if t.is_empty() || is_codex_meta_line(t) {
+            break;
+        }
+        parts.push(t);
+    }
+    let joined = parts.join(" ");
+    (!joined.trim().is_empty()).then_some(joined)
+}
+
+/// Parse a Codex approval overlay or directory trust dialog at the bottom of
+/// `screen`. Both [`codex_keys`] and [`codex_prompt_summary`] flow through this
+/// single fail-closed parser so summary extraction and key selection can never
+/// disagree.
+fn parse_codex_overlay(screen: &str) -> Option<CodexOverlay> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let foot = lines.len().checked_sub(1)?;
+    let foot_line = lines[foot].trim();
+    if !plain(Some(foot_line)) {
+        return None;
+    }
+
+    // 1. Codex ApprovalOverlay (command, edit/patch, permissions, network, terminal input).
+    if foot_line == "Press enter to confirm or esc to cancel" {
+        let above = &lines[foot.saturating_sub(40)..foot];
+        let (first_opt_idx, opts) = parse_codex_options(above)?;
+        if !codex_one_time_allow(&opts[0].label) {
+            return None;
+        }
+        if !opts.last()?.label.trim().starts_with("No,") {
+            return None;
+        }
+        // Scan upward from option 1 for the nearest verified approval header,
+        // stopping immediately if a forbidden overlay header is encountered.
+        let search_start = first_opt_idx.saturating_sub(25);
+        let mut found: Option<(usize, CodexAskKind, usize)> = None;
+        for i in (search_start..first_opt_idx).rev() {
+            if codex_forbidden_header(above[i]) {
+                return None;
+            }
+            if let Some((kind, body_start)) = match_codex_approval_header(above, i) {
+                found = Some((i, kind, body_start));
+                break;
+            }
+        }
+        let (header_idx, kind, body_start) = found?;
+        // Refuse hidden characters anywhere inside the active overlay before
+        // any whitespace normalization (e.g. U+2028/U+2029, bidi overrides, ZWSP).
+        if !above[header_idx..].iter().all(|l| plain(Some(l))) {
+            return None;
+        }
+        let body = &above[body_start.min(first_opt_idx)..first_opt_idx];
+        let raw_summary = match kind {
+            CodexAskKind::Command => match extract_codex_field(body, "$ ") {
+                Some(cmd) => format!("Run command: {cmd}"),
+                None => "Run command".into(),
+            },
+            CodexAskKind::Edit => {
+                let detail = extract_codex_field(body, "Destination:")
+                    .or_else(|| extract_codex_field(body, "Files:"))
+                    .or_else(|| extract_codex_field(body, "File:"))
+                    .or_else(|| extract_codex_field(body, "Description:"));
+                match detail {
+                    Some(d) => format!("Edit files: {d}"),
+                    None => "Edit files".into(),
+                }
+            }
+            CodexAskKind::Permissions => {
+                let detail = extract_codex_field(body, "Permission rule:").or_else(|| extract_codex_field(body, "Reason:"));
+                match detail {
+                    Some(d) => format!("Grant permissions: {d}"),
+                    None => "Grant permissions".into(),
+                }
+            }
+            CodexAskKind::Network(host) => {
+                if host.is_empty() {
+                    "Network access".into()
+                } else {
+                    format!("Network access: {host}")
+                }
+            }
+            CodexAskKind::TerminalInput(target) => match target {
+                Some(t) => format!("Send terminal input: {t}"),
+                None => "Send input to terminal".into(),
+            },
+        };
+        let summary = cap_codex_summary(&raw_summary);
+        if !plain(Some(&summary)) || !short(Some(&summary)) {
+            return None;
+        }
+        // Verified live on codex-cli 0.180.0: digit "1" submits option 1
+        // immediately (even if cursor was on option 2), and "escape" cleanly
+        // declines without exiting Codex.
+        return Some(CodexOverlay { keys: (&["1"], &["escape"]), summary });
+    }
+
+    // 2. Codex TrustDirectoryWidget ("Folder access" / "Trust this folder?").
+    if foot_line.starts_with("enter ") && foot_line.contains("esc ") && !foot_line.contains("esc skip") {
+        let above = &lines[foot.saturating_sub(25)..foot];
+        let (first_opt_idx, opts) = parse_codex_options(above)?;
+        if opts[0].label.trim() != "Trust and continue" {
+            return None;
+        }
+        let last = opts.last()?.label.trim();
+        let known_decline = matches!(last, "Back to Agent Command Center" | "Keep current directory" | "Quit" | "No, quit" | "No, exit") || last.starts_with("No,");
+        if !known_decline {
+            return None;
+        }
+        let header_slice = &above[..first_opt_idx];
+        if header_slice.iter().any(|l| codex_forbidden_header(l)) {
+            return None;
+        }
+        let folder_idx = header_slice.iter().rposition(|l| l.trim() == "Folder access")?;
+        let trust_idx = header_slice[folder_idx + 1..].iter().position(|l| l.trim_start().starts_with("Trust this folder?"))?;
+        let trust_abs = folder_idx + 1 + trust_idx;
+        if !above[folder_idx..].iter().all(|l| plain(Some(l))) {
+            return None;
+        }
+        let path_line = (folder_idx + 1 < trust_abs).then(|| header_slice[folder_idx + 1].trim()).filter(|p| !p.is_empty());
+        let raw_summary = match path_line {
+            Some(p) => format!("Trust this folder? {p}"),
+            None => "Trust this folder?".into(),
+        };
+        let summary = cap_codex_summary(&raw_summary);
+        if !plain(Some(&summary)) || !short(Some(&summary)) {
+            return None;
+        }
+        // Verified live on codex-cli 0.180.0: on TrustDirectoryWidget, digit
+        // "1" moves the cursor to option 1 without submitting; Enter confirms
+        // option 1, and Esc declines cleanly.
+        let approve_keys: &'static [&'static str] = if opts[0].selected { &["enter"] } else { &["1", "enter"] };
+        return Some(CodexOverlay { keys: (approve_keys, &["escape"]), summary });
+    }
+
+    None
+}
+
+/// The keys for a Codex permission approval overlay or directory trust dialog
+/// at the bottom of `screen`. Fails closed (`None`) on `"Enable full access?"`,
+/// `"Hooks need review"`, `request_user_input`, truncated or scrollback-only
+/// overlays, persistent option `1.` labels, missing `"No,"` rows, hidden
+/// characters, or any unrecognized screen.
+pub fn codex_keys(screen: &str) -> Option<Keys> {
+    parse_codex_overlay(screen).map(|o| o.keys)
+}
+
+/// A concise, single-line, `plain` + `short` human-readable prompt summary
+/// extracted from a verified Codex approval overlay or directory trust dialog
+/// (for Codex's wordless OSC 7501 records). Returns `None` whenever
+/// [`codex_keys`] would refuse the screen.
+pub fn codex_prompt_summary(screen: &str) -> Option<String> {
+    parse_codex_overlay(screen).map(|o| o.summary)
 }
 
 async fn live_records(session: &str, block: &str) -> Result<Vec<Record>> {
@@ -332,13 +712,27 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
 
     // The guard: read the prompt from the runtime now, not from the mirror.
     let records = live_records(&session, &block).await?;
-    let now = records.iter().find(|r| r.id == seen.record);
-    if !same_prompt(now, seen) {
-        bail!("The prompt changed since you saw it: it's now {}. Nothing was sent.", describe(now));
+    let now_raw = records.iter().find(|r| r.id == seen.record);
+    // For wordless Codex permission prompts, capture the live screen once and
+    // re-derive the summary from it before `same_prompt` so any drift fails
+    // closed and the same screen snapshot drives `keys_for`.
+    let mut screen: Option<String> = None;
+    let effective_now: Option<Record> = match now_raw {
+        Some(r) if app == "codex" && r.state == "blocked" && r.kind.as_deref() == Some("permission") && wordless(r.msg.as_deref()) && !codex_non_approval_record(&r.id) => {
+            let captured = runtime::for_id(&block).capture(&session, &block, 60).await?;
+            let mut enriched = r.clone();
+            enriched.msg = codex_prompt_summary(&captured);
+            screen = Some(captured);
+            Some(enriched)
+        }
+        other => other.cloned(),
+    };
+    if !same_prompt(effective_now.as_ref(), seen) {
+        bail!("The prompt changed since you saw it: it's now {}. Nothing was sent.", describe(effective_now.as_ref()));
     }
     // What goes on the record is the prompt as read now, which is the one
     // you saw; from another Mac only its hash came, so it's checked here too.
-    let live_msg = now.and_then(|r| r.msg.clone());
+    let live_msg = effective_now.as_ref().and_then(|r| r.msg.clone());
     if !plain(live_msg.as_deref()) {
         bail!("That prompt has characters in it that don't show, so what you'd approve isn't what you read. Answer it in {where_}.");
     }
@@ -348,20 +742,25 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
     }
 
     // Keys that depend on the prompt come from the screen, read now too.
-    let (yes, no) = match prompt_keys(&app) {
-        Some(_) if app == "claude-code" => {
-            // An empty screen, when the read fails, gives "1" as before.
-            let screen = runtime::for_id(&block).capture(&session, &block, 60).await.unwrap_or_default();
-            claude_keys(&screen)
-                .ok_or_else(|| anyhow!("Wheelhouse can't read Claude Code's trust question on the pane's screen, so it won't press keys there. Answer it in {where_}."))?
+    let screen = match screen {
+        Some(s) => s,
+        None if needs_screen(&app) => {
+            if app == "claude-code" {
+                // An empty screen, when the read fails, gives "1" as before.
+                runtime::for_id(&block).capture(&session, &block, 60).await.unwrap_or_default()
+            } else {
+                runtime::for_id(&block).capture(&session, &block, 60).await?
+            }
         }
-        Some(k) => k,
-        None => {
-            let screen = runtime::for_id(&block).capture(&session, &block, 60).await?;
-            agy_keys(&screen)
-                .ok_or_else(|| anyhow!("Wheelhouse can't read {}'s prompt on the pane's screen, so it won't press keys there. Answer it in {where_}.", app_name(&app)))?
-        }
+        None => String::new(),
     };
+    let (yes, no) = keys_for(&app, &screen).ok_or_else(|| {
+        if app == "claude-code" {
+            anyhow!("Wheelhouse can't read Claude Code's trust question on the pane's screen, so it won't press keys there. Answer it in {where_}.")
+        } else {
+            anyhow!("Wheelhouse can't read {}'s prompt on the pane's screen, so it won't press keys there. Answer it in {where_}.", app_name(&app))
+        }
+    })?;
     let keys = if approve { yes } else { no };
     // From here a key may have gone in, whatever fails.
     runtime::for_id(&block).keys(&session, &block, keys).await.map_err(|e| anyhow!("{e:#}. The key may have gone in: look at the pane before answering again."))?;
@@ -516,8 +915,12 @@ mod tests {
     fn keys_only_for_checked_agents() {
         assert_eq!(prompt_keys("claude-code"), Some((&["1"][..], &["escape"][..])));
         assert!(prompt_keys("codex").is_none());
-        assert!(answers("claude-code") && answers("agy"));
-        assert!(!answers("codex") && !answers("pi"));
+        assert!(prompt_keys("pi").is_none());
+        assert!(answers("claude-code") && answers("agy") && answers("codex"));
+        assert!(!answers("pi"));
+        assert!(needs_screen("claude-code") && needs_screen("agy") && needs_screen("codex"));
+        assert!(!needs_screen("pi"));
+        assert!(keys_for("pi", "").is_none());
     }
 
     fn claude(name: &str) -> String {
@@ -576,5 +979,127 @@ mod tests {
         // A long option wrapped onto a line further in is still that option.
         let wrapped = agy("command").replace("(Persist to settings.json)", "\n     (Persist to settings.json)");
         assert_eq!(agy_keys(&wrapped), tool);
+    }
+
+    fn codex(name: &str) -> String {
+        std::fs::read_to_string(format!("{}/tests/fixtures/codex/{name}.txt", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    #[test]
+    fn codex_keys_and_summary_cover_captured_fixtures_and_fail_closed() {
+        let approval = Some((&["1"][..], &["escape"][..]));
+
+        // Real captured codex-cli 0.180.0 approval fixtures.
+        let cmd = codex("command");
+        assert_eq!(codex_keys(&cmd), approval, "command 3-option approval");
+        assert_eq!(keys_for("codex", &cmd), approval);
+        assert_eq!(codex_prompt_summary(&cmd).as_deref(), Some("Run command: touch /tmp/s171-spike/work/touched.txt"));
+
+        // Cursor moved down to option 2 still submits option 1 via "1".
+        let cmd_cursor2 = cmd.replace("› 1. Yes, proceed (y)", "  1. Yes, proceed (y)").replace("  2. Yes, and don't ask again", "› 2. Yes, and don't ask again");
+        assert_eq!(codex_keys(&cmd_cursor2), approval);
+
+        // Wrapped multi-line command + wrapped option 2.
+        let wrapped = codex("command-wrapped");
+        assert_eq!(codex_keys(&wrapped), approval, "wrapped multi-line command");
+        let wsum = codex_prompt_summary(&wrapped).expect("wrapped summary");
+        assert!(wsum.starts_with("Run command: printf 'alpha beta"), "{wsum}");
+        assert!(short(Some(&wsum)) && plain(Some(&wsum)), "capped & plain: {wsum}");
+
+        // File edit / apply_patch approval.
+        let edit = codex("edit");
+        assert_eq!(codex_keys(&edit), approval, "edit approval");
+        assert_eq!(codex_prompt_summary(&edit).as_deref(), Some("Edit files: /private/tmp/s171-spike/work/README.md"));
+
+        // 4-option permissions grant approval.
+        let perms = codex("permissions");
+        assert_eq!(codex_keys(&perms), approval, "permissions grant approval");
+        assert_eq!(codex_prompt_summary(&perms).as_deref(), Some("Grant permissions: network; write `/tmp/s171-spike/work`"));
+
+        // Network escalation approval.
+        let net = codex("network");
+        assert_eq!(codex_keys(&net), approval, "network escalation approval");
+        assert_eq!(codex_prompt_summary(&net).as_deref(), Some("Run command: curl -sI https://example.com"));
+
+        // Synthetic 2-option command approval, network host approval, and terminal input approval.
+        let cmd_2opt = "  Would you like to run the following command?\n\n  $ cargo test\n\n› 1. Yes, proceed (y)\n  2. No, continue without running it\n\n  Press enter to confirm or esc to cancel\n";
+        assert_eq!(codex_keys(cmd_2opt), approval, "2-option command");
+        assert_eq!(codex_prompt_summary(cmd_2opt).as_deref(), Some("Run command: cargo test"));
+
+        let net_host = "  Do you want to approve network access to \"api.example.com\"?\n\n› 1. Yes, just this once\n  2. Yes, and allow this host for this conversation\n  3. Yes, and allow this host in the future\n  4. No, and block this host in the future\n\n  Press enter to confirm or esc to cancel\n";
+        assert_eq!(codex_keys(net_host), approval, "network host approval");
+        assert_eq!(codex_prompt_summary(net_host).as_deref(), Some("Network access: api.example.com"));
+
+        let stdin_ask = "  Would you like to send input to the existing terminal?\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n";
+        assert_eq!(codex_keys(stdin_ask), approval, "terminal stdin approval");
+        assert_eq!(codex_prompt_summary(stdin_ask).as_deref(), Some("Send input to terminal"));
+
+        // Wrapped final option still parses cleanly.
+        let wrapped_last = cmd.replace("  3. No, and tell Codex what to do differently (esc)", "  3. No, and tell Codex what to do\n     differently (esc)");
+        assert_eq!(codex_keys(&wrapped_last), approval);
+
+        // Real captured TrustDirectoryWidget fixture: cursor on 1 -> enter; cursor on 2 -> 1 + enter.
+        let trust = codex("trust");
+        assert_eq!(codex_keys(&trust), Some((&["enter"][..], &["escape"][..])), "trust cursor on 1");
+        assert_eq!(codex_prompt_summary(&trust).as_deref(), Some("Trust this folder? /private/tmp/s171-spike/work"));
+        let trust_cursor2 = trust.replace("› 1. Trust and continue", "  1. Trust and continue").replace("  2. Back to Agent Command Center", "› 2. Back to Agent Command Center");
+        assert_eq!(codex_keys(&trust_cursor2), Some((&["1", "enter"][..], &["escape"][..])), "trust cursor on 2");
+        // Missing cursor on trust dialog -> fail closed.
+        assert_eq!(codex_keys(&trust.replace("› 1. Trust and continue", "  1. Trust and continue")), None);
+
+        // Real captured non-approval overlays MUST fail closed.
+        for non_approval in ["full-access", "hooks-review", "request-user-input"] {
+            let s = codex(non_approval);
+            assert_eq!(codex_keys(&s), None, "{non_approval} must fail closed");
+            assert_eq!(codex_prompt_summary(&s), None, "{non_approval} must produce no summary");
+        }
+        assert!(codex_non_approval_record("startup/hooks"));
+        assert!(codex_non_approval_record("startup/update"));
+        assert!(!codex_non_approval_record("startup/trust"));
+        assert!(!codex_non_approval_record(""));
+
+        // Fail-closed adversarial mutations.
+        assert_eq!(codex_keys(""), None, "empty screen");
+        assert_eq!(codex_keys("idle\n› Ask Codex to do anything\n"), None, "idle composer");
+        // Old approval overlay stuck in scrollback above idle composer.
+        let scrollback = format!("{cmd}\n────────────────────────────────────\n› Ask Codex to do anything\n");
+        assert_eq!(codex_keys(&scrollback), None, "scrollback overlay");
+        // Truncated overlay missing footer.
+        assert_eq!(codex_keys(&cmd.replace("Press enter to confirm or esc to cancel", "")), None, "missing footer");
+        // Extra text below options before footer.
+        assert_eq!(
+            codex_keys(&cmd.replace("3. No, and tell Codex what to do differently (esc)", "3. No, and tell Codex what to do differently (esc)\nextra line")),
+            None,
+            "trailing garbage under options"
+        );
+        // Missing cursor in approval overlay.
+        assert_eq!(codex_keys(&cmd.replace("› 1. Yes, proceed (y)", "  1. Yes, proceed (y)")), None, "missing cursor");
+        // Option 1 mutated to persistent / session / always / continue anyway.
+        for bad_opt1 in [
+            "› 1. Yes, and don't ask again for touch (p)",
+            "› 1. Yes, grant these permissions for this session (y)",
+            "› 1. Yes, proceed and always allow (y)",
+            "› 1. Yes, continue anyway",
+            "› 1. Yes, proceed (p)",
+            "› 1. Allow",
+        ] {
+            assert_eq!(codex_keys(&cmd.replace("› 1. Yes, proceed (y)", bad_opt1)), None, "bad opt1: {bad_opt1}");
+        }
+        // Final option missing "No,".
+        assert_eq!(codex_keys(&cmd.replace("3. No, and tell Codex what to do differently (esc)", "3. Cancel")), None, "missing No, row");
+        // Unrecognized header.
+        assert_eq!(codex_keys(&cmd.replace("Would you like to run the following command?", "Enable full access?")), None, "full access header");
+        assert_eq!(codex_keys(&cmd.replace("Would you like to run the following command?", "Do something unexpected?")), None, "unknown header");
+        // Hidden character inside command or trust folder path fails closed.
+        assert_eq!(codex_keys(&cmd.replace("touched.txt", "touched\u{202E}txt")), None, "bidi override in command");
+        assert_eq!(codex_prompt_summary(&cmd.replace("touched.txt", "touched\u{200B}txt")), None, "zwsp in command");
+        assert_eq!(codex_keys(&trust.replace("/private/tmp/s171-spike/work", "/tmp/work\u{202E}evil")), None, "bidi in trust path");
+        // Digest identity with screen-derived words works even when record.id is empty.
+        let raw_rec: Record = serde_json::from_str(r#"{"state":"blocked","kind":"permission","app":"codex","updated_at":"2026-12-29T16:50:14Z"}"#).unwrap();
+        assert_eq!(digest_of(&raw_rec), None, "raw wordless empty-id record has no digest");
+        let sum = codex_prompt_summary(&cmd).unwrap();
+        let d = digest_of_with_words(&raw_rec, Some(&sum)).expect("digest with derived summary");
+        let seen = Seen { record: String::new(), updated_at: Some("2026-12-29T16:50:14Z".into()), msg: Some(sum), block: None, prompt_sha256: None, nonce: None };
+        assert_eq!(digest_seen(&seen), Some(d));
     }
 }

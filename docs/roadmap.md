@@ -306,8 +306,9 @@ them. [DESIGN.md](../DESIGN.md) has the full design and its milestones.
 
 ### Elsewhere
 
-- [ ] Codex's permission prompts answered from the app, as Claude Code's
-      and Antigravity's are
+- [x] Codex's permission prompts and directory trust dialogs answered from
+      the app (local and remote Fleet v2 workers), as Claude Code's and
+      Antigravity's are
 - [ ] Remote Rex hosts (`rex -S`)
 - [ ] More runtimes behind the same interface (tmux, Zellij)
 - [ ] Whether every agent session needs a docket: a one-off question
