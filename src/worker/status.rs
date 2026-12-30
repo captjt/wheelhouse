@@ -15,7 +15,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Worker;
@@ -23,23 +23,39 @@ use super::workspace::WorkspaceStatus;
 use crate::execution::ids::{BootId, ControlId, WorkerId};
 use crate::execution::journal::{JournalLaunch, JournalReservation, ReservationState};
 use crate::execution::wire::Coverage;
+use crate::execution::worker::WorkerConfigReport;
+
+/// Live keep-awake (`caffeinate`) telemetry tracked by the thin worker daemon.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerPowerStatus {
+    pub enabled: bool,
+    pub on_battery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ac_power: Option<bool>,
+    pub holding_caffeinate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
 
 /// The worker's status, with M2's per-pin view kept beside it.
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkerStatus {
+    pub version: String,
+    pub commit: String,
+    pub branch: String,
+    pub pid: u32,
+    pub uptime_secs: u64,
     pub worker: WorkerId,
     /// Its key's ID, as its control planes pinned it.
     pub key: String,
     pub boot: BootId,
-    /// Build version (`CARGO_PKG_VERSION`), commit (`WH_COMMIT`), and branch (`WH_BRANCH`).
-    pub version: String,
-    pub commit: String,
-    pub branch: String,
     /// `api` or `cli`, and why: `cli: execution.rex is cli`.
     pub backend: String,
     pub rex: RexStatus,
     pub coverage: Coverage,
     pub journal: JournalStatus,
+    pub power: WorkerPowerStatus,
+    pub config_report: WorkerConfigReport,
     /// One per control plane it's pinned to.
     pub links: Vec<LinkStatus>,
     /// Held, preparing or launched: what it has taken and not ended.
@@ -187,16 +203,20 @@ pub fn status(w: &Worker) -> Result<WorkerStatus> {
     })?;
     let workspaces = super::workspace::list(w)?;
     Ok(WorkerStatus {
-        worker: w.worker,
-        key: w.signer.keyid(),
-        boot: w.boot,
         version: env!("CARGO_PKG_VERSION").to_string(),
         commit: env!("WH_COMMIT").to_string(),
         branch: env!("WH_BRANCH").to_string(),
+        pid: std::process::id(),
+        uptime_secs: w.uptime_secs(),
+        worker: w.worker,
+        key: w.signer.keyid(),
+        boot: w.boot,
         backend: in_use.why.clone(),
         rex: RexStatus { instance: ids.instance, boot: ids.boot, backend: in_use.backend.to_string(), why: in_use.why, setting: setting.to_string() },
         coverage: coverage_of(w.observe.coverage()),
         journal: journal_status(w),
+        power: w.power_status(),
+        config_report: w.local_config_report(),
         links: links_of(&controls, now_ms),
         live: launches.len() as u64,
         reservations,
@@ -246,12 +266,15 @@ pub fn routes() -> Router<crate::hub::Shared> {
     Router::new().route("/api/v1/worker/status", get(status_route)).route("/api/v1/worker/mode", get(mode_route))
 }
 
-async fn mode_route() -> Response {
+async fn mode_route(State(shared): State<crate::hub::Shared>) -> Response {
+    let uptime_secs = shared.lock().started.elapsed().as_secs();
     axum::Json(json!({
         "mode": "hub",
         "version": env!("CARGO_PKG_VERSION"),
         "commit": env!("WH_COMMIT"),
         "branch": env!("WH_BRANCH"),
+        "pid": std::process::id(),
+        "uptime_secs": uptime_secs,
     }))
     .into_response()
 }

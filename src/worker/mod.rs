@@ -283,6 +283,8 @@ pub struct Inner {
     /// Leaf RwLock for hot-reloadable worker configuration (`config.v1`).
     /// Never held across I/O, awaits, or the hub lock.
     live_config: RwLock<config::LiveConfig>,
+    /// Leaf Mutex for live keep-awake (`caffeinate`) telemetry tracked by `keep_awake_loop`.
+    power: Mutex<status::WorkerPowerStatus>,
     admit: OnceLock<Arc<dyn Admit>>,
     blobs: OnceLock<Arc<dyn Blobs>>,
     mem: Mutex<Memory>,
@@ -369,6 +371,13 @@ impl Worker {
             }
         }
         live_cfg.recompute();
+        let initial_power = status::WorkerPowerStatus {
+            enabled: live_cfg.effective.power_keep_awake.unwrap_or(false),
+            on_battery: live_cfg.effective.power_on_battery.unwrap_or(false),
+            ac_power: None,
+            holding_caffeinate: false,
+            last_error: None,
+        };
         let initial_rex = rex.setting();
         let w = Worker(Arc::new(Inner {
             journal: Mutex::new(journal),
@@ -383,6 +392,7 @@ impl Worker {
             observe,
             settings,
             live_config: RwLock::new(live_cfg),
+            power: Mutex::new(initial_power),
             admit: OnceLock::new(),
             blobs: OnceLock::new(),
             mem: Mutex::new(Memory { draining, adopted: adopted_map, ..Memory::default() }),
@@ -463,6 +473,26 @@ impl Worker {
     /// This boot's monotonic clock, in ms.
     pub fn mono_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
+    }
+
+    /// Seconds since this worker booted.
+    pub fn uptime_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    /// Update live keep-awake (`caffeinate`) telemetry (called by `keep_awake_loop`).
+    pub fn set_power_status(&self, st: status::WorkerPowerStatus) {
+        *self.power.lock().unwrap_or_else(|e| e.into_inner()) = st;
+    }
+
+    /// Current live keep-awake (`caffeinate`) telemetry, with `enabled` and
+    /// `on_battery` synced from the effective worker config.
+    pub fn power_status(&self) -> status::WorkerPowerStatus {
+        let (enabled, on_battery) = self.effective_power();
+        let mut st = self.power.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        st.enabled = enabled;
+        st.on_battery = on_battery;
+        st
     }
 
     /// The journal, under its lock: never across an await, never while the
@@ -661,6 +691,17 @@ impl Worker {
             .to_string(),
         );
         rep
+    }
+
+    /// Snapshot this worker's local + effective `WorkerConfigReport` for local
+    /// diagnostics (`WorkerStatus` / `wh doctor`), using the highest applied
+    /// revision across enrolled control planes.
+    pub fn local_config_report(&self) -> crate::execution::worker::WorkerConfigReport {
+        let control = {
+            let lc = self.live_config.read().unwrap_or_else(|e| e.into_inner());
+            lc.applied_revision.iter().max_by_key(|(_, rev)| **rev).map(|(cid, _)| *cid).unwrap_or_else(|| ControlId(crate::execution::ids::Id128::from_bytes([0; 16])))
+        };
+        self.config_report(control)
     }
 
     /// Apply a `WorkerConfig` pushed by `control` (`Welcome.config` or `ExchangeResponse.config`)
