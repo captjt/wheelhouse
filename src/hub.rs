@@ -521,10 +521,10 @@ impl Core {
     /// receipts, never a record entry. Once made, every `commit` finds it
     /// ready (`Signer::sign_control`).
     ///
-    /// Stays Ed25519 in S-172 until S-173 adds Fleet v2 control-key rollover
-    /// and `Enrolled.control_pubkey`.
+    /// Defaults to FIPS 204 ML-DSA-65 for new control planes while preserving
+    /// any existing Ed25519 `exec-control.seed` until `wh control rotate-key`.
     pub fn ready_control_key(&mut self) -> Result<()> {
-        self.ready_key_with_alg(CONTROL_KEY, crate::crypto::Algorithm::Ed25519)
+        self.ready_key(CONTROL_KEY)
     }
 
     /// Rotate active local record keys (`owner`, `hub`, `agent-*`) to fresh
@@ -556,7 +556,7 @@ impl Core {
                     }
                 }
                 CONTROL_KEY => {
-                    anyhow::bail!("rotating {CONTROL_KEY} requires Fleet v2 control-key rollover (S-173); rotate owner, hub, agents, or --all instead");
+                    anyhow::bail!("rotating {CONTROL_KEY} uses Fleet v2 dual-signed rollover: run `wh control rotate-key` (rotate owner, hub, agents, or --all here)");
                 }
                 other if other.starts_with("agent-") && self.keys.get(other).is_some() => {
                     names.insert(other.into());
@@ -1301,7 +1301,8 @@ pub(crate) mod fleet_tests {
         assert_eq!(core.store.keys().unwrap().iter().filter(|(_, n)| n == CONTROL_KEY).count(), 1, "once");
         let (env, _) = core.commit(&[Who::Hub], |_, s| s.sign_control("application/vnd.wheelhouse.receipt+json", b"{}")).unwrap();
         let env: Envelope = serde_json::from_str(&env).unwrap();
-        assert_eq!(env.verify_as("application/vnd.wheelhouse.receipt+json", |k| k == named[0]).unwrap(), named[0]);
+        let ck = core.keys.iter().find(|k| k.name == CONTROL_KEY).cloned().unwrap();
+        assert_eq!(env.verify_with("application/vnd.wheelhouse.receipt+json", |k| (k == named[0]).then(|| ck.public_key().clone())).unwrap(), named[0]);
     }
 
     /// B-3: a signer only uses the control key a commit made ready; with

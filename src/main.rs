@@ -508,6 +508,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: KeysCmd,
     },
+    /// Control-plane operations (`rotate-key`).
+    Control {
+        #[command(subcommand)]
+        cmd: ControlCmd,
+    },
     /// The agents' hooks: status, install, or remove.
     Hooks {
         #[arg(add = complete::words(complete::HOOKS))]
@@ -577,6 +582,15 @@ enum KeysCmd {
         all: bool,
         /// Specific key targets: `owner`, `hub`, `agents`.
         targets: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ControlCmd {
+    /// Rotate this control plane's `exec-control` signing key to ML-DSA-65 with dual-signed rollover to enrolled workers.
+    RotateKey {
         #[arg(long)]
         json: bool,
     },
@@ -953,6 +967,7 @@ fn main() {
         Some(Cmd::Verify { docket, file }) => verify(docket.as_deref().map(normalize), file),
         Some(Cmd::Export { docket }) => client::text(&format!("/api/dockets/{}/export", normalize(&docket))).map(|t| print!("{t}")),
         Some(Cmd::Keys { cmd }) => keys_cmd(cmd),
+        Some(Cmd::Control { cmd }) => control_cmd(cmd),
     };
     if let Err(e) = result {
         if let Some(runs_cli::Exit(code, msg)) = e.downcast_ref::<runs_cli::Exit>() {
@@ -2305,6 +2320,35 @@ fn verify(docket: Option<String>, file: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn control_cmd(cmd: ControlCmd) -> Result<()> {
+    match cmd {
+        ControlCmd::RotateKey { json: as_json } => {
+            let v = client::json("POST", "/api/v1/control/rotate-key", Some(&json!({})))?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            let old = v["old_key"].as_str().map(crypto::short_keyid).unwrap_or_else(|| "?".into());
+            let new = v["new_key"].as_str().map(crypto::short_keyid).unwrap_or_else(|| "?".into());
+            let old_alg = v["old_algorithm"].as_str().unwrap_or("?");
+            let new_alg = v["new_algorithm"].as_str().unwrap_or("mldsa65");
+            let fp = v["fingerprint"].as_str().unwrap_or("?");
+            println!("Rotated exec-control key: {old} ({old_alg}) → {new} ({new_alg})");
+            println!("  fingerprint: {fp}");
+            let notified: Vec<&str> = v["notified_workers"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !notified.is_empty() {
+                println!("  rollover queued for: {}", notified.join(", "));
+            }
+            let unsupported: Vec<&str> = v["unsupported_workers"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !unsupported.is_empty() {
+                println!("  needs re-enroll (no crypto.pq.v1): {}", unsupported.join(", "));
+                println!("    Upgrade those workers, then run `wh worker leave` + `wh workers invite` + `wh worker enroll`.");
+            }
+            Ok(())
+        }
+    }
+}
+
 fn keys_cmd(cmd: KeysCmd) -> Result<()> {
     match cmd {
         KeysCmd::Status { json: as_json } => {
@@ -2541,6 +2585,8 @@ mod cli_tests {
             Cli::try_parse_from(["wh", "keys", "rotate", "owner", "hub"]).unwrap().cmd,
             Some(Cmd::Keys { cmd: KeysCmd::Rotate { all: false, ref targets, json: false } }) if targets == &["owner", "hub"]
         ));
+        assert!(matches!(Cli::try_parse_from(["wh", "control", "rotate-key"]).unwrap().cmd, Some(Cmd::Control { cmd: ControlCmd::RotateKey { json: false } })));
+        assert!(matches!(Cli::try_parse_from(["wh", "control", "rotate-key", "--json"]).unwrap().cmd, Some(Cmd::Control { cmd: ControlCmd::RotateKey { json: true } })));
     }
 
     #[test]

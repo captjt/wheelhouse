@@ -139,7 +139,7 @@ fn a_worker_view_is_complete_with_the_control_planes_slots() {
         keys,
         [
             "worker", "label", "kind", "state", "enrollment", "revision", "observation", "capacity", "charged", "slots", "capabilities", "grant", "pools", "runtimes", "link",
-            "attempts", "quarantine_reason", "last_seen_at"
+            "attempts", "quarantine_reason", "last_seen_at", "key_algorithm"
         ],
         "every field, in the view's order"
     );

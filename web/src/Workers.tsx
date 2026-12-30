@@ -64,6 +64,7 @@ import {
   type WorkerConfigView,
   type WorkerView,
 } from "./runs";
+import { isLegacyKeyAlgorithm, keyAlgorithmLabel } from "./recordKey";
 import { useToast } from "./ui";
 
 // The workers runs go to: full WorkerView (pools, labels, slots, backend, link, attempts),
@@ -487,6 +488,16 @@ function WorkerDetail({
           {w.enrollment && w.kind !== "embedded" ? ` · enrollment ${w.enrollment}` : ""}
           {w.revision != null ? ` · rev ${w.revision}` : ""}
         </dd>
+        {w.key_algorithm && (
+          <>
+            <dt>key</dt>
+            <dd>
+              <span className={`run-chip run-${isLegacyKeyAlgorithm(w.key_algorithm) ? "warn" : "working"}`}>
+                {keyAlgorithmLabel(w.key_algorithm)}
+              </span>
+            </dd>
+          </>
+        )}
         {versionText && (
           <>
             <dt>version</dt>

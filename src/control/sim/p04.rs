@@ -434,7 +434,7 @@ async fn enroll_and_register_workers(
         let code = inv["code"].as_str().ok_or_else(|| anyhow!("missing invite code: {inv}"))?.to_string();
 
         let key = Key::from_seed("worker", &rng.seed32())?;
-        let enroll_req = Enroll { v: 1, code, kind: EnrollKind::Host, key: key.keyid(), label: label.clone(), capabilities: None, prior: None };
+        let enroll_req = Enroll { v: 1, code, kind: EnrollKind::Host, key: key.keyid(), pubkey: key.pubkey_base64(), label: label.clone(), capabilities: None, prior: None };
         let res = client.post(format!("{base_url}/worker/v1/enroll")).json(&enroll_req).send().await?;
         let est = res.status().as_u16();
         let ebytes = res.bytes().await?;

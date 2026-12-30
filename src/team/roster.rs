@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 use crate::crypto::PublicKey;
-use crate::record::{Entry, Envelope, Stored, chain, hex, keys};
+use crate::record::{Entry, Envelope, Stored, chain, hex};
 
 /// How long an invite lasts unless it says otherwise.
 pub const INVITE_HOURS: i64 = 24;
@@ -91,6 +91,9 @@ pub struct Invite {
     /// The invite key's id: the key the code's secret makes.
     #[serde(rename = "pub")]
     pub pub_: String,
+    /// Standard-base64 raw public key when `pub_` is a compact `mldsa65:` key id (`None` for Ed25519).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey: Option<String>,
     pub expires: String,
     pub by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,7 +242,7 @@ impl Roster {
                 ensure!(matches!(s(d, "role")?, "member" | "admin"), "an invite's role is member or admin");
                 let inv_pub = s(d, "pub")?;
                 self.key_is_new(inv_pub)?;
-                ensure!(keys::public_from_keyid(inv_pub).is_some(), "{inv_pub} isn't an Ed25519 invite key id");
+                PublicKey::from_wire(inv_pub, d["pubkey"].as_str())?;
                 let exp = crate::time::parse(s(d, "expires")?).ok_or_else(|| anyhow!("its expiry doesn't read"))?;
                 ensure!(exp > at, "an invite that's expired already");
             }
@@ -254,8 +257,9 @@ impl Roster {
                 ensure!(s(d, "key")? == keyid, "a join is signed by the key it names");
                 self.key_is_new(keyid)?;
                 PublicKey::from_wire(keyid, d["pub"].as_str())?;
+                let inv_pk = PublicKey::from_wire(&inv.pub_, inv.pubkey.as_deref())?;
                 let proof = B64.decode(s(d, "proof")?).map_err(|_| anyhow!("its proof isn't base64"))?;
-                ensure!(keys::verify_by(&inv.pub_, &join_message(&self.id, iid, keyid), &proof), "its proof isn't the invite key's signature: the code wasn't this invite's");
+                ensure!(inv_pk.verify(&join_message(&self.id, iid, keyid), &proof), "its proof isn't the invite key's signature: the code wasn't this invite's");
                 if let Some(l) = d["login"].as_str() {
                     ensure!(l.len() <= 128 && !l.chars().any(char::is_control), "a login of at most 128 characters");
                 }
@@ -269,7 +273,7 @@ impl Roster {
                 let pk = PublicKey::from_wire(k, d["pub"].as_str())?;
                 let proof = B64.decode(s(d, "proof")?).map_err(|_| anyhow!("its proof isn't base64"))?;
                 ensure!(pk.verify(&key_message(&self.id, &m.handle, k), &proof), "its proof isn't that key's signature: a member names only keys they hold");
-                ensure!(matches!(s(d, "use")?, "hub" | "agent"), "a key's use is hub or agent");
+                ensure!(matches!(s(d, "use")?, "member" | "hub" | "agent"), "a key's use is member, hub or agent");
                 let n = s(d, "name")?;
                 ensure!(!n.is_empty() && n.len() <= 64 && !n.chars().any(char::is_control), "a key's name is 1 to 64 characters");
             }
@@ -324,7 +328,18 @@ impl Roster {
                 );
             }
             "invite" => {
-                self.invites.insert(id.into(), Invite { handle: st("handle"), role: st("role"), pub_: st("pub"), expires: st("expires"), by: e.actor.id.clone(), used_by: None });
+                self.invites.insert(
+                    id.into(),
+                    Invite {
+                        handle: st("handle"),
+                        role: st("role"),
+                        pub_: st("pub"),
+                        pubkey: d["pubkey"].as_str().map(str::to_string),
+                        expires: st("expires"),
+                        by: e.actor.id.clone(),
+                        used_by: None,
+                    },
+                );
             }
             "join" => {
                 let iid = st("invite");
@@ -351,10 +366,20 @@ impl Roster {
                 );
             }
             "key" => {
-                self.keys.insert(
-                    st("keyid"),
-                    KeyInfo { handle: e.actor.id.clone(), use_: st("use"), name: st("name"), since: seq, revoked_at: None, pubkey: d["pub"].as_str().map(str::to_string) },
-                );
+                let new_kid = st("keyid");
+                let use_ = st("use");
+                if use_ == "member"
+                    && let Some(m) = self.members.get_mut(&e.actor.id)
+                {
+                    let old_kid = std::mem::replace(&mut m.key, new_kid.clone());
+                    if let Some(old_info) = self.keys.get_mut(&old_kid)
+                        && old_info.revoked_at.is_none()
+                    {
+                        old_info.revoked_at = Some(e.at.clone());
+                    }
+                }
+                self.keys
+                    .insert(new_kid, KeyInfo { handle: e.actor.id.clone(), use_, name: st("name"), since: seq, revoked_at: None, pubkey: d["pub"].as_str().map(str::to_string) });
             }
             "role" => {
                 if let Some(m) = self.members.get_mut(&st("handle")) {
@@ -438,8 +463,8 @@ pub fn short(keyid: &str) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::record::Key;
     use crate::record::entry::Actor;
+    use crate::record::{Key, keys};
     use serde_json::json;
 
     /// A member log being written, as a workspace hub would order it.
@@ -510,12 +535,16 @@ pub mod tests {
         l
     }
 
-    /// Invite `handle` (by `admin`), and join with `key` from the code.
+    /// Invite `handle` (by `admin`), and join with `key` from the code (using ML-DSA-65 invite key by default).
     pub fn invite_and_join(l: &mut Log, admin: (&str, &Key), handle: &str, role: &str, key: &Key) -> Result<()> {
         let seed = keys::random32();
-        let ik = Key::from_seed("invite", &seed).unwrap();
+        let ik = Key::from_seed_with_alg("invite", crate::crypto::Algorithm::MlDsa65, &seed).unwrap();
         let log = l.log();
-        let inv = l.push(entry(&log, "invite", admin.0, json!({ "handle": handle, "role": role, "pub": ik.keyid(), "expires": "2026-11-25T10:00:00.000Z" })), admin.1)?;
+        let mut inv_data = json!({ "handle": handle, "role": role, "pub": ik.keyid(), "expires": "2026-11-25T10:00:00.000Z" });
+        if let Some(p) = ik.pubkey_base64() {
+            inv_data["pubkey"] = json!(p);
+        }
+        let inv = l.push(entry(&log, "invite", admin.0, inv_data), admin.1)?;
         let proof = B64.encode(ik.sign(&join_message(&l.roster.id, &inv.id, &key.keyid())));
         let mut data = json!({ "invite": inv.id, "handle": handle, "key": key.keyid(), "login": format!("{handle}@acme.dev"), "name": handle, "proof": proof });
         if let Some(p) = key.pubkey_base64() {
@@ -722,5 +751,69 @@ pub mod tests {
         assert!(!handle_ok("me") && !handle_ok("wheelhouse") && !handle_ok("hub"));
         assert!(prefix_ok("ACME") && prefix_ok("ENG2"));
         assert!(!prefix_ok("A") && !prefix_ok("acme") && !prefix_ok("2X") && !prefix_ok("ABCDEFGHIJK"));
+    }
+
+    /// S-173: Mixed legacy Ed25519 + ML-DSA-65 `ACME-0` member log:
+    /// legacy Ed25519 creator, legacy Ed25519 invite (no `pubkey`), ML-DSA-65
+    /// invite (with `pubkey` and tampered `pubkey` rejection), and member key
+    /// upgrade (`use: "member"`) from Ed25519 -> ML-DSA-65 while preserving
+    /// historical `as_of` verification.
+    #[test]
+    fn s173_mixed_ed25519_and_mldsa65_roster_invites_and_member_key_upgrade() {
+        let jordan_ed = Key::generate_ed25519("owner");
+        let sam_ed = Key::generate_ed25519("owner");
+        let priya_pq = Key::generate("owner");
+        assert!(jordan_ed.keyid().starts_with("ed25519:"));
+        assert!(priya_pq.keyid().starts_with("mldsa65:"));
+
+        // 1. Legacy Ed25519 creator creates workspace (no "pub" field).
+        let mut l = create(&jordan_ed);
+
+        // 2. Legacy Ed25519 invite (no "pubkey" field) admits legacy Ed25519 member sam.
+        let t_exp = "2026-11-25T10:00:00.000Z";
+        let legacy_inv_seed = keys::random32();
+        let legacy_inv_key = Key::from_seed("invite", &legacy_inv_seed).unwrap();
+        let inv1 = l.push(entry("ACME-0", "invite", "jordan", json!({ "handle": "sam", "role": "member", "pub": legacy_inv_key.keyid(), "expires": t_exp })), &jordan_ed).unwrap();
+        let proof1 = B64.encode(legacy_inv_key.sign(&join_message(&l.roster.id, &inv1.id, &sam_ed.keyid())));
+        l.push(
+            entry("ACME-0", "join", "sam", json!({ "invite": inv1.id, "handle": "sam", "key": sam_ed.keyid(), "login": "sam@acme.com", "name": "Sam", "proof": proof1 })),
+            &sam_ed,
+        )
+        .unwrap();
+        assert!(l.roster.active_key(&sam_ed.keyid()).is_some());
+
+        // 3. ML-DSA-65 invite with tampered pubkey is rejected; valid ML-DSA-65 invite admits ML-DSA-65 priya.
+        let pq_inv_key = Key::generate("invite-pq");
+        let wrong_pq_key = Key::generate("invite-other");
+        let bad_inv = entry(
+            "ACME-0",
+            "invite",
+            "jordan",
+            json!({ "handle": "priya", "role": "member", "pub": pq_inv_key.keyid(), "pubkey": wrong_pq_key.pubkey_base64(), "expires": t_exp }),
+        );
+        assert!(l.push(bad_inv, &jordan_ed).is_err(), "tampered invite pubkey must be rejected");
+        invite_and_join(&mut l, ("jordan", &jordan_ed), "priya", "member", &priya_pq).unwrap();
+        assert!(l.roster.active_key(&priya_pq.keyid()).is_some());
+        assert!(l.roster.active_key(&priya_pq.keyid()).unwrap().1.pubkey.is_some());
+
+        // 4. Sam upgrades their member key from Ed25519 -> ML-DSA-65 via `key` with `use: "member"`.
+        let sam_pq = Key::generate("owner-pq");
+        let mut upgrade = key_entry(&l, "sam", &sam_pq, "member", "owner");
+        upgrade.at = "2026-11-24T10:30:00.000Z".into();
+        l.push(upgrade, &sam_ed).unwrap();
+
+        assert_eq!(l.roster.members["sam"].key, sam_pq.keyid());
+        assert!(l.roster.active_key(&sam_pq.keyid()).is_some());
+        assert!(l.roster.active_key(&sam_ed.keyid()).is_none(), "retired Ed25519 member key is no longer active");
+
+        // Historical as_of verification preserves pre-rotation Ed25519 entries and rejects post-rotation Ed25519 entries.
+        assert!(l.roster.as_of("2026-11-24T10:15:00.000Z").active_key(&sam_ed.keyid()).is_some());
+        assert!(l.roster.as_of("2026-11-24T10:35:00.000Z").active_key(&sam_ed.keyid()).is_none());
+
+        // Sam can now register a new ML-DSA-65 hub key signed by their upgraded ML-DSA-65 member key; old Ed25519 key is refused.
+        let sam_hub_pq = Key::generate("hub-pq");
+        assert!(l.push(key_entry(&l, "sam", &sam_hub_pq, "hub", "hub"), &sam_ed).is_err(), "old Ed25519 member key cannot sign new entries");
+        l.push(key_entry(&l, "sam", &sam_hub_pq, "hub", "hub"), &sam_pq).unwrap();
+        assert!(l.roster.active_key(&sam_hub_pq.keyid()).is_some());
     }
 }

@@ -577,7 +577,7 @@ async fn hook_route(State(st): State<AppState>, exts: axum::http::Extensions, bo
             let sig_ok = headers
                 .get("x-wh-control-sig")
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|sig| crate::control::enroll::verify_lines(&pin.key, &crate::execution::wire::exchange_reply_lines(pin.control, session, &bytes), sig));
+                .is_some_and(|sig| pin.verify_lines(&crate::execution::wire::exchange_reply_lines(pin.control, session, &bytes), sig));
             if !sig_ok {
                 say!("worker: pane memory context for {block} had missing or invalid x-wh-control-sig; refusing untrusted context");
                 return axum::Json(json!({})).into_response();

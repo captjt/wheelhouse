@@ -209,7 +209,8 @@ that pane onto `S-12` via `POST /api/v1/workers/{worker}/adopt`
 | --- | --- | --- |
 | Send it nothing new | `wh workers drain mbp` (`undrain` to undo), on the Studio | It takes no offers; what it runs goes on |
 | Remove it for good | `wh workers revoke mbp --reason "…"`, on the Studio | Below |
-| Give it a new key | `wh workers invite mbp --rotate` on the Studio, then `wh worker rotate` on the laptop | The laptop writes the new key beside the old (`worker.seed.next`) before it sends anything, and proves it with the old key. The Studio raises its enrollment, retires the old key (`exec_worker_keys` keeps both), and moves the worker's unacknowledged commands and its live attempts to the new enrollment. Its runs keep going |
+| Give it a new key | `wh workers invite mbp --rotate` on the Studio, then `wh worker rotate` on the laptop | The laptop writes a fresh ML-DSA-65 key atomically (`0600` tagged `mldsa65:` seed) beside the old (`worker.seed.next`) before it sends anything, and proves it with the old key (supporting both same-algorithm and cross-algorithm `ed25519 -> mldsa65` rotation). The Studio raises its enrollment, retires the old key (`exec_worker_keys` keeps both keys and their `pubkey`s), and moves the worker's unacknowledged commands and live attempts to the new enrollment. Its runs keep going |
+| Rotate the Studio's `exec-control` key | `wh control rotate-key`, on the Studio | Rotates `exec-control` to a fresh ML-DSA-65 key, stores a dual-signed `ControlKeyRollover` proof (`wh-control-rotate/v1`, signed by both old and new control keys) in `meta`, and queues `Command::RotateControlKey` for active `crypto.pq.v1` workers. Online workers verify both signatures on `/worker/v1/exchange` and atomically update `control.<id>.key` and `control.<id>.pubkey` in `wj_meta` without dropping live runs. Reconnecting workers verify `Welcome.control_key_rollover` on `/worker/v1/register`. Offline or pre-PQ workers that miss rollover fail closed and recover cleanly via revoke + `wh worker leave` + re-invite + `wh worker enroll` |
 | Stop the laptop taking the Studio's work | `wh worker leave`, on the laptop | Refused while the Studio's runs there haven't ended. Clears `execution.control`. The Studio still lists the worker until you revoke it |
 
 **Revoking** stops the worker's key, its session and every run token it
@@ -245,16 +246,26 @@ its Rex. Everything goes over these routes:
 | `POST /worker/v1/memory/context` | Centralized memory lookup for adopted or hand-opened panes on a host worker |
 | `GET /worker/v1/terminal/{stream_id}` | Worker-initiated authenticated WebSocket (`terminal.v1`) bridging a live remote `rex.data.terminal.v1` pane stream to the control plane's browser SSE, plus fast-path PTY input |
 
-**Signed both ways.** Each request carries the worker's ID and a signature
-by its Ed25519 key over the Studio's ID, the worker's ID and enrollment, the
-method, the path, the time and the body's SHA-256. The Studio checks it
+**Signed both ways (ML-DSA-65 default, legacy Ed25519 compatible).** Each
+request carries the worker's ID and a signature (`x-wh-sig`, up to 8,192
+base64 chars) by its signing key (FIPS 204 **ML-DSA-65** for new and
+rotated workers; legacy **Ed25519** remains supported permanently) over
+the Studio's ID, the worker's ID and enrollment, the method, the path,
+the time and the body's SHA-256. Compact 72-character key ids
+(`mldsa65:<64 hex>` or `ed25519:<64 hex>`) travel on every wire message,
+paired with optional base64 public key fields (`Enroll.pubkey`,
+`Enrolled.control_pubkey`, `CapacityReserved.receipt_pubkey`) so legacy
+v1 JSON shapes stay wire-compatible. Both algorithms share one 128-bit
+fingerprint (`SHA-256(raw_pk)[..16]` hex). The Studio checks the signature
 from the headers before it reads the body. A request from a revoked or
 replaced key, an old session, more than 5 minutes off the Studio's clock,
 or seen before (`fleet_seen`, kept across a restart) is refused. Each
 worker has its own rate (100 a second, bursts of 400), so one that floods
 gets 429 and no other does. Every answer is signed by the Studio's control
-key, and the worker checks it against the fingerprint it pinned before it
-acts on anything, so a proxy that ends TLS can't change a command.
+key (`x-wh-control-sig`), and the worker checks it against the key and
+fingerprint it pinned before it acts on anything, so a proxy that ends TLS
+can't change a command. Workers and control planes advertise `crypto.pq.v1`
+in capabilities to enable dual-signed `exec-control` key rollover.
 
 `/worker/v1/*` is outside the tailnet listener's owner check (a worker's
 request isn't one of yours from a browser): the signature is its check.
@@ -661,10 +672,13 @@ boot, `rk` and `exp`. The Studio takes it when:
   minutes ahead of the Studio's clock. So no credential works for more
   than 15 minutes after the Studio first sees it, whatever the provider's
   clock says;
-- `rk`, the receipt key's fingerprint (the first 16 bytes of SHA-256 over
-  `ed25519:<hex>`), matches the sandbox's current key once it has one. A
-  retired key's credential gets a final 401; an unknown one a temporary
-  401, so a new pod that's ahead of its `CapacityReserved` tries again;
+- `rk`, the receipt key's unified 128-bit fingerprint (`SHA-256(raw_pk)[..16]`
+  hex, covering both legacy 32-byte Ed25519 and 1,952-byte ML-DSA-65 public
+  keys), matches the sandbox's current key once it has one (`CapacityReserved`
+  carries optional `receipt_pubkey` for ML-DSA-65 receipt keys). A retired
+  key's credential gets a final 401; an unknown one a temporary 401, so a new
+  pod that's ahead of its `CapacityReserved` tries again. ML-DSA-65 provider
+  signatures in `whsbx1.<payload>.<signature>` fit under 8 KiB;
 - the sandbox isn't gone or revoked.
 
 Logs never hold one: `whsbx1.` tokens are redacted.
@@ -969,7 +983,8 @@ descends from one of that Mac's agent panes, on:
 
 - answering prompts, by docket or by binding;
 - Settings writes;
-- the owner gate: effects, lineages, pools, worker invites, commands,
+- the owner gate: effects, lineages, pools, control-key rotation
+  (`/api/v1/control/rotate-key`), worker invites, commands,
   live config, browse, and adoption (`/api/v1/workers/{worker}/{commands,config,browse,adopt}`),
   provider commands (`/api/v1/providers/{provider}/commands`), owner bearer
   tokens (`/api/v1/auth/tokens*`), picking/focusing a remote binding
@@ -1044,8 +1059,8 @@ How the API backend behaves:
 | --- | --- | --- |
 | The hub's store | `<WH_STATE>/wheelhouse.db` | The record, as always, and on the Studio the control plane's `exec_*` tables |
 | The worker's journal | `<WH_STATE>/worker/journal.db` (0600) | One worker's commands applied, reservations, launches, activations, deliveries, results, and events not yet acknowledged, per control plane. Its own file, even for the embedded worker |
-| The worker's key | `<WH_STATE>/worker/worker.seed` (0600) | Its Ed25519 key. Never in the hub's `keys/` |
-| The control key | The hub's keyring, `exec-control` | Signs the Studio's answers to workers. Workers pin its fingerprint |
+| The worker's key | `<WH_STATE>/worker/worker.seed` (0600) | Its ML-DSA-65 key (tagged `mldsa65:<64 hex>`, written atomically) or legacy bare-hex Ed25519 key. Never in the hub's `keys/` |
+| The control key | The hub's keyring, `exec-control` | Signs the Studio's answers to workers (ML-DSA-65 by default; legacy Ed25519 supported). Workers pin its key, `control.<id>.pubkey` in `wj_meta`, and 128-bit fingerprint |
 | Workspaces | `<WH_STATE>/worker/ws/`, `lineages/`, `bundle-cache/` | Runs' checkouts, Builds' lineages, bundles fetched |
 | The publisher | `<WH_STATE>/publisher/` | Its bare clones (0700) |
 
@@ -1192,8 +1207,77 @@ On a control plane, `wh doctor`'s **Fleet** group maps every check from
 | invites | Unused invites past their time |
 | effects | An effect unknown for over 10 minutes |
 | lineages | A lineage parked, or moving for 10 minutes without restoring |
+| fleet keys | `exec-control`, an active host worker, or an active provider still uses a legacy Ed25519 key (notes the exact rotation or re-enroll command); OK once all active Fleet keys use ML-DSA-65 |
 
 The bad ones that need you show in the Inbox's Attention too.
+
+### Post-quantum migration runbook (Studio + MacBook Pro)
+
+Existing Fleets running on legacy Ed25519 keys upgrade to ML-DSA-65 with zero
+dropped runs in three explicit steps (never rotate live keys while either Mac
+is still on an older build):
+
+1. **Upgrade binaries on both Studio and `mbp` first.**
+   - Deploy the S-173 build on Studio and `mbp` and restart their daemons.
+   - Verify health and current key algorithms before rotating anything:
+     ```sh
+     wh doctor                      # on Studio: check fleet keys + TLS X25519MLKEM768
+     wh keys status                 # on Studio: check local keys + exec-control
+     wh workers show mbp            # on Studio: confirms mbp is linked & key algorithm
+     wh worker status               # on mbp: shows local worker key & pinned control key
+     ```
+2. **Rotate local record signing keys (independent of Fleet worker links).**
+   - On Studio (and on `mbp` if it runs a full hub):
+     ```sh
+     wh keys rotate --all
+     wh verify
+     ```
+   - `wh keys rotate` intentionally skips `exec-control` so remote workers
+     are never orphaned mid-session.
+3. **Upgrade `mbp`'s worker key (`ed25519` → `mldsa65`, zero downtime).**
+   - On Studio:
+     ```sh
+     wh workers invite mbp --rotate
+     ```
+   - On `mbp` (enter the one-time `whinv1_` code at the prompt):
+     ```sh
+     wh worker rotate
+     ```
+   - `mbp` generates an atomic `0600` tagged `mldsa65:` seed in
+     `worker.seed.next`, proves continuity with its old Ed25519 key, keeps
+     active runs alive, and swaps atomically. Confirm `wh workers show mbp`
+     and `wh worker status` both show `key: ML-DSA-65`. Historical receipts
+     continue to verify via `exec_worker_keys`.
+4. **Upgrade Studio's `exec-control` key (`ed25519` → `mldsa65`, dual-signed rollover).**
+   - Ensure `mbp` is running the S-173 build (`crypto.pq.v1` negotiated).
+   - On Studio:
+     ```sh
+     wh control rotate-key
+     ```
+   - Studio generates a fresh ML-DSA-65 `exec-control` key, signs the
+     `wh-control-rotate/v1` rollover proof with both the old Ed25519 and new
+     ML-DSA-65 keys, and pushes `Command::RotateControlKey` to online workers.
+     `mbp` verifies both signatures and atomically updates `control.<id>.key`
+     and `control.<id>.pubkey` in `worker/journal.db` without dropping live
+     runs. If `mbp` was asleep or offline during the rotation, it
+     automatically verifies `Welcome.control_key_rollover` on its next
+     `/worker/v1/register`.
+   - Confirm `wh doctor` reports `fleet keys: all active Fleet keys use
+     ML-DSA-65` and `wh worker status` on `mbp` reports
+     `control key: ML-DSA-65`.
+5. **Fallback for an offline or pre-PQ worker that missed rollover.**
+   - If a worker stayed offline across a second `exec-control` rotation (or
+     never advertised `crypto.pq.v1`), it fails closed on `/worker/v1/register`
+     without modifying its pinned key. Recover cleanly:
+     ```sh
+     wh workers revoke <label> --reason "re-enroll after control key rollover"   # on Studio
+     wh worker leave                                                           # on the worker Mac
+     wh workers invite <label> --projects '…' --roles …                        # on Studio
+     wh worker enroll --server https://studio.<tailnet>.ts.net:7500            # on the worker Mac
+     ```
+   - For any legacy Ed25519 sandbox provider, revoke it
+     (`wh providers revoke <label> --reason "migrate to ML-DSA-65"`),
+     re-invite with `--provider`, and re-enroll it with an ML-DSA-65 key.
 
 ### Limits and known gaps
 

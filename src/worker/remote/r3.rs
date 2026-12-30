@@ -121,6 +121,7 @@ fn enrolled_for(shared: &crate::hub::Shared, pin: &Pin, worker_key: &str, code: 
         enrollment,
         grant: serde_json::from_str(&g).unwrap(),
         control_key: key.keyid(),
+        control_pubkey: key.pubkey_base64(),
         signature: String::new(),
     };
     e.signature = crate::control::enroll::sign_lines(&key, &e.signed_lines(worker_key, code));
@@ -142,6 +143,7 @@ async fn r3_v14h_a_replayed_enrolled_never_takes_a_pin() {
             code: a.invite("mbp"),
             kind: crate::control::enroll::EnrollKind::Host,
             key: b.w.signer.keyid(),
+            pubkey: b.w.signer.key().pubkey_base64(),
             label: "mbp".into(),
             capabilities: None,
             prior: None,
@@ -195,8 +197,8 @@ async fn r3_v14h_a_code_for_its_own_hub_is_refused_before_it_is_sent() {
     let a = Plane::start(&dir.0).await;
     let b = Mac::new("r3-own").await;
     let code = a.invite("mbp");
-    let key = crate::control::enroll::control_key(&mut a.shared.lock()).unwrap().keyid();
-    let own = Own { control: None, fingerprint: crate::control::enroll::fingerprint(&key), prefix: None };
+    let key = crate::control::enroll::control_key(&mut a.shared.lock()).unwrap();
+    let own = Own { control: None, fingerprint: Some(key.public_key().fingerprint()), prefix: None };
     let e = b.w.enroll(&a.url(), &code, Some("mbp"), Some(&own)).await.unwrap_err();
     assert!(e.to_string().contains("own control plane"), "{e:#}");
     assert!(b.w.pins().unwrap().is_empty());
@@ -309,7 +311,8 @@ async fn r3_n8_leave_with_a_new_key() {
     assert_ne!(key, old);
     assert_eq!(b.w.signer.keyid(), key, "it signs with the new key");
     let seed = std::fs::read_to_string(b.dir.0.join("worker/worker.seed")).unwrap();
-    let from_file = crate::record::keys::Key::from_seed("worker", &crate::record::hex::decode(seed.trim()).unwrap()).unwrap();
+    let (alg, raw) = crate::crypto::parse_seed_file(&seed).unwrap();
+    let from_file = crate::record::keys::Key::from_seed_with_alg("worker", alg, raw.as_bytes()).unwrap();
     assert_eq!(from_file.keyid(), key, "worker.seed holds it");
     a.command(pin.worker, "revoke", "a clone").unwrap();
     let p = b.w.enroll(&a.url(), &a.invite("mbp"), Some("mbp"), None).await.unwrap();

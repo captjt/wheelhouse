@@ -85,7 +85,8 @@ routes:
   `/api/review/settings`) ("An agent can't change Settings; you do.").
 - **Owner gate:** outward GitHub effects (`/api/v1/effects/{effect}/commands`),
   workspace lineages (`/api/v1/lineages/{lineage}/commands`), host pools
-  (`PUT` and `DELETE /api/v1/pools/{name}`), worker invites, commands,
+  (`PUT` and `DELETE /api/v1/pools/{name}`), control-plane key rotation
+  (`POST /api/v1/control/rotate-key`), worker invites, commands,
   live config, remote folder browse, and pane adoption
   (`POST /api/v1/workers/invites`,
   `POST /api/v1/workers/{worker}/commands`,
@@ -284,15 +285,49 @@ Each entry is signed in a DSSE envelope by you, Wheelhouse, or an agent, each
 with its own key. All cryptographic operations live in `src/crypto/` backed by
 `aws-lc-rs`:
 
-- **Asymmetric signing:** Fresh hubs generate NIST FIPS 204 **ML-DSA-65**
-  (Category 3) local keys (`mldsa65:<64 hex>` compact `keyid`, 1,952-byte
-  public key stored in SQLite `keys.pubkey`, 3,309-byte signature) and sign
-  all new docket entries, memory entries, and `record/v2` exports with
-  ML-DSA-65. Legacy `ed25519:` bare-hex `.seed` files load unchanged without
-  silent mutation, and all historical Ed25519 dockets, `F-0` logs, receipts,
-  and `record/v1` exports remain permanently verifiable. `wh keys status`
-  inspects local keys and `wh keys rotate` (owner-gated) upgrades existing
-  local keys while keeping historical keys in SQLite for verification.
+- **Asymmetric signing (Record, Fleet v2, and Teams):** Fresh hubs,
+  workers, providers, and Teams workspaces generate NIST FIPS 204
+  **ML-DSA-65** (Category 3) signing keys (`mldsa65:<64 hex>` compact
+  `keyid`, 1,952-byte public key, 3,309-byte signature) by default across
+  docket entries, memory entries, `record/v2` exports, Fleet v2
+  `exec-control`/`worker.seed`/provider/`whsbx1.`/receipts, and Teams
+  `ACME-0`/`whi1.` invites and `/team/v1` signed HTTP auth (`x-wh-key` +
+  `x-wh-sig` bounded under 5 KiB). Public keys are persisted alongside
+  key ids in SQLite (`keys.pubkey`, `exec_workers.pubkey`,
+  `exec_worker_keys.pubkey`, `exec_providers.pubkey`), worker `wj_meta`
+  (`control.<id>.pubkey`), and optional wire/`ACME-0` fields (`pubkey`,
+  `control_pubkey`, `receipt_pubkey`, `pub`). Both algorithms share a single
+  128-bit fingerprint (`SHA-256(raw_pk)[..16]` hex). Legacy `ed25519:`
+  bare-hex `.seed` files, enrolled Ed25519 workers/providers, historical
+  Ed25519 dockets, `F-0` logs, receipts, `ACME-0` rosters, `whi1.` codes,
+  and `record/v1` exports remain permanently readable and verifiable
+  without silent mutation.
+- **Key rotation & dual-signed `exec-control` rollover:**
+  - `wh keys status` inspects local keys and `wh keys rotate` (owner-gated)
+    upgrades local record keys while keeping historical keys in SQLite for
+    verification (skipping `exec-control` so workers are not orphaned).
+  - `wh workers invite <label> --rotate` + `wh worker rotate` upgrades an
+    enrolled worker from legacy Ed25519 to ML-DSA-65 (or ML-DSA-65 to
+    ML-DSA-65) live without dropping active runs, proving continuity with
+    the old key and recording both generations in `exec_worker_keys`.
+  - `wh control rotate-key` (`POST /api/v1/control/rotate-key`,
+    owner-gated) upgrades `exec-control` to ML-DSA-65 using a dual-signed
+    `ControlKeyRollover` proof (`wh-control-rotate/v1` signed by both old
+    and new keys, stored in `meta` so the retiring private key need not
+    stay on disk). Workers negotiating `crypto.pq.v1` verify BOTH
+    signatures plus the response signature under the new key before
+    atomically updating `control.<id>.key` and `control.<id>.pubkey` in
+    `wj_meta` (over `/worker/v1/exchange` for online workers or
+    `Welcome.control_key_rollover` on `/worker/v1/register` for
+    reconnecting workers). Forged or missing rollovers fail closed without
+    altering the pin, and offline workers that miss a rollover recover
+    cleanly via `wh workers revoke` + `wh worker leave` + re-enroll.
+  - Teams members upgrade their own member key from Ed25519 to ML-DSA-65
+    via an `ACME-0` `key` entry with `use: "member"`, retiring the old
+    member key at `entry.at` while preserving historical `as_of`
+    verification.
+  - See the step-by-step live Studio + MacBook Pro migration runbook in
+    [fleet.md](fleet.md#post-quantum-migration-runbook-studio--macbook-pro).
 - **Key hygiene & PRF:** `.seed` files and workspace setup codes (`whs1.`,
   256-bit) are written atomically via `0600` temp file + `rename` with
   zeroizing seed buffers in memory. All CSPRNG calls use

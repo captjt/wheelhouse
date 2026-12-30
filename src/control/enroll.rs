@@ -76,8 +76,12 @@ pub struct Enroll {
     pub v: u16,
     pub code: String,
     pub kind: EnrollKind,
-    /// `ed25519:<hex>`: the key it signs its requests and receipts with.
+    /// `mldsa65:<hex>` (with `pubkey`) or legacy `ed25519:<hex>`: the key it
+    /// signs its requests and receipts with.
     pub key: String,
+    /// Standard-base64 raw public key for compact ML-DSA-65 keys (`None` for legacy Ed25519).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey: Option<String>,
     /// What it calls itself; the invite's label is the one kept.
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,7 +98,7 @@ pub struct Enroll {
 pub struct Prior {
     pub worker: WorkerId,
     pub enrollment: EnrollmentGen,
-    /// Base64 Ed25519 by the OLD key.
+    /// Base64 signature by the OLD key (Ed25519 or ML-DSA-65).
     pub sig: String,
 }
 
@@ -116,9 +120,13 @@ pub struct Enrolled {
     pub worker: WorkerId,
     pub enrollment: EnrollmentGen,
     pub grant: Grant,
-    /// `ed25519:<hex>`: what the worker pins once its fingerprint checks.
+    /// `mldsa65:<hex>` (with `control_pubkey`) or legacy `ed25519:<hex>`: what
+    /// the worker pins once its fingerprint checks.
     pub control_key: String,
-    /// Base64 of the control key's Ed25519 signature.
+    /// Standard-base64 raw control public key for ML-DSA-65 (`None` for legacy Ed25519).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_pubkey: Option<String>,
+    /// Base64 of the control key's signature (ML-DSA-65 or Ed25519).
     pub signature: String,
 }
 
@@ -145,16 +153,38 @@ pub fn sign_lines(key: &Key, lines: &str) -> String {
     B64.encode(key.sign(lines.as_bytes()))
 }
 
-/// Whether `sig` (base64) is `keyid`'s signature over `lines`.
-pub fn verify_lines(keyid: &str, lines: &str, sig: &str) -> bool {
+/// Whether `sig` (base64, bounded by [`crate::crypto::MAX_SIG_B64_LEN`]) is
+/// `pk`'s signature over `lines` (supports both ML-DSA-65 and legacy Ed25519).
+pub fn verify_lines_with(pk: &crate::crypto::PublicKey, lines: &str, sig: &str) -> bool {
+    if sig.len() > crate::crypto::MAX_SIG_B64_LEN {
+        return false;
+    }
     let Ok(raw) = B64.decode(sig) else { return false };
-    keys::verify_by(keyid, lines.as_bytes(), &raw)
+    pk.verify(lines.as_bytes(), &raw)
+}
+
+/// Whether `sig` (base64) verifies under a wire `(keyid, pubkey)` pair.
+pub fn verify_wire(keyid: &str, pubkey: Option<&str>, lines: &str, sig: &str) -> bool {
+    let Ok(pk) = crate::crypto::PublicKey::from_wire(keyid, pubkey) else { return false };
+    verify_lines_with(&pk, lines, sig)
+}
+
+/// Whether `sig` (base64) is a legacy inline `ed25519:` key id's signature over `lines`.
+pub fn verify_lines(keyid: &str, lines: &str, sig: &str) -> bool {
+    let Some(pk) = keys::public_from_keyid(keyid) else { return false };
+    verify_lines_with(&pk, lines, sig)
 }
 
 /// A key's fingerprint as an invite code carries it: the first 16 bytes
 /// (128 bits) of the SHA-256 of its raw public key bytes, as 32 hex digits.
 pub fn fingerprint(keyid: &str) -> Option<String> {
     let pk = keys::public_from_keyid(keyid)?;
+    Some(pk.fingerprint())
+}
+
+/// Unified 128-bit fingerprint from a wire `(keyid, pubkey)` pair.
+pub fn fingerprint_wire(keyid: &str, pubkey: Option<&str>) -> Option<String> {
+    let pk = crate::crypto::PublicKey::from_wire(keyid, pubkey).ok()?;
     Some(pk.fingerprint())
 }
 
@@ -207,9 +237,40 @@ pub struct SandboxClaim {
     pub exp: i64,
 }
 
-/// The lowercase hex SHA-256 fingerprint (first 16 bytes) of a sandbox's
-/// `receipt_key` (`"ed25519:<hex>"`), binding `whsbx1` to one incarnation.
+/// Unified 128-bit fingerprint of a sandbox's receipt key (`SHA-256(raw_pk)[..16]`
+/// lowercase hex), aligned with [`crate::crypto::PublicKey::fingerprint`] and
+/// invite fingerprints across both ML-DSA-65 and legacy Ed25519.
+pub fn receipt_key_fingerprint_pk(pk: &crate::crypto::PublicKey) -> String {
+    pk.fingerprint()
+}
+
+/// Unified receipt key fingerprint from a wire `(receipt_key, receipt_pubkey)` pair.
+pub fn receipt_key_fingerprint_wire(receipt_key: &str, receipt_pubkey: Option<&str>) -> Option<String> {
+    crate::crypto::PublicKey::from_wire(receipt_key, receipt_pubkey).ok().map(|pk| pk.fingerprint())
+}
+
+/// True when `rk` matches `(receipt_key, receipt_pubkey)` under the unified
+/// raw-public-key fingerprint (`SHA-256(raw_pk)[..16]` hex), or for legacy
+/// Ed25519 providers (e.g., pre-S-173 providers / `fake-yard`) under the legacy
+/// `SHA-256("ed25519:<hex>")[..16]` string hash.
+pub fn rk_matches_wire(receipt_key: &str, receipt_pubkey: Option<&str>, rk: &str) -> bool {
+    if receipt_key_fingerprint_wire(receipt_key, receipt_pubkey).as_deref() == Some(rk) {
+        return true;
+    }
+    if receipt_key.starts_with("ed25519:") && receipt_pubkey.is_none() {
+        let d = sha2::Sha256::digest(receipt_key.as_bytes());
+        return crate::record::hex::encode(&d[..16]) == rk;
+    }
+    false
+}
+
+/// Legacy convenience fingerprint for an inline `ed25519:<hex>` receipt key id.
+/// Uses the unified raw-public-key fingerprint when `receipt_key` is a valid
+/// inline Ed25519 key id (falling back to hashing the string only for non-keyid inputs).
 pub fn receipt_key_fingerprint(receipt_key: &str) -> String {
+    if let Some(pk) = keys::public_from_keyid(receipt_key) {
+        return pk.fingerprint();
+    }
     let d = sha2::Sha256::digest(receipt_key.as_bytes());
     crate::record::hex::encode(&d[..16])
 }
@@ -255,6 +316,8 @@ pub struct SandboxCheck<'a> {
     pub provider: ProviderId,
     /// `exec_providers.key` of an `active` provider.
     pub provider_key: &'a str,
+    /// `exec_providers.pubkey` for compact ML-DSA-65 provider keys (`None` for Ed25519).
+    pub provider_pubkey: Option<&'a str>,
     /// The sandbox is gone (the provider said `SandboxGone`).
     pub gone: bool,
     /// The control plane's clock, Unix ms.
@@ -269,10 +332,11 @@ pub struct SandboxCheck<'a> {
 pub fn verify_sandbox(bearer: &str, c: &SandboxCheck<'_>) -> Result<SandboxClaim> {
     let rest = bearer.trim().strip_prefix(SANDBOX_PREFIX).ok_or_else(|| anyhow!("not a sandbox credential"))?;
     let (payload, sig) = rest.split_once('.').ok_or_else(|| anyhow!("a sandbox credential is a payload and a signature"))?;
-    anyhow::ensure!(payload.len() <= 2048 && sig.len() <= 128, "the sandbox credential is too long");
+    anyhow::ensure!(payload.len() <= 2048 && sig.len() <= crate::crypto::MAX_SIG_B64_LEN, "the sandbox credential is too long");
     let payload = B64URL.decode(payload).map_err(|_| anyhow!("its payload isn't base64url"))?;
     let sig = B64URL.decode(sig).map_err(|_| anyhow!("its signature isn't base64url"))?;
-    anyhow::ensure!(keys::verify_by(c.provider_key, &sandbox_message(&payload), &sig), "the provider didn't sign this credential");
+    let pk = crate::crypto::PublicKey::from_wire(c.provider_key, c.provider_pubkey).map_err(|_| anyhow!("the provider key isn't valid"))?;
+    anyhow::ensure!(pk.verify(&sandbox_message(&payload), &sig), "the provider didn't sign this credential");
     let claim: SandboxClaim = serde_json::from_slice(&payload).map_err(|e| anyhow!("its payload isn't a sandbox claim: {e}"))?;
     anyhow::ensure!(claim.v == 1, "a sandbox credential of version {}", claim.v);
     anyhow::ensure!(sandbox_name_ok(&claim.sandbox), "the sandbox name isn't valid");
@@ -288,13 +352,140 @@ pub fn verify_sandbox(bearer: &str, c: &SandboxCheck<'_>) -> Result<SandboxClaim
     Ok(claim)
 }
 
-// ---- the control key ------------------------------------------------------------------
+// ---- the control key & rollover --------------------------------------------------------
+
+/// `meta` key holding the latest dual-signed [`wire::ControlKeyRollover`] proof.
+pub const META_CONTROL_KEY_ROLLOVER: &str = "exec.control_key_rollover";
 
 /// The hub's `exec-control` key, made once outside any transaction.
 pub fn control_key(core: &mut Core) -> Result<Key> {
     core.ready_control_key()?;
     let (k, _) = core.keys.get_or_create(crate::hub::CONTROL_KEY)?;
     Ok(k.clone())
+}
+
+/// The most recent dual-signed `exec-control` key rollover proof persisted in
+/// `meta`, if one exists.
+pub fn current_control_key_rollover(c: &Connection) -> Result<Option<wire::ControlKeyRollover>> {
+    let raw: Option<String> = c.query_row("SELECT v FROM meta WHERE k = ?1", [META_CONTROL_KEY_ROLLOVER], |r| r.get(0)).optional()?;
+    raw.map(|s| serde_json::from_str(&s).context("parsing exec.control_key_rollover")).transpose()
+}
+
+/// Result of `POST /api/v1/control/rotate-key` (`wh control rotate-key`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlKeyRotated {
+    pub control: ControlId,
+    pub old_key: String,
+    pub old_algorithm: String,
+    pub new_key: String,
+    pub new_algorithm: String,
+    pub fingerprint: String,
+    pub notified_workers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_workers: Vec<String>,
+    pub rollover: wire::ControlKeyRollover,
+}
+
+/// Rotate the hub's `exec-control` key to a fresh ML-DSA-65 key with a
+/// dual-signed continuity proof ([`wire::ControlKeyRollover`]), persisted in
+/// `meta` (for `Welcome.control_key_rollover`) and queued as
+/// `Command::RotateControlKey` to every live `crypto.pq.v1` host worker and
+/// provider so online peers atomically update their pinned control key without
+/// dropping in-flight runs.
+pub fn rotate_control_key(shared: &Shared) -> std::result::Result<ControlKeyRotated, ApiError> {
+    let mut core = shared.lock();
+    let old_key = control_key(&mut core).map_err(|e| unavailable("reading the control key", &e))?;
+    let control = cs::control_id(core.store.conn()).map_err(|e| unavailable("reading the control ID", &e))?;
+    let (_, new_key) = core.keys.rotate(crate::hub::CONTROL_KEY, crate::crypto::Algorithm::MlDsa65).map_err(|e| unavailable("rotating the control key", &e))?;
+    let at = crate::time::now_ms();
+    core.store
+        .put_key_with_pub(&new_key.keyid(), crate::hub::CONTROL_KEY, new_key.pubkey_base64().as_deref(), &at)
+        .map_err(|e| unavailable("recording the new control key", &e))?;
+    let mut rollover = wire::ControlKeyRollover {
+        control,
+        old_key: old_key.keyid(),
+        old_pubkey: old_key.pubkey_base64(),
+        new_key: new_key.keyid(),
+        new_pubkey: new_key.pubkey_base64(),
+        old_sig: String::new(),
+        new_sig: String::new(),
+    };
+    let lines = rollover.signed_lines();
+    rollover.old_sig = sign_lines(&old_key, &lines);
+    rollover.new_sig = sign_lines(&new_key, &lines);
+    let rollover_json = serde_json::to_string(&rollover).map_err(|e| unavailable("serializing control-key rollover", &e.into()))?;
+    let (pokes, notified_workers, unsupported_workers) = core
+        .store
+        .write(|tx| {
+            let c = tx.conn();
+            c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![META_CONTROL_KEY_ROLLOVER, rollover_json])?;
+            let mut pokes: Vec<String> = Vec::new();
+            let mut notified = Vec::new();
+            let mut unsupported = Vec::new();
+            {
+                let mut st = c.prepare("SELECT worker_id, label FROM exec_workers WHERE kind = 'host' AND state <> 'revoked' ORDER BY label")?;
+                let rows: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+                for (wid_hex, label) in rows {
+                    let w = WorkerId::parse(&wid_hex).map_err(|e| anyhow!("{e}"))?;
+                    let principal = cs::worker_principal(w);
+                    let feats = cs::principal_features(c, &principal)?;
+                    if feats.contains(wire::PQ_CRYPTO_FEATURE) {
+                        cs::outbox_push(c, &principal, Lane::Control, None, None, Command::RotateControlKey(rollover.clone()), &at)?;
+                        pokes.push(principal);
+                        notified.push(label);
+                    } else {
+                        unsupported.push(label);
+                    }
+                }
+            }
+            {
+                let mut st = c.prepare("SELECT provider_id, label FROM exec_providers WHERE state <> 'revoked' ORDER BY label")?;
+                let rows: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+                for (pid_hex, label) in rows {
+                    let p = ProviderId::parse(&pid_hex).map_err(|e| anyhow!("{e}"))?;
+                    let principal = cs::provider_principal(p);
+                    let feats = cs::principal_features(c, &principal)?;
+                    if feats.contains(wire::PQ_CRYPTO_FEATURE) {
+                        cs::outbox_push(c, &principal, Lane::Control, None, None, Command::RotateControlKey(rollover.clone()), &at)?;
+                        pokes.push(principal);
+                        notified.push(format!("provider:{label}"));
+                    } else {
+                        unsupported.push(format!("provider:{label}"));
+                    }
+                }
+            }
+            audit(c, "owner", "rotate_control_key", &format!("control:{control}"), Some(&format!("{} -> {}", old_key.keyid(), new_key.keyid())), &at)?;
+            Ok((pokes, notified, unsupported))
+        })
+        .map_err(|e| as_api("rotating the control key", e))?;
+    let links = core.workers.clone();
+    core.runs.outbox.notify_waiters();
+    drop(core);
+    for p in &pokes {
+        links.poke(p);
+    }
+    let fingerprint = new_key.public_key().fingerprint();
+    say!("control: rotated exec-control key {} -> {} (notified {} peer(s))", old_key.algorithm().display_name(), new_key.algorithm().display_name(), notified_workers.len());
+    Ok(ControlKeyRotated {
+        control,
+        old_key: old_key.keyid(),
+        old_algorithm: old_key.algorithm().as_str().to_string(),
+        new_key: new_key.keyid(),
+        new_algorithm: new_key.algorithm().as_str().to_string(),
+        fingerprint,
+        notified_workers,
+        unsupported_workers,
+        rollover,
+    })
+}
+
+async fn rotate_control_key_route(State(shared): State<Shared>) -> Response {
+    let sh = shared.clone();
+    match tokio::task::spawn_blocking(move || rotate_control_key(&sh)).await {
+        Ok(Ok(res)) => axum::Json(res).into_response(),
+        Ok(Err(e)) => error(e),
+        Err(e) => error(unavailable("rotating the control key", &anyhow!("{e}"))),
+    }
 }
 
 /// Where a worker reaches this control plane: its tailnet name when
@@ -314,6 +505,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/v1/workers/{worker}/commands", post(command_route))
         .route("/api/v1/workers/{worker}/config", get(config_get_route).patch(config_patch_route))
         .route("/api/v1/workers/{worker}/adopt", post(adopt_pane_route))
+        .route("/api/v1/control/rotate-key", post(rotate_control_key_route))
 }
 
 /// `{"error": ApiError}` with its status.
@@ -555,7 +747,7 @@ pub fn invite(shared: &Shared, req: InviteRequest) -> std::result::Result<Invite
     }
     let mut core = shared.lock();
     let key = control_key(&mut core).map_err(|e| unavailable("making the control key", &e))?;
-    let fp = fingerprint(&key.keyid()).ok_or_else(|| unavailable("reading the control key", &anyhow!("no fingerprint")))?;
+    let fp = key.public_key().fingerprint();
     let endpoint = endpoint(&core);
     let (code, hash) = new_code(&fp);
     let invite = InviteId(cs::new_id());
@@ -663,9 +855,9 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
         return Err(bad(ErrorCode::UnsupportedVersion, "This control plane enrolls version 1 only."));
     }
     let Some((secret, _)) = parse_code(&req.code) else { return Err(NotEnrolled::Code) };
-    if keys::public_from_keyid(&req.key).is_none() {
-        return Err(bad(ErrorCode::Malformed, "A worker's key is ed25519:<64 hex digits>."));
-    }
+    let worker_pk = crate::crypto::PublicKey::from_wire(&req.key, req.pubkey.as_deref())
+        .map_err(|e| bad(ErrorCode::Malformed, &format!("A worker's key is mldsa65:<64 hex> (with pubkey) or ed25519:<64 hex>: {e}.")))?;
+    let pubkey_col = (worker_pk.alg == crate::crypto::Algorithm::MlDsa65).then(|| worker_pk.encode_base64());
     let hash = code_hash(secret);
     let mut core = shared.lock();
     let key = control_key(&mut core).map_err(|e| NotEnrolled::Bad(unavailable("making the control key", &e)))?;
@@ -688,7 +880,7 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
         }
         // A rotation invite takes only a rotation, and a rotation only one.
         if inv.rotates.is_some() {
-            return rotation(c, req, &inv, &at);
+            return rotation(c, req, pubkey_col.as_deref(), &inv, &at);
         }
         if req.prior.is_some() {
             return Ok(Err(NotEnrolled::Code));
@@ -727,9 +919,9 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
                     let provider = ProviderId::parse(&id).map_err(|e| anyhow!("{e}"))?;
                     let enrollment = n as EnrollmentGen + 1;
                     c.execute(
-                        "UPDATE exec_providers SET key = ?2, enrollment = ?3, state = 'active', grant_json = ?4, pools = NULL,
-                           session_id = NULL, boot_id = NULL, connection = 0, commands_acked = 0, obs_quality = 'unknown', updated_at = ?5 WHERE provider_id = ?1",
-                        params![provider.hex(), req.key, enrollment as i64, grant_s, at],
+                        "UPDATE exec_providers SET key = ?2, pubkey = ?3, enrollment = ?4, state = 'active', grant_json = ?5, pools = NULL,
+                           session_id = NULL, boot_id = NULL, connection = 0, commands_acked = 0, obs_quality = 'unknown', updated_at = ?6 WHERE provider_id = ?1",
+                        params![provider.hex(), req.key, pubkey_col, enrollment as i64, grant_s, at],
                     )?;
                     let live = cs::provider_principal(provider);
                     c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&live])?;
@@ -739,9 +931,9 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
                 None => {
                     let provider = ProviderId(cs::new_id());
                     c.execute(
-                        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at)
-                         VALUES (?1, 'yard', ?2, ?3, 1, 'active', ?4, ?5, ?5)",
-                        params![provider.hex(), label, req.key, grant_s, at],
+                        "INSERT INTO exec_providers (provider_id, kind, label, key, pubkey, enrollment, state, grant_json, created_at, updated_at)
+                         VALUES (?1, 'yard', ?2, ?3, ?4, 1, 'active', ?5, ?6, ?6)",
+                        params![provider.hex(), label, req.key, pubkey_col, grant_s, at],
                     )?;
                     (provider, 1 as EnrollmentGen)
                 }
@@ -768,9 +960,9 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
                 let worker = WorkerId::parse(&id).map_err(|e| anyhow!("{e}"))?;
                 let enrollment = n as EnrollmentGen + 1;
                 c.execute(
-                    "UPDATE exec_workers SET key = ?2, enrollment = ?3, state = 'active', grant_json = ?4, capabilities = COALESCE(?5, capabilities),
-                       session_id = NULL, boot_id = NULL, inventory_rev = 0, updated_at = ?6 WHERE worker_id = ?1",
-                    params![worker.hex(), req.key, enrollment as i64, grant_s, caps, at],
+                    "UPDATE exec_workers SET key = ?2, pubkey = ?3, enrollment = ?4, state = 'active', grant_json = ?5, capabilities = COALESCE(?6, capabilities),
+                       session_id = NULL, boot_id = NULL, inventory_rev = 0, updated_at = ?7 WHERE worker_id = ?1",
+                    params![worker.hex(), req.key, pubkey_col, enrollment as i64, grant_s, caps, at],
                 )?;
                 // The old enrollment's commands die with it, and its commands
                 // and principal stream are kept apart under its own name
@@ -780,7 +972,7 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
                 c.execute("UPDATE exec_outbox SET state = 'void' WHERE principal = ?1 AND state = 'pending'", [&live])?;
                 archive(c, worker, n as EnrollmentGen)?;
                 // Its keys by enrollment, the old one retired.
-                worker_keys(c, worker, Some((n as EnrollmentGen, None)), enrollment, &req.key, &at)?;
+                worker_keys(c, worker, Some((n as EnrollmentGen, None, None)), enrollment, &req.key, pubkey_col.as_deref(), &at)?;
                 // The earlier enrollment's run tokens die with it.
                 crate::control::agent_api::revoke_worker(c, worker, &at)?;
                 (worker, enrollment)
@@ -788,11 +980,11 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
             None => {
                 let worker = WorkerId(cs::new_id());
                 c.execute(
-                    "INSERT INTO exec_workers (worker_id, kind, label, key, enrollment, state, grant_json, capabilities, created_at, updated_at)
-                     VALUES (?1, 'host', ?2, ?3, 1, 'active', ?4, ?5, ?6, ?6)",
-                    params![worker.hex(), label, req.key, grant_s, caps, at],
+                    "INSERT INTO exec_workers (worker_id, kind, label, key, pubkey, enrollment, state, grant_json, capabilities, created_at, updated_at)
+                     VALUES (?1, 'host', ?2, ?3, ?4, 1, 'active', ?5, ?6, ?7, ?7)",
+                    params![worker.hex(), label, req.key, pubkey_col, grant_s, caps, at],
                 )?;
-                worker_keys(c, worker, None, 1, &req.key, &at)?;
+                worker_keys(c, worker, None, 1, &req.key, pubkey_col.as_deref(), &at)?;
                 (worker, 1 as EnrollmentGen)
             }
         };
@@ -831,7 +1023,7 @@ pub fn enroll(shared: &Shared, req: &Enroll) -> std::result::Result<Enrolled, No
         links.poke(&cs::worker_principal(done.worker));
     }
     let Done { control, authority, worker, enrollment, grant, rotated } = done;
-    let mut e = Enrolled { control, authority, worker, enrollment, grant, control_key: key.keyid(), signature: String::new() };
+    let mut e = Enrolled { control, authority, worker, enrollment, grant, control_key: key.keyid(), control_pubkey: key.pubkey_base64(), signature: String::new() };
     e.signature = sign_lines(&key, &e.signed_lines(&req.key, &req.code));
     say!("workers: {} {} (enrollment {enrollment})", worker.short(), if rotated { "rotated its key" } else { "enrolled" });
     Ok(e)
@@ -870,7 +1062,7 @@ struct Done {
 /// quarantined. The same `Enroll` again, once it committed, is
 /// answered the same and changes nothing. Anything else is
 /// 403, with nothing more said.
-fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std::result::Result<Done, NotEnrolled>> {
+fn rotation(c: &Connection, req: &Enroll, pubkey: Option<&str>, inv: &Invite, at: &str) -> Result<std::result::Result<Done, NotEnrolled>> {
     let code = || Ok(Err(NotEnrolled::Code));
     let (Some(prior), Some(rotates)) = (&req.prior, &inv.rotates) else { return code() };
     if prior.worker.hex() != *rotates {
@@ -892,7 +1084,7 @@ fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std:
             && row.key.as_deref() == Some(req.key.as_str())
             && row.state != "revoked"
             && row.enrollment == prior.enrollment + 1
-            && crate::control::admit::key_of(c, worker, prior.enrollment)?.is_some_and(|k| verify_lines(&k, &lines, &prior.sig));
+            && crate::control::admit::key_pk_of(c, worker, prior.enrollment)?.is_some_and(|(_, pk)| verify_lines_with(&pk, &lines, &prior.sig));
         if !replay {
             return code();
         }
@@ -902,7 +1094,8 @@ fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std:
         return code();
     }
     let Some(old) = row.key.clone() else { return code() };
-    if !verify_lines(&old, &lines, &prior.sig) {
+    let Ok(old_pk) = crate::crypto::PublicKey::from_wire(&old, row.pubkey.as_deref()) else { return code() };
+    if !verify_lines_with(&old_pk, &lines, &prior.sig) {
         return code();
     }
     if req.key == old {
@@ -921,10 +1114,10 @@ fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std:
     let n = row.enrollment;
     c.execute("UPDATE exec_invites SET used_at = ?2, used_by = ?3 WHERE invite_id = ?1", params![inv.id, at, worker.hex()])?;
     c.execute(
-        "UPDATE exec_workers SET key = ?2, enrollment = ?3, connection = 0, session_id = NULL, grant_json = ?4, obs_quality = 'unknown', updated_at = ?5 WHERE worker_id = ?1",
-        params![worker.hex(), req.key, i64::from(n + 1), serde_json::to_string(&grant)?, at],
+        "UPDATE exec_workers SET key = ?2, pubkey = ?3, enrollment = ?4, connection = 0, session_id = NULL, grant_json = ?5, obs_quality = 'unknown', updated_at = ?6 WHERE worker_id = ?1",
+        params![worker.hex(), req.key, pubkey, i64::from(n + 1), serde_json::to_string(&grant)?, at],
     )?;
-    worker_keys(c, worker, Some((n, Some(&old))), n + 1, &req.key, at)?;
+    worker_keys(c, worker, Some((n, Some(&old), row.pubkey.as_deref())), n + 1, &req.key, pubkey, at)?;
     move_enrollment(c, worker, n, n + 1, true, at)?;
     // The earlier enrollment's run tokens die with the rotation.
     crate::control::agent_api::revoke_worker(c, worker, at)?;
@@ -932,20 +1125,29 @@ fn rotation(c: &Connection, req: &Enroll, inv: &Invite, at: &str) -> Result<std:
     Ok(Ok(Done { control, authority, worker, enrollment: n + 1, grant, rotated: true }))
 }
 
-/// `exec_worker_keys`: `key` at `enrollment`, and the one before
-/// it (`retired`: its enrollment, and its key as the worker row had it)
-/// marked retired now.
-pub(crate) fn worker_keys(c: &Connection, worker: WorkerId, retired: Option<(EnrollmentGen, Option<&str>)>, enrollment: EnrollmentGen, key: &str, at: &str) -> Result<()> {
-    if let Some((n, old)) = retired {
+/// `exec_worker_keys`: `key` (and optional `pubkey`) at `enrollment`, and the
+/// one before it (`retired`: its enrollment, key, and pubkey as the worker row
+/// had them) marked retired now.
+pub(crate) fn worker_keys(
+    c: &Connection,
+    worker: WorkerId,
+    retired: Option<(EnrollmentGen, Option<&str>, Option<&str>)>,
+    enrollment: EnrollmentGen,
+    key: &str,
+    pubkey: Option<&str>,
+    at: &str,
+) -> Result<()> {
+    if let Some((n, old, old_pub)) = retired {
         // A row the table missed (made before it): kept now, to be retired.
         if let Some(old) = old {
-            c.execute("INSERT OR IGNORE INTO exec_worker_keys (worker_id, enrollment, key) VALUES (?1, ?2, ?3)", params![worker.hex(), i64::from(n), old])?;
+            c.execute("INSERT OR IGNORE INTO exec_worker_keys (worker_id, enrollment, key, pubkey) VALUES (?1, ?2, ?3, ?4)", params![worker.hex(), i64::from(n), old, old_pub])?;
         }
         c.execute("UPDATE exec_worker_keys SET retired_at = ?3 WHERE worker_id = ?1 AND enrollment = ?2 AND retired_at IS NULL", params![worker.hex(), i64::from(n), at])?;
     }
     c.execute(
-        "INSERT INTO exec_worker_keys (worker_id, enrollment, key) VALUES (?1, ?2, ?3) ON CONFLICT (worker_id, enrollment) DO UPDATE SET key = excluded.key, retired_at = NULL",
-        params![worker.hex(), i64::from(enrollment), key],
+        "INSERT INTO exec_worker_keys (worker_id, enrollment, key, pubkey) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (worker_id, enrollment) DO UPDATE SET key = excluded.key, pubkey = excluded.pubkey, retired_at = NULL",
+        params![worker.hex(), i64::from(enrollment), key, pubkey],
     )?;
     Ok(())
 }

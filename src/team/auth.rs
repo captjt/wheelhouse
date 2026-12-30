@@ -116,4 +116,24 @@ mod tests {
         let unsigned = Req { method: "POST", path: "/team/v1/log", body: b"{}", key: Some(&h[0].1), time: None, sig: Some(&h[2].1) };
         assert!(Replay::default().check_with("ws", &unsigned, now, |x| (x == id).then(|| pk.clone())).is_err(), "unsigned");
     }
+
+    #[test]
+    fn mldsa65_auth_headers_stay_under_5_kib_and_oversized_sig_rejected() {
+        let k = Key::generate_alg("owner", Algorithm::MlDsa65);
+        let pk = k.public_key().clone();
+        let id = k.keyid();
+        let now = 1_800_000_000_000;
+        let h = sign(&k, "ws", "POST", "/team/v1/dockets/ACME-1", b"{\"envelope\":\"...\"}", now);
+        assert_eq!(h[0].1.len(), 72, "compact 72-char mldsa65 keyid in x-wh-key");
+        assert_eq!(h[2].1.len(), 4412, "ML-DSA-65 base64 signature length");
+        // Total HTTP auth header footprint: "name: value\r\n" for all three headers.
+        let total_header_bytes: usize = h.iter().map(|(n, v)| n.len() + 2 + v.len() + 2).sum();
+        assert!(total_header_bytes < 5 * 1024, "total Teams ML-DSA-65 auth headers must stay under 5 KiB (got {total_header_bytes})");
+
+        // Oversized x-wh-sig (> MAX_SIG_B64_LEN) is rejected before decoding.
+        let huge = "A".repeat(MAX_SIG_B64_LEN + 1);
+        let bad_req = Req { method: "POST", path: "/team/v1/dockets/ACME-1", body: b"{}", key: Some(&id), time: Some(&h[1].1), sig: Some(&huge) };
+        let err = Replay::default().verify_with("ws", &bad_req, now, |x| (x == id).then(|| pk.clone())).unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+    }
 }

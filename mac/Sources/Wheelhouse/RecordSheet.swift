@@ -24,9 +24,14 @@ struct RecordSheet: View {
 
     static func keyAlgorithmLabel(_ keyid: String?) -> String {
         guard let keyid else { return "unknown" }
-        if keyid.hasPrefix("mldsa65:") { return "ML-DSA-65" }
-        if keyid.hasPrefix("ed25519:") { return "Ed25519 (legacy)" }
+        if keyid == "mldsa65" || keyid.hasPrefix("mldsa65:") { return "ML-DSA-65" }
+        if keyid == "ed25519" || keyid.hasPrefix("ed25519:") { return "Ed25519 (legacy)" }
         return "unknown"
+    }
+
+    static func isLegacyKeyAlgorithm(_ keyid: String?) -> Bool {
+        guard let keyid else { return false }
+        return keyid == "ed25519" || keyid.hasPrefix("ed25519:")
     }
 
     private func keyName(_ k: String?) -> String {

@@ -31,6 +31,7 @@ fn facts(core: &Core) -> Facts {
         hub_require_owner_token: false,
         control_repos: BTreeMap::new(),
         state_dir: std::path::PathBuf::new(),
+        control_key_algorithm: None,
     }
 }
 
@@ -673,6 +674,55 @@ fn control_repos_doctor_checks() {
     assert_eq!(cr2.len(), 1);
     assert_eq!(cr2[0].level, Level::Ok);
     assert!(cr2[0].text.contains("1 control-plane repo ready"));
+}
+
+/// S-173: `fleet_crypto` reports legacy Ed25519 `exec-control`, workers, and
+/// providers as `Level::Note` with actionable migration fixes, and `Level::Ok`
+/// once all active Fleet keys use ML-DSA-65.
+#[test]
+fn s173_fleet_crypto_doctor_checks() {
+    let shared = crate::control::worker_api::tests::hub();
+
+    // Legacy exec-control + legacy host worker + legacy provider -> three notes.
+    let _w_ed = crate::control::worker_api::tests::Caller::new(&shared, "legacy-mbp", crate::record::Key::from_seed("w", &[0x61u8; 32]).unwrap()).worker;
+    let core = shared.lock();
+    let prov_id = crate::execution::ids::ProviderId(cs::new_id());
+    let grant = serde_json::to_string(&crate::execution::worker::Grant {
+        revision: 1,
+        projects: Default::default(),
+        roles: Default::default(),
+        pools: Default::default(),
+        max_slots: 0,
+        trust: crate::execution::worker::TrustClass::Sandbox,
+        labels: Default::default(),
+    })
+    .unwrap();
+    sql(
+        &core,
+        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, grant_json, created_at, updated_at)
+         VALUES (?1, 'external', 'yard', 'ed25519:0000000000000000000000000000000000000000000000000000000000000000', 1, 'active', ?2, ?3, ?3)",
+        [prov_id.hex(), grant, NOW.into()],
+    );
+    let mut f = facts(&core);
+    f.control_key_algorithm = Some(crate::crypto::Algorithm::Ed25519);
+    let found = run(&core, &f);
+    let fc = of(&found, "fleet_crypto");
+    assert!(fc.iter().any(|c| c.level == Level::Note && c.text.contains("exec-control") && c.fix.as_deref() == Some("wh control rotate-key")), "{fc:?}");
+    assert!(
+        fc.iter().any(|c| c.level == Level::Note && c.text.contains("legacy-mbp") && c.fix.as_deref().unwrap_or("").contains("wh workers invite legacy-mbp --rotate")),
+        "{fc:?}"
+    );
+    assert!(fc.iter().any(|c| c.level == Level::Note && c.text.contains("yard") && c.fix.as_deref().unwrap_or("").contains("wh providers revoke yard")), "{fc:?}");
+
+    // Upgrade everything to ML-DSA-65 -> single Level::Ok line.
+    sql(&core, "UPDATE exec_workers SET key = 'mldsa65:1111111111111111111111111111111111111111111111111111111111111111'", []);
+    sql(&core, "UPDATE exec_providers SET key = 'mldsa65:2222222222222222222222222222222222222222222222222222222222222222'", []);
+    f.control_key_algorithm = Some(crate::crypto::Algorithm::MlDsa65);
+    let ok_all = run(&core, &f);
+    let ok = of(&ok_all, "fleet_crypto");
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0].level, Level::Ok);
+    assert!(ok[0].text.contains("ML-DSA-65"), "{ok:?}");
 }
 
 /// `wh doctor` `worker_version` check warns when an online/recent worker lags

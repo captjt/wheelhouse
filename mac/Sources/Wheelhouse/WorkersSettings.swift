@@ -597,6 +597,18 @@ private struct WorkerCard: View {
         let report = worker.configReport
         return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
             factRow("kind", kindDetail)
+            if let keyAlg = worker.keyAlgorithm, !keyAlg.isEmpty {
+                GridRow {
+                    Text("key")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(K.muted)
+                        .gridColumnAlignment(.trailing)
+                    Chip(
+                        text: RecordSheet.keyAlgorithmLabel(keyAlg),
+                        color: RecordSheet.isLegacyKeyAlgorithm(keyAlg) ? K.blocked : K.working
+                    )
+                }
+            }
             if let version = report?.versionDisplay {
                 factRow("version", version, mono: true)
             }
@@ -1628,6 +1640,20 @@ struct WorkerEnrollmentSection: View {
             }
 
             if let status {
+                HStack(spacing: 8) {
+                    Text("Signing key")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(K.muted)
+                    let alg = status.keyAlgorithm ?? status.key
+                    Chip(
+                        text: RecordSheet.keyAlgorithmLabel(alg),
+                        color: RecordSheet.isLegacyKeyAlgorithm(alg) ? K.blocked : K.working
+                    )
+                    Text(RecordSheet.shortKeyId(status.key))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(K.muted)
+                        .textSelection(.enabled)
+                }
                 if status.links.isEmpty {
                     Text("This Mac is running standalone and is not enrolled with a remote control plane.")
                         .font(.system(size: 12))
@@ -1640,6 +1666,12 @@ struct WorkerEnrollmentSection: View {
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(K.text)
                                 Chip(text: link.state.replacingOccurrences(of: "_", with: " "), color: K.execution(link.tone))
+                                if let linkAlg = link.keyAlgorithm, !linkAlg.isEmpty {
+                                    Chip(
+                                        text: "control \(RecordSheet.keyAlgorithmLabel(linkAlg))",
+                                        color: RecordSheet.isLegacyKeyAlgorithm(linkAlg) ? K.blocked : K.working
+                                    )
+                                }
                                 if link.draining {
                                     Chip(text: "draining", color: K.progress)
                                 }
@@ -1681,7 +1713,7 @@ struct WorkerEnrollmentSection: View {
                     Text("This Mac disconnects from that control plane and clears execution.control if it pointed there.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(K.muted)
-                    Toggle("Also rotate this worker's Ed25519 key (new key)", isOn: $leaveNewKey)
+                    Toggle("Also rotate this worker's signing key (new key)", isOn: $leaveNewKey)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 12))
                         .disabled(leaving)

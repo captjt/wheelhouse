@@ -1439,6 +1439,7 @@ fn fleet_lines(v: &Value) -> Vec<(&'static str, String, String, Option<String>)>
             };
             let what = match c["check"].as_str().unwrap_or("fleet") {
                 "control_plane" => "control",
+                "fleet_crypto" => "fleet keys",
                 "workers_reporting" | "quarantined_worker" | "disk" | "command_backlog" | "worker_config" | "worker_version" => "workers",
                 "providers" => "providers",
                 "duplicate_rex" | "rex_backend" => "rex",
@@ -1633,8 +1634,15 @@ fn crypto_lines(v: &Value) -> Vec<(&'static str, String, String, Option<String>)
             Some("wh keys rotate --all (keeps historical Ed25519 entries verifiable)".to_string()),
         ));
     } else if pq > 0 {
-        let ctrl_note = if legacy_control { "; exec-control stays Ed25519 until Fleet v2 rollover" } else { "" };
-        out.push(("ok", "crypto".to_string(), format!("{pq} local record key{} using ML-DSA-65 (FIPS 204){ctrl_note}", if pq == 1 { "" } else { "s" }), None));
+        out.push(("ok", "crypto".to_string(), format!("{pq} local record key{} using ML-DSA-65 (FIPS 204)", if pq == 1 { "" } else { "s" }), None));
+    }
+    if legacy_control {
+        out.push((
+            "note",
+            "control key".to_string(),
+            "exec-control uses Ed25519 (legacy)".to_string(),
+            Some("wh control rotate-key (dual-signed rollover to ML-DSA-65)".to_string()),
+        ));
     }
     if v["tls"]["pq_active"] == true {
         out.push(("ok", "tls".to_string(), "outbound HTTPS uses aws-lc-rs with X25519MLKEM768 preferred".to_string(), None));
@@ -2487,8 +2495,10 @@ mod tests {
         let lines = crypto_lines(&pq_all);
         assert_eq!(lines[0].0, "ok");
         assert!(lines[0].2.contains("ML-DSA-65"), "{lines:?}");
-        assert_eq!(lines[1].0, "ok");
-        assert!(lines[1].2.contains("X25519MLKEM768"), "{lines:?}");
+        assert_eq!(lines[1].0, "note");
+        assert!(lines[1].3.as_deref().is_some_and(|f| f.contains("wh control rotate-key")), "{lines:?}");
+        assert_eq!(lines[2].0, "ok");
+        assert!(lines[2].2.contains("X25519MLKEM768"), "{lines:?}");
 
         let legacy = serde_json::json!({
             "keys": [

@@ -151,8 +151,16 @@ impl SimProviderBuilder {
         let inv = enroll::invite(&world.shared, InviteRequest { label: self.label.clone(), kind: EnrollKind::Provider, rotate: false, grant: Some(grant), ttl_s: None })
             .map_err(|e| anyhow!("provider invite {}: {:?}", self.label, e))?;
         let key = Key::from_seed("provider", &world.rng.seed32())?;
-        let enroll_body =
-            serde_json::to_vec(&Enroll { v: 1, code: inv.code, kind: EnrollKind::Provider, key: key.keyid(), label: self.label.clone(), capabilities: None, prior: None })?;
+        let enroll_body = serde_json::to_vec(&Enroll {
+            v: 1,
+            code: inv.code,
+            kind: EnrollKind::Provider,
+            key: key.keyid(),
+            pubkey: key.pubkey_base64(),
+            label: self.label.clone(),
+            capabilities: None,
+            prior: None,
+        })?;
         let (status, bytes) = post_raw(world.shared.clone(), "/worker/v1/enroll", Vec::new(), enroll_body).await?;
         if status != StatusCode::OK {
             return Err(anyhow!("provider enroll {} failed ({status}): {}", self.label, String::from_utf8_lossy(&bytes)));
@@ -875,8 +883,9 @@ impl SimProvider {
                     fetched_bundle: false,
                 },
             );
+            let receipt_pubkey = sbx.receipt_signer.key().pubkey_base64();
             self.boot_keys.insert((sbx_name.clone(), sbx_boot), sbx_rk);
-            self.queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: sbx_name, worker, receipt_key })?;
+            self.queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: sbx_name, worker, receipt_key, receipt_pubkey })?;
         }
         // 2. Idle-suspend active sandboxes when configured.
         if let Some(idle_ms) = self.idle_suspend_ms {
@@ -2001,7 +2010,9 @@ mod tests {
         // Sandbox registers before A2 lands.
         world.providers[pidx].drive_sandbox(&name).await.unwrap();
         world.clock.advance(1_000);
-        world.providers[pidx].queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: name.clone(), worker, receipt_key: rk }).unwrap();
+        world.providers[pidx]
+            .queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: name.clone(), worker, receipt_key: rk, receipt_pubkey: None })
+            .unwrap();
         world.providers[pidx].exchange().await.unwrap();
         assert_eq!(world.phase(run), Some(AttemptPhase::Reserved));
         let a1_ref = world.attempts(run)[0].attempt_ref();
@@ -2034,7 +2045,7 @@ mod tests {
         world2.providers[pidx2].drive_sandbox(&name2).await.unwrap();
         world2.clock.advance(1_000);
         world2.providers[pidx2]
-            .queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q2.offer, sandbox: name2.clone(), worker: worker2, receipt_key: rk2 })
+            .queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q2.offer, sandbox: name2.clone(), worker: worker2, receipt_key: rk2, receipt_pubkey: None })
             .unwrap();
         world2.providers[pidx2].exchange().await.unwrap();
         // Exchange once after A2 (without re-registering), then die before binding.
@@ -2099,7 +2110,7 @@ mod tests {
             let w = enroll::sandbox_worker(provider, sbx);
             let k1 = Key::from_seed("k1", &[7u8; 32]).unwrap();
             let at = crate::time::now_ms();
-            providers::upsert_sandbox_worker(world.shared.lock().store.conn(), provider, sbx, w, Some(&k1.keyid()), None, &at).unwrap();
+            providers::upsert_sandbox_worker(world.shared.lock().store.conn(), provider, sbx, w, Some(&k1.keyid()), k1.pubkey_base64().as_deref(), None, &at).unwrap();
             world.shared.lock().store.conn().execute("UPDATE exec_workers SET state = ?2 WHERE worker_id = ?1", rusqlite::params![w.hex(), state]).unwrap();
 
             let docket = world.open_docket(&format!("Reserved onto {state} row"));
@@ -2109,7 +2120,10 @@ mod tests {
             world.run_until(3_000, 250, |w| !w.providers[pidx].queued_offers.is_empty()).await.unwrap();
             let q = world.providers[pidx].queued_offers.remove(0);
             world.providers[pidx]
-                .queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: sbx.into(), worker: w, receipt_key: k1.keyid() })
+                .queue_principal_event(
+                    Lane::Run,
+                    &EventBody::CapacityReserved { offer: q.offer, sandbox: sbx.into(), worker: w, receipt_key: k1.keyid(), receipt_pubkey: k1.pubkey_base64() },
+                )
                 .unwrap();
             world.providers[pidx].exchange().await.unwrap();
 
@@ -2292,7 +2306,7 @@ mod tests {
         // Sandbox B sends every provider-only event on its principal stream.
         for body in [
             EventBody::CapacityQueued { offer: offer_a, position: Some(1) },
-            EventBody::CapacityReserved { offer: offer_a, sandbox: sbx_b.clone(), worker: wb, receipt_key: rk },
+            EventBody::CapacityReserved { offer: offer_a, sandbox: sbx_b.clone(), worker: wb, receipt_key: rk, receipt_pubkey: None },
             EventBody::CapacityDeclined { offer: offer_a, reason: ReasonCode::NoCapacity },
             EventBody::SandboxSuspended { sandbox: sbx_b.clone() },
             EventBody::SandboxResumed { sandbox: sbx_b.clone() },
@@ -2396,7 +2410,8 @@ mod tests {
         // Provider tries to reuse the same sandbox name with a BRAND NEW receipt key.
         let fresh_key = Key::from_seed("fresh", &[99u8; 32]).unwrap();
         let at = crate::time::now_ms();
-        providers::upsert_sandbox_worker(world.shared.lock().store.conn(), provider, &name, wid, Some(&fresh_key.keyid()), None, &at).unwrap();
+        providers::upsert_sandbox_worker(world.shared.lock().store.conn(), provider, &name, wid, Some(&fresh_key.keyid()), fresh_key.pubkey_base64().as_deref(), None, &at)
+            .unwrap();
         let after = cs::worker(world.shared.lock().store.conn(), wid).unwrap().unwrap();
         assert_eq!(after.state, "revoked", "owner-revoked sandbox row must never reactivate even with a new key");
         assert_eq!(after.enrollment, enr, "owner-revoked sandbox row must not bump enrollment");
@@ -2409,7 +2424,10 @@ mod tests {
         world.run_until(3_000, 250, |w| !w.providers[pidx].queued_offers.is_empty()).await.unwrap();
         let q = world.providers[pidx].queued_offers.remove(0);
         world.providers[pidx]
-            .queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: name.clone(), worker: wid, receipt_key: fresh_key.keyid() })
+            .queue_principal_event(
+                Lane::Run,
+                &EventBody::CapacityReserved { offer: q.offer, sandbox: name.clone(), worker: wid, receipt_key: fresh_key.keyid(), receipt_pubkey: fresh_key.pubkey_base64() },
+            )
             .unwrap();
         world.providers[pidx].exchange().await.unwrap();
         assert_eq!(world.attempts(run2)[0].phase, AttemptPhase::Ended, "CapacityReserved onto owner-revoked sandbox must be refused via A3");
@@ -2732,7 +2750,7 @@ mod tests {
         let bad_w = enroll::sandbox_worker(provider_b, bad);
         let bad_k = Key::from_seed("bk", &[11u8; 32]).unwrap();
         let at = crate::time::now_ms();
-        providers::upsert_sandbox_worker(world_b.shared.lock().store.conn(), provider_b, bad, bad_w, Some(&bad_k.keyid()), None, &at).unwrap();
+        providers::upsert_sandbox_worker(world_b.shared.lock().store.conn(), provider_b, bad, bad_w, Some(&bad_k.keyid()), bad_k.pubkey_base64().as_deref(), None, &at).unwrap();
         world_b.shared.lock().store.conn().execute("UPDATE exec_workers SET state = 'revoked', owner_revoked = 1 WHERE worker_id = ?1", [bad_w.hex()]).unwrap();
         let d_b = world_b.open_docket("Stubborn provider");
         let req_b = world_b.rng.req_id();
@@ -2744,7 +2762,10 @@ mod tests {
             }
             if let Some(q) = world_b.providers[pidx_b].queued_offers.pop() {
                 world_b.providers[pidx_b]
-                    .queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: bad.into(), worker: bad_w, receipt_key: bad_k.keyid() })
+                    .queue_principal_event(
+                        Lane::Run,
+                        &EventBody::CapacityReserved { offer: q.offer, sandbox: bad.into(), worker: bad_w, receipt_key: bad_k.keyid(), receipt_pubkey: bad_k.pubkey_base64() },
+                    )
                     .unwrap();
                 world_b.providers[pidx_b].exchange().await.unwrap();
             }
@@ -2768,7 +2789,7 @@ mod tests {
         let w = enroll::sandbox_worker(provider, sbx);
         let k1 = Key::from_seed("k1", &[12u8; 32]).unwrap();
         let at = crate::time::now_ms();
-        providers::upsert_sandbox_worker(world.shared.lock().store.conn(), provider, sbx, w, Some(&k1.keyid()), None, &at).unwrap();
+        providers::upsert_sandbox_worker(world.shared.lock().store.conn(), provider, sbx, w, Some(&k1.keyid()), k1.pubkey_base64().as_deref(), None, &at).unwrap();
         world.shared.lock().store.conn().execute("UPDATE exec_workers SET state = 'revoked' WHERE worker_id = ?1", [w.hex()]).unwrap();
         let docket = world.open_docket("Refused A2");
         let spec = SimWorld::git_spec("acme/api", Priority::Interactive, Placement::Pool { pool: "yard:rex-claude".into(), requires: BTreeSet::new() });
@@ -2780,7 +2801,12 @@ mod tests {
         let links = world.shared.lock().workers.clone();
         let mut rx = world.shared.lock().runs.watch(run);
         let before = *rx.borrow_and_update();
-        world.providers[pidx].queue_principal_event(Lane::Run, &EventBody::CapacityReserved { offer: q.offer, sandbox: sbx.into(), worker: w, receipt_key: k1.keyid() }).unwrap();
+        world.providers[pidx]
+            .queue_principal_event(
+                Lane::Run,
+                &EventBody::CapacityReserved { offer: q.offer, sandbox: sbx.into(), worker: w, receipt_key: k1.keyid(), receipt_pubkey: k1.pubkey_base64() },
+            )
+            .unwrap();
         world.providers[pidx].exchange().await.unwrap();
         let after = *rx.borrow();
         assert_eq!(world.attempts(run)[0].phase, AttemptPhase::Ended);

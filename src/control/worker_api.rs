@@ -68,7 +68,7 @@ pub const MAX_REGISTERS: usize = 8;
 /// Events held past a hole, per stream.
 pub const HOLD_MAX: usize = 64;
 /// What this control plane says it can do, for the Register's negotiation.
-pub const FEATURES: [&str; 15] = [
+pub const FEATURES: [&str; 16] = [
     "activation.exec_gate",
     "activation.delivery_gate",
     "inputs.v1",
@@ -83,6 +83,7 @@ pub const FEATURES: [&str; 15] = [
     wire::INTERACTIVE_FEATURE,
     wire::CONFIG_FEATURE,
     wire::UNMANAGED_FEATURE,
+    wire::PQ_CRYPTO_FEATURE,
     wire::TERMINAL_FEATURE,
 ];
 
@@ -200,6 +201,7 @@ enum PeerKey {
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
     key: String,
+    pubkey: Option<String>,
     enrollment: EnrollmentGen,
     state: String,
     kind: String,
@@ -208,22 +210,23 @@ struct Row {
 }
 
 fn row(c: &rusqlite::Connection, w: WorkerId) -> Result<Option<Row>> {
-    Ok(c.query_row("SELECT key, enrollment, state, kind, label, provider_id FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
+    Ok(c.query_row("SELECT key, pubkey, enrollment, state, kind, label, provider_id FROM exec_workers WHERE worker_id = ?1", [w.hex()], |r| {
         Ok(Row {
             key: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-            enrollment: r.get::<_, i64>(1)? as EnrollmentGen,
-            state: r.get(2)?,
-            kind: r.get(3)?,
-            label: r.get(4)?,
-            provider_id: r.get(5)?,
+            pubkey: r.get(1)?,
+            enrollment: r.get::<_, i64>(2)? as EnrollmentGen,
+            state: r.get(3)?,
+            kind: r.get(4)?,
+            label: r.get(5)?,
+            provider_id: r.get(6)?,
         })
     })
     .optional()?)
 }
 
 fn provider_row(c: &rusqlite::Connection, p: ProviderId) -> Result<Option<Row>> {
-    Ok(c.query_row("SELECT key, enrollment, state, kind, label FROM exec_providers WHERE provider_id = ?1", [p.hex()], |r| {
-        Ok(Row { key: r.get(0)?, enrollment: r.get::<_, i64>(1)? as EnrollmentGen, state: r.get(2)?, kind: r.get(3)?, label: r.get(4)?, provider_id: None })
+    Ok(c.query_row("SELECT key, pubkey, enrollment, state, kind, label FROM exec_providers WHERE provider_id = ?1", [p.hex()], |r| {
+        Ok(Row { key: r.get(0)?, pubkey: r.get(1)?, enrollment: r.get::<_, i64>(2)? as EnrollmentGen, state: r.get(3)?, kind: r.get(4)?, label: r.get(5)?, provider_id: None })
     })
     .optional()?)
 }
@@ -296,7 +299,7 @@ fn signed_headers<'a>(h: &'a HeaderMap, now: i64, is_provider: bool) -> std::res
     let (Some(raw_id), Some(time), Some(sig), Some(body)) = (header(id_header), header("x-wh-time"), header("x-wh-sig"), header(wire::CONTENT_SHA256)) else {
         return Err(unauthenticated(format!("A signed request carries ({id_header}, x-wh-time, x-wh-content-sha256, x-wh-sig).")).into());
     };
-    if raw_id.len() > 64 || time.len() > 20 || sig.len() > 128 {
+    if raw_id.len() > 64 || time.len() > 20 || sig.len() > crate::crypto::MAX_SIG_B64_LEN {
         return Err(unauthenticated("Its signing headers are too long.").into());
     }
     if body.len() != 64 || !body.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
@@ -367,7 +370,7 @@ fn peek_sandbox(bearer: &str) -> std::result::Result<enroll::SandboxClaim, Deny>
     use base64::Engine;
     let rest = bearer.trim().strip_prefix(enroll::SANDBOX_PREFIX).ok_or_else(|| Deny::from(unauthenticated("Not a sandbox credential.")))?;
     let (payload, sig) = rest.split_once('.').ok_or_else(|| Deny::from(unauthenticated("A sandbox credential is a payload and a signature.")))?;
-    if payload.len() > 2048 || sig.len() > 128 {
+    if payload.len() > 2048 || sig.len() > crate::crypto::MAX_SIG_B64_LEN {
         return Err(unauthenticated("The sandbox credential is too long.").into());
     }
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).map_err(|_| Deny::from(unauthenticated("The sandbox credential payload isn't base64url.")))?;
@@ -410,7 +413,7 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
         (prov, control, authority, now_ms, gone, enrollment, label, core.workers.clone())
     };
     let control = control.and_then(|c| ControlId::parse(&c).ok()).ok_or_else(|| final_401("This control plane enrolls no providers yet.", NOT_ENROLLED))?;
-    let check = enroll::SandboxCheck { control, provider: peek.provider, provider_key: &prov.key, gone, now_ms };
+    let check = enroll::SandboxCheck { control, provider: peek.provider, provider_key: &prov.key, provider_pubkey: prov.pubkey.as_deref(), gone, now_ms };
     // Signature verified off the hub lock.
     let claim = enroll::verify_sandbox(bearer, &check).map_err(|e| Deny::from(unauthenticated(format!("Sandbox credential refused: {e}."))))?;
     // Recheck under the hub lock and enforce both provider and sandbox rate limits.
@@ -418,7 +421,7 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
         let core = shared.lock();
         let c = core.store.conn();
         match provider_row(c, claim.provider).map_err(|e| Deny::from(unavailable("reading a provider", &e)))? {
-            Some(now_p) if matches!(now_p.state.as_str(), "active" | "draining") && now_p.key == prov.key => {}
+            Some(now_p) if matches!(now_p.state.as_str(), "active" | "draining") && now_p.key == prov.key && now_p.pubkey == prov.pubkey => {}
             Some(now_p) if now_p.state == "revoked" => return Err(final_401("This sandbox's provider was revoked here.", REVOKED)),
             Some(_) => return Err(unauthenticated("This sandbox's provider isn't active or draining.").into()),
             None => return Err(final_401("This sandbox's provider isn't enrolled here.", NOT_ENROLLED)),
@@ -435,7 +438,7 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
                 // A retired key in `exec_worker_keys` gets a final `401 not_enrolled`; an unseen
                 // key (e.g. a new incarnation racing ahead of `CapacityReserved`) gets a transient
                 // 401 so the pod backs off and retries.
-                if !wr.key.is_empty() && enroll::receipt_key_fingerprint(&wr.key) != claim.rk {
+                if !wr.key.is_empty() && !enroll::rk_matches_wire(&wr.key, wr.pubkey.as_deref(), &claim.rk) {
                     let retired = rk_matches_retired_key(c, claim.worker, &claim.rk).map_err(|e| Deny::from(unavailable("reading retired sandbox keys", &e)))?;
                     if retired {
                         return Err(final_401("This sandbox credential's receipt key belongs to a retired enrollment.", NOT_ENROLLED));
@@ -468,11 +471,12 @@ fn authenticate_sandbox(shared: &Shared, bearer: &str) -> std::result::Result<Au
 /// True when `rk` matches any retired receipt key previously held
 /// by `worker` in `exec_worker_keys`.
 fn rk_matches_retired_key(c: &rusqlite::Connection, worker: WorkerId, rk: &str) -> Result<bool> {
-    let mut st = c.prepare("SELECT key FROM exec_worker_keys WHERE worker_id = ?1 AND retired_at IS NOT NULL")?;
+    let mut st = c.prepare("SELECT key, pubkey FROM exec_worker_keys WHERE worker_id = ?1 AND retired_at IS NOT NULL")?;
     let mut rows = st.query([worker.hex()])?;
     while let Some(r) = rows.next()? {
         let k: String = r.get(0)?;
-        if enroll::receipt_key_fingerprint(&k) == rk {
+        let p: Option<String> = r.get(1)?;
+        if enroll::rk_matches_wire(&k, p.as_deref(), rk) {
             return Ok(true);
         }
     }
@@ -524,7 +528,8 @@ pub fn authenticate(shared: &Shared, method: &Method, uri: &Uri, h: &HeaderMap) 
         base64::engine::general_purpose::STANDARD.decode(sig).map_err(|_| Deny::from(unauthenticated("x-wh-sig isn't base64.")))?
     };
     // Off the hub lock.
-    if !crate::record::keys::verify_by(&r.key, &msg, &raw) {
+    let pk = crate::crypto::PublicKey::from_wire(&r.key, r.pubkey.as_deref()).map_err(|_| Deny::from(unauthenticated("This peer's stored signing key isn't valid.")))?;
+    if !pk.verify(&msg, &raw) {
         return Err(unauthenticated("The request's signature isn't this peer's, at its enrollment.").into());
     }
     #[cfg(test)]
@@ -2003,19 +2008,20 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
                 if unassigned_rows >= unbound_offers {
                     return Ok(Err(unauthenticated("No pending offer waits for this sandbox yet: register again after CapacityReserved.").into()));
                 }
-                super::providers::upsert_sandbox_worker(c, provider, sandbox, w, None, None, &at)?;
+                super::providers::upsert_sandbox_worker(c, provider, sandbox, w, None, None, None, &at)?;
             }
         }
-        let (state, enrollment, old_boot, grant, row_key): (String, i64, Option<String>, String, Option<String>) =
-            c.query_row("SELECT state, enrollment, boot_id, grant_json, key FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| {
-                Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?))
+        type WorkerRegRow = (String, i64, Option<String>, String, Option<String>, Option<String>);
+        let (state, enrollment, old_boot, grant, row_key, row_pubkey): WorkerRegRow =
+            c.query_row("SELECT state, enrollment, boot_id, grant_json, key, pubkey FROM exec_workers WHERE worker_id = ?1", [w.hex()], |x| {
+                Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?, x.get(5)?))
             })?;
         if state == "revoked" {
             return Ok(Err(final_401("This worker was revoked here.", REVOKED)));
         }
         if let AuthedKind::Sandbox { ref rk, .. } = who.kind {
             if let Some(k) = row_key.as_deref().filter(|k| !k.is_empty())
-                && enroll::receipt_key_fingerprint(k) != *rk
+                && !enroll::rk_matches_wire(k, row_pubkey.as_deref(), rk)
             {
                 if rk_matches_retired_key(c, w, rk)? {
                     return Ok(Err(final_401("This sandbox credential's receipt key belongs to a retired enrollment.", NOT_ENROLLED)));
@@ -2113,9 +2119,10 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
         let config = cs::worker_config(tx.conn(), w)?;
         let counts = link_counts_principal(tx.conn(), &worker_principal)?;
-        Ok(Ok((connection as u64, enrollment as u32, acks, resume, grant, config, counts, features, voided)))
+        let rollover = if features.contains(wire::PQ_CRYPTO_FEATURE) { enroll::current_control_key_rollover(tx.conn())? } else { None };
+        Ok(Ok((connection as u64, enrollment as u32, acks, resume, grant, config, counts, features, voided, rollover)))
     });
-    let (connection, row_enrollment, acks, resume, grant, config, (pending, stopped), features, voided) = match res {
+    let (connection, row_enrollment, acks, resume, grant, config, (pending, stopped), features, voided, rollover) = match res {
         Ok((Ok(x), _)) => x,
         Ok((Err(e), _)) => return Err(e),
         Err(e) => return Err(unavailable("a register", &e).into()),
@@ -2175,6 +2182,7 @@ pub fn register(shared: &Shared, who: &Authed, r: Register) -> std::result::Resu
         acks,
         resume,
         signature: None,
+        control_key_rollover: rollover,
     };
     w.signature = Some(enroll::sign_lines(&key, &w.signed_lines()));
     say!("workers: {} ({}) registered: connection {connection}, boot {}", who.label, who.worker.short(), r.boot.short());
@@ -2264,9 +2272,10 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
         }
         let grant: Option<crate::execution::worker::Grant> = serde_json::from_str(&grant).ok();
         let counts = link_counts_principal(c, &provider_principal)?;
-        Ok(Ok((connection as u64, acks, resume, grant, counts, features, voided)))
+        let rollover = if features.contains(wire::PQ_CRYPTO_FEATURE) { enroll::current_control_key_rollover(c)? } else { None };
+        Ok(Ok((connection as u64, acks, resume, grant, counts, features, voided, rollover)))
     });
-    let (connection, acks, resume, grant, (pending, stopped), features, voided) = match res {
+    let (connection, acks, resume, grant, (pending, stopped), features, voided, rollover) = match res {
         Ok((Ok(x), _)) => x,
         Ok((Err(e), _)) => return Err(e),
         Err(e) => return Err(unavailable("a provider register", &e).into()),
@@ -2310,6 +2319,7 @@ fn register_provider(shared: &Shared, who: &Authed, p: ProviderId, r: Register, 
         acks,
         resume,
         signature: None,
+        control_key_rollover: rollover,
     };
     w.signature = Some(enroll::sign_lines(&key, &w.signed_lines()));
     say!("providers: {} ({}) registered: connection {connection}, {} pool(s), boot {}", who.label, p.short(), valid_pools.len(), r.boot.short());
@@ -2840,6 +2850,12 @@ pub async fn exchange(shared: &Shared, who: &Authed, req: ExchangeRequest) -> st
     let rpcs = if !who.is_provider() && !was_superseded && !was_revoked { rpc.take_for(who.worker) } else { Vec::new() };
     let reply = ExchangeResponse { header: req.header.clone(), acks, commands: fill(commands, &tuning), need, snapshot_wanted, grant, config, rpcs };
     let bytes = serde_json::to_vec(&reply).map_err(|e| Deny::from(unavailable("an exchange's reply", &e.into())))?;
+    // Re-read the active control key so a rotation during a long poll signs
+    // the reply carrying Command::RotateControlKey with the new key cleanly.
+    let key = {
+        let mut core = shared.lock();
+        enroll::control_key(&mut core).unwrap_or(key)
+    };
     Ok((key, who.control, h.session, bytes))
 }
 

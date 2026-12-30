@@ -27,7 +27,11 @@ pub(crate) fn hub() -> Shared {
 pub(crate) fn enrolled(shared: &Shared, label: &str, key: &Key) -> (WorkerId, EnrollmentGen, ControlId) {
     let req: InviteRequest = serde_json::from_value(json!({ "label": label, "grant": { "roles": ["agent"], "max_slots": 4 } })).unwrap();
     let code = invite(shared, req).unwrap().code;
-    let e = enroll::enroll(shared, &Enroll { v: 1, code, kind: enroll::EnrollKind::Host, key: key.keyid(), label: label.into(), capabilities: None, prior: None }).unwrap();
+    let e = enroll::enroll(
+        shared,
+        &Enroll { v: 1, code, kind: enroll::EnrollKind::Host, key: key.keyid(), pubkey: key.pubkey_base64(), label: label.into(), capabilities: None, prior: None },
+    )
+    .unwrap();
     (e.worker, e.enrollment, e.control)
 }
 
@@ -478,19 +482,19 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
 async fn welcome_and_every_exchange_reply_are_signed() {
     let shared = hub();
     let c = Caller::new(&shared, "mbp", laptop_key());
-    let key = enroll::control_key(&mut shared.lock()).unwrap().keyid();
+    let key = enroll::control_key(&mut shared.lock()).unwrap();
     let w = register_http(&shared, &c, BootId(cs::new_id()), "host-mbp").await;
-    assert!(enroll::verify_lines(&key, &w.signed_lines(), w.signature.as_deref().unwrap()));
+    assert!(enroll::verify_lines_with(key.public_key(), &w.signed_lines(), w.signature.as_deref().unwrap()));
     let mut forged = w.clone();
     forged.header.connection += 1;
-    assert!(!enroll::verify_lines(&key, &forged.signed_lines(), w.signature.as_deref().unwrap()));
+    assert!(!enroll::verify_lines_with(key.public_key(), &forged.signed_lines(), w.signature.as_deref().unwrap()));
     let (status, h, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &exchange_body(&w.header, 0, vec![], 0))).await;
     assert_eq!(status, StatusCode::OK);
     let sig = h.get("x-wh-control-sig").unwrap().to_str().unwrap();
-    assert!(enroll::verify_lines(&key, &wire::exchange_reply_lines(c.control, w.header.session, &bytes), sig));
+    assert!(enroll::verify_lines_with(key.public_key(), &wire::exchange_reply_lines(c.control, w.header.session, &bytes), sig));
     let mut tampered = bytes.clone();
     tampered.push(b' ');
-    assert!(!enroll::verify_lines(&key, &wire::exchange_reply_lines(c.control, w.header.session, &tampered), sig));
+    assert!(!enroll::verify_lines_with(key.public_key(), &wire::exchange_reply_lines(c.control, w.header.session, &tampered), sig));
 }
 
 /// T07's replay of an old session: a new Register makes a new session and

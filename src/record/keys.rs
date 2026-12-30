@@ -36,7 +36,8 @@ impl Key {
     }
 
     /// Derive a legacy **Ed25519** key from a 32-byte seed: used for frozen v1
-    /// fixtures, Fleet v2 worker keys (until S-173), and Teams `whi1.` invites.
+    /// fixtures and legacy migration tests.
+    #[allow(dead_code)]
     pub fn from_seed(name: &str, seed: &[u8]) -> Result<Self> {
         Self::from_seed_with_alg(name, Algorithm::Ed25519, seed)
     }

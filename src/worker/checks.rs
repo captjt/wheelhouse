@@ -685,6 +685,7 @@ mod tests {
             acks: vec![],
             resume: vec![],
             signature: None,
+            control_key_rollover: None,
         };
         w.mem(|m| {
             m.features.insert(control, welcome.features.clone());

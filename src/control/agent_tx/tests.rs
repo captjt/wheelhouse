@@ -277,7 +277,7 @@ fn a_basic_attempts_end_is_signed_with_the_control_key() {
     let mut spec = spec_a();
     spec.placement = crate::execution::spec::Placement::Basic { host: "rex:studio".into() };
     let acc = crate::control::accept::submit_in(&mut core, &submission(spec, "abcdabcdabcdabcdabcdabcdabcdabcd")).unwrap();
-    let control = core.keys.iter().find(|k| k.name == crate::hub::CONTROL_KEY).map(|k| k.keyid()).expect("made ready by accept");
+    let control = core.keys.iter().find(|k| k.name == crate::hub::CONTROL_KEY).cloned().expect("made ready by accept");
     let c = core.store.conn();
     let at = crate::time::now_ms();
     cs::insert_attempt(
@@ -325,7 +325,7 @@ fn a_basic_attempts_end_is_signed_with_the_control_key() {
     let a = cs::attempt(core.store.conn(), me).unwrap().unwrap();
     let digest = a.receipt.expect("a control_observed receipt");
     let env: Envelope = serde_json::from_slice(&core.store.blob(digest.hex()).unwrap().unwrap()).unwrap();
-    assert_eq!(env.verify_as(RECEIPT_PAYLOAD_TYPE, |k| k == control).unwrap(), control);
+    assert_eq!(env.verify_with(RECEIPT_PAYLOAD_TYPE, |k| (k == control.keyid()).then(|| control.public_key().clone())).unwrap(), control.keyid());
     let r: Receipt = serde_json::from_slice(&env.payload_bytes().unwrap()).unwrap();
     assert_eq!((r.class, r.outcome), (ReceiptClass::ControlObserved, Outcome::Exited));
 }

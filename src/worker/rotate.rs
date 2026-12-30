@@ -79,10 +79,10 @@ pub enum Sent {
 pub const MAX_REJECTED: u32 = 10;
 
 /// The hub's own control plane taking this worker's next key (its rekey),
-/// called with that key's ID before the signer swaps to it, so no
+/// called with that key before the signer swaps to it, so no
 /// receipt the tracker signs names the old enrollment with the new key.
 /// `run_installed` sets it.
-pub type Rekeyed = std::sync::Arc<dyn Fn(&Worker, &str) + Send + Sync>;
+pub type Rekeyed = std::sync::Arc<dyn Fn(&Worker, &Key) + Send + Sync>;
 
 #[cfg(test)]
 thread_local! {
@@ -153,18 +153,27 @@ impl Worker {
             bail!("a rotation with {} is under way: it finishes when that control plane answers (wh worker status shows it)", p.endpoint);
         }
         let (_, fp) = enroll::check_code(code)?;
-        if enroll::fingerprint(&pin.key).as_deref() != Some(fp.as_str()) {
+        if pin.fingerprint().as_deref() != Some(fp.as_str()) {
             bail!("that code is another control plane's, not {}'s: nothing was sent, and the code is still good", pin.name());
         }
         let code = code.trim().to_string();
         let dir = self.key_dir()?;
-        // The next key and the Enroll, both kept before anything leaves.
-        let seed = crate::record::keys::random32();
-        let next = Key::from_seed("worker", &seed)?;
-        write_0600(&dir.join(SEED_NEXT), format!("{}\n", crate::record::hex::encode(&seed)).as_bytes())?;
+        // The next ML-DSA-65 key and the Enroll, both kept before anything leaves.
+        let seed = crate::crypto::ZeroizingSeed::random();
+        let next = Key::from_seed_with_alg("worker", crate::crypto::Algorithm::MlDsa65, seed.as_bytes())?;
+        crate::crypto::write_seed_atomic_0600(&dir.join(SEED_NEXT), crate::crypto::Algorithm::MlDsa65, &seed)?;
         let lines = Prior::lines(pin.control, pin.worker, pin.enrollment, &next.keyid(), &code);
         let prior = Prior { worker: pin.worker, enrollment: pin.enrollment, sig: enroll::sign_lines(&self.signer.key(), &lines) };
-        let req = Enroll { v: 1, code, kind: EnrollKind::Host, key: next.keyid(), label: pin.label.clone(), capabilities: Some(self.capabilities()), prior: Some(prior) };
+        let req = Enroll {
+            v: 1,
+            code,
+            kind: EnrollKind::Host,
+            key: next.keyid(),
+            pubkey: next.pubkey_base64(),
+            label: pin.label.clone(),
+            capabilities: Some(self.capabilities()),
+            prior: Some(prior),
+        };
         let pending = Pending { control: pin.control, endpoint: pin.endpoint.clone(), enroll: req };
         write_0600(&dir.join(ENROLL_NEXT), &serde_json::to_vec(&pending)?)?;
         *self.remote.rotation_note.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -264,14 +273,15 @@ impl Worker {
             && e.worker == pin.worker
             && e.control_key == pin.key
             && e.enrollment > prior.enrollment
-            && enroll::verify_lines(&pin.key, &e.signed_lines(&pending.enroll.key, &pending.enroll.code), &e.signature);
+            && pin.verify_lines(&e.signed_lines(&pending.enroll.key, &pending.enroll.code), &e.signature);
         if !checks {
             return Ok(Sent::Later("an Enrolled that doesn't verify against the pin: not applied".into()));
         }
         // The hub's own control plane takes the new key first.
         let hook = self.remote.rekey_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(h) = hook {
-            h(self, &pending.enroll.key);
+            let k = next.clone().unwrap_or_else(|| self.signer.key());
+            h(self, &k);
         }
         let pin = self.apply_rotation(&pin, &e, next, &seed_path)?;
         let _ = std::fs::remove_file(&enroll_path);
@@ -314,7 +324,7 @@ impl Worker {
             // At the enrollment it had, the one after it, or none.
             [pin.enrollment, pin.enrollment + 1, 0].iter().any(|&n| {
                 let lines = wire::refusal_lines(pin.control, &pin.worker.hex(), n, status.as_u16(), &bytes, request_sig.as_bytes());
-                enroll::verify_lines(&pin.key, &lines, sig)
+                pin.verify_lines(&lines, sig)
             })
         });
         Ok(Err(r))
@@ -362,7 +372,7 @@ impl Worker {
         if let Some(k) = &next {
             let hook = self.remote.rekey_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(h) = hook {
-                h(self, &k.keyid());
+                h(self, k);
             }
         }
         self.journal(|j| self.swap_key(j, next.as_ref(), seed_path))?;

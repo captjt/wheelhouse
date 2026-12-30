@@ -380,6 +380,8 @@ export type WorkerView = {
   config?: WorkerConfig | null;
   /** Worker-reported applied revision, local overrides, locks, and runtime info. */
   config_report?: WorkerConfigReport | null;
+  /** Signing key algorithm (`mldsa65` or legacy `ed25519`). */
+  key_algorithm?: string | null;
 };
 
 /** A sandbox provider as served by `/api/v1/providers*` and the `provider:` feed subject. */
@@ -397,6 +399,8 @@ export type ProviderView = {
   attempts: AttemptBrief[];
   quarantine_reason?: string | null;
   last_seen_at?: string | null;
+  /** Signing key algorithm (`mldsa65` or legacy `ed25519`). */
+  key_algorithm?: string | null;
 };
 
 /** One pool member on PoolView. */

@@ -167,15 +167,16 @@ pub fn effective_slots(grant: &Grant, caps: Option<&Capabilities>) -> Option<u32
 /// (`Clock::wall`), which an observation's age counts to. None for a
 /// worker there isn't.
 pub fn worker_view(c: &Connection, w: WorkerId, links: &dyn LinkSource, now: &str) -> Result<Option<WorkerView>> {
-    type Row = (String, String, String, i64, i64, String, Option<String>, Option<String>, String, Option<String>, Option<String>);
+    type Row = (String, String, String, Option<String>, i64, i64, String, Option<String>, Option<String>, String, Option<String>, Option<String>);
     let row: Option<Row> = c
         .query_row(
-            "SELECT label, kind, state, enrollment, revision, grant_json, capabilities, last_seen_at, obs_quality, config_json, config_report_json FROM exec_workers WHERE worker_id = ?1",
+            "SELECT label, kind, state, key, enrollment, revision, grant_json, capabilities, last_seen_at, obs_quality, config_json, config_report_json FROM exec_workers WHERE worker_id = ?1",
             [w.hex()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
         )
         .optional()?;
-    let Some((label, kind, state, enrollment, revision, grant, caps, last_seen_at, quality, config_raw, config_report_raw)) = row else { return Ok(None) };
+    let Some((label, kind, state, key_id, enrollment, revision, grant, caps, last_seen_at, quality, config_raw, config_report_raw)) = row else { return Ok(None) };
+    let key_algorithm = key_id.as_deref().and_then(crate::crypto::Algorithm::from_keyid).map(|a| a.as_str().to_string());
     let kind: WorkerKind = cs::parse(&kind)?;
     let state: WorkerState = cs::parse(&state)?;
     let grant: Grant = serde_json::from_str(&grant).with_context(|| format!("worker {w}'s grant"))?;
@@ -273,6 +274,7 @@ pub fn worker_view(c: &Connection, w: WorkerId, links: &dyn LinkSource, now: &st
         last_seen_at,
         config,
         config_report,
+        key_algorithm,
     }))
 }
 
@@ -417,6 +419,7 @@ pub fn provider_view(c: &Connection, p: ProviderId, links: &dyn LinkSource, now:
     } else {
         None
     };
+    let key_algorithm = crate::crypto::Algorithm::from_keyid(&row.key).map(|a| a.as_str().to_string());
     Ok(Some(ProviderView {
         provider: p,
         label: row.label,
@@ -431,6 +434,7 @@ pub fn provider_view(c: &Connection, p: ProviderId, links: &dyn LinkSource, now:
         attempts,
         quarantine_reason,
         last_seen_at: row.last_seen_at,
+        key_algorithm,
     }))
 }
 

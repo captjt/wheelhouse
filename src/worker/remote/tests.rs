@@ -586,7 +586,16 @@ async fn t08_a_slow_client_is_disconnected() {
     let k = Key::from_seed("worker", &[8u8; 32]).unwrap();
     let e = crate::control::enroll::enroll(
         &a.shared,
-        &crate::control::enroll::Enroll { v: 1, code, kind: crate::control::enroll::EnrollKind::Host, key: k.keyid(), label: "slow".into(), capabilities: None, prior: None },
+        &crate::control::enroll::Enroll {
+            v: 1,
+            code,
+            kind: crate::control::enroll::EnrollKind::Host,
+            key: k.keyid(),
+            pubkey: k.pubkey_base64(),
+            label: "slow".into(),
+            capabilities: None,
+            prior: None,
+        },
     )
     .unwrap();
     crate::control::worker_api::DEADLINE.with(|d| *d.borrow_mut() = Some(Duration::from_millis(400)));
@@ -678,6 +687,7 @@ async fn the_link_takes_the_fixtures_signed_replies_and_refuses_a_changed_byte()
         worker: WorkerId::parse("a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3").unwrap(),
         enrollment: 1,
         key: control_key.keyid(),
+        pubkey: control_key.pubkey_base64(),
         endpoint: format!("http://127.0.0.1:{port}"),
         label: "mbp".into(),
         authority: 1,
@@ -1722,6 +1732,7 @@ async fn worker_hook_event_ignores_agy_subagent_session_start_while_genuine_new_
         worker: w.worker,
         enrollment: 1,
         key: "ed25519:00".into(),
+        pubkey: None,
         endpoint: "http://127.0.0.1:1".into(),
         label: "studio".into(),
         authority: 1,
@@ -1865,6 +1876,7 @@ async fn memory_context_rejects_missing_or_forged_control_signature() {
         worker: b.w.worker,
         enrollment: 1,
         key: control_key.keyid(),
+        pubkey: control_key.pubkey_base64(),
         endpoint: format!("http://{addr}"),
         label: "mbp".into(),
         authority: 1,

@@ -130,7 +130,7 @@ async fn an_exec_failure_after_admission_ends_through_the_tracker() {
     let receipt = a.receipt.expect("an observed_exit receipt");
     let blob = core.store.blob(receipt.hex()).unwrap().expect("its blob");
     let env: crate::record::Envelope = serde_json::from_slice(&blob).unwrap();
-    env.verify_as(crate::execution::receipt::RECEIPT_PAYLOAD_TYPE, |k| k == h.w.signer.keyid()).expect("signed by the worker's key");
+    env.verify_with(crate::execution::receipt::RECEIPT_PAYLOAD_TYPE, |k| (k == h.w.signer.keyid()).then(|| h.w.signer.public_key().clone())).expect("signed by the worker's key");
     let e = entries(&core, &d);
     assert_eq!(e.iter().filter(|x| x.kind == "release" && x.data["block"] == block.as_str()).count(), 1);
     let ended = e.iter().find(|x| x.kind == "observed" && x.data["event"] == "ended").unwrap();

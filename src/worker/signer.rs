@@ -32,9 +32,15 @@ impl ReceiptSigner {
         (*self.now()).clone()
     }
 
-    /// `ed25519:<hex>`: the key a control plane verifies the receipt by.
+    /// Compact key id (`mldsa65:<hex>` or legacy `ed25519:<hex>`): the key a
+    /// control plane verifies the receipt by.
     pub fn keyid(&self) -> String {
         self.now().keyid()
+    }
+
+    /// Public key corresponding to the active worker signing key.
+    pub fn public_key(&self) -> crate::crypto::PublicKey {
+        self.now().public_key().clone()
     }
 
     /// Sign with `key` from now on (every clone of this handle does).

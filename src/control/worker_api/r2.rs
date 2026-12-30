@@ -345,19 +345,19 @@ async fn r2_nit_a_duplicate_rex_is_audited_once_and_inspects_both() {
 async fn r2_v14a_the_register_reply_is_signed_over_its_bytes() {
     let shared = hub();
     let c = Caller::new(&shared, "mbp", laptop_key());
-    let key = enroll::control_key(&mut shared.lock()).unwrap().keyid();
+    let key = enroll::control_key(&mut shared.lock()).unwrap();
     let body = serde_json::to_vec(&c.register_body(BootId(cs::new_id()), "host-mbp")).unwrap();
     let (status, h, bytes) = send(&shared, c.request("POST", "/worker/v1/register", &body)).await;
     assert_eq!(status, StatusCode::OK);
     let w: Welcome = serde_json::from_slice(&bytes).unwrap();
     let sig = h.get("x-wh-control-sig").expect("the reply is signed").to_str().unwrap().to_string();
     let lines = format!("wh-register-resp/v1\n{}\n{}\n{}", w.header.control, w.header.session, crate::record::hex::encode(&sha2::Sha256::digest(&bytes)));
-    assert!(enroll::verify_lines(&key, &lines, &sig));
+    assert!(enroll::verify_lines_with(key.public_key(), &lines, &sig));
     let mut forged = w.clone();
     forged.resume = vec![wire::ResumeVerdict { attempt: AttemptRef { run: RunId(cs::new_id()), n: 1 }, verdict: Verdict::Stop }];
     let fb = serde_json::to_vec(&forged).unwrap();
     let lines = format!("wh-register-resp/v1\n{}\n{}\n{}", w.header.control, w.header.session, crate::record::hex::encode(&sha2::Sha256::digest(&fb)));
-    assert!(!enroll::verify_lines(&key, &lines, &sig), "the body's change fails it");
+    assert!(!enroll::verify_lines_with(key.public_key(), &lines, &sig), "the body's change fails it");
 }
 
 /// Enrolled again, a worker starts its principal

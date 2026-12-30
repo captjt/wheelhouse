@@ -383,7 +383,16 @@ async fn a_rotation_with_a_bad_prior_is_refused_as_a_bad_code_is() {
     let hash = enroll::code_hash(enroll::parse_code(code).unwrap().0);
     rotation_invite(&shared, &hash, "2999-01-01T00:00:00.000Z");
     let lines = |n| Prior::lines(control, worker, n, &new_key().keyid(), code);
-    let req = |prior: Option<Prior>| Enroll { v: 1, code: code.into(), kind: enroll::EnrollKind::Host, key: new_key().keyid(), label: "mbp".into(), capabilities: None, prior };
+    let req = |prior: Option<Prior>| Enroll {
+        v: 1,
+        code: code.into(),
+        kind: enroll::EnrollKind::Host,
+        key: new_key().keyid(),
+        pubkey: new_key().pubkey_base64(),
+        label: "mbp".into(),
+        capabilities: None,
+        prior,
+    };
     let other = Key::from_seed("worker", &[9u8; 32]).unwrap();
     for (why, prior) in [
         ("signed by another key", Some(Prior { worker, enrollment: 1, sig: enroll::sign_lines(&other, &lines(1)) })),
@@ -475,6 +484,7 @@ fn rotate_and_register(shared: &Shared) -> (Authed, Welcome) {
         code: i.code,
         kind: enroll::EnrollKind::Host,
         key: new_key().keyid(),
+        pubkey: new_key().pubkey_base64(),
         label: "mbp".into(),
         capabilities: None,
         prior: Some(Prior { worker, enrollment: 1, sig }),

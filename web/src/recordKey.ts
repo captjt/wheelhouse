@@ -3,9 +3,16 @@ export function shortKeyId(keyid: string): string {
   return keyid.replace(/^(mldsa65|ed25519):/, "").slice(0, 8);
 }
 
-/** Human-readable signature algorithm badge for a DSSE key id. */
-export function keyAlgorithmLabel(keyid?: string | null): string {
-  if (keyid?.startsWith("mldsa65:")) return "ML-DSA-65";
-  if (keyid?.startsWith("ed25519:")) return "Ed25519 (legacy)";
+/** Human-readable signature algorithm badge for a key id or algorithm token. */
+export function keyAlgorithmLabel(keyOrAlg?: string | null): string {
+  if (!keyOrAlg) return "unknown";
+  if (keyOrAlg === "mldsa65" || keyOrAlg.startsWith("mldsa65:")) return "ML-DSA-65";
+  if (keyOrAlg === "ed25519" || keyOrAlg.startsWith("ed25519:")) return "Ed25519 (legacy)";
   return "unknown";
+}
+
+/** Whether a key id or algorithm token names a legacy Ed25519 signing key. */
+export function isLegacyKeyAlgorithm(keyOrAlg?: string | null): boolean {
+  if (!keyOrAlg) return false;
+  return keyOrAlg === "ed25519" || keyOrAlg.startsWith("ed25519:");
 }

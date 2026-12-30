@@ -864,16 +864,17 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
             )?;
             Ok((Disposition::Admitted, None, None))
         }
-        EventBody::CapacityReserved { offer, sandbox, worker, receipt_key } => {
+        EventBody::CapacityReserved { offer, sandbox, worker, receipt_key, receipt_pubkey } => {
             if !super::enroll::sandbox_name_ok(&sandbox) {
                 return refused(ReasonCode::IdentityConflict);
             }
             if super::enroll::sandbox_worker(provider, &sandbox) != worker {
                 return refused(ReasonCode::IdentityConflict);
             }
-            if crate::record::keys::public_from_keyid(&receipt_key).is_none() {
+            let Ok(receipt_pk) = crate::crypto::PublicKey::from_wire(&receipt_key, receipt_pubkey.as_deref()) else {
                 return refused(ReasonCode::IdentityConflict);
-            }
+            };
+            let receipt_pubkey_col = (receipt_pk.alg == crate::crypto::Algorithm::MlDsa65).then(|| receipt_pk.encode_base64());
             let Some(a) = cs::attempt_by_offer(c, offer)? else { return refused(ReasonCode::IdentityConflict) };
             if a.provider_id != Some(provider) {
                 return refused(ReasonCode::IdentityConflict);
@@ -893,7 +894,7 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                 };
                 offers.into_iter().find(|o| o.pool == want).map(|o| o.capabilities)
             });
-            let enrollment = super::providers::upsert_sandbox_worker(c, provider, &sandbox, worker, Some(&receipt_key), pool_caps.as_ref(), at)?;
+            let enrollment = super::providers::upsert_sandbox_worker(c, provider, &sandbox, worker, Some(&receipt_key), receipt_pubkey_col.as_deref(), pool_caps.as_ref(), at)?;
             // If the derived sandbox row is revoked or quarantined
             // after the upsert, refuse A2: end the attempt via A3 (counted so a
             // stubborn provider cannot churn forever), queue ReleaseOffer and
@@ -1733,7 +1734,7 @@ fn declined_fate(c: &rusqlite::Connection, run: &RunRow, worker: WorkerId, reaso
 /// receipt.enrollment ≤ enrollment` for the attempt: an `Ended` signed by
 /// the old key and resent after a rotation is admitted, and a retired key
 /// can't sign for an attempt reserved after it was retired.
-fn verified_receipt(c: &rusqlite::Connection, worker: WorkerId, me: AttemptRef, envelope: &str) -> Result<Option<Receipt>> {
+pub(crate) fn verified_receipt(c: &rusqlite::Connection, worker: WorkerId, me: AttemptRef, envelope: &str) -> Result<Option<Receipt>> {
     let Ok(env) = serde_json::from_str::<Envelope>(envelope) else { return Ok(None) };
     // Its enrollment says which key to check it with; nothing is taken from
     // it until it verifies.
@@ -1742,8 +1743,8 @@ fn verified_receipt(c: &rusqlite::Connection, worker: WorkerId, me: AttemptRef, 
     if r.attempt != me || r.worker != worker {
         return Ok(None);
     }
-    let Some(key) = receipt_key(c, worker, me, r.enrollment)? else { return Ok(None) };
-    if env.verify_as(RECEIPT_PAYLOAD_TYPE, |k| k == key).is_err() {
+    let Some((key, pk)) = receipt_key_pk(c, worker, me, r.enrollment)? else { return Ok(None) };
+    if env.verify_with(RECEIPT_PAYLOAD_TYPE, |k| (k == key).then(|| pk.clone())).is_err() {
         return Ok(None);
     }
     Ok(Some(r))
@@ -1756,7 +1757,19 @@ fn verified_receipt(c: &rusqlite::Connection, worker: WorkerId, me: AttemptRef, 
 /// the old key signed, resent after it, still verifies, and a retired key
 /// can't sign for an attempt reserved after it was retired. The one copy
 /// of the rule: `control::enroll`'s tests call it too.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn receipt_key(c: &rusqlite::Connection, worker: WorkerId, attempt: AttemptRef, enrollment: crate::execution::ids::EnrollmentGen) -> Result<Option<String>> {
+    Ok(receipt_key_pk(c, worker, attempt, enrollment)?.map(|(k, _)| k))
+}
+
+/// Like [`receipt_key`], also returning the verified [`crate::crypto::PublicKey`]
+/// (binding compact `mldsa65:` key ids to their stored `pubkey`).
+pub(crate) fn receipt_key_pk(
+    c: &rusqlite::Connection,
+    worker: WorkerId,
+    attempt: AttemptRef,
+    enrollment: crate::execution::ids::EnrollmentGen,
+) -> Result<Option<(String, crate::crypto::PublicKey)>> {
     let Some(a) = cs::attempt(c, attempt)? else { return Ok(None) };
     if a.worker_id != Some(worker) {
         return Ok(None);
@@ -1769,19 +1782,28 @@ pub(crate) fn receipt_key(c: &rusqlite::Connection, worker: WorkerId, attempt: A
     if !(first..=now).contains(&enrollment) {
         return Ok(None);
     }
-    key_of(c, worker, enrollment)
+    key_pk_of(c, worker, enrollment)
 }
 
 /// The key a worker held at `enrollment`: its `exec_worker_keys` row, or,
 /// for its current enrollment with no row (an enrollment made before its
 /// rows were written), its key now.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn key_of(c: &rusqlite::Connection, worker: WorkerId, enrollment: crate::execution::ids::EnrollmentGen) -> Result<Option<String>> {
-    let kept: Option<String> =
-        c.query_row("SELECT key FROM exec_worker_keys WHERE worker_id = ?1 AND enrollment = ?2", params![worker.hex(), enrollment], |r| r.get(0)).optional()?;
-    if kept.is_some() {
-        return Ok(kept);
-    }
-    Ok(cs::worker(c, worker)?.filter(|w| w.enrollment == enrollment).and_then(|w| w.key))
+    Ok(key_pk_of(c, worker, enrollment)?.map(|(k, _)| k))
+}
+
+/// Like [`key_of`], returning `(keyid, PublicKey)` bound via `PublicKey::from_wire`.
+pub(crate) fn key_pk_of(c: &rusqlite::Connection, worker: WorkerId, enrollment: crate::execution::ids::EnrollmentGen) -> Result<Option<(String, crate::crypto::PublicKey)>> {
+    let kept: Option<(String, Option<String>)> = c
+        .query_row("SELECT key, pubkey FROM exec_worker_keys WHERE worker_id = ?1 AND enrollment = ?2", params![worker.hex(), enrollment], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let pair = match kept {
+        Some(pair) => Some(pair),
+        None => cs::worker(c, worker)?.filter(|w| w.enrollment == enrollment).and_then(|w| w.key.map(|k| (k, w.pubkey))),
+    };
+    let Some((k, p)) = pair else { return Ok(None) };
+    Ok(crate::crypto::PublicKey::from_wire(&k, p.as_deref()).ok().map(|pk| (k, pk)))
 }
 
 /// The commands an edge leads to: Bind after Prepared (A5), a second

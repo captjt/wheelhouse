@@ -43,6 +43,12 @@ pub const CONFIG_FEATURE: &str = "config.v1";
 /// dockets (`Command::AdoptPane` / `Command::ReleaseAdopted`).
 pub const UNMANAGED_FEATURE: &str = "unmanaged.v1";
 
+/// Optional minor-1 feature for post-quantum ML-DSA-65 signing keys, compact
+/// `mldsa65:<64 hex>` key ids with `pubkey` wire binding, and dual-signed
+/// `exec-control` key rollover (`Command::RotateControlKey` /
+/// `Welcome.control_key_rollover`).
+pub const PQ_CRYPTO_FEATURE: &str = "crypto.pq.v1";
+
 /// Optional minor-1 feature for interactive remote Ghostty terminals
 /// (`TerminalWrite`, `SendKeys`, `CaptureScreen { format: Some("vt") }`,
 /// and worker-initiated live VT streaming via `OpenTerminalStream` /
@@ -151,6 +157,10 @@ pub struct Welcome {
     pub resume: Vec<ResumeVerdict>, // one per attempt in its inventory
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>, // the control key over the `wh-welcome/v1` lines
+    /// Dual-signed `exec-control` key rollover proof (`crypto.pq.v1`), when the
+    /// control plane has rotated its signing key and the peer negotiated PQ crypto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_key_rollover: Option<ControlKeyRollover>,
 }
 
 impl Welcome {
@@ -453,6 +463,8 @@ pub enum Command {
     // Sprint 4 (`unmanaged.v1`), protocol minor 1 optional feature
     AdoptPane(AdoptPane),           // control lane
     ReleaseAdopted(ReleaseAdopted), // control lane
+    // S-173 (`crypto.pq.v1`), protocol minor 1 optional feature
+    RotateControlKey(ControlKeyRollover), // control lane
 }
 
 impl Command {
@@ -465,6 +477,7 @@ impl Command {
             Command::ReleaseLineage(_) => Some("lineages.v1"),
             Command::Finish(_) => Some("finish.v1"),
             Command::AdoptPane(_) | Command::ReleaseAdopted(_) => Some(UNMANAGED_FEATURE),
+            Command::RotateControlKey(_) => Some(PQ_CRYPTO_FEATURE),
             Command::Prepare(p) if p.checkpoint.is_some() => Some("checkpoints.v1"),
             Command::Prepare(p) if p.lineage_generation.is_some() => Some("lineages.v1"),
             Command::Activate(a) if !a.results.is_empty() => Some("results.v1"),
@@ -510,6 +523,34 @@ pub struct AdoptPane {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseAdopted {
     pub binding: BindingId,
+}
+
+/// Dual-signed `exec-control` key rollover proof (`crypto.pq.v1`): signed by
+/// BOTH the retiring control key (`old_sig`) and the new control key (`new_sig`)
+/// over [`ControlKeyRollover::signed_lines`], allowing workers to update their
+/// pinned `control.<id>.key` / `control.<id>.pubkey` in `wj_meta` atomically
+/// without dropping in-flight runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlKeyRollover {
+    pub control: ControlId,
+    pub old_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_pubkey: Option<String>,
+    pub new_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_pubkey: Option<String>,
+    /// Standard-base64 signature by `old_key` over [`ControlKeyRollover::signed_lines`].
+    pub old_sig: String,
+    /// Standard-base64 signature by `new_key` over [`ControlKeyRollover::signed_lines`].
+    pub new_sig: String,
+}
+
+impl ControlKeyRollover {
+    /// Domain-separated continuity statement signed by both `old_key` and `new_key`:
+    /// `wh-control-rotate/v1\n<control>\n<old_key>\n<new_key>`.
+    pub fn signed_lines(&self) -> String {
+        format!("wh-control-rotate/v1\n{}\n{}\n{}", self.control, self.old_key, self.new_key)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -795,12 +836,14 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         position: Option<u32>,
     },
-    /// `receipt_key`: `ed25519:<hex>`, the sandbox's own.
+    /// `receipt_key`: `mldsa65:<hex>` (with `receipt_pubkey`) or legacy `ed25519:<hex>`, the sandbox's own.
     CapacityReserved {
         offer: OfferId,
         sandbox: String,
         worker: WorkerId,
         receipt_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt_pubkey: Option<String>,
     },
     CapacityDeclined {
         offer: OfferId,

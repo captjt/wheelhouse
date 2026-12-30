@@ -748,6 +748,7 @@ mod tests {
                         acks: vec![],
                         resume: vec![],
                         signature: None,
+                        control_key_rollover: None,
                     })
                 })
             }
