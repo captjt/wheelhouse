@@ -27,7 +27,7 @@ fn setup_hub() -> (Shared, WorkerId, crate::record::keys::Key, String) {
     let mut core = test_core();
     let at = core.clock.wall();
     let worker = WorkerId(cs::new_id());
-    let key = crate::record::keys::Key::generate("host-worker");
+    let key = crate::record::keys::Key::generate_ed25519("host-worker");
     let grant = serde_json::json!({
         "revision": 1,
         "roles": [RoleKind::Agent, RoleKind::Reviewer, RoleKind::Checker, RoleKind::Builder, RoleKind::Helper],

@@ -277,6 +277,7 @@ pub fn applies_a_proposal(method: &Method, path: &str) -> bool {
 
 /// Whether a request acts on hub setup or admin routes (Jordan's #78):
 /// - `POST /api/hub/stop`
+/// - `POST /api/keys/rotate`
 /// - `POST /api/setup/*` (`secret`, `hooks`, `skill`, `memory/model`, `tailnet`, `push/unsubscribe`)
 /// - `POST /api/push/{subscribe,unsubscribe}`
 /// - `POST /api/import/rex-reviewer`
@@ -290,6 +291,7 @@ pub fn acts_on_admin(method: &Method, path: &str) -> bool {
     matches!(
         parts.as_slice(),
         ["", "api", "hub", "stop"]
+            | ["", "api", "keys", "rotate"]
             | ["", "api", "setup", _, ..]
             | ["", "api", "push", "subscribe" | "unsubscribe"]
             | ["", "api", "import", "rex-reviewer"]

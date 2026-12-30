@@ -132,11 +132,13 @@ fn parse(v: &Value) -> Option<Issue> {
 
 async fn graphql(query: &str, variables: Value) -> Result<Value> {
     let key = key().ok_or_else(|| anyhow!("no Linear key: run `wh setup-linear`"))?;
-    let resp = reqwest::Client::new()
+    let resp = crate::crypto::http_client_builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .context("building Linear HTTP client")?
         .post(endpoint())
         .header("Authorization", key)
         .header("Content-Type", "application/json")
-        .timeout(Duration::from_secs(20))
         .json(&json!({ "query": query, "variables": variables }))
         .send()
         .await

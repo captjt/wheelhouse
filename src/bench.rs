@@ -121,10 +121,14 @@ fn bench_replay_in_batches() {
     let dir = scratch("replay-batch");
     let Some(src) = copy_of(&dir.0) else { return };
     let all = all_entries(&src);
-    let known: std::collections::HashSet<String> = {
+    let known: std::collections::BTreeMap<String, crate::crypto::PublicKey> = {
         let c = rusqlite::Connection::open_with_flags(&src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let mut st = c.prepare("SELECT keyid FROM keys").unwrap();
-        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        let mut st = c.prepare("SELECT keyid, pubkey FROM keys").unwrap();
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter_map(|(k, p)| crate::crypto::PublicKey::from_wire(&k, p.as_deref()).ok().map(|pk| (k, pk)))
+            .collect()
     };
     let stored: Vec<Stored> = all.iter().map(|(s, ..)| s.clone()).collect();
     let mut store = fresh_like(&src, &dir.0.join("new.db"));
@@ -139,7 +143,7 @@ fn bench_replay_in_batches() {
             .iter()
             .map(|s| -> anyhow::Result<(Entry, String)> {
                 let env: Envelope = serde_json::from_str(&s.envelope)?;
-                let keyid = env.verify(|k| known.contains(k))?;
+                let keyid = env.verify_entry_with(|k| known.get(k).cloned())?;
                 let e: Entry = serde_json::from_slice(&env.payload_bytes()?)?;
                 anyhow::ensure!(e.docket == s.docket, "an entry for {}", e.docket);
                 Ok((e, keyid))

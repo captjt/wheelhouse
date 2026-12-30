@@ -115,16 +115,9 @@ pub fn is_owner_token(raw: &str) -> bool {
     raw.len() == RAW_TOKEN_LEN && raw.starts_with(OWNER_TOKEN_PREFIX) && raw[OWNER_TOKEN_PREFIX.len()..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Constant-time byte comparison to avoid timing side channels on digest checks.
+/// Constant-time byte comparison backed by `aws-lc-rs` to avoid timing side channels on digest checks.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::crypto::ct_eq(a, b)
 }
 
 fn hash_token(raw: &str) -> String {
@@ -133,8 +126,8 @@ fn hash_token(raw: &str) -> String {
 }
 
 fn random_owner_token() -> String {
-    let seed = ed25519_compact::Seed::generate();
-    format!("{OWNER_TOKEN_PREFIX}{}", crate::record::hex::encode(seed.as_ref()))
+    let seed = crate::crypto::ZeroizingSeed::random();
+    format!("{OWNER_TOKEN_PREFIX}{}", crate::record::hex::encode(seed.as_bytes()))
 }
 
 /// One newly created owner token (the raw `token` is returned only once).

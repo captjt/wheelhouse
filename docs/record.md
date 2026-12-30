@@ -1,7 +1,9 @@
-# The record, v1
+# The record, v1 / v2
 
-Status: draft, 2026-11-17. This is the part of Wheelhouse that's costly to
-change once anything is written, so it changes only with a version bump.
+Status: v2 (ML-DSA-65 default, permanent v1 Ed25519 backward compatibility).
+This is the part of Wheelhouse that's costly to change once anything is
+written, so formats change only with an explicit version bump while keeping
+all historical v1 records permanently verifiable.
 
 A docket is its entries, in order. An entry is never changed or removed. A
 correction is a new entry that names the one it replaces. Everything else
@@ -61,10 +63,13 @@ envelope:
 ```json
 {"payloadType":"application/vnd.wheelhouse.entry+json",
  "payload":"<the entry's bytes, base64>",
- "signatures":[{"keyid":"ed25519:<public key, hex>","sig":"<signature, base64>"}]}
+ "signatures":[{"keyid":"mldsa65:<64 lowercase hex>","sig":"<signature, base64>"}]}
 ```
 
-- **The signature** is Ed25519 over DSSE's pre-authentication encoding:
+- **The signature** is NIST FIPS 204 **ML-DSA-65** (3,309-byte signature,
+  default for all new keys) or legacy **Ed25519** (64-byte signature,
+  permanently verifiable for historical entries and unrotated keys), over
+  DSSE's pre-authentication encoding:
   `"DSSEv1" SP len(type) SP type SP len(payload) SP payload`, where each
   `len` is a byte count in ASCII decimal and SP is one space.
 - **Exact bytes.** The writer serializes the entry once and signs those
@@ -72,7 +77,7 @@ envelope:
   bytes. Nothing is ever re-serialized before it's hashed or checked, so
   there are no canonical-JSON rules.
 - **Base64** is standard base64 with padding.
-- **One signature** in v1: the actor's. A countersign is its own entry.
+- **One signature** per envelope: the actor's. A countersign is its own entry.
 
 ## Ids, order, and the chain
 
@@ -90,8 +95,33 @@ envelope:
 
 ## Keys
 
-Ed25519. A key's id is `ed25519:` and its 32-byte public key in hex. In v1
-the hub holds every key on its machine:
+Pure **ML-DSA-65** (NIST FIPS 204, Category 3, backed by `aws-lc-rs`) for all
+newly created local keys, with permanent dual-verification for legacy
+**Ed25519** keys:
+
+- **Compact `keyid` format (72 ASCII chars for both algorithms):**
+  - `mldsa65:<64 lowercase hex>`, where the hex is
+    `SHA-256("wh-keyid/v1\nmldsa65\n" ‖ raw_1952b_pubkey)`. The 1,952-byte
+    raw public key is stored once in SQLite `keys.pubkey` (standard base64)
+    and carried in `record/v2` export headers, avoiding 4 KB public-key
+    repetition in every DSSE entry. Every verifier asserts
+    `PublicKey::keyid() == keyid` before trusting any public key bytes.
+  - `ed25519:<64 lowercase hex>` (legacy): the 32-byte raw public key is
+    embedded inline (`keys.pubkey` is `NULL`).
+- **On-disk `.seed` files (`0600`, written atomically via temp file + rename):**
+  - New ML-DSA-65 keys write `mldsa65:<64 hex>\n` (32-byte FIPS 204 seed `ξ`).
+  - Existing bare `<64 hex>\n` files load strictly as legacy `Ed25519` and
+    are never mutated silently on startup.
+- **Inspecting and rotating local keys:**
+  - `wh keys status` lists active local keys with their algorithm
+    (`mldsa65` vs `ed25519 (legacy)`), compact `keyid`, and creation time.
+  - `wh keys rotate [--all | owner | hub | agents]` (owner-gated; excludes
+    `exec-control` until Fleet v2 control-key rollover) generates fresh
+    ML-DSA-65 keys atomically while preserving all historical `ed25519:`
+    rows in SQLite `keys` so `wh verify` keeps passing across mixed-algorithm
+    dockets.
+
+The hub holds every local key on its machine:
 
 | Key | Signs |
 | --- | --- |
@@ -236,9 +266,24 @@ though the live Herdr runtime and paired-hub sync have been removed.
 
 `wh export D-12` writes JSON lines that check without the hub:
 
+- When every exported key is legacy `ed25519:`, the header emits
+  `"wheelhouse": "record/v1"`:
+
 ```
 {"wheelhouse":"record/v1","docket":"D-12","keys":[{"keyid":"ed25519:…","name":"owner"}]}
 {"seq":1,"id":"sha256:…","chain":"…","envelope":"<the envelope's exact bytes, as a JSON string>"}
 ```
 
-`wh verify --file D-12.jsonl` checks an export with only the keys it names.
+- When any exported key is `mldsa65:` (pure ML-DSA-65 or mixed
+  Ed25519+ML-DSA-65 after rotation), the header emits `"wheelhouse": "record/v2"`
+  and includes `"alg": "mldsa65"` and `"pub": "<1,952-byte pubkey, base64>"`
+  on each ML-DSA-65 key entry:
+
+```
+{"wheelhouse":"record/v2","docket":"D-12","keys":[{"keyid":"mldsa65:…","name":"owner","alg":"mldsa65","pub":"<base64>"}]}
+{"seq":1,"id":"sha256:…","chain":"…","envelope":"<the envelope's exact bytes, as a JSON string>"}
+```
+
+`wh verify --file D-12.jsonl` accepts both `record/v1` and `record/v2`
+exports offline, checks `PublicKey::keyid() == keyid` for every header key
+before trusting it, and verifies every entry's id, chain, and signature.

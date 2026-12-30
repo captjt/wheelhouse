@@ -324,6 +324,11 @@ impl Worker {
         f(lock(&self.remote.links).entry(control).or_default());
     }
 
+    #[cfg(test)]
+    pub(super) fn set_link_for_tests(&self, control: ControlId, session: Option<SessionId>) {
+        self.link_state(control, |l| l.session = session);
+    }
+
     /// Whether offers from `control` are declined now: it drained or
     /// revoked this worker.
     pub fn remote_stopped(&self, control: ControlId) -> bool {
@@ -452,7 +457,7 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().timeout(Duration::from_secs(30)).connect_timeout(Duration::from_secs(10)).build()?)
+    Ok(crate::crypto::http_client_builder().timeout(Duration::from_secs(30)).connect_timeout(Duration::from_secs(10)).build()?)
 }
 
 /// What a worker knows of its own hub's control plane, so it never enrolls

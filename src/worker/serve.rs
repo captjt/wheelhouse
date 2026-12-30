@@ -566,9 +566,22 @@ async fn hook_route(State(st): State<AppState>, exts: axum::http::Extensions, bo
         "memory": v["memory"],
         "memory_auto": v["memory_auto"],
     });
+    let session = st.worker.link(pin.control).session;
     let timeout = Duration::from_millis(if crate::memory::is_prompt_event(event) { 3_500 } else { 1_500 });
     match super::local::signed(&st.worker, &pin, "POST", "/worker/v1/memory/context", serde_json::to_vec(&req).unwrap_or_default(), None, timeout).await {
-        Ok((200, _, bytes)) => {
+        Ok((200, headers, bytes)) => {
+            let Some(session) = session else {
+                say!("worker: pane memory context for {block} refused: link to {} has no registered session", pin.endpoint);
+                return axum::Json(json!({})).into_response();
+            };
+            let sig_ok = headers
+                .get("x-wh-control-sig")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|sig| crate::control::enroll::verify_lines(&pin.key, &crate::execution::wire::exchange_reply_lines(pin.control, session, &bytes), sig));
+            if !sig_ok {
+                say!("worker: pane memory context for {block} had missing or invalid x-wh-control-sig; refusing untrusted context");
+                return axum::Json(json!({})).into_response();
+            }
             let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
             axum::Json(val).into_response()
         }

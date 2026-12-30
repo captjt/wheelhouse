@@ -310,7 +310,8 @@ CREATE TABLE IF NOT EXISTS build_tasks (  -- Build's working state per docket; t
 CREATE TABLE IF NOT EXISTS keys (
   keyid TEXT PRIMARY KEY,
   name TEXT NOT NULL,
-  added_at TEXT NOT NULL
+  added_at TEXT NOT NULL,
+  pubkey TEXT
 );
 CREATE TABLE IF NOT EXISTS prompt_queue (  -- what you sent an agent while it worked: typed in when its turn ends
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -603,6 +604,9 @@ fn migrate(conn: &Connection) -> Result<()> {
         let cols: Vec<String> = st.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<_>>()?;
         Ok(cols.iter().any(|c| c == col))
     };
+    if !has("keys", "pubkey")? {
+        conn.execute_batch("ALTER TABLE keys ADD COLUMN pubkey TEXT")?;
+    }
     if !has("messages", "preview")? {
         conn.execute_batch("ALTER TABLE messages ADD COLUMN preview TEXT")?;
     }
@@ -789,8 +793,15 @@ impl Tx<'_> {
     }
 
     /// `Store::put_key`, in this transaction.
+    #[allow(dead_code)]
     pub fn put_key(&mut self, keyid: &str, name: &str, at: &str) -> Result<()> {
-        put_key(&self.tx, keyid, name, at)
+        put_key(&self.tx, keyid, name, None, at)
+    }
+
+    /// `Store::put_key_with_pub`, in this transaction.
+    #[allow(dead_code)]
+    pub fn put_key_with_pub(&mut self, keyid: &str, name: &str, pubkey: Option<&str>, at: &str) -> Result<()> {
+        put_key(&self.tx, keyid, name, pubkey, at)
     }
 
     /// A docket's state as this transaction has it, with what it wrote.
@@ -809,14 +820,19 @@ fn put_blob(c: &Connection, digest: &str, bytes: &[u8], at: &str) -> Result<()> 
     Ok(())
 }
 
-/// Name a key this store's entries may be signed by.
-fn put_key(c: &Connection, keyid: &str, name: &str, at: &str) -> Result<()> {
-    let have: Option<String> = c.query_row("SELECT name FROM keys WHERE keyid = ?1", params![keyid], |r| r.get(0)).optional()?;
+/// Name a key this store's entries may be signed by (with optional base64
+/// raw public key for compact ML-DSA-65 key ids).
+fn put_key(c: &Connection, keyid: &str, name: &str, pubkey: Option<&str>, at: &str) -> Result<()> {
+    let have: Option<(String, Option<String>)> = c.query_row("SELECT name, pubkey FROM keys WHERE keyid = ?1", params![keyid], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     match have {
-        Some(n) if n != name => bail!("key {keyid} is already {n}"),
+        Some((n, _)) if n != name => bail!("key {keyid} is already {n}"),
+        Some((_, None)) if pubkey.is_some() => {
+            c.execute("UPDATE keys SET pubkey = ?2 WHERE keyid = ?1", params![keyid, pubkey])?;
+            Ok(())
+        }
         Some(_) => Ok(()),
         None => {
-            c.execute("INSERT INTO keys (keyid, name, added_at) VALUES (?1, ?2, ?3)", params![keyid, name, at])?;
+            c.execute("INSERT INTO keys (keyid, name, added_at, pubkey) VALUES (?1, ?2, ?3, ?4)", params![keyid, name, at, pubkey])?;
             Ok(())
         }
     }
@@ -1838,8 +1854,13 @@ impl Store {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn put_key(&mut self, keyid: &str, name: &str, at: &str) -> Result<()> {
-        put_key(&self.conn, keyid, name, at)
+        put_key(&self.conn, keyid, name, None, at)
+    }
+
+    pub fn put_key_with_pub(&mut self, keyid: &str, name: &str, pubkey: Option<&str>, at: &str) -> Result<()> {
+        put_key(&self.conn, keyid, name, pubkey, at)
     }
 
     /// Keep what transcripts' calls came to, a minute at a time, in one
@@ -1894,6 +1915,35 @@ impl Store {
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    /// Every key row the record knows, including `added_at` and optional base64 `pubkey`.
+    pub fn key_rows(&self) -> Result<Vec<KeyRow>> {
+        let mut st = self.conn.prepare("SELECT keyid, name, added_at, pubkey FROM keys ORDER BY added_at")?;
+        let rows = st.query_map([], |r| Ok(KeyRow { keyid: r.get(0)?, name: r.get(1)?, added_at: r.get(2)?, pubkey: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Verified `keyid -> PublicKey` map from this store's `keys` table.
+    /// Each `mldsa65:` row is verified against `PublicKey::from_wire` so a
+    /// corrupted or tampered `pubkey` column is never trusted.
+    pub fn pubkey_map(&self) -> Result<std::collections::BTreeMap<String, crate::crypto::PublicKey>> {
+        let mut out = std::collections::BTreeMap::new();
+        for row in self.key_rows()? {
+            if let Ok(pk) = crate::crypto::PublicKey::from_wire(&row.keyid, row.pubkey.as_deref()) {
+                out.insert(row.keyid, pk);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One row from the `keys` table.
+#[derive(Clone, Debug)]
+pub struct KeyRow {
+    pub keyid: String,
+    pub name: String,
+    pub added_at: String,
+    pub pubkey: Option<String>,
 }
 
 /// Upsert worker-reported usage rows inside an existing SQLite transaction
@@ -1961,7 +2011,7 @@ mod tests {
         use crate::record::entry::Actor;
         use crate::record::{Entry, Envelope, Key};
         use serde_json::json;
-        let key = Key::generate("owner");
+        let key = Key::generate_ed25519("owner");
         (1..=dockets)
             .map(|d| {
                 let id = format!("D-{d}");

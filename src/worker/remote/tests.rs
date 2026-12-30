@@ -1798,3 +1798,136 @@ async fn worker_hook_event_ignores_agy_subagent_session_start_while_genuine_new_
     let parsed: serde_json::Value = serde_json::from_slice(&env.payload_bytes().unwrap()).unwrap();
     assert_eq!(parsed["reason"], "new_session", "genuine new session must carry reason=new_session: {parsed}");
 }
+
+/// `/worker/v1/memory/context` replies without a valid `x-wh-control-sig`
+/// (missing header, tampered signature, or signed by wrong key) are rejected
+/// fail-closed (`{}` returned instead of untrusted context).
+#[tokio::test]
+async fn memory_context_rejects_missing_or_forged_control_signature() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::post;
+    use tower::ServiceExt;
+
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let dir = TestDir(std::env::temp_dir().join(format!("wh-memsig-{}", cs::new_id().short())));
+    let repo_dir = dir.0.join("acme-api");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&repo_dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["remote", "add", "origin", "https://github.com/acme/api.git"]).current_dir(&repo_dir).status().unwrap().success());
+
+    // Fake control plane serving 200 OK {"context":"INJECTED"} with invalid/missing x-wh-control-sig.
+    let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let mode_srv = mode.clone();
+    let control_key = Key::from_seed("exec-control", &[0x71u8; 32]).unwrap();
+    let wrong_key = Key::from_seed("wrong-control", &[0x72u8; 32]).unwrap();
+    let control_id = crate::execution::ids::ControlId(cs::new_id());
+    let session_id = crate::execution::ids::SessionId(cs::new_id());
+    let ck_srv = control_key.clone();
+    let wk_srv = wrong_key.clone();
+
+    let fake_app = axum::Router::new().route(
+        "/worker/v1/memory/context",
+        post(move || {
+            let mode = mode_srv.clone();
+            let ck = ck_srv.clone();
+            let wk = wk_srv.clone();
+            async move {
+                let bytes = br#"{"context":"SPOOFED MEMORY"}"#.to_vec();
+                let mut res = (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")], bytes.clone()).into_response();
+                match mode.load(std::sync::atomic::Ordering::SeqCst) {
+                    0 => {} // missing x-wh-control-sig
+                    1 => {
+                        // wrong key signature
+                        let sig = crate::control::enroll::sign_lines(&wk, &crate::execution::wire::exchange_reply_lines(control_id, session_id, &bytes));
+                        res.headers_mut().insert("x-wh-control-sig", sig.parse().unwrap());
+                    }
+                    _ => {
+                        // valid control key signature
+                        let sig = crate::control::enroll::sign_lines(&ck, &crate::execution::wire::exchange_reply_lines(control_id, session_id, &bytes));
+                        res.headers_mut().insert("x-wh-control-sig", sig.parse().unwrap());
+                    }
+                }
+                res
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, fake_app).await;
+    });
+
+    let b = Mac::new("memsig").await;
+    let pin = Pin {
+        control: control_id,
+        worker: b.w.worker,
+        enrollment: 1,
+        key: control_key.keyid(),
+        endpoint: format!("http://{addr}"),
+        label: "mbp".into(),
+        authority: 1,
+        stopped: None,
+        node: Some("studio".into()),
+    };
+    b.w.journal(|j| pin.put(j)).unwrap();
+    b.w.set_link_for_tests(control_id, Some(session_id));
+
+    let our_pid = std::process::id();
+    std::fs::write(
+        &b.world.0,
+        json!({
+            "sessions": [{
+                "session_id": "session:hand",
+                "label": "hand",
+                "windows": [{
+                    "window_id": "window:1",
+                    "label": "api",
+                    "blocks": [{
+                        "block_id": "block:sig-check",
+                        "label": "api",
+                        "cwd": repo_dir,
+                        "process": "claude",
+                        "pid": our_pid,
+                        "records": [{ "id": "w1", "state": "working", "app": "claude-code", "updated_at": "2026-12-29T12:00:00.000Z" }]
+                    }]
+                }]
+            }],
+            "exec_argv": true,
+            "host_id": "host-memsig",
+            "instance_id": "rex-memsig-1",
+            "home": b.dir.0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    b.until("observe sees block:sig-check", || matches!(b.w.observe.pane("block:sig-check"), crate::worker::observe::Seen::Here(_))).await;
+
+    let app = crate::worker::serve::router(b.w.clone(), std::sync::Arc::new(tokio::sync::Notify::new())).layer(axum::Extension(crate::peer::OnSocket));
+    let call_hook = || {
+        let app = app.clone();
+        async move {
+            let body = json!({ "event": "SessionStart", "block": "block:sig-check", "agent": "claude-code", "memory": "digest", "payload": {} });
+            let mut req = Request::builder().method("POST").uri("/api/hook").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo(crate::peer::Peer { pid: Some(our_pid as i32), uid: None }));
+            let resp = app.oneshot(req).await.unwrap();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    };
+
+    // 1. Missing signature -> rejected ({}).
+    mode.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(call_hook().await, json!({}), "missing x-wh-control-sig must be refused");
+
+    // 2. Wrong key signature -> rejected ({}).
+    mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(call_hook().await, json!({}), "forged x-wh-control-sig must be refused");
+
+    // 3. Valid control key signature -> accepted!
+    mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(call_hook().await["context"].as_str(), Some("SPOOFED MEMORY"));
+
+    srv.abort();
+}

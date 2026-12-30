@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::auth::{Replay, Req};
-use super::roster::{self, Roster, open_envelope};
+use super::roster::{self, Roster, open_envelope_for_roster};
 use super::shared::{self, People};
 use crate::record::{Stored, chain, hex};
 use crate::store::Store;
@@ -104,7 +104,7 @@ impl Ws {
                 let entries = ws.store.entries(d)?;
                 // Checked with every key the log has named: one removed since
                 // still names its member, so what they wrote checks.
-                let rep = crate::record::verify::verify(d, &entries, |k| r.any_key(k).is_some());
+                let rep = crate::record::verify::verify_with(d, &entries, |k| r.pubkey_of(k));
                 ensure!(rep.ok, "{d} doesn't check: {}", rep.problems.join("; "));
                 let mut p = People::default();
                 for s in &entries {
@@ -123,9 +123,8 @@ impl Ws {
             ws.setup = Some(match std::fs::read_to_string(&ws.setup_path) {
                 Ok(c) if c.trim().len() >= 20 => c.trim().to_string(),
                 _ => {
-                    let code = format!("whs1.{}", hex::encode(&crate::record::keys::random32()[..20]));
-                    std::fs::write(&ws.setup_path, format!("{code}\n")).with_context(|| format!("writing {}", ws.setup_path.display()))?;
-                    set_mode(&ws.setup_path, 0o600);
+                    let code = format!("whs1.{}", hex::encode(&crate::crypto::random32()));
+                    crate::crypto::write_secret_atomic_0600(&ws.setup_path, format!("{code}\n").as_bytes()).with_context(|| format!("writing {}", ws.setup_path.display()))?;
                     code
                 }
             });
@@ -159,7 +158,7 @@ impl Ws {
 
     /// Order one member log entry, after the rules pass.
     fn order_log(&mut self, envelope: &str) -> Result<Stored> {
-        let (e, keyid) = open_envelope(envelope)?;
+        let (e, keyid) = open_envelope_for_roster(envelope, self.roster.as_ref())?;
         let id = chain::id_string(&chain::entry_id(envelope.as_bytes()));
         let mut r = self.roster.clone().unwrap_or_default();
         let log = if r.seq == 0 { e.data["prefix"].as_str().map(|p| format!("{p}-0")).unwrap_or_default() } else { format!("{}-0", r.prefix) };
@@ -182,7 +181,7 @@ impl Ws {
     fn order_shared(&mut self, docket: &str, envelope: &str) -> Result<Stored> {
         let roster = self.roster()?.clone();
         ensure!(shared::docket_ok(&roster.prefix, docket), "{docket} isn't one of this workspace's dockets");
-        let (e, keyid) = open_envelope(envelope)?;
+        let (e, keyid) = open_envelope_for_roster(envelope, Some(&roster))?;
         let id = chain::id_string(&chain::entry_id(envelope.as_bytes()));
         // Once: an old entry sent again (a revoked trust, a past promotion)
         // would bring back what a later one took away.
@@ -222,7 +221,7 @@ impl Ws {
         let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
         let req = Req { method: method.as_str(), path, body, key: h("x-wh-key"), time: h("x-wh-time"), sig: h("x-wh-sig") };
         let now = now_ms();
-        let (keyid, sig) = self.replay.verify(&roster.id, &req, now)?;
+        let (keyid, sig) = self.replay.verify_with(&roster.id, &req, now, |k| roster.pubkey_of(k))?;
         let m = roster.member_by_key(&keyid).ok_or_else(|| anyhow!("{} isn't an active member's key", roster::short(&keyid)))?;
         let login = h("tailscale-user-login").ok_or_else(|| anyhow!("no Tailscale login: reach the workspace through tailscale serve"))?;
         ensure!(m.login.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(login)), "the Tailscale login {login} isn't {}'s", m.handle);
@@ -278,12 +277,12 @@ async fn create(State(s): State<WsShared>, headers: HeaderMap, Json(b): Json<Cre
             ws.slow_down(&who)?;
             ensure!(ws.roster.is_none(), "this workspace hub has a workspace already");
             let want = ws.setup.clone().unwrap_or_default();
-            if !constant_eq(want.as_bytes(), b.setup.trim().as_bytes()) {
+            if !crate::crypto::ct_eq(want.as_bytes(), b.setup.trim().as_bytes()) {
                 ws.failed(&who);
                 bail!("that isn't this workspace hub's setup code");
             }
             ensure!(!b.entries.is_empty() && b.entries.len() <= 16, "a workspace, then at most 15 keys");
-            let (first, _) = open_envelope(&b.entries[0])?;
+            let (first, _) = open_envelope_for_roster(&b.entries[0], None)?;
             let l = login.as_deref().ok_or_else(|| anyhow!("no Tailscale login: reach the workspace through tailscale serve"))?;
             ensure!(first.data["login"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(l)), "the creator's login must be the one Tailscale sees: {l}");
             let mut n = 0;
@@ -303,11 +302,6 @@ async fn create(State(s): State<WsShared>, headers: HeaderMap, Json(b): Json<Cre
     Ok(Json(v))
 }
 
-/// Compare secrets without stopping at the first difference.
-fn constant_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 #[derive(Deserialize)]
 struct JoinBody {
     /// The `join` entry, then the joiner's `key` entries.
@@ -323,7 +317,7 @@ async fn join(State(s): State<WsShared>, headers: HeaderMap, Json(b): Json<JoinB
             ws.slow_down(&who)?;
             ws.roster()?;
             ensure!(!b.entries.is_empty() && b.entries.len() <= 16, "a join, then at most 15 keys");
-            let (first, _) = open_envelope(&b.entries[0])?;
+            let (first, _) = open_envelope_for_roster(&b.entries[0], ws.roster.as_ref())?;
             ensure!(first.kind == "join", "a join starts with `join`");
             let l = login.as_deref().ok_or_else(|| anyhow!("no Tailscale login: reach the workspace through tailscale serve"))?;
             ensure!(first.data["login"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(l)), "the login you join with must be the one Tailscale sees: {l}");
@@ -332,7 +326,7 @@ async fn join(State(s): State<WsShared>, headers: HeaderMap, Json(b): Json<JoinB
                 return Err(e);
             }
             for env in &b.entries[1..] {
-                let (e, _) = open_envelope(env)?;
+                let (e, _) = open_envelope_for_roster(env, ws.roster.as_ref())?;
                 ensure!(e.kind == "key", "after a join come keys");
                 ws.order_log(env)?;
             }
@@ -599,5 +593,20 @@ mod tests {
         // A number not handed out, and one spelled another way, are refused.
         assert!(ws.order_shared("ACME-2", &sign("share", "jordan", serde_json::json!({ "owners": ["jordan"] }), &jordan)).is_err());
         assert!(ws.order_shared("ACME-01", &trust).is_err());
+    }
+
+    #[test]
+    fn workspace_setup_code_is_256_bit_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-ws-setup-{}", crate::record::hex::encode(&crate::crypto::random32()[..8]))));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let setup_path = dir.0.join("setup");
+        let ws = Ws::open(Store::in_memory().unwrap(), setup_path.clone()).unwrap();
+        let code = ws.setup.as_deref().unwrap();
+        let hex_part = code.strip_prefix("whs1.").expect("whs1. prefix");
+        assert_eq!(hex_part.len(), 64, "256-bit (64 hex chars) setup code");
+        assert!(hex_part.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(std::fs::metadata(&setup_path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

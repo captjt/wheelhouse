@@ -7,7 +7,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use sha2::Digest;
 use std::collections::HashMap;
 
-use crate::record::{Key, hex, keys};
+use crate::crypto::{MAX_SIG_B64_LEN, PublicKey};
+use crate::record::{Key, hex};
 
 /// How far a request's time may be from the workspace hub's.
 pub const WINDOW_MS: i64 = 5 * 60 * 1000;
@@ -40,19 +41,21 @@ pub struct Replay {
 }
 
 impl Replay {
-    /// Check a request's signature and its time; the key id it was signed
-    /// with and its signature. Nothing is remembered yet: whether that key
-    /// may make the request is the caller's to check, then `remember`.
-    pub fn verify(&self, workspace: &str, req: &Req, now_ms: i64) -> Result<(String, String)> {
+    /// Check a request's signature and its time using `resolve` to map `x-wh-key`
+    /// to its verified [`PublicKey`] (supports both `mldsa65:` and `ed25519:`).
+    pub fn verify_with(&self, workspace: &str, req: &Req, now_ms: i64, resolve: impl Fn(&str) -> Option<PublicKey>) -> Result<(String, String)> {
         let Req { method, path, body, key, time, sig } = *req;
         let (key, time, sig) = match (key, time, sig) {
             (Some(k), Some(t), Some(s)) => (k, t, s),
             _ => return Err(anyhow!("an unsigned request")),
         };
+        ensure!(sig.len() <= MAX_SIG_B64_LEN, "x-wh-sig is too long");
         let t: i64 = time.parse().map_err(|_| anyhow!("x-wh-time isn't a number"))?;
         ensure!((t - now_ms).abs() <= WINDOW_MS, "the request's clock is more than 5 minutes off the workspace's");
+        let pk = resolve(key).ok_or_else(|| anyhow!("unknown signing key"))?;
+        ensure!(pk.keyid() == key, "resolved public key does not match x-wh-key");
         let raw = B64.decode(sig).map_err(|_| anyhow!("x-wh-sig isn't base64"))?;
-        ensure!(keys::verify_by(key, &message(workspace, method, path, t, body), &raw), "the request's signature doesn't match");
+        ensure!(pk.verify(&message(workspace, method, path, t, body), &raw), "the request's signature doesn't match");
         ensure!(!self.seen.contains_key(sig), "a request sent twice");
         Ok((key.to_string(), sig.to_string()))
     }
@@ -66,10 +69,10 @@ impl Replay {
         Ok(())
     }
 
-    /// `verify` and `remember` at once, for tests.
+    /// `verify_with` and `remember` at once, for tests.
     #[cfg(test)]
-    pub fn check(&mut self, workspace: &str, req: &Req, now_ms: i64) -> Result<String> {
-        let (k, sig) = self.verify(workspace, req, now_ms)?;
+    pub fn check_with(&mut self, workspace: &str, req: &Req, now_ms: i64, resolve: impl Fn(&str) -> Option<PublicKey>) -> Result<String> {
+        let (k, sig) = self.verify_with(workspace, req, now_ms, resolve)?;
         self.remember(&sig, now_ms)?;
         Ok(k)
     }
@@ -78,25 +81,32 @@ impl Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::Algorithm;
 
     #[test]
     fn a_signed_request_checks_once() {
-        let k = Key::generate("owner");
-        let now = 1_800_000_000_000;
-        let h = sign(&k, "ws", "post", "/team/v1/log", b"{}", now);
-        let mut r = Replay::default();
-        let req = Req { method: "POST", path: "/team/v1/log", body: b"{}", key: Some(&h[0].1), time: Some(&h[1].1), sig: Some(&h[2].1) };
-        assert_eq!(r.check("ws", &req, now + 1000).unwrap(), k.keyid());
-        assert!(r.check("ws", &req, now + 2000).is_err(), "replayed");
+        for alg in [Algorithm::MlDsa65, Algorithm::Ed25519] {
+            let k = Key::generate_alg("owner", alg);
+            let pk = k.public_key().clone();
+            let id = k.keyid();
+            let now = 1_800_000_000_000;
+            let h = sign(&k, "ws", "post", "/team/v1/log", b"{}", now);
+            let mut r = Replay::default();
+            let req = Req { method: "POST", path: "/team/v1/log", body: b"{}", key: Some(&h[0].1), time: Some(&h[1].1), sig: Some(&h[2].1) };
+            assert_eq!(r.check_with("ws", &req, now + 1000, |x| (x == id).then(|| pk.clone())).unwrap(), id);
+            assert!(r.check_with("ws", &req, now + 2000, |x| (x == id).then(|| pk.clone())).is_err(), "{alg}: replayed");
+        }
     }
 
     #[test]
     fn anything_changed_fails() {
         let k = Key::generate("owner");
+        let pk = k.public_key().clone();
+        let id = k.keyid();
         let now = 1_800_000_000_000;
         let h = sign(&k, "ws", "POST", "/team/v1/log", b"{}", now);
         let c = |ws: &str, method: &str, path: &str, body: &[u8], t: i64| {
-            Replay::default().check(ws, &Req { method, path, body, key: Some(&h[0].1), time: Some(&h[1].1), sig: Some(&h[2].1) }, t)
+            Replay::default().check_with(ws, &Req { method, path, body, key: Some(&h[0].1), time: Some(&h[1].1), sig: Some(&h[2].1) }, t, |x| (x == id).then(|| pk.clone()))
         };
         assert!(c("other", "POST", "/team/v1/log", b"{}", now).is_err(), "another workspace");
         assert!(c("ws", "GET", "/team/v1/log", b"{}", now).is_err(), "another method");
@@ -104,6 +114,6 @@ mod tests {
         assert!(c("ws", "POST", "/team/v1/log", b"{\"a\":1}", now).is_err(), "another body");
         assert!(c("ws", "POST", "/team/v1/log", b"{}", now + WINDOW_MS + 1).is_err(), "too late");
         let unsigned = Req { method: "POST", path: "/team/v1/log", body: b"{}", key: Some(&h[0].1), time: None, sig: Some(&h[2].1) };
-        assert!(Replay::default().check("ws", &unsigned, now).is_err(), "unsigned");
+        assert!(Replay::default().check_with("ws", &unsigned, now, |x| (x == id).then(|| pk.clone())).is_err(), "unsigned");
     }
 }

@@ -512,10 +512,28 @@ impl Worker {
     }
 
     /// The secret of a launch's run token, minted by this worker for its
-    /// binding and generation: made again whenever it's needed,
-    /// never stored, never read back from the agent's file.
+    /// binding and generation via HKDF/HMAC-SHA-256: made again whenever it's
+    /// needed, never stored, never read back from the agent's file.
     pub fn run_secret(&self, l: &super::journal::Launch) -> String {
         crate::control::agent_api::mint(&self.signer.key(), l.control, l.binding, l.generation)
+    }
+
+    /// Legacy Ed25519 run token secret for active in-flight runs launched before
+    /// the HKDF/HMAC-SHA-256 migration.
+    pub(crate) fn legacy_run_secret(&self, l: &super::journal::Launch) -> Option<String> {
+        crate::control::agent_api::mint_legacy_ed25519(&self.signer.key(), l.control, l.binding, l.generation)
+    }
+
+    /// Active token secret for `claim_token`: returns the legacy Ed25519 secret
+    /// only when an in-flight pre-upgrade run's on-disk token file already matches it.
+    fn claim_secret(&self, l: &super::journal::Launch) -> String {
+        if let Some(legacy) = self.legacy_run_secret(l)
+            && let Ok(dir) = self.run_dir(l.attempt)
+            && std::fs::read_to_string(dir.join("token")).is_ok_and(|s| ct_eq(s.trim().as_bytes(), legacy.as_bytes()))
+        {
+            return legacy;
+        }
+        self.run_secret(l)
     }
 
     /// Claim the launch's token (its hash only) and
@@ -560,7 +578,7 @@ impl Worker {
         let activation = l.activation.as_ref().map(|a| a.activation).ok_or_else(|| anyhow::anyhow!("{} isn't activated", l.attempt))?;
         let pin = self.pins()?.into_iter().find(|p| p.control == l.control).ok_or_else(|| anyhow::anyhow!("{}'s control plane isn't pinned here", l.attempt))?;
         let session = self.link(l.control).session.ok_or_else(|| anyhow::anyhow!("the link to {} isn't registered", pin.endpoint))?;
-        let req = crate::control::agent_api::ClaimReq { activation, generation: l.generation, hash: crate::control::agent_api::hash(&self.run_secret(l)) };
+        let req = crate::control::agent_api::ClaimReq { activation, generation: l.generation, hash: crate::control::agent_api::hash(&self.claim_secret(l)) };
         let (status, headers, bytes) = signed(self, &pin, "POST", "/worker/v1/tokens/claim", serde_json::to_vec(&req)?, None, std::time::Duration::from_secs(30)).await?;
         match status {
             200 => {}
@@ -735,7 +753,7 @@ pub(crate) async fn signed(
 ) -> anyhow::Result<(u16, axum::http::HeaderMap, axum::body::Bytes)> {
     let now = crate::time::unix_ms();
     let heads = crate::control::worker_api::sign_request(&w.signer.key(), pin.control, pin.worker, pin.enrollment, method, path, &body, now);
-    let client = reqwest::Client::builder().timeout(timeout).connect_timeout(std::time::Duration::from_secs(10)).build()?;
+    let client = crate::crypto::http_client_builder().timeout(timeout).connect_timeout(std::time::Duration::from_secs(10)).build()?;
     let method = reqwest::Method::from_bytes(method.as_bytes())?;
     let mut rb = client.request(method, format!("{}{path}", pin.endpoint)).header("content-type", "application/json").body(body);
     for (k, v) in heads {
@@ -1059,17 +1077,9 @@ pub(crate) fn forward_agent_target(method: &str, segs: &[&str], query: Option<&s
     }
 }
 
-/// Constant-time equality over two byte slices: compares every byte
-/// when lengths match to avoid timing leaks on the local bearer token.
+/// Constant-time equality over two byte slices, backed by `aws-lc-rs`.
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= std::hint::black_box(x ^ y);
-    }
-    std::hint::black_box(diff) == 0
+    crate::crypto::ct_eq(a, b)
 }
 
 impl Agents {
@@ -1106,9 +1116,10 @@ impl Agents {
             .map(str::trim)
             .unwrap_or_default()
             .to_string();
-        if !ct_eq(bearer.as_bytes(), own.as_bytes()) {
+        let matched = if ct_eq(bearer.as_bytes(), own.as_bytes()) { Some(own) } else { self.w.legacy_run_secret(&l).filter(|leg| ct_eq(bearer.as_bytes(), leg.as_bytes())) };
+        let Some(own) = matched else {
             return agent_error(ErrorCode::Unauthenticated, "That run token isn't this pane's run's.");
-        }
+        };
         // Validate the path and rebuild known routes from parsed segments
         // before reading or forwarding anything.
         let Some(segs) = parse_agent_segments(&path) else {
@@ -1281,9 +1292,22 @@ impl Agents {
             "memory": v["memory"],
             "memory_auto": v["memory_auto"],
         });
+        let session = self.w.link(pin.control).session;
         let timeout = std::time::Duration::from_millis(if crate::memory::is_prompt_event(event) { 3_500 } else { 1_500 });
         match signed(&self.w, &pin, "POST", "/agent/v1/memory/context", serde_json::to_vec(&req).unwrap_or_default(), Some(token), timeout).await {
-            Ok((200, _, bytes)) => {
+            Ok((200, headers, bytes)) => {
+                let Some(session) = session else {
+                    say!("worker: memory context for {} refused: link to {} has no registered session", l.attempt, pin.endpoint);
+                    return (StatusCode::OK, Json(json!({}))).into_response();
+                };
+                let sig_ok = headers
+                    .get("x-wh-control-sig")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|sig| crate::control::enroll::verify_lines(&pin.key, &crate::execution::wire::exchange_reply_lines(pin.control, session, &bytes), sig));
+                if !sig_ok {
+                    say!("worker: memory context for {} had missing or invalid x-wh-control-sig; refusing untrusted context", l.attempt);
+                    return (StatusCode::OK, Json(json!({}))).into_response();
+                }
                 let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
                 (StatusCode::OK, Json(val)).into_response()
             }

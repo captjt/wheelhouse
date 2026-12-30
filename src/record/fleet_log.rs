@@ -13,7 +13,20 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::record::{Entry, Stored, chain, hex, keys};
-use crate::team::roster::{keyid_ok, open_envelope, short};
+use crate::team::roster::short;
+
+fn fleet_keyid_ok(k: &str) -> bool {
+    keys::public_from_keyid(k).is_some()
+}
+
+fn open_fleet_envelope(envelope: &str) -> Result<(Entry, String)> {
+    ensure!(envelope.len() <= crate::team::roster::MAX_ENVELOPE, "an entry of {} bytes; at most {}", envelope.len(), crate::team::roster::MAX_ENVELOPE);
+    let env: crate::record::Envelope = serde_json::from_str(envelope).map_err(|e| anyhow!("not an envelope: {e}"))?;
+    let keyid = env.verify(fleet_keyid_ok)?;
+    let e: Entry = serde_json::from_slice(&env.payload_bytes()?).map_err(|e| anyhow!("the payload isn't an entry: {e}"))?;
+    ensure!(e.v == 1, "entry version {}", e.v);
+    Ok((e, keyid))
+}
 
 /// The fleet log's docket id.
 pub const LOG: &str = "F-0";
@@ -132,7 +145,7 @@ impl Roster {
     }
 
     fn key_is_new(&self, keyid: &str) -> Result<()> {
-        ensure!(keyid_ok(keyid), "{keyid} isn't an Ed25519 key id");
+        ensure!(fleet_keyid_ok(keyid), "{keyid} isn't an Ed25519 key id");
         ensure!(keyid != self.root, "the root key signs the fleet log only: it's never a node's");
         ensure!(!self.keys.contains_key(keyid), "the key {} is on the fleet log already", short(keyid));
         Ok(())
@@ -159,7 +172,7 @@ impl Roster {
                 ensure!(fid.len() == 32 && hex::decode(fid).is_some() && fid.bytes().all(|b| !b.is_ascii_uppercase()), "a fleet id is 16 bytes of hex");
                 let name = s(d, "name")?;
                 ensure!(!name.trim().is_empty() && plain(name, 64), "a fleet needs a name of at most 64 characters");
-                ensure!(s(d, "root")? == keyid && keyid_ok(keyid), "entry 1 is signed by the root key it names");
+                ensure!(s(d, "root")? == keyid && fleet_keyid_ok(keyid), "entry 1 is signed by the root key it names");
                 ensure!(crate::identity::node_ok(s(d, "local_is")?), "local_is names a node id");
             }
             "node" => {
@@ -278,7 +291,7 @@ impl Roster {
         ensure!(chain::id_string(&id) == s.id, "#{}: its bytes don't match its id", s.seq);
         let prev = if self.seq == 0 { chain::GENESIS } else { chain::parse_chain(&self.head).ok_or_else(|| anyhow!("the head isn't hex"))? };
         ensure!(hex::encode(&chain::next(&prev, &id)) == s.chain, "#{}: the chain breaks here", s.seq);
-        let (e, keyid) = open_envelope(&s.envelope)?;
+        let (e, keyid) = open_fleet_envelope(&s.envelope)?;
         ensure!(e.docket == LOG, "#{}: an entry for {}, not {LOG}", s.seq, e.docket);
         self.check(&e, &keyid, &s.id).map_err(|err| anyhow!("#{}: {err}", s.seq))?;
         self.apply(s.seq, &s.chain, &s.id, &e, &keyid);
@@ -362,10 +375,10 @@ pub mod tests {
 
     #[test]
     fn a_fleet_log_folds_and_checks_from_entry_one() {
-        let (owner, hub, agent) = (Key::generate("owner"), Key::generate("hub"), Key::generate("agent-codex@local"));
+        let (owner, hub, agent) = (Key::generate_ed25519("owner"), Key::generate_ed25519("hub"), Key::generate_ed25519("agent-codex@local"));
         let (mut log, root) = Log::fleet(&[("mbp", "owner", &owner), ("mbp", "hub", &hub), ("mbp", "agent", &agent)]);
         assert_eq!((log.roster.orderer.as_str(), log.roster.local_is.as_str(), log.roster.root.clone()), ("mbp", "mbp", root.keyid()));
-        let s_hub = Key::generate("hub");
+        let s_hub = Key::generate_ed25519("hub");
         log.push_as("node", json!({ "node": "studio", "prefix": "S", "login": "you@example.com", "added_by": "you" }), &root).unwrap();
         log.push_as("key", key_data(&log.roster.id, "studio", "hub", &s_hub), &root).unwrap();
         let again = Roster::fold(&log.entries).unwrap();
@@ -379,10 +392,10 @@ pub mod tests {
 
     #[test]
     fn only_the_root_writes_the_log_and_only_what_its_rules_allow() {
-        let owner = Key::generate("owner");
+        let owner = Key::generate_ed25519("owner");
         let (mut log, root) = Log::fleet(&[("mbp", "owner", &owner)]);
         let fid = log.roster.id.clone();
-        let k = Key::generate("hub");
+        let k = Key::generate_ed25519("hub");
         // Another key, even a node's own: refused.
         let e = log.push_as("key", key_data(&fid, "mbp", "hub", &k), &owner).unwrap_err().to_string();
         assert!(e.contains("not the fleet's root key"), "{e}");
@@ -431,7 +444,7 @@ pub mod tests {
 
     #[test]
     fn a_log_that_was_changed_doesnt_fold() {
-        let owner = Key::generate("owner");
+        let owner = Key::generate_ed25519("owner");
         let (log, _) = Log::fleet(&[("mbp", "owner", &owner)]);
         let mut gone = log.entries.clone();
         gone.remove(1);

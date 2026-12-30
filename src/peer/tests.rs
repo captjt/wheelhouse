@@ -1084,6 +1084,7 @@ async fn m4_q_admin_routes_refuse_agents_and_keep_workflow_routes_open() {
 
     let admin_routes = [
         "/api/hub/stop",
+        "/api/keys/rotate",
         "/api/setup/secret",
         "/api/setup/hooks",
         "/api/setup/skill",

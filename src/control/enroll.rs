@@ -152,10 +152,10 @@ pub fn verify_lines(keyid: &str, lines: &str, sig: &str) -> bool {
 }
 
 /// A key's fingerprint as an invite code carries it: the first 16 bytes
-/// (128 bits) of the SHA-256 of its 32 public bytes, as 32 hex digits.
+/// (128 bits) of the SHA-256 of its raw public key bytes, as 32 hex digits.
 pub fn fingerprint(keyid: &str) -> Option<String> {
     let pk = keys::public_from_keyid(keyid)?;
-    Some(crate::record::hex::encode(&sha2::Sha256::digest(pk.as_ref())[..16]))
+    Some(pk.fingerprint())
 }
 
 /// A new code for a key with `fingerprint`: the code to show once, and the

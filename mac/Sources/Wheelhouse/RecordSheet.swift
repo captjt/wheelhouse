@@ -15,6 +15,20 @@ struct RecordSheet: View {
     @State private var entries: [Entry] = []
     @State private var haystack: [Int: String] = [:]
 
+    static func shortKeyId(_ keyid: String) -> String {
+        let stripped = keyid.hasPrefix("mldsa65:") ? String(keyid.dropFirst(8))
+            : keyid.hasPrefix("ed25519:") ? String(keyid.dropFirst(8))
+            : keyid
+        return String(stripped.prefix(8))
+    }
+
+    static func keyAlgorithmLabel(_ keyid: String?) -> String {
+        guard let keyid else { return "unknown" }
+        if keyid.hasPrefix("mldsa65:") { return "ML-DSA-65" }
+        if keyid.hasPrefix("ed25519:") { return "Ed25519 (legacy)" }
+        return "unknown"
+    }
+
     private func keyName(_ k: String?) -> String {
         switch k {
         case "owner": "your key"
@@ -74,11 +88,12 @@ struct RecordSheet: View {
                         HStack(spacing: 8) {
                             Text("Signed by").font(.system(size: 12)).foregroundStyle(K.muted)
                             ForEach(rec?["keys"].array ?? [], id: \.self) { k in
-                                (Text(keyName(k["name"].str)) + Text(" · \(k["entries"].int ?? 0)").foregroundColor(K.muted) + Text(" \((k["keyid"].str ?? "").replacingOccurrences(of: "ed25519:", with: "").prefix(8))").font(.system(size: 11, design: .monospaced)).foregroundColor(K.faint))
+                                let kid = k["keyid"].str ?? ""
+                                (Text(keyName(k["name"].str)) + Text(" · \(k["entries"].int ?? 0)").foregroundColor(K.muted) + Text(" \(Self.shortKeyId(kid))").font(.system(size: 11, design: .monospaced)).foregroundColor(K.faint) + Text(" · \(Self.keyAlgorithmLabel(kid))").font(.system(size: 11)).foregroundColor(K.muted))
                                     .font(.system(size: 12))
                                     .padding(.horizontal, 8).padding(.vertical, 3)
                                     .background(K.recessed, in: Capsule())
-                                    .help(k["keyid"].str ?? "")
+                                    .help("\(kid) (\(Self.keyAlgorithmLabel(kid)))")
                             }
                         }
                         HStack {
@@ -183,7 +198,7 @@ private struct RecordRow: View {
                     if let b = e.body, !b.isEmpty { MarkdownView(text: b, size: 12.5, images: e.kind != "proposal").padding(10).background(K.recessed, in: RoundedRectangle(cornerRadius: 8)) }
                     if e.data.object?.isEmpty == false { code(e.data.pretty) }
                     if let env = envelope {
-                        Text("The envelope, exactly as stored and signed (DSSE, Ed25519):").font(.system(size: 11.5)).foregroundStyle(K.muted)
+                        Text("The envelope, exactly as stored and signed (DSSE, \(RecordSheet.keyAlgorithmLabel(e.keyid))):").font(.system(size: 11.5)).foregroundStyle(K.muted)
                         code(((try? JSON.parse(Data((env["envelope"].str ?? "").utf8)))?.pretty) ?? env["envelope"].str ?? "")
                         Text("Its payload, the bytes the signature covers:").font(.system(size: 11.5)).foregroundStyle(K.muted)
                         code(env["payload"].str ?? "")

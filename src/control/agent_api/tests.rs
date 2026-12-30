@@ -476,3 +476,36 @@ async fn t10_only_the_runs_own_pane_and_token_reach_the_studio() {
     let revoked = sweep(c().store.conn()).unwrap();
     assert_eq!(revoked, 1);
 }
+
+#[test]
+fn whrun1_hkdf_prf_is_deterministic_across_restarts_with_hedged_mldsa65_keys() {
+    use crate::crypto::Algorithm;
+    use crate::record::Key;
+
+    let seed = [0x9cu8; 32];
+    let control = ControlId(cs::new_id());
+    let binding = BindingId(cs::new_id());
+
+    // Simulate two worker boots loading the same ML-DSA-65 seed.
+    let boot1 = Key::from_seed_with_alg("worker", Algorithm::MlDsa65, &seed).unwrap();
+    let boot2 = Key::from_seed_with_alg("worker", Algorithm::MlDsa65, &seed).unwrap();
+
+    let t1 = mint(&boot1, control, binding, 1);
+    let t2 = mint(&boot1, control, binding, 1);
+    let t3 = mint(&boot2, control, binding, 1);
+    let t_gen2 = mint(&boot1, control, binding, 2);
+
+    assert!(is_secret(&t1), "v2 token must keep exact 50-char whrun1_ wire format: {t1}");
+    assert_eq!(t1, t2, "repeated mint on same ML-DSA-65 key must be identical");
+    assert_eq!(t1, t3, "mint after worker restart from same seed must be identical");
+    assert_ne!(t1, t_gen2, "different generation must derive a distinct token");
+    assert!(mint_legacy_ed25519(&boot1, control, binding, 1).is_none(), "legacy fallback applies only to Ed25519 keys");
+
+    // Ed25519 worker key also derives deterministic v2 tokens AND offers legacy v1 fallback.
+    let ed = Key::from_seed("worker", &seed).unwrap();
+    let ed_v2 = mint(&ed, control, binding, 1);
+    let ed_legacy = mint_legacy_ed25519(&ed, control, binding, 1).unwrap();
+    assert_eq!(ed_v2, t1, "HKDF PRF depends only on 32-byte seed, not signature algorithm");
+    assert!(is_secret(&ed_legacy));
+    assert_ne!(ed_v2, ed_legacy, "v2 HKDF PRF is domain-separated from legacy v1 signature hash");
+}

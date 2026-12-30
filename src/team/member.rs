@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::roster::{self, Roster, open_envelope};
+use super::roster::{self, Roster, open_envelope_for_roster, open_envelope_with};
 use super::shared::{self, People};
 use crate::hub::{Core, Shared, Who};
 use crate::record::entry::Actor;
@@ -148,12 +148,12 @@ fn key_use(name: &str) -> &'static str {
 
 fn sign(core: &mut Core, key_name: &str, e: &Entry) -> Result<(String, String, bool)> {
     let at = e.at.clone();
-    let (envelope, keyid, new) = {
+    let (envelope, keyid, pubkey, new) = {
         let (k, new) = core.keys.get_or_create(key_name)?;
-        (Envelope::sign(&e.to_bytes(), k).to_string_compact(), k.keyid(), new)
+        (Envelope::sign(&e.to_bytes(), k).to_string_compact(), k.keyid(), k.pubkey_base64(), new)
     };
     if new {
-        core.store.put_key(&keyid, key_name, &at)?;
+        core.store.put_key_with_pub(&keyid, key_name, pubkey.as_deref(), &at)?;
     }
     Ok((envelope, keyid, new))
 }
@@ -177,7 +177,12 @@ fn register_key(core: &mut Core, key_name: &str, keyid: &str) -> Result<()> {
         return Ok(());
     }
     let log = t.log_id();
-    let queued = core.store.outbox()?.iter().any(|o| o.docket == log && open_envelope(&o.envelope).is_ok_and(|(e, _)| e.kind == "key" && e.data["keyid"] == keyid));
+    let roster_snapshot = t.roster.clone();
+    let queued = core
+        .store
+        .outbox()?
+        .iter()
+        .any(|o| o.docket == log && open_envelope_for_roster(&o.envelope, Some(&roster_snapshot)).is_ok_and(|(e, _)| e.kind == "key" && e.data["keyid"] == keyid));
     if queued {
         return Ok(());
     }
@@ -191,12 +196,16 @@ fn register_key(core: &mut Core, key_name: &str, keyid: &str) -> Result<()> {
 /// A `key` entry naming this hub's key `key_name`, with the key's own
 /// signature to show this member holds it.
 fn key_entry(core: &mut Core, log: &str, workspace: &str, handle: &str, key_name: &str) -> Result<Entry> {
-    let (keyid, proof) = {
+    let (keyid, pubkey, proof) = {
         let k = core.keys.get_or_create(key_name)?.0;
-        (k.keyid(), B64.encode(k.sign(&roster::key_message(workspace, handle, &k.keyid()))))
+        (k.keyid(), k.pubkey_base64(), B64.encode(k.sign(&roster::key_message(workspace, handle, &k.keyid()))))
     };
     let mut e = Entry::new(log, "key", &crate::time::now_ms(), Actor::new("person", handle));
-    e.data = json!({ "keyid": keyid, "use": key_use(key_name), "name": key_name, "proof": proof });
+    let mut data = json!({ "keyid": keyid, "use": key_use(key_name), "name": key_name, "proof": proof });
+    if let Some(p) = pubkey {
+        data["pub"] = json!(p);
+    }
+    e.data = data;
     Ok(e)
 }
 
@@ -227,7 +236,10 @@ pub fn append(core: &mut Core, docket: &str, kind: &str, who: &Who, body: Option
     e.data = data;
     e.blobs = blobs;
     // The key it's signed with, made now if it's new.
-    let keyid = core.keys.get_or_create(&key_name)?.0.keyid();
+    let (keyid, key_pub) = {
+        let k = core.keys.get_or_create(&key_name)?.0;
+        (k.keyid(), k.pubkey_base64())
+    };
     // The rules, as this hub knows them, before anything is signed: a
     // refusal here is the caller's to see, not an outbox entry to fail later.
     {
@@ -237,7 +249,7 @@ pub fn append(core: &mut Core, docket: &str, kind: &str, who: &Who, body: Option
             // Its `key` entry goes first; check as if it were in.
             roster.keys.insert(
                 keyid.clone(),
-                roster::KeyInfo { handle: handle.clone(), use_: key_use(&key_name).into(), name: key_name.clone(), since: roster.seq + 1, revoked_at: None },
+                roster::KeyInfo { handle: handle.clone(), use_: key_use(&key_name).into(), name: key_name.clone(), since: roster.seq + 1, revoked_at: None, pubkey: key_pub },
             );
         }
         let next = core.store.entries_len(docket)? + core.store.outbox()?.iter().filter(|o| o.docket == docket).count() as i64 + 1;
@@ -271,7 +283,7 @@ pub fn may(core: &Core, docket: &str, kind: &str) -> bool {
 // ---- talking to the workspace hub ----
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder().timeout(Duration::from_secs(45)).connect_timeout(Duration::from_secs(10)).build().expect("an HTTP client")
+    crate::crypto::http_client_builder().timeout(Duration::from_secs(45)).connect_timeout(Duration::from_secs(10)).build().expect("an HTTP client")
 }
 
 /// A signed request to this hub's workspace.
@@ -448,13 +460,17 @@ pub async fn send(shared: &Shared) -> Result<()> {
     let Some(busy) = busy else { return Ok(()) };
     let _one = busy.lock().await;
     loop {
-        let (next, log) = {
+        let (next, log, pks) = {
             let core = shared.lock();
             let Some(t) = &core.team else { return Ok(()) };
-            (core.store.outbox()?.into_iter().find(|o| o.status == "queued"), t.log_id())
+            let mut pks = t.roster.pubkeys();
+            if let Ok(local) = core.store.pubkey_map() {
+                pks.extend(local);
+            }
+            (core.store.outbox()?.into_iter().find(|o| o.status == "queued"), t.log_id(), pks)
         };
         let Some(o) = next else { return Ok(()) };
-        let (e, _) = open_envelope(&o.envelope)?;
+        let (e, _) = open_envelope_with(&o.envelope, |k| pks.get(k).cloned())?;
         let mut missing = None;
         for b in &e.blobs {
             let h = b.strip_prefix("sha256:").unwrap_or(b);
@@ -578,9 +594,11 @@ async fn follow_one(shared: &Shared, docket: &str, remote: i64) -> Result<()> {
             }
         }
         // Each opened (its signature checked) off the lock: it needs nothing
-        // of the hub's. Then a batch at a time, each in one hold of the lock.
+        // of the hub's beyond a snapshot of known roster public keys. Then a
+        // batch at a time, each in one hold of the lock.
+        let pks = shared.lock().team.as_ref().map(|t| t.roster.pubkeys()).unwrap_or_default();
         let page = entries[..ready].to_vec();
-        let mut opened = tokio::task::spawn_blocking(move || open_all(&page)).await.map_err(|e| anyhow!("opening the page stopped: {e}"))?.into_iter();
+        let mut opened = tokio::task::spawn_blocking(move || open_all(&page, &pks)).await.map_err(|e| anyhow!("opening the page stopped: {e}"))?.into_iter();
         for chunk in entries[..ready].chunks(crate::store::BATCH_MAX) {
             take_in(&mut shared.lock(), docket, chunk, opened.by_ref().take(chunk.len()).collect())?;
         }
@@ -626,7 +644,7 @@ pub fn admit(core: &mut Core, s: &Stored) -> Result<()> {
     let t = core.team.as_mut().ok_or_else(|| anyhow!("not in a workspace"))?;
     let log = t.log_id();
     ensure!(id_of(&s.envelope) == s.id, "#{}: its bytes don't match its id: it was changed after it was ordered", s.seq);
-    let (e, keyid) = open_envelope(&s.envelope).map_err(|e| anyhow!("#{}: {e:#}", s.seq))?;
+    let (e, keyid) = open_envelope_for_roster(&s.envelope, Some(&t.roster)).map_err(|e| anyhow!("#{}: {e:#}", s.seq))?;
     if s.docket == log {
         let mut r = t.roster.clone();
         r.admit(s)?;
@@ -671,7 +689,8 @@ pub fn admit(core: &mut Core, s: &Stored) -> Result<()> {
 /// before it taken in.
 #[cfg(test)]
 pub fn admit_all(core: &mut Core, page: &[Stored]) -> Result<()> {
-    let mut opened = open_all(page).into_iter();
+    let pks = core.team.as_ref().map(|t| t.roster.pubkeys()).unwrap_or_default();
+    let mut opened = open_all(page, &pks).into_iter();
     for chunk in page.chunks(crate::store::BATCH_MAX) {
         admit_batch(core, chunk, opened.by_ref().take(chunk.len()).collect())?;
     }
@@ -680,12 +699,26 @@ pub fn admit_all(core: &mut Core, page: &[Stored]) -> Result<()> {
 
 /// `admit`'s first checks of each entry: its bytes are what its id says,
 /// and it opens (a signature that verifies, an entry inside). They need
-/// nothing of the hub's, so they're made off its lock.
-fn open_all(page: &[Stored]) -> Vec<Result<(Entry, String)>> {
+/// nothing of the hub's beyond a snapshot of known public keys, so they're
+/// made off its lock. Keys introduced earlier in the same page (on `ACME-0`)
+/// are tracked in `pks` so subsequent entries in that page verify too.
+fn open_all(page: &[Stored], initial_pks: &BTreeMap<String, crate::crypto::PublicKey>) -> Vec<Result<(Entry, String)>> {
+    let mut pks = initial_pks.clone();
     page.iter()
         .map(|s| {
             ensure!(id_of(&s.envelope) == s.id, "#{}: its bytes don't match its id: it was changed after it was ordered", s.seq);
-            open_envelope(&s.envelope).map_err(|e| anyhow!("#{}: {e:#}", s.seq))
+            let (e, keyid) = open_envelope_with(&s.envelope, |k| pks.get(k).cloned()).map_err(|e| anyhow!("#{}: {e:#}", s.seq))?;
+            if s.docket.ends_with("-0") {
+                let added = match e.kind.as_str() {
+                    "workspace" | "join" => e.data["key"].as_str().and_then(|k| crate::crypto::PublicKey::from_wire(k, e.data["pub"].as_str()).ok().map(|pk| (k.to_string(), pk))),
+                    "key" => e.data["keyid"].as_str().and_then(|k| crate::crypto::PublicKey::from_wire(k, e.data["pub"].as_str()).ok().map(|pk| (k.to_string(), pk))),
+                    _ => None,
+                };
+                if let Some((k, pk)) = added {
+                    pks.insert(k, pk);
+                }
+            }
+            Ok((e, keyid))
         })
         .collect()
 }
@@ -782,9 +815,16 @@ pub async fn create(shared: &Shared, url: &str, setup: &str, name: &str, prefix:
     let entries = {
         let mut core = shared.lock();
         let login = login.or_else(|| core.tailnet_owner.clone());
-        let owner = core.keys.get_or_create("owner")?.0.keyid();
+        let (owner, owner_pub) = {
+            let k = core.keys.get_or_create("owner")?.0;
+            (k.keyid(), k.pubkey_base64())
+        };
         let mut e = Entry::new(&log, "workspace", &crate::time::now_ms(), Actor::new("person", handle));
-        e.data = json!({ "id": wid, "name": name, "prefix": prefix, "handle": handle, "key": owner, "login": login });
+        let mut data = json!({ "id": wid, "name": name, "prefix": prefix, "handle": handle, "key": owner, "login": login });
+        if let Some(p) = owner_pub {
+            data["pub"] = json!(p);
+        }
+        e.data = data;
         let mut out = vec![sign(&mut core, "owner", &e)?.0];
         out.extend(key_entries(&mut core, &log, &wid, handle)?);
         out
@@ -896,10 +936,17 @@ pub async fn join(shared: &Shared, code: &str, login: Option<String>, name: Opti
     let entries = {
         let mut core = shared.lock();
         let login = login.or_else(|| core.tailnet_owner.clone());
-        let me = core.keys.get_or_create("owner")?.0.keyid();
+        let (me, me_pub) = {
+            let k = core.keys.get_or_create("owner")?.0;
+            (k.keyid(), k.pubkey_base64())
+        };
         let proof = B64.encode(ik.sign(&roster::join_message(&c.w, &c.i, &me)));
         let mut e = Entry::new(&log, "join", &crate::time::now_ms(), Actor::new("person", &c.h));
-        e.data = json!({ "invite": c.i, "handle": c.h, "key": me, "login": login, "name": name.unwrap_or_else(|| c.h.clone()), "proof": proof });
+        let mut data = json!({ "invite": c.i, "handle": c.h, "key": me, "login": login, "name": name.unwrap_or_else(|| c.h.clone()), "proof": proof });
+        if let Some(p) = me_pub {
+            data["pub"] = json!(p);
+        }
+        e.data = data;
         let mut out = vec![sign(&mut core, "owner", &e)?.0];
         out.extend(key_entries(&mut core, &log, &c.w, &c.h)?);
         out
@@ -1114,7 +1161,7 @@ pub fn release_held(core: &mut Core, n: i64, send: bool) -> Result<()> {
 /// order, chain and signatures with the roster's keys, and the rules for
 /// every entry, from the start.
 pub fn verify(t: &Team, docket: &str, entries: &[Stored]) -> crate::record::verify::Report {
-    let mut r = crate::record::verify::verify(docket, entries, |k| t.roster.any_key(k).is_some());
+    let mut r = crate::record::verify::verify_with(docket, entries, |k| t.roster.pubkey_of(k));
     if docket == t.log_id() {
         if let Err(e) = Roster::fold(entries) {
             r.problems.push(format!("{e:#}"));
@@ -1123,7 +1170,7 @@ pub fn verify(t: &Team, docket: &str, entries: &[Stored]) -> crate::record::veri
         let mut people = People::default();
         let mut seen = std::collections::BTreeSet::new();
         for s in entries {
-            let Ok((e, keyid)) = open_envelope(&s.envelope) else { continue };
+            let Ok((e, keyid)) = open_envelope_for_roster(&s.envelope, Some(&t.roster)) else { continue };
             if !seen.insert(s.id.clone()) {
                 r.problems.push(format!("#{}: the same entry as an earlier one: it was sent again", s.seq));
             }
@@ -1562,7 +1609,8 @@ mod tests {
         let mut repeats: Vec<Stored> = page[5..14].to_vec();
         repeats.push(page[13].clone());
         repeats.extend_from_slice(&page[14..]);
-        take_in(&mut core, "ACME-1", &repeats, open_all(&repeats)).unwrap();
+        let pks = core.team.as_ref().unwrap().roster.pubkeys();
+        take_in(&mut core, "ACME-1", &repeats, open_all(&repeats, &pks)).unwrap();
         assert_eq!(summary(&holds(&core)), summary(&holds(&whole)));
 
         // Another entry where this hub has #8, after #6-#7 (which it has)
@@ -1572,7 +1620,8 @@ mod tests {
         admit_all(&mut core, &page[..10]).unwrap();
         let mut forked = page[5..].to_vec();
         forked[2] = Stored { id: page[20].id.clone(), ..forked[2].clone() };
-        let err = format!("{:#}", take_in(&mut core, "ACME-1", &forked, open_all(&forked)).unwrap_err());
+        let pks = core.team.as_ref().unwrap().roster.pubkeys();
+        let err = format!("{:#}", take_in(&mut core, "ACME-1", &forked, open_all(&forked, &pks)).unwrap_err());
         assert!(err.contains("#8") && err.contains("forked"), "{err}");
         assert_eq!(core.store.entries_len("ACME-1").unwrap(), 10);
         // In the page itself: #12 twice, the second another entry.
@@ -1581,7 +1630,8 @@ mod tests {
         let mut forked = page[..12].to_vec();
         forked.push(Stored { id: page[20].id.clone(), ..page[11].clone() });
         forked.extend_from_slice(&page[12..]);
-        let err = format!("{:#}", take_in(&mut core, "ACME-1", &forked, open_all(&forked)).unwrap_err());
+        let pks = core.team.as_ref().unwrap().roster.pubkeys();
+        let err = format!("{:#}", take_in(&mut core, "ACME-1", &forked, open_all(&forked, &pks)).unwrap_err());
         assert!(err.contains("#12") && err.contains("forked"), "{err}");
         assert_eq!(core.store.entries_len("ACME-1").unwrap(), 12, "the ones before it are in");
     }

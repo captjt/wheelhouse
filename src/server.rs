@@ -131,6 +131,8 @@ fn router_inner(shared: Shared, compress: bool) -> Router {
         .route("/api/images", post(image_stage).layer(axum::extract::DefaultBodyLimit::max(crate::images::MAX + (64 << 10))))
         .route("/api/dockets/{id}/images", get(images_list))
         .route("/api/verify", get(verify_all))
+        .route("/api/keys", get(keys_status))
+        .route("/api/keys/rotate", post(keys_rotate))
         .route("/api/dockets/{id}/intent", post(set_intent))
         .route("/api/dockets/{id}/linear", post(link_linear))
         .route("/api/dockets/{id}/brief", get(brief_of))
@@ -746,6 +748,7 @@ async fn status(State(shared): State<Shared>) -> ApiResult {
     let power = crate::power::report();
     let core = shared.lock();
     let dockets = core.store.states().map_err(internal)?;
+    let crypto = keys_summary(&core).map_err(internal)?;
     Ok(Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "commit": env!("WH_COMMIT"),
@@ -761,6 +764,69 @@ async fn status(State(shared): State<Shared>) -> ApiResult {
         "tailnet": { "owner": core.tailnet_owner, "url": core.tailnet_host.as_ref().map(|h| format!("https://{h}:{}", crate::tailnet::TAILNET_PORT)) },
         "state_dir": crate::paths::tilde(&crate::paths::state_dir().to_string_lossy()),
         "power": power,
+        "crypto": crypto,
+    })))
+}
+
+fn keys_summary(core: &crate::hub::Core) -> Result<Value> {
+    let rows = core.store.key_rows()?;
+    let added: std::collections::BTreeMap<String, String> = rows.iter().map(|r| (r.keyid.clone(), r.added_at.clone())).collect();
+    let mut active_ids = std::collections::BTreeSet::new();
+    let mut active: Vec<Value> = Vec::new();
+    for k in core.keys.iter() {
+        let keyid = k.keyid();
+        active_ids.insert(keyid.clone());
+        let alg = k.algorithm();
+        active.push(json!({
+            "name": k.name,
+            "keyid": keyid,
+            "algorithm": alg.as_str(),
+            "algorithm_label": alg.display_name(),
+            "legacy": alg.is_legacy(),
+            "created_at": added.get(&keyid),
+            "rotatable": k.name != crate::hub::CONTROL_KEY,
+        }));
+    }
+    let historical_count = rows.iter().filter(|r| !active_ids.contains(&r.keyid)).count();
+    Ok(json!({
+        "keys": active,
+        "historical_count": historical_count,
+        "tls": {
+            "provider": "aws-lc-rs",
+            "pq_active": crate::crypto::pq_tls_active(),
+            "kx_groups": crate::crypto::tls_kx_names(),
+        },
+    }))
+}
+
+async fn keys_status(State(shared): State<Shared>) -> ApiResult {
+    let core = shared.lock();
+    Ok(Json(keys_summary(&core).map_err(internal)?))
+}
+
+#[derive(Deserialize)]
+struct KeysRotateReq {
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    targets: Vec<String>,
+}
+
+async fn keys_rotate(State(shared): State<Shared>, Json(req): Json<KeysRotateReq>) -> ApiResult {
+    let mut targets = req.targets;
+    if req.all {
+        targets.push("all".into());
+    }
+    if targets.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "Specify --all, owner, hub, or agents to rotate."));
+    }
+    let mut core = shared.lock();
+    let rotated = core.rotate_local_keys(&targets).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let summary = keys_summary(&core).map_err(internal)?;
+    Ok(Json(json!({
+        "rotated": rotated,
+        "keys": summary["keys"],
+        "historical_count": summary["historical_count"],
     })))
 }
 
@@ -2462,13 +2528,33 @@ async fn export(State(shared): State<Shared>, Path(id): Path<String>) -> Respons
 }
 
 /// A docket as JSON lines: a header with the keys it uses, then each entry.
+/// Emits `"record/v1"` when all exported keys are legacy Ed25519 and `"record/v2"`
+/// (with `"alg"` and base64 `"pub"` on PQ keys) when any exported key is ML-DSA-65.
 pub fn export_lines(core: &crate::hub::Core, id: &str) -> Result<String> {
     let entries = core.store.entries(id)?;
     anyhow::ensure!(!entries.is_empty(), "no docket {id}");
-    let names: std::collections::BTreeMap<String, String> = core.store.keys()?.into_iter().collect();
+    let rows: std::collections::BTreeMap<String, crate::store::KeyRow> = core.store.key_rows()?.into_iter().map(|r| (r.keyid.clone(), r)).collect();
     let used: std::collections::BTreeSet<String> = entries.iter().filter_map(record::Stored::keyid).collect();
-    let keys: Vec<Value> = used.iter().map(|k| json!({ "keyid": k, "name": names.get(k) })).collect();
-    let mut out = json!({ "wheelhouse": "record/v1", "docket": id, "keys": keys }).to_string();
+    let mut has_pq = false;
+    let mut keys: Vec<Value> = Vec::new();
+    for k in &used {
+        let alg = crate::crypto::Algorithm::from_keyid(k);
+        let row = rows.get(k);
+        let team_info = core.team.as_ref().and_then(|t| t.roster.keys.get(k));
+        let name = row.map(|r| r.name.clone()).or_else(|| team_info.map(|i| i.name.clone()));
+        if alg == Some(crate::crypto::Algorithm::MlDsa65) {
+            has_pq = true;
+            let pubkey = row
+                .and_then(|r| r.pubkey.clone())
+                .or_else(|| team_info.and_then(|i| i.pubkey.clone()))
+                .or_else(|| core.keys.iter().find(|key| key.keyid() == *k).and_then(crate::record::Key::pubkey_base64));
+            keys.push(json!({ "keyid": k, "name": name, "alg": "mldsa65", "pub": pubkey }));
+        } else {
+            keys.push(json!({ "keyid": k, "name": name }));
+        }
+    }
+    let version = if has_pq { "record/v2" } else { "record/v1" };
+    let mut out = json!({ "wheelhouse": version, "docket": id, "keys": keys }).to_string();
     out.push('\n');
     for s in entries {
         out.push_str(&json!({ "seq": s.seq, "id": s.id, "chain": s.chain, "envelope": s.envelope }).to_string());

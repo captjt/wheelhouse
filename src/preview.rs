@@ -246,7 +246,7 @@ async fn proxy(State((shared, app_port)): State<(Shared, u16)>, req: Request) ->
     let (parts, body) = req.into_parts();
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let Ok(bytes) = axum::body::to_bytes(body, 64 << 20).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "too large").into_response() };
-    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(60)).build();
+    let client = crate::crypto::http_client_builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(60)).build();
     let Ok(client) = client else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
     let mut out = client.request(parts.method.clone(), format!("http://127.0.0.1:{app_port}{path}"));
     for (k, v) in copy_headers(&parts.headers, &["host", "content-length", "tailscale-user-login", "tailscale-user-name", "tailscale-user-profile-pic"]) {

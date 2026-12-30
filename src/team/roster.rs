@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+use crate::crypto::PublicKey;
 use crate::record::{Entry, Envelope, Stored, chain, hex, keys};
 
 /// How long an invite lasts unless it says otherwise.
@@ -78,6 +79,9 @@ pub struct KeyInfo {
     /// same handle is invited again (that joins with new keys).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<String>,
+    /// Standard-base64 raw public key for compact ML-DSA-65 key ids (`None` for Ed25519).
+    #[serde(rename = "pub", default, skip_serializing_if = "Option::is_none")]
+    pub pubkey: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -111,9 +115,9 @@ pub fn prefix_ok(p: &str) -> bool {
     matches!(c.next(), Some('A'..='Z')) && (2..=10).contains(&p.len()) && c.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
-/// A key id that names an Ed25519 key, in the one spelling ids use.
+/// A key id that names a supported signing key (`mldsa65:<64 hex>` or `ed25519:<64 hex>`).
 pub fn keyid_ok(k: &str) -> bool {
-    k.strip_prefix("ed25519:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) && keys::public_from_keyid(k).is_some()
+    crate::crypto::is_valid_keyid(k)
 }
 
 /// What a key signs to show its member holds it, when they name it in a
@@ -183,8 +187,19 @@ impl Roster {
         Ok(m)
     }
 
+    /// The verified public key of `keyid` on this roster (active or revoked).
+    pub fn pubkey_of(&self, keyid: &str) -> Option<PublicKey> {
+        let info = self.keys.get(keyid)?;
+        PublicKey::from_wire(keyid, info.pubkey.as_deref()).ok()
+    }
+
+    /// Snapshot of all verified `keyid -> PublicKey` mappings on this roster.
+    pub fn pubkeys(&self) -> BTreeMap<String, PublicKey> {
+        self.keys.iter().filter_map(|(k, info)| PublicKey::from_wire(k, info.pubkey.as_deref()).ok().map(|pk| (k.clone(), pk))).collect()
+    }
+
     fn key_is_new(&self, keyid: &str) -> Result<()> {
-        ensure!(keyid_ok(keyid), "{keyid} isn't an Ed25519 key id");
+        ensure!(keyid_ok(keyid), "{keyid} isn't a valid signing key id");
         ensure!(!self.keys.contains_key(keyid), "the key {} is already in the workspace", short(keyid));
         ensure!(!self.invites.values().any(|i| i.pub_ == keyid), "the key {} is an invite's", short(keyid));
         Ok(())
@@ -213,6 +228,7 @@ impl Roster {
                 ensure!(e.actor.id == h, "the creator writes as {h}");
                 ensure!(s(d, "key")? == keyid, "the creator signs with the key they name");
                 self.key_is_new(keyid)?;
+                PublicKey::from_wire(keyid, d["pub"].as_str())?;
             }
             "invite" => {
                 let admin = self.admin_by_key(keyid)?;
@@ -221,7 +237,9 @@ impl Roster {
                 ensure!(handle_ok(h), "{h} isn't a handle");
                 ensure!(self.members.get(h).is_none_or(|m| !m.active()), "{h} is already a member");
                 ensure!(matches!(s(d, "role")?, "member" | "admin"), "an invite's role is member or admin");
-                self.key_is_new(s(d, "pub")?)?;
+                let inv_pub = s(d, "pub")?;
+                self.key_is_new(inv_pub)?;
+                ensure!(keys::public_from_keyid(inv_pub).is_some(), "{inv_pub} isn't an Ed25519 invite key id");
                 let exp = crate::time::parse(s(d, "expires")?).ok_or_else(|| anyhow!("its expiry doesn't read"))?;
                 ensure!(exp > at, "an invite that's expired already");
             }
@@ -235,6 +253,7 @@ impl Roster {
                 ensure!(self.members.get(&inv.handle).is_none_or(|m| !m.active()), "{} is already a member", inv.handle);
                 ensure!(s(d, "key")? == keyid, "a join is signed by the key it names");
                 self.key_is_new(keyid)?;
+                PublicKey::from_wire(keyid, d["pub"].as_str())?;
                 let proof = B64.decode(s(d, "proof")?).map_err(|_| anyhow!("its proof isn't base64"))?;
                 ensure!(keys::verify_by(&inv.pub_, &join_message(&self.id, iid, keyid), &proof), "its proof isn't the invite key's signature: the code wasn't this invite's");
                 if let Some(l) = d["login"].as_str() {
@@ -247,8 +266,9 @@ impl Roster {
                 ensure!(e.actor.id == m.handle, "a member issues keys as themselves");
                 let k = s(d, "keyid")?;
                 self.key_is_new(k)?;
+                let pk = PublicKey::from_wire(k, d["pub"].as_str())?;
                 let proof = B64.decode(s(d, "proof")?).map_err(|_| anyhow!("its proof isn't base64"))?;
-                ensure!(keys::verify_by(k, &key_message(&self.id, &m.handle, k), &proof), "its proof isn't that key's signature: a member names only keys they hold");
+                ensure!(pk.verify(&key_message(&self.id, &m.handle, k), &proof), "its proof isn't that key's signature: a member names only keys they hold");
                 ensure!(matches!(s(d, "use")?, "hub" | "agent"), "a key's use is hub or agent");
                 let n = s(d, "name")?;
                 ensure!(!n.is_empty() && n.len() <= 64 && !n.chars().any(char::is_control), "a key's name is 1 to 64 characters");
@@ -298,7 +318,10 @@ impl Roster {
                         removed_at: None,
                     },
                 );
-                self.keys.insert(keyid.into(), KeyInfo { handle: h, use_: "member".into(), name: "owner".into(), since: seq, revoked_at: None });
+                self.keys.insert(
+                    keyid.into(),
+                    KeyInfo { handle: h, use_: "member".into(), name: "owner".into(), since: seq, revoked_at: None, pubkey: d["pub"].as_str().map(str::to_string) },
+                );
             }
             "invite" => {
                 self.invites.insert(id.into(), Invite { handle: st("handle"), role: st("role"), pub_: st("pub"), expires: st("expires"), by: e.actor.id.clone(), used_by: None });
@@ -322,10 +345,16 @@ impl Roster {
                         removed_at: None,
                     },
                 );
-                self.keys.insert(keyid.into(), KeyInfo { handle: h, use_: "member".into(), name: "owner".into(), since: seq, revoked_at: None });
+                self.keys.insert(
+                    keyid.into(),
+                    KeyInfo { handle: h, use_: "member".into(), name: "owner".into(), since: seq, revoked_at: None, pubkey: d["pub"].as_str().map(str::to_string) },
+                );
             }
             "key" => {
-                self.keys.insert(st("keyid"), KeyInfo { handle: e.actor.id.clone(), use_: st("use"), name: st("name"), since: seq, revoked_at: None });
+                self.keys.insert(
+                    st("keyid"),
+                    KeyInfo { handle: e.actor.id.clone(), use_: st("use"), name: st("name"), since: seq, revoked_at: None, pubkey: d["pub"].as_str().map(str::to_string) },
+                );
             }
             "role" => {
                 if let Some(m) = self.members.get_mut(&st("handle")) {
@@ -356,7 +385,7 @@ impl Roster {
         ensure!(chain::id_string(&id) == s.id, "#{}: its bytes don't match its id", s.seq);
         let prev = if self.seq == 0 { chain::GENESIS } else { chain::parse_chain(&self.head).ok_or_else(|| anyhow!("the head isn't hex"))? };
         ensure!(hex::encode(&chain::next(&prev, &id)) == s.chain, "#{}: the chain breaks here", s.seq);
-        let (e, keyid) = open_envelope(&s.envelope)?;
+        let (e, keyid) = open_envelope_for_roster(&s.envelope, Some(self))?;
         ensure!(e.docket == s.docket, "#{}: an entry for {}, not {}", s.seq, e.docket, s.docket);
         if self.seq > 0 {
             ensure!(s.docket == format!("{}-0", self.prefix), "#{}: the member log is {}-0", s.seq, self.prefix);
@@ -376,24 +405,34 @@ impl Roster {
     }
 }
 
-/// An envelope's entry and its signer, with the signature checked against
-/// the key the envelope names. Whether that key may sign is the caller's
-/// rule to check.
-pub fn open_envelope(envelope: &str) -> Result<(Entry, String)> {
+/// An envelope's entry and its signer, verifying against `resolve` (or inline
+/// Ed25519, or a self-signed `workspace`/`join` entry's verified `data.pub`).
+/// Whether that key may sign is the caller's rule to check.
+pub fn open_envelope_with(envelope: &str, resolve: impl Fn(&str) -> Option<PublicKey>) -> Result<(Entry, String)> {
     ensure!(envelope.len() <= MAX_ENVELOPE, "an entry of {} bytes; at most {MAX_ENVELOPE}", envelope.len());
     let env: Envelope = serde_json::from_str(envelope).map_err(|e| anyhow!("not an envelope: {e}"))?;
-    let keyid = env.verify(keyid_ok)?;
     let e: Entry = serde_json::from_slice(&env.payload_bytes()?).map_err(|e| anyhow!("the payload isn't an entry: {e}"))?;
     ensure!(e.v == 1, "entry version {}", e.v);
+    let keyid = env
+        .verify_entry_with(|k| {
+            resolve(k).or_else(|| PublicKey::from_ed25519_keyid(k)).or_else(|| {
+                if matches!(e.kind.as_str(), "workspace" | "join") && e.data["key"].as_str() == Some(k) { PublicKey::from_wire(k, e.data["pub"].as_str()).ok() } else { None }
+            })
+        })
+        .map_err(|err| if err.to_string().contains("which this record doesn't know") { anyhow!("signed by a key that isn't an active member's ({err})") } else { err })?;
     Ok((e, keyid))
+}
+
+/// Like [`open_envelope_with`], resolving keys against an optional [`Roster`].
+pub fn open_envelope_for_roster(envelope: &str, roster: Option<&Roster>) -> Result<(Entry, String)> {
+    open_envelope_with(envelope, |k| roster.and_then(|r| r.pubkey_of(k)))
 }
 
 /// The largest envelope a workspace takes: 256 KB. Files go as blobs.
 pub const MAX_ENVELOPE: usize = 256 * 1024;
 
 pub fn short(keyid: &str) -> String {
-    let h = keyid.strip_prefix("ed25519:").unwrap_or(keyid);
-    format!("ed25519:{}…", &h[..h.len().min(12)])
+    crate::crypto::short_keyid(keyid)
 }
 
 #[cfg(test)]
@@ -453,13 +492,21 @@ pub mod tests {
     /// A `key` entry: `handle` names `key`, which proves it holds it.
     pub fn key_entry(l: &Log, handle: &str, key: &Key, use_: &str, name: &str) -> Entry {
         let proof = B64.encode(key.sign(&key_message(&l.roster.id, handle, &key.keyid())));
-        entry(&l.log(), "key", handle, json!({ "keyid": key.keyid(), "use": use_, "name": name, "proof": proof }))
+        let mut data = json!({ "keyid": key.keyid(), "use": use_, "name": name, "proof": proof });
+        if let Some(p) = key.pubkey_base64() {
+            data["pub"] = json!(p);
+        }
+        entry(&l.log(), "key", handle, data)
     }
 
     pub fn create(jordan: &Key) -> Log {
         let mut l = Log::new("ACME");
         let wid = hex::encode(&[7u8; 16]);
-        l.push(entry("ACME-0", "workspace", "jordan", json!({ "id": wid, "name": "Acme", "prefix": "ACME", "handle": "jordan", "key": jordan.keyid() })), jordan).unwrap();
+        let mut data = json!({ "id": wid, "name": "Acme", "prefix": "ACME", "handle": "jordan", "key": jordan.keyid() });
+        if let Some(p) = jordan.pubkey_base64() {
+            data["pub"] = json!(p);
+        }
+        l.push(entry("ACME-0", "workspace", "jordan", data), jordan).unwrap();
         l
     }
 
@@ -470,10 +517,11 @@ pub mod tests {
         let log = l.log();
         let inv = l.push(entry(&log, "invite", admin.0, json!({ "handle": handle, "role": role, "pub": ik.keyid(), "expires": "2026-11-25T10:00:00.000Z" })), admin.1)?;
         let proof = B64.encode(ik.sign(&join_message(&l.roster.id, &inv.id, &key.keyid())));
-        l.push(
-            entry(&log, "join", handle, json!({ "invite": inv.id, "handle": handle, "key": key.keyid(), "login": format!("{handle}@acme.dev"), "name": handle, "proof": proof })),
-            key,
-        )?;
+        let mut data = json!({ "invite": inv.id, "handle": handle, "key": key.keyid(), "login": format!("{handle}@acme.dev"), "name": handle, "proof": proof });
+        if let Some(p) = key.pubkey_base64() {
+            data["pub"] = json!(p);
+        }
+        l.push(entry(&log, "join", handle, data), key)?;
         Ok(())
     }
 
@@ -502,7 +550,7 @@ pub mod tests {
         let sam = Key::generate("owner");
         let mut l = create(&jordan);
         invite_and_join(&mut l, ("jordan", &jordan), "sam", "member", &sam).unwrap();
-        let ik = Key::generate("invite");
+        let ik = Key::generate_ed25519("invite");
         let err =
             l.push(entry("ACME-0", "invite", "sam", json!({ "handle": "lee", "role": "member", "pub": ik.keyid(), "expires": "2026-11-25T10:00:00.000Z" })), &sam).unwrap_err();
         assert!(err.to_string().contains("isn't an admin"), "{err}");
@@ -524,13 +572,25 @@ pub mod tests {
         let proof = B64.encode(ik.sign(&join_message(&l.roster.id, &inv.id, &sam.keyid())));
         // A workspace hub that saw Sam's proof swaps in a key of its own.
         let thief = Key::generate("owner");
-        let err = l.push(entry("ACME-0", "join", "sam", json!({ "invite": inv.id, "handle": "sam", "key": thief.keyid(), "proof": proof.clone() })), &thief).unwrap_err();
+        let mut thief_data = json!({ "invite": inv.id, "handle": "sam", "key": thief.keyid(), "proof": proof.clone() });
+        if let Some(p) = thief.pubkey_base64() {
+            thief_data["pub"] = json!(p);
+        }
+        let err = l.push(entry("ACME-0", "join", "sam", thief_data), &thief).unwrap_err();
         assert!(err.to_string().contains("proof"), "{err}");
         // Sam's own join goes in, once.
-        l.push(entry("ACME-0", "join", "sam", json!({ "invite": inv.id, "handle": "sam", "key": sam.keyid(), "proof": proof })), &sam).unwrap();
+        let mut sam_data = json!({ "invite": inv.id, "handle": "sam", "key": sam.keyid(), "proof": proof });
+        if let Some(p) = sam.pubkey_base64() {
+            sam_data["pub"] = json!(p);
+        }
+        l.push(entry("ACME-0", "join", "sam", sam_data), &sam).unwrap();
         let again = Key::generate("owner");
         let p2 = B64.encode(ik.sign(&join_message(&l.roster.id, &inv.id, &again.keyid())));
-        let err = l.push(entry("ACME-0", "join", "sam", json!({ "invite": inv.id, "handle": "sam", "key": again.keyid(), "proof": p2 })), &again).unwrap_err();
+        let mut again_data = json!({ "invite": inv.id, "handle": "sam", "key": again.keyid(), "proof": p2 });
+        if let Some(p) = again.pubkey_base64() {
+            again_data["pub"] = json!(p);
+        }
+        let err = l.push(entry("ACME-0", "join", "sam", again_data), &again).unwrap_err();
         assert!(err.to_string().contains("used"), "{err}");
     }
 
@@ -538,12 +598,16 @@ pub mod tests {
     fn an_expired_invite_admits_nobody() {
         let jordan = Key::generate("owner");
         let mut l = create(&jordan);
-        let ik = Key::generate("invite");
+        let ik = Key::generate_ed25519("invite");
         let inv =
             l.push(entry("ACME-0", "invite", "jordan", json!({ "handle": "sam", "role": "member", "pub": ik.keyid(), "expires": "2026-11-24T11:00:00.000Z" })), &jordan).unwrap();
         let sam = Key::generate("owner");
         let proof = B64.encode(ik.sign(&join_message(&l.roster.id, &inv.id, &sam.keyid())));
-        let mut late = entry("ACME-0", "join", "sam", json!({ "invite": inv.id, "handle": "sam", "key": sam.keyid(), "proof": proof }));
+        let mut late_data = json!({ "invite": inv.id, "handle": "sam", "key": sam.keyid(), "proof": proof });
+        if let Some(p) = sam.pubkey_base64() {
+            late_data["pub"] = json!(p);
+        }
+        let mut late = entry("ACME-0", "join", "sam", late_data);
         late.at = "2026-11-24T12:00:00.000Z".into();
         let err = l.push(late, &sam).unwrap_err();
         assert!(err.to_string().contains("expired"), "{err}");
