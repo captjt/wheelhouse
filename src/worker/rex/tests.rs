@@ -93,7 +93,7 @@ async fn every_operation_goes_through_rex_rs() {
     assert_eq!(nw[0]["layout"]["block"]["options"]["command"], json!(argv));
     assert_eq!(nw[0]["layout"]["block"]["options"]["cwd"], "/w");
     assert!(nw[0]["layout"]["block"]["options"].get("env").is_none(), "nothing per-run in Rex's saved environment");
-    assert!(a.api.keys_in_flight().is_empty(), "the key is in flight only during its call");
+    assert!(a.0.api.keys_in_flight().is_empty(), "the key is in flight only during its call");
 
     // create: beside an anchor, a split.
     let beside = Place::Beside { anchor: BindingId(crate::worker::journal::random_id()), dir: "right".into() };
@@ -461,7 +461,7 @@ async fn three_failed_reconnects_fall_back_to_the_cli_and_re_register() {
         let _ = a.api_client().await;
     }
     assert_eq!(a.in_use(), InUse { backend: "cli", why: format!("cli: fell back after {FALLBACK_AFTER} failed reconnects") });
-    assert!(a.api.failures() >= FALLBACK_AFTER);
+    assert!(a.0.api.failures() >= FALLBACK_AFTER);
     assert!(matches!(a.capability().create_idempotency, CreateIdempotency::None));
     let ended = tokio::time::timeout(Duration::from_secs(2), link).await.expect("the link stops").unwrap();
     assert!(ended.is_err_and(|e| e.to_string().contains("backend changed")), "and registers again");
@@ -563,9 +563,9 @@ async fn on_a_scratch_rex_server() {
     assert_eq!(made(&replay).map(|(_, _, b)| b.to_string()), Some(second.clone()), "and answered the first call's pane");
 
     // The look finds a pane by its name.
-    let found = a.api.look(&c, &req("wh-scratch", "D-2", &argv, &Place::Tab, None, None), Some(&session)).await.unwrap();
+    let found = a.0.api.look(&c, &req("wh-scratch", "D-2", &argv, &Place::Tab, None, None), Some(&session)).await.unwrap();
     assert!(matches!(&found, Look::Found(o) if made(o).map(|(_, _, b)| b) == Some(second.as_str())), "found by its name");
-    assert!(matches!(a.api.look(&c, &req("wh-scratch", "D-9", &argv, &Place::Tab, None, None), Some(&session)).await.unwrap(), Look::Absent));
+    assert!(matches!(a.0.api.look(&c, &req("wh-scratch", "D-9", &argv, &Place::Tab, None, None), Some(&session)).await.unwrap(), Look::Absent));
 
     // Reads, typing and keys.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -877,8 +877,8 @@ async fn on_a_scratch_rex_keys_are_what_rex_send_key_sends() {
         "import sys,tty,os\nmodes = sys.argv[1].encode().decode('unicode_escape').encode()\ntty.setraw(0)\nos.write(1, modes)\nos.write(1, b'ready\\r\\n')\nout = open(sys.argv[2], 'ab', buffering=0)\nwhile True:\n    out.write(os.read(0, 256).hex().encode())\n",
     )
     .unwrap();
-    // The worker's keys, and every other key `key_event` names.
-    let keys = ["enter", "escape", "1", "7", "tab", "backspace", "space", "up", "down", "right", "left"];
+    // The worker's keys, and every other key `key_event` / `validate_terminal_keys` names.
+    let keys = ["enter", "escape", "1", "7", "y", "n", "tab", "shift+tab", "backspace", "space", "up", "down", "right", "left", "ctrl+c", "ctrl+e", "alt+m"];
     let mut session = None;
     for (name, modes) in [("plain", ""), ("kitty1", "\\x1b[>1u"), ("kitty31", "\\x1b[>31u")] {
         let out = dir.0.join(format!("{name}.txt"));
@@ -888,7 +888,7 @@ async fn on_a_scratch_rex_keys_are_what_rex_send_key_sends() {
         session = Some(s.clone());
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
-        a.cli.send_keys(&s, &b, &keys).await.unwrap();
+        a.0.cli.send_keys(&s, &b, &keys).await.unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         let cli = read(&out);
         std::fs::write(&out, "").unwrap();
@@ -1183,4 +1183,424 @@ async fn worker_restarts_and_resends_with_journaled_create_key() {
     let calls_after_restart = m.calls("session.new_window");
     assert_eq!(calls_after_restart.len(), 3);
     assert_eq!(calls_after_restart[2]["idempotency_key"], journaled_key, "restarted worker sent the journaled key");
+}
+
+// ---- S-166: session.attach, live switching, key parity, endpoint hygiene, local routing ----
+
+/// `MockRex` matches Rex 1.0.1's rule: `session.attach_all` alone is not enough
+/// for `data.connect` (which must fail with `ErrorCode::Conflict` until
+/// `session.attach` is called).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mock_rex_enforces_session_attach_before_data_connect() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let c = a.api_client().await.unwrap().expect("connected");
+    assert!(m.attached_sessions().is_empty(), "attach_all must not count as session.attach");
+    let term = ::rex::Terminal::new(c, ::rex::BlockRef::new("session:wh", "block:ship"));
+    let err = term.stream().await.unwrap_err();
+    assert!(matches!(&err, ::rex::Error::Api { error, .. } if error.code == ::rex::ErrorCode::Conflict), "expected Conflict without session.attach, got {err:?}");
+}
+
+/// Refcounted `session.attach` / `session.detach` for `rex.data.terminal.v1`:
+/// - Two concurrent streams on different blocks in the same session share one
+///   `session.attach` RPC on the shared client, stream `Output`, `Resize`,
+///   `Theme`, and `ChildExited` chunks, keep the session attached when the
+///   first closes, and send `session.detach` once the last closes.
+/// - Two concurrent viewers on the SAME block open a dedicated ephemeral client
+///   for the second viewer so Rex's per-client `AlreadyConnected` limit never
+///   blocks multi-viewer streaming, and both clean up on close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_stream_refcounts_session_attach_and_streams_all_chunk_types() {
+    let mut w = world();
+    w["sessions"][0]["windows"][0]["blocks"].as_array_mut().unwrap().push(json!({
+        "block_id": "block:ship-2",
+        "label": "ship-2",
+        "cwd": "/w",
+        "process": "claude",
+        "pid": 4243,
+        "screen": "other pane",
+        "records": []
+    }));
+    let m = MockRex::start(w).await;
+    let a = api(&m).await;
+
+    let mut s1 = a.terminal_stream("session:wh", "block:ship").await.unwrap().expect("live stream 1");
+    let ms1 = m.next_terminal_stream().await;
+    assert_eq!(m.calls("session.attach").len(), 1);
+    assert!(m.attached_sessions().contains("session:wh"));
+
+    // Second stream on a DIFFERENT block in the SAME session reuses the shared session.attach.
+    let mut s2 = a.terminal_stream("session:wh", "block:ship-2").await.unwrap().expect("live stream 2");
+    let ms2 = m.next_terminal_stream().await;
+    assert_eq!(m.calls("session.attach").len(), 1, "second block in same session reuses existing session.attach");
+    assert_eq!(m.calls("session.detach").len(), 0);
+
+    // Concurrent second viewer on the SAME block (`block:ship`) uses a dedicated ephemeral client.
+    let mut s1_dup = a.terminal_stream("session:wh", "block:ship").await.unwrap().expect("live stream 1 dup");
+    let ms1_dup = m.next_terminal_stream().await;
+    assert_eq!(m.calls("session.attach").len(), 2, "dedicated client attaches for concurrent viewer on same block");
+    ms1_dup.push(b"viewer-2");
+    assert!(matches!(s1_dup.next().await.unwrap(), Some(::rex::data::TerminalChunk::Output(ref b)) if b.as_ref() == b"viewer-2"));
+    s1_dup.close().await.unwrap();
+    assert_eq!(m.calls("session.detach").len(), 1, "dedicated viewer detaches on close");
+    assert!(m.attached_sessions().contains("session:wh"), "shared attachment stays alive");
+
+    // Emit Output, Resize, Theme, and ChildExited over rex.data.terminal.v1.
+    ms1.push(b"\x1b[32mhello\x1b[0m");
+    ms1.push_rex_message(json!({ "type": "resize", "cols": 120, "rows": 40 }));
+    ms1.push_rex_message(json!({ "type": "theme", "foreground": "#ffffff", "background": "#000000", "scheme": "dark" }));
+    ms1.push_rex_message(json!({ "type": "child_exited", "exit_code": 0 }));
+    ms1.end(1000, "");
+
+    assert!(matches!(s1.next().await.unwrap(), Some(::rex::data::TerminalChunk::Output(ref b)) if b.as_ref() == b"\x1b[32mhello\x1b[0m"));
+    assert!(matches!(s1.next().await.unwrap(), Some(::rex::data::TerminalChunk::Resize(r)) if r.cols == 120 && r.rows == 40));
+    assert!(matches!(s1.next().await.unwrap(), Some(::rex::data::TerminalChunk::Theme(t)) if t.scheme.as_deref() == Some("dark")));
+    assert_eq!(s1.next().await.unwrap(), Some(::rex::data::TerminalChunk::ChildExited { exit_code: 0 }));
+    assert_eq!(s1.next().await.unwrap(), None);
+
+    // Closing the first shared stream must NOT detach while stream 2 is still open.
+    s1.close().await.unwrap();
+    assert_eq!(m.calls("session.detach").len(), 1, "shared attach still held by stream 2");
+    assert!(m.attached_sessions().contains("session:wh"));
+
+    // Stream 2 still receives data cleanly.
+    ms2.push(b"still live");
+    assert!(matches!(s2.next().await.unwrap(), Some(::rex::data::TerminalChunk::Output(ref b)) if b.as_ref() == b"still live"));
+
+    // Closing the last stream detaches cleanly.
+    s2.close().await.unwrap();
+    assert_eq!(m.calls("session.detach").len(), 2);
+    assert!(m.attached_sessions().is_empty());
+    let c = a.api_client().await.unwrap().unwrap();
+    let clients = api_call(&c, "session.list_clients", json!({ "session_id": "session:wh" })).await.unwrap();
+    assert_eq!(clients["clients"], json!([]));
+}
+
+/// Failed `data.connect` releases `session.attach` immediately, and dropping a
+/// `LiveTerminalStream` (without explicit `.close()`) still detaches cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_stream_failed_connect_and_drop_release_session_attach() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+
+    // Nonexistent block: attach runs, data.connect returns NotFound, guard detaches immediately.
+    let err = a.terminal_stream("session:wh", "block:missing").await.err().expect("missing block must fail");
+    assert!(err.to_string().contains("terminal.stream"), "{err:#}");
+    assert_eq!(m.calls("session.attach").len(), 1);
+    assert_eq!(m.calls("session.detach").len(), 1);
+    assert!(m.attached_sessions().is_empty());
+
+    // Dropping a live stream without calling `.close()` still spawns `session.detach`.
+    let stream = a.terminal_stream("session:wh", "block:ship").await.unwrap().expect("live stream");
+    let _ms = m.next_terminal_stream().await;
+    assert!(m.attached_sessions().contains("session:wh"));
+    drop(stream);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !m.attached_sessions().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "Drop must release session.attach");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(m.calls("session.detach").len(), 2);
+}
+
+/// Concurrent `attach_session` callers serialize on the per-session lock so
+/// Rex only receives one `session.attach` RPC, and detaches only once all drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_attach_session_sends_single_attach_rpc() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let (g1, g2, g3) = tokio::join!(a.attach_session("session:wh"), a.attach_session("session:wh"), a.attach_session("session:wh"));
+    let (g1, g2, g3) = (g1.unwrap().unwrap(), g2.unwrap().unwrap(), g3.unwrap().unwrap());
+    assert_eq!(m.calls("session.attach").len(), 1, "concurrent attaches must coalesce");
+    g1.detach().await;
+    g2.detach().await;
+    assert_eq!(m.calls("session.detach").len(), 0);
+    assert!(m.attached_sessions().contains("session:wh"));
+    g3.detach().await;
+    assert_eq!(m.calls("session.detach").len(), 1);
+    assert!(m.attached_sessions().is_empty());
+}
+
+/// Live `set_setting()` switching:
+/// - `Cli -> Api` connects off-lock, bumps `switches`, wakes `until_switched_from`, updates `in_use()`.
+/// - `Api -> Auto` never transiently reports `backend: "cli"` and doesn't spuriously switch.
+/// - `Api -> Cli` synchronously switches `in_use()` to `cli`, bumps `switches`, and wakes watchers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_set_setting_switches_backend_wakes_watchers_and_keeps_in_use_accurate() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", None)]);
+    let m = MockRex::start(world()).await;
+    let a = RexAdapter::with_waits(RexSetting::Cli, m.server.endpoint(), quick());
+    a.choose().await;
+    assert_eq!(a.in_use(), InUse { backend: "cli", why: "cli: execution.rex is cli".into() });
+
+    // 1. Live switch Cli -> Api wakes an active watcher and updates `in_use()`.
+    let seen = a.switch_count();
+    let watcher = {
+        let a = a.clone();
+        tokio::spawn(async move { a.until_switched_from(seen, std::future::pending::<Result<()>>()).await })
+    };
+    a.set_setting(RexSetting::Api);
+    let woke = tokio::time::timeout(Duration::from_secs(2), watcher).await.expect("watcher wakes on Cli -> Api").unwrap();
+    assert!(woke.is_err(), "until_switched_from ends on backend switch");
+    assert_eq!(a.in_use(), InUse { backend: "api", why: "api".into() });
+    assert!(matches!(a.capability().create_idempotency, CreateIdempotency::ServerLifetime));
+
+    // 2. Live switch Api -> Auto keeps `in_use()` on `"api"` (never blips `"cli"`) and doesn't spuriously bump `switches`.
+    let before_auto = a.switch_count();
+    a.set_setting(RexSetting::Auto);
+    assert_eq!(a.in_use().backend, "api", "must never transiently report cli during Api -> Auto");
+    a.choose().await;
+    assert_eq!(a.in_use(), InUse { backend: "api", why: "api".into() });
+    assert_eq!(a.switch_count(), before_auto, "Api -> Auto stays on api without spuriously switching");
+
+    // 3. Live switch Auto(api) -> Cli updates `in_use()` synchronously and wakes watchers immediately.
+    let seen = a.switch_count();
+    let watcher = {
+        let a = a.clone();
+        tokio::spawn(async move { a.until_switched_from(seen, std::future::pending::<Result<()>>()).await })
+    };
+    a.set_setting(RexSetting::Cli);
+    assert_eq!(a.in_use(), InUse { backend: "cli", why: "cli: execution.rex is cli".into() });
+    let woke = tokio::time::timeout(Duration::from_secs(2), watcher).await.expect("watcher wakes on Api -> Cli").unwrap();
+    assert!(woke.is_err());
+    assert!(matches!(a.capability().create_idempotency, CreateIdempotency::None));
+
+    // 4. Live switch Cli -> Auto reconnects to API and wakes watchers.
+    let seen = a.switch_count();
+    let watcher = {
+        let a = a.clone();
+        tokio::spawn(async move { a.until_switched_from(seen, std::future::pending::<Result<()>>()).await })
+    };
+    a.set_setting(RexSetting::Auto);
+    let woke = tokio::time::timeout(Duration::from_secs(2), watcher).await.expect("watcher wakes on Cli -> Auto").unwrap();
+    assert!(woke.is_err());
+    assert_eq!(a.in_use(), InUse { backend: "api", why: "api".into() });
+
+    // 5. Through `Worker::apply_remote_config` (`config.v1`): pushing `rex: "cli"`
+    //    and `rex: "api"` switches `w.rex.in_use()` live and wakes watchers.
+    let dir = crate::worker::journal::temp_dir("live-cfg-rex");
+    let cfg = crate::worker::Settings::new(std::path::PathBuf::from("/bin/true"), dir.0.join("wh.sock"));
+    let w = crate::worker::Worker::open(&dir.0.join("state"), cfg, Arc::new(crate::worker::observe::Later::default()), a.clone()).unwrap();
+    let control = crate::execution::ids::ControlId(crate::worker::journal::random_id());
+    let seen = w.rex.switch_count();
+    let watcher = {
+        let rex = w.rex.clone();
+        tokio::spawn(async move { rex.until_switched_from(seen, std::future::pending::<Result<()>>()).await })
+    };
+    w.apply_remote_config(control, crate::execution::worker::WorkerConfig { revision: 1, rex: Some("cli".into()), ..Default::default() });
+    assert_eq!(w.rex.in_use(), InUse { backend: "cli", why: "cli: execution.rex is cli".into() });
+    assert!(tokio::time::timeout(Duration::from_secs(2), watcher).await.expect("worker config.v1 wakes on Api -> Cli").unwrap().is_err());
+
+    let seen = w.rex.switch_count();
+    let watcher = {
+        let rex = w.rex.clone();
+        tokio::spawn(async move { rex.until_switched_from(seen, std::future::pending::<Result<()>>()).await })
+    };
+    w.apply_remote_config(control, crate::execution::worker::WorkerConfig { revision: 2, rex: Some("api".into()), ..Default::default() });
+    assert!(tokio::time::timeout(Duration::from_secs(2), watcher).await.expect("worker config.v1 wakes on Cli -> Api").unwrap().is_err());
+    assert_eq!(w.rex.in_use(), InUse { backend: "api", why: "api".into() });
+}
+
+/// Every key permitted by `server::validate_terminal_keys` maps to a Rex `KeyEvent`.
+#[test]
+fn key_event_covers_every_validate_terminal_keys_entry() {
+    for &k in crate::server::ALLOWED_TERMINAL_KEYS {
+        let validated = crate::server::validate_terminal_keys(&[k.to_string()]).unwrap_or_else(|e| panic!("ALLOWED_TERMINAL_KEYS entry {k:?} failed validation: {e}"));
+        assert_eq!(validated, vec![k]);
+        assert!(key_event(k).is_some(), "key_event must support validate_terminal_keys entry {k:?}");
+    }
+    assert_eq!(key_event("y"), Some(KeyEvent { key: "key_y", mods: "", text: "y", codepoint: u32::from(b'y') }));
+    assert_eq!(key_event("n"), Some(KeyEvent { key: "key_n", mods: "", text: "n", codepoint: u32::from(b'n') }));
+}
+
+/// `local_endpoint_from` ignores ambient `REX_SERVER` (even a remote `wss://`
+/// inherited from a Rex pane) and uses the default local socket unless an
+/// explicit `WH_REX_ENDPOINT` override is provided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_endpoint_ignores_ambient_rex_server_and_honors_explicit_override() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let _env = crate::settings::EnvGuard::set(&[("REX_SERVER", Some(std::path::Path::new("wss://studio.example.ts.net")))]);
+    let default_ep = local_endpoint_from(None).expect("default local socket");
+    let expected = ::rex::Endpoint::Unix(::rex::Endpoint::default_socket().unwrap());
+    assert_eq!(default_ep, expected, "must ignore ambient REX_SERVER and match default local socket");
+
+    let custom = local_endpoint_from(Some("unix:///tmp/wh-scratch-rex.sock")).expect("explicit override");
+    assert_eq!(custom, ::rex::Endpoint::Unix(std::path::PathBuf::from("/tmp/wh-scratch-rex.sock")));
+}
+
+/// `ApiRex::create` honors `req.session` without calling `session.list`, and
+/// falls back to `session.list` when Rex answers `session_not_found`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_honors_req_session_fast_path_and_falls_back_on_session_not_found() {
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let argv = argv();
+
+    let lists_before = m.calls("session.list").len();
+    let mut fast = req("wheelhouse", "Fast-1", &argv, &Place::Tab, None, Some("wh-fast-1"));
+    fast.session = Some("session:wh");
+    let o = a.create(&fast).await;
+    assert!(matches!(o, CreateOutcome::Created { ref session, .. } if session == "session:wh"), "{o:?}");
+    assert_eq!(m.calls("session.list").len(), lists_before, "req.session fast path skips session.list");
+
+    // Stale req.session -> SessionNotFound -> falls back to session.list and succeeds.
+    let mut stale = req("wheelhouse", "Fast-2", &argv, &Place::Tab, None, Some("wh-fast-2"));
+    stale.session = Some("session:gone");
+    let o = a.create(&stale).await;
+    assert!(matches!(o, CreateOutcome::Created { ref session, .. } if session == "session:wh"), "{o:?}");
+    assert_eq!(m.calls("session.list").len(), lists_before + 1, "falls back to session.list on SessionNotFound");
+}
+
+/// `runtime::Runtime` routes local panes through `RexAdapter` in API mode
+/// without touching `rex` CLI, while `rex -S` remote hosts stay on CLI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_routes_local_panes_through_rex_adapter_and_keeps_rex_s_hosts_on_cli() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(std::path::Path::new("/nonexistent/rex-cli-must-not-run")))]);
+    let m = MockRex::start(world()).await;
+    let a = api(&m).await;
+    let _guard = TestAdapterGuard::install(a.clone());
+
+    // Local pane routes via Runtime::RexApi -> MockRex (zero CLI spawn).
+    let rt = crate::runtime::for_id("block:ship");
+    assert!(matches!(rt, crate::runtime::Runtime::RexApi(_)));
+    assert_eq!(rt.records("session:wh", "block:ship").await.unwrap()[0].state, "idle");
+    assert_eq!(rt.capture("session:wh", "block:ship", 2).await.unwrap(), "line 2\n> ");
+    rt.keys("session:wh", "block:ship", &["y", "n"]).await.unwrap();
+    rt.focus("session:wh", "block:ship", Some("window:ship")).await.unwrap();
+    rt.rename("session:wh", "block:ship", "ship-renamed").await.unwrap();
+    rt.submit("session:wh", "block:ship", "Hello via API").await.unwrap();
+    rt.paste("session:wh", "block:ship", "Raw paste").await.unwrap();
+
+    // Open a new local pane via Runtime::open -> MockRex (not CLI).
+    let opened = rt.open(Some("session:wh"), "wheelhouse", "Opened-1", "/w", &argv(), crate::runtime::Place::Tab, None).await.unwrap();
+    assert_eq!(opened.session_id, "session:wh");
+    assert!(m.blocks().contains(&opened.block_id));
+
+    // Close the opened pane via Runtime::close -> MockRex.
+    rt.close(&opened.session_id, &opened.block_id).await.unwrap();
+    assert!(!m.blocks().contains(&opened.block_id));
+
+    // A rex -S remote host stays on CLI (`Runtime::Rex`), NOT `Runtime::RexApi`.
+    crate::runtime::rex::remember("block:remote-s166", Some("studio"));
+    let remote_rt = crate::runtime::for_id("block:remote-s166");
+    crate::runtime::rex::remember("block:remote-s166", None);
+    assert!(matches!(remote_rt, crate::runtime::Runtime::Rex(_)), "rex -S host must stay on CLI");
+}
+
+/// On a real scratch Rex server:
+/// - Refcounted `session.attach` / `session.detach` with two concurrent
+///   `LiveTerminalStream`s on one session (`session.list_clients` verified).
+/// - Live `rex.data.terminal.v1` sub-second output + `Terminal::write` round-trip
+///   + `ChildExited` event.
+/// - Live `set_setting` toggling between `cli` and `api` waking `until_switched_from`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a scratch Rex server at REX_SCRATCH_SERVER"]
+async fn on_a_scratch_rex_terminal_stream_write_and_live_switching() {
+    let Ok(at) = std::env::var("REX_SCRATCH_SERVER") else { return };
+    let a = RexAdapter::with_endpoint(RexSetting::Api, ::rex::Endpoint::parse(&at).unwrap());
+    a.choose().await;
+    assert_eq!(a.in_use(), InUse { backend: "api", why: "api".into() });
+
+    let script = "stty -echo 2>/dev/null || true; printf 'STREAM_READY\\n'; while IFS= read -r line; do printf 'GOT:%s\\n' \"$line\"; [ \"$line\" = 'quit' ] && exit 7; done";
+    let argv = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
+    let o1 = a.create(&req("wh-scratch-stream", "S-1", &argv, &Place::Tab, None, None)).await;
+    let (session, _, block1) = made(&o1).map(|(s, w, b)| (s.to_string(), w.map(str::to_string), b.to_string())).unwrap_or_else(|| panic!("{o1:?}"));
+    let o2 = a.create(&req("wh-scratch-stream", "S-2", &argv, &Place::Tab, None, None)).await;
+    let (s2_id, _, block2) = made(&o2).map(|(s, w, b)| (s.to_string(), w.map(str::to_string), b.to_string())).unwrap_or_else(|| panic!("{o2:?}"));
+    assert_eq!(s2_id, session);
+    let c = a.api_client().await.unwrap().unwrap();
+
+    let has_worker_client = |v: &Value| v["clients"].as_array().is_some_and(|arr| arr.iter().any(|cl| cl["info"]["name"] == "wheelhouse-worker"));
+    let has_terminal_client = |v: &Value| v["clients"].as_array().is_some_and(|arr| arr.iter().any(|cl| cl["info"]["name"] == "wheelhouse-terminal"));
+    let has_any_wh_client = |v: &Value| has_worker_client(v) || has_terminal_client(v);
+
+    // Before opening any stream, `session.list_clients` does not list us.
+    let clients_before = api_call(&c, "session.list_clients", json!({ "session_id": session })).await.unwrap();
+    assert!(!has_any_wh_client(&clients_before), "must not be attached before terminal_stream: {clients_before}");
+
+    // Open two concurrent live streams on DIFFERENT blocks in the SAME session (shares one session.attach)
+    // PLUS a second concurrent viewer on block1 (uses dedicated ephemeral client so Rex's per-client
+    // `AlreadyConnected` limit never drops multi-viewer sessions to polling).
+    let mut s1 = a.terminal_stream(&session, &block1).await.unwrap().expect("live stream 1");
+    let mut s2 = a.terminal_stream(&session, &block2).await.unwrap().expect("live stream 2");
+    let mut s1_dup = a.terminal_stream(&session, &block1).await.unwrap().expect("live stream 1 second viewer");
+    let clients_attached = api_call(&c, "session.list_clients", json!({ "session_id": session })).await.unwrap();
+    assert!(has_worker_client(&clients_attached), "shared worker client must be attached: {clients_attached}");
+    assert!(has_terminal_client(&clients_attached), "dedicated terminal client must be attached for second viewer: {clients_attached}");
+
+    // Wait briefly for shell to print STREAM_READY, then write via Terminal::write.
+    async fn wait_text(stream: &mut LiveTerminalStream, needle: &str) -> String {
+        let mut buf = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !buf.contains(needle) {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for {needle:?}; saw {buf:?}");
+            match tokio::time::timeout(rem, stream.next()).await.expect("chunk timeout").expect("stream err") {
+                Some(::rex::data::TerminalChunk::Output(bytes)) => buf.push_str(&String::from_utf8_lossy(&bytes)),
+                Some(_) => {}
+                None => panic!("stream ended before {needle:?}; saw {buf:?}"),
+            }
+        }
+        buf
+    }
+    wait_text(&mut s1, "STREAM_READY").await;
+    wait_text(&mut s2, "STREAM_READY").await;
+    let written = a.terminal_write(&session, &block1, "hello-s166\n").await.unwrap().expect("terminal_write in API mode");
+    assert_eq!(written, "hello-s166\n".len() as u64);
+    wait_text(&mut s1, "GOT:hello-s166").await;
+    wait_text(&mut s1_dup, "GOT:hello-s166").await;
+
+    // Close second viewer on block1: dedicated client detaches while shared attach stays live.
+    s1_dup.close().await.unwrap();
+    let clients_after_dup = api_call(&c, "session.list_clients", json!({ "session_id": session })).await.unwrap();
+    assert!(has_worker_client(&clients_after_dup), "shared worker client stays attached: {clients_after_dup}");
+
+    // Close stream 2 (block2): shared attach MUST stay live while stream 1 (block1) is open.
+    s2.close().await.unwrap();
+    let clients_one_left = api_call(&c, "session.list_clients", json!({ "session_id": session })).await.unwrap();
+    assert!(has_worker_client(&clients_one_left), "session must stay attached while stream 1 is open: {clients_one_left}");
+
+    // Trigger ChildExited (code 7) via Terminal::write and observe it on stream 1.
+    a.terminal_write(&session, &block1, "quit\n").await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_exit = None;
+    while saw_exit.is_none() {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for ChildExited");
+        match tokio::time::timeout(rem, s1.next()).await.expect("exit timeout").expect("stream err") {
+            Some(::rex::data::TerminalChunk::ChildExited { exit_code }) => saw_exit = Some(exit_code),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert_eq!(saw_exit, Some(7), "expected ChildExited(7)");
+
+    // Close last stream: session must detach cleanly (zero Wheelhouse clients left).
+    s1.close().await.unwrap();
+    let clients_after = api_call(&c, "session.list_clients", json!({ "session_id": session })).await.unwrap();
+    assert!(!has_any_wh_client(&clients_after), "session must detach after last stream closes: {clients_after}");
+
+    // Live toggle api -> cli -> api on the scratch server.
+    let seen = a.switch_count();
+    let w_cli = {
+        let a = a.clone();
+        tokio::spawn(async move { a.until_switched_from(seen, std::future::pending::<Result<()>>()).await })
+    };
+    a.set_setting(RexSetting::Cli);
+    assert!(tokio::time::timeout(Duration::from_secs(2), w_cli).await.unwrap().unwrap().is_err());
+    assert_eq!(a.in_use(), InUse { backend: "cli", why: "cli: execution.rex is cli".into() });
+
+    let seen = a.switch_count();
+    let w_api = {
+        let a = a.clone();
+        tokio::spawn(async move { a.until_switched_from(seen, std::future::pending::<Result<()>>()).await })
+    };
+    a.set_setting(RexSetting::Api);
+    assert!(tokio::time::timeout(Duration::from_secs(2), w_api).await.unwrap().unwrap().is_err());
+    assert_eq!(a.in_use(), InUse { backend: "api", why: "api".into() });
+
+    let c2 = a.api_client().await.unwrap().unwrap();
+    api_call(&c2, "session.destroy", json!({ "session_id": session })).await.unwrap();
 }

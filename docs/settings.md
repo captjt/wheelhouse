@@ -413,6 +413,7 @@ its trust boundary (docs/security.md).
 | `hub.owner` | text | none | `WH_OWNER` | Overrides the Tailscale login allowed over the tailnet. (read-only) (restart required) |
 | `hub.workspace_http` | text | none | `WH_WORKSPACE_HTTP` | Listen address when running a shared team workspace hub. (read-only) (restart required) |
 | `hub.rex` | file path | `"rex"` | `WH_REX` | Program path used for the Rex runtime. (read-only) (restart required) |
+| `hub.rex_endpoint` | text | none | `WH_REX_ENDPOINT` | Explicit local Rex API endpoint (such as unix:///tmp/rex.sock) for scratch servers and benchmarks; when unset, Rex API mode dials this Mac's default local Rex socket rather than inheriting ambient REX_SERVER. (read-only) (restart required) |
 | `hub.gh` | file path | `"gh"` | `WH_GH` | Program path used for GitHub API calls. (read-only) (restart required) |
 | `hub.hook_any_agent` | boolean | `false` | `WH_HOOK_ANY_AGENT` | Set in a pane, its hooks reach the hub even from an agent that isn't the pane's own (one its agent runs as a tool). For tests that play an agent from a script. (read-only) |
 | `hub.claude` | file path | `"claude"` | `WH_CLAUDE` | Program path used for local Claude Code calls. (read-only) (restart required) |

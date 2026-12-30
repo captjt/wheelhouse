@@ -1344,6 +1344,13 @@ struct KeysReq {
 
 const MAX_KEYS_PER_CALL: usize = 8;
 
+/// All terminal keys permitted by [`validate_terminal_keys`]. Kept as a shared
+/// slice so `worker::rex::key_event` parity is enforced by unit tests.
+pub(crate) const ALLOWED_TERMINAL_KEYS: &[&str] = &[
+    "enter", "escape", "tab", "shift+tab", "backspace", "space", "up", "down", "left", "right", "ctrl+c", "ctrl+d", "ctrl+e", "ctrl+l", "ctrl+o", "ctrl+r", "ctrl+u", "ctrl+w",
+    "ctrl+z", "alt+m", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "y", "n",
+];
+
 /// Validate and normalize terminal keys sent from the web terminal.
 /// Only explicit control, navigation, and single prompt choice keys are permitted.
 pub(crate) fn validate_terminal_keys(keys: &[String]) -> std::result::Result<Vec<String>, String> {
@@ -1359,42 +1366,7 @@ pub(crate) fn validate_terminal_keys(keys: &[String]) -> std::result::Result<Vec
             return Err(format!("key {raw:?} isn't allowed from the web terminal"));
         }
         let k = raw.trim().to_ascii_lowercase();
-        let ok = matches!(
-            k.as_str(),
-            "enter"
-                | "escape"
-                | "tab"
-                | "shift+tab"
-                | "backspace"
-                | "space"
-                | "up"
-                | "down"
-                | "left"
-                | "right"
-                | "ctrl+c"
-                | "ctrl+d"
-                | "ctrl+e"
-                | "ctrl+l"
-                | "ctrl+o"
-                | "ctrl+r"
-                | "ctrl+u"
-                | "ctrl+w"
-                | "ctrl+z"
-                | "alt+m"
-                | "0"
-                | "1"
-                | "2"
-                | "3"
-                | "4"
-                | "5"
-                | "6"
-                | "7"
-                | "8"
-                | "9"
-                | "y"
-                | "n"
-        );
-        if !ok {
+        if !ALLOWED_TERMINAL_KEYS.contains(&k.as_str()) {
             return Err(format!("key {raw:?} isn't allowed from the web terminal"));
         }
         out.push(k);
@@ -1508,12 +1480,13 @@ async fn terminal_input(
 
     // Fast path: live Rex API (`com.superlogical.terminal.write`).
     if crate::runtime::rex::host_of(&block).is_none()
-        && let Some(w) = crate::worker::installed()
-        && let Ok(Some(client)) = w.rex.api_client().await
+        && let Some(rex) = crate::worker::rex::active_adapter()
     {
-        let term = ::rex::Terminal::new(client, ::rex::BlockRef::new(&session, &block));
-        term.write(req.data).await.map_err(|e| fail(StatusCode::CONFLICT, format!("writing to Rex pane: {e}")))?;
-        return Ok(Json(json!({ "ok": true })));
+        match rex.terminal_write(&session, &block, &req.data).await {
+            Ok(Some(_)) => return Ok(Json(json!({ "ok": true }))),
+            Ok(None) => {}
+            Err(e) => return Err(fail(StatusCode::CONFLICT, format!("writing to Rex pane: {e:#}"))),
+        }
     }
 
     // Fallback path: CLI / stand-in Rex.
@@ -1526,8 +1499,7 @@ async fn terminal_input(
             rt.keys(&session, &block, &[k]).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
         }
         FallbackInput::Paste(text) => {
-            let crate::runtime::Runtime::Rex(rex) = rt;
-            rex.paste(&session, &block, text).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
+            rt.paste(&session, &block, text).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?;
         }
     }
     Ok(Json(json!({ "ok": true })))
@@ -1566,46 +1538,66 @@ async fn terminal_stream(
         // 1. Live Rex API stream (`rex.data.terminal.v1`) when available.
         if let Some((ref session, ref block)) = local_target
             && crate::runtime::rex::host_of(block).is_none()
-            && let Some(w) = crate::worker::installed()
-            && let Ok(Some(client)) = w.rex.api_client().await
+            && let Some(rex) = crate::worker::rex::active_adapter()
         {
-            let term = ::rex::Terminal::new(client, ::rex::BlockRef::new(session, block));
-            if let Ok(mut stream) = term.stream().await {
-                let hello = Event::default().event("hello").data(json!({ "mode": "live" }).to_string());
-                if tx.send(Ok(hello)).await.is_err() {
-                    return;
-                }
-                while let Some(next) = tokio::select! {
-                    _ = tx.closed() => None,
-                    r = stream.next() => r.ok().flatten(),
-                } {
-                    let ev = match next {
-                        ::rex::data::TerminalChunk::Output(bytes) => {
-                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                            Event::default().event("data").data(json!({ "b64": b64 }).to_string())
-                        }
-                        ::rex::data::TerminalChunk::Resize(r) => Event::default().event("resize").data(json!({ "cols": r.cols, "rows": r.rows }).to_string()),
-                        ::rex::data::TerminalChunk::Theme(t) => Event::default().event("theme").data(
-                            json!({
-                                "fg": t.foreground,
-                                "bg": t.background,
-                                "cursor": t.cursor,
-                                "palette": t.palette,
-                                "scheme": t.scheme,
-                            })
-                            .to_string(),
-                        ),
-                        ::rex::data::TerminalChunk::ChildExited { exit_code } => Event::default().event("exit").data(json!({ "code": exit_code }).to_string()),
-                        _ => continue,
-                    };
-                    if tx.send(Ok(ev)).await.is_err() {
+            match rex.terminal_stream(session, block).await {
+                Ok(Some(mut stream)) => {
+                    let hello = Event::default().event("hello").data(json!({ "mode": "live" }).to_string());
+                    if tx.send(Ok(hello)).await.is_err() {
+                        let _ = stream.close().await;
                         return;
                     }
+                    let mut ended_err = None;
+                    loop {
+                        let next = tokio::select! {
+                            _ = tx.closed() => break,
+                            r = stream.next() => r,
+                        };
+                        match next {
+                            Ok(Some(chunk)) => {
+                                let ev = match chunk {
+                                    ::rex::data::TerminalChunk::Output(bytes) => {
+                                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                        Event::default().event("data").data(json!({ "b64": b64 }).to_string())
+                                    }
+                                    ::rex::data::TerminalChunk::Resize(r) => Event::default().event("resize").data(json!({ "cols": r.cols, "rows": r.rows }).to_string()),
+                                    ::rex::data::TerminalChunk::Theme(t) => Event::default().event("theme").data(
+                                        json!({
+                                            "fg": t.foreground,
+                                            "bg": t.background,
+                                            "cursor": t.cursor,
+                                            "palette": t.palette,
+                                            "scheme": t.scheme,
+                                        })
+                                        .to_string(),
+                                    ),
+                                    ::rex::data::TerminalChunk::ChildExited { exit_code } => Event::default().event("exit").data(json!({ "code": exit_code }).to_string()),
+                                    _ => continue,
+                                };
+                                if tx.send(Ok(ev)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                ended_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = ended_err {
+                        say!("terminal stream for {block} ended with error: {e}");
+                    }
+                    let _ = stream.close().await;
+                    if !tx.is_closed() {
+                        let _ = tx.send(Ok(Event::default().event("end").data("{}"))).await;
+                    }
+                    return;
                 }
-                if !tx.is_closed() {
-                    let _ = tx.send(Ok(Event::default().event("end").data("{}"))).await;
+                Ok(None) => {}
+                Err(e) => {
+                    say!("terminal stream for {block} failed, falling back to snapshot polling: {e:#}");
                 }
-                return;
             }
         }
 
@@ -6745,5 +6737,226 @@ esac
             assert_eq!(notes_for(text).len(), 1, "consecutive steer {text:?} must record exactly once");
         }
         assert!(shared.lock().agents.by_block["block:agy-steer"].pending_prompts.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn local_hub_routes_use_rex_adapter_in_api_mode_including_live_terminal_stream() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        // Point WH_REX at a nonexistent binary so any accidental CLI spawn fails loudly.
+        let _env = crate::settings::EnvGuard::set(&[("WH_REX", Some(std::path::Path::new("/nonexistent/rex-cli-must-not-run")))]);
+
+        let world = json!({
+            "host_id": "host-s166",
+            "instance_id": "boot-s166",
+            "sessions": [{
+                "session_id": "session:wh",
+                "label": "wheelhouse",
+                "windows": [{
+                    "window_id": "window:ship",
+                    "label": "ship",
+                    "blocks": [{
+                        "block_id": "block:ship",
+                        "label": "ship",
+                        "cwd": "/w",
+                        "process": "claude",
+                        "pid": 1234,
+                        "screen": "screen line 1\nscreen line 2\n❯ ",
+                        "records": [{ "state": "idle", "app": "claude-code", "updated_at": "2026-12-29T00:00:00Z" }]
+                    }]
+                }]
+            }]
+        });
+        let mock = crate::worker::rex::mock::MockRex::start(world).await;
+        let adapter = crate::worker::rex::RexAdapter::with_endpoint(crate::worker::rex::RexSetting::Api, mock.server.endpoint());
+        adapter.choose().await;
+        let _adapter_guard = crate::worker::rex::TestAdapterGuard::install(adapter);
+
+        let mut core = crate::hub::test_core();
+        core.mirror.set_link(crate::runtime::Kind::Rex, true, None, true);
+        let sess = crate::mirror::Session {
+            runtime: crate::runtime::Kind::Rex,
+            session_id: "session:wh".into(),
+            label: "wheelhouse".into(),
+            windows: vec![crate::mirror::Window { window_id: "window:ship".into(), label: "ship".into() }],
+            host: None,
+            coverage: crate::mirror::Coverage::Complete,
+        };
+        let _ = core.mirror.apply_session(crate::mirror::SessionSnapshot {
+            session: sess,
+            blocks: vec![("block:ship".into(), "ship".into(), crate::mirror::TERMINAL.into(), Some("window:ship".into()))],
+        });
+        core.mirror.apply_pane_status(
+            "session:wh",
+            "block:ship",
+            vec![crate::mirror::Record { state: "idle".into(), app: Some("claude-code".into()), updated_at: Some("2026-12-29T00:00:00Z".into()), ..Default::default() }],
+            None,
+            None,
+        );
+        let agent = json!({ "app": "claude-code", "host": "local", "block": "block:ship", "rex_session": "wheelhouse", "pane": "ship" });
+        let docket = core.open(&Who::Hub, "S-166 API route test", json!({ "protocol": "agent", "agent": agent })).unwrap();
+        crate::agents::load(&mut core).unwrap();
+        let shared = Shared::new(core);
+        let app = router(shared.clone());
+
+        // 1. GET /screen goes through RexAdapter API.
+        let req = Request::builder().method("GET").uri(format!("/api/dockets/{docket}/screen?lines=40")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert!(body["text"].as_str().is_some_and(|t| t.contains("screen line 2")), "{body}");
+
+        // 2. POST /keys with y, n, escape goes through RexAdapter API.
+        let (st, _) = post_json(&app, &format!("/api/dockets/{docket}/keys"), json!({ "keys": ["y", "n", "escape"] })).await;
+        assert_eq!(st, StatusCode::OK);
+        let sent_keys: Vec<String> =
+            mock.read()["keys"].as_array().unwrap().iter().filter(|k| k["key"]["action"] == "press").filter_map(|k| k["key"]["key"].as_str().map(str::to_string)).collect();
+        assert_eq!(sent_keys, vec!["key_y", "key_n", "escape"]);
+
+        // 3. POST /open focuses pane via RexAdapter API.
+        let (st, _) = post_json(&app, &format!("/api/dockets/{docket}/open"), json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mock.read()["focused"], json!([{ "session": "session:wh", "block": "block:ship" }]));
+
+        // 4. POST /send pastes + presses Enter via RexAdapter API.
+        let (st, _) = post_json(&app, &format!("/api/dockets/{docket}/send"), json!({ "text": "Ping over API" })).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mock.read()["pasted"], json!([{ "block": "block:ship", "text": "Ping over API" }]));
+
+        // 4b. POST /send with steer:true steers a working agent via RexAdapter API.
+        mock.edit(|w| w["sessions"][0]["windows"][0]["blocks"][0]["records"][0]["state"] = json!("working"));
+        shared.lock().mirror.apply_pane_status(
+            "session:wh",
+            "block:ship",
+            vec![crate::mirror::Record { state: "working".into(), app: Some("claude-code".into()), updated_at: Some("2026-12-29T00:00:01Z".into()), ..Default::default() }],
+            None,
+            None,
+        );
+        let (st, steer_body) = post_json(&app, &format!("/api/dockets/{docket}/send"), json!({ "text": "Steer over API", "steer": true })).await;
+        assert_eq!(st, StatusCode::OK, "{steer_body}");
+        assert_eq!(steer_body["steered"], true);
+        assert_eq!(mock.read()["pasted"].as_array().unwrap().len(), 2);
+
+        // 4c. POST /approve checks live records + screen and sends key via RexAdapter API.
+        let perm_rec = json!({
+            "id": "",
+            "state": "blocked",
+            "kind": "permission",
+            "app": "claude-code",
+            "msg": "Run cargo test",
+            "updated_at": "2026-12-29T00:00:02Z"
+        });
+        mock.edit(|w| w["sessions"][0]["windows"][0]["blocks"][0]["records"] = json!([perm_rec]));
+        shared.lock().mirror.apply_pane_status(
+            "session:wh",
+            "block:ship",
+            vec![crate::mirror::Record {
+                id: String::new(),
+                state: "blocked".into(),
+                kind: Some("permission".into()),
+                app: Some("claude-code".into()),
+                msg: Some("Run cargo test".into()),
+                updated_at: Some("2026-12-29T00:00:02Z".into()),
+                ..Default::default()
+            }],
+            None,
+            None,
+        );
+        // Clear the permission record as soon as `block.event` receives the approval key so approve() returns quickly.
+        let mock_world_for_approve = mock.world.clone();
+        mock.server.on("block.event", move |p| {
+            let mut w = mock_world_for_approve.lock().unwrap();
+            if p["event"]["type"] == "key" {
+                w["sessions"][0]["windows"][0]["blocks"][0]["records"] = json!([{ "state": "working", "app": "claude-code", "updated_at": "2026-12-29T00:00:03Z" }]);
+                let arr = w["keys"].as_array_mut().unwrap();
+                arr.push(json!({ "block": p["block_id"], "key": p["event"]["payload"] }));
+                return Ok(json!({}));
+            }
+            Ok(json!({}))
+        });
+        let (st, app_body) =
+            post_json(&app, &format!("/api/dockets/{docket}/approve"), json!({ "record": "", "msg": "Run cargo test", "updated_at": "2026-12-29T00:00:02Z" })).await;
+        assert_eq!(st, StatusCode::OK, "{app_body}");
+        assert_eq!(app_body["cleared"], true);
+
+        // 4d. GET /picker reads live records + screen via RexAdapter API.
+        mock.edit(|w| {
+            w["sessions"][0]["windows"][0]["blocks"][0]["records"] =
+                json!([{ "id": "", "state": "blocked", "kind": "question", "app": "claude-code", "updated_at": "2026-12-29T00:00:04Z" }]);
+        });
+        shared.lock().mirror.apply_pane_status(
+            "session:wh",
+            "block:ship",
+            vec![crate::mirror::Record {
+                id: String::new(),
+                state: "blocked".into(),
+                kind: Some("question".into()),
+                app: Some("claude-code".into()),
+                updated_at: Some("2026-12-29T00:00:04Z".into()),
+                ..Default::default()
+            }],
+            None,
+            None,
+        );
+        let req = Request::builder().method("GET").uri(format!("/api/dockets/{docket}/picker")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pick_body: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(pick_body["since"], "2026-12-29T00:00:04Z");
+
+        // 5. POST /api/panes/name renames block via RexAdapter API.
+        let (st, _) = post_json(&app, "/api/panes/name", json!({ "block": "block:ship", "name": "ship-v2" })).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mock.read()["sessions"][0]["windows"][0]["blocks"][0]["label"], "ship-v2");
+
+        // 6. POST /terminal/input writes directly via com.superlogical.terminal.write.
+        let (st, _) = post_json(&app, &format!("/api/dockets/{docket}/terminal/input"), json!({ "data": "ls\r" })).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mock.read()["written"], json!([{ "block": "block:ship", "data": "ls\r" }]));
+
+        // 7. GET /terminal/stream emits hello: {"mode":"live"}, streams Output/Resize/Theme/Exit,
+        //    and detaches cleanly once the stream finishes.
+        let req = Request::builder().method("GET").uri(format!("/api/dockets/{docket}/terminal/stream")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mock_stream = tokio::time::timeout(Duration::from_secs(2), mock.next_terminal_stream()).await.expect("data.connect opened live stream");
+        assert!(mock.attached_sessions().contains("session:wh"));
+        mock_stream.push(b"\x1b[36mlive-vt\x1b[0m");
+        mock_stream.push_rex_message(json!({ "type": "resize", "cols": 100, "rows": 30 }));
+        mock_stream.push_rex_message(json!({ "type": "theme", "foreground": "#eeeeee", "background": "#111111", "scheme": "dark" }));
+        mock_stream.push_rex_message(json!({ "type": "child_exited", "exit_code": 0 }));
+        mock_stream.end(1000, "");
+        let sse_bytes = tokio::time::timeout(Duration::from_secs(3), axum::body::to_bytes(resp.into_body(), 1 << 20)).await.expect("SSE finished").unwrap();
+        let sse = String::from_utf8_lossy(&sse_bytes);
+        assert!(sse.contains("event: hello") && sse.contains("\"mode\":\"live\""), "expected live hello in SSE:\n{sse}");
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x1b[36mlive-vt\x1b[0m");
+        assert!(sse.contains(&expected_b64), "expected VT output chunk in SSE:\n{sse}");
+        assert!(sse.contains("event: resize") && sse.contains("\"cols\":100"), "expected resize in SSE:\n{sse}");
+        assert!(sse.contains("event: theme") && sse.contains("\"scheme\":\"dark\""), "expected theme in SSE:\n{sse}");
+        assert!(sse.contains("event: exit") && sse.contains("\"code\":0"), "expected exit in SSE:\n{sse}");
+        assert!(sse.contains("event: end"), "expected end in SSE:\n{sse}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !mock.attached_sessions().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "session.detach must run after live stream ends");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 8. When data.connect fails, /terminal/stream logs and falls back cleanly to mode: "poll".
+        mock.server.fail("data.connect", ::rex::ErrorCode::Internal, 500, "stream unavailable");
+        let req = Request::builder().method("GET").uri(format!("/api/dockets/{docket}/terminal/stream")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        use tokio_stream::StreamExt as _;
+        let mut data_stream = resp.into_body().into_data_stream();
+        let mut acc = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !acc.contains("event: data") {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for poll fallback SSE; got:\n{acc}");
+            if let Some(Ok(bytes)) = tokio::time::timeout(rem, data_stream.next()).await.expect("frame timeout") {
+                acc.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        assert!(acc.contains("\"mode\":\"poll\""), "expected poll fallback hello:\n{acc}");
+        assert!(mock.attached_sessions().is_empty(), "failed data.connect must still detach");
     }
 }

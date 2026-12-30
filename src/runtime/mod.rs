@@ -50,7 +50,10 @@ impl Kind {
 
     pub fn get(self) -> Runtime {
         match self {
-            Kind::Rex => Runtime::Rex(rex::Rex::default()),
+            Kind::Rex => match crate::worker::rex::active_adapter() {
+                Some(adapter) => Runtime::RexApi(adapter),
+                None => Runtime::Rex(rex::Rex::default()),
+            },
         }
     }
 }
@@ -74,7 +77,12 @@ pub fn note_host(block: &str, host: &str) {
 }
 
 /// The runtime of the pane or session `id`.
+/// Local Rex panes route through the installed worker's `RexAdapter` (using
+/// native `rex-rs` API when active), while `rex -S` remote hosts stay on CLI.
 pub fn for_id(id: &str) -> Runtime {
+    if rex::host_of(id).is_some() {
+        return Runtime::Rex(rex::Rex::default());
+    }
     of(id).get()
 }
 
@@ -424,16 +432,43 @@ pub enum Place<'a> {
 /// them its own way.
 pub type Key<'a> = &'a str;
 
-/// The runtime adapter (Rex).
+/// The runtime adapter (Rex: pure CLI, or the worker's `RexAdapter` which uses
+/// native `rex-rs` API for local panes when active and falls back to CLI).
 #[derive(Clone, Debug)]
 pub enum Runtime {
     Rex(rex::Rex),
+    RexApi(crate::worker::rex::RexAdapter),
 }
 
 impl Runtime {
+    /// Whether `(session, block)` belongs to a `rex -S` remote Rex host rather
+    /// than this Mac's local Rex server.
+    fn is_remote_host(session: &str, block: &str) -> bool {
+        rex::host_of(block).is_some() || rex::host_of(session).is_some()
+    }
+
     pub fn kind(&self) -> Kind {
         match self {
-            Runtime::Rex(_) => Kind::Rex,
+            Runtime::Rex(_) | Runtime::RexApi(_) => Kind::Rex,
+        }
+    }
+
+    /// Paste `text` (without Enter), routing local panes through `RexAdapter`
+    /// when active and `rex -S` hosts through the CLI.
+    pub async fn paste(&self, session: &str, block: &str, text: &str) -> Result<()> {
+        match self {
+            Runtime::RexApi(a) if !Self::is_remote_host(session, block) => a.paste(session, block, text).await,
+            Runtime::RexApi(_) => rex::Rex::default().paste(session, block, text).await,
+            Runtime::Rex(r) => r.paste(session, block, text).await,
+        }
+    }
+
+    /// Paste `text` and press Enter while the caller already holds [`Typing`].
+    async fn paste_and_enter(&self, session: &str, block: &str, text: &str) -> Result<()> {
+        match self {
+            Runtime::RexApi(a) if !Self::is_remote_host(session, block) => a.submit_unlocked(session, block, text).await,
+            Runtime::RexApi(_) => rex::Rex::default().submit(session, block, text).await,
+            Runtime::Rex(r) => r.submit(session, block, text).await,
         }
     }
 
@@ -449,9 +484,7 @@ impl Runtime {
             between_turns(&self.records(session, block).await?)?;
         }
         let text = plain(text);
-        match self {
-            Runtime::Rex(r) => r.submit(session, block, &text).await,
-        }
+        self.paste_and_enter(session, block, &text).await
     }
 
     pub async fn submit(&self, session: &str, block: &str, text: &str) -> Result<()> {
@@ -481,9 +514,7 @@ impl Runtime {
             anyhow::bail!("a turn started since");
         }
         let text = plain(text);
-        match self {
-            Runtime::Rex(r) => r.submit(session, block, &text).await,
-        }
+        self.paste_and_enter(session, block, &text).await
     }
 
     /// Type `text` into a dialog the agent is waiting on (its question's
@@ -493,9 +524,7 @@ impl Runtime {
     pub async fn type_into_dialog(&self, session: &str, block: &str, text: &str) -> Result<()> {
         let _typing = Typing::wait(block).await?;
         let text = plain(text);
-        match self {
-            Runtime::Rex(r) => r.submit(session, block, &text).await,
-        }
+        self.paste_and_enter(session, block, &text).await
     }
 
     /// Type `text` into an agent at work, for it to read at its next step:
@@ -506,9 +535,7 @@ impl Runtime {
         let records = self.records(session, block).await?;
         can_steer(&records)?;
         let text = plain(text);
-        match self {
-            Runtime::Rex(r) => r.submit(session, block, &text).await?,
-        }
+        self.paste_and_enter(session, block, &text).await?;
         if is_agy(&records) {
             self.agy_send_now(session, block).await;
         }
@@ -545,6 +572,8 @@ impl Runtime {
 
     pub async fn keys(&self, session: &str, block: &str, keys: &[Key<'_>]) -> Result<()> {
         match self {
+            Runtime::RexApi(a) if !Self::is_remote_host(session, block) => a.keys(session, block, keys).await,
+            Runtime::RexApi(_) => rex::Rex::default().send_keys(session, block, keys).await,
             Runtime::Rex(r) => r.send_keys(session, block, keys).await,
         }
     }
@@ -552,6 +581,8 @@ impl Runtime {
     /// The last `lines` lines of the pane, as plain text.
     pub async fn capture(&self, session: &str, block: &str, lines: usize) -> Result<String> {
         match self {
+            Runtime::RexApi(a) if !Self::is_remote_host(session, block) => a.capture(session, block, lines).await,
+            Runtime::RexApi(_) => rex::Rex::default().capture(session, block, lines).await,
             Runtime::Rex(r) => r.capture(session, block, lines).await,
         }
     }
@@ -560,6 +591,8 @@ impl Runtime {
     /// from the mirror (the approval guard).
     pub async fn records(&self, session: &str, block: &str) -> Result<Vec<Record>> {
         match self {
+            Runtime::RexApi(a) if !Self::is_remote_host(session, block) => a.records(session, block).await,
+            Runtime::RexApi(_) => rex::Rex::default().records(session, block).await,
             Runtime::Rex(r) => r.records(session, block).await,
         }
     }
@@ -572,37 +605,60 @@ impl Runtime {
     /// Naming it after it's made never fails the open.
     #[allow(clippy::too_many_arguments)]
     pub async fn open(&self, session: Option<&str>, name: &str, label: &str, cwd: &str, argv: &[String], place: Place<'_>, on: Option<&str>) -> Result<Created> {
-        match self {
-            Runtime::Rex(r) => {
-                let r = match on {
-                    Some(h) => rex::Rex::on(Some(h)),
-                    None => r.clone(),
-                };
-                let c = match session {
-                    Some(sid) => {
-                        let split = match place {
-                            Place::Tab => None,
-                            Place::Beside { anchor, dir } => Some((dir, anchor)),
-                        };
-                        r.run_in(sid, label, cwd, argv, split).await?
-                    }
-                    None => {
-                        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-                        r.start(None, name, label, cwd, &a).await?
-                    }
-                };
-                // Calls about it go to its server from now on: the one it
-                // was opened on, or the one its session was already on.
-                let server = r.server.clone().or_else(|| rex::host_of(&c.session_id));
-                rex::remember(&c.session_id, server.as_deref());
-                rex::remember(&c.block_id, server.as_deref());
-                Ok(c)
-            }
+        let remote_session = session.is_some_and(|s| rex::host_of(s).is_some());
+        if let Runtime::RexApi(a) = self
+            && on.is_none()
+            && !remote_session
+        {
+            let (wire_place, anchor) = match place {
+                Place::Tab => (crate::execution::wire::Place::Tab, None),
+                Place::Beside { anchor, dir } => (
+                    crate::execution::wire::Place::Beside { anchor: crate::execution::ids::BindingId(crate::execution::ids::Id128::from_bytes([0; 16])), dir: dir.to_string() },
+                    Some(anchor),
+                ),
+            };
+            let req = crate::worker::rex::CreateReq { session_label: name, session, label, cwd, argv, place: &wire_place, anchor, idempotency_key: None };
+            return match a.create(&req).await {
+                crate::execution::journal::CreateOutcome::Created { session, window, block } => {
+                    rex::remember(&session, None);
+                    rex::remember(&block, None);
+                    Ok(Created { session_id: session, window_id: window, block_id: block })
+                }
+                crate::execution::journal::CreateOutcome::Unknown { why } => Err(MaybeCreated(why).into()),
+                crate::execution::journal::CreateOutcome::Pending => Err(MaybeCreated("Rex create did not settle".into()).into()),
+                crate::execution::journal::CreateOutcome::NotCreated { why } => Err(anyhow::anyhow!(why)),
+            };
         }
+        let r = match (self, on) {
+            (_, Some(h)) => rex::Rex::on(Some(h)),
+            (Runtime::Rex(r), None) => r.clone(),
+            (Runtime::RexApi(_), None) => rex::Rex::default(),
+        };
+        let c = match session {
+            Some(sid) => {
+                let split = match place {
+                    Place::Tab => None,
+                    Place::Beside { anchor, dir } => Some((dir, anchor)),
+                };
+                r.run_in(sid, label, cwd, argv, split).await?
+            }
+            None => {
+                let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+                r.start(None, name, label, cwd, &a).await?
+            }
+        };
+        // Calls about it go to its server from now on: the one it
+        // was opened on, or the one its session was already on.
+        let server = r.server.clone().or_else(|| rex::host_of(&c.session_id));
+        rex::remember(&c.session_id, server.as_deref());
+        rex::remember(&c.block_id, server.as_deref());
+        Ok(c)
     }
 
     pub async fn close(&self, session: &str, block: &str) -> Result<()> {
         match self {
+            Runtime::RexApi(a) if !Self::is_remote_host(session, block) => a.close(session, block).await,
+            Runtime::RexApi(_) => rex::Rex::default().close_block(session, block).await,
             Runtime::Rex(r) => r.close_block(session, block).await,
         }
     }
@@ -610,6 +666,8 @@ impl Runtime {
     /// Name a pane, so others reach it by that name.
     pub async fn rename(&self, session: &str, block: &str, name: &str) -> Result<()> {
         match self {
+            Runtime::RexApi(a) if !Self::is_remote_host(session, block) => a.rename(session, block, name).await,
+            Runtime::RexApi(_) => rex::Rex::default().rename_block(session, block, name).await,
             Runtime::Rex(r) => r.rename_block(session, block, name).await,
         }
     }
@@ -617,6 +675,8 @@ impl Runtime {
     /// Bring the pane to the front in Rex.
     pub async fn focus(&self, session: &str, block: &str, window: Option<&str>) -> Result<()> {
         match self {
+            Runtime::RexApi(a) if !Self::is_remote_host(session, block) => a.focus(session, block, window).await,
+            Runtime::RexApi(_) => rex::Rex::default().focus(session, block, window).await,
             Runtime::Rex(r) => r.focus(session, block, window).await,
         }
     }

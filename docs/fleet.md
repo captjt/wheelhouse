@@ -938,15 +938,50 @@ A worker drives its Rex one of two ways, set by `execution.rex` on each Mac:
 
 | Value | Drives Rex by |
 | --- | --- |
-| `auto` (the default) | Rex's API when Rex answers on it, and the `rex` command otherwise, or when `WH_REX` is set (the tests' fake Rex). After 3 failed reconnects to the API in a row, it goes back to the command until Rex or the hub restarts |
+| `auto` (the default) | Rex's API (`rex-rs`, API revision 31) when Rex answers on it, and the `rex` command otherwise, or when `WH_REX` is set (the tests' fake Rex). After 3 failed reconnects to the API in a row, it goes back to the command until Rex or the hub restarts |
 | `api` | The API only. A failure to connect is the worker's fault, shown by `wh worker status` and `wh doctor` |
 | `cli` | The `rex` command, always |
 
-The choice is made at boot, at each Rex restart, and whenever
-`execution.rex` or a worker's live `config.v1` setting changes (no restart
-required). It also moves the hub's own follower of its local Rex to the
-API. `wh worker status` and `wh workers ls` show which is in use, and why.
-Rex hosts reached with `rex -S` stay on the command.
+How the API backend behaves:
+
+- **Live backend switching (no restart):** The choice is made on first use, at
+  each Rex restart, and whenever `execution.rex` (`settings.json` /
+  `worker.json`) or a worker's managed `config.v1` setting changes. Switching
+  to `cli` updates `in_use()` and bumps the switch watcher immediately;
+  switching to `api` or `auto` re-evaluates off-lock while keeping the
+  previous backend reported until the new choice settles, then wakes active
+  followers (`follow_on`, `follow_mirror`) and worker links
+  (`until_switched_from`) to switch and re-register their `RuntimeCap`
+  promptly.
+- **Zero CLI subprocesses for local panes:** While API mode is active, both
+  the embedded worker and every local hub operation routed through
+  `runtime::for_id` / `runtime::Kind::Rex` — `/screen`, `/keys`, `/send`,
+  `/steer`, `/approve`, `/picker`, `/open`, `/terminal/input`,
+  `/terminal/stream`, pane rename, message delivery, close, and local pane
+  creation (using `req.session` fast-path before falling back to
+  `session.list`) — run over `RexAdapter`'s `rex-rs` connection without
+  spawning `rex` CLI subprocesses. Basic Rex hosts reached with `rex -S` stay
+  on the command.
+- **Live `rex.data.terminal.v1` Ghostty streams (`session.attach`):** Because
+  Rex's `data.connect` requires an explicit `session.attach` (beyond
+  `session.attach_all`), `ApiRex` holds a refcounted per-session
+  `SessionAttachGuard` on the shared `wheelhouse-worker` connection: the first
+  live stream on a session sends `session.attach`, concurrent streams on other
+  blocks in that session share the attachment, and closing or dropping the
+  last stream sends `session.detach` so idle sessions keep zero Wheelhouse
+  clients in `session.list_clients`. Because Rex allows one `data.connect`
+  stream per `(client, block, data_ref_id)`, a concurrent second viewer of the
+  exact same block (e.g. phone and Mac browser open on one docket) opens a
+  dedicated ephemeral `wheelhouse-terminal` client that detaches and closes on
+  exit. Stream failures are logged and fall back cleanly to snapshot polling.
+- **Local socket hygiene:** Matching CLI `Rex::command()` (which strips
+  `REX_SERVER`), `ApiRex` always dials this Mac's default local Rex Unix
+  socket (`Endpoint::default_socket()`) rather than inheriting an ambient
+  `REX_SERVER` from a parent Rex pane (such as a remote `wss://` URL). Set
+  `WH_REX_ENDPOINT` only when explicitly pointing a scratch hub or benchmark
+  at a non-default local Rex socket.
+
+`wh worker status` and `wh workers ls` show which backend is in use, and why.
 
 ### Storage
 
@@ -1057,8 +1092,14 @@ The bad ones that need you show in the Inbox's Attention too.
 - **An agent's entries on a worker are labeled after the control plane**:
   an agent running on `mbp` signs as `claude-code@studio`. Which worker ran
   it is in the run and its `claim`.
-- **Antigravity hasn't run on the API backend on real hardware.** Claude
-  Code has, on both Macs.
+- **Hardware qualification on live Studio/`mbp` for Antigravity and Codex on
+  API mode is pending rollout.** Claude Code has run on the API backend on
+  both Macs, and native API operations (including refcounted `session.attach`
+  live `rex.data.terminal.v1` streaming, `Terminal::write`, `key_event` parity
+  for plain/kitty modes, and live `cli` <-> `api` toggling) are verified
+  against a real scratch Rex 1.0.1 server (`--ignored` scratch-Rex suite).
+  Live Studio/`mbp` rollout under `execution.rex = "auto"` across Antigravity
+  and Codex follows separately.
 - **Codex and Pi prompts stay in-pane.** Claude Code permission prompts,
   trust dialogs, and question pickers, plus Antigravity permission prompts,
   can be answered remotely from either app; Codex and Pi interactive prompts
