@@ -7126,4 +7126,76 @@ esac
         assert!(acc.contains("\"mode\":\"poll\""), "expected poll fallback hello:\n{acc}");
         assert!(mock.attached_sessions().is_empty(), "failed data.connect must still detach");
     }
+
+    /// Saving `execution.rex` via `POST /api/settings` (including clearing back
+    /// to the default `null` → `"auto"`) and restoring a prior `settings.json`
+    /// via `POST /api/settings/history/restore` must hot-reload the hub's
+    /// embedded worker `RexAdapter` live without requiring a hub restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_change_and_history_restore_hot_reload_embedded_worker_rex_backend() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-rex-live-settings-{}", crate::control::store::new_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let settings_file = dir.0.join("settings.json");
+        std::fs::write(&settings_file, "{\"execution\":{\"rex\":\"cli\"}}\n").unwrap();
+        let _env = crate::settings::EnvGuard::set(&[("WH_CONFIG", Some(dir.0.as_path())), ("WH_SETTINGS", Some(settings_file.as_path())), ("WH_REX", None)]);
+
+        let mock = crate::worker::rex::mock::MockRex::start(json!({ "sessions": [] })).await;
+        let adapter = crate::worker::rex::RexAdapter::with_endpoint(crate::worker::rex::RexSetting::Cli, mock.server.endpoint());
+        adapter.choose().await;
+        assert_eq!(adapter.in_use().backend, "cli");
+
+        let mut ws = crate::worker::Settings::new(std::path::PathBuf::from("/bin/true"), dir.0.join("wh.sock"));
+        ws.use_local_config = true;
+        ws.worker_config_path = Some(dir.0.join("worker.json"));
+        let worker = crate::worker::Worker::open(&dir.0.join("worker"), ws, std::sync::Arc::new(crate::worker::observe::Later::default()), adapter).unwrap();
+
+        let mut core = crate::hub::test_core();
+        core.runs.worker = Some(worker.clone());
+        let app = router(Shared::new(core));
+
+        let wait_backend = |w: &crate::worker::Worker, want: &'static str| {
+            let w = w.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                while w.rex.in_use().backend != want {
+                    assert!(tokio::time::Instant::now() < deadline, "timed out waiting for backend {want}; got {:?}", w.rex.in_use());
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }
+        };
+
+        // 1. Live switch cli -> auto (resolves to api on MockRex).
+        let (st, v) = post_json(&app, "/api/settings", json!({ "execution": { "rex": "auto" } })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        wait_backend(&worker, "api").await;
+
+        // 2. Live switch auto -> cli.
+        let (st, v) = post_json(&app, "/api/settings", json!({ "execution": { "rex": "cli" } })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        wait_backend(&worker, "cli").await;
+
+        // 3. Clearing execution.rex to null falls back to schema default "auto" (api), not boot initial_rex (cli).
+        let (st, v) = post_json(&app, "/api/settings", json!({ "execution": { "rex": null } })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        wait_backend(&worker, "api").await;
+
+        // 4. Restoring a history snapshot containing `"rex": "cli"` switches live back to cli.
+        let (st, hist) = get_json(&app, "/api/settings/history").await;
+        assert_eq!(st, StatusCode::OK, "{hist}");
+        let cli_id = hist
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|e| {
+                let id = e["id"].as_str()?;
+                let text = crate::settings::history::read(id).ok()?;
+                text.contains("\"cli\"").then(|| id.to_string())
+            })
+            .expect("history entry with cli");
+        let base_hash = crate::execution::ids::Digest::of(&std::fs::read(&settings_file).unwrap()).hex().to_string();
+        let (st, v) = post_json(&app, "/api/settings/history/restore", json!({ "id": cli_id, "base": base_hash })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        wait_backend(&worker, "cli").await;
+    }
 }

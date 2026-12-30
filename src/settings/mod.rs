@@ -828,6 +828,9 @@ fn apply_change_with_hooks<F: FnOnce()>(
     if has_file_patch && changed.iter().any(|k| k.starts_with("memory.")) {
         crate::memory_find::reset_llm_cache();
     }
+    if has_file_patch {
+        reload_local_worker_if_needed(shared, &changed);
+    }
 
     let touches_non_ui = file_patch.as_object().is_some_and(|m| m.keys().any(|k| k != "ui"));
     let version = {
@@ -924,11 +927,15 @@ pub fn restore_history_with_hub(shared: &Shared, id: &str, base: &str) -> Result
     }
     let restored = history::restore(id, base)?;
     if let Some(parsed) = restored.parsed_settings {
+        shared.reload_auth_cfg(&parsed);
         watch_state.note_settings_written(parsed);
     } else if restored.file == "review.lua" || restored.file == "build.lua" {
         watch_state.note_lua_written();
     } else if let Some(d) = &restored.doc {
         watch_state.note_doc_written(&d.path);
+    }
+    if restored.file == "settings.json" {
+        reload_local_worker_if_needed(shared, &restored.changed);
     }
     let version = {
         let mut core = shared.lock();
@@ -948,6 +955,16 @@ pub fn restore_history_with_hub(shared: &Shared, id: &str, base: &str) -> Result
         "changed": restored.changed,
         "doc": restored.doc.map(|d| d.json(true)),
     }))
+}
+
+fn reload_local_worker_if_needed(shared: &Shared, changed: &[String]) {
+    if !changed.iter().any(|k| k == "file:settings.json" || k.starts_with("execution.") || k.starts_with("power.")) {
+        return;
+    }
+    let w = { shared.lock().runs.worker.clone() }.or_else(crate::worker::installed);
+    if let Some(w) = w {
+        w.reload_local_config();
+    }
 }
 
 fn short_val(v: &Value) -> String {
