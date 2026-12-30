@@ -1786,6 +1786,26 @@ struct WorkerView: Hashable, Sendable, Codable, Identifiable {
         WorkerConfigSyncStatus.from(desired: config, report: configReport)
     }
 
+    func buildSkew(against controlCommit: String?) -> WorkerBuildSkew {
+        let cc = WorkerConfigReport.usableCommit(controlCommit)
+        if kind == .embedded {
+            return .current
+        }
+        guard let cc, let report = configReport else {
+            return .unknown
+        }
+        guard let rawCommit = report.commit else {
+            return .legacy(controlCommit: cc)
+        }
+        guard let wc = WorkerConfigReport.usableCommit(rawCommit) else {
+            return .unknown
+        }
+        if WorkerConfigReport.commitsDiffer(wc, cc) {
+            return .skewed(workerCommit: wc, controlCommit: cc)
+        }
+        return .current
+    }
+
     var seenWords: String {
         let why = observation.reason.map { ": \(words($0))" } ?? ""
         return "\(words(observation.quality))\(why)"
@@ -1908,6 +1928,40 @@ struct WorkerActionView: Hashable, Sendable, Identifiable {
 
 struct WorkersListResponse: Hashable, Sendable, Codable {
     let workers: [WorkerView]
+    var controlCommit: String?
+
+    enum CodingKeys: String, CodingKey {
+        case workers
+        case controlCommit = "control_commit"
+    }
+
+    init(workers: [WorkerView], controlCommit: String? = nil) {
+        self.workers = workers
+        self.controlCommit = controlCommit
+    }
+}
+
+extension Collection where Element == WorkerView {
+    /// Control-plane build commit derived from the embedded worker's `config_report.commit`.
+    var controlPlaneCommit: String? {
+        first(where: { $0.kind == .embedded }).flatMap { WorkerConfigReport.usableCommit($0.configReport?.commit) }
+    }
+}
+
+enum WorkerBuildSkew: Equatable, Sendable {
+    case current
+    case skewed(workerCommit: String, controlCommit: String)
+    case legacy(controlCommit: String)
+    case unknown
+
+    static let updateCommand = "git pull && just update"
+
+    var isOutdated: Bool {
+        switch self {
+        case .skewed, .legacy: true
+        case .current, .unknown: false
+        }
+    }
 }
 
 // MARK: - Centralized per-worker configuration (`config.v1`) & local worker enroll/leave
@@ -2040,11 +2094,13 @@ struct WorkerConfigReport: Hashable, Sendable, Codable {
     var lockedKeys: [String]
     var slotsCeiling: UInt32?
     var version: String?
+    var commit: String?
+    var branch: String?
     var rexBackend: String?
     var rexReason: String?
 
     enum CodingKeys: String, CodingKey {
-        case local, effective, version
+        case local, effective, version, commit, branch
         case appliedRevision = "applied_revision"
         case lockedKeys = "locked_keys"
         case slotsCeiling = "slots_ceiling"
@@ -2059,6 +2115,8 @@ struct WorkerConfigReport: Hashable, Sendable, Codable {
         lockedKeys: [String] = [],
         slotsCeiling: UInt32? = nil,
         version: String? = nil,
+        commit: String? = nil,
+        branch: String? = nil,
         rexBackend: String? = nil,
         rexReason: String? = nil
     ) {
@@ -2068,6 +2126,8 @@ struct WorkerConfigReport: Hashable, Sendable, Codable {
         self.lockedKeys = lockedKeys
         self.slotsCeiling = slotsCeiling
         self.version = version
+        self.commit = commit
+        self.branch = branch
         self.rexBackend = rexBackend
         self.rexReason = rexReason
     }
@@ -2080,8 +2140,56 @@ struct WorkerConfigReport: Hashable, Sendable, Codable {
         lockedKeys = try c.decodeIfPresent([String].self, forKey: .lockedKeys) ?? []
         slotsCeiling = try c.decodeIfPresent(UInt32.self, forKey: .slotsCeiling)
         version = try c.decodeIfPresent(String.self, forKey: .version)
+        commit = try c.decodeIfPresent(String.self, forKey: .commit)
+        branch = try c.decodeIfPresent(String.self, forKey: .branch)
         rexBackend = try c.decodeIfPresent(String.self, forKey: .rexBackend)
         rexReason = try c.decodeIfPresent(String.self, forKey: .rexReason)
+    }
+
+    static func usableCommit(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed.lowercased() == "unknown" ? nil : trimmed
+    }
+
+    static func shortCommit(_ raw: String?) -> String? {
+        usableCommit(raw).map { String($0.prefix(7)) }
+    }
+
+    static func commitsDiffer(_ workerCommit: String?, _ controlCommit: String?) -> Bool {
+        guard let w = usableCommit(workerCommit)?.lowercased(),
+              let c = usableCommit(controlCommit)?.lowercased()
+        else { return false }
+        if w == c { return false }
+        let isHex: (String) -> Bool = { s in
+            s.count >= 7 && s.unicodeScalars.allSatisfy {
+                ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f")
+            }
+        }
+        if isHex(w) && isHex(c) && (w.hasPrefix(c) || c.hasPrefix(w)) {
+            return false
+        }
+        return true
+    }
+
+    var shortCommit: String? {
+        Self.shortCommit(commit)
+    }
+
+    var versionDisplay: String? {
+        let ver = version?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let verPart = (ver?.isEmpty == false) ? ver : nil
+        let shaPart = shortCommit
+        let br = Self.usableCommit(branch)
+        let base: String?
+        switch (verPart, shaPart) {
+        case let (v?, s?): base = "\(v) (\(s))"
+        case let (v?, nil): base = v
+        case let (nil, s?): base = s
+        case (nil, nil): base = nil
+        }
+        guard let base else { return nil }
+        if let br { return "\(base) · \(br)" }
+        return base
     }
 }
 
@@ -2386,18 +2494,24 @@ struct LocalWorkerStatus: Hashable, Sendable, Codable {
     let worker: String
     let key: String
     let boot: String
+    var version: String?
+    var commit: String?
+    var branch: String?
     let backend: String
     var rex: LocalWorkerRexStatus?
     var links: [LocalWorkerLinkStatus]
     let live: UInt64
 
-    enum CodingKeys: String, CodingKey { case worker, key, boot, backend, rex, links, live }
+    enum CodingKeys: String, CodingKey { case worker, key, boot, version, commit, branch, backend, rex, links, live }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         worker = try c.decode(String.self, forKey: .worker)
         key = try c.decode(String.self, forKey: .key)
         boot = try c.decode(String.self, forKey: .boot)
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        commit = try c.decodeIfPresent(String.self, forKey: .commit)
+        branch = try c.decodeIfPresent(String.self, forKey: .branch)
         backend = try c.decode(String.self, forKey: .backend)
         rex = try c.decodeIfPresent(LocalWorkerRexStatus.self, forKey: .rex)
         links = try c.decodeIfPresent([LocalWorkerLinkStatus].self, forKey: .links) ?? []

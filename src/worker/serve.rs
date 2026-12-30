@@ -378,6 +378,9 @@ async fn mode_route(State(st): State<AppState>) -> Response {
         "mode": "worker",
         "worker": st.worker.worker,
         "control": control,
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env!("WH_COMMIT"),
+        "branch": env!("WH_BRANCH"),
     }))
     .into_response()
 }

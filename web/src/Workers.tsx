@@ -3,6 +3,7 @@ import {
   canEditGrant,
   canEditWorkerConfig,
   canRotateWorker,
+  controlPlaneCommit,
   diskWords,
   elsewhereWords,
   getWorkerConfig,
@@ -21,10 +22,13 @@ import {
   sendInvite,
   sendRotateInvite,
   sendWorkerCommand,
+  shortCommit,
   TTLS,
+  WORKER_UPDATE_COMMAND,
   workerActions,
   workerActionView,
   workerAttemptItems,
+  workerBuildSkew,
   workerCommandReady,
   workerConfigKeySource,
   workerConfigPatchProblem,
@@ -32,6 +36,7 @@ import {
   workerConfigSourceTone,
   workerConfigSyncStatus,
   workerDoneWords,
+  workerVersionText,
   type Elsewhere,
   type GrantAsk,
   type Invited,
@@ -78,7 +83,7 @@ export function WorkersSection({ initialWorker }: { initialWorker?: string }) {
   const { workers: feedWorkers, resyncing, error: feedError, reload: reloadFeed } = useWorkers();
   const { pools: feedPools } = usePools();
   // Fallback read when feed hasn't populated yet or hub doesn't serve the feed.
-  const { data: legacyData, error: legacyError, reload: reloadLegacy } = useData<{ workers: WorkerView[] }>(
+  const { data: legacyData, error: legacyError, reload: reloadLegacy } = useData<{ workers: WorkerView[]; control_commit?: string | null }>(
     feedWorkers === undefined && !resyncing ? "/api/v1/workers" : null,
     followRuns,
     { every: DETAIL_EVERY },
@@ -91,6 +96,7 @@ export function WorkersSection({ initialWorker }: { initialWorker?: string }) {
   }, [initialWorker]);
 
   const workers = feedWorkers ?? legacyData?.workers;
+  const controlCommit = controlPlaneCommit(workers, legacyData?.control_commit);
   const error = feedError ?? legacyError;
   const hostPoolNames = (feedPools ?? []).filter((p) => p.kind === "host").map((p) => p.name);
   const reloadAll = () => {
@@ -135,6 +141,7 @@ export function WorkersSection({ initialWorker }: { initialWorker?: string }) {
             <WorkerRow
               key={w.worker}
               w={w}
+              controlCommit={controlCommit}
               hostPools={hostPoolNames}
               open={open === w.worker}
               onToggle={() => setOpen(open === w.worker ? null : w.worker)}
@@ -328,12 +335,14 @@ function CommandLine({ text, onCopy }: { text: string; onCopy: (t: string, el: H
 
 function WorkerRow({
   w,
+  controlCommit,
   hostPools,
   open,
   onToggle,
   onChanged,
 }: {
   w: WorkerView;
+  controlCommit: string | null;
   hostPools: string[];
   open: boolean;
   onToggle: () => void;
@@ -343,6 +352,7 @@ function WorkerRow({
   const pools = w.pools ?? w.grant?.pools ?? [];
   const backend = w.config_report?.rex_backend ?? w.runtimes?.[0]?.backend;
   const sync = workerConfigSyncStatus({ desired: w.config, report: w.config_report });
+  const skew = workerBuildSkew(w, controlCommit);
   return (
     <li className={`worker-row${open ? " open" : ""}`}>
       <button className="worker-line" onClick={onToggle} aria-expanded={open}>
@@ -351,6 +361,7 @@ function WorkerRow({
           <span className={`run-chip run-${workerTone(w)}`}>{w.state}</span>
           {backend && <span className="run-chip run-idle where-kind-chip">{backend}</span>}
           {!sync.synced && <span className="run-chip run-warn where-kind-chip">pending sync</span>}
+          {skew.outdated && <span className="run-chip run-warn where-kind-chip">outdated</span>}
           {pools.map((p) => (
             <span key={p} className="run-chip run-progress where-kind-chip">
               {p}
@@ -364,7 +375,7 @@ function WorkerRow({
           {w.observation.quality === "unreachable" && w.last_seen_at ? `, last heard ${since(w.last_seen_at)}` : ""} · {slotsWords(w)}
         </span>
       </button>
-      {open && <WorkerDetail id={w.worker} fallback={w} hostPools={hostPools} onChanged={onChanged} />}
+      {open && <WorkerDetail id={w.worker} fallback={w} controlCommit={controlCommit} hostPools={hostPools} onChanged={onChanged} />}
     </li>
   );
 }
@@ -375,14 +386,17 @@ type DetailPanel = null | { kind: "action"; action: WorkerAction } | { kind: "gr
 function WorkerDetail({
   id,
   fallback,
+  controlCommit,
   hostPools,
   onChanged,
 }: {
   id: string;
   fallback: WorkerView;
+  controlCommit: string | null;
   hostPools: string[];
   onChanged: () => void;
 }) {
+  const toast = useToast();
   // Refresh full WorkerView (live attempts, link stats) on the 10 s timer or when this worker changes in the feed.
   const { data: liveW, error, reload } = useData<WorkerView>(`/api/v1/workers/${encodeURIComponent(id)}`, "none", { every: DETAIL_EVERY });
   const wSeq = runBook.workerSeq(id);
@@ -411,11 +425,21 @@ function WorkerDetail({
   const attempts = workerAttemptItems(w);
   const disk = diskWords(w.capacity?.disk_free_mb ?? caps?.limits?.disk_free_mb);
   const report = w.config_report ?? null;
+  const versionText = workerVersionText(report);
+  const skew = workerBuildSkew(w, controlCommit);
   const sync = workerConfigSyncStatus({ desired: w.config, report });
   const acts = workerActions(w);
   const canGrant = canEditGrant(w);
   const canConfig = canEditWorkerConfig(w);
   const canRotate = canRotateWorker(w);
+
+  const copyUpdateCommand = (text: string, el: HTMLElement | null) =>
+    (navigator.clipboard?.writeText(text) ?? Promise.reject(new Error("no clipboard"))).then(
+      () => toast("Copied the command"),
+      () => {
+        if (el) window.getSelection()?.selectAllChildren(el);
+      },
+    );
 
   const done = () => {
     setPanel(null);
@@ -429,6 +453,24 @@ function WorkerDetail({
       {w.quarantine_reason && (
         <div className="callout callout-blocked run-said" role="alert">
           Quarantined: {w.quarantine_reason}
+        </div>
+      )}
+      {skew.outdated && (
+        <div className="callout callout-blocked run-said" role="status">
+          <p>
+            {skew.status === "skewed" ? (
+              <>
+                Build mismatch on {w.label}: running <span className="mono-s">{shortCommit(skew.workerCommit)}</span> while the control plane is{" "}
+                <span className="mono-s">{shortCommit(skew.controlCommit)}</span>. Update on {w.label}:
+              </>
+            ) : (
+              <>
+                Older build on {w.label}: commit not reported (control plane is <span className="mono-s">{shortCommit(skew.controlCommit)}</span>). Update on{" "}
+                {w.label}:
+              </>
+            )}
+          </p>
+          <CommandLine text={WORKER_UPDATE_COMMAND} onCopy={(t, el) => void copyUpdateCommand(t, el)} />
         </div>
       )}
       {missingHooks.length > 0 && (
@@ -445,10 +487,13 @@ function WorkerDetail({
           {w.enrollment && w.kind !== "embedded" ? ` · enrollment ${w.enrollment}` : ""}
           {w.revision != null ? ` · rev ${w.revision}` : ""}
         </dd>
-        {report?.version && (
+        {versionText && (
           <>
             <dt>version</dt>
-            <dd className="mono-s">{report.version}</dd>
+            <dd className="mono-s">
+              {versionText}
+              {report?.branch && report.branch !== "unknown" && <span className="muted"> · {report.branch}</span>}
+            </dd>
           </>
         )}
         <dt>config</dt>

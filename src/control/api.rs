@@ -1035,7 +1035,7 @@ async fn workers_list(State(shared): State<Shared>) -> Response {
         Ok(out)
     });
     match res {
-        Ok(ws) => Json(json!({ "workers": ws })).into_response(),
+        Ok(ws) => Json(json!({ "workers": ws, "control_commit": env!("WH_COMMIT") })).into_response(),
         Err(e) => error(as_api(e)),
     }
 }

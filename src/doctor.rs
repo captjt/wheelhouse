@@ -251,7 +251,7 @@ fn fleet_lines(v: &Value) -> Vec<(&'static str, String, String, Option<String>)>
             };
             let what = match c["check"].as_str().unwrap_or("fleet") {
                 "control_plane" => "control",
-                "workers_reporting" | "quarantined_worker" | "disk" | "command_backlog" => "workers",
+                "workers_reporting" | "quarantined_worker" | "disk" | "command_backlog" | "worker_version" => "workers",
                 "duplicate_rex" | "rex_backend" => "rex",
                 "rotation" => "key",
                 "clock_skew" => "clocks",
@@ -457,6 +457,7 @@ mod tests {
         let v = serde_json::json!({ "checks": [
             { "check": "control_plane", "level": "ok", "text": "control plane c9f0f895, its own worker linked" },
             { "check": "workers_reporting", "level": "warn", "text": "mbp hasn't reported for 12 min", "fix": "wake it, or wh workers drain mbp" },
+            { "check": "worker_version", "level": "warn", "text": "mbp is on commit b1c7cf6 (control plane is f231cc413a)", "fix": "On mbp: git pull && just update" },
             { "check": "duplicate_rex", "level": "bad", "text": "mbp and mini report the same Rex", "fix": "wh workers revoke mini" },
             { "check": "invites", "level": "note", "text": "1 invite expired unused (mini)", "fix": "none: they're dead" },
             { "check": "effects", "level": "bad", "text": "effect 5ff69b3a (D-40 pr create on acme/api#88) has been unknown for 15 min", "fix": "wh effect show 5ff69b3a, then wh effect resolve 5ff69b3a --as confirmed|failed --reason TEXT" },
@@ -470,6 +471,7 @@ mod tests {
             [
                 ("ok", "control", "control plane c9f0f895, its own worker linked"),
                 ("warn", "workers", "mbp hasn't reported for 12 min"),
+                ("warn", "workers", "mbp is on commit b1c7cf6 (control plane is f231cc413a)"),
                 ("bad", "rex", "mbp and mini report the same Rex"),
                 ("note", "invites", "1 invite expired unused (mini)"),
                 ("bad", "effects", "effect 5ff69b3a (D-40 pr create on acme/api#88) has been unknown for 15 min"),

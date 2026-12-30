@@ -249,6 +249,10 @@ pub struct WorkerConfigReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rex_backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rex_reason: Option<String>,

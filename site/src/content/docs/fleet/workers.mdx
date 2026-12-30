@@ -122,6 +122,7 @@ In Wheelhouse.app, it's the **Workers** tab of Settings:
 
   ```txt
   Worker 5f0c2a9b · 0 live
+    Build: 0.1.0 (f231cc413a) · main
     Rex: api · host 9d41c7e2a0b3
     https://studio.<tailnet>.ts.net:7500 as mbp · linked · last exchange 4 s ago · enrollment 1
   ```
@@ -259,6 +260,49 @@ refused while a worker, an unused invite or a live run names it. Settings →
 
 <Shot name="fleet-pools" alt="Settings, Pools, on the Mac Studio: the host pool mac, The Macs, with 1 member, for projects acme/* and any role, its member mbp, and Edit and Remove; Add host pool above it" />
 
+## Keeping workers up to date
+
+Every worker reports its build version, commit, and branch back to the
+Studio alongside its config report. When a worker lags behind the Studio's
+build commit:
+
+- `wh doctor` warns under `workers` with the worker commit, Studio commit,
+  and upgrade command (and notes older builds that don't report a commit
+  yet).
+- `wh workers ls` marks skewed workers with `[outdated: <sha>]`, `wh
+  workers show mbp` displays `Build: 0.1.0 (<commit> on <branch>)` with a
+  skew warning, and `wh workers config mbp` shows the commit on its `build:`
+  line.
+- Web and Wheelhouse.app **Settings → Workers** show an `outdated` badge on
+  the worker row and a banner with a copyable update command inside its
+  detail view.
+
+To upgrade either the Studio or an enrolled worker from source without
+breaking its role:
+
+```sh
+git pull && just update
+```
+
+`just update` detects whether this Mac runs the control-plane hub
+(`dev.wheelhouse.hub.plist`) or a thin worker
+(`dev.wheelhouse.worker.plist`, or a running local `/api/v1/worker/mode`)
+and runs the matching recipe:
+
+- On the **Studio**, it runs `just setup` (web bundle, `wh`, `wh up`,
+  hooks, skill, and `Wheelhouse.app`).
+- On a **thin worker**, it runs `just setup-worker` (`just install-worker`
+  skips the web bundle, `wh up --worker` keeps `dev.wheelhouse.worker.plist`
+  in place, refreshes hooks and skill, and rebuilds `Wheelhouse.app` only if
+  it is already installed).
+- If both plists are present, `just update` stops and asks you to remove the
+  unwanted plist or pick `just setup-worker` or `WH_FORCE_HUB=1 just setup`
+  explicitly.
+
+Running `just setup` directly on an active thin worker refuses with a clear
+error so `wh up` cannot accidentally overwrite `dev.wheelhouse.worker.plist`
+and turn a thin worker back into a full hub.
+
 ## Drain, revoke, leave
 
 | You want | Run |
@@ -281,8 +325,8 @@ On the Studio:
 
 | Command | Does |
 | --- | --- |
-| `wh workers ls` | Every worker: its kind, state, when it was last heard, pools, slots, Rex backend, live runs |
-| `wh workers show mbp` | One worker, with its live runs |
+| `wh workers ls` | Every worker: its kind, state, when it was last heard, pools, slots, Rex backend, live runs, and `[outdated: <sha>]` when skewed |
+| `wh workers show mbp` | One worker, with its build commit/branch, skew warning if outdated, and live runs |
 | `wh workers invite NAME [--projects P] [--roles R] [--slots N] [--pool P] [--label L] [--ttl 15m]` | A one-use code for a Mac to enroll as NAME |
 | `wh workers grant NAME [--projects P] [--roles R] [--slots N] [--pools P] [--labels L] [--reason "…"]` | Change what it may run |
 | `wh workers config NAME [--slots N] [--min-disk MB] [--register-deadline S] [--rex auto\|api\|cli] [--keep-awake B] [--on-battery B] [--report-unmanaged B] [--checkout REPO=PATH] [--unset-checkout REPO] [--allowed-folder DIR] [--path-dir DIR] [--clear KEY]` | Show or live-update a worker's managed configuration (`config.v1`) |
@@ -299,6 +343,7 @@ On the worker:
 | `wh up --worker`, `wh down --worker`, `wh logs --worker` | Run, stop, or read logs for the thin worker LaunchAgent (`dev.wheelhouse.worker`) at login |
 | `wh worker serve` | Run the lightweight thin worker daemon in the foreground (no local `wheelhouse.db`, no `:7500` Web UI) |
 | `wh worker enroll --server URL [--name NAME]` | Enroll with the Studio. It asks for the code; `--code -` reads it from stdin |
-| `wh worker status` | Its link to the Studio, its Rex backend and why, what it holds and runs |
+| `wh worker status` | Its build version/commit, link to the Studio, Rex backend and why, what it holds and runs |
+| `git pull && just update` | Role-safe source upgrade on either a thin worker (`just setup-worker`) or control-plane hub (`just setup`) |
 | `wh worker rotate` | Take a new key, with a code from `wh workers invite NAME --rotate` |
 | `wh worker leave [--new-key]` | Stop taking the Studio's work. `--new-key` also makes it a new key, for a copied Mac |

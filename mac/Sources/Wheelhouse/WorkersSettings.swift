@@ -22,6 +22,7 @@ struct WorkersSettings: View {
 
     var body: some View {
         let workers = store.runBook.orderedWorkers
+        let controlCommit = workers.controlPlaneCommit
         let hostPoolNames = store.runBook.hostPools.map(\.name)
         let selected = WorkersNav.shared.selectedWorkerId
 
@@ -69,6 +70,7 @@ struct WorkersSettings: View {
                     ForEach(workers) { worker in
                         WorkerCard(
                             worker: worker,
+                            controlCommit: controlCommit,
                             hostPools: hostPoolNames,
                             isExpanded: expanded.contains(worker.worker) || workers.count == 1,
                             onToggle: {
@@ -443,6 +445,7 @@ private enum WorkerPanelMode: Equatable {
 
 private struct WorkerCard: View {
     let worker: WorkerView
+    let controlCommit: String?
     let hostPools: [String]
     let isExpanded: Bool
     let onToggle: () -> Void
@@ -453,6 +456,7 @@ private struct WorkerCard: View {
     @State private var mode: WorkerPanelMode?
 
     var body: some View {
+        let skew = worker.buildSkew(against: controlCommit)
         VStack(alignment: .leading, spacing: 10) {
             Button(action: onToggle) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -468,6 +472,9 @@ private struct WorkerCard: View {
                         Chip(text: worker.state.rawValue, color: K.execution(worker.tone))
                         if !worker.configSyncStatus.synced {
                             Chip(text: "pending sync", color: K.blocked)
+                        }
+                        if skew.isOutdated {
+                            Chip(text: "outdated", color: K.blocked)
                         }
                         ForEach(worker.pools, id: \.self) { pool in
                             Chip(text: pool, color: K.accent)
@@ -498,6 +505,34 @@ private struct WorkerCard: View {
                                 Text(worker.quarantineReason ?? "Contradictory evidence. Revoke this worker, then run wh worker leave --new-key on that Mac.")
                                     .font(.system(size: 12))
                                     .foregroundStyle(K.text2)
+                            }
+                        }
+                    }
+
+                    if skew.isOutdated {
+                        Callout(tone: .blocked) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Outdated build on \(worker.label)")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(K.text)
+                                Text(outdatedMessage(for: skew))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(K.text2)
+                                HStack(spacing: 8) {
+                                    Text(WorkerBuildSkew.updateCommand)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(K.text)
+                                        .textSelection(.enabled)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 3)
+                                        .background(K.recessed, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                    Button("Copy update command") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(WorkerBuildSkew.updateCommand, forType: .string)
+                                        store.toast("Copied update command")
+                                    }
+                                    .controlSize(.small)
+                                }
                             }
                         }
                     }
@@ -543,12 +578,26 @@ private struct WorkerCard: View {
         return agents.filter { !$0.hooks }
     }
 
+    private func outdatedMessage(for skew: WorkerBuildSkew) -> String {
+        switch skew {
+        case let .skewed(workerCommit, controlCommit):
+            let wShort = WorkerConfigReport.shortCommit(workerCommit) ?? workerCommit
+            let cShort = WorkerConfigReport.shortCommit(controlCommit) ?? controlCommit
+            return "\(worker.label) is on commit \(wShort) while the control plane is \(cShort). Run `\(WorkerBuildSkew.updateCommand)` on \(worker.label)."
+        case let .legacy(controlCommit):
+            let cShort = WorkerConfigReport.shortCommit(controlCommit) ?? controlCommit
+            return "\(worker.label) runs an older build that doesn't report its commit (control plane is \(cShort)). Run `\(WorkerBuildSkew.updateCommand)` on \(worker.label)."
+        case .current, .unknown:
+            return ""
+        }
+    }
+
     private var factsGrid: some View {
         let sync = worker.configSyncStatus
         let report = worker.configReport
         return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
             factRow("kind", kindDetail)
-            if let version = report?.version, !version.isEmpty {
+            if let version = report?.versionDisplay {
                 factRow("version", version, mono: true)
             }
             GridRow {

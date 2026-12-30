@@ -277,10 +277,16 @@ quarantine its attempt (`stream_conflict`). Lanes keep a cancel ahead of
 anything else: control commands first, then input, then runs, then
 telemetry.
 
-**Versions.** At register the two agree on a protocol version and its
-features. A worker without a feature a run needs isn't offered it
-(`missing_feature`): Review and Build's roles need the newer features.
-Keep every Mac on the same build.
+**Versions and build commit skew.** At register the two agree on a protocol
+version and its features. A worker without a feature a run needs isn't
+offered it (`missing_feature`): Review and Build's roles need the newer
+features. Each worker also reports its build `version`, `commit`
+(`WH_COMMIT`), and `branch` (`WH_BRANCH`) inside `WorkerConfigReport` (and
+locally on `GET /api/v1/worker/status` and `GET /api/v1/worker/mode`).
+Commit skew against the control plane surfaces in `wh doctor`
+(`worker_version`), `wh workers ls` / `show` / `config`, `wh worker status`,
+and Web/Mac **Settings → Workers** (`outdated` badge + copyable update
+command). Keep every Mac on the same build with `git pull && just update`.
 
 ### Runs and attempts
 
@@ -1042,6 +1048,36 @@ the authority raised, every authorized or sending effect goes back to
 unknown, and the publisher looks for each on GitHub before it sends
 anything.
 
+### Updating a fleet from source
+
+Run one role-preserving command on each Mac after pulling new commits:
+
+```sh
+git pull && just update
+```
+
+`just update` inspects `~/Library/LaunchAgents/dev.wheelhouse.worker.plist`
+vs. `dev.wheelhouse.hub.plist` (falling back to probing local
+`/api/v1/worker/mode` on the Unix socket) and dispatches safely:
+
+- **Control-plane hub (`dev.wheelhouse.hub.plist`):** runs `just setup`
+  (builds the web bundle, installs `wh`, runs `wh up`, refreshes hooks and
+  skill, and rebuilds `Wheelhouse.app`).
+- **Thin worker (`dev.wheelhouse.worker.plist`):** runs `just setup-worker`
+  (`just install-worker` skips `just web`, runs `wh up --worker` to keep
+  `dev.wheelhouse.worker.plist` intact, refreshes hooks and skill, and
+  rebuilds `Wheelhouse.app` only if `/Applications/Wheelhouse.app` or
+  `~/Applications/Wheelhouse.app` already exists).
+- **Ambiguous state:** if both plists exist, `just update` refuses and asks
+  you to remove the unintended plist or invoke `just setup-worker` /
+  `WH_FORCE_HUB=1 just setup` explicitly.
+
+`just setup` itself refuses to run on an active thin worker so `wh up`
+cannot silently delete `dev.wheelhouse.worker.plist` and convert the worker
+into a full hub (pass `WH_FORCE_HUB=1 just setup` to convert intentionally).
+`mac/build.sh` stamps `WHBuild` (`<branch> <short-sha>`) into
+`Wheelhouse.app/Contents/Info.plist` on both release and `--dev` builds.
+
 ### Operations and diagnostics
 
 | To see | Run |
@@ -1062,7 +1098,7 @@ with its fix:
 | Shown as | Warns when |
 | --- | --- |
 | control | The hub has no control plane ID, or its own worker isn't enrolled or linked (the fix: restart the hub; `wh logs` says why) |
-| workers | A worker unreachable for 10 minutes (bad after a day), one quarantined, one under `execution.min_disk`, or one with over 1,000 commands waiting |
+| workers | A worker unreachable for 10 minutes (bad after a day), one quarantined, one under `execution.min_disk`, one with over 1,000 commands waiting, or an online/recent worker on a different build commit than the control plane (`worker_version`) |
 | rex | A Rex two workers report; a worker on the command while `auto` should use the API; the API failing under `api` |
 | key | This Mac's worker's new key is stuck mid-rotation |
 | clocks | A worker refused for its clock in the last hour |

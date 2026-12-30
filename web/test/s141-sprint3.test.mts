@@ -3,15 +3,21 @@ import { test } from "node:test";
 import {
   canEditWorkerConfig,
   checkoutKeyOk,
+  commitsDiffer,
+  controlPlaneCommit,
   getWorkerConfig,
   patchWorkerConfig,
   probedAgents,
+  shortCommit,
+  WORKER_UPDATE_COMMAND,
+  workerBuildSkew,
   workerConfigKeySource,
   workerConfigPatchProblem,
   workerConfigPath,
   workerConfigSourceLabel,
   workerConfigSourceTone,
   workerConfigSyncStatus,
+  workerVersionText,
 } from "../src/enroll.ts";
 import { WORKER_CONFIG_KEYS, type Fetcher, type WorkerConfigView } from "../src/runs.ts";
 
@@ -219,4 +225,57 @@ test("probedAgents normalizes AgentCap and string entries and surfaces missing h
   assert.equal(agents[1].app, "codex");
   assert.equal(agents[1].hooks, false);
   assert.deepEqual(agents[2], { app: "pi", hooks: true });
+});
+
+test("workerBuildSkew, controlPlaneCommit, and workerVersionText detect commit skew and legacy builds", () => {
+  const emptyCfg = { revision: 0 };
+  const studio = {
+    kind: "embedded",
+    config_report: { applied_revision: 0, local: emptyCfg, effective: emptyCfg, version: "0.1.0", commit: "f231cc413a", branch: "main" },
+  };
+  const mbpSkew = {
+    kind: "host",
+    config_report: { applied_revision: 0, local: emptyCfg, effective: emptyCfg, version: "0.1.0", commit: "b1c7cf6999", branch: "main" },
+  };
+  const mbpMatch = {
+    kind: "host",
+    config_report: { applied_revision: 0, local: emptyCfg, effective: emptyCfg, version: "0.1.0", commit: "f231cc4", branch: "main" },
+  };
+  const mbpLegacy = {
+    kind: "host",
+    config_report: { applied_revision: 0, local: emptyCfg, effective: emptyCfg, version: "0.1.0" },
+  };
+  const mbpUnknown = {
+    kind: "host",
+    config_report: { applied_revision: 0, local: emptyCfg, effective: emptyCfg, version: "0.1.0", commit: "unknown" },
+  };
+
+  assert.equal(WORKER_UPDATE_COMMAND, "git pull && just update");
+  assert.equal(controlPlaneCommit([mbpSkew, studio]), "f231cc413a");
+  assert.equal(controlPlaneCommit([mbpSkew], "f231cc413a"), "f231cc413a");
+  assert.equal(controlPlaneCommit([mbpSkew], "unknown"), null);
+
+  assert.equal(shortCommit("f231cc413a"), "f231cc4");
+  assert.equal(shortCommit("unknown"), null);
+  assert.equal(commitsDiffer("b1c7cf6999", "f231cc413a"), true);
+  assert.equal(commitsDiffer("f231cc4", "f231cc413a"), false);
+  assert.equal(commitsDiffer("unknown", "f231cc413a"), false);
+
+  assert.equal(workerBuildSkew(studio, "f231cc413a").outdated, false);
+  assert.equal(workerBuildSkew(mbpMatch, "f231cc413a").outdated, false);
+  assert.equal(workerBuildSkew(mbpUnknown, "f231cc413a").outdated, false);
+  assert.equal(workerBuildSkew({ kind: "host", config_report: null }, "f231cc413a").outdated, false);
+
+  const skewed = workerBuildSkew(mbpSkew, "f231cc413a");
+  assert.equal(skewed.outdated, true);
+  assert.equal(skewed.status, "skewed");
+  assert.equal(skewed.workerCommit, "b1c7cf6999");
+
+  const legacy = workerBuildSkew(mbpLegacy, "f231cc413a");
+  assert.equal(legacy.outdated, true);
+  assert.equal(legacy.status, "legacy");
+
+  assert.equal(workerVersionText(studio.config_report), "0.1.0 (f231cc4)");
+  assert.equal(workerVersionText(mbpLegacy.config_report), "0.1.0");
+  assert.equal(workerVersionText(mbpUnknown.config_report), "0.1.0");
 });

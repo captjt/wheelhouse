@@ -225,6 +225,8 @@ impl LiveConfig {
             locked_keys: self.locked_keys.clone(),
             slots_ceiling: self.slots_ceiling,
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            commit: Some(env!("WH_COMMIT").to_string()),
+            branch: Some(env!("WH_BRANCH").to_string()),
             rex_backend: Some(rex_backend),
             rex_reason: Some(rex_reason),
         }

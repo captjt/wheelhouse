@@ -1368,9 +1368,10 @@ pub fn workers(cmd: WorkersCmd) -> Result<()> {
                 println!("No workers yet: this hub's own starts when it does.");
                 return Ok(());
             }
+            let control_commit = control_commit_from_workers(&a.body);
             println!("{}", worker_header());
             for w in &ws {
-                println!("{}", worker_line(w));
+                println!("{}", worker_line_with_control(w, control_commit));
             }
             Ok(())
         }
@@ -1383,7 +1384,8 @@ pub fn workers(cmd: WorkersCmd) -> Result<()> {
                 println!("{}", a.body);
                 return Ok(());
             }
-            print!("{}", worker_text(&a.body));
+            let control_commit = fetch_control_commit();
+            print!("{}", worker_text_with_control(&a.body, control_commit.as_deref()));
             Ok(())
         }
         _ => unreachable!("handled by workers_m2"),
@@ -1637,9 +1639,14 @@ pub fn worker_config_text(v: &Value) -> String {
     };
     let mut out = format!("{label} · config rev {rev} ({sync})\n");
     if let Some(ver) = report["version"].as_str() {
+        let commit_part = match (report["commit"].as_str().and_then(usable_commit), report["branch"].as_str().and_then(usable_commit)) {
+            (Some(c), Some(b)) => format!(" ({c} on {b})"),
+            (Some(c), None) => format!(" ({c})"),
+            (None, _) => String::new(),
+        };
         let rex = report["rex_backend"].as_str().unwrap_or("?");
         let reason = report["rex_reason"].as_str().map(|r| format!(" ({r})")).unwrap_or_default();
-        out.push_str(&format!("  build: {ver} · rex: {rex}{reason}\n"));
+        out.push_str(&format!("  build: {ver}{commit_part} · rex: {rex}{reason}\n"));
     }
     if let Some(cap) = report["slots_ceiling"].as_u64() {
         out.push_str(&format!("  local slots_ceiling: {cap}\n"));
@@ -1925,11 +1932,25 @@ pub fn worker(cmd: WorkerCmd) -> Result<()> {
     }
 }
 
-/// What `wh worker status` prints: the worker, its Rex backend and
+/// What `wh worker status` prints: the worker, its build, its Rex backend and
 /// why, each link, a rotation under way, what it holds, its worktrees.
 pub fn worker_status_text(v: &Value) -> String {
     let short = |v: &Value| v.as_str().map(|w| w[..8.min(w.len())].to_string()).unwrap_or_else(|| "?".into());
     let mut out = format!("Worker {} · {} live\n", short(&v["worker"]), v["live"].as_u64().unwrap_or(0));
+    let ver = v["version"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let commit = v["commit"].as_str().and_then(usable_commit);
+    let branch = v["branch"].as_str().and_then(usable_commit);
+    let build_line = match (ver, commit, branch) {
+        (Some(v), Some(c), Some(b)) => Some(format!("{v} ({c}) · {b}")),
+        (Some(v), Some(c), None) => Some(format!("{v} ({c})")),
+        (Some(v), None, _) => Some(v.to_string()),
+        (None, Some(c), Some(b)) => Some(format!("{c} · {b}")),
+        (None, Some(c), None) => Some(c.to_string()),
+        (None, None, _) => None,
+    };
+    if let Some(b) = build_line {
+        out.push_str(&format!("  Build: {b}\n"));
+    }
     if let Some(why) = v["backend"].as_str() {
         out.push_str(&format!("  Rex: {why}"));
         if let Some(i) = v["rex"]["instance"].as_str().filter(|i| !i.is_empty()) {
@@ -2007,9 +2028,46 @@ pub fn seen_words(w: &Value) -> String {
     }
 }
 
+fn usable_commit(s: &str) -> Option<&str> {
+    let t = s.trim();
+    (!t.is_empty() && !t.eq_ignore_ascii_case("unknown")).then_some(t)
+}
+
+fn short_commit(s: &str) -> &str {
+    let t = s.trim();
+    t.get(..7).unwrap_or(t)
+}
+
+/// Control-plane commit from `GET /api/v1/workers` (`control_commit`, or the
+/// embedded worker's `config_report.commit`).
+pub fn control_commit_from_workers(body: &Value) -> Option<&str> {
+    body["control_commit"]
+        .as_str()
+        .and_then(usable_commit)
+        .or_else(|| body["workers"].as_array()?.iter().find(|w| w["kind"].as_str() == Some("embedded")).and_then(|w| w["config_report"]["commit"].as_str()).and_then(usable_commit))
+}
+
+/// Best-effort read of the control plane's commit from `GET /api/status`
+/// for `wh workers show`.
+fn fetch_control_commit() -> Option<String> {
+    let (status, bytes) = client::call_with("GET", "/api/status", &[], None, Duration::from_secs(5)).ok()?;
+    if status != 200 {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    v["commit"].as_str().and_then(usable_commit).map(str::to_string)
+}
+
 /// One worker in `wh workers ls`: label, kind, state, seen, pools,
 /// slots used of total, Rex backend, live attempts.
+#[cfg(test)]
 pub fn worker_line(w: &Value) -> String {
+    worker_line_with_control(w, None)
+}
+
+/// Like [`worker_line`], appending a compact skew marker when a non-embedded
+/// worker's build commit differs from `control_commit`.
+pub fn worker_line_with_control(w: &Value, control_commit: Option<&str>) -> String {
     let pools: Vec<&str> = w["pools"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let pools = if pools.is_empty() { "-".to_string() } else { pools.join(",") };
     let slots = match w["slots"].as_u64() {
@@ -2020,7 +2078,7 @@ pub fn worker_line(w: &Value) -> String {
     backends.dedup();
     let backend = if backends.is_empty() { "-".to_string() } else { backends.join(",") };
     let n = w["attempts"].as_array().map_or(0, Vec::len);
-    format!(
+    let mut line = format!(
         "{:<10} {:<9} {:<11} {:<14} {:<12} {:<7} {:<8} {n}",
         w["label"].as_str().unwrap_or("?"),
         w["kind"].as_str().unwrap_or("?"),
@@ -2029,7 +2087,22 @@ pub fn worker_line(w: &Value) -> String {
         pools,
         slots,
         backend
-    )
+    );
+    if w["kind"].as_str() != Some("embedded")
+        && let Some(cc) = control_commit.and_then(usable_commit)
+        && let Some(rep) = w["config_report"].as_object()
+    {
+        match rep.get("commit").and_then(Value::as_str) {
+            Some(wc) if crate::control::health::commits_differ(wc, cc) => {
+                line.push_str(&format!("  [outdated: {}]", short_commit(wc)));
+            }
+            None => {
+                line.push_str("  [outdated: legacy]");
+            }
+            Some(_) => {}
+        }
+    }
+    line
 }
 
 /// What a grant allows, in a line: its pools, labels, projects, roles and slots.
@@ -2057,13 +2130,50 @@ pub fn grant_words(g: &Value) -> String {
 
 /// `wh workers show`'s text: the worker in full, then its live
 /// attempts.
+#[cfg(test)]
 pub fn worker_text(w: &Value) -> String {
-    let mut out = format!("{}\n{}\n", worker_header(), worker_line(w));
+    worker_text_with_control(w, None)
+}
+
+/// Like [`worker_text`], highlighting build commit skew when `control_commit`
+/// is known.
+pub fn worker_text_with_control(w: &Value, control_commit: Option<&str>) -> String {
+    let mut out = format!("{}\n{}\n", worker_header(), worker_line_with_control(w, control_commit));
     let id = w["worker"].as_str().unwrap_or_default();
     out.push_str(&format!("    {id} · enrollment {} · revision {}\n", w["enrollment"], w["revision"]));
     out.push_str(&format!("    takes {} · trust {}\n", grant_words(&w["grant"]), w["grant"]["trust"].as_str().unwrap_or("?")));
     if let Some(why) = w["quarantine_reason"].as_str() {
         out.push_str(&format!("    quarantined: {why}\n"));
+    }
+    if let Some(rep) = w["config_report"].as_object() {
+        let ver = rep.get("version").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let commit = rep.get("commit").and_then(Value::as_str).and_then(usable_commit);
+        let branch = rep.get("branch").and_then(Value::as_str).and_then(usable_commit);
+        let build_line = match (ver, commit, branch) {
+            (Some(v), Some(c), Some(b)) => Some(format!("{v} ({c} on {b})")),
+            (Some(v), Some(c), None) => Some(format!("{v} ({c})")),
+            (Some(v), None, _) => Some(format!("{v} (commit not reported)")),
+            (None, Some(c), Some(b)) => Some(format!("{c} on {b}")),
+            (None, Some(c), None) => Some(c.to_string()),
+            (None, None, _) => None,
+        };
+        if let Some(b) = build_line {
+            out.push_str(&format!("    Build: {b}\n"));
+        }
+        if w["kind"].as_str() != Some("embedded")
+            && let Some(cc) = control_commit.and_then(usable_commit)
+        {
+            let label = w["label"].as_str().unwrap_or("this worker");
+            match rep.get("commit").and_then(Value::as_str) {
+                Some(wc) if crate::control::health::commits_differ(wc, cc) => {
+                    out.push_str(&format!("    WARNING: build commit {} differs from control plane ({cc}); on {label}: git pull && just update\n", wc.trim()));
+                }
+                None => {
+                    out.push_str(&format!("    NOTE: build does not report its commit (control plane is {cc}); on {label}: git pull && just update\n"));
+                }
+                Some(_) => {}
+            }
+        }
     }
     if let Some(c) = w["capabilities"].as_object() {
         let os = c
@@ -3479,5 +3589,91 @@ mod tests {
         .unwrap();
         assert_eq!(rest.len(), 1);
         assert_eq!(end_next, None);
+    }
+
+    /// `wh workers ls`, `show`, `config`, and `wh worker status` render build
+    /// commit/branch info and highlight commit skew without altering legacy
+    /// fixtures lacking `config_report`.
+    #[test]
+    fn worker_cli_commit_skew_and_build_display() {
+        let base_worker = |label: &str, kind: &str, report: Value| {
+            json!({
+                "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+                "label": label,
+                "kind": kind,
+                "state": "active",
+                "enrollment": 1,
+                "revision": 2,
+                "observation": { "quality": "current", "age_ms": 0 },
+                "pools": [],
+                "slots": 4,
+                "charged": 0,
+                "runtimes": [{ "instance": "3f1c2b7a-5d4", "boot": "b1", "backend": "api", "coverage": { "coverage": "complete" }, "quarantined": false }],
+                "grant": { "roles": ["agent"], "projects": [], "pools": [], "labels": [], "max_slots": 4, "trust": "owner" },
+                "attempts": [],
+                "config_report": report,
+            })
+        };
+        let studio = base_worker("studio", "embedded", json!({ "version": "0.1.0", "commit": "f231cc413a", "branch": "main" }));
+        let mbp_skew = base_worker("mbp", "host", json!({ "version": "0.1.0", "commit": "b1c7cf6999", "branch": "main" }));
+        let mbp_same = base_worker("air", "host", json!({ "version": "0.1.0", "commit": "f231cc413a", "branch": "main" }));
+        let mbp_legacy = base_worker("mini", "host", json!({ "version": "0.1.0" }));
+
+        let list_body = json!({ "workers": [&studio, &mbp_skew, &mbp_same, &mbp_legacy], "control_commit": "f231cc413a" });
+        assert_eq!(control_commit_from_workers(&list_body), Some("f231cc413a"));
+        // Falls back to embedded worker's commit when control_commit is absent.
+        assert_eq!(control_commit_from_workers(&json!({ "workers": [&studio, &mbp_skew] })), Some("f231cc413a"));
+
+        // `wh workers ls` skew markers
+        assert!(!worker_line_with_control(&studio, Some("f231cc413a")).contains("outdated"));
+        assert!(!worker_line_with_control(&mbp_same, Some("f231cc413a")).contains("outdated"));
+        assert!(worker_line_with_control(&mbp_skew, Some("f231cc413a")).ends_with("  [outdated: b1c7cf6]"));
+        assert!(worker_line_with_control(&mbp_legacy, Some("f231cc413a")).ends_with("  [outdated: legacy]"));
+
+        // `wh workers show` Build line + skew warning
+        let shown_skew = worker_text_with_control(&mbp_skew, Some("f231cc413a"));
+        assert!(shown_skew.contains("    Build: 0.1.0 (b1c7cf6999 on main)\n"), "{shown_skew}");
+        assert!(shown_skew.contains("    WARNING: build commit b1c7cf6999 differs from control plane (f231cc413a); on mbp: git pull && just update\n"), "{shown_skew}");
+
+        let shown_same = worker_text_with_control(&mbp_same, Some("f231cc413a"));
+        assert!(shown_same.contains("    Build: 0.1.0 (f231cc413a on main)\n"), "{shown_same}");
+        assert!(!shown_same.contains("WARNING:") && !shown_same.contains("NOTE:"), "{shown_same}");
+
+        let shown_legacy = worker_text_with_control(&mbp_legacy, Some("f231cc413a"));
+        assert!(shown_legacy.contains("    Build: 0.1.0 (commit not reported)\n"), "{shown_legacy}");
+        assert!(shown_legacy.contains("    NOTE: build does not report its commit (control plane is f231cc413a); on mini: git pull && just update\n"), "{shown_legacy}");
+
+        // `wh workers config` build line includes commit
+        let cfg = json!({
+            "label": "mbp",
+            "revision": 1,
+            "desired": {},
+            "effective": {},
+            "locked_keys": [],
+            "report": {
+                "applied_revision": 1,
+                "local": {},
+                "effective": {},
+                "version": "0.1.0",
+                "commit": "b1c7cf6999",
+                "branch": "main",
+                "rex_backend": "api",
+                "rex_reason": "unix socket"
+            }
+        });
+        let cfg_text = worker_config_text(&cfg);
+        assert!(cfg_text.contains("  build: 0.1.0 (b1c7cf6999 on main) · rex: api (unix socket)\n"), "{cfg_text}");
+
+        // `wh worker status` shows local Build line
+        let st = json!({
+            "worker": "a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3",
+            "version": "0.1.0",
+            "commit": "f231cc413a",
+            "branch": "main",
+            "live": 0,
+            "controls": []
+        });
+        let st_text = worker_status_text(&st);
+        assert!(st_text.contains("  Build: 0.1.0 (f231cc413a) · main\n"), "{st_text}");
     }
 }

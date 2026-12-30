@@ -785,6 +785,8 @@ async fn sprint3_live_config_push_locks_allowed_folders_and_decoupled_checkouts(
     assert!(rep0.locked_keys.contains("path_dirs"));
     assert_eq!(rep0.slots_ceiling, Some(2));
     assert!(rep0.version.is_some());
+    assert_eq!(rep0.commit.as_deref(), Some(env!("WH_COMMIT")));
+    assert_eq!(rep0.branch.as_deref(), Some(env!("WH_BRANCH")));
     assert_eq!(rep0.rex_backend.as_deref(), Some("cli"));
 
     // Create a local git clone with an origin remote naming `acme/demo` on the worker host (NO review.lua or build.lua anywhere!).
@@ -975,6 +977,9 @@ async fn sprint4_thin_worker_serve_zero_db_agent_proxy_and_config_sync() {
     let mode: Value = serde_json::from_slice(&mode_bytes).unwrap();
     assert_eq!(mode["mode"], json!("worker"));
     assert_eq!(mode["control"], json!(a.url()));
+    assert_eq!(mode["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(mode["commit"], json!(env!("WH_COMMIT")));
+    assert_eq!(mode["branch"], json!(env!("WH_BRANCH")));
 
     // Remote-first `client::call_with` automatically detects the thin worker daemon and routes to Studio!
     let (st, state_bytes) = tokio::task::spawn_blocking(|| crate::client::call_with("GET", "/api/v1/workers", &[], None, Duration::from_secs(5))).await.unwrap().unwrap();

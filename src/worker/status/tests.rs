@@ -47,9 +47,13 @@ fn the_status_is_the_workers_own() {
     std::fs::write(w.ws_root().join("not-ours").join("a.txt"), b"twelve bytes").unwrap();
     let s = status(&w).unwrap();
     let v = serde_json::to_value(&s).unwrap();
-    for k in ["worker", "key", "boot", "backend", "rex", "coverage", "journal", "links", "reservations", "launches", "partition", "workspaces", "live", "rotation", "controls"] {
+    for k in [
+        "worker", "key", "boot", "version", "commit", "branch", "backend", "rex", "coverage", "journal", "links", "reservations", "launches", "partition", "workspaces", "live",
+        "rotation", "controls",
+    ] {
         assert!(v.get(k).is_some(), "{k} in {v}");
     }
+    assert_eq!((s.version.as_str(), s.commit.as_str(), s.branch.as_str()), (env!("CARGO_PKG_VERSION"), env!("WH_COMMIT"), env!("WH_BRANCH")));
     assert_eq!((s.worker, s.boot), (w.worker, w.boot));
     assert!(s.backend.starts_with("cli"), "{}", s.backend);
     assert_eq!((s.rex.backend.as_str(), s.rex.setting.as_str()), ("cli", "cli"));
@@ -107,7 +111,19 @@ async fn the_route_answers_the_hubs_worker() {
     let (st, v) = get(crate::hub::Shared::new(core)).await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["worker"], json!(w.worker));
+    assert_eq!(v["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(v["commit"], json!(env!("WH_COMMIT")));
+    assert_eq!(v["branch"], json!(env!("WH_BRANCH")));
     assert_eq!(v["rex"]["backend"], "cli");
+
+    let req = Request::builder().uri("/api/v1/worker/mode").header("host", "127.0.0.1:7500").body(Body::empty()).unwrap();
+    let res = crate::server::router(crate::hub::Shared::new(crate::hub::test_core())).oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let m: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(m["mode"], "hub");
+    assert_eq!(m["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(m["commit"], json!(env!("WH_COMMIT")));
+    assert_eq!(m["branch"], json!(env!("WH_BRANCH")));
 }
 
 /// A rotation stuck: `wh doctor` says it, and it's an
