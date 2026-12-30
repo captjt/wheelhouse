@@ -10,6 +10,7 @@
 //! - `GET /api/events`: server-sent events when anything changes.
 
 use anyhow::{Context, Result};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
@@ -18,10 +19,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use futures_util::SinkExt as _;
 use include_dir::{Dir, include_dir};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
@@ -224,6 +226,7 @@ fn router_inner(shared: Shared, compress: bool) -> Router {
     let raw_routes = Router::new()
         .route("/api/events", get(events))
         .route("/api/dockets/{id}/terminal/stream", get(terminal_stream))
+        .route("/api/dockets/{id}/terminal/ws", get(terminal_ws))
         .merge(crate::control::worker_api::routes(shared.clone()))
         .merge(crate::control::agent_api::routes(shared.clone()));
 
@@ -425,6 +428,12 @@ async fn guard(State(shared): State<Shared>, mut req: Request, next: Next) -> Re
     if req.method() != Method::GET && req.method() != Method::HEAD && !peer && !writes_ok {
         return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
     }
+    // Browser WebSocket upgrades carry interactive write authority over GET:
+    // enforce strict same-origin / owner-token checks to prevent CSWSH.
+    let is_ws_upgrade = h.get(header::UPGRADE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if is_ws_upgrade && !peer && !has_owner_token && !ws_same_site(h) {
+        return (StatusCode::FORBIDDEN, "cross-site WebSocket refused").into_response();
+    }
     let mut res = next.run(req).await;
     if api {
         // An answer that differs by who asks is never taken for another's.
@@ -478,6 +487,23 @@ fn same_site(h: &HeaderMap) -> bool {
     }
     let Some(origin) = h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else { return true };
     same_origin(h, origin)
+}
+
+/// Browser WebSocket upgrades cannot send custom headers like `X-Wheelhouse`,
+/// so verify `Origin` (mandated by RFC 6455) matches this host and
+/// `Sec-Fetch-Site` is not cross-site. Non-browser callers without `Origin`
+/// must send `X-Wheelhouse` (or authenticate with an owner token).
+fn ws_same_site(h: &HeaderMap) -> bool {
+    if let Some(site) = h.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && !site.eq_ignore_ascii_case("same-origin")
+        && !site.eq_ignore_ascii_case("none")
+    {
+        return false;
+    }
+    if let Some(origin) = h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        return same_origin(h, origin);
+    }
+    h.get("x-wheelhouse").is_some()
 }
 
 /// Whether `origin` is this host's own: the app this hub serves.
@@ -1409,7 +1435,15 @@ async fn screen_of_lines(shared: &Shared, id: &str, want: Option<&str>, lines: u
     } else {
         crate::runtime::for_id(&block).capture(&session, &block, lines).await.map_err(|e| fail(StatusCode::CONFLICT, format!("{e:#}")))?
     };
-    Ok(Json(json!({ "text": text, "format": format.unwrap_or("text"), "live": live, "at": crate::time::now_ms(), "lines": lines })))
+    let mut out = json!({ "text": text, "format": format.unwrap_or("text"), "live": live, "at": crate::time::now_ms(), "lines": lines });
+    if crate::runtime::rex::host_of(&block).is_none()
+        && let Some(rex) = crate::worker::rex::active_adapter()
+        && let Ok(Some((cols, rows))) = rex.terminal_size(&session, &block).await
+    {
+        out["cols"] = json!(cols);
+        out["rows"] = json!(rows);
+    }
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -1623,7 +1657,13 @@ async fn terminal_stream(
         {
             match rex.terminal_stream(session, block).await {
                 Ok(Some(mut stream)) => {
-                    let hello = Event::default().event("hello").data(json!({ "mode": "live" }).to_string());
+                    let initial_size = stream.size().await.ok();
+                    let mut hello_json = json!({ "mode": "live" });
+                    if let Some((cols, rows)) = initial_size {
+                        hello_json["cols"] = json!(cols);
+                        hello_json["rows"] = json!(rows);
+                    }
+                    let hello = Event::default().event("hello").data(hello_json.to_string());
                     if tx.send(Ok(hello)).await.is_err() {
                         let _ = stream.close().await;
                         return;
@@ -1632,17 +1672,23 @@ async fn terminal_stream(
                     loop {
                         let next = tokio::select! {
                             _ = tx.closed() => break,
-                            r = stream.next() => r,
+                            r = stream.next_vt_chunk() => r,
                         };
                         match next {
                             Ok(Some(chunk)) => {
                                 let ev = match chunk {
-                                    ::rex::data::TerminalChunk::Output(bytes) => {
+                                    crate::worker::rex::LiveTerminalEvent::Output(bytes) => {
                                         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                                         Event::default().event("data").data(json!({ "b64": b64 }).to_string())
                                     }
-                                    ::rex::data::TerminalChunk::Resize(r) => Event::default().event("resize").data(json!({ "cols": r.cols, "rows": r.rows }).to_string()),
-                                    ::rex::data::TerminalChunk::Theme(t) => Event::default().event("theme").data(
+                                    crate::worker::rex::LiveTerminalEvent::Replace(bytes) => {
+                                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                        Event::default().event("data").data(json!({ "b64": b64, "replace": true }).to_string())
+                                    }
+                                    crate::worker::rex::LiveTerminalEvent::Resize(r) => {
+                                        Event::default().event("resize").data(json!({ "cols": r.cols, "rows": r.rows }).to_string())
+                                    }
+                                    crate::worker::rex::LiveTerminalEvent::Theme(t) => Event::default().event("theme").data(
                                         json!({
                                             "fg": t.foreground,
                                             "bg": t.background,
@@ -1652,8 +1698,9 @@ async fn terminal_stream(
                                         })
                                         .to_string(),
                                     ),
-                                    ::rex::data::TerminalChunk::ChildExited { exit_code } => Event::default().event("exit").data(json!({ "code": exit_code }).to_string()),
-                                    _ => continue,
+                                    crate::worker::rex::LiveTerminalEvent::ChildExited { exit_code } => {
+                                        Event::default().event("exit").data(json!({ "code": exit_code }).to_string())
+                                    }
                                 };
                                 if tx.send(Ok(ev)).await.is_err() {
                                     break;
@@ -1686,7 +1733,12 @@ async fn terminal_stream(
         if let Some(ref b) = remote
             && let Some(mut attached) = crate::control::terminal::open_remote_stream(&shared_bg, b.worker_id, b.binding_id).await
         {
-            let hello = Event::default().event("hello").data(json!({ "mode": "live" }).to_string());
+            let mut hello_json = json!({ "mode": "live" });
+            if let Some((cols, rows)) = attached.initial_size {
+                hello_json["cols"] = json!(cols);
+                hello_json["rows"] = json!(rows);
+            }
+            let hello = Event::default().event("hello").data(hello_json.to_string());
             if tx.send(Ok(hello)).await.is_err() {
                 drop(attached);
                 return;
@@ -1789,6 +1841,564 @@ async fn terminal_stream(
 
     let sse = Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)));
     Ok(([(header::X_CONTENT_TYPE_OPTIONS, "nosniff"), (header::CACHE_CONTROL, "no-cache")], sse).into_response())
+}
+
+// ---- Bidirectional Browser WebSocket Terminal (`/api/dockets/{id}/terminal/ws`) ----
+
+/// Binary frame tag byte for live appended VT output bytes.
+const WS_BIN_DATA: u8 = 0x00;
+/// Binary frame tag byte for full-screen replacement snapshots (poll fallback).
+const WS_BIN_REPLACE: u8 = 0x01;
+/// Maximum payload bytes per binary WebSocket frame sent to the browser.
+const BROWSER_WS_MAX_CHUNK: usize = 48 * 1024;
+/// Micro-batch window when Rex is actively bursting output.
+const BROWSER_WS_BATCH_WINDOW: Duration = Duration::from_millis(4);
+/// Idle gap above which the next chunk flushes immediately (0ms typing echo latency).
+const BROWSER_WS_QUIET_GAP: Duration = Duration::from_millis(8);
+/// Browser WebSocket keepalive ping cadence.
+const BROWSER_WS_KEEPALIVE: Duration = Duration::from_secs(15);
+
+/// Control frames sent from the browser web terminal to the hub over `/terminal/ws`.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BrowserWsMsg {
+    Input { data: String },
+    Resize { cols: u32, rows: u32 },
+    Disown,
+    Ping,
+}
+
+/// Adaptive 0ms-first / 4ms-burst coalescer for binary VT output frames.
+struct OutputBatcher {
+    buf: Vec<u8>,
+    last_flush: Option<Instant>,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl OutputBatcher {
+    fn new() -> Self {
+        Self { buf: Vec::new(), last_flush: None, deadline: None }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.buf.len() > 1
+    }
+
+    async fn push(&mut self, bytes: &[u8], ws_tx: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        // Quiet stream (e.g., interactive keystroke echo): flush immediately with 0ms delay.
+        if !self.has_pending() && self.last_flush.is_none_or(|t| t.elapsed() >= BROWSER_WS_QUIET_GAP) {
+            for slice in bytes.chunks(BROWSER_WS_MAX_CHUNK) {
+                let mut frame = Vec::with_capacity(1 + slice.len());
+                frame.push(WS_BIN_DATA);
+                frame.extend_from_slice(slice);
+                if ws_tx.send(WsMessage::Binary(frame.into())).await.is_err() {
+                    return false;
+                }
+            }
+            self.last_flush = Some(Instant::now());
+            return true;
+        }
+        // Active burst: coalesce into <=48 KiB frames over a 4ms window.
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            if self.buf.is_empty() {
+                self.buf.push(WS_BIN_DATA);
+                self.deadline = Some(tokio::time::Instant::now() + BROWSER_WS_BATCH_WINDOW);
+            }
+            let space = (BROWSER_WS_MAX_CHUNK + 1).saturating_sub(self.buf.len());
+            let take = remaining.len().min(space);
+            self.buf.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.buf.len() > BROWSER_WS_MAX_CHUNK && !self.flush(ws_tx).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn flush(&mut self, ws_tx: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>) -> bool {
+        self.deadline = None;
+        if self.buf.len() <= 1 {
+            self.buf.clear();
+            return true;
+        }
+        let frame = std::mem::take(&mut self.buf);
+        self.last_flush = Some(Instant::now());
+        ws_tx.send(WsMessage::Binary(frame.into())).await.is_ok()
+    }
+}
+
+fn parse_browser_ws_msg(msg: WsMessage) -> Option<BrowserWsMsg> {
+    match msg {
+        WsMessage::Text(text) => serde_json::from_str::<BrowserWsMsg>(&text).ok(),
+        WsMessage::Binary(bytes) if bytes.len() > 1 && bytes[0] == WS_BIN_DATA => std::str::from_utf8(&bytes[1..]).ok().map(|s| BrowserWsMsg::Input { data: s.to_string() }),
+        _ => None,
+    }
+}
+
+async fn send_ws_json(ws_tx: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>, val: Value) -> bool {
+    ws_tx.send(WsMessage::Text(val.to_string().into())).await.is_ok()
+}
+
+#[derive(Deserialize)]
+struct TerminalWsQuery {
+    #[serde(default)]
+    block: Option<String>,
+    #[serde(default)]
+    cols: Option<u32>,
+    #[serde(default)]
+    rows: Option<u32>,
+}
+
+/// Bidirectional binary WebSocket terminal (`GET /api/dockets/{id}/terminal/ws`).
+///
+/// Peer agent checks (`peer::no_agent_answers`) and same-origin checks (`guard`)
+/// run once at upgrade time instead of per keystroke, eliminating per-key `lsof`/`ps`
+/// latency and HTTP serialization. Carries raw coalesced binary VT frames out and
+/// pipelined input + Fit `resize` / `disown` control commands in.
+/// Optional `?cols=C&rows=R` applies Fit resize BEFORE the initial VT snapshot so
+/// Fit views open at exact target dimensions in a single frame with zero flash.
+async fn terminal_ws(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
+    axum::extract::Query(q): axum::extract::Query<TerminalWsQuery>,
+    ws: WebSocketUpgrade,
+) -> std::result::Result<Response, (StatusCode, Json<Value>)> {
+    if agent.is_some() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "An agent can't stream or type into another terminal", "code": "forbidden" }))));
+    }
+    let remote = crate::control::bindings::remote_on(&shared.lock(), &id, q.block.as_deref()).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    let local_target = if remote.is_none() {
+        let core = shared.lock();
+        let (s, b) = pane_of(&core, &id, q.block.as_deref())?;
+        if !core.mirror.connected_for(&b) {
+            return Err(fail(StatusCode::CONFLICT, format!("Wheelhouse can't see {} right now", crate::runtime::of(&b).title())));
+        }
+        Some((s, b))
+    } else {
+        None
+    };
+    let initial_fit = match (q.cols, q.rows) {
+        (Some(c), Some(r)) if c > 0 && r > 0 => Some((c, r)),
+        _ => None,
+    };
+
+    Ok(ws.max_frame_size(64 * 1024).max_message_size(64 * 1024).on_upgrade(move |socket| drive_browser_terminal_ws(shared, remote, local_target, initial_fit, socket)))
+}
+
+async fn drive_browser_terminal_ws(
+    shared: Shared,
+    remote: Option<crate::control::store::BindingRow>,
+    local_target: Option<(String, String)>,
+    initial_fit: Option<(u32, u32)>,
+    socket: WebSocket,
+) {
+    let (mut ws_tx, mut ws_rx) = futures_util::StreamExt::split(socket);
+    let mut keepalive = tokio::time::interval(BROWSER_WS_KEEPALIVE);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive.tick().await;
+
+    // 1. Live local Rex API stream (`rex.data.terminal.v1`) with pipelined writes + Fit resize/disown.
+    if let Some((ref session, ref block)) = local_target
+        && crate::runtime::rex::host_of(block).is_none()
+        && let Some(rex) = crate::worker::rex::active_adapter()
+    {
+        match rex.terminal_stream(session, block).await {
+            Ok(Some(mut stream)) => {
+                // If the viewer opened in Fit mode with target dimensions, claim & resize
+                // BEFORE emitting `hello` and capturing the initial VT snapshot so frame 0
+                // lands at exact target geometry with zero double-snapshot flash.
+                if let Some((cols, rows)) = initial_fit {
+                    let _ = stream.fit_resize(cols, rows).await;
+                }
+                let initial_size = stream.size().await.ok();
+                let mut hello = json!({ "type": "hello", "mode": "live", "can_resize": true });
+                if let Some((cols, rows)) = initial_size {
+                    hello["cols"] = json!(cols);
+                    hello["rows"] = json!(rows);
+                }
+                if !send_ws_json(&mut ws_tx, hello).await {
+                    let _ = stream.close().await;
+                    return;
+                }
+
+                // Dedicated FIFO input writer using the stream's attached Rex client so
+                // keystrokes never block the output reader or run per-key middleware.
+                let writer = stream.writer();
+                let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(128);
+                let (err_tx, mut err_rx) = tokio::sync::mpsc::channel::<String>(8);
+                let input_task = tokio::spawn(async move {
+                    while let Some(data) = input_rx.recv().await {
+                        if let Err(e) = writer.write(&data).await {
+                            let _ = err_tx.try_send(format!("writing to Rex pane: {e:#}"));
+                        }
+                    }
+                });
+
+                let mut batcher = OutputBatcher::new();
+                let mut ended_err = None;
+                let mut ended_cleanly = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = async {
+                            match batcher.deadline {
+                                Some(d) => tokio::time::sleep_until(d).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            if !batcher.flush(&mut ws_tx).await {
+                                break;
+                            }
+                        }
+                        chunk = stream.next_vt_chunk() => {
+                            match chunk {
+                                Ok(Some(crate::worker::rex::LiveTerminalEvent::Output(bytes))) => {
+                                    if !batcher.push(&bytes, &mut ws_tx).await {
+                                        break;
+                                    }
+                                }
+                                Ok(Some(crate::worker::rex::LiveTerminalEvent::Replace(bytes))) => {
+                                    if !batcher.flush(&mut ws_tx).await {
+                                        break;
+                                    }
+                                    // First slice carries WS_BIN_REPLACE (0x01) so the browser
+                                    // swaps in a fresh isolated WASM instance; subsequent slices
+                                    // append onto it via WS_BIN_DATA (0x00).
+                                    let mut failed = false;
+                                    for (i, slice) in bytes.chunks(BROWSER_WS_MAX_CHUNK).enumerate() {
+                                        let mut frame = Vec::with_capacity(1 + slice.len());
+                                        frame.push(if i == 0 { WS_BIN_REPLACE } else { WS_BIN_DATA });
+                                        frame.extend_from_slice(slice);
+                                        if ws_tx.send(WsMessage::Binary(frame.into())).await.is_err() {
+                                            failed = true;
+                                            break;
+                                        }
+                                    }
+                                    if failed {
+                                        break;
+                                    }
+                                }
+                                Ok(Some(crate::worker::rex::LiveTerminalEvent::Resize(r))) => {
+                                    if !batcher.flush(&mut ws_tx).await
+                                        || !send_ws_json(&mut ws_tx, json!({ "type": "resize", "cols": r.cols, "rows": r.rows })).await
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(Some(crate::worker::rex::LiveTerminalEvent::Theme(t))) => {
+                                    if !batcher.flush(&mut ws_tx).await
+                                        || !send_ws_json(
+                                            &mut ws_tx,
+                                            json!({ "type": "theme", "fg": t.foreground, "bg": t.background, "cursor": t.cursor, "palette": t.palette, "scheme": t.scheme }),
+                                        )
+                                        .await
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(Some(crate::worker::rex::LiveTerminalEvent::ChildExited { exit_code })) => {
+                                    if !batcher.flush(&mut ws_tx).await
+                                        || !send_ws_json(&mut ws_tx, json!({ "type": "exit", "code": exit_code })).await
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {
+                                    ended_cleanly = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    ended_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        incoming = ws_rx.next() => {
+                            match incoming {
+                                Some(Ok(WsMessage::Ping(p))) => {
+                                    if ws_tx.send(WsMessage::Pong(p)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(Ok(WsMessage::Pong(_))) => {}
+                                Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                                Some(Ok(msg)) => {
+                                    if let Some(cmd) = parse_browser_ws_msg(msg) {
+                                        match cmd {
+                                            BrowserWsMsg::Input { data } => {
+                                                if !data.is_empty() && data.len() <= MAX_TERMINAL_INPUT && input_tx.send(data).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            BrowserWsMsg::Resize { cols, rows } => {
+                                                if let Err(e) = stream.fit_resize(cols, rows).await {
+                                                    let _ = send_ws_json(&mut ws_tx, json!({ "type": "error", "message": format!("resize failed: {e:#}") })).await;
+                                                }
+                                            }
+                                            BrowserWsMsg::Disown => {
+                                                let _ = stream.disown().await;
+                                            }
+                                            BrowserWsMsg::Ping => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(err_msg) = err_rx.recv() => {
+                            if !send_ws_json(&mut ws_tx, json!({ "type": "error", "message": err_msg })).await {
+                                break;
+                            }
+                        }
+                        _ = keepalive.tick() => {
+                            if ws_tx.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(input_tx);
+                let _ = input_task.await;
+                let _ = batcher.flush(&mut ws_tx).await;
+                if let Some(e) = ended_err {
+                    say!("terminal ws for {block} ended with error: {e}");
+                    let _ = send_ws_json(&mut ws_tx, json!({ "type": "end", "reason": e.to_string() })).await;
+                } else if ended_cleanly {
+                    let _ = send_ws_json(&mut ws_tx, json!({ "type": "end" })).await;
+                }
+                let _ = stream.close().await;
+                let _ = ws_tx.close().await;
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                say!("terminal ws for {block} failed to open live Rex stream, falling back to poll: {e:#}");
+            }
+        }
+    }
+
+    // 2. Live remote worker WebSocket stream (`terminal.v1` Phase 2).
+    if let Some(ref b) = remote
+        && let Some(mut attached) = crate::control::terminal::open_remote_stream(&shared, b.worker_id, b.binding_id).await
+    {
+        let can_resize = attached.supports_resize();
+        if can_resize && let Some((cols, rows)) = initial_fit {
+            let _ = attached.send_resize(cols, rows).await;
+        }
+        let mut hello = json!({ "type": "hello", "mode": "live", "can_resize": can_resize });
+        if let Some((cols, rows)) = attached.initial_size {
+            hello["cols"] = json!(cols);
+            hello["rows"] = json!(rows);
+        }
+        if !send_ws_json(&mut ws_tx, hello).await {
+            drop(attached);
+            return;
+        }
+        let mut batcher = OutputBatcher::new();
+        let mut ended_cleanly = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = async {
+                    match batcher.deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if !batcher.flush(&mut ws_tx).await {
+                        break;
+                    }
+                }
+                ev = attached.event_rx.recv() => {
+                    match ev {
+                        Some(crate::control::terminal::TerminalEvent::Output(bytes)) => {
+                            if !batcher.push(&bytes, &mut ws_tx).await {
+                                break;
+                            }
+                        }
+                        Some(crate::control::terminal::TerminalEvent::Resize { cols, rows }) => {
+                            if !batcher.flush(&mut ws_tx).await
+                                || !send_ws_json(&mut ws_tx, json!({ "type": "resize", "cols": cols, "rows": rows })).await
+                            {
+                                break;
+                            }
+                        }
+                        Some(crate::control::terminal::TerminalEvent::Theme { fg, bg, cursor, palette, scheme }) => {
+                            if !batcher.flush(&mut ws_tx).await
+                                || !send_ws_json(&mut ws_tx, json!({ "type": "theme", "fg": fg, "bg": bg, "cursor": cursor, "palette": palette, "scheme": scheme })).await
+                            {
+                                break;
+                            }
+                        }
+                        Some(crate::control::terminal::TerminalEvent::Exit { code }) => {
+                            if !batcher.flush(&mut ws_tx).await
+                                || !send_ws_json(&mut ws_tx, json!({ "type": "exit", "code": code })).await
+                            {
+                                break;
+                            }
+                        }
+                        Some(crate::control::terminal::TerminalEvent::End) | None => {
+                            ended_cleanly = true;
+                            break;
+                        }
+                    }
+                }
+                incoming = ws_rx.next() => {
+                    match incoming {
+                        Some(Ok(WsMessage::Ping(p))) => {
+                            if ws_tx.send(WsMessage::Pong(p)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(WsMessage::Pong(_))) => {}
+                        Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                        Some(Ok(msg)) => {
+                            if let Some(cmd) = parse_browser_ws_msg(msg) {
+                                match cmd {
+                                    BrowserWsMsg::Input { data } => {
+                                        if !data.is_empty() && data.len() <= MAX_TERMINAL_INPUT && !attached.send_input(data).await {
+                                            break;
+                                        }
+                                    }
+                                    BrowserWsMsg::Resize { cols, rows } => {
+                                        let _ = attached.send_resize(cols, rows).await;
+                                    }
+                                    BrowserWsMsg::Disown => {
+                                        let _ = attached.send_disown().await;
+                                    }
+                                    BrowserWsMsg::Ping => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if ws_tx.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = batcher.flush(&mut ws_tx).await;
+        if ended_cleanly {
+            let _ = send_ws_json(&mut ws_tx, json!({ "type": "end" })).await;
+        }
+        drop(attached);
+        let _ = ws_tx.close().await;
+        return;
+    }
+
+    // 3. Fallback snapshot polling over WebSocket (CLI / stand-in / older remote workers).
+    if !send_ws_json(&mut ws_tx, json!({ "type": "hello", "mode": "poll", "can_resize": false })).await {
+        return;
+    }
+    let poll_notify = match remote {
+        Some(ref b) => shared.lock().terminal_streams.poll_notify(b.binding_id),
+        None => std::sync::Arc::new(tokio::sync::Notify::new()),
+    };
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(64);
+    let (err_tx, mut err_rx) = tokio::sync::mpsc::channel::<String>(8);
+    {
+        let shared_in = shared.clone();
+        let remote_in = remote.clone();
+        let local_in = local_target.clone();
+        let notify_in = poll_notify.clone();
+        tokio::spawn(async move {
+            while let Some(data) = input_rx.recv().await {
+                let res: std::result::Result<(), String> = if let Some(ref b) = remote_in {
+                    crate::control::bindings::terminal_write(&shared_in, b.binding_id, &data).await.map(|_| ()).map_err(|e| e.message)
+                } else if let Some((ref session, ref block)) = local_in {
+                    if let Some(action) = translate_vt_input(&data) {
+                        let rt = crate::runtime::for_id(block);
+                        match action {
+                            FallbackInput::Key(k) => rt.keys(session, block, &[k]).await.map_err(|e| format!("{e:#}")),
+                            FallbackInput::Paste(text) => rt.paste(session, block, text).await.map_err(|e| format!("{e:#}")),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = res {
+                    let _ = err_tx.try_send(e);
+                } else {
+                    notify_in.notify_waiters();
+                }
+            }
+        });
+    }
+
+    let mut last = String::new();
+    let mut first = true;
+    let mut next_poll = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(next_poll) => {
+                let captured = if let Some(ref b) = remote {
+                    let want_vt = crate::control::bindings::worker_supports_feature(&shared.lock(), b.worker_id, crate::execution::wire::TERMINAL_FEATURE);
+                    crate::control::bindings::screen_with_format(&shared, b.binding_id, 400, want_vt.then_some("vt")).await.ok().and_then(|v| v["text"].as_str().map(str::to_string))
+                } else if let Some((ref session, ref block)) = local_target {
+                    crate::runtime::for_id(block).capture_vt(session, block, 400).await.ok().map(|raw| crate::runtime::screen_vt(&raw))
+                } else {
+                    None
+                };
+                if let Some(text) = captured && (first || text != last) {
+                    first = false;
+                    last = text.clone();
+                    let normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
+                    let body = format!("\x1b[2J\x1b[H{normalized}");
+                    let mut frame = Vec::with_capacity(1 + body.len());
+                    frame.push(WS_BIN_REPLACE);
+                    frame.extend_from_slice(body.as_bytes());
+                    if ws_tx.send(WsMessage::Binary(frame.into())).await.is_err() {
+                        break;
+                    }
+                }
+                next_poll = tokio::time::Instant::now() + Duration::from_millis(550);
+            }
+            _ = poll_notify.notified() => {
+                // Capture promptly ~60ms after a keystroke so typing feels responsive even in CLI mode.
+                next_poll = tokio::time::Instant::now() + Duration::from_millis(60);
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        if ws_tx.send(WsMessage::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {}
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(msg)) => {
+                        if let Some(BrowserWsMsg::Input { data }) = parse_browser_ws_msg(msg)
+                            && !data.is_empty()
+                            && data.len() <= MAX_TERMINAL_INPUT
+                            && input_tx.send(data).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            Some(err_msg) = err_rx.recv() => {
+                if !send_ws_json(&mut ws_tx, json!({ "type": "error", "message": err_msg })).await {
+                    break;
+                }
+            }
+            _ = keepalive.tick() => {
+                if ws_tx.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(input_tx);
+    let _ = ws_tx.close().await;
 }
 
 #[derive(Deserialize)]
@@ -7197,5 +7807,144 @@ esac
         let (st, v) = post_json(&app, "/api/settings/history/restore", json!({ "id": cli_id, "base": base_hash })).await;
         assert_eq!(st, StatusCode::OK, "{v}");
         wait_backend(&worker, "cli").await;
+    }
+
+    /// Bidirectional browser WebSocket (`GET /api/dockets/{id}/terminal/ws`):
+    /// - Refuses cross-origin / missing-origin upgrades (403 CSWSH protection).
+    /// - Accepts same-origin upgrade, sends `hello` with authoritative `cols`/`rows`
+    ///   and `can_resize: true` before frame 0.
+    /// - Streams coalesced raw binary VT frames (`0x00` tag, zero Base64).
+    /// - Pipelines `input` straight into Rex without HTTP round-trips.
+    /// - Applies Fit `resize` (`session.own_block` + `terminal.resize`) and `disown`,
+    ///   and automatically disowns + detaches when the browser socket closes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn browser_terminal_ws_cswsh_binary_stream_input_and_fit_resize() {
+        use futures_util::SinkExt as _;
+        use tokio_tungstenite::tungstenite::Message as ClientMsg;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let _env = crate::settings::EnvGuard::set(&[("WH_REX", None)]);
+
+        let mock = crate::worker::rex::mock::MockRex::start(json!({
+            "sessions": [{
+                "session_id": "session:ws-1",
+                "label": "ws",
+                "windows": [{
+                    "window_id": "window:ws-1",
+                    "label": "agent",
+                    "blocks": [{
+                        "block_id": "block:ws-1",
+                        "label": "agent",
+                        "cwd": "/tmp",
+                        "process": "claude",
+                        "pid": 9001,
+                        "cols": 140,
+                        "rows": 44,
+                        "stream_init": "\x1b[32minit-snap\x1b[0m",
+                        "records": [{ "app": "claude-code", "state": "idle", "updated_at": "2026-12-29T00:00:00Z" }]
+                    }]
+                }]
+            }]
+        }))
+        .await;
+        let adapter = crate::worker::rex::RexAdapter::with_endpoint(crate::worker::rex::RexSetting::Api, mock.server.endpoint());
+        adapter.choose().await;
+        let _active_guard = crate::worker::rex::TestAdapterGuard::install(adapter);
+
+        let mut core = crate::hub::test_core();
+        core.mirror.set_link(crate::runtime::Kind::Rex, true, None, true);
+        let sess = crate::mirror::Session {
+            runtime: crate::runtime::Kind::Rex,
+            session_id: "session:ws-1".into(),
+            label: "ws".into(),
+            windows: vec![crate::mirror::Window { window_id: "window:ws-1".into(), label: "agent".into() }],
+            host: None,
+            coverage: crate::mirror::Coverage::Complete,
+        };
+        let _ = core.mirror.apply_session(crate::mirror::SessionSnapshot {
+            session: sess,
+            blocks: vec![("block:ws-1".into(), "agent".into(), crate::mirror::TERMINAL.into(), Some("window:ws-1".into()))],
+        });
+        core.mirror.apply_pane_status(
+            "session:ws-1",
+            "block:ws-1",
+            vec![crate::mirror::Record { state: "idle".into(), app: Some("claude-code".into()), updated_at: Some("2026-12-29T00:00:00Z".into()), ..Default::default() }],
+            None,
+            None,
+        );
+        let agent = json!({ "app": "claude-code", "host": "local", "block": "block:ws-1", "rex_session": "ws", "pane": "agent" });
+        let docket = core.open(&Who::Hub, "WS terminal", json!({ "protocol": "agent", "agent": agent })).unwrap();
+        crate::agents::load(&mut core).unwrap();
+        let shared = Shared::new(core);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(shared)).await;
+        });
+
+        // 1. Cross-origin WS upgrade -> 403 Forbidden (CSWSH blocked).
+        let ws_url = format!("ws://{addr}/api/dockets/{docket}/terminal/ws");
+        let mut evil_req = ws_url.as_str().into_client_request().unwrap();
+        evil_req.headers_mut().insert("origin", HeaderValue::from_static("https://evil.example"));
+        let evil_err = tokio_tungstenite::connect_async(evil_req).await.unwrap_err();
+        assert!(evil_err.to_string().contains("403"), "cross-origin WS must be 403, got: {evil_err}");
+
+        // 2. Missing Origin & missing X-Wheelhouse -> 403 Forbidden.
+        let bare_req = ws_url.as_str().into_client_request().unwrap();
+        let bare_err = tokio_tungstenite::connect_async(bare_req).await.unwrap_err();
+        assert!(bare_err.to_string().contains("403"), "originless WS without X-Wheelhouse must be 403, got: {bare_err}");
+
+        // 3. Same-origin WS upgrade -> 101 Switching Protocols + live hello with cols/rows!
+        let mut ok_req = ws_url.as_str().into_client_request().unwrap();
+        ok_req.headers_mut().insert("origin", HeaderValue::from_str(&format!("http://{addr}")).unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(ok_req).await.expect("same-origin WS connects");
+
+        let hello_msg = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+        let hello: Value = serde_json::from_str(hello_msg.to_text().unwrap()).unwrap();
+        assert_eq!(hello["type"], "hello");
+        assert_eq!(hello["mode"], "live");
+        assert_eq!(hello["can_resize"], true);
+        assert_eq!((hello["cols"].as_u64(), hello["rows"].as_u64()), (Some(140), Some(44)));
+
+        let mock_stream = mock.next_terminal_stream().await;
+
+        // 4. Initial snapshot arrives as raw binary frame prefixed with WS_BIN_DATA (0x00).
+        let bin_msg = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+        let ClientMsg::Binary(bytes) = bin_msg else { panic!("expected binary VT frame, got {bin_msg:?}") };
+        assert_eq!(bytes[0], WS_BIN_DATA);
+        assert_eq!(&bytes[1..], b"\x1b[32minit-snap\x1b[0m");
+
+        // 5. Pipelined input over WS reaches Rex directly.
+        ws.send(ClientMsg::Text(json!({ "type": "input", "data": "echo fast\r" }).to_string().into())).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let written = mock.read()["written"].as_array().cloned().unwrap_or_default();
+            if written.iter().any(|w| w["data"] == "echo fast\r") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "pipelined WS input did not arrive: {written:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 6. Fit resize claims ownership + resizes Rex PTY, echoing Resize back to browser.
+        ws.send(ClientMsg::Text(json!({ "type": "resize", "cols": 60, "rows": 26 }).to_string().into())).await.unwrap();
+        let resize_msg = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+        let resize: Value = serde_json::from_str(resize_msg.to_text().unwrap()).unwrap();
+        assert_eq!(resize, json!({ "type": "resize", "cols": 60, "rows": 26 }));
+        assert_eq!(mock.calls("session.own_block").len(), 1);
+
+        // 7. Closing browser WS automatically disowns block ownership and detaches session.
+        drop(mock_stream);
+        let _ = ws.close(None).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !mock.attached_sessions().is_empty() || mock.calls("session.disown_block").is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "closing browser WS must disown and detach");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(mock.calls("session.disown_block").len(), 1);
+        srv.abort();
     }
 }

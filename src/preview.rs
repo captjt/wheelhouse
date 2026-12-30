@@ -5,20 +5,24 @@
 //! --https=75xx`), so the app is at `/` and its assets and cookies work as
 //! on localhost. Unlike rex-inbox's, it goes through the hub: a proxy that
 //! answers only the Mac's Tailscale user, on every request, and passes the
-//! request on with Host set to localhost (so dev servers needn't allow the
-//! tailnet name). Websockets (live reload) aren't passed on yet.
+//! request on with Host/Origin set to localhost (so dev servers needn't allow
+//! the tailnet name), including bidirectional WebSockets and streaming SSE.
 //!
 //! The preview rides on a message to you. It comes down when that message
 //! is answered or filed, the agent's pane closes, the app stops answering
 //! for about 15 seconds, or the agent runs `wh share --stop`.
 
 use anyhow::{Result, anyhow, bail};
-use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::body::Body;
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Request, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message as TungMsg;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::hub::Shared;
 use crate::messages::Caller;
@@ -232,7 +236,8 @@ fn copy_headers(from: &HeaderMap, skip: &[&str]) -> Vec<(HeaderName, axum::http:
     from.iter().filter(|(k, _)| !HOP.contains(&k.as_str()) && !skip.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-/// The preview's proxy: only the owner, then on to the app on loopback.
+/// The preview's proxy: only the owner, then on to the app on loopback
+/// (with bidirectional WebSocket relay and unbuffered HTTP/SSE streaming).
 async fn proxy(State((shared, app_port)): State<(Shared, u16)>, req: Request) -> Response {
     let login = req.headers().get("tailscale-user-login").and_then(|v| v.to_str().ok()).map(str::to_string);
     let owner = shared.lock().tailnet_owner.clone();
@@ -240,25 +245,37 @@ async fn proxy(State((shared, app_port)): State<(Shared, u16)>, req: Request) ->
         (Some(l), Some(o)) if l.eq_ignore_ascii_case(&o) => {}
         _ => return (StatusCode::FORBIDDEN, "This preview answers only the Mac's Tailscale user.").into_response(),
     }
-    if req.headers().get("upgrade").is_some() {
-        return (StatusCode::NOT_IMPLEMENTED, "Live reload over websockets isn't passed through previews yet.").into_response();
+    let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
+    let (mut parts, body) = req.into_parts();
+    if let Ok(ws) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        let cookie = parts.headers.get("cookie").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let proto = parts.headers.get("sec-websocket-protocol").and_then(|v| v.to_str().ok()).map(str::to_string);
+        return ws.on_upgrade(move |browser_ws| relay_preview_ws(browser_ws, app_port, path, cookie, proto));
     }
-    let (parts, body) = req.into_parts();
-    let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let Ok(bytes) = axum::body::to_bytes(body, 64 << 20).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "too large").into_response() };
-    let client = crate::crypto::http_client_builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(60)).build();
+    let client = crate::crypto::http_client_builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(10)).build();
     let Ok(client) = client else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
     let mut out = client.request(parts.method.clone(), format!("http://127.0.0.1:{app_port}{path}"));
-    for (k, v) in copy_headers(&parts.headers, &["host", "content-length", "tailscale-user-login", "tailscale-user-name", "tailscale-user-profile-pic"]) {
+    for (k, v) in copy_headers(&parts.headers, &["host", "origin", "content-length", "tailscale-user-login", "tailscale-user-name", "tailscale-user-profile-pic"]) {
         out = out.header(k, v);
     }
     out = out.header("host", format!("localhost:{app_port}"));
+    if parts.headers.contains_key("origin") {
+        out = out.header("origin", format!("http://localhost:{app_port}"));
+    }
     match out.body(bytes).send().await {
         Ok(r) => {
             let status = r.status();
             let headers = copy_headers(r.headers(), &["content-length"]);
-            let body: Bytes = r.bytes().await.unwrap_or_default();
-            let mut resp = Response::new(Body::from(body));
+            // Stream chunks directly so SSE (/api/events, /terminal/stream) flushes immediately without buffering.
+            let stream = futures_util::stream::try_unfold(r, |mut resp| async move {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => Ok(Some((chunk, resp))),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(std::io::Error::other(e)),
+                }
+            });
+            let mut resp = Response::new(Body::from_stream(stream));
             *resp.status_mut() = status;
             for (k, v) in headers {
                 resp.headers_mut().append(k, v);
@@ -266,6 +283,72 @@ async fn proxy(State((shared, app_port)): State<(Shared, u16)>, req: Request) ->
             resp
         }
         Err(e) => (StatusCode::BAD_GATEWAY, format!("the app on :{app_port} didn't answer: {e}")).into_response(),
+    }
+}
+
+async fn relay_preview_ws(browser_ws: WebSocket, app_port: u16, path: String, cookie: Option<String>, proto: Option<String>) {
+    let url = format!("ws://127.0.0.1:{app_port}{path}");
+    let Ok(mut req) = url.into_client_request() else {
+        return;
+    };
+    if let Ok(v) = format!("http://localhost:{app_port}").parse() {
+        req.headers_mut().insert("origin", v);
+    }
+    req.headers_mut().insert("sec-fetch-site", axum::http::HeaderValue::from_static("same-origin"));
+    if let Some(c) = cookie
+        && let Ok(v) = c.parse()
+    {
+        req.headers_mut().insert("cookie", v);
+    }
+    if let Some(p) = proto
+        && let Ok(v) = p.parse()
+    {
+        req.headers_mut().insert("sec-websocket-protocol", v);
+    }
+    let Ok((upstream, _)) = tokio_tungstenite::connect_async(req).await else {
+        return;
+    };
+    let (mut b_tx, mut b_rx) = browser_ws.split();
+    let (mut u_tx, mut u_rx) = upstream.split();
+
+    let to_upstream = async {
+        while let Some(Ok(msg)) = b_rx.next().await {
+            let out = match msg {
+                AxumWsMsg::Text(t) => TungMsg::Text(t.to_string().into()),
+                AxumWsMsg::Binary(b) => TungMsg::Binary(b),
+                AxumWsMsg::Ping(p) => TungMsg::Ping(p),
+                AxumWsMsg::Pong(p) => TungMsg::Pong(p),
+                AxumWsMsg::Close(_) => {
+                    let _ = u_tx.send(TungMsg::Close(None)).await;
+                    break;
+                }
+            };
+            if u_tx.send(out).await.is_err() {
+                break;
+            }
+        }
+    };
+    let to_browser = async {
+        while let Some(Ok(msg)) = u_rx.next().await {
+            let out = match msg {
+                TungMsg::Text(t) => AxumWsMsg::Text(t.to_string().into()),
+                TungMsg::Binary(b) => AxumWsMsg::Binary(b),
+                TungMsg::Ping(p) => AxumWsMsg::Ping(p),
+                TungMsg::Pong(p) => AxumWsMsg::Pong(p),
+                TungMsg::Close(_) => {
+                    let _ = b_tx.send(AxumWsMsg::Close(None)).await;
+                    break;
+                }
+                TungMsg::Frame(_) => continue,
+            };
+            if b_tx.send(out).await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        _ = to_upstream => {}
+        _ = to_browser => {}
     }
 }
 
@@ -283,5 +366,111 @@ mod port_tests {
         assert_ne!(next, first, "the held one is skipped");
         assert_eq!(backend, next + BACKEND_OFFSET);
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn proxy_relays_websockets_and_streams_http_only_for_owner() {
+        use axum::routing::get;
+
+        // Spin up a tiny upstream app with an SSE-like chunked endpoint and a WS echo endpoint
+        // that asserts Host/Origin were rewritten to localhost.
+        let upstream_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let app_port = upstream_listener.local_addr().unwrap().port();
+        let expected_origin = format!("http://localhost:{app_port}");
+        let expected_origin_ws = expected_origin.clone();
+
+        let upstream_app = axum::Router::new()
+            .route(
+                "/stream",
+                get(move |headers: HeaderMap| {
+                    let expected_origin = expected_origin.clone();
+                    async move {
+                        assert_eq!(headers.get("origin").and_then(|v| v.to_str().ok()), Some(expected_origin.as_str()));
+                        let chunks = futures_util::stream::iter([
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"data: one\n\n")),
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"data: two\n\n")),
+                        ]);
+                        (StatusCode::OK, [("content-type", "text/event-stream")], Body::from_stream(chunks))
+                    }
+                }),
+            )
+            .route(
+                "/ws",
+                get(move |ws: WebSocketUpgrade, headers: HeaderMap| {
+                    let expected_origin = expected_origin_ws.clone();
+                    async move {
+                        assert_eq!(headers.get("origin").and_then(|v| v.to_str().ok()), Some(expected_origin.as_str()));
+                        ws.on_upgrade(|mut sock| async move {
+                            while let Some(Ok(msg)) = sock.next().await {
+                                match msg {
+                                    AxumWsMsg::Text(t) => {
+                                        let _ = sock.send(AxumWsMsg::Text(format!("echo:{t}").into())).await;
+                                    }
+                                    AxumWsMsg::Binary(b) => {
+                                        let mut out = vec![0x01];
+                                        out.extend_from_slice(&b);
+                                        let _ = sock.send(AxumWsMsg::Binary(out.into())).await;
+                                    }
+                                    AxumWsMsg::Close(_) => break,
+                                    _ => {}
+                                }
+                            }
+                        })
+                    }
+                }),
+            );
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app).await;
+        });
+
+        let db_path = std::env::temp_dir().join(format!("wh-preview-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        let store = crate::store::Store::open(&db_path).unwrap();
+        let keys = crate::record::Keyring::in_memory();
+        let mut core = crate::hub::Core::new(store, keys, "you").unwrap();
+        core.tailnet_owner = Some("jordan@example.com".to_string());
+        let shared = Shared::new(core);
+
+        let proxy_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_app = axum::Router::new().fallback(proxy).with_state((shared, app_port));
+        let proxy_task = tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Non-owner is rejected with 403.
+        let unauth = client.get(format!("http://127.0.0.1:{proxy_port}/stream")).header("tailscale-user-login", "intruder@example.com").send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::FORBIDDEN);
+
+        // 2. Owner receives streamed HTTP/SSE response with rewritten Origin.
+        let ok_resp = client
+            .get(format!("http://127.0.0.1:{proxy_port}/stream"))
+            .header("tailscale-user-login", "jordan@example.com")
+            .header("origin", "https://mac.tail.ts.net:7510")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(ok_resp.text().await.unwrap(), "data: one\n\ndata: two\n\n");
+
+        // 3. Owner gets bidirectional text + binary WebSocket relay.
+        let mut ws_req = format!("ws://127.0.0.1:{proxy_port}/ws").into_client_request().unwrap();
+        ws_req.headers_mut().insert("tailscale-user-login", "jordan@example.com".parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+
+        ws.send(TungMsg::Text("hello".into())).await.unwrap();
+        let reply = ws.next().await.unwrap().unwrap();
+        assert_eq!(reply, TungMsg::Text("echo:hello".into()));
+
+        ws.send(TungMsg::Binary(vec![0x41, 0x42].into())).await.unwrap();
+        let bin_reply = ws.next().await.unwrap().unwrap();
+        assert_eq!(bin_reply, TungMsg::Binary(vec![0x01, 0x41, 0x42].into()));
+
+        let _ = ws.close(None).await;
+        proxy_task.abort();
+        upstream_task.abort();
+        let _ = std::fs::remove_file(&db_path);
     }
 }

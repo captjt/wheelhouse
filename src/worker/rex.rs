@@ -544,6 +544,21 @@ impl RexAdapter {
         Ok(Some(n))
     }
 
+    /// Query the terminal's current `(cols, rows)` via `com.superlogical.terminal.size`
+    /// when API mode is active (`Ok(None)` in CLI mode).
+    pub async fn terminal_size(&self, session: &str, block: &str) -> Result<Option<(u32, u32)>> {
+        let Some(client) = self.api_client().await? else {
+            return Ok(None);
+        };
+        let out = within(self.0.api.0.waits.call, client.call_block(&::rex::BlockRef::new(session, block), ::rex::api::terminal::Size {}))
+            .await
+            .map_err(anyhow::Error::new)
+            .context("rex-rs com.superlogical.terminal.size")?;
+        let cols = u32::try_from(out.columns).unwrap_or(80).clamp(MIN_TERMINAL_COLS, MAX_TERMINAL_COLS);
+        let rows = u32::try_from(out.rows).unwrap_or(24).clamp(MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS);
+        Ok(Some((cols, rows)))
+    }
+
     pub fn ids(&self) -> RexIds {
         self.0.ids.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -1060,6 +1075,7 @@ pub struct SessionAttachGuard {
     kind: AttachKind,
     client: ::rex::Client,
     session_id: String,
+    owned_block: Option<String>,
     armed: bool,
 }
 
@@ -1076,7 +1092,8 @@ impl SessionAttachGuard {
 
     /// Release this reference and await `session.detach` if it was the last
     /// active holder on this session (and close the control connection if this
-    /// guard owns a dedicated stream client).
+    /// guard owns a dedicated stream client). If this guard claimed block
+    /// ownership for Fit resizing, disown it first so Rex.app restores its size.
     pub async fn detach(mut self) {
         if !self.armed {
             return;
@@ -1084,6 +1101,9 @@ impl SessionAttachGuard {
         self.armed = false;
         let client = self.client.clone();
         let session_id = self.session_id.clone();
+        if let Some(block) = self.owned_block.take() {
+            disown_block_quiet(&client, &session_id, &block).await;
+        }
         match &mut self.kind {
             AttachKind::Shared { api, conn_gen, block_slot } => {
                 if let Some((s, b)) = block_slot.take() {
@@ -1106,6 +1126,7 @@ impl Drop for SessionAttachGuard {
         self.armed = false;
         let client = self.client.clone();
         let session_id = self.session_id.clone();
+        let owned = self.owned_block.take();
         match &mut self.kind {
             AttachKind::Shared { api, conn_gen, block_slot } => {
                 let conn_gen = *conn_gen;
@@ -1115,6 +1136,9 @@ impl Drop for SessionAttachGuard {
                 let api = api.clone();
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
                     rt.spawn(async move {
+                        if let Some(block) = owned {
+                            disown_block_quiet(&client, &session_id, &block).await;
+                        }
                         api.release_session(conn_gen, client, session_id).await;
                     });
                 }
@@ -1122,11 +1146,20 @@ impl Drop for SessionAttachGuard {
             AttachKind::Dedicated => {
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
                     rt.spawn(async move {
+                        if let Some(block) = owned {
+                            disown_block_quiet(&client, &session_id, &block).await;
+                        }
                         detach_and_close_dedicated(client, session_id).await;
                     });
                 }
             }
         }
+    }
+}
+
+async fn disown_block_quiet(client: &::rex::Client, session_id: &str, block_id: &str) {
+    if !client.is_closed() {
+        let _ = tokio::time::timeout(Duration::from_secs(3), client.call_raw("session.disown_block", json!({ "session_id": session_id, "block_ids": [block_id] }))).await;
     }
 }
 
@@ -1137,19 +1170,231 @@ async fn detach_and_close_dedicated(client: ::rex::Client, session_id: String) {
     }
 }
 
+/// Minimum/maximum PTY dimensions accepted from browser Fit resize requests.
+pub const MIN_TERMINAL_COLS: u32 = 20;
+pub const MAX_TERMINAL_COLS: u32 = 1000;
+pub const MIN_TERMINAL_ROWS: u32 = 4;
+pub const MAX_TERMINAL_ROWS: u32 = 500;
+
+/// Magic header Rex sends on `rex.data.terminal.v1` for native Ghostty binary
+/// snapshots (which browser `ghostty-web` WASM cannot parse as VT escape bytes).
+const GHOSTSNP_MAGIC: &[u8] = b"GHOSTSNP";
+
+/// Decoded live VT stream event produced by [`LiveTerminalStream::next_vt_chunk`].
+///
+/// Unlike raw [`::rex::data::TerminalChunk`], binary `GHOSTSNP` initial
+/// snapshots from Rex are automatically filtered out and replaced with clean
+/// `com.superlogical.terminal.format(format="vt")` snapshots (emitted as
+/// [`Self::Replace`]) so browser/remote VT emulators never ingest binary struct
+/// dumps and receive cleanly reflowed scrollback across resizes.
+#[derive(Debug, Clone)]
+pub enum LiveTerminalEvent {
+    Output(axum::body::Bytes),
+    Replace(axum::body::Bytes),
+    Resize(::rex::data::terminal::Resize),
+    Theme(::rex::data::terminal::Theme),
+    ChildExited { exit_code: i64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapPhase {
+    Start,
+    SkippingGhostSnap,
+    Live,
+}
+
 /// A live `rex.data.terminal.v1` stream paired with its refcounted
 /// [`SessionAttachGuard`]. Closing or dropping the stream automatically
-/// releases the session attachment when no other streams use that session.
+/// disowns any claimed block ownership and releases the session attachment
+/// when no other streams use that session.
 pub struct LiveTerminalStream {
     stream: ::rex::data::TerminalStream,
     attach: SessionAttachGuard,
+    block_id: String,
+    call_wait: Duration,
+    snap_phase: SnapPhase,
+    initial_fit: Option<(u32, u32)>,
+    needs_vt_snapshot: bool,
+    prefix_buf: Vec<u8>,
+    queued: std::collections::VecDeque<LiveTerminalEvent>,
 }
 
 impl LiveTerminalStream {
-    /// Next terminal chunk (`Output`, `Resize`, `Theme`, `ChildExited`), or
+    fn new(stream: ::rex::data::TerminalStream, attach: SessionAttachGuard, block_id: String, call_wait: Duration) -> Self {
+        Self {
+            stream,
+            attach,
+            block_id,
+            call_wait,
+            snap_phase: SnapPhase::Start,
+            initial_fit: None,
+            needs_vt_snapshot: false,
+            prefix_buf: Vec::new(),
+            queued: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Next raw terminal chunk (`Output`, `Resize`, `Theme`, `ChildExited`), or
     /// `None` once the stream has ended.
     pub async fn next(&mut self) -> ::rex::Result<Option<::rex::data::TerminalChunk>> {
         self.stream.next().await
+    }
+
+    /// Next VT-clean terminal event for browser/web emulators.
+    ///
+    /// Automatically detects Rex's binary `GHOSTSNP` prefix before the first
+    /// `Resize` APC, discards those binary bytes, waits briefly for the initial
+    /// `Theme` APC, and fetches a full-fidelity VT snapshot via
+    /// `com.superlogical.terminal.format` (`format: "vt"`). Subsequent live
+    /// `Resize` events stream straight through so browser `libghostty-vt` WASM
+    /// reflows in-place in <1ms without re-fetching snapshots.
+    ///
+    /// Cancel-safe for use in `tokio::select!`: pending `Resize`/`Theme` events
+    /// and `needs_vt_snapshot` survive cancellation across polls.
+    pub async fn next_vt_chunk(&mut self) -> ::rex::Result<Option<LiveTerminalEvent>> {
+        loop {
+            if let Some(ev) = self.queued.pop_front() {
+                return Ok(Some(ev));
+            }
+            if self.needs_vt_snapshot {
+                let vt = self.format_vt().await;
+                self.needs_vt_snapshot = false;
+                if let Ok(vt) = vt
+                    && !vt.is_empty()
+                {
+                    return Ok(Some(LiveTerminalEvent::Replace(axum::body::Bytes::from(vt.into_bytes()))));
+                }
+                continue;
+            }
+            let Some(chunk) = self.stream.next().await? else {
+                if !self.prefix_buf.is_empty() {
+                    let bytes = std::mem::take(&mut self.prefix_buf);
+                    self.snap_phase = SnapPhase::Live;
+                    return Ok(Some(LiveTerminalEvent::Output(axum::body::Bytes::from(bytes))));
+                }
+                return Ok(None);
+            };
+
+            match self.snap_phase {
+                SnapPhase::Start => match chunk {
+                    ::rex::data::TerminalChunk::Output(bytes) => {
+                        if self.prefix_buf.is_empty() && bytes.len() >= GHOSTSNP_MAGIC.len() {
+                            if bytes.starts_with(GHOSTSNP_MAGIC) {
+                                self.snap_phase = SnapPhase::SkippingGhostSnap;
+                                continue;
+                            }
+                            self.snap_phase = SnapPhase::Live;
+                            return Ok(Some(LiveTerminalEvent::Output(bytes)));
+                        }
+                        self.prefix_buf.extend_from_slice(&bytes);
+                        let check_len = self.prefix_buf.len().min(GHOSTSNP_MAGIC.len());
+                        if self.prefix_buf[..check_len] != GHOSTSNP_MAGIC[..check_len] {
+                            let flushed = std::mem::take(&mut self.prefix_buf);
+                            self.snap_phase = SnapPhase::Live;
+                            return Ok(Some(LiveTerminalEvent::Output(axum::body::Bytes::from(flushed))));
+                        }
+                        if self.prefix_buf.len() >= GHOSTSNP_MAGIC.len() {
+                            self.prefix_buf.clear();
+                            self.snap_phase = SnapPhase::SkippingGhostSnap;
+                        }
+                    }
+                    other => {
+                        if !self.prefix_buf.is_empty() {
+                            let flushed = std::mem::take(&mut self.prefix_buf);
+                            self.queued.push_back(LiveTerminalEvent::Output(axum::body::Bytes::from(flushed)));
+                        }
+                        self.snap_phase = SnapPhase::Live;
+                        if let Some(ev) = Self::map_non_output(other) {
+                            self.queued.push_back(ev);
+                        }
+                    }
+                },
+                SnapPhase::SkippingGhostSnap => match chunk {
+                    ::rex::data::TerminalChunk::Output(_) => {
+                        // Drop remaining binary GHOSTSNP snapshot bytes until the post-snapshot Resize APC.
+                    }
+                    ::rex::data::TerminalChunk::Resize(mut r) => {
+                        self.snap_phase = SnapPhase::Live;
+                        if let Some((fc, fr)) = self.initial_fit.take() {
+                            r.cols = fc;
+                            r.rows = fr;
+                        }
+                        self.queued.push_back(LiveTerminalEvent::Resize(r));
+                        // Rex emits the initial Theme APC right after Resize; wait up to 15ms so
+                        // the browser receives Resize + Theme BEFORE the initial VT snapshot.
+                        self.needs_vt_snapshot = true;
+                        if let Ok(Ok(Some(next_chunk))) = tokio::time::timeout(Duration::from_millis(15), self.stream.next()).await {
+                            match next_chunk {
+                                ::rex::data::TerminalChunk::Theme(t) => {
+                                    self.queued.push_back(LiveTerminalEvent::Theme(t));
+                                }
+                                ::rex::data::TerminalChunk::Output(b) => {
+                                    // Preserve live output after the initial snapshot runs.
+                                    let vt = self.format_vt().await;
+                                    self.needs_vt_snapshot = false;
+                                    if let Ok(vt) = vt
+                                        && !vt.is_empty()
+                                    {
+                                        self.queued.push_back(LiveTerminalEvent::Replace(axum::body::Bytes::from(vt.into_bytes())));
+                                    }
+                                    self.queued.push_back(LiveTerminalEvent::Output(b));
+                                }
+                                other => {
+                                    if let Some(ev) = Self::map_non_output(other) {
+                                        self.queued.push_back(ev);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(ev) = Self::map_non_output(other) {
+                            self.queued.push_back(ev);
+                        }
+                    }
+                },
+                SnapPhase::Live => match chunk {
+                    ::rex::data::TerminalChunk::Output(bytes) => {
+                        return Ok(Some(LiveTerminalEvent::Output(bytes)));
+                    }
+                    ::rex::data::TerminalChunk::Resize(r) => {
+                        return Ok(Some(LiveTerminalEvent::Resize(r)));
+                    }
+                    other => {
+                        if let Some(ev) = Self::map_non_output(other) {
+                            return Ok(Some(ev));
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    fn map_non_output(chunk: ::rex::data::TerminalChunk) -> Option<LiveTerminalEvent> {
+        match chunk {
+            ::rex::data::TerminalChunk::Output(b) => Some(LiveTerminalEvent::Output(b)),
+            ::rex::data::TerminalChunk::Resize(r) => Some(LiveTerminalEvent::Resize(r)),
+            ::rex::data::TerminalChunk::Theme(t) => Some(LiveTerminalEvent::Theme(t)),
+            ::rex::data::TerminalChunk::ChildExited { exit_code } => Some(LiveTerminalEvent::ChildExited { exit_code }),
+            _ => None,
+        }
+    }
+
+    /// Fetch a full-fidelity pure-VT snapshot (scrollback + screen + cursor +
+    /// modes + style + scrolling region + keyboard modes) directly from Rex.
+    pub async fn format_vt(&self) -> Result<String> {
+        let term = ::rex::Terminal::new(self.attach.client().clone(), ::rex::BlockRef::new(self.attach.session_id(), &self.block_id));
+        let params = ::rex::api::terminal::Format {
+            format: Some("vt".into()),
+            extra_charsets: Some(true),
+            extra_cursor: Some(true),
+            extra_keyboard: Some(true),
+            extra_modes: Some(true),
+            extra_scrolling_region: Some(true),
+            extra_style: Some(true),
+            ..Default::default()
+        };
+        within(self.call_wait, term.format(params)).await.map_err(anyhow::Error::new).context("rex-rs com.superlogical.terminal.format (vt)")
     }
 
     /// Why the stream ended, once [`Self::next`] returned `None`.
@@ -1162,11 +1407,95 @@ impl LiveTerminalStream {
         self.attach.session_id()
     }
 
-    /// Close the data WebSocket cleanly and await refcounted `session.detach`.
+    /// The streamed Rex block id.
+    pub fn block_id(&self) -> &str {
+        &self.block_id
+    }
+
+    /// Clone a lightweight handle on the stream's attached Rex client for
+    /// pipelined `com.superlogical.terminal.write` input calls.
+    pub fn writer(&self) -> LiveTerminalWriter {
+        LiveTerminalWriter { client: self.attach.client().clone(), session_id: self.attach.session_id().to_string(), block_id: self.block_id.clone(), call_wait: self.call_wait }
+    }
+
+    /// Write raw PTY input bytes directly through this stream's attached client.
+    pub async fn write(&self, data: &str) -> Result<u64> {
+        let term = ::rex::Terminal::new(self.attach.client().clone(), ::rex::BlockRef::new(self.attach.session_id(), &self.block_id));
+        within(self.call_wait, term.write(data)).await.map_err(anyhow::Error::new).context("rex-rs com.superlogical.terminal.write")
+    }
+
+    /// Query the terminal's current `(cols, rows)` from Rex before pumping the
+    /// initial snapshot so the browser sizes its WASM grid before painting.
+    pub async fn size(&self) -> Result<(u32, u32)> {
+        let out = within(self.call_wait, self.attach.client().call_block(&::rex::BlockRef::new(self.attach.session_id(), &self.block_id), ::rex::api::terminal::Size {}))
+            .await
+            .map_err(anyhow::Error::new)
+            .context("rex-rs com.superlogical.terminal.size")?;
+        let cols = u32::try_from(out.columns).unwrap_or(80).clamp(MIN_TERMINAL_COLS, MAX_TERMINAL_COLS);
+        let rows = u32::try_from(out.rows).unwrap_or(24).clamp(MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS);
+        Ok((cols, rows))
+    }
+
+    /// Claim ownership of this block (`session.own_block`, mode `"take"`) and
+    /// resize Rex's PTY to `(cols, rows)` so the pane reflows cleanly to the
+    /// browser/mobile viewport. Ownership is automatically disowned on
+    /// [`Self::disown`], [`Self::close`], or `Drop`.
+    pub async fn fit_resize(&mut self, cols: u32, rows: u32) -> Result<()> {
+        let cols = cols.clamp(MIN_TERMINAL_COLS, MAX_TERMINAL_COLS);
+        let rows = rows.clamp(MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS);
+        let client = self.attach.client().clone();
+        let session_id = self.attach.session_id().to_string();
+        if self.attach.owned_block.as_deref() != Some(&self.block_id) {
+            within(self.call_wait, client.call_raw("session.own_block", json!({ "session_id": &session_id, "block_ids": [&self.block_id], "mode": "take" })))
+                .await
+                .map_err(anyhow::Error::new)
+                .context("rex-rs session.own_block")?;
+            self.attach.owned_block = Some(self.block_id.clone());
+        }
+        let term = ::rex::Terminal::new(client, ::rex::BlockRef::new(&session_id, &self.block_id));
+        within(self.call_wait, term.resize(cols as u64, rows as u64)).await.map_err(anyhow::Error::new).context("rex-rs com.superlogical.terminal.resize")?;
+        if !matches!(self.snap_phase, SnapPhase::Live) {
+            self.initial_fit = Some((cols, rows));
+        }
+        Ok(())
+    }
+
+    /// Give up ownership of this block (`session.disown_block`) so Rex.app (or
+    /// the previous owner) immediately restores its own dimensions.
+    pub async fn disown(&mut self) -> Result<()> {
+        let Some(block) = self.attach.owned_block.take() else {
+            return Ok(());
+        };
+        within(self.call_wait, self.attach.client().call_raw("session.disown_block", json!({ "session_id": self.attach.session_id(), "block_ids": [block] })))
+            .await
+            .map_err(anyhow::Error::new)
+            .context("rex-rs session.disown_block")?;
+        Ok(())
+    }
+
+    /// Close the data WebSocket cleanly, disowning block ownership if claimed,
+    /// and await refcounted `session.detach`.
     pub async fn close(self) -> Result<()> {
         let _ = tokio::time::timeout(Duration::from_secs(1), self.stream.close()).await;
         self.attach.detach().await;
         Ok(())
+    }
+}
+
+/// Pipelined writer cloned from a [`LiveTerminalStream`] so input writes can
+/// run concurrently with the output read loop without borrowing `stream`.
+#[derive(Clone)]
+pub struct LiveTerminalWriter {
+    client: ::rex::Client,
+    session_id: String,
+    block_id: String,
+    call_wait: Duration,
+}
+
+impl LiveTerminalWriter {
+    pub async fn write(&self, data: &str) -> Result<u64> {
+        let term = ::rex::Terminal::new(self.client.clone(), ::rex::BlockRef::new(&self.session_id, &self.block_id));
+        within(self.call_wait, term.write(data)).await.map_err(anyhow::Error::new).context("rex-rs com.superlogical.terminal.write")
     }
 }
 
@@ -1340,7 +1669,13 @@ impl ApiRex {
         }
         state.refs += 1;
         drop(state);
-        Ok(SessionAttachGuard { kind: AttachKind::Shared { api: self.clone(), conn_gen, block_slot: None }, client, session_id: session_id.to_string(), armed: true })
+        Ok(SessionAttachGuard {
+            kind: AttachKind::Shared { api: self.clone(), conn_gen, block_slot: None },
+            client,
+            session_id: session_id.to_string(),
+            owned_block: None,
+            armed: true,
+        })
     }
 
     fn claim_block_slot(&self, conn_gen: u64, session: &str, block: &str) -> bool {
@@ -1407,7 +1742,7 @@ impl ApiRex {
         }
         let term = ::rex::Terminal::new(guard.client().clone(), ::rex::BlockRef::new(session, block));
         match within(self.0.waits.call, term.stream()).await {
-            Ok(stream) => Ok(LiveTerminalStream { stream, attach: guard }),
+            Ok(stream) => Ok(LiveTerminalStream::new(stream, guard, block.to_string(), self.0.waits.call)),
             Err(::rex::Error::Data(::rex::data::DataError::Rejected(::rex::data::RejectReason::AlreadyConnected))) => {
                 guard.detach().await;
                 self.open_dedicated_terminal_stream(session, block).await
@@ -1433,10 +1768,10 @@ impl ApiRex {
             let _ = tokio::time::timeout(Duration::from_secs(1), client.close()).await;
             return Err(anyhow::Error::new(e).context(format!("rex-rs session.attach ({session})")));
         }
-        let guard = SessionAttachGuard { kind: AttachKind::Dedicated, client: client.clone(), session_id: session.to_string(), armed: true };
+        let guard = SessionAttachGuard { kind: AttachKind::Dedicated, client: client.clone(), session_id: session.to_string(), owned_block: None, armed: true };
         let term = ::rex::Terminal::new(client, ::rex::BlockRef::new(session, block));
         match within(self.0.waits.call, term.stream()).await {
-            Ok(stream) => Ok(LiveTerminalStream { stream, attach: guard }),
+            Ok(stream) => Ok(LiveTerminalStream::new(stream, guard, block.to_string(), self.0.waits.call)),
             Err(e) => {
                 guard.detach().await;
                 Err(anyhow::Error::new(e).context(format!("rex-rs terminal.stream ({session}/{block})")))

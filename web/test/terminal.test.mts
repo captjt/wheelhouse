@@ -14,8 +14,17 @@ import {
   MAX_DRAWER_HEIGHT,
   MIN_DRAWER_HEIGHT,
   MOBILE_KEYS,
+  Osc8Stripper,
+  WS_BIN_DATA,
+  WS_BIN_REPLACE,
+  applyStickyCtrl,
   clampDrawerHeight,
+  clampFontSize,
+  computeFitGrid,
+  computeMirrorLayout,
   decodeBase64Bytes,
+  decodeBinaryFrame,
+  defaultSizeMode,
   enqueueTerminalChunk,
   isPlainPrintableChunk,
   isTerminalInteractive,
@@ -24,6 +33,7 @@ import {
   normalizeTermPrefs,
   shouldShowComposeBar,
   shouldShowMobileAccessoryBar,
+  terminalWsUrl,
 } from "../src/terminal-data.ts";
 
 test("clampDrawerHeight and normalizeTermPrefs guard bounds and bad storage defensively", () => {
@@ -181,4 +191,169 @@ test("remoteAgents, remoteAgentFromState, mergeRemoteState, and bindingScreenPat
 
   assert.equal(bindingScreenPath("b-1", 400), "/api/v1/bindings/b-1/screen?lines=400");
   assert.equal(bindingScreenPath("b-1", 400, "vt"), "/api/v1/bindings/b-1/screen?lines=400&format=vt");
+});
+
+test("defaultSizeMode mirrors on desktop drawer and fits on mobile, maximized, and Docket tab", () => {
+  assert.equal(defaultSizeMode({ phone: false, embedded: false, maximized: false }), "mirror");
+  assert.equal(defaultSizeMode({ phone: true, embedded: false, maximized: false }), "fit");
+  assert.equal(defaultSizeMode({ phone: false, embedded: true, maximized: false }), "fit");
+  assert.equal(defaultSizeMode({ phone: false, embedded: false, maximized: true }), "fit");
+});
+
+test("computeFitGrid and computeMirrorLayout compute crisp grids, floors, pan, and unified scroll", () => {
+  assert.equal(computeFitGrid(0, 400, 8, 16), null);
+  assert.deepEqual(computeFitGrid(960, 320, 8, 16), { cols: 120, rows: 20 });
+  assert.deepEqual(computeFitGrid(80, 32, 8, 16), { cols: 20, rows: 4 });
+
+  // Desktop drawer mirroring a tall 120x50 Rex pane in a 1000x320 box:
+  // width fits at 1:1 (960 <= 1000), 20 rows visible, unified maxScroll includes the 30 upper rows + 200 scrollback!
+  const desk = computeMirrorLayout({
+    containerW: 1000,
+    containerH: 320,
+    ptyCols: 120,
+    ptyRows: 50,
+    scrollbackLen: 200,
+    cellW: 8,
+    cellH: 16,
+    phone: false,
+  });
+  assert.equal(desk.scale, 1);
+  assert.equal(desk.maxPanX, 0);
+  assert.equal(desk.visibleRows, 20);
+  assert.equal(desk.maxScroll, 230);
+
+  // Narrow phone mirroring a wide 160x45 pane: clamps scale at readable 0.52 floor and enables horizontal pan.
+  const mob = computeMirrorLayout({
+    containerW: 375,
+    containerH: 500,
+    ptyCols: 160,
+    ptyRows: 45,
+    scrollbackLen: 100,
+    cellW: 7,
+    cellH: 15,
+    phone: true,
+  });
+  assert.equal(mob.scale, 0.52);
+  assert.ok(mob.maxPanX > 0, `expected horizontal pan on wide PTY, got ${mob.maxPanX}`);
+
+  // Half-empty tall PTY (50 rows, only 6 populated rows) mirrored in a 20-row drawer:
+  // anchors to rows 0..19 instead of blank rows 30..49!
+  const sparse = computeMirrorLayout({
+    containerW: 1000,
+    containerH: 320,
+    ptyCols: 120,
+    ptyRows: 50,
+    scrollbackLen: 0,
+    cellW: 8,
+    cellH: 16,
+    phone: false,
+    contentRows: 6,
+  });
+  assert.equal(sparse.visibleRows, 20);
+  assert.equal(sparse.activeEnd, 20);
+  assert.equal(sparse.maxScroll, 0);
+
+  // Partially filled tall PTY (50 rows, prompt at row 35) with 100 lines of scrollback:
+  // anchors bottom at row 35 so rows 16..35 show immediately and user can scroll up through 115 lines.
+  const mid = computeMirrorLayout({
+    containerW: 1000,
+    containerH: 320,
+    ptyCols: 120,
+    ptyRows: 50,
+    scrollbackLen: 100,
+    cellW: 8,
+    cellH: 16,
+    phone: false,
+    contentRows: 35,
+  });
+  assert.equal(mid.activeEnd, 35);
+  assert.equal(mid.effectiveTotal, 135);
+  assert.equal(mid.maxScroll, 115);
+
+  // Scrollbar gutter reservation keeps the rightmost column clear of the scrollbar.
+  assert.deepEqual(computeFitGrid(960, 320, 8, 16, 10), { cols: 118, rows: 20 });
+
+  // Alternate screen ignores scrollback length.
+  const alt = computeMirrorLayout({
+    containerW: 1000,
+    containerH: 320,
+    ptyCols: 120,
+    ptyRows: 50,
+    scrollbackLen: 500,
+    cellW: 8,
+    cellH: 16,
+    phone: false,
+    isAltScreen: true,
+  });
+  assert.equal(alt.effectiveTotal, 50);
+  assert.equal(alt.maxScroll, 30);
+});
+
+test("decodeBinaryFrame, terminalWsUrl, applyStickyCtrl, and clampFontSize work cleanly", () => {
+  const liveFrame = new Uint8Array([WS_BIN_DATA, 0x68, 0x69]);
+  const decLive = decodeBinaryFrame(liveFrame);
+  assert.equal(decLive?.kind, "data");
+  assert.equal(new TextDecoder().decode(decLive?.bytes), "hi");
+
+  const replFrame = new Uint8Array([WS_BIN_REPLACE, 0x41]);
+  assert.equal(decodeBinaryFrame(replFrame)?.kind, "replace");
+  assert.equal(decodeBinaryFrame(new Uint8Array([WS_BIN_DATA])), null);
+  assert.equal(decodeBinaryFrame(new Uint8Array([0x99, 0x41])), null);
+
+  assert.equal(
+    terminalWsUrl("D-12", "block:a/b", { protocol: "http:", host: "127.0.0.1:7500" }),
+    "ws://127.0.0.1:7500/api/dockets/D-12/terminal/ws?block=block%3Aa%2Fb",
+  );
+  assert.equal(
+    terminalWsUrl("D-12", undefined, { protocol: "https:", host: "studio.ts.net" }),
+    "wss://studio.ts.net/api/dockets/D-12/terminal/ws",
+  );
+  assert.equal(
+    terminalWsUrl("D-12", "block:1", { protocol: "https:", host: "studio.ts.net" }, { cols: 120, rows: 40 }),
+    "wss://studio.ts.net/api/dockets/D-12/terminal/ws?block=block%3A1&cols=120&rows=40",
+  );
+  assert.equal(
+    terminalWsUrl("D-12", undefined, { protocol: "http:", host: "127.0.0.1:7555" }, { cols: 48, rows: 36 }),
+    "ws://127.0.0.1:7555/api/dockets/D-12/terminal/ws?cols=48&rows=36",
+  );
+
+  assert.equal(applyStickyCtrl("c"), "\x03");
+  assert.equal(applyStickyCtrl("L"), "\x0c");
+  assert.equal(applyStickyCtrl("d"), "\x04");
+  assert.equal(applyStickyCtrl(" "), "\x00");
+  assert.equal(applyStickyCtrl("?"), "\x7f");
+  assert.equal(applyStickyCtrl("1"), null);
+
+  assert.equal(clampFontSize(5), 9);
+  assert.equal(clampFontSize(99), 20);
+  assert.equal(clampFontSize(12.4), 12.5);
+  assert.deepEqual(normalizeTermPrefs({ drawerHeight: 400, fontSize: 15, mobileFontSize: 11 }), {
+    drawerHeight: 400,
+    fontSize: 15,
+    mobileFontSize: 11,
+  });
+});
+
+test("Osc8Stripper strips BEL and ST OSC 8 hyperlinks across chunk boundaries while keeping other escapes", () => {
+  const dec = new TextDecoder();
+  const s = new Osc8Stripper();
+
+  // Fast path: plain text with no ESC returns the exact input buffer untouched.
+  const plain = new TextEncoder().encode("hello world");
+  assert.equal(s.strip(plain), plain);
+
+  // ST-terminated and BEL-terminated OSC 8 stripped; SGR and OSC 0 window titles preserved.
+  const sample =
+    "\x1b]0;my-title\x07\x1b[1mPR \x1b]8;id=abc;https://example.com\x1b\\#88\x1b]8;;\x1b\\ " +
+    "\x1b]8;;https://foo.test\x07link\x1b]8;;\x07\x1b[0m";
+  assert.equal(dec.decode(s.strip(sample)), "\x1b]0;my-title\x07\x1b[1mPR #88 link\x1b[0m");
+
+  // Streaming byte-by-byte produces identical output even when chunks split inside ESC ] 8 ; ... ESC \.
+  s.reset();
+  let streamed = "";
+  const raw = new TextEncoder().encode(sample);
+  for (let i = 0; i < raw.length; i++) {
+    streamed += dec.decode(s.strip(raw.subarray(i, i + 1)));
+  }
+  assert.equal(streamed, "\x1b]0;my-title\x07\x1b[1mPR #88 link\x1b[0m");
 });
