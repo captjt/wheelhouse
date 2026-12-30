@@ -655,11 +655,11 @@ async fn s167_ws_auth_ownership_caps_backpressure_and_revoke_cleanup() {
 
     // 2. Sandbox `Authorization: Bearer whsbx1.…` credential passes the exact same `worker_api::pre_check` middleware!
     {
-        let prov_key = crate::record::keys::Key::generate("prov");
+        let prov_key = crate::record::keys::Key::generate_ed25519("prov");
         let prov_id = crate::execution::ids::ProviderId(cs::new_id());
         let sandbox_name = "sbx-term-1";
         let sbx_worker = enroll::sandbox_worker(prov_id, sandbox_name);
-        let sbx_rk_key = crate::record::keys::Key::generate("sbx-rk");
+        let sbx_rk_key = crate::record::keys::Key::generate_ed25519("sbx-rk");
         let sbx_boot = crate::execution::ids::BootId(cs::new_id());
         let control_id = {
             let core = env.shared.lock();
