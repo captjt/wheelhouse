@@ -211,6 +211,9 @@ pub struct LiveConfig {
     pub use_local_files: bool,
     /// Optional custom `worker.json` path for tests.
     pub worker_file_override: Option<PathBuf>,
+    /// Default `RexSetting` derived from `settings.json` on the last `reload_local_config`
+    /// (`None` until reloaded, preserving boot `initial_rex` in unit tests).
+    pub default_rex: Option<super::rex::RexSetting>,
 }
 
 impl LiveConfig {
@@ -237,6 +240,7 @@ impl LiveConfig {
             effective,
             use_local_files: settings.use_local_config,
             worker_file_override: settings.worker_config_path.clone(),
+            default_rex: None,
         }
     }
 

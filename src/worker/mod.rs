@@ -803,11 +803,13 @@ impl Worker {
         let wf = path_override.unwrap_or_else(config::worker_config_path);
         let sv = crate::settings::load().unwrap_or_default();
         let loaded = config::load_local(&wf, &sv);
+        let default_rex = crate::settings::registry::worker_settings_from(&sv).1;
         let power_ov = {
             let mut lc = self.live_config.write().unwrap_or_else(|e| e.into_inner());
             lc.local = loaded.config;
             lc.locked_keys = loaded.locked_keys;
             lc.slots_ceiling = loaded.slots_ceiling;
+            lc.default_rex = Some(default_rex);
             lc.recompute();
             (lc.effective.power_keep_awake, lc.effective.power_on_battery)
         };
@@ -818,17 +820,17 @@ impl Worker {
     }
 
     fn sync_rex_setting(&self) {
-        let desired = {
+        let (desired, fallback) = {
             let lc = self.live_config.read().unwrap_or_else(|e| e.into_inner());
             let remote_rex = if lc.locked_keys.contains("rex") { None } else { lc.active_remote().and_then(|r| r.rex.as_deref()) };
-            remote_rex.or(lc.local.rex.as_deref()).map(str::to_string)
+            (remote_rex.or(lc.local.rex.as_deref()).map(str::to_string), lc.default_rex.unwrap_or(self.initial_rex))
         };
         let next = match desired.as_deref() {
             Some("auto") => rex::RexSetting::Auto,
             Some("api") => rex::RexSetting::Api,
             Some("cli") => rex::RexSetting::Cli,
             Some(_) => return,
-            None => self.initial_rex,
+            None => fallback,
         };
         let prev = self.rex.setting();
         self.rex.set_setting(next);
