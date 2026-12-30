@@ -75,13 +75,14 @@ export const GhosttyCanvas = forwardRef<
     docketId: string;
     block?: string;
     screenUrl?: string;
+    remote?: boolean;
     readOnly?: boolean;
     phone?: boolean;
     autoFocus?: boolean;
     onStatusChange?: (status: StreamStatus) => void;
   }
 >(function GhosttyCanvas(
-  { docketId, block, screenUrl, readOnly = false, phone = false, autoFocus = false, onStatusChange },
+  { docketId, block, screenUrl, remote = false, readOnly = false, phone = false, autoFocus = false, onStatusChange },
   ref,
 ) {
   const toast = useToast();
@@ -201,7 +202,7 @@ export const GhosttyCanvas = forwardRef<
     const streamUrl = `/api/dockets/${encodeURIComponent(docketId)}/terminal/stream${qs}`;
     const fallbackUrl =
       screenUrl ??
-      `/api/dockets/${encodeURIComponent(docketId)}/screen?${block ? `block=${encodeURIComponent(block)}&` : ""}lines=400`;
+      `/api/dockets/${encodeURIComponent(docketId)}/screen?${block ? `block=${encodeURIComponent(block)}&` : ""}lines=400&format=vt`;
 
     const paintReplace = (payload: Uint8Array | string) => {
       if (!term) return;
@@ -358,13 +359,23 @@ export const GhosttyCanvas = forwardRef<
         termRef.current = term;
         fitRef.current = fit;
 
-        // Open live SSE VT byte stream; if a buffering proxy prevents `hello` from arriving
-        // within 1.1s, switch seamlessly to fast HTTP snapshot polling into Ghostty.
+        // Open live SSE VT byte stream; if a buffering proxy prevents `hello` from arriving,
+        // switch seamlessly to fast HTTP snapshot polling into Ghostty.
+        // Remote streams may spend a brief hop negotiating worker WS upgrade after HTTP headers
+        // open, so once `onopen` proves the proxy isn't buffering, give `hello` extra headroom.
         es = new EventSource(streamUrl);
         esRef.current = es;
         sseFallbackTimer = window.setTimeout(() => {
           if (!sseConnected && !disposed) startHttpFallback();
-        }, 650);
+        }, remote ? 1200 : 650);
+
+        es.onopen = () => {
+          if (disposed || sseConnected || pollingActive) return;
+          window.clearTimeout(sseFallbackTimer);
+          sseFallbackTimer = window.setTimeout(() => {
+            if (!sseConnected && !disposed) startHttpFallback();
+          }, remote ? 3500 : 1400);
+        };
 
         es.addEventListener("hello", (ev: MessageEvent) => {
           if (disposed || pollingActive) return;
@@ -454,7 +465,7 @@ export const GhosttyCanvas = forwardRef<
       termRef.current = null;
       if (container) container.innerHTML = "";
     };
-  }, [docketId, block, screenUrl, baseTheme, phone, autoFocus, epoch, sendInput, toast]);
+  }, [docketId, block, screenUrl, remote, baseTheme, phone, autoFocus, epoch, sendInput, toast]);
 
   // Keep readOnly synced onto the open Terminal instance without tearing down the stream.
   useEffect(() => {

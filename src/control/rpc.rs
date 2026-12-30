@@ -23,7 +23,7 @@ use super::accept::api_error;
 use super::store as cs;
 use crate::execution::codes::{ApiError, ErrorCode};
 use crate::execution::ids::{CommandId, WorkerId};
-use crate::execution::wire::{INTERACTIVE_FEATURE, RpcCommand, RpcReply, RpcRequest};
+use crate::execution::wire::{RpcCommand, RpcReply, RpcRequest};
 use crate::hub::Shared;
 
 /// Default RPC timeout for interactive reads/focus/browse.
@@ -164,8 +164,9 @@ pub async fn call(shared: &Shared, worker: WorkerId, req: RpcRequest, timeout: D
         }
         let principal = cs::worker_principal(worker);
         let features = cs::principal_features(c, &principal).map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))?;
-        if !features.contains(INTERACTIVE_FEATURE) {
-            return Err(api_error(ErrorCode::UnsupportedFeature, format!("{label} doesn't speak {INTERACTIVE_FEATURE} yet: update Wheelhouse on {label}.")));
+        let need = req.required_feature();
+        if !features.contains(need) {
+            return Err(api_error(ErrorCode::UnsupportedFeature, format!("{label} doesn't speak {need} yet: update Wheelhouse on {label}.")));
         }
         let rpc = core.rpc.clone();
         let (rpc_id, rx) = rpc.enqueue(worker, req, timeout)?;

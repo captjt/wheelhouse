@@ -428,6 +428,7 @@ impl Worker {
                 crate::execution::wire::INTERACTIVE_FEATURE,
                 crate::execution::wire::CONFIG_FEATURE,
                 crate::execution::wire::UNMANAGED_FEATURE,
+                crate::execution::wire::TERMINAL_FEATURE,
             ]
             .into_iter()
             .map(String::from)

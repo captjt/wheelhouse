@@ -357,6 +357,7 @@ impl Worker {
     /// it, and its link stops after this exchange (the next one is 401).
     /// The journal is kept for an owner to inspect.
     pub fn remote_revoke(&self, control: ControlId, reason: &str) {
+        self.terminal_streams.close_for_control(control);
         let why = format!("revoked: {reason}");
         let mut at = None;
         self.link_state(control, |l| {

@@ -202,6 +202,7 @@ pub struct ActiveRemote {
     pub plain: bool,
     pub last_turn: Option<String>,
     pub turn_at: Option<String>,
+    pub terminal_interactive: bool,
 }
 
 impl ActiveRemote {
@@ -243,6 +244,7 @@ impl ActiveRemote {
             "prompt_digest": self.prompt_digest,
             "short": self.short,
             "plain": self.plain,
+            "terminal_interactive": self.terminal_interactive,
         })
     }
 
@@ -265,6 +267,7 @@ impl ActiveRemote {
             "generation": self.generation,
             "remote": true,
             "unreachable": self.unreachable,
+            "terminal_interactive": self.terminal_interactive,
             "prompt": self.prompt,
             "prompt_digest": self.prompt_digest,
             "blocked_by": self.blocked_by,
@@ -297,6 +300,15 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = Vec::new();
+    let mut terminal_v1_cache: HashMap<String, bool> = HashMap::new();
+    let mut has_terminal_v1 = |worker_s: &str| -> bool {
+        *terminal_v1_cache.entry(worker_s.to_string()).or_insert_with(|| {
+            WorkerId::parse(worker_s)
+                .ok()
+                .and_then(|w| cs::principal_features(c, &cs::worker_principal(w)).ok())
+                .is_some_and(|f| f.contains(crate::execution::wire::TERMINAL_FEATURE))
+        })
+    };
     for (bid_s, run_s, generation, block, created_at, docket, ordinal, spec_s, worker_s, worker_label, obs_quality) in rows {
         if embedded.as_deref() == Some(worker_s.as_str()) {
             continue;
@@ -330,6 +342,7 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
         let plain = prompt.as_ref().is_some_and(|p| p.words.is_some());
         let blocked_by = super::bindings::blocking(c, binding, generation)?.map(|(delivery, st)| json!({ "delivery": delivery, "state": st }));
         let unreachable = obs_quality == "unreachable";
+        let terminal_interactive = !unreachable && has_terminal_v1(&worker_s);
         out.push(ActiveRemote {
             alias: format!("{docket}/r{ordinal}"),
             docket,
@@ -355,6 +368,7 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
             plain,
             last_turn: view.as_ref().and_then(|v| v.last_turn.clone()),
             turn_at: view.as_ref().and_then(|v| v.turn_at.clone()),
+            terminal_interactive,
         });
     }
     // Also project active adopted hand-opened remote panes (`unmanaged.v1`).
@@ -394,6 +408,7 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
         let plain = prompt.as_ref().is_some_and(|p| p.words.is_some());
         let blocked_by = super::bindings::blocking(c, binding, generation)?.map(|(delivery, st)| json!({ "delivery": delivery, "state": st }));
         let unreachable = obs_quality == "unreachable";
+        let terminal_interactive = !unreachable && has_terminal_v1(&worker_s);
         out.push(ActiveRemote {
             alias: format!("{docket}/adopted"),
             docket,
@@ -419,6 +434,7 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
             plain,
             last_turn: view.as_ref().and_then(|v| v.last_turn.clone()),
             turn_at: view.as_ref().and_then(|v| v.turn_at.clone()),
+            terminal_interactive,
         });
     }
     Ok(out)

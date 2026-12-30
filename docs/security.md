@@ -115,6 +115,16 @@ routes:
   `POST /api/build/start`, `POST /api/build/discard`, `POST /api/review/pickup`,
   `POST /api/review/check`, `POST /api/review/dismiss`, and
   `POST /api/dockets/{id}/set`.
+- **Interactive terminal routes:** sending keys, writing raw PTY bytes, or
+  streaming live terminal output (`POST /api/dockets/{id}/keys`,
+  `POST /api/dockets/{id}/terminal/input`,
+  `GET /api/dockets/{id}/terminal/stream`, and their
+  `/api/v1/bindings/{binding}/*` equivalents) are guarded directly by
+  `peer::guarded` (`Guarded::Terminal`) and `peer::needs_caller_classification`
+  ("An agent can't stream or type into another terminal; you do."). On the
+  Unix socket, a missing or exited peer fails closed with 403; on loopback
+  and tailnet listeners, any caller descending from an agent pane is refused
+  with 403.
 - **Owner replies and decisions:** replying to a message addressed to `me`
   (`POST /api/messages/{n}/reply`), deciding in the composer (`POST /api/dockets/{id}/compose`
   with `/decide`), and applying a call proposal (`POST /api/dockets/{id}/proposals/{n}`)
@@ -133,11 +143,20 @@ routes:
   `POST /api/dockets/{id}/keys`, `POST /api/dockets/{id}/send`,
   `POST /api/memory/accept`, `POST /api/memory/keep`, composer `@agent`
   and `/task`) are refused with 403 for agents. `terminal/input` caps each
-  write at 4,096 bytes and refuses remote or disconnected panes;
-  `/keys` enforces a strict allowlist rejecting control characters and more
-  than 8 keys per request. On `POST /api/messages/{n}/done`,
-  an agent may close only messages addressed to it or sent by it, and never asks
-  addressed to `me`.
+  write at 4,096 bytes, refuses disconnected panes and older workers without
+  `terminal.v1`, and routes remote `terminal.v1` bindings over the control
+  plane's authenticated worker channel (worker-initiated WebSocket fast path
+  or signed `/worker/v1/exchange` RPC — the control plane never connects
+  outbound to a worker); `/keys` enforces a strict allowlist rejecting
+  control characters and more than 8 keys per request. Worker-initiated
+  terminal WebSockets (`GET /worker/v1/terminal/{stream_id}`) reuse the exact
+  shared `worker_api` request authenticator (`wh-worker-req/v1` signed
+  headers or `whsbx1.` sandbox bearer token), verify single-use expiring
+  `stream_id` ownership per worker, cap frames at 64 KiB and concurrent
+  streams at 8 per worker, close cleanly on idle or slow-consumer
+  backpressure, and tear down immediately when a worker is revoked. On
+  `POST /api/messages/{n}/done`, an agent may close only messages addressed
+  to it or sent by it, and never asks addressed to `me`.
 
 That covers an agent's own `wh`, `curl` and the tools it starts, including a
 local agent that tries to forge `tailscale-user-login` against the tailnet

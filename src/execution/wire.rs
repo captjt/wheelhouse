@@ -43,6 +43,12 @@ pub const CONFIG_FEATURE: &str = "config.v1";
 /// dockets (`Command::AdoptPane` / `Command::ReleaseAdopted`).
 pub const UNMANAGED_FEATURE: &str = "unmanaged.v1";
 
+/// Optional minor-1 feature for interactive remote Ghostty terminals
+/// (`TerminalWrite`, `SendKeys`, `CaptureScreen { format: Some("vt") }`,
+/// and worker-initiated live VT streaming via `OpenTerminalStream` /
+/// `GET /worker/v1/terminal/{stream_id}`).
+pub const TERMINAL_FEATURE: &str = "terminal.v1";
+
 /// Maximum usage rows carried in a single `UsageReported` telemetry event.
 pub const MAX_USAGE_ROWS: usize = 256;
 
@@ -289,6 +295,8 @@ pub enum RpcRequest {
     CaptureScreen {
         binding: BindingId,
         lines: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<String>,
     },
     ReadPicker {
         binding: BindingId,
@@ -314,6 +322,30 @@ pub enum RpcRequest {
         base: Option<String>,
         ask: DiffAsk,
     },
+    TerminalWrite {
+        binding: BindingId,
+        data: String,
+    },
+    SendKeys {
+        binding: BindingId,
+        keys: Vec<String>,
+    },
+    OpenTerminalStream {
+        stream_id: CommandId,
+        binding: BindingId,
+        expires_ms: i64,
+    },
+}
+
+impl RpcRequest {
+    /// The optional minor-1 feature a worker must negotiate to handle this RPC.
+    pub fn required_feature(&self) -> &'static str {
+        match self {
+            RpcRequest::TerminalWrite { .. } | RpcRequest::SendKeys { .. } | RpcRequest::OpenTerminalStream { .. } => TERMINAL_FEATURE,
+            RpcRequest::CaptureScreen { format: Some(f), .. } if f != "text" => TERMINAL_FEATURE,
+            _ => INTERACTIVE_FEATURE,
+        }
+    }
 }
 
 /// Self-contained diff query carried by [`RpcRequest::GitDiff`] (matching the

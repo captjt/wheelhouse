@@ -49,7 +49,13 @@ import { useHub } from "./live";
 import { AnswerButtons, StaleChip, onThisMac } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import { DeliveryBlock, PromptCard, useRemoteAgentsWithReload, type Block } from "./Remote";
-import { MOBILE_KEYS, matchSlashCommands } from "./terminal-data";
+import {
+  MOBILE_KEYS,
+  isTerminalInteractive,
+  matchSlashCommands,
+  shouldShowComposeBar,
+  shouldShowMobileAccessoryBar,
+} from "./terminal-data";
 import { Catch, usePhone, useToast } from "./ui";
 
 const GhosttyCanvas = lazy(() => import("./GhosttyCanvas"));
@@ -143,7 +149,14 @@ export function AgentTerminal({
   const canSteer = matchedRemote
     ? canSteerRemote(matchedRemote) && !remoteBlock
     : (state === "working" || state === "starting") && !!dLive?.steer;
-  const readOnly = isRemote || !!staleWhy || gone || !state;
+  const terminalInteractive = isTerminalInteractive({
+    isRemote,
+    remoteTerminalInteractive: matchedRemote?.terminalInteractive,
+    staleWhy,
+    gone,
+    state,
+  });
+  const readOnly = !terminalInteractive;
 
   const remoteAsk = matchedRemote ? remotePromptAsk(id, matchedRemote) : null;
   const remoteQuestion =
@@ -161,9 +174,9 @@ export function AgentTerminal({
   const [slashIdx, setSlashIdx] = useState(0);
   const [streamState, setStreamState] = useState<string>("loading");
 
-  // Show compose bar automatically for remote Fleet v2 panes (where direct PTY input isn't yet wired)
-  // or on mobile when toggled open for dictation/pasting prompts.
-  const showCompose = isRemote || (phone && composeOpen);
+  // Show compose bar automatically for unreachable or older remote workers without `terminal.v1`,
+  // and whenever toggled open for dictation, pasting prompts, or mid-turn steering.
+  const showCompose = shouldShowComposeBar({ isRemote, terminalInteractive, composeOpen });
   const slashSuggestions = useMemo(() => (showCompose ? matchSlashCommands(text) : []), [showCompose, text]);
   useEffect(() => setSlashIdx(0), [slashSuggestions.length, text]);
 
@@ -309,22 +322,42 @@ export function AgentTerminal({
         <div className="gt-head-right">
           {!phone &&
             (matchedRemote ? (
-              <button
-                type="button"
-                className="gt-head-btn"
-                disabled={!!staleWhy}
-                onClick={() => {
-                  if (staleWhy) return;
-                  void focusBinding(fetchV1, matchedRemote.binding).then((r) => {
-                    if (r.ok) toast(`Focused on ${matchedRemote.worker}`);
-                    else toast(r.error, "error");
-                  });
-                }}
-                title={staleWhy ?? `Focus pane in Rex on ${matchedRemote.worker}`}
-              >
-                <IconTerminal size={13} />
-                <span>Focus</span>
-              </button>
+              <>
+                {terminalInteractive && (
+                  <button
+                    type="button"
+                    className={`gt-head-btn${composeOpen ? " on" : ""}`}
+                    onClick={() => {
+                      setComposeOpen((open) => {
+                        const next = !open;
+                        if (next) window.setTimeout(() => composeRef.current?.focus(), 20);
+                        return next;
+                      });
+                    }}
+                    title={composeOpen ? "Hide message bar" : "Show compose / steer bar"}
+                    aria-pressed={composeOpen}
+                  >
+                    <IconKeyboard size={13} />
+                    <span>Message</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="gt-head-btn"
+                  disabled={!!staleWhy}
+                  onClick={() => {
+                    if (staleWhy) return;
+                    void focusBinding(fetchV1, matchedRemote.binding).then((r) => {
+                      if (r.ok) toast(`Focused on ${matchedRemote.worker}`);
+                      else toast(r.error, "error");
+                    });
+                  }}
+                  title={staleWhy ?? `Focus pane in Rex on ${matchedRemote.worker}`}
+                >
+                  <IconTerminal size={13} />
+                  <span>Focus</span>
+                </button>
+              </>
             ) : (
               <button
                 type="button"
@@ -358,7 +391,12 @@ export function AgentTerminal({
               ref={canvasRef}
               docketId={id}
               block={matchedRemote ? matchedRemote.binding : block}
-              screenUrl={matchedRemote ? bindingScreenPath(matchedRemote.binding, 400) : undefined}
+              screenUrl={
+                matchedRemote
+                  ? bindingScreenPath(matchedRemote.binding, 400, matchedRemote.terminalInteractive ? "vt" : undefined)
+                  : undefined
+              }
+              remote={isRemote}
               readOnly={readOnly}
               phone={phone}
               autoFocus={autoFocus}
@@ -446,7 +484,7 @@ export function AgentTerminal({
                     return;
                   }
                 }
-                if (e.key === "Escape" && phone) {
+                if (e.key === "Escape" && (phone || terminalInteractive)) {
                   e.preventDefault();
                   setComposeOpen(false);
                 }
@@ -476,7 +514,7 @@ export function AgentTerminal({
       )}
 
       {/* ---- Mobile Thin Accessory Key Bar (Rex iOS style, phone only) ---- */}
-      {phone && !isRemote && (
+      {shouldShowMobileAccessoryBar({ phone, isRemote, terminalInteractive }) && (
         <div className="gt-mobile-bar" role="toolbar" aria-label="Terminal keys">
           <div className="gt-mobile-keys">
             {MOBILE_KEYS.map((k) => (

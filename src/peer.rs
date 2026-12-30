@@ -27,7 +27,11 @@
 //!     admin (`POST /api/hub/stop`, `POST /api/setup/*`,
 //!     `POST /api/push/{subscribe,unsubscribe}`,
 //!     `POST /api/import/rex-reviewer`, `POST /api/team/*`, and
-//!     `POST /api/v1/worker/{enroll,leave,rotate}`), and owner
+//!     `POST /api/v1/worker/{enroll,leave,rotate}`), interactive terminal
+//!     routes (`POST /api/dockets/{id}/keys`,
+//!     `POST /api/dockets/{id}/terminal/input`,
+//!     `GET /api/dockets/{id}/terminal/stream`, and their
+//!     `/api/v1/bindings/{binding}/*` equivalents), and owner
 //!     replies (`POST /api/messages/{n}/reply` when addressed to `me`,
 //!     and `POST /api/dockets/{id}/proposals/{n}`).
 //!   - Classified (middleware attaches [`AgentCaller`] so handlers refuse
@@ -135,6 +139,7 @@ pub enum Guarded {
     OwnerGate,
     OwnerReply,
     Admin,
+    Terminal,
 }
 
 impl Guarded {
@@ -145,6 +150,7 @@ impl Guarded {
             Guarded::OwnerGate => AGENT_OWNER_GATE,
             Guarded::OwnerReply => AGENT_OWNER_REPLY,
             Guarded::Admin => AGENT_ADMIN,
+            Guarded::Terminal => AGENT_TERMINAL,
         }
     }
 
@@ -155,6 +161,7 @@ impl Guarded {
             Guarded::OwnerGate => "effect or workspace command",
             Guarded::OwnerReply => "reply to your message",
             Guarded::Admin => "setup change",
+            Guarded::Terminal => "terminal request",
         }
     }
 }
@@ -300,10 +307,35 @@ pub fn acts_on_admin(method: &Method, path: &str) -> bool {
     )
 }
 
+/// Whether a request reads or writes an interactive terminal:
+/// - `POST /api/dockets/{id}/keys`
+/// - `POST /api/dockets/{id}/terminal/input`
+/// - `GET /api/dockets/{id}/terminal/stream`
+/// - `POST /api/v1/bindings/{binding}/keys`
+/// - `POST /api/v1/bindings/{binding}/terminal/input`
+/// - `GET /api/v1/bindings/{binding}/terminal/stream`
+pub fn acts_on_terminal(method: &Method, path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    match *method {
+        Method::POST => matches!(
+            parts.as_slice(),
+            ["", "api", "dockets", _, "keys"]
+                | ["", "api", "dockets", _, "terminal", "input"]
+                | ["", "api", "v1", "bindings", _, "keys"]
+                | ["", "api", "v1", "bindings", _, "terminal", "input"]
+        ),
+        Method::GET => matches!(parts.as_slice(), ["", "api", "dockets", _, "terminal", "stream"] | ["", "api", "v1", "bindings", _, "terminal", "stream"]),
+        _ => false,
+    }
+}
+
 /// Whether a request needs the middleware to classify an agent caller and
 /// attach [`AgentCaller`] so the handler can refuse owner-only actions or
 /// attribute the caller to its own pane (never `me`).
 pub fn needs_caller_classification(method: &Method, path: &str) -> bool {
+    if acts_on_terminal(method, path) {
+        return true;
+    }
     if method != Method::POST {
         return false;
     }
@@ -336,6 +368,8 @@ pub fn guarded(method: &Method, path: &str) -> Option<Guarded> {
         Some(Guarded::OwnerGate)
     } else if acts_on_admin(method, path) {
         Some(Guarded::Admin)
+    } else if acts_on_terminal(method, path) {
+        Some(Guarded::Terminal)
     } else if applies_a_proposal(method, path) {
         Some(Guarded::OwnerReply)
     } else {
@@ -693,6 +727,8 @@ pub const AGENT_OWNER_GATE: &str = "An agent can't do this; it's yours to do (Gi
 pub const AGENT_OWNER_REPLY: &str = "An agent can't answer for you; you do.";
 /// The words for an agent calling hub setup or admin routes (#78).
 pub const AGENT_ADMIN: &str = "An agent can't change the hub's setup; you do.";
+/// The words for an agent calling interactive terminal routes (keys, input, stream).
+pub const AGENT_TERMINAL: &str = "An agent can't stream or type into another terminal; you do.";
 /// The words when an agent caller has no live agent pane to attribute to.
 pub const AGENT_NEEDS_PANE: &str = "an agent's message needs its pane (REX_BLOCK)";
 /// The words when an agent calls a memory write route with no live agent pane.

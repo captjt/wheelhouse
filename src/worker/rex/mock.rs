@@ -289,7 +289,9 @@ impl MockRex {
         self.on(&format!("{TERMINAL}.format"), |w, p| {
             let (sid, bid) = (p["session_id"].as_str().unwrap_or_default(), p["block_id"].as_str().unwrap_or_default());
             let cap = w["reply_cap"].as_u64().unwrap_or(1 << 20) as usize;
-            let content = block_mut(w, sid, bid).ok_or_else(|| err(ErrorCode::NotFound, 404, "no such block"))?["screen"].as_str().unwrap_or("(a made-up pane)").to_string();
+            let blk = block_mut(w, sid, bid).ok_or_else(|| err(ErrorCode::NotFound, 404, "no such block"))?;
+            let is_vt = p["args"]["format"].as_str() == Some("vt");
+            let content = if is_vt { blk["screen_vt"].as_str().or_else(|| blk["screen"].as_str()) } else { blk["screen"].as_str() }.unwrap_or("(a made-up pane)").to_string();
             match p["args"]["max_bytes"].as_u64().filter(|n| *n > 0) {
                 None if content.len() > cap => Err(err(ErrorCode::TooLarge, 413, "the reply is larger than a control message")),
                 None => Ok(json!({ "content": content })),

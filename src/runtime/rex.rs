@@ -461,6 +461,13 @@ impl Rex {
         Ok(all[all.len().saturating_sub(lines)..].join("\n"))
     }
 
+    /// The last `lines` lines of a terminal, preserving ANSI VT control sequences.
+    pub async fn capture_vt(&self, session: &str, block: &str, lines: usize) -> Result<String> {
+        let out = self.run(&["capture", "-s", session, "-b", block, "--format=vt", "--trim"], None).await?;
+        let all: Vec<&str> = out.lines().collect();
+        Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+    }
+
     /// Start `rex events --all --json`. Read lines from its stdout.
     pub fn events(&self) -> Result<Child> {
         let mut c = self.command(&[]);

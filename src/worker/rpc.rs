@@ -36,27 +36,91 @@ pub async fn execute(w: &Worker, control: ControlId, cmd: RpcCommand) -> RpcRepl
         return err(id, ErrorCode::Unavailable, "Interactive request expired before the worker could run it.");
     }
     match cmd.req {
-        RpcRequest::CaptureScreen { binding, lines } => capture_screen(w, control, id, binding, lines).await,
+        RpcRequest::CaptureScreen { binding, lines, format } => capture_screen(w, control, id, binding, lines, format).await,
         RpcRequest::ReadPicker { binding } => read_picker(w, control, id, binding).await,
         RpcRequest::Pick { binding, act } => pick(w, control, id, binding, act, cmd.expires_ms).await,
         RpcRequest::FocusPane { binding } => focus_pane(w, control, id, binding).await,
         RpcRequest::BrowseFolders { path } => browse_folders(w, control, id, path).await,
         RpcRequest::GitDiff { attempt, docket, live, base, ask } => git_diff(w, control, id, attempt, docket, live, base, ask).await,
+        RpcRequest::TerminalWrite { binding, data } => terminal_write(w, control, id, binding, data).await,
+        RpcRequest::SendKeys { binding, keys } => send_keys(w, control, id, binding, keys).await,
+        RpcRequest::OpenTerminalStream { stream_id, binding, expires_ms } => open_terminal_stream(w, control, id, stream_id, binding, expires_ms).await,
     }
 }
 
-async fn capture_screen(w: &Worker, control: ControlId, id: CommandId, binding: BindingId, lines: usize) -> RpcReply {
+async fn capture_screen(w: &Worker, control: ControlId, id: CommandId, binding: BindingId, lines: usize, format: Option<String>) -> RpcReply {
     let Some((session, block)) = w.live_pane_any(control, binding) else {
         return err(id, ErrorCode::NotFound, "That pane isn't open on this worker.");
     };
     let n = lines.clamp(1, 600);
-    match w.rex.capture(&session, &block, n).await {
+    let want_vt = match format.as_deref() {
+        None | Some("text") => false,
+        Some("vt") => true,
+        Some(other) => return err(id, ErrorCode::Malformed, format!("Unknown screen capture format {other:?}.")),
+    };
+    let captured = if want_vt { w.rex.capture_vt(&session, &block, n).await } else { w.rex.capture(&session, &block, n).await };
+    match captured {
         Ok(raw) => {
-            let text = crate::runtime::screen_text(&raw);
-            ok(id, json!({ "text": text, "at": crate::time::now_ms() }))
+            let text = if want_vt { crate::runtime::screen_vt(&raw) } else { crate::runtime::screen_text(&raw) };
+            ok(id, json!({ "text": text, "format": if want_vt { "vt" } else { "text" }, "at": crate::time::now_ms() }))
         }
         Err(e) => err(id, ErrorCode::InvalidState, format!("Wheelhouse can't read that pane's screen now: {e:#}")),
     }
+}
+
+/// Write raw terminal input bytes into a worker's Rex pane: uses live
+/// `com.superlogical.terminal.write` in API mode, or falls back to
+/// `translate_vt_input` -> `rex.keys` / `rex.paste` in CLI mode.
+pub(crate) async fn write_terminal_input(rex: &super::rex::RexAdapter, session: &str, block: &str, data: &str) -> anyhow::Result<()> {
+    if rex.terminal_write(session, block, data).await?.is_some() {
+        return Ok(());
+    }
+    let Some(action) = crate::server::translate_vt_input(data) else {
+        return Ok(());
+    };
+    match action {
+        crate::server::FallbackInput::Key(k) => rex.keys(session, block, &[k]).await,
+        crate::server::FallbackInput::Paste(text) => rex.paste(session, block, text).await,
+    }
+}
+
+async fn terminal_write(w: &Worker, control: ControlId, id: CommandId, binding: BindingId, data: String) -> RpcReply {
+    if data.is_empty() {
+        return err(id, ErrorCode::Malformed, "empty terminal input");
+    }
+    if data.len() > crate::server::MAX_TERMINAL_INPUT {
+        return err(id, ErrorCode::Malformed, "terminal input chunk is too large");
+    }
+    let Some((session, block)) = w.live_pane_any(control, binding) else {
+        return err(id, ErrorCode::NotFound, "That pane isn't open on this worker.");
+    };
+    match write_terminal_input(&w.rex, &session, &block, &data).await {
+        Ok(()) => ok(id, json!({ "ok": true })),
+        Err(e) => err(id, ErrorCode::InvalidState, format!("writing to Rex pane: {e:#}")),
+    }
+}
+
+async fn send_keys(w: &Worker, control: ControlId, id: CommandId, binding: BindingId, keys: Vec<String>) -> RpcReply {
+    let valid = match crate::server::validate_terminal_keys(&keys) {
+        Ok(v) => v,
+        Err(e) => return err(id, ErrorCode::Malformed, e),
+    };
+    let Some((session, block)) = w.live_pane_any(control, binding) else {
+        return err(id, ErrorCode::NotFound, "That pane isn't open on this worker.");
+    };
+    let _typing = match crate::runtime::Typing::wait(&block).await {
+        Ok(g) => g,
+        Err(e) => return err(id, ErrorCode::InvalidState, format!("{e:#}")),
+    };
+    let refs: Vec<&str> = valid.iter().map(String::as_str).collect();
+    match w.rex.keys(&session, &block, &refs).await {
+        Ok(()) => ok(id, json!({ "ok": true, "keys": valid, "at": crate::time::now_ms() })),
+        Err(e) => err(id, ErrorCode::InvalidState, format!("{e:#}")),
+    }
+}
+
+async fn open_terminal_stream(w: &Worker, control: ControlId, id: CommandId, stream_id: CommandId, binding: BindingId, expires_ms: i64) -> RpcReply {
+    super::terminal::open_stream(w, control, id, stream_id, binding, expires_ms).await
 }
 
 fn app_from_records(w: &Worker, block: &str, records: &[crate::mirror::Record]) -> String {

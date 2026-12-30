@@ -727,8 +727,11 @@ case "${1:-}" in
     esac
     ;;
   capture)
-    # capture -s SESSION -b BLOCK --trim
-    block "$3" "$5" '.screen // "(a made-up pane)"' | jq -r .
+    # capture -s SESSION -b BLOCK [--format=vt] --trim
+    case "$*" in
+      *--format=vt*) block "$3" "$5" '.screen_vt // .screen // "(a made-up pane)"' | jq -r . ;;
+      *) block "$3" "$5" '.screen // "(a made-up pane)"' | jq -r . ;;
+    esac
     ;;
   send-key)
     # send-key -s SESSION -b BLOCK KEY...: kept; 1 or escape answers a

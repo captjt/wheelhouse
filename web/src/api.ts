@@ -66,6 +66,8 @@ export type RemoteLive = {
   generation: number;
   remote: true;
   unreachable?: boolean;
+  /** True when the remote worker negotiated `"terminal.v1"` and is reachable. */
+  terminal_interactive?: boolean;
   prompt?: {
     record: string;
     updated_at: string;

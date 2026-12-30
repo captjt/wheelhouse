@@ -179,8 +179,8 @@ behind `runtime::Runtime`:
 | observe | keep the mirror current, and reconcile the dockets | `session.attach_all` (`event_scope: "all"`), `session.list`, `program_status` | `rex events --all --json`, `session.list`, `program_status` |
 | submit / steer | type text and press Enter (serialized per pane by `Typing`) | `block.event` paste + `block.event` key `enter` (and `alt+m` for Antigravity) | `rex api call block.event` paste, `rex send-key enter` |
 | keys | press keys by Wheelhouse's names (`enter`, `escape`, `shift+tab`, `ctrl+…`, `alt+m`, `0`–`9`, `y`, `n`) | `block.event` key press + release (full parity with `server::validate_terminal_keys` and kitty modes) | `rex send-key` |
-| capture | the pane's last lines | `Terminal::format` (`max_bytes` + `blob_read` pagination) | `rex capture --trim` |
-| stream / write | live VT byte stream and raw PTY input for the web app's Ghostty terminal | refcounted `session.attach` + `rex.data.terminal.v1` (`Terminal::stream`), `Terminal::write`; concurrent viewers of the same block open a dedicated ephemeral client; `session.detach` runs on close/drop | `capture` snapshot polling (550 ms) / `send-key` / `paste` (also used on remote bindings until S-167) |
+| capture | the pane's last lines (plain text or ANSI VT with `format=vt`) | `Terminal::format` (`format: "text"` or `"vt"`, `max_bytes` + `blob_read` pagination) | `rex capture [--format=vt] --trim` |
+| stream / write | live VT byte stream and raw PTY input for the web app's Ghostty terminal (local and remote `terminal.v1` bindings, keeping Rex PTY dimensions authoritative) | refcounted `session.attach` + `rex.data.terminal.v1` (`Terminal::stream`), `Terminal::write`; concurrent viewers of the same block open a dedicated ephemeral client; remote workers bridge `LiveTerminalStream` over worker-initiated authenticated WebSocket `GET /worker/v1/terminal/{stream_id}` with fast-path input forwarding; `session.detach` runs on close/drop | `capture --format=vt` ANSI snapshot polling (550 ms, woken promptly after writes) / `translate_vt_input` -> `send-key` / `paste` (and `TerminalWrite` / `SendKeys` RPCs on remote CLI workers) |
 | records | the status records, read now | `com.superlogical.terminal.program_status` | `rex block call program_status` |
 | open | a pane in a tab, or beside another | `session.new_window` / `session.new_split` (`req.session` fast-path) or `session.create` | `rex new`, `rex run` |
 | close, rename, focus | | `block.close`, `session.set_block_label`, `session.focus_block` + `client.perform` `session.select` | `block close`, `block rename`, `focus` |
@@ -229,8 +229,12 @@ ids still verify cleanly with `wh verify` (docs/record.md). `Live` keeps
   `MockRex` (`session.attach` enforcement, `rex.data.terminal.v1` chunks,
   refcounted attach/detach, concurrent multi-viewer streams), live
   `execution.rex` backend switching, `key_event` parity with
-  `validate_terminal_keys`, `local_endpoint` socket hygiene, and local hub API
-  routing.
+  `validate_terminal_keys`, `local_endpoint` socket hygiene, local hub API
+  routing, and `terminal.v1` remote Ghostty terminals (`control::terminal::tests`
+  covering Phase 1 RPC input/keys/VT snapshots, Phase 2 worker-initiated
+  WebSocket streaming + fast-path input + concurrent viewers + slow-consumer
+  backpressure + auth/ownership + revoke cleanup, CLI fallback, and older-worker
+  degradation).
 - `REX_SCRATCH_SERVER=unix://… WH_REX=… cargo test --bin wh -- scratch_rex --ignored --test-threads=1`
   runs real-Rex scratch-server integration tests covering `Terminal::stream()`,
   `Terminal::write()`, refcounted `session.attach`/`session.detach`, byte-exact
