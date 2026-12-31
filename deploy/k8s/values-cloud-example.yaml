@@ -3,6 +3,10 @@
 #
 # Prerequisites on the cluster:
 #   1. agent-sandbox v1.0.13 + gVisor RuntimeClass ("gvisor") + NetworkPolicy-enforcing CNI
+#      (On GKE Standard with Dataplane V2 + GKE Sandbox, prefer `--cluster-dns=clouddns
+#      --cluster-dns-scope=cluster`; if using kube-dns + NodeLocal DNSCache, add
+#      `k8s-app: node-local-dns` in `kube-system` to Yard's `sandboxes.dns.to` and set
+#      `yard.egressProxy` below with a trailing dot to bypass `ndots:5` `.internal` lookups.)
 #   2. Yard Helm chart installed in yard-system with tenant `wheelhouse-yard` allowed `rex-wh`
 #   3. Secrets created in namespace `wheelhouse-system` (use deploy/k8s/create-auth-secrets.sh for agent subs):
 #        - wh-yard-token       (key `token`: Yard read,manage tenant token — never `attach`)
@@ -20,8 +24,10 @@ providerLabel: gke-us
 controlUrl: https://studio.your-tailnet.ts.net:7500
 
 yard:
-  url: http://yard.yard-system.svc.cluster.local
+  url: http://yard.yard-system.svc.cluster.local.
   tokenSecretName: wh-yard-token
+  # Optional: uncomment on GKE Sandbox with NodeLocal DNSCache if proxy lookups hit `ndots:5` delays.
+  # egressProxy: http://yard-egress.yard-system.svc.cluster.local.:3128
 
 enroll:
   secretName: wh-yard-enroll

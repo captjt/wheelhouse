@@ -68,7 +68,7 @@ impl K8sClient {
         let host_fmt = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
         let ca_pem = std::fs::read(SA_CA_PATH).with_context(|| format!("reading {SA_CA_PATH}"))?;
         let cert = reqwest::Certificate::from_pem(&ca_pem).context("parsing Kubernetes cluster CA PEM")?;
-        let http = crate::crypto::http_client_builder().no_proxy().add_root_certificate(cert).connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(10)).build()?;
+        let http = crate::crypto::http_client_builder().no_proxy().add_root_certificate(cert).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(15)).build()?;
         Ok(Self { base: format!("https://{host_fmt}:{port}"), token_path: PathBuf::from(SA_TOKEN_PATH), http })
     }
 

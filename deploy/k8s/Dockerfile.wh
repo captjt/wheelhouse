@@ -100,5 +100,5 @@ COPY --chown=0:0 --chmod=0755 deploy/k8s/wh-yard-entrypoint /usr/local/bin/wh-ya
 USER agent
 WORKDIR /home/agent
 RUN claude --version && codex --version && agy --version && wh --version \
- && rm -rf /home/agent/.codex /home/agent/.claude /home/agent/.gemini /home/agent/.cache
+ && rm -rf /home/agent/.codex /home/agent/.claude /home/agent/.gemini
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/wh-yard-entrypoint"]

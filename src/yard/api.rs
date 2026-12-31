@@ -256,8 +256,8 @@ impl YardClient {
         let base = base_url.trim().trim_end_matches('/').to_string();
         anyhow::ensure!(base.starts_with("http://") || base.starts_with("https://"), "yard_url must be http(s)://");
         // Yard API is typically in-cluster (ClusterIP) or loopback; ignore ambient container HTTPS_PROXY.
-        let http = crate::crypto::http_client_builder().no_proxy().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(20)).build()?;
-        let watch_http = crate::crypto::http_client_builder().no_proxy().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(45)).build()?;
+        let http = crate::crypto::http_client_builder().no_proxy().connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(30)).build()?;
+        let watch_http = crate::crypto::http_client_builder().no_proxy().connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(45)).build()?;
         Ok(Self { base, token_file, http, watch_http })
     }
 

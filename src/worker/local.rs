@@ -282,6 +282,7 @@ impl Worker {
             apply_codex_mcp_off(&mut launch, extra);
         }
         if let Some(sb) = self.sandbox() {
+            apply_sandbox_codex_flags(&mut launch);
             // In a Kubernetes sandbox, preserve the `rex` container's PATH unless
             // bootstrap explicitly overrides it, omit WH_SOCKET (the wrapper socket
             // does not proxy `/agent/v1/*`), and point the agent's `wh` and hooks
@@ -1578,6 +1579,17 @@ pub(crate) fn apply_codex_mcp_off(launch: &mut crate::execution::wire::Launch, e
     if launch.disable_codex_mcp {
         launch.argv.extend(extra);
         launch.disable_codex_mcp = false;
+    }
+}
+
+/// In an externally sandboxed Kubernetes Yard pod, the sandbox image itself
+/// installs Wheelhouse's vetted `~/.codex/hooks.json`. Without
+/// `--dangerously-bypass-hook-trust`, Codex 0.180+ stalls every fresh sandbox
+/// on an interactive "Hooks need review" dialog before running the first turn.
+pub(crate) fn apply_sandbox_codex_flags(launch: &mut crate::execution::wire::Launch) {
+    let is_codex = launch.argv.first().and_then(|p| std::path::Path::new(p).file_name()).and_then(|n| n.to_str()).is_some_and(|n| n == "codex");
+    if is_codex && !launch.argv.iter().any(|a| a == "--dangerously-bypass-hook-trust") {
+        launch.argv.insert(1, "--dangerously-bypass-hook-trust".into());
     }
 }
 

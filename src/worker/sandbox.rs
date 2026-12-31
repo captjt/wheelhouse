@@ -240,7 +240,7 @@ pub struct SandboxCreds {
 impl SandboxCreds {
     pub fn new(provider: ProviderId, sandbox: String, boot: BootId, cred_url: String, signer: ReceiptSigner) -> Result<Self> {
         // Connector credential endpoint is strictly in-cluster (never through Yard's HTTPS_PROXY).
-        let http = crate::crypto::http_client_builder().no_proxy().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(10)).build()?;
+        let http = crate::crypto::http_client_builder().no_proxy().connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(25)).build()?;
         Ok(Self { provider, sandbox, boot, cred_url, signer, http, cache: tokio::sync::Mutex::new(None) })
     }
 
@@ -468,6 +468,8 @@ fn pretrust_agy_settings_at(agy_settings: &Path, cwd: &Path) -> Result<()> {
         root = json!({});
     }
     let obj = root.as_object_mut().expect("root is object");
+    obj.entry("colorScheme").or_insert_with(|| Value::String("terminal".into()));
+    obj.insert("onboardingComplete".into(), Value::Bool(true));
     let list = obj.entry("trustedWorkspaces").or_insert_with(|| Value::Array(Vec::new()));
     if !list.is_array() {
         *list = Value::Array(Vec::new());
@@ -479,6 +481,21 @@ fn pretrust_agy_settings_at(agy_settings: &Path, cwd: &Path) -> Result<()> {
     }
     if let Some(parent) = agy_settings.parent() {
         std::fs::create_dir_all(parent)?;
+        let onboarding_path = parent.join("onboarding.json");
+        let mut onb = match std::fs::read_to_string(&onboarding_path) {
+            Ok(raw) if !raw.trim().is_empty() => serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({})),
+            _ => json!({}),
+        };
+        if !onb.is_object() {
+            onb = json!({});
+        }
+        let onb_obj = onb.as_object_mut().expect("onboarding is object");
+        onb_obj.insert("onboardingComplete".into(), Value::Bool(true));
+        onb_obj.insert("consumerOnboardingComplete".into(), Value::Bool(true));
+        onb_obj.insert("enterpriseOnboardingComplete".into(), Value::Bool(true));
+        let onb_tmp = onboarding_path.with_extension(format!("wh-tmp-{}", super::journal::random_id().short()));
+        std::fs::write(&onb_tmp, serde_json::to_vec_pretty(&onb)?)?;
+        std::fs::rename(&onb_tmp, &onboarding_path)?;
     }
     let tmp = agy_settings.with_extension(format!("wh-tmp-{}", super::journal::random_id().short()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(&root)?)?;
@@ -703,6 +720,37 @@ mod tests {
         pretrust_agy_settings_at(&agy_cfg, wt).unwrap(); // idempotent
         let agy_parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&agy_cfg).unwrap()).unwrap();
         assert_eq!(agy_parsed["verbosity"], "medium");
+        assert_eq!(agy_parsed["colorScheme"], "terminal");
+        assert_eq!(agy_parsed["onboardingComplete"], true);
         assert_eq!(agy_parsed["trustedWorkspaces"], serde_json::json!(["/home/agent/work", "/home/agent/work/wh/ws/abc.1"]));
+        let onb_parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.0.join(".gemini/antigravity-cli/onboarding.json")).unwrap()).unwrap();
+        assert_eq!(onb_parsed["onboardingComplete"], true);
+        assert_eq!(onb_parsed["consumerOnboardingComplete"], true);
+        assert_eq!(onb_parsed["enterpriseOnboardingComplete"], true);
+    }
+
+    #[test]
+    fn sandbox_codex_flags_add_hook_trust_bypass_idempotently() {
+        let mk = |argv: &[&str]| crate::execution::wire::Launch {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            env: Default::default(),
+            unset: vec![],
+            cwd: "/home/agent/work".into(),
+            then_deliver: None,
+            token: true,
+            disable_codex_mcp: false,
+        };
+        let mut codex = mk(&["codex", "--approve-for-me", "--no-alt-screen"]);
+        super::super::local::apply_sandbox_codex_flags(&mut codex);
+        super::super::local::apply_sandbox_codex_flags(&mut codex);
+        assert_eq!(codex.argv, vec!["codex", "--dangerously-bypass-hook-trust", "--approve-for-me", "--no-alt-screen"]);
+
+        let mut abs_codex = mk(&["/usr/local/bin/codex", "--no-alt-screen"]);
+        super::super::local::apply_sandbox_codex_flags(&mut abs_codex);
+        assert_eq!(abs_codex.argv, vec!["/usr/local/bin/codex", "--dangerously-bypass-hook-trust", "--no-alt-screen"]);
+
+        let mut claude = mk(&["claude", "--permission-mode", "auto"]);
+        super::super::local::apply_sandbox_codex_flags(&mut claude);
+        assert_eq!(claude.argv, vec!["claude", "--permission-mode", "auto"]);
     }
 }

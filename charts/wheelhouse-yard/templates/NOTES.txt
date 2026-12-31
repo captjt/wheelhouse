@@ -33,7 +33,7 @@ Checklist:
        - {{ $auth.codexAuthSecretName }} (key: auth.json — ~/.codex/auth.json for ChatGPT Plus/Pro Codex subscription)
      {{- end }}
      {{- if $auth.agyAuthSecretName }}
-       - {{ $auth.agyAuthSecretName }} (key: oauth-token[, oauth-session] — from `agy login --no-browser` for Antigravity subscription)
+       - {{ $auth.agyAuthSecretName }} (key: oauth-token-unified[, oauth-session] — from `agy login --no-browser` for Antigravity subscription)
      {{- end }}
      {{- if $auth.agyAdcSecretName }}
        - {{ $auth.agyAdcSecretName }} (key: adc.json — Google Cloud ADC JSON for Antigravity)

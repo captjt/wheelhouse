@@ -74,8 +74,26 @@ if [ ! -s "$HOME/.codex/config.toml" ]; then
 fi
 
 # ---- 3. Antigravity (agy: Google AI Pro / Ultra / Workspace / Team or ADC) ------------
+# Unified Google OAuth (`agy 1.6+`) stores `antigravity-oauth-token-unified` alongside
+# the unified session flag `antigravity-oauth-token-unified-session`; legacy installs use
+# `antigravity-oauth-token`. Sync whenever the Yard file slot changes so resumed sandboxes
+# pick up updated Secrets immediately.
+if [ -r /run/yard/files/agy-oauth-token-unified ] && [ -s /run/yard/files/agy-oauth-token-unified ]; then
+    if ! cmp -s /run/yard/files/agy-oauth-token-unified "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" 2>/dev/null; then
+        (
+            umask 077
+            cp /run/yard/files/agy-oauth-token-unified "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified.tmp"
+            chmod 0600 "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified.tmp"
+            mv "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified.tmp" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"
+        )
+    fi
+    if [ ! -e "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" ] && [ ! -r /run/yard/files/agy-oauth-session ]; then
+        (umask 077 && touch "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" && chmod 0600 "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session")
+    fi
+fi
+
 if [ -r /run/yard/files/agy-oauth-token ] && [ -s /run/yard/files/agy-oauth-token ]; then
-    if [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]; then
+    if ! cmp -s /run/yard/files/agy-oauth-token "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" 2>/dev/null; then
         (
             umask 077
             cp /run/yard/files/agy-oauth-token "$HOME/.gemini/antigravity-cli/antigravity-oauth-token.tmp"
@@ -85,8 +103,8 @@ if [ -r /run/yard/files/agy-oauth-token ] && [ -s /run/yard/files/agy-oauth-toke
     fi
 fi
 
-if [ -r /run/yard/files/agy-oauth-session ] && [ -s /run/yard/files/agy-oauth-session ]; then
-    if [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" ]; then
+if [ -r /run/yard/files/agy-oauth-session ]; then
+    if ! cmp -s /run/yard/files/agy-oauth-session "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" 2>/dev/null; then
         (
             umask 077
             cp /run/yard/files/agy-oauth-session "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session.tmp"
@@ -100,6 +118,17 @@ if [ -r /run/yard/files/agy-adc ] && [ -s /run/yard/files/agy-adc ]; then
     export GOOGLE_APPLICATION_CREDENTIALS="/run/yard/files/agy-adc"
     export AGY_ADC_AUTH="true"
 fi
+
+# Pre-complete Antigravity CLI first-run onboarding (color scheme & onboarding flags) so
+# headless gVisor sandboxes go straight to the agent prompt, matching yard-entrypoint for Claude.
+agy_settings="$HOME/.gemini/antigravity-cli/settings.json"
+[ -s "$agy_settings" ] || echo '{}' >"$agy_settings"
+jq '.colorScheme = (.colorScheme // "terminal") | .onboardingComplete = true' "$agy_settings" >"$agy_settings.wh" \
+    && mv "$agy_settings.wh" "$agy_settings"
+agy_onboarding="$HOME/.gemini/antigravity-cli/onboarding.json"
+[ -s "$agy_onboarding" ] || echo '{}' >"$agy_onboarding"
+jq '.onboardingComplete = true | .consumerOnboardingComplete = true | .enterpriseOnboardingComplete = true' "$agy_onboarding" >"$agy_onboarding.wh" \
+    && mv "$agy_onboarding.wh" "$agy_onboarding"
 
 # ---- 4. Wheelhouse hooks & skill (Claude Code, Codex, Antigravity) --------------------
 wh_ver="$(wh --version 2>/dev/null || echo dev)"

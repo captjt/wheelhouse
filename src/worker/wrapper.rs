@@ -270,6 +270,36 @@ fn sync_sandbox_codex_auth_file(src: &Path, dst: &Path) -> std::io::Result<bool>
     Ok(true)
 }
 
+/// Sync Yard-mounted Antigravity (`agy`) OAuth files (`/run/yard/files/agy-oauth-token-unified`,
+/// legacy `agy-oauth-token`, and `agy-oauth-session`) into `$HOME/.gemini/antigravity-cli/`
+/// with `0600` atomic writes right before exec so resumed sandboxes pick up Secret updates.
+fn sync_sandbox_agy_auth() {
+    let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) else {
+        return;
+    };
+    let dir = home.join(".gemini/antigravity-cli");
+    let unified_src = Path::new("/run/yard/files/agy-oauth-token-unified");
+    let legacy_src = Path::new("/run/yard/files/agy-oauth-token");
+    let session_src = Path::new("/run/yard/files/agy-oauth-session");
+    if unified_src.is_file() {
+        let _ = sync_sandbox_codex_auth_file(unified_src, &dir.join("antigravity-oauth-token-unified"));
+        if !session_src.is_file() && !dir.join("antigravity-oauth-token-unified-session").exists() {
+            let _ = std::fs::create_dir_all(&dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let _ = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(dir.join("antigravity-oauth-token-unified-session"));
+            }
+        }
+    }
+    if legacy_src.is_file() {
+        let _ = sync_sandbox_codex_auth_file(legacy_src, &dir.join("antigravity-oauth-token"));
+    }
+    if session_src.is_file() {
+        let _ = sync_sandbox_codex_auth_file(session_src, &dir.join("antigravity-oauth-token-unified-session"));
+    }
+}
+
 /// The Launch's environment and folder, in this process, before its exec.
 fn apply(l: &Launch) -> Result<(), String> {
     // SAFETY: the wrapper is single-threaded: nothing reads the environment meanwhile.
@@ -288,6 +318,7 @@ fn apply(l: &Launch) -> Result<(), String> {
         }
     }
     sync_sandbox_codex_auth();
+    sync_sandbox_agy_auth();
     std::env::set_current_dir(&l.cwd).map_err(|e| format!("can't change to {}: {e}", l.cwd))?;
     if l.argv.is_empty() {
         return Err("the launch names no program".into());

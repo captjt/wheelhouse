@@ -53,6 +53,8 @@ spec:
       containers: [rex]
     - key: codex-auth
       containers: [rex]
+    - key: agy-oauth-token-unified
+      containers: [rex]
     - key: agy-oauth-token
       containers: [rex]
     - key: agy-oauth-session
@@ -72,8 +74,14 @@ spec:
         - { name: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, value: "1" }
         - { name: ENABLE_CLAUDEAI_MCP_SERVERS, value: "false" }
         # Reach connector's in-cluster TCP relay directly rather than via yard-egress.
-        - { name: NO_PROXY, value: "localhost,127.0.0.1,::1,.svc,.cluster.local" }
-        - { name: no_proxy, value: "localhost,127.0.0.1,::1,.svc,.cluster.local" }
+        - { name: NO_PROXY, value: "localhost,127.0.0.1,::1,.svc,.cluster.local,.cluster.local." }
+        - { name: no_proxy, value: "localhost,127.0.0.1,::1,.svc,.cluster.local,.cluster.local." }
+        {{- with $.Values.yard.egressProxy }}
+        - { name: HTTPS_PROXY, value: {{ . | quote }} }
+        - { name: https_proxy, value: {{ . | quote }} }
+        - { name: HTTP_PROXY, value: {{ . | quote }} }
+        - { name: http_proxy, value: {{ . | quote }} }
+        {{- end }}
       {{- with $p.rexResources }}
       resources:
         {{- toYaml . | nindent 8 }}
@@ -83,8 +91,8 @@ spec:
       image_pull_policy: {{ $p.workerImage.pullPolicy | default "IfNotPresent" }}
       env:
         - { name: WH_SANDBOX_BOOTSTRAP, value: /run/yard/files/bootstrap }
-        - { name: NO_PROXY, value: "localhost,127.0.0.1,::1,.svc,.cluster.local" }
-        - { name: no_proxy, value: "localhost,127.0.0.1,::1,.svc,.cluster.local" }
+        - { name: NO_PROXY, value: "localhost,127.0.0.1,::1,.svc,.cluster.local,.cluster.local." }
+        - { name: no_proxy, value: "localhost,127.0.0.1,::1,.svc,.cluster.local,.cluster.local." }
       {{- with $p.workerResources }}
       resources:
         {{- toYaml . | nindent 8 }}

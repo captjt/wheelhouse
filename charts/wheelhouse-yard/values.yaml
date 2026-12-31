@@ -10,10 +10,15 @@ controlUrl: ""
 
 # Yard API v0 connection (in-cluster Service by default).
 yard:
-  url: http://yard.yard-system.svc.cluster.local
+  url: http://yard.yard-system.svc.cluster.local.
   # Secret in this release's namespace holding a Yard tenant token under key `token`.
   # Mint with scopes `read,manage` ONLY — never `attach`.
   tokenSecretName: wh-yard-token
+  # Optional HTTPS_PROXY/HTTP_PROXY override for `rex` containers. Leave empty to inherit
+  # Yard's default `YARD_EGRESS_PROXY`. Set a trailing-dot FQDN such as
+  # `http://yard-egress.yard-system.svc.cluster.local.:3128` on clusters where Kubernetes
+  # `ndots:5` search domains (e.g. GKE Sandbox with NodeLocal DNSCache) stall proxy lookups.
+  egressProxy: ""
 
 # One-time provider invite code (`wh workers invite <providerLabel> --provider ...`).
 # Mount is optional so you can safely delete the Secret after first enrollment.
@@ -61,8 +66,9 @@ agentAuth:
   # The single-leader connector owns & proactively rotates the single-use refresh token on
   # its PVC and injects stripped access-only `auth.json` files into sandboxes.
   codexAuthSecretName: ""
-  # Antigravity (agy) Google AI Pro / Ultra / Workspace subscription: Secret holding key `oauth-token`
-  # (from Linux `~/.gemini/antigravity-cli/antigravity-oauth-token`) and optional key `oauth-session`.
+  # Antigravity (agy) Google AI Pro / Ultra / Workspace subscription: Secret holding key
+  # `oauth-token-unified` (from Linux `~/.gemini/antigravity-cli/antigravity-oauth-token-unified`,
+  # or legacy `oauth-token`) and optional key `oauth-session`.
   agyAuthSecretName: ""
   # Optional Google Cloud ADC JSON for Antigravity enterprise / headless GCP auth (key `adc.json`).
   agyAdcSecretName: ""

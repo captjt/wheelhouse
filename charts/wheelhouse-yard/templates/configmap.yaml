@@ -35,6 +35,7 @@
     {{- $_ := set $authFiles "codex-auth" "/run/wh-yard/codex-auth/auth.json" -}}
   {{- end -}}
   {{- if $agyAuthSecret -}}
+    {{- $_ := set $authFiles "agy-oauth-token-unified" "/run/wh-yard/agy-auth/oauth-token-unified" -}}
     {{- $_ := set $authFiles "agy-oauth-token" "/run/wh-yard/agy-auth/oauth-token" -}}
     {{- $_ := set $authFiles "agy-oauth-session" "/run/wh-yard/agy-auth/oauth-session" -}}
   {{- end -}}
@@ -56,9 +57,9 @@
     "provider_label" .Values.providerLabel
     "state_dir" "/var/lib/wh-yard"
     "relay_listen" (printf "0.0.0.0:%d" (.Values.connector.relayPort | int))
-    "relay_advertise" (printf "%s-relay.%s.svc.cluster.local:%d" $fullname $ns (.Values.connector.relayPort | int))
+    "relay_advertise" (printf "%s-relay.%s.svc.cluster.local.:%d" $fullname $ns (.Values.connector.relayPort | int))
     "cred_listen" (printf "0.0.0.0:%d" (.Values.connector.credPort | int))
-    "cred_advertise" (printf "http://%s-cred.%s.svc.cluster.local:%d/v1/credential" $fullname $ns (.Values.connector.credPort | int))
+    "cred_advertise" (printf "http://%s-cred.%s.svc.cluster.local.:%d/v1/credential" $fullname $ns (.Values.connector.credPort | int))
     "cred_ttl_secs" (.Values.connector.credTtlSecs | default 480 | int)
     "k8s_lease" (dict
       "namespace" $ns
