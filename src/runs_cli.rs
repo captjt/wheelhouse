@@ -429,7 +429,16 @@ pub enum WorkerCmd {
     /// Run a thin worker-only daemon (no local wheelhouse.db, no Web UI,
     /// no local control plane). Connects to enrolled remote control planes
     /// and serves local Rex wrappers & `/agent/v1/*` on the Unix socket.
-    Serve,
+    /// With `--sandbox`, runs in Kubernetes / Yard sandbox mode using a
+    /// connector-provisioned bootstrap file and short-lived `whsbx1.` credentials.
+    Serve {
+        /// Run in Kubernetes / Yard sandbox mode (reads `--bootstrap` or `WH_SANDBOX_BOOTSTRAP`).
+        #[arg(long)]
+        sandbox: bool,
+        /// Path to the sandbox bootstrap JSON file (default `/run/yard/files/bootstrap`).
+        #[arg(long)]
+        bootstrap: Option<std::path::PathBuf>,
+    },
     /// Enroll this Mac's worker with a control plane, with a code from
     /// `wh workers invite` there: it asks for the code, which never goes
     /// on the command line; `--code -` reads it from stdin.
@@ -1831,7 +1840,8 @@ pub fn auth(cmd: AuthCmd) -> Result<()> {
 /// `wh worker serve|enroll|status|rotate|leave`: this Mac's worker.
 pub fn worker(cmd: WorkerCmd) -> Result<()> {
     match cmd {
-        WorkerCmd::Serve => crate::worker::serve::run_cli(),
+        WorkerCmd::Serve { sandbox: true, bootstrap } => crate::worker::sandbox::run_cli(bootstrap),
+        WorkerCmd::Serve { sandbox: false, .. } => crate::worker::serve::run_cli(),
         WorkerCmd::Enroll { server, code, name, json: json_out } => {
             // The code never goes in argv, where `ps` shows it.
             let code = match code.as_deref() {
