@@ -1,0 +1,18 @@
+# Local kind cluster for testing Wheelhouse Kubernetes / Yard worker pools (e.g. on mbp).
+# Yard's NodePort is published on 127.0.0.1:7300 only; containerd registers gVisor's runsc runtime
+# passing dev.gvisor.* pod mount hints through so rex and worker containers share /run/rex & /run/wh.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: wh-yard
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30797
+        hostPort: 7300
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
+      runtime_type = "io.containerd.runsc.v1"
+      pod_annotations = ["dev.gvisor.*"]

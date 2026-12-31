@@ -1,0 +1,104 @@
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#
+# Multi-target Linux images for Wheelhouse Kubernetes / Yard fleet pools.
+# Build from the wheelhouse repository root (--platform linux/arm64 or linux/amd64):
+#
+#   docker build -f deploy/k8s/Dockerfile.wh --target connector      -t wh-yard-connector:dev .
+#   docker build -f deploy/k8s/Dockerfile.wh --target sandbox-worker -t wh-sandbox-worker:dev .
+#   docker build -f deploy/k8s/Dockerfile.wh --target sandbox-rex    -t wh-sandbox-rex:dev .
+#
+# All three targets share one compiled `wh` binary (Debian Trixie glibc, matching Yard's base
+# image and distroless/cc-debian13). Yard 0.1.0 ships Rex 1.0.1, which matches wheelhouse's
+# pinned rex-rs =0.1.1 directly. `sandbox-rex` includes Claude Code (from yard-base), OpenAI
+# Codex CLI, and Google Antigravity CLI (`agy`) so Claude, Codex, and Antigravity subscriptions
+# all run natively inside gVisor sandboxes.
+
+ARG RUST_IMAGE=rust:1.100.1-slim-trixie@sha256:996ea1f6b13cbc7c6af06cca5e109a178aadc9717bfcd58ca64240f9bbc15e7c
+ARG CONNECTOR_BASE=gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
+ARG WORKER_BASE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG YARD_BASE_IMAGE=ghcr.io/captjt/yard-base:0.1.0
+ARG CODEX_VERSION=0.180.0
+
+FROM ${RUST_IMAGE} AS build
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential cmake perl pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY src/ src/
+COPY briefs/ briefs/
+COPY guides/ guides/
+COPY skills/ skills/
+ENV CARGO_PROFILE_RELEASE_STRIP=symbols
+RUN find src briefs guides skills build.rs Cargo.toml Cargo.lock -exec touch {} +
+RUN --mount=type=cache,id=wh-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=wh-k8s-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked \
+ && install -D -m 0755 target/release/wh /out/wh \
+ && install -d -m 0700 /out/connector-state
+
+# 1. wh-yard-connector: stateless Yard provider connector, TCP TLS relay, and sandbox cred server.
+FROM ${CONNECTOR_BASE} AS connector
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="wh-yard-connector" \
+      org.opencontainers.image.description="Wheelhouse Yard sandbox-provider connector (wh yard serve)" \
+      org.opencontainers.image.source="https://github.com/captjt/wheelhouse" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.revision="${REVISION}"
+COPY --from=build --chown=0:0 --chmod=0755 /out/wh /usr/local/bin/wh
+COPY --from=build --chown=65532:65532 --chmod=0700 /out/connector-state /var/lib/wh-yard
+USER 65532:65532
+EXPOSE 7500 7510
+ENTRYPOINT ["/usr/local/bin/wh"]
+CMD ["yard", "serve"]
+
+# 2. wh-sandbox-worker: Wheelhouse worker sidecar inside each Yard sandbox pod.
+#    Runs as uid 1000 (matching Yard's pod securityContext) with its private state directory
+#    (/var/lib/wh-worker) inside this container's filesystem, inaccessible to the `rex` container.
+FROM ${WORKER_BASE} AS sandbox-worker
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="wh-sandbox-worker" \
+      org.opencontainers.image.description="Wheelhouse sandbox worker sidecar (wh worker serve --sandbox)" \
+      org.opencontainers.image.source="https://github.com/captjt/wheelhouse" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.revision="${REVISION}"
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git libstdc++6 tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 1000 --shell /bin/sh agent \
+ && install -d -o 1000 -g 1000 -m 0700 /var/lib/wh-worker \
+ && install -d -o 1000 -g 1000 -m 0755 /run/wh
+COPY --from=build --chown=0:0 --chmod=0755 /out/wh /usr/local/bin/wh
+USER 1000:1000
+ENV HOME=/home/agent
+EXPOSE 7400
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/wh"]
+CMD ["worker", "serve", "--sandbox"]
+
+# 3. wh-sandbox-rex: Yard's released yard-base image + Codex CLI + Antigravity CLI (agy) +
+#    Wheelhouse CLI, hooks, skill, and multi-agent subscription entrypoint.
+FROM ${YARD_BASE_IMAGE} AS sandbox-rex
+ARG REVISION=unknown
+ARG CODEX_VERSION
+LABEL org.opencontainers.image.title="wh-sandbox-rex" \
+      org.opencontainers.image.description="Yard sandbox image with Rex, Claude Code, Codex, Antigravity (agy), and Wheelhouse" \
+      org.opencontainers.image.source="https://github.com/captjt/wheelhouse" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.revision="${REVISION}"
+USER root
+# Install OpenAI Codex CLI (pinned) and Google Antigravity CLI (native glibc arm64/amd64 binary).
+# Run with HOME=/root so root-owned caches/dotfiles (.npm, .cache, .profile) never land in /home/agent.
+RUN HOME=/root npm install -g "@openai/codex@${CODEX_VERSION}" \
+ && HOME=/root npm cache clean --force \
+ && rm -rf /root/.npm /root/.cache
+RUN HOME=/root sh -ec 'curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin' \
+ && chmod 0755 /usr/local/bin/agy \
+ && rm -rf /root/.cache
+COPY --from=build --chown=0:0 --chmod=0755 /out/wh /usr/local/bin/wh
+COPY --chown=0:0 --chmod=0755 deploy/k8s/wh-yard-entrypoint /usr/local/bin/wh-yard-entrypoint
+USER agent
+WORKDIR /home/agent
+RUN claude --version && codex --version && agy --version && wh --version \
+ && rm -rf /home/agent/.codex /home/agent/.claude /home/agent/.gemini /home/agent/.cache
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/wh-yard-entrypoint"]

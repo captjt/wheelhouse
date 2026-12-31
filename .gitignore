@@ -6,6 +6,7 @@ web/node_modules/
 web/dist/
 .DS_Store
 .tmp/
+.kube/
 .claude/settings.local.json
 .env*
 !.env.example

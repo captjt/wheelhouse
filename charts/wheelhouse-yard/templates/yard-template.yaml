@@ -1,0 +1,117 @@
+{{- range $p := .Values.pools }}
+{{- if ne (toString $p.createTemplate) "false" }}
+{{- if not (has $p.arch (list "amd64" "arm64")) }}
+{{- fail (printf "pool %s: arch must be amd64 or arm64, got %s" $p.name $p.arch) }}
+{{- end }}
+{{- $yardAgents := list -}}
+{{- range $a := ($p.agents | default (list "claude-code" "codex" "agy")) -}}
+  {{- if eq $a "claude-code" -}}
+    {{- $yardAgents = append $yardAgents "claude" -}}
+  {{- else -}}
+    {{- $yardAgents = append $yardAgents $a -}}
+  {{- end -}}
+{{- end }}
+---
+apiVersion: yard.dev/v1alpha1
+kind: YardTemplate
+metadata:
+  name: {{ $p.yardTemplate }}
+  labels:
+    {{- include "wheelhouse-yard.labels" $ | nindent 4 }}
+spec:
+  description: {{ $p.description | default (printf "Wheelhouse Rex multi-agent sandbox (%s)." $p.name) | quote }}
+  capabilities:
+    os: linux
+    arch: {{ $p.arch }}
+    agents: {{ $yardAgents | toJson }}
+    tools: {{ ($p.tools | default (list "git" "node" "npm" "rg" "jq")) | toJson }}
+  isolation: {{ $p.isolation | default "gvisor" }}
+  max: {{ $p.max | int }}
+  start_timeout: {{ $p.startTimeout | default "5m" }}
+  stop_grace: {{ $p.stopGrace | default "60s" }}
+  tasks: false
+  idle:
+    after: {{ ($p.idle).after | default "15m" }}
+    waiting_after: {{ ($p.idle).waitingAfter | default "2h" }}
+    release_after: {{ ($p.idle).releaseAfter | default "1d" }}
+    ignore_clients: {{ (($p.idle).ignoreClients | default (list "wheelhouse-worker")) | toJson }}
+    probes:
+      - port: 7400
+        path: /busy
+  files:
+    - key: receipt-seed
+      required: true
+      containers: [worker]
+    - key: bootstrap
+      required: true
+      containers: [worker]
+    - key: token
+      containers: [rex]
+    - key: oauth-token
+      containers: [rex]
+    - key: claude-credentials
+      containers: [rex]
+    - key: codex-auth
+      containers: [rex]
+    - key: agy-oauth-token
+      containers: [rex]
+    - key: agy-oauth-session
+      containers: [rex]
+    - key: agy-adc
+      containers: [rex]
+  shared_dirs:
+    - name: wh
+      path: /run/wh
+      containers: [rex, worker]
+  containers:
+    - name: rex
+      image: "{{ $p.rexImage.repository }}:{{ $p.rexImage.tag }}"
+      image_pull_policy: {{ $p.rexImage.pullPolicy | default "IfNotPresent" }}
+      env:
+        - { name: YARD_LLM_TOKEN_FILE, value: /run/yard/files/token }
+        - { name: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, value: "1" }
+        - { name: ENABLE_CLAUDEAI_MCP_SERVERS, value: "false" }
+        # Reach connector's in-cluster TCP relay directly rather than via yard-egress.
+        - { name: NO_PROXY, value: "localhost,127.0.0.1,::1,.svc,.cluster.local" }
+        - { name: no_proxy, value: "localhost,127.0.0.1,::1,.svc,.cluster.local" }
+      {{- with $p.rexResources }}
+      resources:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    - name: worker
+      image: "{{ $p.workerImage.repository }}:{{ $p.workerImage.tag }}"
+      image_pull_policy: {{ $p.workerImage.pullPolicy | default "IfNotPresent" }}
+      env:
+        - { name: WH_SANDBOX_BOOTSTRAP, value: /run/yard/files/bootstrap }
+        - { name: NO_PROXY, value: "localhost,127.0.0.1,::1,.svc,.cluster.local" }
+        - { name: no_proxy, value: "localhost,127.0.0.1,::1,.svc,.cluster.local" }
+      {{- with $p.workerResources }}
+      resources:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volume:
+    size: {{ ($p.volume).size | default "4Gi" }}
+    {{- with ($p.volume).storageClass }}
+    storage_class: {{ . }}
+    {{- end }}
+  egress:
+    hosts:
+      {{- toYaml ($p.egressHosts | default (list "api.anthropic.com" "claude.ai" "console.anthropic.com" "platform.claude.com" "api.openai.com" "auth.openai.com" "chatgpt.com" ".chatgpt.com" ".openai.com" "antigravity.google" ".antigravity.google" "accounts.google.com" "auth.cloud.google.com" ".googleapis.com" "github.com" ".github.com" ".githubusercontent.com" "registry.npmjs.org" "crates.io" ".crates.io" "pypi.org" "files.pythonhosted.org")) | nindent 6 }}
+    services:
+      # Connector TCP TLS-passthrough relay (to Studio)
+      - namespace: {{ $.Release.Namespace }}
+        selector:
+          app.kubernetes.io/name: {{ include "wheelhouse-yard.name" $ }}
+          app.kubernetes.io/instance: {{ $.Release.Name }}
+        port: {{ $.Values.connector.relayPort | int }}
+      # Connector in-cluster sandbox credential refresh server
+      - namespace: {{ $.Release.Namespace }}
+        selector:
+          app.kubernetes.io/name: {{ include "wheelhouse-yard.name" $ }}
+          app.kubernetes.io/instance: {{ $.Release.Name }}
+        port: {{ $.Values.connector.credPort | int }}
+      {{- with $p.extraEgressServices }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+{{- end }}
+{{- end }}

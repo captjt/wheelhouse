@@ -1,0 +1,85 @@
+{{- if not .Values.providerLabel -}}
+{{- fail "providerLabel is required (e.g. mbp-k8s, gke-us)" -}}
+{{- end -}}
+{{- if not .Values.controlUrl -}}
+{{- fail "controlUrl is required (e.g. https://studio.your-tailnet.ts.net:7500)" -}}
+{{- end -}}
+{{- $fullname := include "wheelhouse-yard.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $auth := .Values.agentAuth | default dict -}}
+{{- $apiKeySecret := $auth.anthropicApiKeySecretName | default (.Values.modelToken).secretName | default "" -}}
+{{- $claudeOauthSecret := $auth.claudeOauthSecretName | default "" -}}
+{{- $claudeCredsSecret := $auth.claudeCredentialsSecretName | default "" -}}
+{{- $codexAuthSecret := $auth.codexAuthSecretName | default "" -}}
+{{- $agyAuthSecret := $auth.agyAuthSecretName | default "" -}}
+{{- $agyAdcSecret := $auth.agyAdcSecretName | default "" -}}
+{{- $pools := list -}}
+{{- range $p := .Values.pools -}}
+  {{- $poolObj := dict
+      "pool" (printf "%s:%s" $.Values.providerLabel $p.name)
+      "template" $p.yardTemplate
+      "agents" ($p.agents | default (list "claude-code" "codex" "agy"))
+      "tools" ($p.tools | default (list))
+      "max" ($p.max | int)
+      "affinity" ($p.affinity | default "docket")
+      "max_bundle_mb" ($p.maxBundleMb | default 256 | int)
+  -}}
+  {{- $authFiles := dict -}}
+  {{- if $claudeOauthSecret -}}
+    {{- $_ := set $authFiles "oauth-token" "/run/wh-yard/claude-oauth/oauth-token" -}}
+  {{- end -}}
+  {{- if $claudeCredsSecret -}}
+    {{- $_ := set $authFiles "claude-credentials" "/run/wh-yard/claude-creds/credentials.json" -}}
+  {{- end -}}
+  {{- if $codexAuthSecret -}}
+    {{- $_ := set $authFiles "codex-auth" "/run/wh-yard/codex-auth/auth.json" -}}
+  {{- end -}}
+  {{- if $agyAuthSecret -}}
+    {{- $_ := set $authFiles "agy-oauth-token" "/run/wh-yard/agy-auth/oauth-token" -}}
+    {{- $_ := set $authFiles "agy-oauth-session" "/run/wh-yard/agy-auth/oauth-session" -}}
+  {{- end -}}
+  {{- if $agyAdcSecret -}}
+    {{- $_ := set $authFiles "agy-adc" "/run/wh-yard/agy-adc/adc.json" -}}
+  {{- end -}}
+  {{- if $apiKeySecret -}}
+    {{- $_ := set $poolObj "model_token_file" "/run/wh-yard/model/token" -}}
+  {{- end -}}
+  {{- if gt (len $authFiles) 0 -}}
+    {{- $_ := set $poolObj "auth_files" $authFiles -}}
+  {{- end -}}
+  {{- $pools = append $pools $poolObj -}}
+{{- end -}}
+{{- $cfg := dict
+    "control_url" .Values.controlUrl
+    "yard_url" .Values.yard.url
+    "yard_token_file" "/run/wh-yard/yard/token"
+    "provider_label" .Values.providerLabel
+    "state_dir" "/var/lib/wh-yard"
+    "relay_listen" (printf "0.0.0.0:%d" (.Values.connector.relayPort | int))
+    "relay_advertise" (printf "%s-relay.%s.svc.cluster.local:%d" $fullname $ns (.Values.connector.relayPort | int))
+    "cred_listen" (printf "0.0.0.0:%d" (.Values.connector.credPort | int))
+    "cred_advertise" (printf "http://%s-cred.%s.svc.cluster.local:%d/v1/credential" $fullname $ns (.Values.connector.credPort | int))
+    "cred_ttl_secs" (.Values.connector.credTtlSecs | default 480 | int)
+    "k8s_lease" (dict
+      "namespace" $ns
+      "name" (include "wheelhouse-yard.leaseName" .)
+      "duration_secs" (.Values.connector.leaseDurationSecs | default 30 | int)
+    )
+    "pools" $pools
+-}}
+{{- if .Values.tailscale.enabled -}}
+  {{- $_ := set $cfg "control_socks5" (printf "127.0.0.1:%d" (.Values.tailscale.socks5Port | int)) -}}
+{{- end -}}
+{{- if .Values.enroll.secretName -}}
+  {{- $_ := set $cfg "enroll_code_file" "/run/wh-yard/enroll/code" -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-config
+  namespace: {{ $ns }}
+  labels:
+    {{- include "wheelhouse-yard.labels" . | nindent 4 }}
+data:
+  connector.json: |
+{{ $cfg | toPrettyJson | indent 4 }}

@@ -1,0 +1,86 @@
+# Example Wheelhouse Yard worker pool values for a cloud Kubernetes cluster (GKE, EKS, k3s, etc.).
+# Copy and customize providerLabel, controlUrl, images, arch, storageClass, and pool sizing.
+#
+# Prerequisites on the cluster:
+#   1. agent-sandbox v1.0.13 + gVisor RuntimeClass ("gvisor") + NetworkPolicy-enforcing CNI
+#   2. Yard Helm chart installed in yard-system with tenant `wheelhouse-yard` allowed `rex-wh`
+#   3. Secrets created in namespace `wheelhouse-system` (use deploy/k8s/create-auth-secrets.sh for agent subs):
+#        - wh-yard-token       (key `token`: Yard read,manage tenant token — never `attach`)
+#        - wh-yard-enroll      (key `code`: one-time `wh workers invite <label> --provider ...`)
+#        - wh-yard-ts-authkey  (key `TS_AUTHKEY`: Tailscale auth key tagged `tag:yard-connector`)
+#        - wh-yard-claude-auth (optional, key `oauth-token`: from `claude setup-token`, Claude Pro/Max sub)
+#        - wh-yard-codex-auth  (optional, key `auth.json`: dedicated `codex login --device-auth`, connector-rotated)
+#        - wh-yard-agy-auth    (optional, key `oauth-token`[, `oauth-session`]: from `agy login --no-browser`)
+#
+# Install:
+#   helm upgrade --install wheelhouse-yard charts/wheelhouse-yard \
+#     -n wheelhouse-system --create-namespace -f values-gke-us.yaml
+
+providerLabel: gke-us
+controlUrl: https://studio.your-tailnet.ts.net:7500
+
+yard:
+  url: http://yard.yard-system.svc.cluster.local
+  tokenSecretName: wh-yard-token
+
+enroll:
+  secretName: wh-yard-enroll
+
+tailscale:
+  enabled: true
+  authKeySecretName: wh-yard-ts-authkey
+  tags: "tag:yard-connector"
+  hostname: wh-yard-gke-us
+
+# Native subscriptions for Claude Code, Codex, and Antigravity (`agy`).
+# Leave any unused secret name empty.
+agentAuth:
+  claudeOauthSecretName: wh-yard-claude-auth
+  codexAuthSecretName: wh-yard-codex-auth
+  agyAuthSecretName: wh-yard-agy-auth
+  anthropicApiKeySecretName: ""
+
+connector:
+  image:
+    repository: ghcr.io/captjt/wh-yard-connector
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  storage:
+    size: 256Mi
+    # storageClass: standard-rwo
+
+pools:
+  - name: rex
+    yardTemplate: rex-wh
+    createTemplate: true
+    arch: amd64 # or arm64 on GKE Tau T2A / EKS Graviton
+    isolation: gvisor
+    max: 8
+    affinity: docket
+    maxBundleMb: 256
+    agents: [claude-code, codex, agy]
+    tools: [git, node, npm, rg, jq]
+    startTimeout: 5m
+    stopGrace: 60s
+    idle:
+      after: 15m
+      waitingAfter: 2h
+      releaseAfter: 1d
+      ignoreClients: [wheelhouse-worker]
+    volume:
+      size: 10Gi
+      # storageClass: standard-rwo
+    rexImage:
+      repository: ghcr.io/captjt/wh-sandbox-rex
+      tag: "0.1.0"
+      pullPolicy: IfNotPresent
+    workerImage:
+      repository: ghcr.io/captjt/wh-sandbox-worker
+      tag: "0.1.0"
+      pullPolicy: IfNotPresent
+    rexResources:
+      requests: { cpu: "1", memory: 2Gi }
+      limits: { cpu: "4", memory: 8Gi }
+    workerResources:
+      requests: { cpu: 50m, memory: 128Mi }
+      limits: { memory: 512Mi }

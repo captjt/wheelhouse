@@ -1,0 +1,180 @@
+# Default values for wheelhouse-yard.
+# Deploy into its own namespace (recommended: `wheelhouse-system`), separate from the Yard
+# tenant namespace (`wheelhouse-yard`) where sandbox pods run.
+
+# Required: provider label enrolled on your Wheelhouse control plane (e.g. mbp-k8s, gke-us).
+providerLabel: ""
+
+# Required: Wheelhouse control plane HTTPS URL (e.g. https://studio.your-tailnet.ts.net:7500).
+controlUrl: ""
+
+# Yard API v0 connection (in-cluster Service by default).
+yard:
+  url: http://yard.yard-system.svc.cluster.local
+  # Secret in this release's namespace holding a Yard tenant token under key `token`.
+  # Mint with scopes `read,manage` ONLY — never `attach`.
+  tokenSecretName: wh-yard-token
+
+# One-time provider invite code (`wh workers invite <providerLabel> --provider ...`).
+# Mount is optional so you can safely delete the Secret after first enrollment.
+enroll:
+  secretName: wh-yard-enroll
+
+# Tailscale userspace sidecar (works identically on kind, GKE, EKS, k3s, and bare-metal with
+# zero host networking and zero NET_ADMIN privileges). Disable only when the cluster already
+# routes directly to controlUrl (e.g. a local scratch control plane on kind).
+tailscale:
+  enabled: true
+  image:
+    repository: tailscale/tailscale
+    tag: stable
+    pullPolicy: IfNotPresent
+  # Secret in this release's namespace holding `TS_AUTHKEY` (optional once state is persisted on PVC).
+  authKeySecretName: wh-yard-ts-authkey
+  tags: "tag:yard-connector"
+  hostname: ""
+  socks5Port: 1055
+  extraArgs: ""
+  storage:
+    size: 64Mi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+# Native subscription & API authentication for sandboxes (mounted ONLY into `rex`, never `worker`).
+# Run `deploy/k8s/create-auth-secrets.sh` to populate any combination of these Secrets safely.
+# Pair subscriptions with `execution.accounts` in Wheelhouse Settings to share concurrency caps
+# across Macs and Kubernetes pools on the same subscription.
+agentAuth:
+  # Claude Pro / Max subscription: Secret holding key `oauth-token` (from `claude setup-token`).
+  claudeOauthSecretName: ""
+  # Optional Anthropic API key (pay-as-you-go): Secret holding key `token`.
+  anthropicApiKeySecretName: ""
+  # Optional raw Claude credentials (~/.claude/.credentials.json): Secret holding key `credentials.json`.
+  claudeCredentialsSecretName: ""
+  # Codex ChatGPT Plus / Pro subscription: Secret holding key `auth.json` from a dedicated
+  # cluster-only `codex login --device-auth` (never copy a Mac's ~/.codex/auth.json).
+  # The single-leader connector owns & proactively rotates the single-use refresh token on
+  # its PVC and injects stripped access-only `auth.json` files into sandboxes.
+  codexAuthSecretName: ""
+  # Antigravity (agy) Google AI Pro / Ultra / Workspace subscription: Secret holding key `oauth-token`
+  # (from Linux `~/.gemini/antigravity-cli/antigravity-oauth-token`) and optional key `oauth-session`.
+  agyAuthSecretName: ""
+  # Optional Google Cloud ADC JSON for Antigravity enterprise / headless GCP auth (key `adc.json`).
+  agyAdcSecretName: ""
+
+# Deprecated alias for `agentAuth.anthropicApiKeySecretName` (also auto-detects sk-ant-oat* tokens).
+modelToken:
+  secretName: ""
+
+connector:
+  image:
+    repository: ghcr.io/captjt/wh-yard-connector
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  relayPort: 7500
+  credPort: 7510
+  credTtlSecs: 480
+  leaseName: ""
+  leaseDurationSecs: 30
+  storage:
+    size: 256Mi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+imagePullSecrets: []
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Pools advertised to Wheelhouse (`<providerLabel>:<name>`) and optional YardTemplate objects.
+# Make sure your YardTenant allows each `yardTemplate` listed below.
+pools:
+  - name: rex
+    yardTemplate: rex-wh
+    createTemplate: true
+    description: Wheelhouse Rex multi-agent sandbox (Claude Code, Codex, Antigravity) with isolated worker sidecar.
+    arch: amd64
+    isolation: gvisor
+    max: 4
+    affinity: docket
+    maxBundleMb: 256
+    agents:
+      - claude-code
+      - codex
+      - agy
+    tools:
+      - git
+      - node
+      - npm
+      - rg
+      - jq
+    startTimeout: 5m
+    stopGrace: 60s
+    idle:
+      after: 15m
+      waitingAfter: 2h
+      releaseAfter: 1d
+      ignoreClients:
+        - wheelhouse-worker
+    volume:
+      size: 4Gi
+      storageClass: ""
+    rexImage:
+      repository: ghcr.io/captjt/wh-sandbox-rex
+      tag: "0.1.0"
+      pullPolicy: IfNotPresent
+    workerImage:
+      repository: ghcr.io/captjt/wh-sandbox-worker
+      tag: "0.1.0"
+      pullPolicy: IfNotPresent
+    rexResources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+    workerResources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 512Mi
+    egressHosts:
+      # Claude Code (Pro/Max subscription & Anthropic API)
+      - api.anthropic.com
+      - claude.ai
+      - console.anthropic.com
+      - platform.claude.com
+      # Codex (ChatGPT Plus/Pro subscription & OpenAI API)
+      - api.openai.com
+      - auth.openai.com
+      - chatgpt.com
+      - .chatgpt.com
+      - .openai.com
+      # Antigravity / agy (Google AI Pro/Ultra/Workspace & Gemini Enterprise)
+      - antigravity.google
+      - .antigravity.google
+      - accounts.google.com
+      - auth.cloud.google.com
+      - .googleapis.com
+      # GitHub & package registries
+      - github.com
+      - .github.com
+      - .githubusercontent.com
+      - registry.npmjs.org
+      - crates.io
+      - .crates.io
+      - pypi.org
+      - files.pythonhosted.org
+    extraEgressServices: []

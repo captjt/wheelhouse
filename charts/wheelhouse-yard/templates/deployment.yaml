@@ -1,0 +1,253 @@
+{{- $fullname := include "wheelhouse-yard.fullname" . -}}
+{{- $auth := .Values.agentAuth | default dict -}}
+{{- $apiKeySecret := $auth.anthropicApiKeySecretName | default (.Values.modelToken).secretName | default "" -}}
+{{- $claudeOauthSecret := $auth.claudeOauthSecretName | default "" -}}
+{{- $claudeCredsSecret := $auth.claudeCredentialsSecretName | default "" -}}
+{{- $codexAuthSecret := $auth.codexAuthSecretName | default "" -}}
+{{- $agyAuthSecret := $auth.agyAuthSecretName | default "" -}}
+{{- $agyAdcSecret := $auth.agyAdcSecretName | default "" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "wheelhouse-yard.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Single-leader provider with RWO state PVC: never overlap two connector pods.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "wheelhouse-yard.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "wheelhouse-yard.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ $fullname }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: connector
+          image: "{{ .Values.connector.image.repository }}:{{ .Values.connector.image.tag }}"
+          imagePullPolicy: {{ .Values.connector.image.pullPolicy }}
+          args:
+            - yard
+            - serve
+            - --config
+            - /etc/wh-yard/connector.json
+          env:
+            - name: WH_YARD_CONFIG
+              value: /etc/wh-yard/connector.json
+          ports:
+            - name: relay
+              containerPort: {{ .Values.connector.relayPort }}
+              protocol: TCP
+            - name: cred
+              containerPort: {{ .Values.connector.credPort }}
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: cred
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: cred
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: cred
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.connector.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/wh-yard
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/wh-yard
+            - name: tmp
+              mountPath: /tmp
+            - name: yard-token
+              mountPath: /run/wh-yard/yard
+              readOnly: true
+            {{- if .Values.enroll.secretName }}
+            - name: enroll-code
+              mountPath: /run/wh-yard/enroll
+              readOnly: true
+            {{- end }}
+            {{- if $apiKeySecret }}
+            - name: model-token
+              mountPath: /run/wh-yard/model
+              readOnly: true
+            {{- end }}
+            {{- if $claudeOauthSecret }}
+            - name: claude-oauth
+              mountPath: /run/wh-yard/claude-oauth
+              readOnly: true
+            {{- end }}
+            {{- if $claudeCredsSecret }}
+            - name: claude-creds
+              mountPath: /run/wh-yard/claude-creds
+              readOnly: true
+            {{- end }}
+            {{- if $codexAuthSecret }}
+            - name: codex-auth
+              mountPath: /run/wh-yard/codex-auth
+              readOnly: true
+            {{- end }}
+            {{- if $agyAuthSecret }}
+            - name: agy-auth
+              mountPath: /run/wh-yard/agy-auth
+              readOnly: true
+            {{- end }}
+            {{- if $agyAdcSecret }}
+            - name: agy-adc
+              mountPath: /run/wh-yard/agy-adc
+              readOnly: true
+            {{- end }}
+        {{- if .Values.tailscale.enabled }}
+        - name: tailscale
+          image: "{{ .Values.tailscale.image.repository }}:{{ .Values.tailscale.image.tag }}"
+          imagePullPolicy: {{ .Values.tailscale.image.pullPolicy }}
+          env:
+            - name: TS_USERSPACE
+              value: "true"
+            # Store state on the PVC, not in a Kubernetes Secret (no Secret RBAC needed).
+            - name: TS_KUBE_SECRET
+              value: ""
+            - name: TS_STATE_DIR
+              value: /var/lib/tailscale
+            - name: TS_SOCKET
+              value: /tmp/tailscaled.sock
+            - name: TS_HOSTNAME
+              value: {{ .Values.tailscale.hostname | default (printf "wh-yard-%s" .Values.providerLabel) | quote }}
+            - name: TS_EXTRA_ARGS
+              value: {{ trim (printf "--advertise-tags=%s %s" .Values.tailscale.tags .Values.tailscale.extraArgs) | quote }}
+            - name: TS_TAILSCALED_EXTRA_ARGS
+              value: {{ printf "--socks5-server=localhost:%d" (.Values.tailscale.socks5Port | int) | quote }}
+            - name: TS_AUTHKEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.tailscale.authKeySecretName }}
+                  key: TS_AUTHKEY
+                  optional: true
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.tailscale.resources | nindent 12 }}
+          volumeMounts:
+            - name: tailscale-state
+              mountPath: /var/lib/tailscale
+            - name: ts-tmp
+              mountPath: /tmp
+        {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-config
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ $fullname }}-state
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: yard-token
+          secret:
+            secretName: {{ .Values.yard.tokenSecretName }}
+            defaultMode: 0440
+        {{- if .Values.enroll.secretName }}
+        - name: enroll-code
+          secret:
+            secretName: {{ .Values.enroll.secretName }}
+            defaultMode: 0440
+            optional: true
+        {{- end }}
+        {{- if $apiKeySecret }}
+        - name: model-token
+          secret:
+            secretName: {{ $apiKeySecret }}
+            defaultMode: 0440
+            optional: true
+        {{- end }}
+        {{- if $claudeOauthSecret }}
+        - name: claude-oauth
+          secret:
+            secretName: {{ $claudeOauthSecret }}
+            defaultMode: 0440
+            optional: true
+        {{- end }}
+        {{- if $claudeCredsSecret }}
+        - name: claude-creds
+          secret:
+            secretName: {{ $claudeCredsSecret }}
+            defaultMode: 0440
+            optional: true
+        {{- end }}
+        {{- if $codexAuthSecret }}
+        - name: codex-auth
+          secret:
+            secretName: {{ $codexAuthSecret }}
+            defaultMode: 0440
+            optional: true
+        {{- end }}
+        {{- if $agyAuthSecret }}
+        - name: agy-auth
+          secret:
+            secretName: {{ $agyAuthSecret }}
+            defaultMode: 0440
+            optional: true
+        {{- end }}
+        {{- if $agyAdcSecret }}
+        - name: agy-adc
+          secret:
+            secretName: {{ $agyAdcSecret }}
+            defaultMode: 0440
+            optional: true
+        {{- end }}
+        {{- if .Values.tailscale.enabled }}
+        - name: tailscale-state
+          persistentVolumeClaim:
+            claimName: {{ $fullname }}-tailscale
+        - name: ts-tmp
+          emptyDir:
+            sizeLimit: 32Mi
+        {{- end }}
