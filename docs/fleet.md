@@ -796,11 +796,12 @@ k3s, or bare-metal) with identical architecture and security boundaries:
       codex_hooks = true`, install Codex hooks/skill, and allow OpenAI /
       ChatGPT HTTPS egress.
     - **Antigravity / `agy` Google AI Pro / Ultra / Workspace (`agentAuth.agyAuthSecretName: wh-yard-agy-auth`):**
-      Seeds Linux `~/.gemini/antigravity-cli/antigravity-oauth-token` (and
-      optional `antigravity-oauth-token-unified-session`, `0600`) captured
-      once via headless `agy login --no-browser` (or GCP ADC via
-      `agentAuth.agyAdcSecretName`), installs `agy` hooks/skill, and allows
-      Antigravity / Google OAuth / `.googleapis.com` HTTPS egress.
+      Seeds Linux `~/.gemini/antigravity-cli/antigravity-oauth-token-unified`
+      (and `antigravity-oauth-token-unified-session`, plus legacy
+      `antigravity-oauth-token`, `0600`) captured once via headless `agy login
+      --no-browser` (or GCP ADC via `agentAuth.agyAdcSecretName`), installs
+      `agy` hooks/skill, and allows Antigravity / Google OAuth /
+      `.googleapis.com` HTTPS egress.
     - Configure `execution.accounts` in Studio Settings to share subscription
       concurrency caps cleanly across your Macs and every Kubernetes pool.
   - **Local `kind` test bed (e.g. `mbp`):**
@@ -812,10 +813,32 @@ k3s, or bare-metal) with identical architecture and security boundaries:
     `wheelhouse-system` and install with `deploy/k8s/values-mbp-kind.yaml`.
   - **Cloud Kubernetes clusters (GKE, EKS, k3s, bare-metal):** Copy
     `deploy/k8s/values-cloud-example.yaml`, set `providerLabel` (e.g.
-    `gke-us`), `controlUrl`, `arch`, and image tags, create the Secrets in
-    `wheelhouse-system`, and run `helm upgrade --install wheelhouse-yard
+    `gke-us`), `controlUrl`, `arch`, `storageClass`, and image tags, create
+    the Secrets in `wheelhouse-system` (`create-auth-secrets.sh` falls back
+    to an ephemeral RAM-only cluster pod automatically when Docker is not
+    installed locally), and run `helm upgrade --install wheelhouse-yard
     charts/wheelhouse-yard -n wheelhouse-system --create-namespace -f
     values-<cluster>.yaml`.
+  - **GKE Standard + GKE Sandbox (gVisor) notes:**
+    - Create a GKE Standard cluster with `--enable-dataplane-v2` (eBPF
+      `NetworkPolicy` enforcement) and `--cluster-dns=clouddns
+      --cluster-dns-scope=cluster`, plus a dedicated `COS_CONTAINERD` gVisor
+      node pool (`--sandbox=type=gvisor` on `n2-standard-*` / `n2d-standard-*`,
+      not `e2-*`). GKE automatically creates the built-in `gvisor`
+      `RuntimeClass` with its `sandbox.gke.io/runtime=gvisor` node selector
+      and toleration.
+    - Use `storageClass: standard-rwo` (or `premium-rwo`) for both
+      `connector.storage` and `pools[0].volume`, and `arch: amd64` (or `arm64`
+      on Tau T2A).
+    - In Yard's `sandboxes.dns.to`, allow `169.254.20.10/32` (Cloud DNS) plus
+      `kube-system` pods labeled `k8s-app: node-local-dns` and
+      `k8s-app: kube-dns`. On existing Dataplane V2 clusters using `kube-dns`
+      + NodeLocal DNSCache without Cloud DNS, also set
+      `yard.egressProxy: http://yard-egress.yard-system.svc.cluster.local.:3128`
+      (trailing dot) in `wheelhouse-yard` values so Kubernetes `ndots:5`
+      doesn't stall on VPC `.internal` lookups on gVisor nodes (Wheelhouse's
+      own `relay_advertise` and `cred_advertise` already use trailing-dot
+      FQDNs).
 
 #### Stand-ins, and what isn't built
 
