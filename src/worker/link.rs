@@ -260,7 +260,7 @@ impl Worker {
                     None => true,
                     Some(c) => {
                         let missing = if app == "codex" { c.summary.is_none() } else { c.options.is_empty() };
-                        missing && c.attempts < 2
+                        missing && c.attempts < 3
                     }
                 })
                 .collect()
@@ -270,7 +270,7 @@ impl Worker {
         }
         let mut changed = false;
         for (app, session, key) in fetch {
-            let screen = self.rex.capture(&session, &key.0, 60).await.ok();
+            let screen = self.rex.capture(&session, &key.0, 80).await.ok();
             let (summary, options) = match (app.as_str(), screen.as_deref()) {
                 ("codex", Some(s)) => (crate::approve::codex_prompt_summary(s), Vec::new()),
                 ("agy", Some(s)) => (None, crate::approve::agy_options(s).unwrap_or_default()),

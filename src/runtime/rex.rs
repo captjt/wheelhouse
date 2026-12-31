@@ -720,7 +720,7 @@ fn spawn_prompt_enrichment(shared: &Shared, src: &Src, blocks: &[String]) {
         let shared = shared.clone();
         let src = src.clone();
         tokio::spawn(async move {
-            let mut screen = src.capture(&session, &block, 60).await.ok();
+            let mut screen = src.capture(&session, &block, 80).await.ok();
             let parse = |s: Option<&str>| -> (Option<String>, Vec<crate::approve::PromptOption>, bool) {
                 match (app.as_str(), s) {
                     ("codex", Some(text)) => {
@@ -736,12 +736,15 @@ fn spawn_prompt_enrichment(shared: &Shared, src: &Src, blocks: &[String]) {
                     _ => (None, Vec::new(), false),
                 }
             };
-            let (mut summary, mut options, got) = parse(screen.as_deref());
-            // Retry once briefly in case OSC 7501 arrived ahead of the TUI frame.
-            if !got {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                screen = src.capture(&session, &block, 60).await.ok();
-                (summary, options, _) = parse(screen.as_deref());
+            let (mut summary, mut options, mut got) = parse(screen.as_deref());
+            // Retry briefly in case OSC 7501 arrived ahead of the TUI frame.
+            for wait_ms in [150u64, 350] {
+                if got {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                screen = src.capture(&session, &block, 80).await.ok();
+                (summary, options, got) = parse(screen.as_deref());
             }
             {
                 let mut core = shared.lock();

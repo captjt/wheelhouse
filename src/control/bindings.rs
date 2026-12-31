@@ -925,7 +925,7 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
             return Err(refuse(ErrorCode::Malformed, format!("Option {n} must be between 1 and 9.")));
         }
         let lbl = req.option_label.as_deref().map(str::trim).unwrap_or("");
-        if lbl.is_empty() || lbl.len() > 512 || !crate::approve::plain(Some(lbl)) {
+        if lbl.is_empty() || lbl.len() > crate::approve::MAX_OPTION_LABEL || !crate::approve::plain(Some(lbl)) {
             return Err(refuse(ErrorCode::Malformed, "That option label is missing or has hidden characters. Answer it in Rex."));
         }
     }

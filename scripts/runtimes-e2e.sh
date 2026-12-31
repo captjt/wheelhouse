@@ -289,6 +289,12 @@ agy_rex "$(rec_agy blocked permission 'Approve Edit: /Users/you/other/notes.md')
 until_ "Antigravity outside-workspace edit prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY\") | .live.msg == \"Approve Edit: /Users/you/other/notes.md\" and (.live.options | length == 4)"
 answered "$D_AGY" deny "$(live_of "$D_AGY")" '.answer == "deny" and .cleared and .option == 4' || fail "Antigravity edit-outside wasn't denied: $(said)"
 rex_keys | jq -e '.[-1] == ["4"]' >/dev/null || fail "not 4 for Antigravity edit-outside deny"
+# Narrow 58-column wrapped command prompt (column-0 wrapped options 2 & 3) exposes options on live + asks and approves option 3.
+agy_rex "$(rec_agy blocked permission "Approve Bash: ssh dev-box 'touch /tmp/agy-probe && rm -f /tmp/agy-probe'")" "$fx/command-narrow.txt"
+until_ "Antigravity narrow wrapped prompt doesn't show 4 options" has "(.dockets[] | select(.id == \"$D_AGY\") | .live.msg == \"Approve Bash: ssh dev-box 'touch /tmp/agy-probe && rm -f /tmp/agy-probe'\" and (.live.options | length == 4)) and (.asks[] | select(.docket == \"$D_AGY\") | .options | length == 4)"
+opt3=$(live_of "$D_AGY" | jq -c --arg lbl "Yes, and always allow for commands that start with 'ssh dev-box 'touch /tmp/agy-probe && rm -f /tmp/agy-probe'' (Persist to settings.json)" '. + {option: 3, option_label: $lbl}')
+answered "$D_AGY" approve "$opt3" '.answer == "approve" and .cleared and .option == 3' || fail "Antigravity narrow option 3 wasn't approved: $(said)"
+rex_keys | jq -e '.[-1] == ["3"]' >/dev/null || fail "not 3 for Antigravity narrow option 3"
 agy_rex "$(rec_agy blocked permission 'Trust this folder?')" "$fx/trust.txt"
 until_ "Antigravity trust prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY\") | .live.msg == \"Trust this folder?\""
 answered "$D_AGY" approve "$(live_of "$D_AGY")" '.answer == "approve"' || fail "folder wasn't trusted: $(said)"

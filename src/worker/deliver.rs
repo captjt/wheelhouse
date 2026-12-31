@@ -305,7 +305,7 @@ impl Worker {
                         && app_of_rec(r).as_deref() == Some("codex")
                 });
                 if has_wordless_codex {
-                    let screen = self.rex.capture(&session, &block, 60).await.unwrap_or_default();
+                    let screen = self.rex.capture(&session, &block, 80).await.unwrap_or_default();
                     let summary = crate::approve::codex_prompt_summary(&screen);
                     captured_screen = Some(screen);
                     summary.and_then(|sum| {
@@ -353,7 +353,7 @@ impl Worker {
         }
         let screen = match captured_screen {
             Some(s) => s,
-            None if crate::approve::needs_screen(&app) => self.rex.capture(&session, &block, 60).await.unwrap_or_default(),
+            None if crate::approve::needs_screen(&app) => self.rex.capture(&session, &block, 80).await.unwrap_or_default(),
             None => String::new(),
         };
         let approve = a.choice == AnswerChoice::Approve;

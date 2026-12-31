@@ -1054,6 +1054,11 @@
     height: 34px;
   }
 
+  .gt-drawer.is-phone .gt-blocked-multi {
+    max-height: 45vh;
+    overflow-y: auto;
+  }
+
   .gt-host {
     padding: 6px 6px 4px;
   }
