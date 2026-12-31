@@ -188,12 +188,14 @@ pub fn resolve_answer(app: &str, screen: &str, approve: bool, option: Option<u8>
     }
 }
 
+/// Maximum UTF-8 byte length of a single permission prompt option label.
+pub const MAX_OPTION_LABEL: usize = 1024;
+
 /// Validate a permission prompt option list (e.g. from a remote worker's `PromptSeen`)
 /// before exposing it: bounded count (`2..=9`), consecutive `1..=N`, plain non-empty
-/// labels (`<= 512` bytes), option `1.` strictly one-time `Approve`, and at least one
-/// plain `Deny` option.
+/// labels (`<= MAX_OPTION_LABEL` bytes), option `1.` strictly one-time `Approve`, and
+/// at least one plain `Deny` option.
 pub fn valid_prompt_options(options: &[PromptOption]) -> bool {
-    const MAX_LABEL: usize = 512;
     if options.is_empty() {
         return true;
     }
@@ -201,7 +203,7 @@ pub fn valid_prompt_options(options: &[PromptOption]) -> bool {
         return false;
     }
     let consecutive = options.iter().enumerate().all(|(i, o)| usize::from(o.n) == i + 1);
-    let labels_ok = options.iter().all(|o| !o.label.trim().is_empty() && o.label.len() <= MAX_LABEL && plain(Some(&o.label)));
+    let labels_ok = options.iter().all(|o| !o.label.trim().is_empty() && o.label.len() <= MAX_OPTION_LABEL && plain(Some(&o.label)));
     let first_ok = options.first().is_some_and(|o| o.kind == OptionKind::Approve);
     let last_ok = options.last().is_some_and(|o| matches!(o.kind, OptionKind::Deny | OptionKind::AlwaysDeny));
     let has_plain_deny = options.iter().any(|o| o.kind == OptionKind::Deny);
@@ -341,25 +343,45 @@ fn classify_agy_option(num: u8, label: &str) -> Option<OptionKind> {
     None
 }
 
-/// Parse consecutive numbered options `1..=N` immediately above an Antigravity
-/// footer, joining indented wrapped continuation lines into their owning
-/// option's full label. Returns `(first_option_index_in_above, options)`.
-fn parse_agy_options(above: &[&str]) -> Option<(usize, Vec<PromptOption>)> {
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    trimmed.chars().count() >= 3 && trimmed.chars().all(|c| matches!(c, '─' | '━' | '═' | '-'))
+}
+
+/// Minimum visible width of a preceding line before an unindented (column-0)
+/// terminal-wrapped continuation line is accepted. Keeps short options like
+/// `  4. No, cancel` (15 chars) from swallowing stray text below them, while
+/// accepting real terminal hard-wraps in narrow panes (e.g. 58 columns).
+const AGY_MIN_SOFTWRAP_PREV: usize = 24;
+
+/// Parse consecutive numbered options `1..=N` from a contiguous non-blank slice
+/// `block` ending at the last option (or its wrapped continuation lines), joining
+/// both hanging-indented and terminal column-0 wrapped continuation lines into
+/// their owning option's full label. Returns `(first_option_index_in_block, options)`.
+fn parse_agy_options(block: &[&str]) -> Option<(usize, Vec<PromptOption>)> {
     let mut opts: Vec<(u8, bool, String)> = Vec::new();
     let mut opt_col: Option<usize> = None;
-    let mut wrap: Vec<(usize, &str)> = Vec::new();
+    let mut wrap: Vec<(usize, usize, &str)> = Vec::new();
     let mut first_idx: Option<usize> = None;
 
-    for (i, &l) in above.iter().enumerate().rev() {
-        if let Some((col, selected, num, text)) = parse_agy_option_line(l)
-            && opt_col.is_none_or(|c| c == col)
-        {
-            if wrap.iter().any(|(sp, _)| *sp <= col) {
+    for (i, &l) in block.iter().enumerate().rev() {
+        if l.trim().is_empty() || !plain(Some(l)) {
+            return None;
+        }
+        if let Some((col, selected, num, text)) = parse_agy_option_line(l) {
+            if opt_col.is_some_and(|c| c != col) {
                 return None;
+            }
+            for &(w_idx, sp, _) in &wrap {
+                if sp <= col {
+                    let prev_len = w_idx.checked_sub(1).map_or(0, |p| block[p].chars().count());
+                    if prev_len < AGY_MIN_SOFTWRAP_PREV {
+                        return None;
+                    }
+                }
             }
             opt_col = Some(col);
             let mut full = text.trim().to_string();
-            for (_, cont) in wrap.drain(..).rev() {
+            for (_, _, cont) in wrap.drain(..).rev() {
                 let c = cont.trim();
                 if !c.is_empty() {
                     if !full.is_empty() {
@@ -377,12 +399,12 @@ fn parse_agy_options(above: &[&str]) -> Option<(usize, Vec<PromptOption>)> {
         }
         let spaces = l.bytes().take_while(|&b| b == b' ').count();
         let rest = &l[spaces..];
+        let trimmed = rest.trim();
         let has_cursor = rest.starts_with("> ") || rest.starts_with("› ");
-        let min_indent = opt_col.map_or(3, |c| c + 1);
-        if has_cursor || spaces < min_indent || wrap.len() >= 8 {
+        if has_cursor || is_horizontal_rule(trimmed) || trimmed == "Your answer:" || trimmed.starts_with("Question ") || wrap.len() >= 16 {
             return None;
         }
-        wrap.push((spaces, rest));
+        wrap.push((i, spaces, rest));
     }
 
     let first_idx = first_idx?;
@@ -408,12 +430,21 @@ fn parse_agy_options(above: &[&str]) -> Option<(usize, Vec<PromptOption>)> {
 
 fn agy_trailing_is_status(line: &str) -> bool {
     let t = line.trim();
-    if t.is_empty() || !plain(Some(t)) {
+    if t.is_empty() {
+        return true;
+    }
+    if !plain(Some(t)) {
         return false;
     }
     // Reject anything below the footer that looks like an active composer,
-    // picker input box, or non-prompt UI.
-    !(t == ">" || t.starts_with("> ") || t.contains("? for shortcuts") || t == "Your answer:" || t.contains("Press up to edit"))
+    // picker input box, wrapped picker skip/back hint, or non-prompt UI.
+    !(t == ">"
+        || t.starts_with("> ")
+        || t.contains("? for shortcuts")
+        || t == "Your answer:"
+        || t.contains("Press up to edit")
+        || t.contains("esc Skip")
+        || t.ends_with("esc Back"))
 }
 
 /// Parse an Antigravity permission prompt or workspace trust dialog at the
@@ -421,26 +452,78 @@ fn agy_trailing_is_status(line: &str) -> bool {
 /// [`resolve_answer`] flow through this single fail-closed parser so displayed
 /// options and pressed keys can never disagree.
 fn parse_agy_prompt(screen: &str) -> Option<AgyPrompt> {
-    let lines: Vec<&str> = screen.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
-    // The footer sits near the bottom, above the status bar (plus optional
-    // warning/custom status lines such as `Esc disabled during file edits`).
-    let foot_floor = lines.len().saturating_sub(5);
-    let at = (foot_floor..lines.len()).rev().find(|&i| lines[i].trim_start().starts_with("↑/↓ Navigate"))?;
-    if !plain(Some(lines[at])) || lines[at].contains("esc Skip") || lines[at].trim_end().ends_with("esc Back") {
+    let mut raw: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    while raw.last().is_some_and(|l| l.trim().is_empty()) {
+        raw.pop();
+    }
+    if raw.is_empty() {
         return None;
     }
-    if !lines[at + 1..].iter().all(|l| agy_trailing_is_status(l)) {
+    // The footer sits near the bottom, above the status bar plus optional
+    // warning/background-task/wrapped-footer lines (e.g. `Esc disabled during
+    // file edits` or active background-task status rows). Scan up to 12
+    // non-empty lines from the bottom.
+    let mut non_empty_seen = 0usize;
+    let mut at: Option<usize> = None;
+    for i in (0..raw.len()).rev() {
+        if raw[i].trim().is_empty() {
+            continue;
+        }
+        non_empty_seen += 1;
+        if raw[i].trim_start().starts_with("↑/↓ Navigate") {
+            at = Some(i);
+            break;
+        }
+        if non_empty_seen >= 12 {
+            break;
+        }
+    }
+    let at = at?;
+    if !plain(Some(raw[at])) || raw[at].contains("esc Skip") || raw[at].trim_end().ends_with("esc Back") {
         return None;
     }
-    let above = &lines[at.saturating_sub(40)..at];
-    if let [.., yes, no] = above
+    if !raw[at + 1..].iter().all(|l| agy_trailing_is_status(l)) {
+        return None;
+    }
+
+    // Skip blank lines immediately above the footer to reach the bottom of the
+    // option block.
+    let mut end = at;
+    while end > 0 && raw[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+
+    // Unnumbered folder trust dialog: last two non-empty lines above the footer.
+    let non_empty_above: Vec<&str> = raw[end.saturating_sub(20)..end].iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    if let [.., yes, no] = non_empty_above.as_slice()
         && *yes == "> Yes, I trust this folder"
         && no.trim() == "No, exit"
     {
         return Some(AgyPrompt { approve_keys: &["enter"], deny_keys: &["escape"], options: Vec::new() });
     }
-    let (first_idx, options) = parse_agy_options(above)?;
-    let ask = first_idx.checked_sub(1).map(|q| above[q])?;
+
+    // Bounded contiguous non-blank option block immediately above the footer.
+    let window_start = end.saturating_sub(55);
+    let mut block_start = end;
+    while block_start > window_start && !raw[block_start - 1].trim().is_empty() {
+        block_start -= 1;
+    }
+    let block = &raw[block_start..end];
+    let (first_idx, options) = parse_agy_options(block)?;
+
+    // Question line immediately above option `1.` (allowing at most one blank
+    // line between the question and `1.`).
+    let q_idx = block_start + first_idx;
+    let ask = if q_idx > 0 && !raw[q_idx - 1].trim().is_empty() {
+        raw[q_idx - 1]
+    } else if q_idx > 1 && raw[q_idx - 1].trim().is_empty() && !raw[q_idx - 2].trim().is_empty() {
+        raw[q_idx - 2]
+    } else {
+        return None;
+    };
     if !ask.trim_end().ends_with('?') || !plain(Some(ask)) {
         return None;
     }
@@ -962,7 +1045,7 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
     let mut screen: Option<String> = None;
     let effective_now: Option<Record> = match now_raw {
         Some(r) if app == "codex" && r.state == "blocked" && r.kind.as_deref() == Some("permission") && wordless(r.msg.as_deref()) && !codex_non_approval_record(&r.id) => {
-            let captured = runtime::for_id(&block).capture(&session, &block, 60).await?;
+            let captured = runtime::for_id(&block).capture(&session, &block, 80).await?;
             let mut enriched = r.clone();
             enriched.msg = codex_prompt_summary(&captured);
             screen = Some(captured);
@@ -990,9 +1073,9 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
         None if needs_screen(&app) => {
             if app == "claude-code" {
                 // An empty screen, when the read fails, gives "1" as before.
-                runtime::for_id(&block).capture(&session, &block, 60).await.unwrap_or_default()
+                runtime::for_id(&block).capture(&session, &block, 80).await.unwrap_or_default()
             } else {
-                runtime::for_id(&block).capture(&session, &block, 60).await?
+                runtime::for_id(&block).capture(&session, &block, 80).await?
             }
         }
         None => String::new(),
@@ -1274,6 +1357,59 @@ mod tests {
         let tool_opts = agy_options(&tool_call).expect("tool 4 options");
         assert_eq!(tool_opts[2].label, "Yes, and always allow tool 'github/list_pull_requests' (Persist to settings.json)");
         assert_eq!(tool_opts[3], PromptOption { n: 4, label: "No, deny tool call".into(), kind: OptionKind::Deny });
+
+        // Live agy 1.6.6 58-column capture: terminal hard-wraps options 2 & 3 at column 0.
+        let narrow = agy("command-narrow");
+        assert_eq!(agy_keys(&narrow), Some((&["1"][..], &["4"][..])), "narrow 58-col Run this command?");
+        let narrow_opts = agy_options(&narrow).expect("narrow 4 options");
+        assert_eq!(narrow_opts.len(), 4);
+        assert_eq!(narrow_opts[0], PromptOption { n: 1, label: "Yes, run command".into(), kind: OptionKind::Approve });
+        assert_eq!(
+            narrow_opts[1],
+            PromptOption {
+                n: 2,
+                label: "Yes, and always allow in this conversation for commands that start with 'ssh dev-box 'touch /tmp/agy-probe && rm -f /tmp/agy-probe''".into(),
+                kind: OptionKind::AlwaysAllow
+            }
+        );
+        assert_eq!(
+            narrow_opts[2],
+            PromptOption {
+                n: 3,
+                label: "Yes, and always allow for commands that start with 'ssh dev-box 'touch /tmp/agy-probe && rm -f /tmp/agy-probe'' (Persist to settings.json)".into(),
+                kind: OptionKind::AlwaysAllow
+            }
+        );
+        assert_eq!(narrow_opts[3], PromptOption { n: 4, label: "No, cancel".into(), kind: OptionKind::Deny });
+        assert_eq!(resolve_answer("agy", &narrow, true, Some(2), Some(&narrow_opts[1].label)).map(|r| r.keys), Some(&["2"][..]));
+        assert_eq!(resolve_answer("agy", &narrow, true, Some(3), Some(&narrow_opts[2].label)).map(|r| r.keys), Some(&["3"][..]));
+        assert_eq!(resolve_answer("agy", &narrow, false, Some(4), Some("No, cancel")).map(|r| r.keys), Some(&["4"][..]));
+
+        // Active background tasks + warning + wrapped footer below `↑/↓ Navigate` (7+ trailing non-empty lines).
+        let with_bg = narrow.replace(
+            "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel                 ⚑ 1 needs you · alt+[ agents",
+            "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand\ncommand\n  Esc disabled during file edits (press 4 to reject)\n──────────────────────────────────────────────────────────\n  ● [22:15:06] ssh dev-box 'just update'... running\n  ● [22:15:08] cargo build --release... running\n──────────────────────────────────────────────────────────\nesc to cancel                   auto · Gemini Neon · xhigh",
+        );
+        assert_eq!(agy_keys(&with_bg), Some((&["1"][..], &["4"][..])));
+        assert_eq!(agy_options(&with_bg), Some(narrow_opts.clone()));
+        // Wrapped question-picker footer (`esc Skip` or `esc Back` on continuation line) still fails closed.
+        let wrapped_skip = narrow.replace("  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command", "  ↑/↓ Navigate · space Toggle · enter Submit ·\nesc Skip");
+        assert_eq!(agy_keys(&wrapped_skip), None);
+        let wrapped_back = narrow.replace("  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command", "  ↑/↓ Navigate ·\nesc Back");
+        assert_eq!(agy_keys(&wrapped_back), None);
+        // Blank line + stray text between option 4 and footer fails closed.
+        let stray_after_blank = narrow.replace("  4. No, cancel", "  4. No, cancel\n\nsomething else");
+        assert_eq!(agy_keys(&stray_after_blank), None);
+        // Misaligned numbered option at column 0 fails closed rather than joining into option 3.
+        let misaligned = narrow.replace("  4. No, cancel", "4. No, cancel");
+        assert_eq!(agy_keys(&misaligned), None);
+        // Long command option > 512 bytes (up to MAX_OPTION_LABEL = 1024) still parses and validates.
+        let long_arg = "a".repeat(600);
+        let long_cmd = cmd.replace("echo three > f.txt", &long_arg);
+        let long_opts = agy_options(&long_cmd).expect("long command option <= 1024 bytes");
+        assert!(long_opts[2].label.len() > 512 && long_opts[2].label.len() <= MAX_OPTION_LABEL);
+        let too_long_arg = "a".repeat(1100);
+        assert_eq!(agy_options(&cmd.replace("echo three > f.txt", &too_long_arg)), None, "over MAX_OPTION_LABEL rejected");
 
         // Unnumbered folder trust dialog: Enter / Escape, no numbered options list.
         assert_eq!(agy_keys(&agy("trust")), Some((&["enter"][..], &["escape"][..])), "Trust this folder?");

@@ -650,7 +650,7 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             _ => continue,
         };
         let st = by_id.get(t.docket.as_str());
-        asks.push(json!({
+        let mut ask = json!({
             "docket": t.docket,
             "block": block,
             "title": st.map(|s| s.title.clone()),
@@ -660,7 +660,11 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             "since": l.since,
             "app": l.app,
             "stale": l.stale,
-        }));
+        });
+        if !l.options.is_empty() {
+            ask["options"] = json!(l.options);
+        }
+        asks.push(ask);
     }
     // Fleet v2 remote bindings that are blocked on a prompt or failed.
     for r in &remotes {
