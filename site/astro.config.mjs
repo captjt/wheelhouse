@@ -99,6 +99,7 @@ export default defineConfig({
           items: [
             { label: "Your Macs, one fleet", slug: "fleet/overview" },
             { label: "Add a Mac as a worker", slug: "fleet/workers" },
+            { label: "Kubernetes worker pools", slug: "fleet/kubernetes" },
             { label: "Start runs on any Mac", slug: "fleet/runs" },
             { label: "When a Mac sleeps", slug: "fleet/asleep" },
             { label: "Review and Build in a fleet", slug: "fleet/controllers" },

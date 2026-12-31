@@ -227,7 +227,7 @@ by its docket, `S-12/r1`, and an attempt `S-12/r1.2`. Each command takes
 | Command | What it does |
 | --- | --- |
 | `wh run start [-C DIR] [--docket D] "prompt"` | Start an agent as a run, and print `S-12/r1 queued (request …)`. `--codex`, `--agy`, `--pi` and `--title` as for `wh start`. `--wait` follows it until its agent runs |
-| `wh run start … --on mbp`, `--auto`, `--pool NAME` | Where it runs: that worker, wherever it fits, or one of a pool's workers (or, for a provider's pool such as `yard:rex-claude`, one of its sandboxes). Without them, a folder runs on this Mac and a Git workspace wherever it fits |
+| `wh run start … --on mbp`, `--auto`, `--pool NAME` | Where it runs: that worker, wherever it fits, or one of a pool's workers (or, for a Kubernetes / Yard provider pool such as `mbp-k8s:rex` or `gke-us:rex`, an isolated gVisor sandbox). Without them, a folder runs on this Mac and a Git workspace wherever it fits |
 | `wh run start … --repo OWNER/NAME --head SHA [--base SHA]` | A fresh Git checkout of that commit, in place of a folder. In the CLI, `--head` requires a full 40-char SHA; the web app, Wheelhouse.app, phone, and `POST /api/v1/runs` resolve branch or ref names (or the default branch) server-side |
 | `wh run start … --requires X`, `--priority interactive\|normal\|background` | A label or tool the worker must have (repeat it), and how soon it goes |
 | `wh run start … --preview` | Where it would start, or why it would wait. Starts nothing |
@@ -269,6 +269,8 @@ On the Mac that's a worker:
 | Command | What it does |
 | --- | --- |
 | `wh worker serve` | Run the thin worker-only daemon (no local `wheelhouse.db`, no `:7500` web UI, writes `worker.pid`, serves local Rex wrappers and `/agent/v1/*` on the Unix socket) |
+| `wh worker serve --sandbox [--bootstrap PATH]` | Run the isolated Linux sandbox worker sidecar inside a Kubernetes / Yard pod (`whsbx1.` auth over `WH_CONTROL_RELAY`, wrapper-only `/run/wh/activate.sock`, and `GET :7400/busy` idle probe) |
+| `wh yard serve --config PATH` | Run the in-cluster Yard sandbox-provider connector (ML-DSA-65 provider link, Kubernetes Lease leader guard, TCP TLS-passthrough relay, `/v1/credential` minter, and single-leader Codex OAuth rotation). See [Kubernetes worker pools](/fleet/kubernetes/) |
 | `wh worker enroll --server URL` | Enroll with the Studio. It asks for the code, which never goes on the command line (`--code -` reads it from stdin) |
 | `wh worker status` | Its link to the Studio, its Rex backend and why, and what it runs |
 | `wh worker rotate` | A new key, with a code from `wh workers invite NAME --rotate` |

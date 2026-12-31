@@ -1,0 +1,192 @@
+---
+title: Kubernetes worker pools
+description: Run isolated Linux agents in Kubernetes under gVisor through Yard, on a local kind test bed or any cloud cluster, with native Claude Code, Codex, and Antigravity subscriptions.
+---
+
+import { Aside, Steps } from "@astrojs/starlight/components";
+import Experimental from "../../../components/Experimental.astro";
+
+<Experimental of="fleet" />
+
+Mac workers run agents directly under your macOS user account. To isolate
+agents from your Mac's files, keys, and worker state, enroll a Kubernetes
+cluster running [Yard](https://github.com/captjt/yard) (`0.1.0+`) as a
+sandbox **provider**. One reusable Helm chart (`charts/wheelhouse-yard`) works
+identically on a local `kind` test bed (such as a MacBook Pro) and on cloud
+Kubernetes clusters (GKE, EKS, k3s, or bare-metal).
+
+Yard stays completely standalone: Wheelhouse talks only to Yard's public HTTP
+API v0, with zero Wheelhouse code or configuration inside Yard.
+
+## How it works
+
+Each cluster runs one stateless **connector** pod (`wh yard serve`) in its own
+namespace (`wheelhouse-system`), separate from the Yard tenant namespace
+(`wheelhouse-yard`) where sandboxes run:
+
+- **Single-leader provider connector (`wh yard serve`).** Enrolls with the
+  Studio as `Principal::Provider` (ML-DSA-65), holds a namespace-scoped
+  Kubernetes `coordination.k8s.io/v1` Lease before registering, advertises
+  pools (`<provider>:rex`, such as `mbp-k8s:rex` or `gke-us:rex`), and maps
+  `ReserveCapacity`, `Wake`, and `ReleaseSandbox` to Yard API v0 using a
+  `read,manage` tenant token (never `attach`).
+- **TCP TLS-passthrough relay and Tailscale sidecar.** Runs an in-cluster
+  relay (`:7500`) that forwards sandbox HTTPS and WebSocket traffic straight to
+  the Studio without terminating TLS. When `tailscale.enabled` is `true`, a
+  userspace Tailscale sidecar (`TS_USERSPACE=true`, `TS_KUBE_SECRET=""`,
+  `tag:yard-connector`) connects the cluster to your tailnet with zero host
+  networking and zero `NET_ADMIN` privileges.
+- **Short-lived sandbox credentials (`/v1/credential`).** Each sandbox gets
+  its own ML-DSA-65 receipt key. The sandbox worker proves possession of that
+  key to the connector (`:7510`), which verifies it against Yard's sandbox
+  annotations and mints short-lived `whsbx1.` bearer credentials for the
+  Studio.
+- **Isolated gVisor sandbox pods (`YardTemplate` `rex-wh`).** Each sandbox
+  runs three containers under gVisor: `rex` (with Claude Code, Codex CLI,
+  Antigravity `agy`, and `wh`), Yard's `deckhand`, and `worker`
+  (`wh worker serve --sandbox`). The `worker` container keeps its receipt key,
+  bootstrap file, `worker.seed`, and `journal.db` in `/var/lib/wh-worker`,
+  which `rex` cannot mount or read. Only `/run/wh` (holding the wrapper-only
+  `activate.sock` and per-attempt `whrun1_` token) and the workspace PVC
+  (`/home/agent/work/wh`) are shared.
+
+Inside `rex`, `WH_SOCKET` is unset; the agent's `wh` CLI and hooks talk
+directly to the Studio over `WH_CONTROL` and `WH_CONTROL_RELAY` with the
+attempt's `whrun1_` token. The `worker` container also answers Yard's idle
+probe on `GET http://127.0.0.1:7400/busy`, so `deckhand` pauses idle
+sandboxes automatically while keeping active runs and live terminal viewers
+awake.
+
+## Native subscriptions without per-sandbox logins
+
+Run `deploy/k8s/create-auth-secrets.sh` against any cluster's `KUBECONFIG` to
+populate any combination of native subscription Secrets in `wheelhouse-system`
+(mounted only into `rex`, never into `worker`):
+
+| Agent | Secret (`wheelhouse-system`) | How it stays signed in |
+| --- | --- | --- |
+| **Claude Code** (Pro / Max) | `wh-yard-claude-auth` (`oauth-token`) | Captures a 1-year stateless `sk-ant-oat01-…` token from `claude setup-token`. Exported as `CLAUDE_CODE_OAUTH_TOKEN` inside `rex` (unsetting `ANTHROPIC_API_KEY` and suppressing `apiKeyHelper`), safe across parallel sandboxes and your Macs. Pay-as-you-go API keys (`agentAuth.anthropicApiKeySecretName`) also work |
+| **Codex** (ChatGPT Plus / Pro) | `wh-yard-codex-auth` (`auth.json`) | Runs a dedicated `codex login --device-auth` session isolated from your Mac's `~/.codex/auth.json`. Because OpenAI refresh tokens are single-use, the single-leader connector owns and proactively rotates the `refresh_token` on its persistent PVC every 5 days (ahead of Codex's 8-day check and ~10-day access-token TTL). Sandboxes receive a stripped access-only `auth.json` (`refresh_token: ""`) pushed live via `PUT /v1/sandboxes/{name}/files/codex-auth` and synced by `wh-yard-entrypoint` and `wh __activate` before each run |
+| **Antigravity (`agy`)** (Google AI Pro / Ultra / Workspace) | `wh-yard-agy-auth` (`oauth-token`, optional `oauth-session`) | Captures a dedicated Linux Google OAuth refresh token once via headless `agy login --no-browser` in a throwaway container (separate from your Mac's Keychain). Each sandbox copies it into its own private `~/.gemini/antigravity-cli/antigravity-oauth-token` (`0600`) on its PVC. For Google Workspace accounts with short admin session policies or Gemini Enterprise, set `agentAuth.agyAdcSecretName` for GCP ADC |
+
+<Aside type="tip" title="Share subscription limits across Macs and Kubernetes">
+  Configure `execution.accounts` in Settings (or `settings.json`) to cap total
+  concurrent agents across your Macs and Kubernetes pools on the same
+  subscription.
+</Aside>
+
+## Set up a local kind test bed
+
+To run a local Kubernetes test pool (for example, `mbp-k8s` on a MacBook Pro):
+
+<Steps>
+
+1. **Bootstrap `kind`, gVisor, Yard `0.1.0`, and dev images** on the host Mac:
+
+   ```sh
+   ./deploy/k8s/bootstrap-kind.sh
+   ```
+
+   This creates an isolated `kind` cluster (`wh-yard`, kubeconfig at
+   `.kube/wh-yard-kind.config`), installs gVisor (`release-20261130`),
+   `agent-sandbox v1.0.13`, and Yard `0.1.0` with tenant `wheelhouse-yard`,
+   mints a `read,manage` Yard token into `wheelhouse-system/wh-yard-token`,
+   and builds and loads `wh-yard-connector:dev`, `wh-sandbox-worker:dev`, and
+   `wh-sandbox-rex:dev`.
+
+2. **Mint a provider invite** on the Studio:
+
+   ```sh
+   wh workers invite mbp-k8s --provider \
+     --pool mbp-k8s:rex \
+     --projects 'acme/*' \
+     --roles agent,reviewer,checker
+   ```
+
+3. **Create the cluster Secrets** in `wheelhouse-system`:
+
+   ```sh
+   export KUBECONFIG=.kube/wh-yard-kind.config
+
+   # One-time invite code (from step 2) and Tailscale auth key (tag:yard-connector)
+   kubectl -n wheelhouse-system create secret generic wh-yard-enroll --from-file=code=/path/to/invite.code
+   kubectl -n wheelhouse-system create secret generic wh-yard-ts-authkey --from-file=TS_AUTHKEY=/path/to/ts.key
+
+   # Native subscriptions (--all, or any subset of --claude, --codex, --agy)
+   ./deploy/k8s/create-auth-secrets.sh --all
+   ```
+
+4. **Deploy the Helm chart:**
+
+   ```sh
+   helm upgrade --install wheelhouse-yard ./charts/wheelhouse-yard \
+     -n wheelhouse-system --create-namespace \
+     -f ./deploy/k8s/values-mbp-kind.yaml \
+     --set controlUrl=https://studio.<tailnet>.ts.net:7500 \
+     --set agentAuth.claudeOauthSecretName=wh-yard-claude-auth \
+     --set agentAuth.codexAuthSecretName=wh-yard-codex-auth \
+     --set agentAuth.agyAuthSecretName=wh-yard-agy-auth
+   ```
+
+5. **Verify and start a run** on the Studio:
+
+   ```sh
+   wh providers ls
+   wh pools ls
+   wh run start --pool mbp-k8s:rex --repo acme/api --head <40-char-sha> "Inspect the repo and summarize its layout."
+   ```
+
+   Pass `--codex` or `--agy` to run Codex or Antigravity in the same pool.
+
+</Steps>
+
+## Deploy to a cloud Kubernetes cluster
+
+Any cluster with `agent-sandbox v1.0.13`, a gVisor `RuntimeClass`, a
+NetworkPolicy-enforcing CNI, and Yard `0.1.0+` uses the exact same chart and
+workflow:
+
+<Steps>
+
+1. **Copy `deploy/k8s/values-cloud-example.yaml`** (for example, to
+   `values-gke-us.yaml`) and set `providerLabel` (such as `gke-us`),
+   `controlUrl`, `pools[0].arch` (`amd64` or `arm64`), `storageClass`, pool
+   `max`, and your published image repositories/tags (built from
+   `deploy/k8s/Dockerfile.wh`).
+
+2. **Mint a provider invite** on the Studio (`wh workers invite gke-us
+   --provider --pool gke-us:rex ...`).
+
+3. **Create the Secrets** in `wheelhouse-system` against that cluster's
+   `KUBECONFIG` (`wh-yard-token`, `wh-yard-enroll`, `wh-yard-ts-authkey`, and
+   `./deploy/k8s/create-auth-secrets.sh --all`).
+
+4. **Install the chart:**
+
+   ```sh
+   helm upgrade --install wheelhouse-yard ./charts/wheelhouse-yard \
+     -n wheelhouse-system --create-namespace \
+     -f values-gke-us.yaml
+   ```
+
+</Steps>
+
+Once enrolled, you can delete `wh-yard-enroll` (the connector keeps its
+ML-DSA-65 identity and control-plane pin on its PVC). Keep `wh-yard-codex-auth`
+mounted (or re-run `create-auth-secrets.sh --codex` if a refresh token is ever
+revoked externally): the connector automatically keeps its newer rotated token
+across restarts and adopts any newly uploaded Secret within 60 seconds.
+
+## Manage providers
+
+On the Studio:
+
+| Command | Does |
+| --- | --- |
+| `wh providers ls`, `wh providers show mbp-k8s` | Check provider link health, offered pools, and grants |
+| `wh providers grant mbp-k8s --projects 'acme/*' --roles agent,reviewer` | Update which projects, roles, pools, or labels the provider may take |
+| `wh providers drain mbp-k8s`, `undrain` | Stop sending new runs to the cluster while live sandboxes finish |
+| `wh providers revoke mbp-k8s --reason "…"` | Revoke the provider's ML-DSA-65 key and sandbox credentials immediately and delete its sandboxes in Yard |
+
+Settings → **Providers** in the web app and Wheelhouse.app shows the same
+status and controls.

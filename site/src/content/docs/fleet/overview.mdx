@@ -68,6 +68,10 @@ to target the Studio directly from `wh`.
 - **A closed lid is a pause.** The run shows as unreachable after about 30
   seconds, keeps running, and goes on where it was when the lid opens. See
   [When a Mac sleeps](/fleet/asleep/).
+- **Isolated Kubernetes worker pools.** Enroll a local `kind` cluster or any
+  cloud Kubernetes cluster running Yard as a sandbox provider (`wh yard serve`)
+  to run Claude Code, Codex, and Antigravity inside gVisor pods with native
+  subscriptions. See [Kubernetes worker pools](/fleet/kubernetes/).
 - **Review and Build for every Mac.** The Studio takes in PRs and issues
   (falling back to bare mirrors when no local checkout exists), places each
   role on a worker that can run it, and is the one Mac that posts and
@@ -84,7 +88,8 @@ to target the Studio directly from `wh`.
 | Run | An agent's work on a docket, named after it: `S-12/r1` is S-12's first run |
 | Attempt | One try of a run, on one worker. A run has one unless you retry it: `S-12/r1.2` is the second |
 | Placement | Where a run goes: Auto, This Mac, a worker by name, or a pool |
-| Pool | A name for a group of workers, such as `mac` |
+| Pool | A name for a group of workers (such as `mac`) or a sandbox provider's pool (such as `mbp-k8s:rex` or `gke-us:rex`) |
+| Provider | A Kubernetes / Yard connector (`wh yard serve`) enrolled with the Studio to run isolated Linux sandboxes |
 | Invite | A one-use code, made on the Studio, that lets one Mac enroll |
 | Node id, prefix | A Mac's short name (`studio`) and the letter it numbers its dockets under (`S`) |
 

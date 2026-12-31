@@ -43,7 +43,7 @@ starts that agent in place of Claude Code.
 | --- | --- |
 | `--on mbp` | That worker, by name (`wh workers ls`). It waits for it if it's away |
 | `--auto` | A Git workspace goes wherever it fits. A folder stays on the control plane's Mac (the Studio's embedded worker in remote-first mode); pass `--on mbp` to pin a folder run to the laptop |
-| `--pool mac` | One of the pool's workers. A Git workspace only |
+| `--pool mac` | One of the pool's workers, or an isolated sandbox from a [Kubernetes / Yard provider pool](/fleet/kubernetes/) such as `--pool mbp-k8s:rex` or `--pool gke-us:rex`. A Git workspace only |
 | None of these | A folder runs on this Mac on a single hub, or on the Studio's embedded worker in remote-first mode (pass `--on mbp` to pin a folder run to the laptop). A Git workspace goes wherever it fits |
 
 Narrow it with `--requires`: a tool the worker has (`--requires rust`), its

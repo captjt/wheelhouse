@@ -101,6 +101,9 @@ a Linear key from the Keychain.)
 | `WH_SETTINGS` | `$WH_CONFIG/settings.json` | What Settings changed, laid over the Lua |
 | `WH_WORKER_CONFIG` | `$WH_CONFIG/worker.json` | Worker-local config and guardrails (`locked_keys`, `slots_ceiling`, `allowed_folders`, local checkouts) |
 | `WH_CONTROL` | unset | Studio control-plane URL targeted by the remote-first `wh` CLI (overrides `execution.control` unless `--local` or `WH_LOCAL` is set) |
+| `WH_CONTROL_RELAY` | unset | Optional `host:port` TCP TLS-passthrough relay used by sandbox workers and sandbox agents to reach `WH_CONTROL` over TLS without terminating TLS at the relay |
+| `WH_SANDBOX_BOOTSTRAP` | `/run/yard/files/bootstrap` | JSON bootstrap file read by `wh worker serve --sandbox` inside a Kubernetes / Yard sandbox pod |
+| `WH_YARD_CONFIG` | unset | JSON configuration file path for `wh yard serve` (equivalent to `--config`) |
 | `WH_LOCAL` | unset | Set to `1` or `true` to force the `wh` CLI to talk to the local Unix socket instead of a remote control plane (same as `--local`) |
 | `WH_OWNER_TOKEN` | unset | `whown1_` owner bearer token sent by `wh` for remote CLI and API calls |
 | `WH_OWNER_TOKEN_FILE` | `$WH_CONFIG/owner.token` | File containing a `whown1_` owner bearer token (written with mode `0600` by `wh auth token create --save`) |

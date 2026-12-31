@@ -260,6 +260,14 @@ decides and the workers run:
   (including unlimited `0`), and `allowed_folders` restricts Folder runs to
   explicit directory roots.
 - **A worker's checks don't open a gate.** The Studio runs them again itself.
+- **Container-isolated Kubernetes / Yard sandboxes.** Runs placed on a
+  [Kubernetes / Yard provider pool](/fleet/kubernetes/) execute inside gVisor
+  pods where the `worker` sidecar keeps its ML-DSA-65 receipt key, bootstrap
+  file, `worker.seed`, `journal.db`, and short-lived `whsbx1.` credentials in
+  a private container filesystem (`/var/lib/wh-worker`) inaccessible to the
+  agent's `rex` container. For Codex subscriptions, the single-leader
+  connector holds the rotating `refresh_token` on its own PVC and mounts only
+  a stripped access-only `auth.json` into `rex`.
 
 See [How it stays correct](/fleet/correct/).
 
@@ -314,9 +322,11 @@ Two narrow gaps remain in what the hub itself does:
 - **Keep agents' permissions tight.** Don't run Review or Build agents with
   `--dangerously-skip-permissions`, or with blanket allow rules for `curl`,
   `security` or `git push`.
-- **For untrusted code, isolate the agents:** Claude Code's sandbox with
-  network limits, or a separate macOS user with its own Rex. Real
-  isolation between agents and the hub is planned.
+- **For untrusted code, isolate the agents:** place runs on a
+  [Kubernetes / Yard gVisor worker pool](/fleet/kubernetes/) (where the agent
+  container cannot reach your Mac's files, GitHub credentials, or worker
+  state), or use Claude Code's sandbox with network limits or a separate macOS
+  user with its own Rex.
 
 ## Reporting a problem
 
