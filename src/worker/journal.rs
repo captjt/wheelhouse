@@ -338,6 +338,13 @@ impl Journal {
     /// Open (or make) `<dir>/journal.db` and the worker's key and ID in
     /// `dir` (`<WH_STATE>/worker`): the folder 0700, the files 0600.
     pub fn open(dir: &Path) -> Result<(Journal, Identity)> {
+        Self::open_with_worker_id(dir, None)
+    }
+
+    /// Open the journal in `dir`, optionally fixing `worker_id` (used by
+    /// Kubernetes sandbox workers whose worker ID is derived deterministically
+    /// from `(provider_id, sandbox_name)`).
+    pub fn open_with_worker_id(dir: &Path, fixed_worker_id: Option<WorkerId>) -> Result<(Journal, Identity)> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         set_mode(dir, 0o700);
         let path = dir.join("journal.db");
@@ -376,12 +383,19 @@ impl Journal {
         }
         let mut j = Journal { conn, path };
         let key = load_key(&dir.join("worker.seed"))?;
-        let worker = match j.meta("worker_id")? {
-            Some(w) => WorkerId::parse(&w).map_err(|e| anyhow!("the journal's worker_id: {e}"))?,
-            None => {
-                let w = WorkerId(random_id());
+        let worker = if let Some(w) = fixed_worker_id {
+            if j.meta("worker_id")?.as_deref() != Some(w.hex().as_str()) {
                 j.set_meta("worker_id", &w.hex())?;
-                w
+            }
+            w
+        } else {
+            match j.meta("worker_id")? {
+                Some(w) => WorkerId::parse(&w).map_err(|e| anyhow!("the journal's worker_id: {e}"))?,
+                None => {
+                    let w = WorkerId(random_id());
+                    j.set_meta("worker_id", &w.hex())?;
+                    w
+                }
             }
         };
         Ok((j, Identity { worker, key }))

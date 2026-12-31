@@ -582,15 +582,22 @@ impl Names {
 }
 
 impl Worker {
-    /// `<WH_STATE>/worker/ws`: beside the journal. Empty when the journal's
-    /// folder isn't known, which nothing uses (fails closed).
-    pub fn ws_root(&self) -> PathBuf {
-        self.journal(|j| Ok(j.path().parent().map(|d| d.join(WS)))).ok().flatten().unwrap_or_default()
+    fn storage_root(&self) -> Option<PathBuf> {
+        if let Some(root) = &self.settings.workspace_root {
+            return Some(root.clone());
+        }
+        self.journal(|j| Ok(j.path().parent().map(|d| d.to_path_buf()))).ok().flatten()
     }
 
-    /// `<WH_STATE>/worker/lineages`: writable lineage worktrees by generation.
+    /// `<WH_STATE>/worker/ws` (or `<workspace_root>/ws` in sandbox mode).
+    /// Empty when the root isn't known, which nothing uses (fails closed).
+    pub fn ws_root(&self) -> PathBuf {
+        self.storage_root().map(|d| d.join(WS)).unwrap_or_default()
+    }
+
+    /// `<WH_STATE>/worker/lineages` (or `<workspace_root>/lineages`): writable lineage worktrees by generation.
     pub fn lineages_root(&self) -> PathBuf {
-        self.journal(|j| Ok(j.path().parent().map(|d| d.join(LINEAGES)))).ok().flatten().unwrap_or_default()
+        self.storage_root().map(|d| d.join(LINEAGES)).unwrap_or_default()
     }
 
     /// Encode a lineage name for a single path segment (`/` -> `%2F`, `%` -> `%25`)
@@ -607,7 +614,7 @@ impl Worker {
 
     /// `<WH_STATE>/worker/bundle-cache/<owner>/<name>.git`: bare repo cache for full bundles.
     pub fn bundle_cache_dir(&self, repo: &str) -> PathBuf {
-        self.journal(|j| Ok(j.path().parent().map(|d| d.join(BUNDLE_CACHE).join(format!("{repo}.git"))))).ok().flatten().unwrap_or_default()
+        self.storage_root().map(|d| d.join(BUNDLE_CACHE).join(format!("{repo}.git"))).unwrap_or_default()
     }
 
     /// Read persisted workspace metadata for `(control, attempt)`.
@@ -1461,6 +1468,11 @@ impl Worker {
     }
 
     async fn prepared_git_m4(&self, req: &GitPrepareReq, outcome: std::result::Result<PreparedOutcome, Refusal>) -> Result<()> {
+        if self.is_sandbox()
+            && let Ok(out) = &outcome
+        {
+            super::sandbox::pretrust_sandbox_workspace(&out.cwd);
+        }
         let stream = Stream::Attempt { attempt: req.attempt };
         let said = self.tx(|t| {
             let ours =

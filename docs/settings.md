@@ -421,6 +421,9 @@ its trust boundary (docs/security.md).
 | `hub.tailscale` | file path | `"tailscale"` | `WH_TAILSCALE` | Program path used for tailscale status and serve. (read-only) (restart required) |
 | `hub.web_dir` | folder path | none | `WH_WEB_DIR` | Directory served for the web UI instead of the embedded bundle. (read-only) (restart required) |
 | `hub.control` | text | none | `WH_CONTROL` | Control-plane URL targeted by the wh CLI (overrides execution.control unless --local or WH_LOCAL is set). (read-only) |
+| `hub.control_relay` | text | none | `WH_CONTROL_RELAY` | Optional host:port of an in-cluster TCP TLS-passthrough relay to reach WH_CONTROL while verifying the control plane's own TLS certificate end to end. (read-only) |
+| `hub.sandbox_bootstrap` | file path | `"/run/yard/files/bootstrap"` | `WH_SANDBOX_BOOTSTRAP` | Path to the JSON bootstrap file read by `wh worker serve --sandbox` inside a Kubernetes sandbox pod. (read-only) (restart required) |
+| `hub.yard_config` | file path | none | `WH_YARD_CONFIG` | Path to the JSON configuration file read by `wh yard serve`. (read-only) (restart required) |
 | `hub.local` | boolean | `false` | `WH_LOCAL` | Forces the wh CLI to talk to the local Unix socket instead of a remote control plane (same as --local). (read-only) |
 | `hub.worker_config` | file path | `"~/.config/wheelhouse/worker.json"` | `WH_WORKER_CONFIG` | Path to this Mac's local worker.json configuration file. (read-only) |
 | `hub.git_host` | text | `"github.com"` | `WH_GIT_HOST` | Git hostname used by the outward publisher for push remotes and GitHub Enterprise Server (default github.com). (read-only) (restart required) |

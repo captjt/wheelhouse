@@ -1276,6 +1276,7 @@ mod tests {
             lease_ms: 60_000,
             checkpoint: None,
             lineage_generation: None,
+            offer_context: None,
         });
         let refresh_cmd = WireCommand::Refresh(Refresh {
             attempt,

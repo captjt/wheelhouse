@@ -41,6 +41,7 @@ pub mod rex;
 pub mod rotate;
 pub mod rpc;
 pub mod safe_fs;
+pub mod sandbox;
 pub mod serve;
 pub mod signer;
 pub mod status;
@@ -118,6 +119,15 @@ pub struct Settings {
     pub worker_config_path: Option<PathBuf>,
     /// Optional initial local config file (for tests without touching disk).
     pub initial_local_config: Option<config::LocalWorkerFile>,
+    /// Optional root directory for prepared Git workspaces, lineages, and
+    /// bundle caches (defaults to `<journal_dir>`). Used in Kubernetes
+    /// sandboxes so workspaces live on `/home/agent/work/wh` while the
+    /// journal and signing key stay private to the `worker` container.
+    pub workspace_root: Option<PathBuf>,
+    /// Optional root directory for per-attempt `whrun1_` token files
+    /// (defaults to `<journal_dir>/runs`). Used in Kubernetes sandboxes so
+    /// tokens live on `/run/wh/runs` in `shared_dirs`.
+    pub run_dir_root: Option<PathBuf>,
 }
 
 impl Settings {
@@ -139,6 +149,8 @@ impl Settings {
             use_local_config: false,
             worker_config_path: None,
             initial_local_config: None,
+            workspace_root: None,
+            run_dir_root: None,
         }
     }
 
@@ -298,6 +310,7 @@ pub struct Inner {
     power: Mutex<status::WorkerPowerStatus>,
     admit: OnceLock<Arc<dyn Admit>>,
     blobs: OnceLock<Arc<dyn Blobs>>,
+    sandbox: OnceLock<Arc<sandbox::SandboxRuntime>>,
     mem: Mutex<Memory>,
     /// An Activate arrived: wakes `/activate` polls.
     pub activations: tokio::sync::Notify,
@@ -331,7 +344,13 @@ impl Worker {
     /// reservations from another boot that never launched are void, and
     /// the partition is rebuilt from the launches that haven't ended.
     pub fn open(dir: &Path, settings: Settings, observe: Arc<dyn Observe>, rex: rex::RexAdapter) -> Result<Worker> {
-        let (mut journal, Identity { worker, key }) = Journal::open(dir)?;
+        Self::open_with_worker_id(dir, None, settings, observe, rex)
+    }
+
+    /// Open the journal in `dir` with an optional fixed [`WorkerId`] (used by
+    /// Kubernetes sandbox workers whose ID is derived from `(provider, sandbox)`).
+    pub fn open_with_worker_id(dir: &Path, fixed_worker_id: Option<WorkerId>, settings: Settings, observe: Arc<dyn Observe>, rex: rex::RexAdapter) -> Result<Worker> {
+        let (mut journal, Identity { worker, key }) = Journal::open_with_worker_id(dir, fixed_worker_id)?;
         // Drained before it stopped: still drained.
         let draining = journal.meta("draining")?.as_deref() == Some("1");
         let boot = journal.begin_boot()?;
@@ -408,6 +427,7 @@ impl Worker {
             power: Mutex::new(initial_power),
             admit: OnceLock::new(),
             blobs: OnceLock::new(),
+            sandbox: OnceLock::new(),
             mem: Mutex::new(Memory { draining, adopted: adopted_map, ..Memory::default() }),
             activations: tokio::sync::Notify::new(),
             events: tokio::sync::Notify::new(),
@@ -447,6 +467,57 @@ impl Worker {
 
     pub fn blobs(&self) -> Option<&Arc<dyn Blobs>> {
         self.blobs.get()
+    }
+
+    /// Attach Kubernetes / Yard sandbox runtime state (`wh worker serve --sandbox`).
+    pub fn set_sandbox(&self, sb: Arc<sandbox::SandboxRuntime>) {
+        let _ = self.sandbox.set(sb);
+    }
+
+    pub fn sandbox(&self) -> Option<&Arc<sandbox::SandboxRuntime>> {
+        self.sandbox.get()
+    }
+
+    pub fn is_sandbox(&self) -> bool {
+        self.sandbox.get().is_some()
+    }
+
+    pub fn sandbox_relay(&self) -> Option<&str> {
+        self.sandbox.get().and_then(|s| s.bootstrap.relay.as_deref())
+    }
+
+    pub fn creates_in_flight(&self) -> usize {
+        *self.creates.borrow()
+    }
+
+    /// Authenticate an outbound worker HTTP/WebSocket request to `pin`:
+    /// - Sandbox workers send `Authorization: Bearer whsbx1.…` (auto-refreshed via connector).
+    /// - Host workers sign with `x-wh-worker` / `x-wh-sig` (`worker_api::sign_request`).
+    pub(crate) async fn auth_headers(&self, pin: &remote::Pin, method: &str, path: &str, body: &[u8]) -> Result<Vec<(&'static str, String)>> {
+        if let Some(sb) = self.sandbox() {
+            let token = sb.creds.bearer().await?;
+            return Ok(vec![("authorization", format!("Bearer {token}"))]);
+        }
+        let now = crate::time::unix_ms();
+        Ok(crate::control::worker_api::sign_request(&self.signer.key(), pin.control, pin.worker, pin.enrollment, method, path, body, now).into())
+    }
+
+    /// Invalidate any cached `whsbx1.` sandbox credential (e.g. after a 401 from the control plane).
+    pub(crate) async fn invalidate_sandbox_cred(&self) {
+        if let Some(sb) = self.sandbox() {
+            sb.creds.invalidate().await;
+        }
+    }
+
+    /// Build an outbound `reqwest::Client` targeting `endpoint`, routing through
+    /// the sandbox TCP relay (or `WH_CONTROL_RELAY`) when configured.
+    pub(crate) async fn http_client_for(&self, endpoint: &str, timeout: Duration) -> Result<reqwest::Client> {
+        crate::crypto::http_client_builder_for(endpoint, self.sandbox_relay())
+            .await?
+            .timeout(timeout)
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .context("building worker HTTP client")
     }
 
     /// Note that the boot's reconciliation has run.

@@ -215,13 +215,14 @@ impl Worker {
     /// `PrepareFailed`. M4 adds the other Git modes.
     fn prepare(&self, control: ControlId, cmd: &WireCommand, p: &Prepare) -> Result<()> {
         let now = self.mono_ms();
-        let (space, ready, docket) = self.mem(|m| {
+        let (mut space, ready, mut docket) = self.mem(|m| {
             let (sp, rd) = m.spaces.get(&p.offer).map(|s| (Some(s.0.clone()), s.1.is_some())).unwrap_or_default();
             let d = m.dockets.get(&p.offer).cloned().unwrap_or_default();
             (sp, rd, d)
         });
         let making = self.making_now(p.attempt);
         let stream = Stream::Attempt { attempt: p.attempt };
+        let mut seeded_offer: Option<crate::execution::wire::PrepareOffer> = None;
         let prepared = self.tx(|t| {
             t.put_command(control, cmd, "accepted")?;
             // Another control plane's offer is never touched: this one
@@ -241,6 +242,45 @@ impl Worker {
                 t.set_reservation(p.offer, ReservationState::Released)?;
                 t.event(control, &stream, Lane::Run, &EventBody::PrepareFailed { reason, permanent, detail }).map(|_| None)
             };
+            // Provider-reserved sandbox attempts arrive at `Prepare` directly
+            // (after `CapacityReserved`, without a prior `Command::Offer`).
+            // Seed the local reservation and workspace spec from `offer_context`.
+            if self.is_sandbox()
+                && state.is_none()
+                && let Some(ctx) = &p.offer_context
+            {
+                if t.fenced(control, p.attempt)? {
+                    return failed(ReasonCode::CanceledByOwner, true, "the run was canceled".into());
+                }
+                if matches!(ctx.workspace, WorkspaceSpec::Folder { .. }) {
+                    return failed(ReasonCode::UnsupportedMode, true, "sandboxes do not accept folder workspaces".into());
+                }
+                if let Err(why) = super::workspace::key_fits(&ctx.workspace, &ctx.workspace_key.0, p.attempt) {
+                    return failed(ReasonCode::UnsupportedMode, true, why);
+                }
+                if matches!(p.source, Some(crate::execution::workspace::CodeSource::LocalClone { .. })) {
+                    return failed(ReasonCode::UnsupportedMode, true, "sandboxes require bundle sources, not local clones".into());
+                }
+                let r = Reservation {
+                    offer: p.offer,
+                    control,
+                    attempt: p.attempt,
+                    slots: ctx.resources.slots,
+                    workspace: Some(ctx.workspace_key.clone()),
+                    boot: self.boot,
+                    lease_until_mono_ms: now + u64::from(p.lease_ms),
+                    state: ReservationState::Held,
+                };
+                match t.reserve(&r)? {
+                    Ok(()) => {
+                        space = Some(ctx.workspace.clone());
+                        docket = ctx.docket.clone();
+                        seeded_offer = Some(ctx.clone());
+                    }
+                    Err(NotReserved::Locked) => return failed(ReasonCode::WorkspaceLocked, false, "workspace is locked by another attempt".into()),
+                    Err(NotReserved::Exists) => {}
+                }
+            }
             let held = t.reservation(p.offer)?.filter(|r| r.boot == self.boot && r.state == ReservationState::Held && r.lease_until_mono_ms >= now);
             if held.is_none() {
                 return failed(ReasonCode::OfferExpired, false, "the reservation for this offer isn't held now".into());
@@ -284,6 +324,13 @@ impl Worker {
                 None => failed(ReasonCode::OfferExpired, false, "this worker restarted since the offer".into()),
             }
         })?;
+        if let Some(ctx) = seeded_offer {
+            self.mem(|m| {
+                m.spaces.entry(p.offer).or_insert_with(|| (ctx.workspace, None));
+                m.dockets.entry(p.offer).or_insert_with(|| ctx.docket);
+                m.attempt_apps.insert((control, p.attempt), crate::control::store::word(&ctx.agent));
+            });
+        }
         match prepared {
             Some(Prepared::Again) => say!("worker: a second Prepare for {} is ignored: it's prepared, or being prepared, already", p.attempt),
             Some(Prepared::Folder(cwd, inputs)) if inputs.is_empty() => {

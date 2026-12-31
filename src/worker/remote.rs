@@ -36,7 +36,6 @@ use super::Worker;
 use super::journal::Launch;
 use super::link::{BoxFut, ControlLink};
 use crate::control::enroll::{self, Enroll, EnrollKind, Enrolled};
-use crate::control::worker_api::sign_request;
 use crate::execution::codes::{ApiError, Outcome, ReasonCode};
 use crate::execution::ids::{AttemptRef, AuthorityGen, ControlId, EnrollmentGen, SessionId, WorkerId};
 use crate::execution::journal::{ExecReport, ReservationState};
@@ -274,6 +273,16 @@ impl Worker {
     /// Every control plane this worker enrolled with.
     pub fn pins(&self) -> Result<Vec<Pin>> {
         self.journal(|j| Pin::all(j))
+    }
+
+    /// Pre-seed a control-plane pin for Kubernetes / Yard sandbox mode
+    /// (sandboxes never call `/worker/v1/enroll`; their control plane pin comes
+    /// from the connector's bootstrap file).
+    pub fn seed_sandbox_pin(&self, pin: &Pin) -> Result<()> {
+        self.journal(|j| pin.put(j))?;
+        lock(&self.remote.known).insert(pin.control, true);
+        self.remote.changed.notify_waiters();
+        Ok(())
     }
 
     /// Whether `control` is a remote control plane of this worker's: any but
@@ -824,7 +833,6 @@ impl Worker {
 pub struct RemoteLink {
     w: Worker,
     pin: Arc<Mutex<Pin>>,
-    key: Key,
     client: reqwest::Client,
     session: Mutex<Option<SessionId>>,
 }
@@ -835,35 +843,46 @@ impl RemoteLink {
     }
 
     fn new_shared(w: &Worker, pin: Arc<Mutex<Pin>>) -> Result<RemoteLink> {
-        Ok(RemoteLink { w: w.clone(), key: w.signer.key(), pin, client: client()?, session: Mutex::new(None) })
+        Ok(RemoteLink { w: w.clone(), pin, client: client()?, session: Mutex::new(None) })
     }
 
     fn pin(&self) -> Pin {
         lock(&self.pin).clone()
     }
 
-    /// POST a signed body; the status, headers and body of a 2xx, or
-    /// `Refused`, checked against the pin when it's signed.
+    /// POST a signed (or sandbox `Bearer whsbx1.`) body; the status, headers
+    /// and body of a 2xx, or `Refused`, checked against the pin when it's signed.
     async fn post(&self, path: &str, body: Vec<u8>) -> Result<(reqwest::header::HeaderMap, axum::body::Bytes)> {
         let pin = self.pin();
-        let now = crate::time::unix_ms();
-        let signed = sign_request(&self.key, pin.control, pin.worker, pin.enrollment, "POST", path, &body, now);
-        let request_sig = signed.iter().find(|(k, _)| *k == "x-wh-sig").map(|(_, v)| v.clone()).unwrap_or_default();
-        let mut rb = self.client.post(format!("{}{path}", pin.endpoint)).header("content-type", "application/json").body(body);
-        for (k, v) in signed {
-            rb = rb.header(k, v);
+        let http = if self.w.sandbox_relay().is_some() || crate::crypto::control_relay().is_some() {
+            self.w.http_client_for(&pin.endpoint, Duration::from_secs(30)).await?
+        } else {
+            self.client.clone()
+        };
+        for attempt in 0..2u8 {
+            let signed = self.w.auth_headers(&pin, "POST", path, &body).await?;
+            let request_sig = signed.iter().find(|(k, _)| *k == "x-wh-sig").map(|(_, v)| v.clone()).unwrap_or_default();
+            let mut rb = http.post(format!("{}{path}", pin.endpoint)).header("content-type", "application/json").body(body.clone());
+            for (k, v) in signed {
+                rb = rb.header(k, v);
+            }
+            let res = rb.send().await.with_context(|| format!("reaching {}", pin.endpoint))?;
+            let status = res.status();
+            let headers = res.headers().clone();
+            let bytes = res.bytes().await?;
+            if status == reqwest::StatusCode::UNAUTHORIZED && self.w.is_sandbox() && attempt == 0 {
+                self.w.invalidate_sandbox_cred().await;
+                continue;
+            }
+            if !status.is_success() {
+                let mut r = Refused::of(status.as_u16(), &bytes);
+                r.signed = headers.contains_key("x-wh-control-sig");
+                r.verified = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).is_some_and(|sig| self.refusal_signed(&pin, status.as_u16(), &bytes, &request_sig, sig));
+                return Err(r.into());
+            }
+            return Ok((headers, bytes));
         }
-        let res = rb.send().await.with_context(|| format!("reaching {}", pin.endpoint))?;
-        let status = res.status();
-        let headers = res.headers().clone();
-        let bytes = res.bytes().await?;
-        if !status.is_success() {
-            let mut r = Refused::of(status.as_u16(), &bytes);
-            r.signed = headers.contains_key("x-wh-control-sig");
-            r.verified = headers.get("x-wh-control-sig").and_then(|v| v.to_str().ok()).is_some_and(|sig| self.refusal_signed(&pin, status.as_u16(), &bytes, &request_sig, sig));
-            return Err(r.into());
-        }
-        Ok((headers, bytes))
+        unreachable!()
     }
 
     /// Whether `sig` is the pinned key's over this refusal of this request:
@@ -935,7 +954,18 @@ impl ControlLink for RemoteLink {
             }
             anyhow::ensure!(w.header.control == pin.control, "a Welcome from another control plane ({}): refused", w.header.control);
             anyhow::ensure!(w.header.authority >= pin.authority, "a Welcome from an older authority ({} < {}): refused", w.header.authority, pin.authority);
-            anyhow::ensure!(w.header.principal == r.principal && w.header.boot == r.boot, "a Welcome for another worker or boot: refused");
+            if self.w.is_sandbox() && pin.enrollment == 0 {
+                match w.header.principal {
+                    wire::Principal::Worker { worker, enrollment } if worker == pin.worker && enrollment > 0 && w.header.boot == r.boot => {
+                        pin.enrollment = enrollment;
+                        self.w.journal(|j| pin.put(j))?;
+                        *lock(&self.pin) = pin.clone();
+                    }
+                    _ => bail!("a Welcome for another sandbox worker or boot: refused"),
+                }
+            } else {
+                anyhow::ensure!(w.header.principal == r.principal && w.header.boot == r.boot, "a Welcome for another worker or boot: refused");
+            }
             *lock(&self.session) = Some(w.header.session);
             if let Some(g) = &w.grant {
                 self.w.set_grant(pin.control, pin.enrollment, g.clone());
@@ -1066,6 +1096,9 @@ pub async fn run(w: Worker) {
 /// none leaves local Review/Build intake enabled and socketless CLI without a
 /// default remote control plane. Said, with how to set it.
 fn hint_routing(w: &Worker) {
+    if w.is_sandbox() {
+        return;
+    }
     let set = crate::settings::load().ok().and_then(|s| crate::settings::registry::control_from(&s));
     if set.is_some() {
         return;
@@ -1427,21 +1460,28 @@ impl Worker {
         let pin = self.journal(|j| Ok(Pin::all(j)?.into_iter().find(|p| p.control == control)))?.ok_or_else(|| anyhow!("control {} isn't pinned here", control.short()))?;
         let path = format!("/worker/v1/blobs/{digest}?attempt={attempt}");
         let url = format!("{}{path}", pin.endpoint.trim_end_matches('/'));
-        let now_ms = crate::time::unix_ms();
-        let headers = crate::control::worker_api::sign_request(&self.signer.key(), control, pin.worker, pin.enrollment, "GET", &path, b"", now_ms);
-        let mut req = client()?.get(&url);
-        for (k, v) in headers {
-            req = req.header(k, v);
+        let http = self.http_client_for(&pin.endpoint, Duration::from_secs(60)).await?;
+        for retry in 0..2u8 {
+            let headers = self.auth_headers(&pin, "GET", &path, b"").await?;
+            let mut req = http.get(&url);
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let res = req.send().await.with_context(|| format!("GET {path}"))?;
+            let status = res.status().as_u16();
+            let body = res.bytes().await?;
+            if status == 401 && self.is_sandbox() && retry == 0 {
+                self.invalidate_sandbox_cred().await;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                bail!("GET {path} failed ({status}): {}", String::from_utf8_lossy(&body));
+            }
+            let bytes = body.to_vec();
+            anyhow::ensure!(crate::execution::ids::Digest::of(&bytes) == *digest, "downloaded blob {digest} failed digest verification");
+            return Ok(bytes);
         }
-        let res = req.send().await.with_context(|| format!("GET {path}"))?;
-        let status = res.status().as_u16();
-        let body = res.bytes().await?;
-        if !(200..300).contains(&status) {
-            bail!("GET {path} failed ({status}): {}", String::from_utf8_lossy(&body));
-        }
-        let bytes = body.to_vec();
-        anyhow::ensure!(crate::execution::ids::Digest::of(&bytes) == *digest, "downloaded blob {digest} failed digest verification");
-        Ok(bytes)
+        unreachable!()
     }
 
     /// Upload a blob to `control` for `attempt` with `purpose`. Blobs over 25 MiB
@@ -1483,39 +1523,51 @@ impl Worker {
     }
 
     async fn put_blob_http(&self, pin: &Pin, digest: &crate::execution::ids::Digest, query: &str, bytes: &[u8]) -> Result<()> {
-        let http = client()?;
+        let http = self.http_client_for(&pin.endpoint, Duration::from_secs(60)).await?;
         let base = pin.endpoint.trim_end_matches('/');
         if bytes.len() <= crate::artifacts::MAX {
             let path = format!("/worker/v1/blobs/{digest}?{query}");
-            let now_ms = crate::time::unix_ms();
-            let headers = crate::control::worker_api::sign_request(&self.signer.key(), pin.control, pin.worker, pin.enrollment, "PUT", &path, bytes, now_ms);
-            let mut req = http.put(format!("{base}{path}")).body(bytes.to_vec());
-            for (k, v) in headers {
-                req = req.header(k, v);
+            for retry in 0..2u8 {
+                let headers = self.auth_headers(pin, "PUT", &path, bytes).await?;
+                let mut req = http.put(format!("{base}{path}")).body(bytes.to_vec());
+                for (k, v) in headers {
+                    req = req.header(k, v);
+                }
+                let res = req.send().await.with_context(|| format!("PUT {path}"))?;
+                let status = res.status().as_u16();
+                if status == 401 && self.is_sandbox() && retry == 0 {
+                    self.invalidate_sandbox_cred().await;
+                    continue;
+                }
+                if !(200..300).contains(&status) {
+                    let body = res.text().await.unwrap_or_default();
+                    bail!("PUT {path} failed ({status}): {body}");
+                }
+                return Ok(());
             }
-            let res = req.send().await.with_context(|| format!("PUT {path}"))?;
-            let status = res.status().as_u16();
-            if !(200..300).contains(&status) {
-                let body = res.text().await.unwrap_or_default();
-                bail!("PUT {path} failed ({status}): {body}");
-            }
-            return Ok(());
+            unreachable!()
         }
         let chunk_size = crate::control::worker_api::CHUNK_SIZE;
         let total = bytes.len().div_ceil(chunk_size) as u32;
         for (i, chunk) in bytes.chunks(chunk_size).enumerate() {
             let path = format!("/worker/v1/blobs/{digest}/chunks/{i}?total={total}&{query}");
-            let now_ms = crate::time::unix_ms();
-            let headers = crate::control::worker_api::sign_request(&self.signer.key(), pin.control, pin.worker, pin.enrollment, "PUT", &path, chunk, now_ms);
-            let mut req = http.put(format!("{base}{path}")).body(chunk.to_vec());
-            for (k, v) in headers {
-                req = req.header(k, v);
-            }
-            let res = req.send().await.with_context(|| format!("PUT {path}"))?;
-            let status = res.status().as_u16();
-            if !(200..300).contains(&status) {
-                let body = res.text().await.unwrap_or_default();
-                bail!("PUT {path} failed ({status}): {body}");
+            for retry in 0..2u8 {
+                let headers = self.auth_headers(pin, "PUT", &path, chunk).await?;
+                let mut req = http.put(format!("{base}{path}")).body(chunk.to_vec());
+                for (k, v) in headers {
+                    req = req.header(k, v);
+                }
+                let res = req.send().await.with_context(|| format!("PUT {path}"))?;
+                let status = res.status().as_u16();
+                if status == 401 && self.is_sandbox() && retry == 0 {
+                    self.invalidate_sandbox_cred().await;
+                    continue;
+                }
+                if !(200..300).contains(&status) {
+                    let body = res.text().await.unwrap_or_default();
+                    bail!("PUT {path} failed ({status}): {body}");
+                }
+                break;
             }
         }
         Ok(())

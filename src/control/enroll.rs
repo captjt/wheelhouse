@@ -302,8 +302,8 @@ fn sandbox_message(payload: &[u8]) -> Vec<u8> {
     m
 }
 
-/// Make a credential (for tests and stand-in providers).
-#[cfg(any(test, feature = "faults"))]
+/// Mint a signed `whsbx1.<payload>.<sig>` credential for a sandbox worker
+/// (ML-DSA-65 or legacy Ed25519, signed by the provider's key).
 pub fn sandbox_credential(provider_key: &Key, claim: &SandboxClaim) -> String {
     let payload = serde_json::to_vec(claim).expect("a claim serializes");
     let sig = provider_key.sign(&sandbox_message(&payload));

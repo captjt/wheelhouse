@@ -238,7 +238,17 @@ impl Harness {
             ttl_ms: 30_000,
         }))
         .await;
-        self.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
+        self.apply(Command::Prepare(Prepare {
+            offer,
+            attempt: a,
+            source: None,
+            inputs: vec![],
+            lease_ms: 120_000,
+            checkpoint: None,
+            lineage_generation: None,
+            offer_context: None,
+        }))
+        .await;
         self.apply(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: label.into(), place: Place::Tab }))
             .await;
         Started { a, binding, correlation }
@@ -262,7 +272,17 @@ impl Harness {
             ttl_ms: 30_000,
         }))
         .await;
-        self.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
+        self.apply(Command::Prepare(Prepare {
+            offer,
+            attempt: a,
+            source: None,
+            inputs: vec![],
+            lease_ms: 120_000,
+            checkpoint: None,
+            lineage_generation: None,
+            offer_context: None,
+        }))
+        .await;
         a
     }
 
@@ -1108,7 +1128,8 @@ async fn a_cancel_during_the_create_closes_the_pane_it_makes() {
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None, offer_context: None }))
+        .await;
     h.world.edit(|w| w["open_delay"] = json!(2));
     let bind =
         h.cmd(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-19".into(), place: Place::Tab }));
@@ -2183,7 +2204,7 @@ async fn r2_c12_a_command_that_fails_to_apply_is_rejected() {
                 ttl_ms: 30_000,
             }),
         ),
-        cmd(2, Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })),
+        cmd(2, Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None, offer_context: None })),
         cmd(3, bind),
         // The same Bind again under another command ID: it can't be applied.
         dup.clone(),
@@ -2331,7 +2352,8 @@ async fn r3_r2_4_a_cancel_during_the_create_then_a_restart_ends_with_proof() {
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None, offer_context: None }))
+        .await;
     h.world.edit(|w| w["open_delay"] = json!(4));
     let bind =
         h.cmd(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-77".into(), place: Place::Tab }));
@@ -2379,7 +2401,8 @@ async fn r3_r2_3_a_cancel_during_the_last_spawns_refused_create_sends_stopped() 
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None, offer_context: None }))
+        .await;
     h.world.edit(|w| w["fail_open"] = json!(true));
     // Spawn 1: refused (A8a on the control plane sends spawn 2).
     h.apply(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-78".into(), place: Place::Tab })).await;
@@ -2431,7 +2454,8 @@ async fn r3_r2_4_a_cancel_during_a_create_whose_reply_is_lost_closes_its_pane_fi
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None, offer_context: None }))
+        .await;
     h.world.edit(|w| {
         w["open_delay"] = json!(1);
         w["open_reply"] = json!("lost");
@@ -2509,7 +2533,8 @@ async fn probe_r3_cancel_after_the_last_spawns_refusal_sends_stopped() {
         ttl_ms: 30_000,
     }))
     .await;
-    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
+    h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None, offer_context: None }))
+        .await;
     h.world.edit(|w| w["fail_open"] = json!(true));
     h.apply(Command::Bind(Bind { attempt: a, binding, generation: 1, spawn: 1, correlation, session_label: "wheelhouse".into(), label: "D-91".into(), place: Place::Tab })).await;
     let bind2 = h.cmd(Command::Bind(Bind {
@@ -2567,7 +2592,8 @@ async fn probe_r3_a_fenced_unknown_launch_takes_the_next_launchs_pane_by_its_nam
             ttl_ms: 30_000,
         }))
         .await;
-        h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
+        h.apply(Command::Prepare(Prepare { offer, attempt: a, source: None, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None, offer_context: None }))
+            .await;
     };
     // Attempt A: its reply lost, canceled while Rex worked.
     let a = AttemptRef { run: RunId(random_id()), n: 1 };
@@ -2782,6 +2808,7 @@ async fn an_isolated_git_run_starts_in_its_own_worktree_and_leaves_nothing() {
         lease_ms: 120_000,
         checkpoint: None,
         lineage_generation: None,
+        offer_context: None,
     }))
     .await;
     h.until("the worktree is prepared", || h.kinds(a).iter().any(|k| k == "prepared" || k == "prepare_failed")).await;

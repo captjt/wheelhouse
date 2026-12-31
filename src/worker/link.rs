@@ -398,6 +398,47 @@ impl Worker {
     pub fn capabilities(&self) -> crate::execution::worker::Capabilities {
         use crate::execution::spec::IsolationMode;
         use crate::execution::worker::{Capabilities, Limits, ProtocolRange, WorkspaceCaps};
+        if let Some(sb) = self.sandbox() {
+            let agents = sb.bootstrap.effective_agents().into_iter().map(|app| crate::execution::worker::AgentCap { app, version: None, hooks: true, models: vec![] }).collect();
+            let tools = sb.bootstrap.effective_tools().into_iter().collect();
+            let disk_dir = self.settings.workspace_root.as_deref().unwrap_or_else(|| std::path::Path::new("/tmp"));
+            return Capabilities {
+                protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: crate::execution::wire::PROTOCOL_MINOR },
+                features: [
+                    "activation.exec_gate",
+                    "activation.delivery_gate",
+                    "inputs.v1",
+                    "results.v1",
+                    "checkpoints.v1",
+                    "refresh.v1",
+                    super::checks::FEATURE,
+                    "lineages.v1",
+                    "finish.v1",
+                    "subagents.v1",
+                    crate::execution::wire::TELEMETRY_FEATURE,
+                    crate::execution::wire::INTERACTIVE_FEATURE,
+                    crate::execution::wire::PQ_CRYPTO_FEATURE,
+                    crate::execution::wire::TERMINAL_FEATURE,
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                os: if std::env::consts::OS == "macos" { "macos".into() } else { std::env::consts::OS.into() },
+                arch: std::env::consts::ARCH.into(),
+                runtimes: vec![self.rex.capability()],
+                agents,
+                tools,
+                workspace: WorkspaceCaps {
+                    folder: false,
+                    modes: [IsolationMode::Isolated, IsolationMode::Blind, IsolationMode::Writable].into(),
+                    local_clone: false,
+                    bundles: true,
+                    repos: Default::default(),
+                },
+                limits: Limits { slots: self.slots(), disk_free_mb: limits_disk_mb(disk_free_mb(disk_dir)), max_bundle_mb: sb.bootstrap.max_bundle_mb.unwrap_or(256) },
+                ephemeral: true,
+            };
+        }
         let (mut agents, tools) = if self.settings.probe {
             let p = super::probe::probe_cached(&self.effective_path_sync());
             (p.agents, p.tools)

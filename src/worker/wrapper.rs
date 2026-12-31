@@ -204,6 +204,72 @@ fn timeout() -> i32 {
     EXIT_TIMEOUT
 }
 
+/// Read a Yard-mounted Claude subscription OAuth token (`claude setup-token`,
+/// `sk-ant-oat01-...`) if present inside a sandbox `rex` container. Checking at
+/// activation time guarantees live `PUT /v1/sandboxes/{name}/files/oauth-token`
+/// rotations take effect on the next attempt without restarting Rex.
+fn read_sandbox_claude_oauth_token() -> Option<String> {
+    if let Ok(raw) = std::fs::read_to_string("/run/yard/files/oauth-token") {
+        let tok = raw.trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/run/yard/files/token") {
+        let tok = raw.trim();
+        if tok.starts_with("sk-ant-oat") {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+/// Sync a Yard-mounted Codex `auth.json` (`/run/yard/files/codex-auth`, kept
+/// fresh and stripped of `refresh_token` by the single-leader connector) into
+/// `$CODEX_HOME/auth.json` (or `$HOME/.codex/auth.json`) with `0600` atomic
+/// write right before exec, so long-lived sandboxes pick up live rotations.
+fn sync_sandbox_codex_auth() {
+    let src = Path::new("/run/yard/files/codex-auth");
+    if !src.is_file() {
+        return;
+    }
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".codex")));
+    let Some(dir) = codex_home else { return };
+    let _ = sync_sandbox_codex_auth_file(src, &dir.join("auth.json"));
+}
+
+fn sync_sandbox_codex_auth_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    let bytes = std::fs::read(src)?;
+    if bytes.is_empty() {
+        return Ok(false);
+    }
+    if let Ok(existing) = std::fs::read(dst)
+        && existing == bytes
+    {
+        return Ok(false);
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = dst.with_extension(format!("json.tmp.{}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &bytes)?;
+    }
+    std::fs::rename(&tmp, dst)?;
+    Ok(true)
+}
+
 /// The Launch's environment and folder, in this process, before its exec.
 fn apply(l: &Launch) -> Result<(), String> {
     // SAFETY: the wrapper is single-threaded: nothing reads the environment meanwhile.
@@ -214,7 +280,14 @@ fn apply(l: &Launch) -> Result<(), String> {
         for (k, v) in &l.env {
             std::env::set_var(k, v);
         }
+        if !l.env.contains_key("CLAUDE_CODE_OAUTH_TOKEN")
+            && let Some(tok) = read_sandbox_claude_oauth_token()
+        {
+            std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", tok);
+            std::env::remove_var("ANTHROPIC_API_KEY");
+        }
     }
+    sync_sandbox_codex_auth();
     std::env::set_current_dir(&l.cwd).map_err(|e| format!("can't change to {}: {e}", l.cwd))?;
     if l.argv.is_empty() {
         return Err("the launch names no program".into());
@@ -309,5 +382,27 @@ mod tests {
         assert!(!ok(&["--correlation", "C0441E1A7F3B5D9E2A4C6E8F0B2D4F6A", "--socket", "/tmp/wh.sock"]), "an ID is lowercase hex");
         assert!(!ok(&["--correlation", "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a"]), "a socket is needed");
         assert!(!ok(&["--correlation", "c0441e1a7f3b5d9e2a4c6e8f0b2d4f6a", "--socket", "/s", "--", "claude"]), "no task in its argv");
+    }
+
+    #[test]
+    fn syncs_rotated_sandbox_codex_auth_atomically_0600() {
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-wrap-codex-{}", crate::worker::journal::random_id().short())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let src = dir.0.join("codex-auth");
+        let dst = dir.0.join("codex-home/auth.json");
+        std::fs::write(&src, br#"{"tokens":{"access_token":"tok1","refresh_token":""}}"#).unwrap();
+
+        assert!(sync_sandbox_codex_auth_file(&src, &dst).unwrap(), "initial sync writes file");
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), r#"{"tokens":{"access_token":"tok1","refresh_token":""}}"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(!sync_sandbox_codex_auth_file(&src, &dst).unwrap(), "unchanged bytes skip rewrite");
+
+        std::fs::write(&src, br#"{"tokens":{"access_token":"tok2","refresh_token":""}}"#).unwrap();
+        assert!(sync_sandbox_codex_auth_file(&src, &dst).unwrap(), "rotated bytes overwrite cleanly");
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), r#"{"tokens":{"access_token":"tok2","refresh_token":""}}"#);
     }
 }
