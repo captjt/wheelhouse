@@ -177,7 +177,7 @@ export type RunState = {
   live?: {
     state?: string | null;
     state_since?: string | null;
-    prompt?: { record: string; updated_at: string; kind?: string | null; words?: string | null; digest: string } | null;
+    prompt?: { record: string; updated_at: string; kind?: string | null; words?: string | null; digest: string; options?: import("./api").PromptOption[] } | null;
     seen?: Observation | null;
   } | null;
 };

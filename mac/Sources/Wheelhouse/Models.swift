@@ -98,6 +98,28 @@ func workerFromHost(_ host: String?) -> String? {
     return label.isEmpty ? nil : label
 }
 
+/// One selectable numbered option on an agent's permission prompt (e.g. Antigravity's `1..=N`).
+struct PromptOption: Hashable, Sendable, Codable, Identifiable {
+    let n: Int
+    let label: String
+    let kind: String
+
+    var id: Int { n }
+    var isApprove: Bool { kind == "approve" || kind == "always_allow" }
+
+    /// True when a permission prompt offers more than binary Approve/Deny (e.g. Antigravity's 4 numbered options).
+    static func hasMultiOptions(_ options: [PromptOption]) -> Bool {
+        !options.isEmpty && (options.count > 2 || options.contains { $0.kind == "always_allow" || $0.kind == "always_deny" })
+    }
+
+    static func parseList(_ j: JSON) -> [PromptOption] {
+        j.array.compactMap { o in
+            guard let n = o["n"].int, let label = o["label"].str, !label.isEmpty, let kind = o["kind"].str else { return nil }
+            return PromptOption(n: n, label: label, kind: kind)
+        }
+    }
+}
+
 struct Live: Hashable {
     let j: JSON
     var block: String { j["block"].str ?? "" }
@@ -127,13 +149,21 @@ struct Live: Hashable {
     }
     var promptObj: RunLive.Prompt? {
         guard j["prompt"].object != nil else { return nil }
+        let opts = PromptOption.parseList(j["prompt"]["options"])
         return RunLive.Prompt(
             record: j["prompt"]["record"].text,
             updatedAt: j["prompt"]["updated_at"].text,
             kind: j["prompt"]["kind"].text,
             words: j["prompt"]["words"].text,
-            digest: j["prompt"]["digest"].text
+            digest: j["prompt"]["digest"].text,
+            options: opts.isEmpty ? nil : opts
         )
+    }
+    /// Numbered permission options read off the pane's screen (e.g. Antigravity's `1..=N`).
+    var options: [PromptOption] {
+        let direct = PromptOption.parseList(j["options"])
+        if !direct.isEmpty { return direct }
+        return PromptOption.parseList(j["prompt"]["options"])
     }
     /// The runtime that owns this pane is disconnected, or its remote worker is unreachable:
     /// its state is kept, and actions wait for it to come back.
@@ -220,6 +250,7 @@ struct Ask: Hashable {
         guard let del = j["blocked_by"]["delivery"].text, !del.isEmpty else { return nil }
         return RunBinding.BlockedBy(delivery: del, state: j["blocked_by"]["state"].str ?? "uncertain")
     }
+    var options: [PromptOption] { PromptOption.parseList(j["options"]) }
 }
 
 /// One agent on a docket (`agents` on a docket): a docket can have several,
@@ -1186,12 +1217,14 @@ struct Concern: Hashable, Identifiable {
     /// Remote prompt payload (`kind == "prompt"`).
     var prompt: RunLive.Prompt? {
         guard j["prompt"].object != nil else { return nil }
+        let opts = PromptOption.parseList(j["prompt"]["options"])
         return RunLive.Prompt(
             record: j["prompt"]["record"].text,
             updatedAt: j["prompt"]["updated_at"].text,
             kind: j["prompt"]["kind"].text,
             words: j["prompt"]["words"].text,
-            digest: j["prompt"]["digest"].text
+            digest: j["prompt"]["digest"].text,
+            options: opts.isEmpty ? nil : opts
         )
     }
     /// Answerable `RemotePromptAsk` when this is a `kind == "prompt"` item with complete fields and non-empty actions.
@@ -1218,7 +1251,8 @@ struct Concern: Hashable, Identifiable {
                 updatedAt: updatedAt,
                 kind: p.kind ?? "permission",
                 words: p.words,
-                digest: digest
+                digest: digest,
+                options: p.options
             ),
             at: at ?? updatedAt
         )

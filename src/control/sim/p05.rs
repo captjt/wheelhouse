@@ -1971,7 +1971,14 @@ pub async fn run_p05(cfg: &P05Config, provider_soak: &mut SimProviderSoak) -> Re
         w.workers[0].set_pane_prompt(
             &blk,
             "blocked",
-            Some(PromptSeen { kind: "permission".into(), record: "rec-real".into(), updated_at: at_p, words: Some("Allow git status?".into()), digest: real_digest }),
+            Some(PromptSeen {
+                kind: "permission".into(),
+                record: "rec-real".into(),
+                updated_at: at_p,
+                words: Some("Allow git status?".into()),
+                digest: real_digest,
+                options: Vec::new(),
+            }),
         );
         w.workers[0].exchange_with_inventory().await?;
         let act_before = w.workers[0].actuations.get(&bid).copied().unwrap_or(0);

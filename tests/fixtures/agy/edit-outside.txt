@@ -1,0 +1,21 @@
+────────────────────────────────────────────────────────────
+> Update /Users/you/other/notes.md with the meeting summary.
+
+● Edited 1 file (notes.md) (ctrl+o to expand)
+
+Edit file
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/Users/you/other/notes.md  +2  -1
+  10  -  draft
+  10  +  final summary
+
+Accept this file edit?
+> 1. Yes, accept this change
+  2. Yes, and always allow '/Users/you/other' in this conversation
+  3. Yes, and always allow '/Users/you/other' (Persist to settings.json)
+  4. No, reject this change
+
+  ↑/↓ Navigate · tab Amend · f full diff
+  Esc disabled during file edits (press 4 to reject)
+                                                                                                                                                                                                     Gemini 4 Neon · medium

@@ -348,20 +348,26 @@ impl Worker {
         if app == "codex" && crate::approve::codex_non_approval_record(&now.id) {
             return settle(refused("Wheelhouse can't read Codex's prompt on the pane's screen, so it won't press keys there. Answer it in Rex."));
         }
+        if !crate::approve::plain(a.option_label.as_deref()) {
+            return settle(refused("That option has characters in it that don't show, so nothing was sent. Answer it in Rex."));
+        }
         let screen = match captured_screen {
             Some(s) => s,
             None if crate::approve::needs_screen(&app) => self.rex.capture(&session, &block, 60).await.unwrap_or_default(),
             None => String::new(),
         };
-        let Some((yes, no)) = crate::approve::keys_for(&app, &screen) else {
-            let why = if app == "claude-code" {
+        let approve = a.choice == AnswerChoice::Approve;
+        let Some(resolved) = crate::approve::resolve_answer(&app, &screen, approve, a.option, a.option_label.as_deref()) else {
+            let why = if a.option.is_some() {
+                format!("That option changed on {}'s screen since you saw it, so nothing was sent. Answer it in Rex.", crate::mirror::app_name(&app))
+            } else if app == "claude-code" {
                 "Wheelhouse can't read Claude Code's trust question on the pane's screen, so it won't press keys there. Answer it in Rex.".to_string()
             } else {
                 format!("Wheelhouse can't read {}'s prompt on the pane's screen, so it won't press keys there. Answer it in Rex.", crate::mirror::app_name(&app))
             };
             return settle(refused(why));
         };
-        let keys = if a.choice == AnswerChoice::Approve { yes } else { no };
+        let keys = resolved.keys;
         // Once per nonce and once per prompt, journaled before the key: a
         // second tap with another nonce finds the prompt answered.
         // The ttl again, right before the key: the wait for the pane and the

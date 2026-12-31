@@ -359,22 +359,64 @@ struct InboxScreen: View {
             } else {
                 return .ignored
             }
-        // A message with options: 1 to 6 picks one, respecting Revise-with-words & Discard 5s undo.
+        // A message with options or a multi-option permission prompt: 1 to 9 picks one.
         default:
-            guard let n = Int(press.characters), let m = item?.msg, n >= 1, n <= m.options.count else { return .ignored }
-            let choice = m.options[n - 1]
-            if isReviseOption(choice) {
-                revisingRow = (m.id, choice)
-            } else if isDiscardOption(choice) {
-                DelayedUndo.shared.schedule(
-                    key: "msg-discard-\(m.id)-\(choice)",
-                    toastMessage: "Discarding in 5s…",
-                    store: store
-                ) {
-                    _ = await store.reply(m, "", choice: choice)
+            guard let n = Int(press.characters), n >= 1 else { return .ignored }
+            if let m = item?.msg, n <= m.options.count {
+                let choice = m.options[n - 1]
+                if isReviseOption(choice) {
+                    revisingRow = (m.id, choice)
+                } else if isDiscardOption(choice) {
+                    DelayedUndo.shared.schedule(
+                        key: "msg-discard-\(m.id)-\(choice)",
+                        toastMessage: "Discarding in 5s…",
+                        store: store
+                    ) {
+                        _ = await store.reply(m, "", choice: choice)
+                    }
+                } else {
+                    Task { _ = await store.reply(m, "", choice: choice) }
+                }
+            } else if let rp = item?.remotePrompt,
+                      let opts = rp.prompt.options,
+                      PromptOption.hasMultiOptions(opts),
+                      let opt = opts.first(where: { $0.n == n })
+            {
+                let choice: RemoteAnswerChoice = opt.isApprove ? .approve : .deny
+                if opt.kind == "deny" {
+                    let key = "deny-remote-\(rp.binding)-\(rp.digest)"
+                    DelayedUndo.shared.schedule(key: key, toastMessage: "Denying prompt in 5s…", store: store) {
+                        let ans = await store.runBook.answerBinding(rp, choice: .deny, nonce: Store.pressNonce(), option: opt)
+                        store.toast(ans.headline, error: !ans.isSettled)
+                        store.reload()
+                        await store.runBook.loadLiveRuns(rp.docket)
+                    }
+                } else {
+                    Task {
+                        let ans = await store.runBook.answerBinding(rp, choice: choice, nonce: Store.pressNonce(), option: opt)
+                        store.toast(ans.headline, error: !ans.isSettled)
+                        store.reload()
+                        await store.runBook.loadLiveRuns(rp.docket)
+                    }
+                }
+            } else if let it = item,
+                      it.kind == .blocked,
+                      let l = it.live ?? it.docket?.live,
+                      l.answerable,
+                      !l.stale,
+                      PromptOption.hasMultiOptions(l.options),
+                      let opt = l.options.first(where: { $0.n == n })
+            {
+                if opt.kind == "deny" {
+                    let key = "deny-\(it.docketId)-\(it.block ?? "")-\(l.record ?? "")"
+                    DelayedUndo.shared.schedule(key: key, toastMessage: "Denying prompt in 5s…", store: store) {
+                        await store.answer(it, approve: false, option: opt)
+                    }
+                } else {
+                    Task { await store.answer(it, approve: opt.isApprove, option: opt) }
                 }
             } else {
-                Task { _ = await store.reply(m, "", choice: choice) }
+                return .ignored
             }
         }
         return .handled

@@ -365,7 +365,7 @@ export function remoteBlockOf(r: RemoteAgent): { binding: string; delivery: stri
 // ---- a remote prompt (Lines for others: the attention item that carries it) ----
 
 /** What the person saw: the prompt as Rex's record had it on the worker, and its digest (`approve::digest_of`). */
-export type PromptSeen = { record: string; updated_at: string; kind?: string | null; words?: string | null; digest: string };
+export type PromptSeen = { record: string; updated_at: string; kind?: string | null; words?: string | null; digest: string; options?: import("./api").PromptOption[] };
 
 /**
  * A remote binding's permission prompt, as the web needs it: an attention
@@ -400,7 +400,7 @@ export function promptOf(a: AttentionLike): PromptAsk | null {
     binding: a.binding,
     generation: a.generation,
     worker: a.worker || "another Mac",
-    prompt: { record: p.record ?? "", updated_at: p.updated_at, kind: p.kind ?? "permission", words: p.words ?? null, digest: p.digest },
+    prompt: { record: p.record ?? "", updated_at: p.updated_at, kind: p.kind ?? "permission", words: p.words ?? null, digest: p.digest, ...(p.options?.length ? { options: p.options } : {}) },
     at: a.at ?? null,
   };
 }
@@ -453,7 +453,7 @@ export function runDetailPrompts(r: RunState | undefined, attention: AttentionLi
       binding,
       generation: cur.binding?.generation ?? 1,
       worker,
-      prompt: { record: lp.record ?? "", updated_at: lp.updated_at, kind: lp.kind ?? "permission", words: lp.words ?? null, digest: lp.digest },
+      prompt: { record: lp.record ?? "", updated_at: lp.updated_at, kind: lp.kind ?? "permission", words: lp.words ?? null, digest: lp.digest, ...(lp.options?.length ? { options: lp.options } : {}) },
       at: lp.updated_at ?? null,
     });
   } else if (blocked) {
@@ -484,6 +484,7 @@ export function remotePromptFromAsk(a: Ask, d?: Pick<Docket, "remote_agents">): 
       kind,
       words: a.msg ?? fromDocket?.prompt?.words ?? null,
       digest,
+      ...((a.options?.length ? a.options : fromDocket?.prompt?.options)?.length ? { options: a.options?.length ? a.options : fromDocket?.prompt?.options } : {}),
     },
     at: updatedAt,
   };
@@ -516,8 +517,14 @@ export type Choice = "approve" | "deny";
 
 export const answerPath = (binding: string) => `/api/v1/bindings/${encodeURIComponent(binding)}/answer`;
 
-/** The answer route's body: the tap's nonce, the generation seen, the digest of the prompt as shown, and the choice. */
-export const answerBody = (p: PromptAsk, choice: Choice, nonce: string) => ({ nonce, generation: p.generation, prompt: p.prompt.digest, choice });
+/** The answer route's body: the tap's nonce, the generation seen, the digest of the prompt as shown, the choice, and optional explicit numbered option. */
+export const answerBody = (p: PromptAsk, choice: Choice, nonce: string, option?: import("./api").PromptOption | null) => ({
+  nonce,
+  generation: p.generation,
+  prompt: p.prompt.digest,
+  choice,
+  ...(option ? { option: option.n, option_label: option.label } : {}),
+});
 
 /** What an answer came to, said honestly. `error`: the hub refused the request itself (no answer was tried). */
 export type Answered =
@@ -527,15 +534,20 @@ export type Answered =
 const verb = (c: Choice) => (c === "approve" ? "Approved" : "Denied");
 
 /** The hub's answer in words: 200 confirmed or unavailable, 409 stale, 502 uncertain. */
-export function answeredFrom(g: Got, p: PromptAsk, choice: Choice): Answered {
+export function answeredFrom(g: Got, p: PromptAsk, choice: Choice, option?: import("./api").PromptOption | null): Answered {
   const b = (g.body && typeof g.body === "object" ? g.body : {}) as { result?: string; why?: string; cleared?: boolean };
   const why = typeof b.why === "string" && b.why.trim() ? b.why.trim() : null;
   switch (b.result) {
     case "confirmed": {
       const words = p.prompt.words?.trim();
-      return b.cleared === false
-        ? { result: "confirmed", cleared: false, headline: `${verb(choice)}, but the prompt is still showing.`, detail: "Look at the pane." }
-        : { result: "confirmed", cleared: true, headline: `${verb(choice)}${words ? `: ${words}` : "."}`, detail: null };
+      const chosen = option?.label?.trim();
+      if (b.cleared === false) {
+        return { result: "confirmed", cleared: false, headline: `${verb(choice)}, but the prompt is still showing.`, detail: "Look at the pane." };
+      }
+      if (chosen && option?.kind !== "approve" && option?.kind !== "deny") {
+        return { result: "confirmed", cleared: true, headline: `${verb(choice)} (${chosen})`, detail: null };
+      }
+      return { result: "confirmed", cleared: true, headline: `${verb(choice)}${words ? `: ${words}` : "."}`, detail: null };
     }
     case "stale":
       return { result: "stale", headline: "It changed: look again.", detail: why ?? "Nothing was sent." };
@@ -551,20 +563,21 @@ export function answeredFrom(g: Got, p: PromptAsk, choice: Choice): Answered {
 export const ANSWER_TIMEOUT_MS = 30_000;
 
 /** Send one tap's answer. Nothing back (a timeout, the network) is uncertain: the same tap may be sent again. */
-export async function sendAnswer(f: Fetcher, p: PromptAsk, choice: Choice, nonce: string): Promise<Answered> {
+export async function sendAnswer(f: Fetcher, p: PromptAsk, choice: Choice, nonce: string, option?: import("./api").PromptOption | null): Promise<Answered> {
   let g: Got;
   try {
-    g = await f(answerPath(p.binding), { method: "POST", body: answerBody(p, choice, nonce) });
+    g = await f(answerPath(p.binding), { method: "POST", body: answerBody(p, choice, nonce, option) });
   } catch (e) {
     const err = e as Error;
     const why = err.name === "TimeoutError" ? `The hub didn't answer in ${ANSWER_TIMEOUT_MS / 1000} s.` : `${err.message || "The hub didn't answer"}.`;
     return { result: "uncertain", headline: "It may have gone in.", detail: `${why} Check again before answering it another way.` };
   }
-  return answeredFrom(g, p, choice);
+  return answeredFrom(g, p, choice, option);
 }
 
-/** A tap's identity: the prompt seen and the choice. */
-const tapKey = (p: PromptAsk, c: Choice) => JSON.stringify([p.binding, p.generation, p.prompt.digest, c]);
+/** A tap's identity: the prompt seen, the choice, and any explicit numbered option. */
+const tapKey = (p: PromptAsk, c: Choice, opt?: import("./api").PromptOption | null) =>
+  JSON.stringify([p.binding, p.generation, p.prompt.digest, c, opt?.n ?? null, opt?.label ?? null]);
 
 /**
  * One nonce per tap. A tap makes a new nonce; while it's in flight another
@@ -579,16 +592,16 @@ export class Taps {
   constructor(make: () => string = newCommandId) {
     this.make = make;
   }
-  /** A new tap on `choice`: its nonce, or null while a tap is in flight. */
-  tap(p: PromptAsk, choice: Choice): string | null {
+  /** A new tap on `choice` (and optional numbered `option`): its nonce, or null while a tap is in flight. */
+  tap(p: PromptAsk, choice: Choice, option?: import("./api").PromptOption | null): string | null {
     if (this.flying) return null;
     this.flying = true;
-    this.cur = { key: tapKey(p, choice), nonce: this.make() };
+    this.cur = { key: tapKey(p, choice, option), nonce: this.make() };
     return this.cur.nonce;
   }
   /** The last tap again, on the same prompt and choice: its own nonce. Null when there's none to repeat, or one is in flight. */
-  again(p: PromptAsk, choice: Choice): string | null {
-    if (this.flying || !this.cur || this.cur.key !== tapKey(p, choice)) return null;
+  again(p: PromptAsk, choice: Choice, option?: import("./api").PromptOption | null): string | null {
+    if (this.flying || !this.cur || this.cur.key !== tapKey(p, choice, option)) return null;
     this.flying = true;
     return this.cur.nonce;
   }

@@ -61,6 +61,13 @@ pub struct Answer {
     pub generation: BindingGen, // refused unless it's the binding's current one
     pub prompt: Digest,         // the prompt the person saw: `approve::prompt_digest`
     pub choice: AnswerChoice,
+    /// Explicit 1-based permission option selected by the owner (e.g. Antigravity's
+    /// `1..=N`), verified against `option_label` on the live screen before pressing keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<u8>,
+    /// Exact option label the owner saw when selecting `option`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_label: Option<String>,
     pub issued_at_ms: u64, // the control plane's clock
     pub ttl_ms: u32,       // refused once this long has passed, by the worker's clock
 }
@@ -70,6 +77,47 @@ pub struct Answer {
 pub enum AnswerChoice {
     Approve,
     Deny,
+}
+
+/// What a permission prompt option does, for UI tone/layout and safety guards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionKind {
+    /// One-time allow (safe for quick Approve / banner / keyboard `a`).
+    Approve,
+    /// Persistent or broader allow (conversation / session / settings.json):
+    /// never triggered by plain `Approve`, only by explicit option choice.
+    AlwaysAllow,
+    /// Plain one-time deny / cancel / reject.
+    Deny,
+    /// Persistent deny (conversation / settings.json): never triggered by plain `Deny`.
+    AlwaysDeny,
+}
+
+impl OptionKind {
+    pub fn is_approve(self) -> bool {
+        matches!(self, OptionKind::Approve | OptionKind::AlwaysAllow)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OptionKind::Approve => "approve",
+            OptionKind::AlwaysAllow => "always_allow",
+            OptionKind::Deny => "deny",
+            OptionKind::AlwaysDeny => "always_deny",
+        }
+    }
+}
+
+/// One selectable numbered option on an agent's permission prompt, read off its screen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptOption {
+    /// 1-based option number shown on screen (`1`..=`9`).
+    pub n: u8,
+    /// Full option label (wrapped continuation lines joined), verified `plain`.
+    pub label: String,
+    /// Semantic kind of this option.
+    pub kind: OptionKind,
 }
 
 #[cfg(test)]

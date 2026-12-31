@@ -15,6 +15,7 @@ import {
   agentsOn,
   appName,
   effectiveLive,
+  hasMultiOptions,
   wordlessAsk,
   entryBlock,
   liveAgents,
@@ -1189,16 +1190,28 @@ export function DocketScreen({
                       : appName(a.app);
                   const rt = runtimeTitle(runtimeOf(a.block));
                   const answerWhy = staleAnswerReason(hub.state, l);
+                  const multiOpts = l.answerable && hasMultiOptions(l.options);
                   return l.state === "blocked" ? (
-                    <div key={a.block} className="callout callout-blocked">
+                    <div key={a.block} className={`callout callout-blocked${multiOpts ? " callout-stacked" : ""}`}>
                       <LiveIcon state="blocked" />
-                      <div>
+                      <div className="callout-body">
                         <div className="callout-head-row">
                           <strong>
                             {who} is waiting on you
                             {l.kind ? ` · ${l.kind}` : ""}
                           </strong>
                           {agentsOn(d).length > 1 && <StaleChip live={l} />}
+                          {multiOpts && (
+                            <>
+                              <span className="spacer" />
+                              <PaneButton
+                                id={d.id}
+                                block={a.block}
+                                live={l}
+                                small
+                              />
+                            </>
+                          )}
                         </div>
                         <QuestionPicker
                           d={d}
@@ -1218,26 +1231,35 @@ export function DocketScreen({
                         {answerWhy && (
                           <div className="callout-stale-note">{answerWhy}</div>
                         )}
+                        {multiOpts && (
+                          <div className="callout-opts">
+                            <AnswerButtons d={d} live={l} small />
+                          </div>
+                        )}
                       </div>
-                      <span className="spacer" />
-                      {l.answerable ? (
-                        <span className="callout-actions">
-                          <AnswerButtons d={d} live={l} small />
-                          <PaneButton
-                            id={d.id}
-                            block={a.block}
-                            live={l}
-                            small
-                          />
-                        </span>
-                      ) : (
-                        <PaneButton
-                          id={d.id}
-                          block={a.block}
-                          live={l}
-                          small
-                          label={focusHere() ? `Answer in ${rt}` : "View pane"}
-                        />
+                      {!multiOpts && (
+                        <>
+                          <span className="spacer" />
+                          {l.answerable ? (
+                            <span className="callout-actions">
+                              <AnswerButtons d={d} live={l} small />
+                              <PaneButton
+                                id={d.id}
+                                block={a.block}
+                                live={l}
+                                small
+                              />
+                            </span>
+                          ) : (
+                            <PaneButton
+                              id={d.id}
+                              block={a.block}
+                              live={l}
+                              small
+                              label={focusHere() ? `Answer in ${rt}` : "View pane"}
+                            />
+                          )}
+                        </>
                       )}
                     </div>
                   ) : (
@@ -2741,6 +2763,7 @@ function ActivityLine({
           "approved",
         );
       const ok = data.decision === "approve";
+      const optLabel = typeof data.option_label === "string" && data.option_label.trim() ? data.option_label.trim() : null;
       return sys(
         fromMac ? hubA : you,
         <>
@@ -2751,6 +2774,7 @@ function ActivityLine({
               : <span className="act-path">{e.body}</span>
             </>
           ) : null}
+          {optLabel ? <> · <span className="muted">{optLabel}</span></> : null}
         </>,
         ok ? "approved" : "denied",
       );

@@ -114,7 +114,8 @@ struct ChatView: View {
                 if x["decision"].str == "answer" {
                     put(.sys(e.seq, "\(decider) answered\(e.body.map { ": \($0)" } ?? "")", nil), by)
                 } else if x["what"].exists || x["kind"].exists, x["kind"].str != "review" {
-                    put(.sys(e.seq, "\(decider) \(x["decision"].str == "approve" ? "approved" : "denied") \(who.map { "\($0)'s " } ?? "")\(x["kind"].str ?? "a prompt")\(e.body.map { ": \($0)" } ?? "")", nil), by)
+                    let optSuffix = x["option_label"].text.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
+                    put(.sys(e.seq, "\(decider) \(x["decision"].str == "approve" ? "approved" : "denied") \(who.map { "\($0)'s " } ?? "")\(x["kind"].str ?? "a prompt")\(e.body.map { ": \($0)" } ?? "")\(optSuffix)", nil), by)
                 }
             case "artifact":
                 put(.file(e), e.actorType == "agent" ? by : nil)
@@ -646,11 +647,19 @@ struct NowLine: View {
             let answerWhy = store.state?.staleAnswerReason(for: l)
             switch l.state {
             case .blocked:
+                let multiOpts = l.answerable && PromptOption.hasMultiOptions(l.options)
                 Callout(tone: .blocked) {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
                             Text("\(app) is asking\(l.kind.map { " (\($0))" } ?? "")").font(.system(size: 13, weight: .semibold))
                             StaleChip(live: l, reason: reason)
+                            if multiOpts {
+                                Spacer(minLength: 8)
+                                Button("Terminal", systemImage: "terminal") { nav.peek(d.id, block: block) }
+                                    .controlSize(.small)
+                                    .disabled(reason != nil)
+                                    .help(reason ?? "Peek at the terminal")
+                            }
                         }
                         QuestionPicker(id: d.id, block: block, live: l) {
                             if let m = l.msg { Text(m).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(K.text2) }
@@ -658,13 +667,18 @@ struct NowLine: View {
                         if let answerWhy {
                             Text(answerWhy).font(.system(size: 12)).foregroundStyle(K.muted).fixedSize(horizontal: false, vertical: true)
                         }
+                        if multiOpts {
+                            AnswerButtons(d: d, block: block, live: l, small: true)
+                        }
                     }
-                    Spacer(minLength: 8)
-                    if l.answerable { AnswerButtons(d: d, block: block, live: l, small: true) }
-                    Button("Terminal", systemImage: "terminal") { nav.peek(d.id, block: block) }
-                        .controlSize(.small)
-                        .disabled(reason != nil)
-                        .help(reason ?? "Peek at the terminal")
+                    if !multiOpts {
+                        Spacer(minLength: 8)
+                        if l.answerable { AnswerButtons(d: d, block: block, live: l, small: true) }
+                        Button("Terminal", systemImage: "terminal") { nav.peek(d.id, block: block) }
+                            .controlSize(.small)
+                            .disabled(reason != nil)
+                            .help(reason ?? "Peek at the terminal")
+                    }
                 }
             case .error:
                 HStack(spacing: 8) {
@@ -948,16 +962,30 @@ struct PaneSheet: View {
                 }
                 .padding(14)
             } else if let d, let live, live.answerable, state == .blocked {
-                HStack(spacing: 10) {
-                    LiveIcon(state: .blocked, size: 15)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(app) is asking\(live.kind.map { " (\($0))" } ?? "")").font(.system(size: 12.5, weight: .semibold))
-                        if let m = live.msg { Text(m).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).lineLimit(2) }
+                if PromptOption.hasMultiOptions(live.options) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            LiveIcon(state: .blocked, size: 15)
+                            Text("\(app) is asking\(live.kind.map { " (\($0))" } ?? "")").font(.system(size: 12.5, weight: .semibold))
+                        }
+                        if let m = live.msg {
+                            Text(m).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).lineLimit(3)
+                        }
+                        AnswerButtons(d: d, block: act, live: live, small: true)
                     }
-                    Spacer()
-                    AnswerButtons(d: d, block: act, live: live)
+                    .padding(14)
+                } else {
+                    HStack(spacing: 10) {
+                        LiveIcon(state: .blocked, size: 15)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(app) is asking\(live.kind.map { " (\($0))" } ?? "")").font(.system(size: 12.5, weight: .semibold))
+                            if let m = live.msg { Text(m).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).lineLimit(2) }
+                        }
+                        Spacer()
+                        AnswerButtons(d: d, block: act, live: live)
+                    }
+                    .padding(14)
                 }
-                .padding(14)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     if let activeBlock {

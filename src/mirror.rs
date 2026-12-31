@@ -143,15 +143,19 @@ pub fn app_name(app: &str) -> &str {
     }
 }
 
-/// Screen-derived prompt summary for a wordless Codex permission prompt,
-/// keyed by `(record_id, updated_at)`. `summary == Some(s)` means the captured
-/// screen showed a verified Codex approval or trust overlay; `summary == None`
-/// means it was checked and rejected (fail closed).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Screen-derived prompt metadata for a blocked permission prompt (Codex's
+/// wordless summary and/or Antigravity's numbered options), keyed by
+/// `(record_id, updated_at)`. For Codex, `summary == Some(s)` means the
+/// captured screen showed a verified approval or trust overlay; `summary == None`
+/// means it was checked and rejected (fail closed). For Antigravity, `options`
+/// holds the verified `1..=N` choices read off the screen (empty for unnumbered
+/// trust dialogs or unrecognized overlays).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptScreen {
     pub record_id: String,
     pub updated_at: Option<String>,
     pub summary: Option<String>,
+    pub options: Vec<crate::approve::PromptOption>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -266,6 +270,12 @@ impl Pane {
         self.prompt_screen.as_ref().filter(|ps| ps.record_id == r.id && ps.updated_at == r.updated_at).and_then(|ps| ps.summary.clone())
     }
 
+    /// Screen-derived numbered permission options for `r` (e.g. Antigravity's
+    /// `1..=N` choices), when cached for `(r.id, r.updated_at)`.
+    pub fn prompt_options(&self, r: &Record) -> Vec<crate::approve::PromptOption> {
+        self.prompt_screen.as_ref().filter(|ps| ps.record_id == r.id && ps.updated_at == r.updated_at).map(|ps| ps.options.clone()).unwrap_or_default()
+    }
+
     /// Whether a Codex permission prompt on `r` is currently answerable:
     /// startup non-approval records (`startup/hooks`, `startup/update`) fail
     /// closed, and wordless Codex prompts require a verified screen-derived
@@ -283,24 +293,36 @@ impl Pane {
         true
     }
 
-    /// If this pane is a Codex agent waiting on a wordless permission prompt
-    /// whose screen hasn't been checked yet for `(record_id, updated_at)`,
-    /// return `(session_id, block_id, record_id, updated_at)`.
-    pub fn needs_codex_prompt_screen(&self) -> Option<(String, String, String, Option<String>)> {
-        if self.app() != Some("codex") {
-            return None;
-        }
+    /// If this pane is waiting on a permission prompt that benefits from
+    /// screen capture — a wordless Codex permission prompt (for its summary)
+    /// or an Antigravity permission prompt (for its numbered options) — and
+    /// hasn't been checked yet for `(record_id, updated_at)`, return
+    /// `(app, session_id, block_id, record_id, updated_at)`.
+    pub fn needs_prompt_screen(&self) -> Option<(String, String, String, String, Option<String>)> {
+        let app = self.app()?;
         let h = self.headline()?;
         if h.state != "blocked" || h.kind.as_deref() != Some("permission") {
             return None;
         }
-        if !crate::approve::wordless(h.msg.as_deref()) || crate::approve::codex_non_approval_record(&h.id) {
+        let wanted = match app {
+            "codex" => crate::approve::wordless(h.msg.as_deref()) && !crate::approve::codex_non_approval_record(&h.id),
+            "agy" => crate::approve::plain(h.msg.as_deref()),
+            _ => false,
+        };
+        if !wanted {
             return None;
         }
         if self.prompt_screen.as_ref().is_some_and(|ps| ps.record_id == h.id && ps.updated_at == h.updated_at) {
             return None;
         }
-        Some((self.session_id.clone(), self.block_id.clone(), h.id.clone(), h.updated_at.clone()))
+        Some((app.to_string(), self.session_id.clone(), self.block_id.clone(), h.id.clone(), h.updated_at.clone()))
+    }
+
+    /// Codex-only helper preserved for existing tests.
+    #[cfg(test)]
+    pub fn needs_codex_prompt_screen(&self) -> Option<(String, String, String, Option<String>)> {
+        let (app, session, block, record_id, updated_at) = self.needs_prompt_screen()?;
+        (app == "codex").then_some((session, block, record_id, updated_at))
     }
 
     /// Drop any cached `prompt_screen` that no longer matches the current

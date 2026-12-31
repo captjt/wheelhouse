@@ -2332,6 +2332,10 @@ pub struct Live {
     /// answer it on (one with no words to check from here, or cut short).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_on: Option<String>,
+    /// Numbered permission options read off the pane's screen (e.g. Antigravity's
+    /// `1..=N` choices), omitted when only binary Approve/Deny applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<crate::approve::PromptOption>,
 }
 
 pub fn live(core: &Core, block: &str) -> Option<Live> {
@@ -2344,6 +2348,7 @@ pub fn live(core: &Core, block: &str) -> Option<Live> {
         .is_some_and(|r| r.state == "blocked" && r.kind.as_deref() == Some("permission") && p.codex_prompt_answerable(r) && crate::approve::plain(prompt_msg.as_deref()))
         && p.app().is_some_and(crate::approve::answers);
     let short = answerable && crate::approve::short(prompt_msg.as_deref());
+    let options = if answerable { h.map(|r| p.prompt_options(r)).unwrap_or_default() } else { Vec::new() };
     let pickable = h.is_some_and(|r| r.state == "blocked" && r.kind.as_deref() == Some("question")) && p.app().is_some_and(crate::picker::answers);
     Some(Live {
         block: block.to_string(),
@@ -2366,6 +2371,7 @@ pub fn live(core: &Core, block: &str) -> Option<Live> {
         cwd: p.cwd.as_deref().map(|c| if p.host.is_some() { c.to_string() } else { crate::paths::tilde(c) }),
         away: false,
         answer_on: None,
+        options,
     })
 }
 
@@ -3397,7 +3403,7 @@ mod tests {
         let summary = crate::approve::codex_prompt_summary(&screen);
         assert_eq!(summary.as_deref(), Some("Run command: touch /tmp/s171-spike/work/touched.txt"));
         core.mirror.panes.get_mut("cx1").unwrap().prompt_screen =
-            Some(crate::mirror::PromptScreen { record_id: String::new(), updated_at: Some("2026-12-29T16:50:14Z".into()), summary });
+            Some(crate::mirror::PromptScreen { record_id: String::new(), updated_at: Some("2026-12-29T16:50:14Z".into()), summary, options: Vec::new() });
         let l1 = live(&core, "cx1").expect("live view");
         assert!(l1.answerable && l1.short, "verified codex command prompt is answerable & short: {l1:?}");
         assert_eq!(l1.msg.as_deref(), Some("Run command: touch /tmp/s171-spike/work/touched.txt"));
@@ -3417,6 +3423,46 @@ mod tests {
         let l2 = live(&core, "cx1").expect("live view");
         assert!(!l2.answerable && !l2.short, "startup/hooks must stay unanswerable: {l2:?}");
         assert!(core.mirror.panes["cx1"].needs_codex_prompt_screen().is_none());
+    }
+
+    #[test]
+    fn local_agy_prompt_projection_exposes_verified_options() {
+        let mut core = test_core();
+        let fg = json!({ "foreground": { "name": "agy", "cwd": "/Users/you/git/api" } });
+        let rec = Record {
+            id: String::new(),
+            state: "blocked".into(),
+            kind: Some("permission".into()),
+            app: Some("antigravity".into()),
+            msg: Some("Approve Bash: echo three > f.txt".into()),
+            updated_at: Some("2026-12-30T20:00:00Z".into()),
+            ..Default::default()
+        };
+        core.mirror.apply_pane_status("s1", "agy1", vec![rec], Some(&fg), None);
+
+        // Before screen capture: still answerable (binary Approve/Deny), needs screen for options.
+        let l0 = live(&core, "agy1").expect("live view");
+        assert!(l0.answerable && l0.options.is_empty());
+        assert_eq!(core.mirror.panes["agy1"].needs_prompt_screen().map(|t| t.0), Some("agy".into()));
+
+        // After screen capture: all 4 verified options project onto `Live.options`.
+        let screen = std::fs::read_to_string(format!("{}/tests/fixtures/agy/command.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let options = crate::approve::agy_options(&screen).expect("4 options");
+        assert_eq!(options.len(), 4);
+        core.mirror.panes.get_mut("agy1").unwrap().prompt_screen =
+            Some(crate::mirror::PromptScreen { record_id: String::new(), updated_at: Some("2026-12-30T20:00:00Z".into()), summary: None, options });
+        let l1 = live(&core, "agy1").expect("live view");
+        assert!(l1.answerable);
+        assert_eq!(l1.options.len(), 4);
+        assert_eq!(l1.options[1].kind, crate::approve::OptionKind::AlwaysAllow);
+        assert_eq!(l1.options[3].kind, crate::approve::OptionKind::Deny);
+        assert!(core.mirror.panes["agy1"].needs_prompt_screen().is_none());
+
+        // Moving to working prunes cached options.
+        let working = Record { id: String::new(), state: "working".into(), app: Some("antigravity".into()), updated_at: Some("2026-12-30T20:00:05Z".into()), ..Default::default() };
+        core.mirror.apply_pane_status("s1", "agy1", vec![working], Some(&fg), None);
+        assert!(core.mirror.panes["agy1"].prompt_screen.is_none());
+        assert!(live(&core, "agy1").unwrap().options.is_empty());
     }
 }
 

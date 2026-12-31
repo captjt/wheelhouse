@@ -12,6 +12,7 @@ import {
   agentLabel,
   agentsOn,
   appName,
+  hasMultiOptions,
   paneRuntime,
   post,
   pressNonce,
@@ -501,6 +502,19 @@ export function AgentTerminal({
     }
     if (d && dLive?.answerable && state === "blocked") {
       const askText = dLive.msg?.trim() || wordlessAsk(dLive);
+      if (hasMultiOptions(dLive.options)) {
+        return (
+          <div className="gt-blocked gt-blocked-multi">
+            <div className="gt-blocked-row">
+              <LiveIcon state="blocked" size={13} />
+              <span className="gt-blocked-msg" title={askText ?? undefined}>
+                {askText || `${app} wants permission`}
+              </span>
+            </div>
+            <AnswerButtons d={d} live={dLive} small />
+          </div>
+        );
+      }
       return (
         <div className="gt-blocked gt-blocked-row">
           <LiveIcon state="blocked" size={13} />

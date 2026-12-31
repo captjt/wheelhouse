@@ -12,8 +12,8 @@ struct PromptCard: View {
 
     @Environment(Store.self) private var store
     @State private var taps = PromptTaps()
-    @State private var busy: RemoteAnswerChoice?
-    @State private var said: (choice: RemoteAnswerChoice, answered: RemoteAnswered, digest: String)?
+    @State private var busy: (choice: RemoteAnswerChoice, optN: Int?)?
+    @State private var said: (choice: RemoteAnswerChoice, option: PromptOption?, answered: RemoteAnswered, digest: String)?
 
     private var changedAfterStale: Bool {
         guard let said else { return false }
@@ -21,9 +21,9 @@ struct PromptCard: View {
         return false
     }
 
-    private var currentOutcome: (choice: RemoteAnswerChoice, answered: RemoteAnswered)? {
+    private var currentOutcome: (choice: RemoteAnswerChoice, option: PromptOption?, answered: RemoteAnswered)? {
         guard let said, said.digest == ask.digest else { return nil }
-        return (said.choice, said.answered)
+        return (said.choice, said.option, said.answered)
     }
 
     private var settled: Bool {
@@ -88,44 +88,81 @@ struct PromptCard: View {
             }
 
             if !settled {
-                HStack(spacing: 6) {
-                    if let outcome = currentOutcome, case .stale = outcome.answered {
+                let options = ask.prompt.options ?? []
+                if let outcome = currentOutcome, case .stale = outcome.answered {
+                    HStack(spacing: 6) {
                         Button("Look again") {
                             store.reload()
                             Task { await store.runBook.loadLiveRuns(ask.docket) }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(K.accent)
-                    } else if let outcome = currentOutcome, case .uncertain = outcome.answered {
+                        if row, let onPeek {
+                            Button("Peek", action: onPeek)
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(K.link)
+                                .help("Peek at \(ask.alias)'s pane on \(ask.worker)")
+                        }
+                    }
+                    .controlSize(.small)
+                } else if let outcome = currentOutcome, case .uncertain = outcome.answered {
+                    HStack(spacing: 6) {
                         Button(busy != nil ? "Checking…" : "Check again") {
-                            press(outcome.choice, again: true)
+                            press(outcome.choice, option: outcome.option, again: true)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(K.accent)
                         .disabled(busy != nil)
-                    } else {
+                        if row, let onPeek {
+                            Button("Peek", action: onPeek)
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(K.link)
+                                .help("Peek at \(ask.alias)'s pane on \(ask.worker)")
+                        }
+                    }
+                    .controlSize(.small)
+                } else if PromptOption.hasMultiOptions(options) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        PermissionOptionList(
+                            options: options,
+                            busyOpt: busy?.optN,
+                            disabled: busy != nil,
+                            small: row
+                        ) { opt in
+                            press(opt.isApprove ? .approve : .deny, option: opt)
+                        }
+                        if row, let onPeek {
+                            Button("Peek", action: onPeek)
+                                .buttonStyle(.borderless)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(K.link)
+                                .help("Peek at \(ask.alias)'s pane on \(ask.worker)")
+                        }
+                    }
+                } else {
+                    HStack(spacing: 6) {
                         let approveLabel = ask.isTrustDialog ? "Trust & Approve" : "Approve"
-                        Button(busy == .approve ? "Approving…" : approveLabel) {
+                        Button(busy?.choice == .approve ? "Approving…" : approveLabel) {
                             press(.approve)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(K.accent)
                         .disabled(busy != nil)
 
-                        Button(busy == .deny ? "Denying…" : "Deny") {
+                        Button(busy?.choice == .deny ? "Denying…" : "Deny") {
                             press(.deny)
                         }
                         .disabled(busy != nil)
-                    }
 
-                    if row, let onPeek {
-                        Button("Peek", action: onPeek)
-                            .buttonStyle(.borderless)
-                            .foregroundStyle(K.link)
-                            .help("Peek at \(ask.alias)'s pane on \(ask.worker)")
+                        if row, let onPeek {
+                            Button("Peek", action: onPeek)
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(K.link)
+                                .help("Peek at \(ask.alias)'s pane on \(ask.worker)")
+                        }
                     }
+                    .controlSize(.small)
                 }
-                .controlSize(.small)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -151,13 +188,13 @@ struct PromptCard: View {
         }
     }
 
-    private func press(_ choice: RemoteAnswerChoice, again: Bool = false) {
-        let nonce = again ? taps.again(ask, choice: choice) : taps.tap(ask, choice: choice)
+    private func press(_ choice: RemoteAnswerChoice, option: PromptOption? = nil, again: Bool = false) {
+        let nonce = again ? taps.again(ask, choice: choice, option: option) : taps.tap(ask, choice: choice, option: option)
         guard let nonce else { return }
-        busy = choice
+        busy = (choice, option?.n)
         Task {
-            let answered = await store.runBook.answerBinding(ask, choice: choice, nonce: nonce)
-            said = (choice, answered, ask.digest)
+            let answered = await store.runBook.answerBinding(ask, choice: choice, nonce: nonce, option: option)
+            said = (choice, option, answered, ask.digest)
             switch answered {
             case let .confirmed(cleared, headline, _):
                 store.toast(headline, error: !cleared)

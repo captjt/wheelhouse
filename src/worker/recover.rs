@@ -384,7 +384,7 @@ impl Worker {
         let launches: Vec<Launch> = launches.into_iter().filter(|l| only.is_none_or(|c| l.control == c)).collect();
         let (panes, complete) = (self.observe.panes(), self.observe.coverage() == Coverage::Complete);
         self.prune_gone_adopted(&panes, complete);
-        self.refresh_codex_prompts_for(&panes).await;
+        self.refresh_prompt_screens_for(&panes).await;
         self.notify_remote_panes(&launches, &panes, only);
         if launches.is_empty() {
             if only.is_none() {

@@ -530,11 +530,24 @@ struct DocketBody: View {
                 let reason = store.state?.staleReason(for: l)
                 let answerWhy = store.state?.staleAnswerReason(for: l)
                 if l.state == .blocked {
+                    let multiOpts = l.answerable && PromptOption.hasMultiOptions(l.options)
                     Callout(tone: .blocked) {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
                                 Text("\(name) is waiting on you\(l.kind.map { " · \($0)" } ?? "")").font(.system(size: 13, weight: .semibold))
                                 if d.several { StaleChip(live: l, reason: reason) }
+                                if multiOpts {
+                                    Spacer(minLength: 8)
+                                    if store.hub.isLocalHub {
+                                        Button("Open in \(runtime)") { store.openInRex(d.id, block: block) }
+                                            .controlSize(.small)
+                                            .disabled(reason != nil)
+                                    } else {
+                                        Button("Peek pane") { nav.peek(d.id, block: block) }
+                                            .controlSize(.small)
+                                            .disabled(reason != nil)
+                                    }
+                                }
                             }
                             QuestionPicker(id: d.id, block: block, live: l) {
                                 if let w = l.wordlessAsk(app: x.agent?.app) {
@@ -544,18 +557,23 @@ struct DocketBody: View {
                             if let answerWhy {
                                 Text(answerWhy).font(.system(size: 12)).foregroundStyle(K.muted).fixedSize(horizontal: false, vertical: true)
                             }
+                            if multiOpts {
+                                AnswerButtons(d: d, block: block, live: l)
+                            }
                         }
-                        Spacer(minLength: 8)
-                        if l.answerable {
-                            AnswerButtons(d: d, block: block, live: l)
-                        } else if store.hub.isLocalHub {
-                            Button("Answer in \(runtime)") { store.openInRex(d.id, block: block) }
-                                .disabled(reason != nil)
-                                .help(reason ?? "Answer in \(runtime)")
-                        } else {
-                            Button("Peek pane") { nav.peek(d.id, block: block) }
-                                .disabled(reason != nil)
-                                .help(reason ?? "Peek at the pane here")
+                        if !multiOpts {
+                            Spacer(minLength: 8)
+                            if l.answerable {
+                                AnswerButtons(d: d, block: block, live: l)
+                            } else if store.hub.isLocalHub {
+                                Button("Answer in \(runtime)") { store.openInRex(d.id, block: block) }
+                                    .disabled(reason != nil)
+                                    .help(reason ?? "Answer in \(runtime)")
+                            } else {
+                                Button("Peek pane") { nav.peek(d.id, block: block) }
+                                    .disabled(reason != nil)
+                                    .help(reason ?? "Peek at the pane here")
+                            }
                         }
                     }
                 } else if l.state == .error {
@@ -1025,8 +1043,85 @@ struct ChipButton: ButtonStyle {
     }
 }
 
-/// Approve and Deny for a prompt the hub can answer: the agent's at
-/// `block`, or the docket's lead's. Deny uses a 5-second delayed undo window.
+/// Vertical list of numbered permission options (e.g. Antigravity's 4 numbered choices)
+/// with full readable wrapping labels, matching `QuestionPicker` and Linear's action lists.
+struct PermissionOptionList: View {
+    let options: [PromptOption]
+    var busyOpt: Int? = nil
+    var disabled = false
+    var reason: String? = nil
+    var small = false
+    var denyPending = false
+    var onCancelDeny: (() -> Void)? = nil
+    let onSelect: (PromptOption) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: small ? 4 : 5) {
+            ForEach(options) { opt in
+                let isPendingDeny = denyPending && opt.kind == "deny"
+                let isDisabled = isPendingDeny ? false : (disabled || busyOpt != nil || reason != nil || denyPending)
+                let isApprove = opt.kind == "approve"
+                let isDeny = opt.kind == "deny" || opt.kind == "always_deny"
+                Button {
+                    if isPendingDeny, let onCancelDeny {
+                        onCancelDeny()
+                    } else if !isDisabled {
+                        onSelect(opt)
+                    }
+                } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("\(opt.n)")
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(isApprove ? Color.white : K.muted)
+                            .frame(width: 19, height: 19)
+                            .background(
+                                isApprove ? K.accent : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 5)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .strokeBorder(isApprove ? K.accent : K.line)
+                            )
+                        Text(isPendingDeny ? "Denying… Undo" : (busyOpt == opt.n ? "\(opt.label)…" : opt.label))
+                            .font(.system(size: small ? 11.5 : 12.5, weight: .medium))
+                            .foregroundStyle(isDeny && !isPendingDeny ? K.text2 : K.text)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, small ? 8 : 10)
+                    .padding(.vertical, small ? 5 : 7)
+                    .background(
+                        isPendingDeny
+                            ? K.blocked.opacity(0.14)
+                            : isApprove
+                                ? K.accent.opacity(0.1)
+                                : K.recessed,
+                        in: RoundedRectangle(cornerRadius: 7)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .strokeBorder(
+                                isPendingDeny
+                                    ? K.blocked.opacity(0.55)
+                                    : isApprove
+                                        ? K.accent.opacity(0.45)
+                                        : K.line
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .opacity(isDisabled ? 0.55 : 1)
+                .disabled(isDisabled)
+                .help(isPendingDeny ? "Cancel denying this prompt" : (reason ?? opt.label))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Approve and Deny (or all numbered permission options, when present) for a prompt the hub can answer:
+/// the agent's at `block`, or the docket's lead's. Deny uses a 5-second delayed undo window.
 struct AnswerButtons: View {
     let d: Docket
     var block: String? = nil
@@ -1035,6 +1130,7 @@ struct AnswerButtons: View {
     var small = false
     @Environment(Store.self) private var store
     @State private var busy: Bool?
+    @State private var busyOpt: Int?
 
     private var denyKey: String {
         let l = live ?? d.live
@@ -1054,50 +1150,71 @@ struct AnswerButtons: View {
         let reason = store.state?.staleReason(for: l)
         let undo = DelayedUndo.shared
         let denyPending = undo.isPending(denyKey)
-        let disabled = Self.buttonDisabled(busy: busy, reason: reason, denyPending: denyPending)
-        HStack(spacing: 6) {
-            Button(busy == true ? "Approving…" : "Approve") {
-                undo.cancel(denyKey)
-                go(true)
+        if let l, PromptOption.hasMultiOptions(l.options) {
+            PermissionOptionList(
+                options: l.options,
+                busyOpt: busyOpt,
+                disabled: busy != nil,
+                reason: reason,
+                small: small,
+                denyPending: denyPending,
+                onCancelDeny: { undo.cancel(denyKey, store: store) }
+            ) { opt in
+                if opt.kind == "deny" {
+                    scheduleDeny(option: opt)
+                } else {
+                    undo.cancel(denyKey)
+                    Task { await perform(opt.isApprove, option: opt) }
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(K.accent)
-            .help(reason ?? "Approve: \(l?.msg ?? "")")
-            .disabled(disabled.approve)
-            if denyPending {
-                Button("Denying… Undo") { undo.cancel(denyKey, store: store) }
-                    .tint(K.blocked)
-                    .help("Cancel denying this prompt")
-                    .disabled(disabled.undo)
-            } else {
-                Button(busy == false ? "Denying…" : "Deny") { scheduleDeny() }
-                    .help(reason ?? "Deny (5s undo; Esc in the pane)")
-                    .disabled(disabled.deny)
+        } else {
+            let disabled = Self.buttonDisabled(busy: busy, reason: reason, denyPending: denyPending)
+            HStack(spacing: 6) {
+                Button(busy == true ? "Approving…" : "Approve") {
+                    undo.cancel(denyKey)
+                    go(true)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(K.accent)
+                .help(reason ?? "Approve: \(l?.msg ?? "")")
+                .disabled(disabled.approve)
+                if denyPending {
+                    Button("Denying… Undo") { undo.cancel(denyKey, store: store) }
+                        .tint(K.blocked)
+                        .help("Cancel denying this prompt")
+                        .disabled(disabled.undo)
+                } else {
+                    Button(busy == false ? "Denying…" : "Deny") { scheduleDeny(option: nil) }
+                        .help(reason ?? "Deny (5s undo)")
+                        .disabled(disabled.deny)
+                }
             }
+            .controlSize(small ? .small : .regular)
         }
-        .controlSize(small ? .small : .regular)
     }
 
-    private func scheduleDeny() {
+    private func scheduleDeny(option: PromptOption?) {
         let key = denyKey
         DelayedUndo.shared.schedule(key: key, toastMessage: "Denying prompt in 5s…", store: store) {
-            await perform(false)
+            await perform(false, option: option)
         }
     }
 
     private func go(_ approve: Bool) {
-        Task { await perform(approve) }
+        Task { await perform(approve, option: nil) }
     }
 
-    private func perform(_ approve: Bool) async {
+    private func perform(_ approve: Bool, option: PromptOption?) async {
         busy = approve
+        busyOpt = option?.n
         if let l = live {
             // Exactly the prompt shown: the hub refuses if it changed.
-            await store.answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: approve, block: block)
+            await store.answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: approve, block: block, option: option)
         } else {
-            await store.answer(d, block: block, approve: approve)
+            await store.answer(d, block: block, approve: approve, option: option)
         }
         busy = nil
+        busyOpt = nil
     }
 }
 

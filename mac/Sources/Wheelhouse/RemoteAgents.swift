@@ -9,18 +9,20 @@ struct RunLive: Hashable, Sendable, Codable {
         var kind: String?
         var words: String?
         var digest: String?
+        var options: [PromptOption]?
 
         enum CodingKeys: String, CodingKey {
-            case record, kind, words, digest
+            case record, kind, words, digest, options
             case updatedAt = "updated_at"
         }
 
-        init(record: String? = nil, updatedAt: String? = nil, kind: String? = nil, words: String? = nil, digest: String? = nil) {
+        init(record: String? = nil, updatedAt: String? = nil, kind: String? = nil, words: String? = nil, digest: String? = nil, options: [PromptOption]? = nil) {
             self.record = record
             self.updatedAt = updatedAt
             self.kind = kind
             self.words = words
             self.digest = digest
+            self.options = options
         }
     }
 
@@ -324,7 +326,8 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
                 updatedAt: p.updatedAt ?? "",
                 kind: p.kind ?? "permission",
                 words: p.words,
-                digest: digest
+                digest: digest,
+                options: p.options
             ),
             at: p.updatedAt
         )
@@ -416,6 +419,7 @@ struct RemotePromptAsk: Hashable, Sendable, Identifiable {
         let updatedAt = a.updatedAt ?? fromDocket?.updatedAt ?? a.since ?? ""
         let kind = a.kind ?? fromDocket?.kind ?? "permission"
         guard kind == "permission" || kind == "trust" else { return nil }
+        let opts = !a.options.isEmpty ? a.options : (fromDocket?.options ?? [])
         return RemotePromptAsk(
             docket: a.docket,
             run: run,
@@ -428,7 +432,8 @@ struct RemotePromptAsk: Hashable, Sendable, Identifiable {
                 updatedAt: updatedAt,
                 kind: kind,
                 words: a.msg ?? fromDocket?.msg,
-                digest: digest
+                digest: digest,
+                options: opts.isEmpty ? nil : opts
             ),
             at: updatedAt.isEmpty ? nil : updatedAt
         )
@@ -480,7 +485,8 @@ struct RemotePromptAsk: Hashable, Sendable, Identifiable {
                     updatedAt: lp.updatedAt ?? "",
                     kind: lp.kind ?? "permission",
                     words: lp.words,
-                    digest: digest
+                    digest: digest,
+                    options: lp.options
                 ),
                 at: lp.updatedAt
             ))
@@ -522,7 +528,7 @@ enum RemoteAnswered: Equatable, Sendable {
         }
     }
 
-    static func parse(status: Int, data: Data, ask: RemotePromptAsk, choice: RemoteAnswerChoice) -> RemoteAnswered {
+    static func parse(status: Int, data: Data, ask: RemotePromptAsk, choice: RemoteAnswerChoice, option: PromptOption? = nil) -> RemoteAnswered {
         let j = (try? JSON.parse(data)) ?? JSON(any: NSNull())
         let verb = choice == .approve ? "Approved" : "Denied"
         let why = j["why"].text?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -532,6 +538,9 @@ enum RemoteAnswered: Equatable, Sendable {
             let words = ask.prompt.words?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !cleared {
                 return .confirmed(cleared: false, headline: "\(verb), but the prompt is still showing.", detail: "Look at the pane.")
+            }
+            if let option, option.kind != "approve", option.kind != "deny" {
+                return .confirmed(cleared: true, headline: "\(verb) (\(option.label))", detail: nil)
             }
             return .confirmed(cleared: true, headline: words.isEmpty ? "\(verb)." : "\(verb): \(words)", detail: nil)
         case "stale":
@@ -562,21 +571,21 @@ struct PromptTaps: Sendable {
         self.makeNonce = makeNonce
     }
 
-    private func key(for ask: RemotePromptAsk, choice: RemoteAnswerChoice) -> String {
-        "\(ask.binding)|\(ask.generation)|\(ask.digest)|\(choice.rawValue)"
+    private func key(for ask: RemotePromptAsk, choice: RemoteAnswerChoice, option: PromptOption? = nil) -> String {
+        "\(ask.binding)|\(ask.generation)|\(ask.digest)|\(choice.rawValue)|\(option.map { "\($0.n):\($0.label)" } ?? "")"
     }
 
-    mutating func tap(_ ask: RemotePromptAsk, choice: RemoteAnswerChoice) -> String? {
+    mutating func tap(_ ask: RemotePromptAsk, choice: RemoteAnswerChoice, option: PromptOption? = nil) -> String? {
         guard !flying else { return nil }
         flying = true
         let n = makeNonce()
-        curKey = key(for: ask, choice: choice)
+        curKey = key(for: ask, choice: choice, option: option)
         curNonce = n
         return n
     }
 
-    mutating func again(_ ask: RemotePromptAsk, choice: RemoteAnswerChoice) -> String? {
-        guard !flying, let curKey, let curNonce, curKey == key(for: ask, choice: choice) else { return nil }
+    mutating func again(_ ask: RemotePromptAsk, choice: RemoteAnswerChoice, option: PromptOption? = nil) -> String? {
+        guard !flying, let curKey, let curNonce, curKey == key(for: ask, choice: choice, option: option) else { return nil }
         flying = true
         return curNonce
     }

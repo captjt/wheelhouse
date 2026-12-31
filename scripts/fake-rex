@@ -735,13 +735,16 @@ case "${1:-}" in
     ;;
   send-key)
     # send-key -s SESSION -b BLOCK KEY...: kept; 1 or escape answers a
-    # blocked agent, which goes idle.
+    # blocked agent, and any single digit 1..9 answers a blocked permission
+    # prompt, which goes idle.
     b=$5
     shift 5
     keys=$(printf '%s\n' "$@" | jq -R . | jq -sc .)
     edit '.keys += [{block: $b, keys: $k}]
       | if ($k == ["1"] or $k == ["escape"]) then
           (.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= map(if .state == "blocked" then ({id, state: "idle", app, updated_at: $at} | with_entries(select(.value != null))) else . end)
+        elif (($k | length) == 1 and ($k[0] | test("^[2-9]$"))) then
+          (.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= map(if (.state == "blocked" and .kind == "permission") then ({id, state: "idle", app, updated_at: $at} | with_entries(select(.value != null))) else . end)
         elif $k == ["enter"] then
           (.sessions[].windows[].blocks[] | select(.block_id == $b) | .records) |= map(if ((.id // "") == "" and .state != "blocked") then .updated_at = $at else . end)
         else . end' --arg b "$b" --argjson k "$keys" --arg at "$(now_iso)"

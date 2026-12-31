@@ -217,11 +217,12 @@ pub(crate) const META_ADOPTED_PREFIX: &str = "adopted.";
 /// across ticks so changes wake the remote link's exchange immediately.
 type RemotePaneSeen = (BindingId, Option<String>, Option<crate::execution::wire::PromptSeen>);
 
-/// Cached screen-derived prompt summary for a wordless Codex permission prompt
-/// on this worker, keyed by `(block, record_id, updated_at)`.
+/// Cached screen-derived prompt metadata (Codex summary and/or Antigravity
+/// numbered options) on this worker, keyed by `(block, record_id, updated_at)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct CachedCodexPrompt {
+pub(super) struct CachedPromptScreen {
     pub summary: Option<String>,
+    pub options: Vec<crate::approve::PromptOption>,
     pub attempts: u8,
 }
 
@@ -253,8 +254,8 @@ struct Memory {
     /// Last seen `(binding, state, prompt)` per remote control plane, so a
     /// prompt or status change wakes the link's waiting exchange promptly.
     remote_seen: HashMap<ControlId, Vec<RemotePaneSeen>>,
-    /// Cached screen-derived summaries for wordless Codex permission prompts.
-    codex_prompts: HashMap<(String, String, String), CachedCodexPrompt>,
+    /// Cached screen-derived summaries/options for permission prompts (Codex & Antigravity).
+    prompt_screens: HashMap<(String, String, String), CachedPromptScreen>,
     /// Agent app per active attempt, remembered from Offer for `subagents.v1`.
     attempt_apps: HashMap<(ControlId, AttemptRef), String>,
     /// Cached live `AttemptSubagents` snapshots per remote control plane (`subagents.v1`).
