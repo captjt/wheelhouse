@@ -561,6 +561,12 @@
   gap: 8px;
 }
 
+.gt-blocked-multi {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .gt-blocked-msg {
   flex: 1;
   min-width: 0;

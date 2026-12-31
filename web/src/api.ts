@@ -74,6 +74,7 @@ export type RemoteLive = {
     kind?: string | null;
     words?: string | null;
     digest: string;
+    options?: PromptOption[];
   } | null;
   prompt_digest?: string | null;
   blocked_by?: { delivery: string; state: string } | null;
@@ -122,6 +123,7 @@ export function effectiveLive(d?: Pick<Docket, "live" | "remote_live"> | null): 
     alias: rl.alias,
     generation: rl.generation,
     unreachable,
+    options: rl.prompt?.options,
   };
 }
 
@@ -359,6 +361,19 @@ export const followedRuntimes = (
 export const spawnRuntime = (s?: { runtimes?: RuntimeLink[] } | null): string =>
   s?.runtimes?.find((r) => r.spawn)?.title ?? "Rex";
 
+export type PromptOptionKind = "approve" | "always_allow" | "deny" | "always_deny";
+
+/** One selectable numbered option on an agent's permission prompt (e.g. Antigravity's 1..=N). */
+export type PromptOption = {
+  n: number;
+  label: string;
+  kind: PromptOptionKind;
+};
+
+/** True when a permission prompt offers more than binary Approve/Deny (e.g. Antigravity's 4 numbered options). */
+export const hasMultiOptions = (opts?: PromptOption[] | null): opts is PromptOption[] =>
+  !!opts && opts.length > 0 && (opts.length > 2 || opts.some((o) => o.kind === "always_allow" || o.kind === "always_deny"));
+
 export type Live = {
   block: string;
   /** The runtime the pane is in (older hubs leave it out: Rex). */
@@ -392,6 +407,8 @@ export type Live = {
   alias?: string | null;
   generation?: number | null;
   unreachable?: boolean;
+  /** Numbered permission options read off the pane's screen (e.g. Antigravity's 1..=N). */
+  options?: PromptOption[];
 };
 
 export type AgentRef = {
@@ -572,7 +589,7 @@ export type Attention = {
   binding?: string | null;
   generation?: number | null;
   worker?: string | null;
-  prompt?: { record?: string; updated_at?: string; kind?: string | null; words?: string | null; digest?: string } | null;
+  prompt?: { record?: string; updated_at?: string; kind?: string | null; words?: string | null; digest?: string; options?: PromptOption[] } | null;
   /** Fleet attention item check name (`workers_reporting`, `duplicate_rex`, `rotation`, `stopped_streams`). */
   check?: string | null;
   /** Fleet attention item subject (`worker:<id>` or `run:<id>`). */
@@ -652,6 +669,7 @@ export type Ask = {
   prompt_digest?: string | null;
   unreachable?: boolean;
   blocked_by?: { delivery: string; state: string } | null;
+  options?: PromptOption[];
 };
 
 export type Msg = {

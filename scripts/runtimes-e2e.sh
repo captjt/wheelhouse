@@ -268,10 +268,27 @@ rex_keys() { jq -c '[.keys[] | select(.block == "block:builder-2") | .keys]' "$t
 live_of() { state | jq -c --arg d "$1" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}'; }
 
 agy_rex "$(rec_agy blocked permission 'Approve Bash: echo three > f.txt')" "$fx/command.txt"
-until_ "Antigravity prompt isn't answerable" has ".dockets[] | select(.live.block == \"block:builder-2\") | .live.answerable and .live.app == \"agy\""
+until_ "Antigravity prompt isn't answerable with 4 options" has ".dockets[] | select(.live.block == \"block:builder-2\") | .live.answerable and .live.app == \"agy\" and (.live.options | length == 4)"
 D_AGY=$(docket_of block:builder-2)
+# Drifted option label fails closed without pressing a key.
+n=$(rex_keys | jq length)
+bad_opt=$(live_of "$D_AGY" | jq -c '. + {option: 2, option_label: "Yes, and always allow rm -rf /"}')
+[ "$(code -X POST "$base/api/dockets/$D_AGY/approve" -d "$bad_opt")" = 409 ] || fail "drifted agy option was approved"
+[ "$(rex_keys | jq length)" = "$n" ] || fail "a key went in for drifted agy option"
+# Selecting option 2 ("Yes, and always allow in this conversation...") sends ["2"].
+opt2=$(live_of "$D_AGY" | jq -c '. + {option: 2, option_label: "Yes, and always allow in this conversation for commands that start with '\''echo three > f.txt'\''"}')
+answered "$D_AGY" approve "$opt2" '.answer == "approve" and .cleared and .option == 2' || fail "Antigravity option 2 wasn't approved: $(said)"
+rex_keys | jq -e '.[-1] == ["2"]' >/dev/null || fail "not 2 for Antigravity option 2"
+# Plain approve sends ["1"].
+agy_rex "$(rec_agy blocked permission 'Approve Bash: echo three > f.txt')" "$fx/command.txt"
+until_ "Antigravity command prompt isn't back" has ".dockets[] | select(.id == \"$D_AGY\") | .live.answerable and .live.msg == \"Approve Bash: echo three > f.txt\""
 answered "$D_AGY" approve "$(live_of "$D_AGY")" '.answer == "approve" and .cleared' || fail "Antigravity command wasn't approved: $(said)"
 rex_keys | jq -e '.[-1] == ["1"]' >/dev/null || fail "not 1 for Antigravity command"
+# Plain deny on 4-option outside-workspace file edit (`Esc disabled during file edits`) sends ["4"].
+agy_rex "$(rec_agy blocked permission 'Approve Edit: /Users/you/other/notes.md')" "$fx/edit-outside.txt"
+until_ "Antigravity outside-workspace edit prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY\") | .live.msg == \"Approve Edit: /Users/you/other/notes.md\" and (.live.options | length == 4)"
+answered "$D_AGY" deny "$(live_of "$D_AGY")" '.answer == "deny" and .cleared and .option == 4' || fail "Antigravity edit-outside wasn't denied: $(said)"
+rex_keys | jq -e '.[-1] == ["4"]' >/dev/null || fail "not 4 for Antigravity edit-outside deny"
 agy_rex "$(rec_agy blocked permission 'Trust this folder?')" "$fx/trust.txt"
 until_ "Antigravity trust prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY\") | .live.msg == \"Trust this folder?\""
 answered "$D_AGY" approve "$(live_of "$D_AGY")" '.answer == "approve"' || fail "folder wasn't trusted: $(said)"

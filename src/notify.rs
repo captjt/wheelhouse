@@ -832,8 +832,12 @@ mod tests {
         crate::agents::reconcile(&mut core, ["cx-note".to_string()]);
         let docket = crate::agents::docket_of(&core, "cx-note").unwrap();
         let screen = std::fs::read_to_string(format!("{}/tests/fixtures/codex/command.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
-        core.mirror.panes.get_mut("cx-note").unwrap().prompt_screen =
-            Some(crate::mirror::PromptScreen { record_id: String::new(), updated_at: Some(at.into()), summary: crate::approve::codex_prompt_summary(&screen) });
+        core.mirror.panes.get_mut("cx-note").unwrap().prompt_screen = Some(crate::mirror::PromptScreen {
+            record_id: String::new(),
+            updated_at: Some(at.into()),
+            summary: crate::approve::codex_prompt_summary(&screen),
+            options: Vec::new(),
+        });
         let shared = Shared::new(core);
         let ev = serde_json::json!({
             "type": "needs",

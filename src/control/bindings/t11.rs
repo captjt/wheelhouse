@@ -190,6 +190,8 @@ async fn t11_typing_by_binding_through_the_worker() {
         generation: 1,
         prompt: digest("perm-0", "t0", "Bash: ls"),
         choice: AnswerChoice::Approve,
+        option: None,
+        option_label: None,
         issued_at_ms: crate::time::unix_ms() as u64,
         ttl_ms: 30_000,
     };
@@ -1094,4 +1096,89 @@ async fn s171_codex_remote_approvals_and_trust_through_the_worker() {
     pane(&b, &block, json!([{ "id": "", "state": "blocked", "kind": "permission", "app": "codex", "updated_at": fa_at }]), Some(&full_access_screen)).await;
     b.until("Enable full access stays no-action", || a.shared.lock().live.get(bound.binding_id).is_some_and(|v| v.state.as_deref() == Some("blocked") && v.prompt.is_none())).await;
     assert_eq!(keys(&b, &block).len(), 4);
+}
+
+/// Antigravity multi-option permission approvals end-to-end over the two-hub worker channel:
+/// - Worker captures the 4-option command screen and surfaces all 4 `PromptOption`s in
+///   `control::live` and `evidence::attention`.
+/// - Selecting option 2 (`Yes, and always allow in this conversation...`) verifies the label
+///   live, presses `["2"]`, and records `option: 2` + `option_label` on the docket's approval entry.
+/// - Drifted `option_label` fails closed (`unavailable`, nothing pressed).
+/// - Plain Deny on a 4-option outside-workspace file edit (`Esc disabled during file edits`)
+///   presses `["4"]` instead of `["escape"]`.
+#[tokio::test]
+async fn agy_multi_option_remote_approvals_through_the_worker() {
+    let _lock = crate::settings::ENV_LOCK.lock().await;
+    let (_d, a, b, pin) = pair("agymulti").await;
+    let run = a.submit_app(pin.worker, &b.work, "agy", "Run echo three");
+    until_phase(&b, &a, run, 1, AttemptPhase::Running).await;
+    let bound = cs::binding_of(a.shared.lock().store.conn(), AttemptRef { run, n: 1 }).unwrap().unwrap();
+    let docket = cs::run(a.shared.lock().store.conn(), run).unwrap().unwrap().docket;
+    let block = bound.block.clone().unwrap();
+    let uri = format!("/api/v1/bindings/{}/answer", bound.binding_id);
+
+    let fixture = |name: &str| std::fs::read_to_string(format!("{}/tests/fixtures/agy/{name}.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let cmd_screen = fixture("command");
+    let edit_out_screen = fixture("edit-outside");
+
+    // 1. 4-option Antigravity command prompt surfaces all 4 options in control::live and attention.
+    let cmd_at = "2099-12-30T20:00:00Z";
+    let cmd_msg = "Approve Bash: echo three > f.txt";
+    pane(&b, &block, json!([{ "id": "", "state": "blocked", "kind": "permission", "app": "antigravity", "msg": cmd_msg, "updated_at": cmd_at }]), Some(&cmd_screen)).await;
+    b.until("Studio surfaces Antigravity 4 options", || {
+        let core = a.shared.lock();
+        let states = core.store.states().unwrap();
+        crate::evidence::attention(&core, &states).into_iter().any(|x| {
+            x["kind"] == "prompt"
+                && x["binding"] == bound.binding_id.hex()
+                && x["prompt"]["options"].as_array().is_some_and(|opts| opts.len() == 4 && opts[1]["kind"] == "always_allow" && opts[3]["kind"] == "deny")
+        })
+    })
+    .await;
+
+    let d_cmd = digest("", cmd_at, cmd_msg);
+    // Drifted option_label must fail closed and press nothing.
+    let bad_body = json!({
+        "nonce": DeliveryId(cs::new_id()),
+        "generation": 1,
+        "prompt": d_cmd,
+        "choice": "approve",
+        "option": 2,
+        "option_label": "Yes, and always allow rm -rf /",
+    });
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(bad_body)).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("unavailable")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 0, "drifted option label presses nothing");
+
+    // Exact option 2 label presses ["2"] and records option + option_label on the approval entry.
+    let opt2_label = "Yes, and always allow in this conversation for commands that start with 'echo three > f.txt'";
+    let opt2_body = json!({
+        "nonce": DeliveryId(cs::new_id()),
+        "generation": 1,
+        "prompt": d_cmd,
+        "choice": "approve",
+        "option": 2,
+        "option_label": opt2_label,
+    });
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(opt2_body)).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 1);
+    assert_eq!(keys(&b, &block)[0]["keys"], json!(["2"]));
+    let approval = crate::control::admit::tests::entries(&a.shared.lock(), &docket).into_iter().find(|e| e.kind == "approval").expect("approval entry recorded");
+    assert_eq!(approval.data["option"], json!(2));
+    assert_eq!(approval.data["option_label"], json!(opt2_label));
+
+    // 2. 4-option outside-workspace file edit (`Esc disabled during file edits`): plain deny presses ["4"].
+    let edit_at = "2099-12-30T20:01:00Z";
+    let edit_msg = "Approve Edit: /Users/you/other/notes.md";
+    pane(&b, &block, json!([{ "id": "", "state": "blocked", "kind": "permission", "app": "antigravity", "msg": edit_msg, "updated_at": edit_at }]), Some(&edit_out_screen)).await;
+    b.until("Studio surfaces edit-outside 4 options", || {
+        a.shared.lock().live.get(bound.binding_id).and_then(|v| v.prompt).is_some_and(|p| p.updated_at == edit_at && p.options.len() == 4)
+    })
+    .await;
+    let d_edit = digest("", edit_at, edit_msg);
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d_edit, "deny"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 2);
+    assert_eq!(keys(&b, &block)[1]["keys"], json!(["4"]));
 }

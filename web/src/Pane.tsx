@@ -12,6 +12,7 @@ import {
   agentsOn,
   appName,
   effectiveLive,
+  hasMultiOptions,
   openLabel,
   paneRuntime,
   runtimeOf,
@@ -19,6 +20,7 @@ import {
   staleBadge,
   staleReason,
   type Live,
+  type PromptOption,
 } from "./api";
 import { focusBinding } from "./bindings";
 import { fetchV1 } from "./book";
@@ -254,7 +256,75 @@ export function PaneButton({
   );
 }
 
-/** Approve and Deny for a permission prompt Wheelhouse can answer. */
+/** Numbered permission options list (e.g. Antigravity's 4 numbered choices), with full wrapping labels. */
+export function PermissionOptionList({
+  options,
+  busyKey,
+  disabled,
+  reason,
+  compact,
+  denyPending,
+  onSelect,
+  onCancelDeny,
+}: {
+  options: PromptOption[];
+  busyKey: number | null;
+  disabled?: boolean;
+  reason?: string | null;
+  compact?: boolean;
+  denyPending?: boolean;
+  onSelect: (opt: PromptOption) => void;
+  onCancelDeny?: () => void;
+}) {
+  return (
+    <div
+      className={`perm-opts${compact ? " perm-opts-compact" : ""}`}
+      role="group"
+      aria-label="Permission options"
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+    >
+      {options.map((o) => {
+        const isPendingDeny = !!denyPending && o.kind === "deny";
+        const tone =
+          o.kind === "approve"
+            ? " perm-opt-approve"
+            : o.kind === "always_allow"
+              ? " perm-opt-always"
+              : " perm-opt-deny";
+        const isDisabled = isPendingDeny ? false : !!disabled || busyKey !== null || !!reason || !!denyPending;
+        return (
+          <button
+            key={o.n}
+            type="button"
+            className={`perm-opt${tone}${isPendingDeny ? " is-undo-pending" : ""}`}
+            disabled={isDisabled}
+            title={isPendingDeny ? "Cancel deny" : (reason ?? o.label)}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (isPendingDeny && onCancelDeny) {
+                onCancelDeny();
+                return;
+              }
+              if (isDisabled) return;
+              onSelect(o);
+            }}
+          >
+            <span className="perm-n">{o.n}</span>
+            <span className="perm-opt-label">
+              {isPendingDeny ? "Denying… Undo" : busyKey === o.n ? `${o.label}…` : o.label}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Approve and Deny (or all numbered permission options, when present) for a prompt Wheelhouse can answer. */
 export function AnswerButtons({
   d,
   live,
@@ -265,33 +335,53 @@ export function AnswerButtons({
   small?: boolean;
 }) {
   const hub = useHub();
-  const [busy, setBusy] = useState<"approve" | "deny" | null>(null);
+  const [busy, setBusy] = useState<"approve" | "deny" | number | null>(null);
   const l = live ?? d.live;
   if (!l?.answerable) return null;
   const reason = staleReason(hub.state, l);
+  if (hasMultiOptions(l.options)) {
+    return (
+      <PermissionOptionList
+        options={l.options}
+        busyKey={typeof busy === "number" ? busy : null}
+        disabled={busy !== null}
+        reason={reason}
+        compact={small}
+        onSelect={(opt) => {
+          if (busy !== null || reason) return;
+          setBusy(opt.n);
+          const approve = opt.kind === "approve" || opt.kind === "always_allow";
+          hub.answer(d, approve, l, opt).finally(() => setBusy(null));
+        }}
+      />
+    );
+  }
   const goAct = (approve: boolean) => (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (busy || reason) return;
+    if (busy !== null || reason) return;
     setBusy(approve ? "approve" : "deny");
     hub.answer(d, approve, l).finally(() => setBusy(null));
   };
   const cls = small ? "btn btn-small" : "btn";
+  const allOpts: PromptOption[] = l.options ?? [];
+  const opt1 = allOpts.find((o) => o.kind === "approve");
+  const optDeny = allOpts.find((o) => o.kind === "deny");
   return (
     <span className="btn-pair answer">
       <button
         className={`${cls} btn-approve`}
-        disabled={!!busy || !!reason}
+        disabled={busy !== null || !!reason}
         onClick={goAct(true)}
-        title={reason ?? `Approve: ${l.msg ?? ""}`}
+        title={reason ?? (opt1 ? opt1.label : `Approve: ${l.msg ?? ""}`)}
       >
         {busy === "approve" ? "Approving…" : "Approve"}
       </button>
       <button
         className={cls}
-        disabled={!!busy || !!reason}
+        disabled={busy !== null || !!reason}
         onClick={goAct(false)}
-        title={reason ?? "Deny (Esc in the pane)"}
+        title={reason ?? (optDeny ? optDeny.label : "Deny (Esc in the pane)")}
       >
         {busy === "deny" ? "Denying…" : "Deny"}
       </button>

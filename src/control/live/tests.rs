@@ -70,6 +70,7 @@ pub(crate) fn valid_test_prompt(record: &str, updated_at: &str, words: &str) -> 
         kind: "permission".into(),
         words: Some(words.into()),
         digest: crate::approve::prompt_digest(record, updated_at, Some(&words_hash)),
+        options: Vec::new(),
     }
 }
 
@@ -511,4 +512,31 @@ async fn agy_reactive_wakeup_subagents_and_remote_steer_dedup_on_adopted_and_man
         assert_eq!(m_notes.iter().filter(|b| b.as_str() == "Managed steer 2").count(), 1, "{m_notes:?}");
         assert_eq!(m_notes.iter().filter(|b| b.as_str() == "Subagent task").count(), 0, "{m_notes:?}");
     }
+}
+
+#[test]
+fn valid_prompt_accepts_verified_options_and_rejects_forged_ones() {
+    use crate::approve::{OptionKind, PromptOption};
+    let mut ok = valid_test_prompt("p1", "2026-12-30T20:00:00Z", "Approve Bash: echo hi");
+    ok.options = vec![
+        PromptOption { n: 1, label: "Yes, run command".into(), kind: OptionKind::Approve },
+        PromptOption { n: 2, label: "Yes, and always allow in this conversation".into(), kind: OptionKind::AlwaysAllow },
+        PromptOption { n: 3, label: "No, cancel".into(), kind: OptionKind::Deny },
+    ];
+    assert_eq!(super::valid_prompt(ok.clone()).map(|p| p.options.len()), Some(3));
+
+    // Hidden character inside an option fails closed.
+    let mut bad_hidden = ok.clone();
+    bad_hidden.options[1].label.push('\u{202E}');
+    assert!(super::valid_prompt(bad_hidden).is_none());
+
+    // Non-consecutive option numbers fail closed.
+    let mut bad_num = ok.clone();
+    bad_num.options[1].n = 4;
+    assert!(super::valid_prompt(bad_num).is_none());
+
+    // Option 1 must be one-time Approve, never AlwaysAllow.
+    let mut bad_first = ok.clone();
+    bad_first.options[0].kind = OptionKind::AlwaysAllow;
+    assert!(super::valid_prompt(bad_first).is_none());
 }

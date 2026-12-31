@@ -670,7 +670,7 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             _ => continue,
         };
         let title = by_id.get(r.docket.as_str()).map(|s| s.title.as_str());
-        asks.push(json!({
+        let mut ask = json!({
             "docket": r.docket,
             "block": r.block,
             "title": title,
@@ -692,7 +692,11 @@ async fn state(State(shared): State<Shared>, axum::extract::Query(q): axum::extr
             "prompt_digest": r.prompt_digest,
             "unreachable": r.unreachable,
             "blocked_by": r.blocked_by,
-        }));
+        });
+        if let Some(opts) = r.prompt.as_ref().filter(|p| !p.options.is_empty()).map(|p| &p.options) {
+            ask["options"] = json!(opts);
+        }
+        asks.push(ask);
     }
     asks.sort_by_key(|a| a["what"] != "blocked");
 
@@ -7071,7 +7075,14 @@ mod tests {
                     correlation: None,
                     state: Some("blocked".into()),
                     input: None,
-                    prompt: Some(PromptSeen { kind: "permission".into(), record: "rec-1".into(), updated_at: now.clone(), words: Some(words.clone()), digest: p_digest.clone() }),
+                    prompt: Some(PromptSeen {
+                        kind: "permission".into(),
+                        record: "rec-1".into(),
+                        updated_at: now.clone(),
+                        words: Some(words.clone()),
+                        digest: p_digest.clone(),
+                        options: Vec::new(),
+                    }),
                 }],
                 unmanaged: 0,
                 unmanaged_panes: Vec::new(),

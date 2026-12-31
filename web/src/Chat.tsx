@@ -1,5 +1,5 @@
 import { forwardRef, memo, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { agentLabel, agentOfEntry, appName, entryBlock, get, liveAgents, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, staleAnswerReason, staleReason, type Docket, type DocketAgent, type EntryView, type Live } from "./api";
+import { agentLabel, agentOfEntry, appName, entryBlock, get, hasMultiOptions, liveAgents, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, staleAnswerReason, staleReason, type Docket, type DocketAgent, type EntryView, type Live } from "./api";
 import { AppAvatar, IconDown, IconFile, IconSend, IconTerminal, LiveIcon, liveWord } from "./icons";
 import { agoLong, stamp, useClock, useHub } from "./live";
 import { MessageCard } from "./Messages";
@@ -96,7 +96,8 @@ function itemsOf(entries: EntryView[], dk: Docket): Item[] {
           out.push({ t: "sys", seq: e.seq, at: e.at, text: `${d.from === "fleet" ? String(d.node || "Another Mac") : "You"} answered${e.body ? `: ${e.body}` : ""}` });
           break;
         }
-        out.push({ t: "sys", seq: e.seq, at: e.at, text: `${d.from === "fleet" ? String(d.node || "Another Mac") : "You"} ${d.decision === "approve" ? "approved" : "denied"} ${d.kind || "a prompt"}${e.body ? `: ${e.body}` : ""}` });
+        const optLabel = typeof d.option_label === "string" && d.option_label.trim() ? ` (${d.option_label.trim()})` : "";
+        out.push({ t: "sys", seq: e.seq, at: e.at, text: `${d.from === "fleet" ? String(d.node || "Another Mac") : "You"} ${d.decision === "approve" ? "approved" : "denied"} ${d.kind || "a prompt"}${e.body ? `: ${e.body}` : ""}${optLabel}` });
         break;
       case "artifact":
         out.push({ t: "file", seq: e.seq, at: e.at, e });
@@ -254,12 +255,23 @@ function NowLine({ d, a, several, onTerminal }: { d: Docket; a?: DocketAgent; se
             {answerWhy && <div className="callout-stale-note">{answerWhy}</div>}
           </div>
         </div>
-        <div className="chat-now-actions">
-          <AnswerButtons d={d} live={l} />
-          <button className="btn" disabled={!!reason} title={reason ?? "See the agent's terminal"} onClick={() => !reason && onTerminal()}>
-            <IconTerminal size={14} /> Terminal
-          </button>
-        </div>
+        {hasMultiOptions(l.options) && l.answerable ? (
+          <div className="chat-now-opts">
+            <AnswerButtons d={d} live={l} />
+            <div className="chat-now-actions">
+              <button className="btn" disabled={!!reason} title={reason ?? "See the agent's terminal"} onClick={() => !reason && onTerminal()}>
+                <IconTerminal size={14} /> Terminal
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="chat-now-actions">
+            <AnswerButtons d={d} live={l} />
+            <button className="btn" disabled={!!reason} title={reason ?? "See the agent's terminal"} onClick={() => !reason && onTerminal()}>
+              <IconTerminal size={14} /> Terminal
+            </button>
+          </div>
+        )}
       </div>
     );
   if (l.state === "error")

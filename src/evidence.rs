@@ -328,6 +328,16 @@ fn remote_prompts(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Va
                 };
                 (t, json!(["approve", "deny"]))
             };
+            let mut prompt_json = json!({
+                "record": p.record,
+                "updated_at": p.updated_at,
+                "kind": p.kind,
+                "words": p.words,
+                "digest": p.digest.as_str(),
+            });
+            if !p.options.is_empty() {
+                prompt_json["options"] = json!(p.options);
+            }
             out.push(json!({
                 "kind": "prompt",
                 "docket": agent.docket,
@@ -337,13 +347,7 @@ fn remote_prompts(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Va
                 "binding": binding.hex(),
                 "generation": agent.generation,
                 "worker": agent.worker_label,
-                "prompt": {
-                    "record": p.record,
-                    "updated_at": p.updated_at,
-                    "kind": p.kind,
-                    "words": p.words,
-                    "digest": p.digest.as_str(),
-                },
+                "prompt": prompt_json,
                 "text": text,
                 "at": p.updated_at,
                 "actions": actions,

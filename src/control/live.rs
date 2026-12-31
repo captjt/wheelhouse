@@ -220,7 +220,7 @@ impl ActiveRemote {
 
     /// JSON shape for `/api/state`'s top-level unified `agents` array.
     pub fn state_agent_json(&self, title: Option<&str>) -> Value {
-        json!({
+        let mut v = json!({
             "docket": self.docket,
             "title": title,
             "block": self.block,
@@ -245,7 +245,11 @@ impl ActiveRemote {
             "short": self.short,
             "plain": self.plain,
             "terminal_interactive": self.terminal_interactive,
-        })
+        });
+        if let Some(opts) = self.prompt.as_ref().filter(|p| !p.options.is_empty()).map(|p| &p.options) {
+            v["options"] = json!(opts);
+        }
+        v
     }
 
     /// JSON shape for docket `remote_agents` and `remote_live`.
@@ -552,6 +556,9 @@ fn valid_prompt(mut p: PromptSeen) -> Option<PromptSeen> {
     }
     let expected = crate::approve::prompt_digest(&p.record, &p.updated_at, words_hash.as_deref());
     if p.digest != expected {
+        return None;
+    }
+    if !crate::approve::valid_prompt_options(&p.options) {
         return None;
     }
     Some(p)

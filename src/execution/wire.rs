@@ -1046,6 +1046,10 @@ pub struct PromptSeen {
     #[serde(default)]
     pub words: Option<String>,
     pub digest: Digest,
+    /// Numbered permission options read off the pane's screen (e.g. Antigravity's
+    /// `1..=N` choices), omitted when only binary Approve/Deny applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<super::input::PromptOption>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

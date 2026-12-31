@@ -95,3 +95,111 @@ import Testing
     #expect(!mk("", "Run command: touch /tmp/work/touched.txt").isTrustDialog)
 }
 
+@Test func promptOptionsParsePropagateAndKeyRemoteTapsPerOption() {
+    let rawOptions: [[String: Any]] = [
+        ["n": 1, "label": "Yes, run command", "kind": "approve"],
+        ["n": 2, "label": "Yes, and always allow in this conversation for commands that start with 'echo hi'", "kind": "always_allow"],
+        ["n": 3, "label": "Yes, and always allow for commands that start with 'echo hi' (Persist to settings.json)", "kind": "always_allow"],
+        ["n": 4, "label": "No, cancel", "kind": "deny"],
+    ]
+    let parsed = PromptOption.parseList(JSON(any: rawOptions))
+    #expect(parsed.count == 4)
+    #expect(PromptOption.hasMultiOptions(parsed))
+    #expect(!PromptOption.hasMultiOptions([parsed[0], parsed[3]]))
+    #expect(parsed[1].isApprove && !parsed[3].isApprove)
+
+    let live = Live.fromRemoteLive(JSON(any: [
+        "block": "block:1",
+        "binding": "bind-1",
+        "run": "run-1",
+        "alias": "agy",
+        "worker": "mbp",
+        "generation": 2,
+        "app": "agy",
+        "state": "blocked",
+        "prompt": [
+            "record": "",
+            "updated_at": "2026-12-30T20:00:00Z",
+            "kind": "permission",
+            "words": "Approve Bash: echo hi",
+            "digest": "sha256:abc",
+            "options": rawOptions,
+        ],
+    ]))!
+    #expect(live.options == parsed)
+
+    let ask = Ask(j: JSON(any: [
+        "docket": "D-9",
+        "what": "blocked",
+        "kind": "permission",
+        "msg": "Approve Bash: echo hi",
+        "app": "agy",
+        "remote": true,
+        "binding": "bind-1",
+        "run": "run-1",
+        "alias": "agy",
+        "generation": 2,
+        "worker": "mbp",
+        "updated_at": "2026-12-30T20:00:00Z",
+        "prompt_digest": "sha256:abc",
+        "options": rawOptions,
+    ]))
+    let rp = RemotePromptAsk.fromAsk(ask)!
+    #expect(rp.prompt.options == parsed)
+
+    let concern = Concern(j: JSON(any: [
+        "kind": "prompt",
+        "docket": "D-9",
+        "title": "Run echo",
+        "run": "run-1",
+        "alias": "agy",
+        "binding": "bind-1",
+        "generation": 2,
+        "worker": "mbp",
+        "actions": ["approve", "deny"],
+        "prompt": [
+            "record": "",
+            "updated_at": "2026-12-30T20:00:00Z",
+            "kind": "permission",
+            "words": "Approve Bash: echo hi",
+            "digest": "sha256:abc",
+            "options": rawOptions,
+        ],
+    ]))
+    #expect(concern.promptAsk?.prompt.options == parsed)
+
+    let confirmed = RemoteAnswered.parse(
+        status: 200,
+        data: Data(#"{"result":"confirmed","cleared":true}"#.utf8),
+        ask: rp,
+        choice: .approve,
+        option: parsed[1]
+    )
+    #expect(confirmed.headline == "Approved (\(parsed[1].label))")
+
+    let counter = LockBox(0)
+    var taps = PromptTaps(makeNonce: {
+        let n = counter.next()
+        return "nonce-\(n)"
+    })
+    let n1 = taps.tap(rp, choice: .approve, option: parsed[1])
+    #expect(n1 == "nonce-1")
+    taps.done()
+    #expect(taps.again(rp, choice: .approve, option: parsed[1]) == "nonce-1")
+    taps.done()
+    #expect(taps.again(rp, choice: .approve, option: parsed[2]) == nil)
+    #expect(taps.tap(rp, choice: .approve, option: parsed[2]) == "nonce-2")
+}
+
+private final class LockBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int
+    init(_ value: Int) { self.value = value }
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
+    }
+}
+

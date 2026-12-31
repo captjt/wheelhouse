@@ -1097,27 +1097,39 @@ final class Store {
     /// Approve or deny an agent's prompt: that agent's, or the lead's. The
     /// hub reads the prompt from its runtime again and answers only if it's
     /// the one shown here.
-    func answer(_ d: Docket, block: String? = nil, approve: Bool) async {
+    func answer(_ d: Docket, block: String? = nil, approve: Bool, option: PromptOption? = nil) async {
         let a = d.member(block: block)
         guard let l = a?.live ?? (block == nil ? d.live : nil) else { return }
-        await answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: approve, block: a?.block)
+        await answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: approve, block: a?.block, option: option)
     }
 
     /// Answer the prompt an Inbox item shows: its agent's, exactly as shown.
-    func answer(_ it: InboxItem, approve: Bool) async {
+    func answer(_ it: InboxItem, approve: Bool, option: PromptOption? = nil) async {
         guard let d = it.docket else { return }
-        guard let l = it.live else { return await answer(d, approve: approve) }
-        await answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: approve, block: d.blockFor(it.agent))
+        guard let l = it.live else { return await answer(d, approve: approve, option: option) }
+        await answer(d.id, record: l.record ?? "", since: l.since, msg: l.msg, approve: approve, block: d.blockFor(it.agent), option: option)
     }
 
     /// Answer the prompt as it was shown: the hub refuses if what waits in
     /// the pane now is a different prompt.
-    func answer(_ id: String, record: String, since: String?, msg: String?, approve: Bool, block: String? = nil) async {
+    func answer(_ id: String, record: String, since: String?, msg: String?, approve: Bool, block: String? = nil, option: PromptOption? = nil) async {
+        let effectiveApprove = option?.isApprove ?? approve
         var body: [String: Any] = ["record": record, "updated_at": since ?? NSNull(), "msg": msg ?? NSNull(), "nonce": Self.pressNonce()]
         if let block, !block.isEmpty { body["block"] = block }
-        guard let r = await act("/api/dockets/\(id)/\(approve ? "approve" : "deny")", body) else { return }
+        if let option {
+            body["option"] = option.n
+            body["option_label"] = option.label
+        }
+        guard let r = await act("/api/dockets/\(id)/\(effectiveApprove ? "approve" : "deny")", body) else { return }
         if r["cleared"].bool {
-            toast("\(approve ? "Approved" : "Denied")\(msg.map { ": \($0)" } ?? "")")
+            let verb = effectiveApprove ? "Approved" : "Denied"
+            let detail: String
+            if let option, option.kind != "approve", option.kind != "deny" {
+                detail = " (\(option.label))"
+            } else {
+                detail = msg.map { ": \($0)" } ?? ""
+            }
+            toast("\(verb)\(detail)")
         } else {
             toast("Sent, but the prompt is still showing. Look at the pane.", error: true)
         }

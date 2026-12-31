@@ -399,6 +399,7 @@ impl SimSandbox {
                             kind: "permission".into(),
                             words: Some("Allow command?".into()),
                             digest: Digest::of(b"Allow command?"),
+                            options: Vec::new(),
                         }),
                     });
                 }
@@ -1761,7 +1762,14 @@ mod tests {
             bindings::answer(
                 &shared,
                 b.binding_id,
-                &bindings::AnswerRequest { nonce, generation: b.generation, prompt: Digest::of(b"prompt"), choice: crate::execution::input::AnswerChoice::Approve },
+                &bindings::AnswerRequest {
+                    nonce,
+                    generation: b.generation,
+                    prompt: Digest::of(b"prompt"),
+                    choice: crate::execution::input::AnswerChoice::Approve,
+                    option: None,
+                    option_label: None,
+                },
                 bindings::Shown::default(),
             )
             .await

@@ -862,7 +862,7 @@ pub async fn run_p04(cfg: &P04Config) -> Result<P04Report> {
         let words = format!("Allow Bash: cargo test --p04-{i:02}?");
         let words_sha = approve::prompt_sha256(&words);
         let digest = approve::prompt_digest(&record, &prompt_at, Some(&words_sha));
-        let prompt = PromptSeen { kind: "permission".into(), record, updated_at: prompt_at.clone(), words: Some(words), digest: digest.clone() };
+        let prompt = PromptSeen { kind: "permission".into(), record, updated_at: prompt_at.clone(), words: Some(words), digest: digest.clone(), options: Vec::new() };
         workers[w_idx].set_pane_prompt(&blk, "blocked", Some(prompt));
         workers[w_idx].emit_attempt_event(att, &EventBody::Waiting { reason: ReasonCode::PermissionPrompt, prompt: Some(digest.clone()) })?;
         perm_targets.push((w_idx, run_id, att, bid, bgen, digest, blk));

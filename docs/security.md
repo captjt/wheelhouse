@@ -47,9 +47,16 @@ changed, has no time to tell it from a later one, or isn't the only
 prompt waiting in that pane (a subagent's included). Antigravity's and
 Codex's keys depend on the prompt, so their screen is read too, and
 nothing is sent unless it shows a prompt Wheelhouse positively verifies:
-for Antigravity, a tool prompt whose "1." is a "Yes" (never one that
-always allows) and whose last option is a "No", or trusting a folder with
-the cursor on "Yes"; for Codex, either an approval overlay ending in
+for Antigravity, a numbered tool prompt (`1..=N`, `2 <= N <= 9`) whose `1.`
+is a one-time `"Yes"` (never persistent or always-allow), whose options
+each have plain text and verified `approve`/`always_allow`/`deny`/`always_deny`
+kinds, and that includes a plain `"No"` row (plain Approve presses `1`,
+plain Deny presses the plain `"No"` option's digit so file edits where `agy`
+disables `Esc` still deny cleanly, and selecting an explicit option such as
+`2` or `3` re-verifies the exact option number, decision kind, and full label
+against the live screen before pressing its digit and records `option` and
+`option_label` on the docket's signed `approval` entry), or trusting a folder
+with the cursor on `"Yes"`; for Codex, either an approval overlay ending in
 `Press enter to confirm or esc to cancel` with a known approval header,
 consecutive numbered options `1..=N` with one cursor, a strictly one-time
 allow on `1.` (never persistent, session, `don't ask again`, or full

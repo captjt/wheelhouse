@@ -250,6 +250,7 @@ impl Mac {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(&agent, bin.join("codex")).unwrap();
+        std::os::unix::fs::symlink(&agent, bin.join("agy")).unwrap();
         let world_path = dir.0.join("world.json");
         std::fs::write(&world_path, json!({ "sessions": [], "exec_argv": true, "host_id": "host-mbp", "instance_id": "rex-boot-1", "home": dir.0 }).to_string()).unwrap();
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-rex");
@@ -1172,6 +1173,8 @@ async fn sprint4_unmanaged_pane_auto_adopt_prompt_answer_rpc_restart_and_opt_out
             generation,
             prompt: prompt_digest,
             choice: crate::execution::input::AnswerChoice::Approve,
+            option: None,
+            option_label: None,
         },
         crate::control::bindings::Shown::default(),
     )

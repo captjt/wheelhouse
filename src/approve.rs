@@ -7,17 +7,25 @@
 //! entry on the docket, witnessed by the hub.
 
 use anyhow::{Result, anyhow, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 
 use crate::execution::ids::Digest;
+pub use crate::execution::input::{OptionKind, PromptOption};
 use crate::hub::{Shared, Who};
 use crate::mirror::{Record, app_name};
 use crate::runtime;
 
+/// Resolved key sequence and audited option metadata for answering a prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedAnswer {
+    pub keys: &'static [&'static str],
+    pub option: Option<PromptOption>,
+}
+
 /// The prompt as the app showed it.
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Seen {
     pub record: String,
     pub updated_at: Option<String>,
@@ -35,6 +43,13 @@ pub struct Seen {
     /// press sent twice goes in once. The hub makes one when it's missing.
     #[serde(default)]
     pub nonce: Option<String>,
+    /// Explicit 1-based option selected on a multi-option permission prompt
+    /// (e.g. Antigravity's `1..=N`), verified against `option_label` on screen.
+    #[serde(default)]
+    pub option: Option<u8>,
+    /// Exact option label the person saw when selecting `option`.
+    #[serde(default)]
+    pub option_label: Option<String>,
 }
 
 /// The hex sha256 of a prompt's text: what another Mac's hub sends to say
@@ -133,6 +148,66 @@ pub fn keys_for(app: &str, screen: &str) -> Option<Keys> {
     }
 }
 
+/// Resolve the exact keys (and optional audited [`PromptOption`]) to press for
+/// `app` on `screen`, given `approve` and an optional explicit `(option, option_label)`
+/// selection. Fails closed (`None`) on any unrecognized overlay, hidden character,
+/// option/label drift, or option/decision disagreement.
+pub fn resolve_answer(app: &str, screen: &str, approve: bool, option: Option<u8>, option_label: Option<&str>) -> Option<ResolvedAnswer> {
+    match option {
+        None => {
+            if option_label.is_some() {
+                return None;
+            }
+            if app == "agy" {
+                let p = parse_agy_prompt(screen)?;
+                if approve {
+                    return Some(ResolvedAnswer { keys: p.approve_keys, option: p.options.first().cloned() });
+                }
+                let deny_opt = p.options.iter().find(|o| o.kind == OptionKind::Deny).cloned();
+                return Some(ResolvedAnswer { keys: p.deny_keys, option: deny_opt });
+            }
+            let (yes, no) = keys_for(app, screen)?;
+            Some(ResolvedAnswer { keys: if approve { yes } else { no }, option: None })
+        }
+        Some(n) => {
+            let seen_label = option_label.map(str::trim).filter(|s| !s.is_empty())?;
+            if !plain(Some(seen_label)) || app != "agy" {
+                return None;
+            }
+            let p = parse_agy_prompt(screen)?;
+            let opt = p.options.into_iter().find(|o| o.n == n)?;
+            if opt.kind.is_approve() != approve {
+                return None;
+            }
+            if !crate::picker::same_words(&opt.label, seen_label) {
+                return None;
+            }
+            let keys = digit_key(opt.n)?;
+            Some(ResolvedAnswer { keys, option: Some(opt) })
+        }
+    }
+}
+
+/// Validate a permission prompt option list (e.g. from a remote worker's `PromptSeen`)
+/// before exposing it: bounded count (`2..=9`), consecutive `1..=N`, plain non-empty
+/// labels (`<= 512` bytes), option `1.` strictly one-time `Approve`, and at least one
+/// plain `Deny` option.
+pub fn valid_prompt_options(options: &[PromptOption]) -> bool {
+    const MAX_LABEL: usize = 512;
+    if options.is_empty() {
+        return true;
+    }
+    if !(2..=9).contains(&options.len()) {
+        return false;
+    }
+    let consecutive = options.iter().enumerate().all(|(i, o)| usize::from(o.n) == i + 1);
+    let labels_ok = options.iter().all(|o| !o.label.trim().is_empty() && o.label.len() <= MAX_LABEL && plain(Some(&o.label)));
+    let first_ok = options.first().is_some_and(|o| o.kind == OptionKind::Approve);
+    let last_ok = options.last().is_some_and(|o| matches!(o.kind, OptionKind::Deny | OptionKind::AlwaysDeny));
+    let has_plain_deny = options.iter().any(|o| o.kind == OptionKind::Deny);
+    consecutive && labels_ok && first_ok && last_ok && has_plain_deny
+}
+
 /// Codex startup OSC 7501 record ids that report `blocked` + `kind=permission`
 /// but are not permission approvals (e.g. "Hooks need review", update notice).
 pub fn codex_non_approval_record(id: &str) -> bool {
@@ -184,57 +259,219 @@ pub fn claude_keys(screen: &str) -> Option<Keys> {
     }
 }
 
+fn digit_key(n: u8) -> Option<&'static [&'static str]> {
+    match n {
+        1 => Some(&["1"]),
+        2 => Some(&["2"]),
+        3 => Some(&["3"]),
+        4 => Some(&["4"]),
+        5 => Some(&["5"]),
+        6 => Some(&["6"]),
+        7 => Some(&["7"]),
+        8 => Some(&["8"]),
+        9 => Some(&["9"]),
+        _ => None,
+    }
+}
+
+struct AgyPrompt {
+    approve_keys: &'static [&'static str],
+    deny_keys: &'static [&'static str],
+    options: Vec<PromptOption>,
+}
+
+/// Parse one numbered option row from an Antigravity permission prompt:
+/// `(number_column, has_cursor, option_number, label_text)`.
+fn parse_agy_option_line(l: &str) -> Option<(usize, bool, u8, &str)> {
+    let spaces = l.bytes().take_while(|&b| b == b' ').count();
+    let rest = &l[spaces..];
+    let (selected, after_cursor, col) = if let Some(r) = rest.strip_prefix("> ") {
+        (true, r, spaces + 2)
+    } else if let Some(r) = rest.strip_prefix("› ") {
+        (true, r, spaces + 2)
+    } else {
+        (false, rest, spaces)
+    };
+    if col > 4 {
+        return None;
+    }
+    let digits = after_cursor.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits != 1 {
+        return None;
+    }
+    let num: u8 = after_cursor[..digits].parse().ok()?;
+    if num == 0 {
+        return None;
+    }
+    let label = after_cursor[digits..].strip_prefix(". ")?;
+    Some((col, selected, num, label))
+}
+
+fn is_agy_persistent_allow(lower: &str) -> bool {
+    const PERSISTENT: [&str; 11] =
+        ["always", "persist", "settings", "conversation", "session", "for this task", "auto mode", "until exit", "until you exit", "non-workspace", "what to do"];
+    PERSISTENT.iter().any(|k| lower.contains(k))
+}
+
+fn is_agy_persistent_deny(lower: &str) -> bool {
+    const PERSISTENT: [&str; 5] = ["always", "persist", "settings", "conversation", "session"];
+    PERSISTENT.iter().any(|k| lower.contains(k))
+}
+
+fn classify_agy_option(num: u8, label: &str) -> Option<OptionKind> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || !plain(Some(trimmed)) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Options that prompt for follow-up free-text ("... and tell X what to do ...")
+    // open an editor box rather than submitting outright on a single digit.
+    if lower.contains("what to do") {
+        return None;
+    }
+    if num == 1 {
+        return (trimmed.starts_with("Yes") && !is_agy_persistent_allow(&lower)).then_some(OptionKind::Approve);
+    }
+    if trimmed.starts_with("Yes") {
+        return Some(OptionKind::AlwaysAllow);
+    }
+    if trimmed.starts_with("No") {
+        return Some(if is_agy_persistent_deny(&lower) { OptionKind::AlwaysDeny } else { OptionKind::Deny });
+    }
+    None
+}
+
+/// Parse consecutive numbered options `1..=N` immediately above an Antigravity
+/// footer, joining indented wrapped continuation lines into their owning
+/// option's full label. Returns `(first_option_index_in_above, options)`.
+fn parse_agy_options(above: &[&str]) -> Option<(usize, Vec<PromptOption>)> {
+    let mut opts: Vec<(u8, bool, String)> = Vec::new();
+    let mut opt_col: Option<usize> = None;
+    let mut wrap: Vec<(usize, &str)> = Vec::new();
+    let mut first_idx: Option<usize> = None;
+
+    for (i, &l) in above.iter().enumerate().rev() {
+        if let Some((col, selected, num, text)) = parse_agy_option_line(l)
+            && opt_col.is_none_or(|c| c == col)
+        {
+            if wrap.iter().any(|(sp, _)| *sp <= col) {
+                return None;
+            }
+            opt_col = Some(col);
+            let mut full = text.trim().to_string();
+            for (_, cont) in wrap.drain(..).rev() {
+                let c = cont.trim();
+                if !c.is_empty() {
+                    if !full.is_empty() {
+                        full.push(' ');
+                    }
+                    full.push_str(c);
+                }
+            }
+            opts.push((num, selected, full));
+            if num == 1 {
+                first_idx = Some(i);
+                break;
+            }
+            continue;
+        }
+        let spaces = l.bytes().take_while(|&b| b == b' ').count();
+        let rest = &l[spaces..];
+        let has_cursor = rest.starts_with("> ") || rest.starts_with("› ");
+        let min_indent = opt_col.map_or(3, |c| c + 1);
+        if has_cursor || spaces < min_indent || wrap.len() >= 8 {
+            return None;
+        }
+        wrap.push((spaces, rest));
+    }
+
+    let first_idx = first_idx?;
+    if !wrap.is_empty() {
+        return None;
+    }
+    opts.reverse();
+    let consecutive = opts.iter().enumerate().all(|(i, (n, _, _))| usize::from(*n) == i + 1);
+    let cursor_count = opts.iter().filter(|(_, sel, _)| *sel).count();
+    if !consecutive || !(2..=9).contains(&opts.len()) || cursor_count != 1 {
+        return None;
+    }
+    let mut parsed = Vec::with_capacity(opts.len());
+    for (num, _, label) in opts {
+        let kind = classify_agy_option(num, &label)?;
+        parsed.push(PromptOption { n: num, label, kind });
+    }
+    if !valid_prompt_options(&parsed) {
+        return None;
+    }
+    Some((first_idx, parsed))
+}
+
+fn agy_trailing_is_status(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() || !plain(Some(t)) {
+        return false;
+    }
+    // Reject anything below the footer that looks like an active composer,
+    // picker input box, or non-prompt UI.
+    !(t == ">" || t.starts_with("> ") || t.contains("? for shortcuts") || t == "Your answer:" || t.contains("Press up to edit"))
+}
+
+/// Parse an Antigravity permission prompt or workspace trust dialog at the
+/// bottom of `screen`. Both [`agy_keys`], [`agy_options`], and
+/// [`resolve_answer`] flow through this single fail-closed parser so displayed
+/// options and pressed keys can never disagree.
+fn parse_agy_prompt(screen: &str) -> Option<AgyPrompt> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    // The footer sits near the bottom, above the status bar (plus optional
+    // warning/custom status lines such as `Esc disabled during file edits`).
+    let foot_floor = lines.len().saturating_sub(5);
+    let at = (foot_floor..lines.len()).rev().find(|&i| lines[i].trim_start().starts_with("↑/↓ Navigate"))?;
+    if !plain(Some(lines[at])) || lines[at].contains("esc Skip") || lines[at].trim_end().ends_with("esc Back") {
+        return None;
+    }
+    if !lines[at + 1..].iter().all(|l| agy_trailing_is_status(l)) {
+        return None;
+    }
+    let above = &lines[at.saturating_sub(40)..at];
+    if let [.., yes, no] = above
+        && *yes == "> Yes, I trust this folder"
+        && no.trim() == "No, exit"
+    {
+        return Some(AgyPrompt { approve_keys: &["enter"], deny_keys: &["escape"], options: Vec::new() });
+    }
+    let (first_idx, options) = parse_agy_options(above)?;
+    let ask = first_idx.checked_sub(1).map(|q| above[q])?;
+    if !ask.trim_end().ends_with('?') || !plain(Some(ask)) {
+        return None;
+    }
+    let deny_opt = options.iter().find(|o| o.kind == OptionKind::Deny)?;
+    let deny_keys = digit_key(deny_opt.n)?;
+    Some(AgyPrompt { approve_keys: &["1"], deny_keys, options })
+}
+
 /// The keys for the Antigravity prompt at the bottom of `screen`, if it's
-/// one Wheelhouse knows. Esc denies either one, as in the pane.
+/// one Wheelhouse knows.
 ///
-/// - A tool's ("Run this command?", "Allow creation of this file?"): its
-///   numbered options start at "1. Yes…" and end with "No…". A digit picks
-///   its option outright; "No" (or Esc) stops the turn, as Claude Code's does.
+/// - A tool's ("Run this command?", "Allow creation of this file?", "Accept
+///   this file edit?", etc.): its numbered options start at "1. Yes…" (one-time
+///   allow) and end with "No…". Approving sends `"1"`; denying sends the plain
+///   `No` option's digit (e.g. `"2"` or `"4"`), which also works on file edits
+///   where `agy` disables `Esc`.
 /// - "Do you trust the contents of this project?" on a new folder: no
 ///   numbers, so Enter takes "Yes, I trust this folder" only while the
 ///   cursor is on it. Esc there is its "No, exit": Antigravity quits.
 ///
 /// Anything else (its question picker, a prompt it adds later) gets no keys.
 pub fn agy_keys(screen: &str) -> Option<Keys> {
-    let lines: Vec<&str> = screen.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
-    // The footer, with the status bar under it.
-    let foot = lines.len().saturating_sub(2);
-    let at = (foot..lines.len()).rev().find(|&i| lines[i].trim_start().starts_with("↑/↓ Navigate"))?;
-    if lines[at].contains("esc Skip") {
-        return None;
-    }
-    let above = &lines[at.saturating_sub(20)..at];
-    if let [.., yes, no] = above
-        && *yes == "> Yes, I trust this folder"
-        && no.trim() == "No, exit"
-    {
-        return Some((&["enter"], &["escape"]));
-    }
-    // The options, from the footer up to "1.": a wrapped option's lines sit further in.
-    let mut opts: Vec<(u8, &str)> = Vec::new();
-    let mut ask = None;
-    for (i, l) in above.iter().enumerate().rev() {
-        let t = l.trim_start();
-        let indent = l.len() - t.len();
-        let t = t.strip_prefix("> ").unwrap_or(t);
-        let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        match t[digits..].strip_prefix(". ").filter(|_| indent <= 2 && (1..=2).contains(&digits)) {
-            Some(label) => {
-                opts.push((t[..digits].parse().ok()?, label));
-                if t.starts_with("1.") {
-                    ask = i.checked_sub(1).map(|q| above[q]);
-                    break;
-                }
-            }
-            None if opts.is_empty() || indent <= 2 => return None,
-            None => {}
-        }
-    }
-    opts.reverse();
-    let counts = opts.iter().enumerate().all(|(i, (n, _))| *n as usize == i + 1);
-    let (first, last) = (opts.first()?.1, opts.last()?.1);
-    (counts && opts.len() >= 2 && first.starts_with("Yes") && !first.contains("always") && last.starts_with("No") && ask.is_some_and(|q| q.trim_end().ends_with('?')))
-        .then_some((&["1"], &["escape"]))
+    parse_agy_prompt(screen).map(|p| (p.approve_keys, p.deny_keys))
+}
+
+/// Numbered permission options shown by an Antigravity prompt at the bottom of
+/// `screen`, or `None` when the screen isn't a verified numbered Antigravity
+/// permission prompt (including its unnumbered trust dialog and question picker).
+pub fn agy_options(screen: &str) -> Option<Vec<PromptOption>> {
+    let p = parse_agy_prompt(screen)?;
+    (!p.options.is_empty()).then_some(p.options)
 }
 
 struct CodexOption {
@@ -702,8 +939,14 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
     if !answers(&app) {
         bail!("Wheelhouse doesn't answer {}'s prompts yet. Answer it in {where_}.", app_name(&app));
     }
-    if !plain(seen.msg.as_deref()) {
+    if !plain(seen.msg.as_deref()) || !plain(seen.option_label.as_deref()) {
         bail!("That prompt has characters in it that don't show, so what you'd approve isn't what you read. Answer it in {where_}.");
+    }
+    if seen.option.is_some() && seen.option_label.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        bail!("That option is missing its label, so Wheelhouse won't guess which key to press. Answer it in {where_}.");
+    }
+    if seen.option.is_none() && seen.option_label.is_some() {
+        bail!("That option label has no option number, so Wheelhouse won't press keys there. Answer it in {where_}.");
     }
     // One answer per pane at a time, held until the prompt goes away.
     let Some(_answering) = Answering::take(&block) else {
@@ -754,14 +997,17 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
         }
         None => String::new(),
     };
-    let (yes, no) = keys_for(&app, &screen).ok_or_else(|| {
-        if app == "claude-code" {
+    let resolved = resolve_answer(&app, &screen, approve, seen.option, seen.option_label.as_deref()).ok_or_else(|| {
+        if seen.option.is_some() {
+            anyhow!("That option changed on {}'s screen since you saw it, so nothing was sent. Answer it in {where_}.", app_name(&app))
+        } else if app == "claude-code" {
             anyhow!("Wheelhouse can't read Claude Code's trust question on the pane's screen, so it won't press keys there. Answer it in {where_}.")
         } else {
             anyhow!("Wheelhouse can't read {}'s prompt on the pane's screen, so it won't press keys there. Answer it in {where_}.", app_name(&app))
         }
     })?;
-    let keys = if approve { yes } else { no };
+    let keys = resolved.keys;
+    let chosen_option = resolved.option;
     // From here a key may have gone in, whatever fails.
     runtime::for_id(&block).keys(&session, &block, keys).await.map_err(|e| anyhow!("{e:#}. The key may have gone in: look at the pane before answering again."))?;
     // The key went in: say so even if the record can't be written now.
@@ -769,6 +1015,11 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
         let mut core = shared.lock();
         let owner = core.owner.clone();
         let mut data = json!({ "decision": verb, "by": owner, "kind": "permission", "record": seen.record, "keys": keys, "block": block });
+        if let Some(opt) = &chosen_option {
+            data["option"] = json!(opt.n);
+            data["option_label"] = json!(opt.label);
+            data["option_kind"] = json!(opt.kind.as_str());
+        }
         // Answered with nothing said of what it asked: the record says so.
         if wordless(live_msg.as_deref()) {
             data["wordless"] = json!(true);
@@ -783,15 +1034,22 @@ pub async fn answer(shared: &Shared, docket: &str, approve: bool, seen: &Seen) -
     };
 
     // Say whether the prompt went away.
+    let mut resp = json!({ "answer": verb, "cleared": false, "recorded": recorded, "now": "still waiting after 5s" });
+    if let Some(opt) = &chosen_option {
+        resp["option"] = json!(opt.n);
+        resp["option_label"] = json!(opt.label);
+    }
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let Ok(records) = live_records(&session, &block).await else { continue };
         let r = records.into_iter().find(|r| r.id == seen.record);
         if r.as_ref().is_none_or(|r| r.state != "blocked" || r.updated_at != seen.updated_at) {
-            return Ok(json!({ "answer": verb, "cleared": true, "recorded": recorded, "now": describe(r.as_ref()) }));
+            resp["cleared"] = json!(true);
+            resp["now"] = json!(describe(r.as_ref()));
+            return Ok(resp);
         }
     }
-    Ok(json!({ "answer": verb, "cleared": false, "recorded": recorded, "now": "still waiting after 5s" }))
+    Ok(resp)
 }
 
 /// Approve or deny through the worker that holds the pane: the
@@ -804,7 +1062,7 @@ async fn answer_remote(shared: &Shared, approve: bool, seen: &Seen, b: &crate::c
     use crate::control::bindings::{AnswerRequest, Shown};
     use crate::execution::ids::DeliveryId;
     let verb = if approve { "approve" } else { "deny" };
-    if !plain(seen.msg.as_deref()) {
+    if !plain(seen.msg.as_deref()) || !plain(seen.option_label.as_deref()) {
         bail!("That prompt has characters in it that don't show, so what you'd approve isn't what you read. Answer it in Rex.");
     }
     let Some(prompt) = digest_seen(seen) else {
@@ -814,11 +1072,26 @@ async fn answer_remote(shared: &Shared, approve: bool, seen: &Seen, b: &crate::c
     let nonce = seen.nonce.as_deref().and_then(|n| DeliveryId::parse(n).ok()).unwrap_or_else(|| DeliveryId(crate::control::store::new_id()));
     let choice = if approve { crate::execution::input::AnswerChoice::Approve } else { crate::execution::input::AnswerChoice::Deny };
     let by = json!(shared.lock().owner.clone());
-    let shown = Shown { record: Some(seen.record.clone()).filter(|r| !r.is_empty()), words: seen.msg.clone().filter(|m| !wordless(Some(m))), by: Some(by) };
-    let req = AnswerRequest { nonce, generation: b.generation, prompt, choice };
+    let shown = Shown {
+        record: Some(seen.record.clone()).filter(|r| !r.is_empty()),
+        words: seen.msg.clone().filter(|m| !wordless(Some(m))),
+        by: Some(by),
+        option: seen.option,
+        option_label: seen.option_label.clone(),
+    };
+    let req = AnswerRequest { nonce, generation: b.generation, prompt, choice, option: seen.option, option_label: seen.option_label.clone() };
     let a = crate::control::bindings::answer(shared, b.binding_id, &req, shown).await.map_err(|e| anyhow!(e.message))?;
     match a.result {
-        "confirmed" => Ok(json!({ "answer": verb, "cleared": a.cleared, "recorded": true, "now": if a.cleared { "answered" } else { "still waiting" }, "binding": b.binding_id })),
+        "confirmed" => {
+            let mut resp = json!({ "answer": verb, "cleared": a.cleared, "recorded": true, "now": if a.cleared { "answered" } else { "still waiting" }, "binding": b.binding_id });
+            if let Some(n) = seen.option {
+                resp["option"] = json!(n);
+            }
+            if let Some(lbl) = &seen.option_label {
+                resp["option_label"] = json!(lbl);
+            }
+            Ok(resp)
+        }
         "uncertain" => bail!("{}", a.why.unwrap_or_default()),
         _ => bail!("{}", a.why.unwrap_or_else(|| "Nothing was sent.".into())),
     }
@@ -834,7 +1107,7 @@ mod tests {
 
     #[test]
     fn only_the_prompt_you_saw_is_answered() {
-        let seen = Seen { record: String::new(), updated_at: Some("t1".into()), msg: Some("Bash: ls".into()), block: None, prompt_sha256: None, nonce: None };
+        let seen = Seen { record: String::new(), updated_at: Some("t1".into()), msg: Some("Bash: ls".into()), ..Default::default() };
         assert!(same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls", "t1")), &seen));
         assert!(!same_prompt(Some(&rec("blocked", Some("permission"), "Bash: rm -rf /", "t1")), &seen), "another command");
         assert!(!same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls", "t2")), &seen), "asked again since");
@@ -850,7 +1123,7 @@ mod tests {
     /// must hash to it, have words, and be the same generation.
     #[test]
     fn a_prompt_seen_on_another_mac_is_matched_by_its_hash() {
-        let hashed = |h: String| Seen { record: String::new(), updated_at: Some("t1".into()), msg: None, block: None, prompt_sha256: Some(h), nonce: None };
+        let hashed = |h: String| Seen { record: String::new(), updated_at: Some("t1".into()), msg: None, prompt_sha256: Some(h), ..Default::default() };
         let seen = hashed(prompt_sha256("Bash: ls"));
         assert!(same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls", "t1")), &seen));
         assert!(!same_prompt(Some(&rec("blocked", Some("permission"), "Bash: ls ", "t1")), &seen), "one byte more");
@@ -958,27 +1231,117 @@ mod tests {
 
     #[test]
     fn antigravity_keys_come_from_its_screen() {
-        let tool = Some((&["1"][..], &["escape"][..]));
-        assert_eq!(agy_keys(&agy("command")), tool, "Run this command?");
-        assert_eq!(agy_keys(&agy("edit")), tool, "Allow creation of this file?");
+        let cmd = agy("command");
+        assert_eq!(agy_keys(&cmd), Some((&["1"][..], &["4"][..])), "Run this command?");
+        let cmd_opts = agy_options(&cmd).expect("command 4 options");
+        assert_eq!(cmd_opts.len(), 4);
+        assert_eq!(cmd_opts[0], PromptOption { n: 1, label: "Yes, run command".into(), kind: OptionKind::Approve });
+        assert_eq!(
+            cmd_opts[1],
+            PromptOption { n: 2, label: "Yes, and always allow in this conversation for commands that start with 'echo three > f.txt'".into(), kind: OptionKind::AlwaysAllow }
+        );
+        assert_eq!(
+            cmd_opts[2],
+            PromptOption {
+                n: 3,
+                label: "Yes, and always allow for commands that start with 'echo three > f.txt' (Persist to settings.json)".into(),
+                kind: OptionKind::AlwaysAllow
+            }
+        );
+        assert_eq!(cmd_opts[3], PromptOption { n: 4, label: "No, cancel".into(), kind: OptionKind::Deny });
+
+        // 2-option file creation prompt: deny uses "2" (works even when agy disables Esc on file edits).
+        let edit = agy("edit");
+        assert_eq!(agy_keys(&edit), Some((&["1"][..], &["2"][..])), "Allow creation of this file?");
+        let edit_opts = agy_options(&edit).expect("edit 2 options");
+        assert_eq!(edit_opts.len(), 2);
+        assert_eq!(edit_opts[0].kind, OptionKind::Approve);
+        assert_eq!(edit_opts[1], PromptOption { n: 2, label: "No, deny creation".into(), kind: OptionKind::Deny });
+
+        // 4-option outside-workspace file edit with `Esc disabled during file edits` warning line.
+        let edit_out = agy("edit-outside");
+        assert_eq!(agy_keys(&edit_out), Some((&["1"][..], &["4"][..])), "Accept this file edit?");
+        let out_opts = agy_options(&edit_out).expect("edit-outside 4 options");
+        assert_eq!(out_opts.len(), 4);
+        assert_eq!(out_opts[0], PromptOption { n: 1, label: "Yes, accept this change".into(), kind: OptionKind::Approve });
+        assert_eq!(out_opts[1].kind, OptionKind::AlwaysAllow);
+        assert_eq!(out_opts[2].kind, OptionKind::AlwaysAllow);
+        assert_eq!(out_opts[3], PromptOption { n: 4, label: "No, reject this change".into(), kind: OptionKind::Deny });
+
+        // 4-option MCP/tool call prompt with wrapped option 3 joined into full label.
+        let tool_call = agy("tool");
+        assert_eq!(agy_keys(&tool_call), Some((&["1"][..], &["4"][..])), "Allow calling this tool?");
+        let tool_opts = agy_options(&tool_call).expect("tool 4 options");
+        assert_eq!(tool_opts[2].label, "Yes, and always allow tool 'github/list_pull_requests' (Persist to settings.json)");
+        assert_eq!(tool_opts[3], PromptOption { n: 4, label: "No, deny tool call".into(), kind: OptionKind::Deny });
+
+        // Unnumbered folder trust dialog: Enter / Escape, no numbered options list.
         assert_eq!(agy_keys(&agy("trust")), Some((&["enter"][..], &["escape"][..])), "Trust this folder?");
+        assert_eq!(agy_options(&agy("trust")), None);
         // The cursor moved to "No, exit": Enter would quit it.
         assert_eq!(agy_keys(&agy("trust").replace("> Yes, I trust", "  Yes, I trust").replace("  No, exit", "> No, exit")), None);
+
+        // Cursor moved down to option 2 still parses cleanly and resolves every option.
+        let cmd_cursor2 = cmd.replace("> 1. Yes, run command", "  1. Yes, run command").replace("  2. Yes, and always allow", "> 2. Yes, and always allow");
+        assert_eq!(agy_keys(&cmd_cursor2), Some((&["1"][..], &["4"][..])));
+        assert_eq!(agy_options(&cmd_cursor2), Some(cmd_opts.clone()));
+
+        // A long option wrapped onto a line further in is joined cleanly (including the last option).
+        let wrapped = cmd.replace("(Persist to settings.json)", "\n     (Persist to settings.json)");
+        assert_eq!(agy_keys(&wrapped), Some((&["1"][..], &["4"][..])));
+        assert_eq!(agy_options(&wrapped).unwrap()[2].label, cmd_opts[2].label);
+        let wrapped_last = cmd.replace("  4. No, cancel", "  4. No, cancel\n     this command");
+        assert_eq!(agy_options(&wrapped_last).unwrap()[3].label, "No, cancel this command");
+
+        // 5-option prompt with AlwaysDeny: default deny still picks plain Deny ("4"), never AlwaysDeny ("5").
+        let with_always_deny =
+            cmd.replace("  4. No, cancel", "  4. No, cancel\n  5. No, and always deny for commands that start with 'echo three > f.txt' (Persist to settings.json)");
+        assert_eq!(agy_keys(&with_always_deny), Some((&["1"][..], &["4"][..])));
+        let opts5 = agy_options(&with_always_deny).expect("5 options");
+        assert_eq!(opts5[3].kind, OptionKind::Deny);
+        assert_eq!(opts5[4].kind, OptionKind::AlwaysDeny);
+
+        // resolve_answer: explicit options 1..=5 require exact label match + agreeing decision.
+        assert_eq!(resolve_answer("agy", &cmd, true, Some(1), Some("Yes, run command")).map(|r| r.keys), Some(&["1"][..]));
+        assert_eq!(resolve_answer("agy", &cmd, true, Some(2), Some(&cmd_opts[1].label)).map(|r| r.keys), Some(&["2"][..]));
+        assert_eq!(resolve_answer("agy", &cmd, true, Some(3), Some(&cmd_opts[2].label)).map(|r| r.keys), Some(&["3"][..]));
+        assert_eq!(resolve_answer("agy", &cmd, false, Some(4), Some("No, cancel")).map(|r| r.keys), Some(&["4"][..]));
+        assert_eq!(resolve_answer("agy", &with_always_deny, false, Some(5), Some(&opts5[4].label)).map(|r| r.keys), Some(&["5"][..]));
+        // Plain approve/deny (option == None) still works cleanly.
+        assert_eq!(resolve_answer("agy", &cmd, true, None, None).map(|r| r.keys), Some(&["1"][..]));
+        assert_eq!(resolve_answer("agy", &cmd, false, None, None).map(|r| r.keys), Some(&["4"][..]));
+        assert_eq!(resolve_answer("agy", &edit_out, false, None, None).map(|r| r.keys), Some(&["4"][..]));
+        // Fail-closed guards on resolve_answer.
+        assert_eq!(resolve_answer("agy", &cmd, false, Some(2), Some(&cmd_opts[1].label)), None, "approve option with deny decision");
+        assert_eq!(resolve_answer("agy", &cmd, true, Some(4), Some("No, cancel")), None, "deny option with approve decision");
+        assert_eq!(resolve_answer("agy", &cmd, true, Some(2), Some("Yes, and always allow rm -rf")), None, "drifted option label");
+        assert_eq!(resolve_answer("agy", &cmd, true, Some(2), None), None, "missing option label");
+        assert_eq!(resolve_answer("agy", &cmd, true, Some(2), Some("   ")), None, "blank option label");
+        assert_eq!(resolve_answer("agy", &cmd, true, None, Some("Yes, run command")), None, "stray option label without option number");
+        assert_eq!(resolve_answer("claude-code", &cmd, true, Some(2), Some(&cmd_opts[1].label)), None, "explicit option only for agy");
+
         // Its question picker isn't a permission prompt.
         assert_eq!(agy_keys(&agy("multi")), None);
         assert_eq!(agy_keys(&agy("last")), None);
         // A prompt whose first option isn't "Yes", or that ends without a "No".
-        assert_eq!(agy_keys(&agy("edit").replace("1. Yes, allow", "1. Allow")), None);
-        assert_eq!(agy_keys(&agy("edit").replace("2. No, deny", "2. Skip")), None);
+        assert_eq!(agy_keys(&edit.replace("1. Yes, allow", "1. Allow")), None);
+        assert_eq!(agy_keys(&edit.replace("2. No, deny", "2. Skip")), None);
         // "1" would allow it for good.
-        assert_eq!(agy_keys(&agy("edit").replace("1. Yes, allow creation", "1. Yes, and always allow edits")), None);
+        assert_eq!(agy_keys(&edit.replace("1. Yes, allow creation", "1. Yes, and always allow edits")), None);
+        // Plan-mode follow-up text options fail closed.
+        assert_eq!(agy_keys(&cmd.replace("  4. No, cancel", "  4. No, and tell Antigravity what to do differently")), None);
+        // Missing cursor fails closed.
+        assert_eq!(agy_keys(&cmd.replace("> 1. Yes, run command", "  1. Yes, run command")), None);
+        // Hidden character inside option label or question fails closed.
+        assert_eq!(agy_keys(&cmd.replace("echo three", "echo\u{202E}three")), None);
+        assert_eq!(agy_options(&cmd.replace("Run this command?", "Run\u{200B} this command?")), None);
         // Something under the options that isn't the footer: not this prompt.
-        assert_eq!(agy_keys(&agy("command").replace("  4. No, cancel", "  4. No, cancel\nsomething else")), None);
+        assert_eq!(agy_keys(&cmd.replace("  4. No, cancel", "  4. No, cancel\nsomething else")), None);
+        // Old prompt stuck in scrollback above idle composer fails closed.
+        let scrollback = format!("{cmd}\n>\n? for shortcuts\n");
+        assert_eq!(agy_keys(&scrollback), None);
         assert_eq!(agy_keys(""), None);
         assert_eq!(agy_keys("idle\n>\n? for shortcuts"), None);
-        // A long option wrapped onto a line further in is still that option.
-        let wrapped = agy("command").replace("(Persist to settings.json)", "\n     (Persist to settings.json)");
-        assert_eq!(agy_keys(&wrapped), tool);
     }
 
     fn codex(name: &str) -> String {
@@ -1099,7 +1462,7 @@ mod tests {
         assert_eq!(digest_of(&raw_rec), None, "raw wordless empty-id record has no digest");
         let sum = codex_prompt_summary(&cmd).unwrap();
         let d = digest_of_with_words(&raw_rec, Some(&sum)).expect("digest with derived summary");
-        let seen = Seen { record: String::new(), updated_at: Some("2026-12-29T16:50:14Z".into()), msg: Some(sum), block: None, prompt_sha256: None, nonce: None };
+        let seen = Seen { record: String::new(), updated_at: Some("2026-12-29T16:50:14Z".into()), msg: Some(sum), ..Default::default() };
         assert_eq!(digest_seen(&seen), Some(d));
     }
 }

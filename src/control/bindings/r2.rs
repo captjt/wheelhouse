@@ -41,6 +41,8 @@ async fn r2_the_ttl_is_checked_again_right_before_the_key() {
         generation: bound.generation,
         prompt: digest("perm-1", "2099-12-13T10:00:01Z", "Bash: ls"),
         choice: AnswerChoice::Approve,
+        option: None,
+        option_label: None,
         issued_at_ms: crate::time::unix_ms() as u64 - 28_500,
         ttl_ms: 30_000,
     };
@@ -119,6 +121,8 @@ async fn r2_a_nonce_is_one_control_planes_never_anothers() {
         generation: 1,
         prompt: digest("perm-6", "2099-12-13T10:00:06Z", "Bash: ls"),
         choice: AnswerChoice::Approve,
+        option: None,
+        option_label: None,
         issued_at_ms: crate::time::unix_ms() as u64,
         ttl_ms: 30_000,
     };

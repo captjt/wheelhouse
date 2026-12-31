@@ -125,10 +125,16 @@ pub(super) fn pane_state(records: &[crate::mirror::Record]) -> Option<String> {
 
 /// The single waiting permission prompt on a pane, with `approve::digest_of_with_words`
 /// so the control plane's answer route checks against the exact Rex record (plus
-/// screen-derived summary words for Codex's wordless OSC 7501 records).
+/// screen-derived summary words for Codex's wordless OSC 7501 records and
+/// screen-derived numbered options for Antigravity).
 /// Surfaced only for apps Wheelhouse answers; others take the no-action
 /// attention item.
-pub(super) fn pane_prompt_with(records: &[crate::mirror::Record], fallback_app: Option<&str>, derived_words: Option<&str>) -> Option<PromptSeen> {
+pub(super) fn pane_prompt_with(
+    records: &[crate::mirror::Record],
+    fallback_app: Option<&str>,
+    derived_words: Option<&str>,
+    options: Vec<crate::approve::PromptOption>,
+) -> Option<PromptSeen> {
     let waiting: Vec<&crate::mirror::Record> = records.iter().filter(|r| !r.is_wrapper() && r.state == "blocked").collect();
     if waiting.len() != 1 {
         return None;
@@ -163,24 +169,26 @@ pub(super) fn pane_prompt_with(records: &[crate::mirror::Record], fallback_app: 
     };
     let digest = crate::approve::digest_of_with_words(r, words.as_deref())?;
     let updated_at = r.updated_at.clone()?;
-    Some(PromptSeen { record: r.id.clone(), updated_at, kind: "permission".into(), words, digest })
+    let options = if app == Some("agy") && crate::approve::valid_prompt_options(&options) { options } else { Vec::new() };
+    Some(PromptSeen { record: r.id.clone(), updated_at, kind: "permission".into(), words, digest, options })
 }
 
 #[cfg(test)]
 #[allow(dead_code)]
 pub(super) fn pane_prompt(records: &[crate::mirror::Record]) -> Option<PromptSeen> {
-    pane_prompt_with(records, None, None)
+    pane_prompt_with(records, None, None, Vec::new())
 }
 
-/// Cache key `(block, record_id, updated_at)` when `p` is a Codex pane waiting
-/// on a single wordless permission prompt that needs screen-derived summary words.
-pub(super) fn codex_prompt_key(p: &super::observe::PaneView) -> Option<(String, String, String)> {
+/// Cache key `(app, (block, record_id, updated_at))` when `p` is a Codex pane
+/// waiting on a single wordless permission prompt or an Antigravity pane waiting
+/// on a permission prompt that benefits from screen capture.
+pub(super) fn prompt_screen_key(p: &super::observe::PaneView) -> Option<(String, (String, String, String))> {
     let waiting: Vec<&crate::mirror::Record> = p.records.iter().filter(|r| !r.is_wrapper() && r.state == "blocked").collect();
     if waiting.len() != 1 {
         return None;
     }
     let r = waiting[0];
-    if r.kind.as_deref() != Some("permission") || !crate::approve::wordless(r.msg.as_deref()) || crate::approve::codex_non_approval_record(&r.id) {
+    if r.kind.as_deref() != Some("permission") || !crate::approve::plain(r.msg.as_deref()) {
         return None;
     }
     let app = r
@@ -190,12 +198,17 @@ pub(super) fn codex_prompt_key(p: &super::observe::PaneView) -> Option<(String, 
         .or_else(|| p.records.iter().filter(|x| !x.is_wrapper()).find_map(|x| x.effective_app.as_deref().or(x.app.as_deref())))
         .map(crate::mirror::canonical_app)
         .map(str::to_string)
-        .or_else(|| pane_app(p));
-    if app.as_deref() != Some("codex") {
+        .or_else(|| pane_app(p))?;
+    let wanted = match app.as_str() {
+        "codex" => crate::approve::wordless(r.msg.as_deref()) && !crate::approve::codex_non_approval_record(&r.id),
+        "agy" => true,
+        _ => false,
+    };
+    if !wanted {
         return None;
     }
     let updated_at = r.updated_at.as_deref()?;
-    Some((p.block.clone(), r.id.clone(), updated_at.to_string()))
+    Some((app, (p.block.clone(), r.id.clone(), updated_at.to_string())))
 }
 
 /// Extract the canonical agent app name (`claude-code`, `codex`, `agy`, `pi`)
@@ -213,35 +226,42 @@ pub(super) fn pane_app(p: &super::observe::PaneView) -> Option<String> {
 
 impl Worker {
     /// Read `p`'s waiting permission prompt using the worker's cached
-    /// screen-derived summary for wordless Codex prompts (lock-free, no I/O).
+    /// screen-derived summary (Codex) or options (Antigravity) (lock-free, no I/O).
     pub(super) fn pane_prompt_for(&self, p: &super::observe::PaneView) -> Option<PromptSeen> {
-        let derived = codex_prompt_key(p).and_then(|k| self.mem(|m| m.codex_prompts.get(&k).and_then(|c| c.summary.clone())));
-        pane_prompt_with(&p.records, pane_app(p).as_deref(), derived.as_deref())
+        let cached = prompt_screen_key(p).and_then(|(_, k)| self.mem(|m| m.prompt_screens.get(&k).cloned()));
+        let (derived, options) = match cached {
+            Some(c) => (c.summary, c.options),
+            None => (None, Vec::new()),
+        };
+        pane_prompt_with(&p.records, pane_app(p).as_deref(), derived.as_deref(), options)
     }
 
-    /// Asynchronously capture & parse screens for any local Codex panes waiting
-    /// on a wordless `blocked`/`permission` prompt, updating `Memory.codex_prompts`
-    /// and pruning stale entries. Never holds a lock across Rex I/O.
-    pub(super) async fn refresh_codex_prompts(&self) {
+    /// Asynchronously capture & parse screens for local Codex (wordless) and
+    /// Antigravity permission prompts, updating `Memory.prompt_screens` and
+    /// pruning stale entries. Never holds a lock across Rex I/O.
+    pub(super) async fn refresh_prompt_screens(&self) {
         let panes = self.observe.panes();
-        self.refresh_codex_prompts_for(&panes).await;
+        self.refresh_prompt_screens_for(&panes).await;
     }
 
-    pub(super) async fn refresh_codex_prompts_for(&self, panes: &[super::observe::PaneView]) {
+    pub(super) async fn refresh_prompt_screens_for(&self, panes: &[super::observe::PaneView]) {
         let mut active: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
-        let mut todo: Vec<(String, (String, String, String))> = Vec::new();
+        let mut todo: Vec<(String, String, (String, String, String))> = Vec::new();
         for p in panes {
-            if let Some(key) = codex_prompt_key(p) {
+            if let Some((app, key)) = prompt_screen_key(p) {
                 active.insert(key.clone());
-                todo.push((p.session.clone(), key));
+                todo.push((app, p.session.clone(), key));
             }
         }
-        let fetch: Vec<(String, (String, String, String))> = self.mem(|m| {
-            m.codex_prompts.retain(|k, _| active.contains(k));
+        let fetch: Vec<(String, String, (String, String, String))> = self.mem(|m| {
+            m.prompt_screens.retain(|k, _| active.contains(k));
             todo.into_iter()
-                .filter(|(_, k)| match m.codex_prompts.get(k) {
+                .filter(|(app, _, k)| match m.prompt_screens.get(k) {
                     None => true,
-                    Some(c) => c.summary.is_none() && c.attempts < 2,
+                    Some(c) => {
+                        let missing = if app == "codex" { c.summary.is_none() } else { c.options.is_empty() };
+                        missing && c.attempts < 2
+                    }
                 })
                 .collect()
         });
@@ -249,13 +269,19 @@ impl Worker {
             return;
         }
         let mut changed = false;
-        for (session, key) in fetch {
-            let summary = self.rex.capture(&session, &key.0, 60).await.ok().and_then(|s| crate::approve::codex_prompt_summary(&s));
+        for (app, session, key) in fetch {
+            let screen = self.rex.capture(&session, &key.0, 60).await.ok();
+            let (summary, options) = match (app.as_str(), screen.as_deref()) {
+                ("codex", Some(s)) => (crate::approve::codex_prompt_summary(s), Vec::new()),
+                ("agy", Some(s)) => (None, crate::approve::agy_options(s).unwrap_or_default()),
+                _ => (None, Vec::new()),
+            };
             let moved = self.mem(|m| {
-                let entry = m.codex_prompts.entry(key).or_default();
+                let entry = m.prompt_screens.entry(key).or_default();
                 entry.attempts = entry.attempts.saturating_add(1);
-                if entry.summary != summary {
+                if entry.summary != summary || entry.options != options {
                     entry.summary = summary;
+                    entry.options = options;
                     true
                 } else {
                     false
@@ -564,7 +590,7 @@ impl Worker {
             let _ = self.path_env().await;
         }
         refresh_disk(crate::paths::state_dir()).await;
-        self.refresh_codex_prompts().await;
+        self.refresh_prompt_screens().await;
         let reg = self.register_message(link.as_ref())?;
         let reg_caps_json = reg.capabilities.as_ref().and_then(|c| serde_json::to_string(c).ok());
         let reg_report_json = reg.config_report.as_ref().and_then(|r| serde_json::to_string(r).ok());
@@ -700,7 +726,7 @@ impl Worker {
         o: &mut Outgoing,
     ) -> Result<(Vec<crate::execution::wire::WireEvent>, Option<Inventory>, u32)> {
         refresh_disk(crate::paths::state_dir()).await;
-        self.refresh_codex_prompts().await;
+        self.refresh_prompt_screens().await;
         if o.revision == 0 {
             // Register sent revision 1, in full.
             o.revision = 1;

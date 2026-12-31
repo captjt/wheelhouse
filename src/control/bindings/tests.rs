@@ -471,9 +471,8 @@ fn a_prompt_digest_names_one_prompt() {
         record: record.into(),
         updated_at: at.map(str::to_string),
         msg: msg.map(str::to_string),
-        block: None,
         prompt_sha256: hash,
-        nonce: None,
+        ..Default::default()
     };
     let d = digest_of(&rec("perm-1", "t1", Some("Bash: ls"))).unwrap();
     assert_eq!(d, prompt("t1"));
@@ -502,7 +501,7 @@ async fn r2_an_answer_expires_even_when_its_caller_goes_away() {
     let (_, bb, _) = running(&shared, b.c.worker, AgentApp::ClaudeCode, "D-7", "block:1", "host-mbp", None);
     let _w = Wait::set(500);
     let nonce = DeliveryId(cs::new_id());
-    let req = AnswerRequest { nonce, generation: 1, prompt: prompt("t1"), choice: AnswerChoice::Approve };
+    let req = AnswerRequest { nonce, generation: 1, prompt: prompt("t1"), choice: AnswerChoice::Approve, option: None, option_label: None };
     let sh = shared.clone();
     let task = tokio::spawn(async move { answer(&sh, bb, &req, Shown::default()).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -569,7 +568,7 @@ async fn r2_an_approval_whose_asker_was_lost_says_unknown() {
     let nonce = DeliveryId(cs::new_id());
     let sh = shared.clone();
     let tap = tokio::spawn(async move {
-        let req = AnswerRequest { nonce, generation: 1, prompt: prompt("t1"), choice: AnswerChoice::Approve };
+        let req = AnswerRequest { nonce, generation: 1, prompt: prompt("t1"), choice: AnswerChoice::Approve, option: None, option_label: None };
         answer(&sh, bb, &req, Shown { by: Some(json!("you")), ..Default::default() }).await
     });
     while b.exchange(&shared, vec![]).await.is_empty() {

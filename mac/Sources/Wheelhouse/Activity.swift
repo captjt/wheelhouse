@@ -357,7 +357,8 @@ struct ActivityRow: View {
             let avatar: Avatar = data["from"].str == "fleet" ? .hub : you
             if data["decision"].str == "answer" { return sys(avatar, [.b(decider), .t(" answered \(agent)'s question"), .t(e.body.map { ": \($0)" } ?? "")], "approved") }
             let ok = data["decision"].str == "approve"
-            return sys(avatar, [.b(decider), .t(" \(ok ? "approved" : "denied") \(agent)'s \(data["kind"].str ?? "prompt")"), e.body.map { .mono(": \($0)") } ?? .t("")], ok ? "approved" : "denied")
+            let optTrimmed = data["option_label"].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return sys(avatar, [.b(decider), .t(" \(ok ? "approved" : "denied") \(agent)'s \(data["kind"].str ?? "prompt")"), e.body.map { .mono(": \($0)") } ?? .t(""), .t(optTrimmed.isEmpty ? "" : " · \(optTrimmed)")], ok ? "approved" : "denied")
         case "artifact":
             // Shown already, with what was said, by the entry that carried it.
             if DocketImage.hiddenInActivity(e, carried: carriedImages) { return .none }

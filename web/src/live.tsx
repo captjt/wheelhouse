@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { getText, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, type ApiError, type Docket, type HubState, type Live } from "./api";
+import { getText, paneRuntime, post, pressNonce, runtimeOf, runtimeTitle, type ApiError, type Docket, type HubState, type Live, type PromptOption } from "./api";
 import { addEvent, affects, cursorOf, emptyChange, foldPage, foldState, isEmpty, lastSeq, merge, share, stateDeps, type Change, type Cursored, type Deps, type Paged } from "./follow";
 import { setFleet } from "./fleet";
 import { QUIET, QUIET_PAGE, quietFor, retryAfter, Stalled, unanswered } from "./patience";
@@ -346,8 +346,8 @@ type Hub = {
   note: (id: string, body: string) => Promise<void>;
   /** `block`: which of the docket's agents; its lead when left out. */
   openInRex: (id: string, block?: string) => Promise<void>;
-  /** `live`: which agent's prompt; the docket's lead's when left out. */
-  answer: (d: Docket, approve: boolean, live?: Live | null) => Promise<void>;
+  /** `live`: which agent's prompt; the docket's lead's when left out. `option`: explicit numbered permission choice. */
+  answer: (d: Docket, approve: boolean, live?: Live | null, option?: PromptOption | null) => Promise<void>;
   replyTo: (id: number, body: string, choice?: string) => Promise<void>;
   fileMessage: (id: number) => Promise<void>;
   create: (title: string, note?: string) => Promise<string>;
@@ -446,9 +446,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
           ),
         (e: Error) => toast(e.message, "error"),
       ),
-    answer: (d, approve, live) => {
+    answer: (d, approve, live, option) => {
       const l = live ?? d.live;
       if (!l) return Promise.resolve();
+      const effectiveApprove = option ? option.kind === "approve" || option.kind === "always_allow" : approve;
       const rem = l as Live & { remote?: boolean; binding?: string; run?: string; alias?: string; generation?: number; worker?: string };
       const rl = rem.remote ? d.remote_agents?.find((r) => r.binding === (rem.binding || l.block)) ?? d.remote_live : null;
       if (rem.remote && (rem.binding || rl?.binding)) {
@@ -471,14 +472,15 @@ export function HubProvider({ children }: { children: ReactNode }) {
             kind: rl?.prompt?.kind ?? l.kind ?? "permission",
             words: rl?.prompt?.words ?? l.msg ?? null,
             digest,
+            options: rl?.prompt?.options ?? l.options,
           },
           at: rl?.prompt?.updated_at ?? l.since ?? null,
         };
-        const choice = approve ? "approve" : "deny";
+        const choice = effectiveApprove ? "approve" : "deny";
         return fetch(answerPath(binding), {
           method: "POST",
           headers: { Accept: "application/json", "Content-Type": "application/json", "X-Wheelhouse": "web" },
-          body: JSON.stringify(answerBody(ask, choice, pressNonce())),
+          body: JSON.stringify(answerBody(ask, choice, pressNonce(), option)),
           signal: AbortSignal.timeout(30_000),
         })
           .then(async (res) => {
@@ -489,7 +491,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
             } catch {
               /* plain text */
             }
-            const a = answeredFrom({ status: res.status, etag: res.headers.get("ETag"), body }, ask, choice);
+            const a = answeredFrom({ status: res.status, etag: res.headers.get("ETag"), body }, ask, choice, option);
             toast(a.headline + (a.detail ? ` ${a.detail}` : ""), a.result === "confirmed" && a.cleared ? undefined : "error");
             reload();
           })
@@ -498,15 +500,18 @@ export function HubProvider({ children }: { children: ReactNode }) {
             reload();
           });
       }
-      return post<{ cleared: boolean; now: string }>(`/api/dockets/${d.id}/${approve ? "approve" : "deny"}`, {
+      return post<{ cleared: boolean; now: string }>(`/api/dockets/${d.id}/${effectiveApprove ? "approve" : "deny"}`, {
         record: l.record ?? "",
         updated_at: l.since ?? null,
         msg: l.msg ?? null,
         block: l.block,
         nonce: pressNonce(),
+        ...(option ? { option: option.n, option_label: option.label } : {}),
       }).then(
         (r) => {
-          toast(r.cleared ? `${approve ? "Approved" : "Denied"}${l.msg ? `: ${l.msg}` : ""}` : "Sent, but the prompt is still showing. Look at the pane.", r.cleared ? undefined : "error");
+          const verb = effectiveApprove ? "Approved" : "Denied";
+          const detail = option && option.kind !== "approve" && option.kind !== "deny" ? ` (${option.label})` : l.msg ? `: ${l.msg}` : "";
+          toast(r.cleared ? `${verb}${detail}` : "Sent, but the prompt is still showing. Look at the pane.", r.cleared ? undefined : "error");
           reload();
         },
         (e: Error) => {

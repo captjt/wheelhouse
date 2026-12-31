@@ -485,6 +485,105 @@
   color: var(--on-accent);
   box-shadow: none;
 }
+
+/* Numbered permission options (e.g. Antigravity's 1..=N choices): full-width rows with readable scope labels. */
+.perm-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+}
+.perm-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--control);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 0.1s ease, border-color 0.1s ease;
+}
+.perm-opts-compact .perm-opt {
+  padding: 5px 8px;
+  gap: 8px;
+  font-size: 12px;
+}
+.perm-opt:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: color-mix(in oklch, var(--focus) 45%, var(--line));
+}
+.perm-opt:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.perm-opt:disabled {
+  background: var(--sel);
+  color: var(--faint);
+  border-color: var(--line);
+  cursor: default;
+}
+.perm-opt:disabled .perm-n {
+  color: var(--faint);
+  border-color: var(--line);
+  background: transparent;
+}
+.perm-opt-approve {
+  border-color: color-mix(in oklch, var(--accent) 45%, var(--line));
+  background: color-mix(in oklch, var(--accent) 10%, var(--control));
+}
+.perm-opt-approve:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: color-mix(in oklch, var(--accent) 16%, var(--control));
+}
+.perm-opt-approve .perm-n {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.perm-opt-deny {
+  color: var(--text-2);
+}
+.perm-opt-deny:hover:not(:disabled) {
+  color: var(--text);
+  border-color: color-mix(in oklch, var(--error) 45%, var(--line));
+  background: color-mix(in oklch, var(--error) 8%, var(--control));
+}
+.perm-opt.is-undo-pending {
+  border-color: color-mix(in oklch, var(--blocked) 55%, var(--line));
+  background: var(--warning-tint);
+  color: var(--text);
+}
+.perm-n {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  font: 500 11px/1 var(--mono);
+  color: var(--muted);
+  margin-top: 1px;
+}
+.perm-opt-label {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.chat-now-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  margin-top: 8px;
+}
 .callout-actions {
   display: inline-flex;
   gap: 6px;

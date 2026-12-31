@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   connLine,
+  effectiveLive,
   followedRuntimes,
+  hasMultiOptions,
   lostRuntimes,
   openLabel,
   orderRuntimes,
@@ -17,8 +19,10 @@ import {
   staleBadge,
   staleReason,
   type Live,
+  type PromptOption,
   type RuntimeLink,
 } from "../src/api.ts";
+import { answerBody, answeredFrom, promptOf, remotePromptFromAsk, Taps } from "../src/bindings.ts";
 import { composeWarning } from "../src/compose.ts";
 
 const rex = (o: Partial<RuntimeLink> = {}): RuntimeLink => ({ name: "rex", title: "Rex", connected: true, installed: true, agents: 2, spawn: true, ...o });
@@ -175,4 +179,90 @@ test("a stale pane disables every action and reports the runtime's plain reason"
     composeWarning("Just a local note", docket, (a) => staleReason(state, a.live)),
     null,
   );
+});
+
+test("multi-option Antigravity prompts propagate options and key remote answer taps per option", () => {
+  const opts: PromptOption[] = [
+    { n: 1, label: "Yes, run command", kind: "approve" },
+    { n: 2, label: "Yes, and always allow in this conversation for commands that start with 'echo hi'", kind: "always_allow" },
+    { n: 3, label: "Yes, and always allow for commands that start with 'echo hi' (Persist to settings.json)", kind: "always_allow" },
+    { n: 4, label: "No, cancel", kind: "deny" },
+  ];
+  assert.equal(hasMultiOptions(undefined), false);
+  assert.equal(hasMultiOptions([opts[0], opts[3]]), false);
+  assert.equal(hasMultiOptions(opts), true);
+
+  const live = effectiveLive({
+    live: null,
+    remote_live: {
+      block: "block:1",
+      app: "agy",
+      state: "blocked",
+      worker: "mbp",
+      host: "worker:mbp",
+      binding: "b-1",
+      run: "r-1",
+      alias: "agy",
+      generation: 2,
+      remote: true,
+      prompt: { record: "", updated_at: "2026-12-30T20:00:00Z", kind: "permission", words: "Approve Bash: echo hi", digest: "sha256:abc", options: opts },
+    },
+  });
+  assert.equal(live?.options?.length, 4);
+  assert.equal(live?.options?.[1].kind, "always_allow");
+
+  const ask = promptOf({
+    kind: "prompt",
+    docket: "D-9",
+    run: "r-1",
+    alias: "agy",
+    binding: "b-1",
+    generation: 2,
+    worker: "mbp",
+    prompt: { record: "", updated_at: "2026-12-30T20:00:00Z", kind: "permission", words: "Approve Bash: echo hi", digest: "sha256:abc", options: opts },
+    actions: ["approve", "deny"],
+  });
+  assert.equal(ask?.prompt.options?.length, 4);
+
+  const askFromState = remotePromptFromAsk({
+    docket: "D-9",
+    what: "blocked",
+    kind: "permission",
+    msg: "Approve Bash: echo hi",
+    app: "agy",
+    remote: true,
+    binding: "b-1",
+    run: "r-1",
+    alias: "agy",
+    generation: 2,
+    worker: "mbp",
+    updated_at: "2026-12-30T20:00:00Z",
+    prompt_digest: "sha256:abc",
+    options: opts,
+  });
+  assert.equal(askFromState?.prompt.options?.length, 4);
+
+  const body = answerBody(ask!, "approve", "nonce-1", opts[1]);
+  assert.deepEqual(body, {
+    nonce: "nonce-1",
+    generation: 2,
+    prompt: "sha256:abc",
+    choice: "approve",
+    option: 2,
+    option_label: opts[1].label,
+  });
+
+  const confirmed = answeredFrom({ status: 200, etag: null, body: { result: "confirmed", cleared: true } }, ask!, "approve", opts[1]);
+  assert.equal(confirmed.result, "confirmed");
+  assert.equal(confirmed.headline, `Approved (${opts[1].label})`);
+
+  let seq = 0;
+  const taps = new Taps(() => `n-${++seq}`);
+  const n1 = taps.tap(ask!, "approve", opts[1]);
+  assert.equal(n1, "n-1");
+  taps.done();
+  assert.equal(taps.again(ask!, "approve", opts[1]), "n-1");
+  taps.done();
+  assert.equal(taps.again(ask!, "approve", opts[2]), null, "different option cannot replay old nonce");
+  assert.equal(taps.tap(ask!, "approve", opts[2]), "n-2");
 });

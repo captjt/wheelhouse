@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Docket } from "./api";
+import { hasMultiOptions, type Docket, type PromptOption } from "./api";
+import { PermissionOptionList } from "./Pane";
 import {
   mergeRemoteState,
   promptWords,
@@ -116,20 +117,20 @@ export function useRemoteAgents(d: Pick<Docket, "id">): RemoteAgent[] {
  * first word and the key is never pressed twice. Each result is said as
  * the hub said it. `row`: the Inbox's compact form, inside its link.
  */
-export function PromptCard({ p, row }: { p: PromptAsk; row?: boolean }) {
+export function PromptCard({ p, row, itemKey }: { p: PromptAsk; row?: boolean; itemKey?: string }) {
   const hub = useHub();
   const toast = useToast();
   const taps = useRef(new Taps());
-  const [busy, setBusy] = useState<Choice | null>(null);
+  const [busy, setBusy] = useState<{ choice: Choice; optN: number | null } | null>(null);
   // What the last tap came to, and on which prompt: the card lives across a prompt that changes.
-  const [said, setSaid] = useState<{ choice: Choice; a: Answered; digest: string } | null>(null);
-  const press = async (choice: Choice, again = false) => {
-    const nonce = again ? taps.current.again(p, choice) : taps.current.tap(p, choice);
+  const [said, setSaid] = useState<{ choice: Choice; option: PromptOption | null; a: Answered; digest: string } | null>(null);
+  const press = async (choice: Choice, option: PromptOption | null = null, again = false) => {
+    const nonce = again ? taps.current.again(p, choice, option) : taps.current.tap(p, choice, option);
     if (!nonce) return;
-    setBusy(choice);
+    setBusy({ choice, optN: option?.n ?? null });
     try {
-      const a = await sendAnswer(fetchV1, p, choice, nonce);
-      setSaid({ choice, a, digest: p.prompt.digest });
+      const a = await sendAnswer(fetchV1, p, choice, nonce, option);
+      setSaid({ choice, option, a, digest: p.prompt.digest });
       // Said in a toast too: the item may leave as the pane's prompt goes.
       if (a.result === "confirmed") toast(a.headline, a.cleared ? undefined : "error");
       if (a.result === "uncertain") toast(`${a.headline} Look at ${p.alias}'s pane on ${p.worker}.`, "error");
@@ -141,6 +142,24 @@ export function PromptCard({ p, row }: { p: PromptAsk; row?: boolean }) {
       setBusy(null);
     }
   };
+  const pressRef = useRef<(n: number) => void>(() => {});
+  pressRef.current = (n: number) => {
+    const opts = p.prompt.options;
+    if (!hasMultiOptions(opts)) return;
+    const opt = opts.find((o) => o.n === n);
+    if (!opt) return;
+    const choice: Choice = opt.kind === "approve" || opt.kind === "always_allow" ? "approve" : "deny";
+    void press(choice, opt);
+  };
+  useEffect(() => {
+    if (!itemKey) return;
+    const onOpt = (e: Event) => {
+      const detail = (e as CustomEvent<{ key?: string; n?: number }>).detail;
+      if (detail?.key === itemKey && typeof detail.n === "number") pressRef.current(detail.n);
+    };
+    window.addEventListener("wh:inbox-perm-option", onOpt);
+    return () => window.removeEventListener("wh:inbox-perm-option", onOpt);
+  }, [itemKey]);
   const stop = (e: React.MouseEvent) => {
     // Inside the Inbox's row link: a button never opens the docket too.
     e.preventDefault();
@@ -194,11 +213,22 @@ export function PromptCard({ p, row }: { p: PromptAsk; row?: boolean }) {
               disabled={!!busy}
               onClick={(e) => {
                 stop(e);
-                void press(now.choice, true);
+                void press(now.choice, now.option, true);
               }}
             >
               {busy ? "Checking…" : "Check again"}
             </button>
+          ) : hasMultiOptions(p.prompt.options) ? (
+            <PermissionOptionList
+              options={p.prompt.options}
+              busyKey={busy?.optN ?? null}
+              disabled={!!busy}
+              compact={row}
+              onSelect={(opt) => {
+                const c: Choice = opt.kind === "approve" || opt.kind === "always_allow" ? "approve" : "deny";
+                void press(c, opt);
+              }}
+            />
           ) : (
             (["approve", "deny"] as const).map((c) => (
               <button
@@ -211,7 +241,7 @@ export function PromptCard({ p, row }: { p: PromptAsk; row?: boolean }) {
                   void press(c);
                 }}
               >
-                {busy === c ? (c === "approve" ? "Approving…" : "Denying…") : c === "approve" ? "Approve" : "Deny"}
+                {busy?.choice === c ? (c === "approve" ? "Approving…" : "Denying…") : c === "approve" ? "Approve" : "Deny"}
               </button>
             ))
           )}

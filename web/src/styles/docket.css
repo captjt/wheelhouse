@@ -84,6 +84,13 @@
   border-color: color-mix(in oklch, var(--error) 40%, transparent);
   background: var(--danger-tint);
 }
+.callout-body {
+  min-width: 0;
+  flex: 1;
+}
+.callout-opts {
+  margin-top: 8px;
+}
 .callout .li {
   margin-top: 3px;
 }

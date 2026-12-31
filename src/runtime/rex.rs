@@ -687,55 +687,72 @@ impl Src {
     }
 }
 
-type CodexEnrichKey = (String, String, Option<String>);
+type PromptEnrichKey = (String, String, Option<String>);
 
 /// Keys `(block, record_id, updated_at)` currently being captured for local
-/// Codex prompt screen enrichment, preventing duplicate concurrent captures.
-static ENRICHING_CODEX: std::sync::Mutex<Option<std::collections::HashSet<CodexEnrichKey>>> = std::sync::Mutex::new(None);
+/// prompt screen enrichment (Codex summaries and Antigravity options),
+/// preventing duplicate concurrent captures.
+static ENRICHING_PROMPTS: std::sync::Mutex<Option<std::collections::HashSet<PromptEnrichKey>>> = std::sync::Mutex::new(None);
 
-fn codex_enrich_take(key: &CodexEnrichKey) -> bool {
-    ENRICHING_CODEX.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key.clone())
+fn prompt_enrich_take(key: &PromptEnrichKey) -> bool {
+    ENRICHING_PROMPTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key.clone())
 }
 
-fn codex_enrich_release(key: &CodexEnrichKey) {
-    if let Some(s) = ENRICHING_CODEX.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+fn prompt_enrich_release(key: &PromptEnrichKey) {
+    if let Some(s) = ENRICHING_PROMPTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         s.remove(key);
     }
 }
 
-/// Off-lock screen capture for local Codex panes that just entered a wordless
-/// `blocked`/`permission` state: populates `Pane::prompt_screen` and broadcasts
-/// `live_changed()` once verified (or records rejection so non-approval
-/// overlays fail closed).
-fn spawn_codex_prompt_enrichment(shared: &Shared, src: &Src, blocks: &[String]) {
-    let targets: Vec<(String, String, String, Option<String>)> = {
+/// Off-lock screen capture for local panes that just entered a `blocked`/`permission`
+/// state needing screen metadata: populates `Pane::prompt_screen` with Codex's
+/// verified summary or Antigravity's numbered options and broadcasts `live_changed()`.
+fn spawn_prompt_enrichment(shared: &Shared, src: &Src, blocks: &[String]) {
+    let targets: Vec<(String, String, String, String, Option<String>)> = {
         let core = shared.lock();
-        blocks.iter().filter_map(|b| core.mirror.panes.get(b)?.needs_codex_prompt_screen()).collect()
+        blocks.iter().filter_map(|b| core.mirror.panes.get(b)?.needs_prompt_screen()).collect()
     };
-    for (session, block, record_id, updated_at) in targets {
+    for (app, session, block, record_id, updated_at) in targets {
         let key = (block.clone(), record_id.clone(), updated_at.clone());
-        if !codex_enrich_take(&key) {
+        if !prompt_enrich_take(&key) {
             continue;
         }
         let shared = shared.clone();
         let src = src.clone();
         tokio::spawn(async move {
-            let mut summary = src.capture(&session, &block, 60).await.ok().and_then(|s| crate::approve::codex_prompt_summary(&s));
+            let mut screen = src.capture(&session, &block, 60).await.ok();
+            let parse = |s: Option<&str>| -> (Option<String>, Vec<crate::approve::PromptOption>, bool) {
+                match (app.as_str(), s) {
+                    ("codex", Some(text)) => {
+                        let summary = crate::approve::codex_prompt_summary(text);
+                        let got = summary.is_some();
+                        (summary, Vec::new(), got)
+                    }
+                    ("agy", Some(text)) => {
+                        let options = crate::approve::agy_options(text).unwrap_or_default();
+                        let got = !options.is_empty() || crate::approve::agy_keys(text).is_some();
+                        (None, options, got)
+                    }
+                    _ => (None, Vec::new(), false),
+                }
+            };
+            let (mut summary, mut options, got) = parse(screen.as_deref());
             // Retry once briefly in case OSC 7501 arrived ahead of the TUI frame.
-            if summary.is_none() {
+            if !got {
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                summary = src.capture(&session, &block, 60).await.ok().and_then(|s| crate::approve::codex_prompt_summary(&s));
+                screen = src.capture(&session, &block, 60).await.ok();
+                (summary, options, _) = parse(screen.as_deref());
             }
             {
                 let mut core = shared.lock();
                 if let Some(p) = core.mirror.panes.get_mut(&block)
                     && p.headline().is_some_and(|h| h.state == "blocked" && h.kind.as_deref() == Some("permission") && h.id == record_id && h.updated_at == updated_at)
                 {
-                    p.prompt_screen = Some(crate::mirror::PromptScreen { record_id, updated_at, summary });
+                    p.prompt_screen = Some(crate::mirror::PromptScreen { record_id, updated_at, summary, options });
                     core.live_changed();
                 }
             }
-            codex_enrich_release(&key);
+            prompt_enrich_release(&key);
         });
     }
 }
@@ -1177,7 +1194,7 @@ async fn follow_once(shared: &Shared, rex: &Rex) -> Result<()> {
         (cov, blocks)
     };
     let src = Src::Cli(rex.clone());
-    spawn_codex_prompt_enrichment(shared, &src, &blocks);
+    spawn_prompt_enrichment(shared, &src, &blocks);
     match server {
         None => say!("following Rex"),
         Some(h) => say!("following Rex on {h}"),
@@ -1210,7 +1227,7 @@ pub(crate) async fn follow_api_once(shared: &Shared, client: ::rex::Client) -> R
         let blocks: Vec<String> = core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.is_none()).map(|p| p.block_id.clone()).collect();
         (cov, blocks)
     };
-    spawn_codex_prompt_enrichment(shared, &src, &blocks);
+    spawn_prompt_enrichment(shared, &src, &blocks);
     say!("following Rex (its API)");
     follow_feed(shared, &src, Feed::Api { events, floor }, coverage).await
 }
@@ -1311,7 +1328,7 @@ async fn follow_feed(shared: &Shared, src: &Src, mut feed: Feed, coverage: Cover
                                 core.mirror.panes.values().filter(|p| p.runtime == Kind::Rex && p.host.as_deref() == server).map(|p| p.block_id.clone()).collect();
                             (cov, blocks)
                         };
-                        spawn_codex_prompt_enrichment(shared, src, &blocks);
+                        spawn_prompt_enrichment(shared, src, &blocks);
                         (pending, pending_all, deadline) = (BTreeSet::new(), false, None);
                         retry.after(coverage);
                         continue;
@@ -1332,7 +1349,7 @@ async fn follow_feed(shared: &Shared, src: &Src, mut feed: Feed, coverage: Cover
                     panes_list
                 };
                 if !changed_panes.is_empty() {
-                    spawn_codex_prompt_enrichment(shared, src, &changed_panes);
+                    spawn_prompt_enrichment(shared, src, &changed_panes);
                 }
             }
             _ = wake.notified() => {
@@ -1699,7 +1716,7 @@ async fn resync(shared: &Shared, src: impl Into<Src>, what: Fetch) -> Result<()>
         blocks
     };
     if !enrich_blocks.is_empty() {
-        spawn_codex_prompt_enrichment(shared, &rex, &enrich_blocks);
+        spawn_prompt_enrichment(shared, &rex, &enrich_blocks);
     }
     Ok(())
 }

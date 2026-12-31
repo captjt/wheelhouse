@@ -754,17 +754,21 @@ final class RunBook {
     // MARK: - Interactive remote bindings (answer, deliveries, screen, picker, focus, browse)
 
     /// Answer a remote binding's permission prompt (`POST /api/v1/bindings/{b}/answer`).
-    func answerBinding(_ ask: RemotePromptAsk, choice: RemoteAnswerChoice, nonce: String) async -> RemoteAnswered {
+    func answerBinding(_ ask: RemotePromptAsk, choice: RemoteAnswerChoice, nonce: String, option: PromptOption? = nil) async -> RemoteAnswered {
         let path = "/api/v1/bindings/\(Self.pathEncode(ask.binding))/answer"
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "nonce": nonce,
             "generation": ask.generation,
             "prompt": ask.digest,
             "choice": choice.rawValue,
         ]
+        if let option {
+            body["option"] = option.n
+            body["option_label"] = option.label
+        }
         do {
             let res = try await transport.post(path, body: body, timeout: Self.commandTimeoutSeconds)
-            return RemoteAnswered.parse(status: res.status, data: res.data, ask: ask, choice: choice)
+            return RemoteAnswered.parse(status: res.status, data: res.data, ask: ask, choice: choice, option: option)
         } catch {
             let ns = error as NSError
             let why = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut)

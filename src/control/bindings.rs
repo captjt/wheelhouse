@@ -147,6 +147,13 @@ pub struct AnswerRequest {
     pub generation: BindingGen,
     pub prompt: Digest,
     pub choice: AnswerChoice,
+    /// Explicit 1-based permission option selected by the owner (e.g. Antigravity
+    /// option `1..=N`), verified against `option_label` on the worker's live screen.
+    #[serde(default)]
+    pub option: Option<u8>,
+    /// Exact option label the owner saw when selecting `option`.
+    #[serde(default)]
+    pub option_label: Option<String>,
 }
 
 /// What the person saw, for the `approval` entry a confirmed answer
@@ -156,6 +163,8 @@ pub struct Shown {
     pub record: Option<String>,
     pub words: Option<String>,
     pub by: Option<Value>,
+    pub option: Option<u8>,
+    pub option_label: Option<String>,
 }
 
 static SHOWN: Mutex<Option<HashMap<DeliveryId, Shown>>> = Mutex::new(None);
@@ -908,7 +917,22 @@ fn answered(state: &str, d: Option<&DeliveryDisposition>) -> Answered {
 /// worker's word, waited for up to `ANSWER_WAIT`: past that it's expired,
 /// and uncertain.
 pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: Shown) -> std::result::Result<Answered, ApiError> {
-    let digest = Digest::of(format!("{}\n{}", req.prompt.as_str(), answer_kind(req.choice)).as_bytes());
+    if req.option.is_none() && req.option_label.is_some() {
+        return Err(refuse(ErrorCode::Malformed, "Option label requires an option number."));
+    }
+    if let Some(n) = req.option {
+        if !(1..=9).contains(&n) {
+            return Err(refuse(ErrorCode::Malformed, format!("Option {n} must be between 1 and 9.")));
+        }
+        let lbl = req.option_label.as_deref().map(str::trim).unwrap_or("");
+        if lbl.is_empty() || lbl.len() > 512 || !crate::approve::plain(Some(lbl)) {
+            return Err(refuse(ErrorCode::Malformed, "That option label is missing or has hidden characters. Answer it in Rex."));
+        }
+    }
+    let digest = match (req.option, req.option_label.as_deref()) {
+        (Some(n), Some(lbl)) => Digest::of(format!("{}\n{}\n{n}\n{lbl}", req.prompt.as_str(), answer_kind(req.choice)).as_bytes()),
+        _ => Digest::of(format!("{}\n{}", req.prompt.as_str(), answer_kind(req.choice)).as_bytes()),
+    };
     let store_err = |e: anyhow::Error| {
         let api = refuse(ErrorCode::Unavailable, "Wheelhouse couldn't keep that answer just now. Nothing was sent.");
         say!("bindings: an answer failed ({}): {e:#}", api.correlation);
@@ -936,7 +960,7 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                 if !crate::approve::answers(&t.app) {
                     return Ok(Answered::new("unavailable", format!("Wheelhouse doesn't answer {}'s prompts yet. Answer it in Rex.", crate::mirror::app_name(&t.app))));
                 }
-                // Fill Shown {record, words} from control::live when req.prompt matches its digest.
+                // Fill Shown {record, words, option, option_label} from control::live / request.
                 let mut shown = shown;
                 if shown.record.is_none()
                     && shown.words.is_none()
@@ -945,12 +969,20 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                     shown.record = Some(p.record);
                     shown.words = p.words;
                 }
+                if shown.option.is_none() {
+                    shown.option = req.option;
+                }
+                if shown.option_label.is_none() {
+                    shown.option_label = req.option_label.clone();
+                }
                 let a = Answer {
                     nonce: req.nonce,
                     binding: b,
                     generation: req.generation,
                     prompt: req.prompt.clone(),
                     choice: req.choice,
+                    option: req.option,
+                    option_label: req.option_label.clone(),
                     issued_at_ms: crate::time::unix_ms().max(0) as u64,
                     ttl_ms: ANSWER_TTL_MS,
                 };
@@ -1039,6 +1071,12 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindi
         }
         if let Some(rec) = shown.record {
             data["record"] = json!(rec);
+        }
+        if let Some(opt) = shown.option {
+            data["option"] = json!(opt);
+        }
+        if let Some(lbl) = shown.option_label {
+            data["option_label"] = json!(lbl);
         }
         record_outbox::write(tx, s, RunEntry { docket: &docket, kind: "approval", body: shown.words, data, blobs: Vec::new(), run: run_id, n: opt_n })?;
     } else if !is_answer(&r.kind) && r.kind != "initial_prompt" && matches!(first, DeliveryDisposition::Delivered { .. }) {

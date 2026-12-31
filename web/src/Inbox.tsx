@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   agentLabel,
   appName,
+  hasMultiOptions,
   liveAgents,
   post,
   quick,
@@ -13,6 +14,7 @@ import {
   type Docket,
   type Live,
   type Msg,
+  type PromptOption,
   type ReviewPr,
   type RuntimeName,
   wordlessAsk,
@@ -69,7 +71,7 @@ import type { EffectAction } from "./runs";
 import { PromptCard } from "./Remote";
 import { promptOf, remotePromptFromAsk, type PromptAsk } from "./bindings";
 import type { Action } from "./runs";
-import { StaleChip, usePane } from "./Pane";
+import { PermissionOptionList, StaleChip, usePane } from "./Pane";
 import { QuestionPicker } from "./Picker";
 import {
   UNDO_MS,
@@ -195,6 +197,7 @@ export function inboxItems(
       alias: opts.alias || rp?.alias || rl?.alias,
       generation: opts.generation ?? rp?.generation ?? rl?.generation ?? 1,
       unreachable,
+      options: rp?.prompt.options ?? rl?.prompt?.options,
     };
     items.push({
       d,
@@ -400,7 +403,7 @@ function leadHandleOf(d: Docket): string {
   return "claude";
 }
 
-/** Approve (immediate) and Deny (5-second undo) right inside an Inbox row. */
+/** Approve (immediate) and Deny (5-second undo), or all numbered permission options, right inside an Inbox row. */
 function InboxAnswerButtons({
   itemKey,
   d,
@@ -410,27 +413,50 @@ function InboxAnswerButtons({
   itemKey: string;
   d: Docket;
   live?: Live | null;
-  onDeny: () => void;
+  onDeny: (opt?: PromptOption) => void;
 }) {
   const hub = useHub();
   const pending = usePendingActions();
-  const [busy, setBusy] = useState<"approve" | "deny" | null>(null);
+  const [busy, setBusy] = useState<"approve" | "deny" | number | null>(null);
   const l = live ?? d.live;
   if (!l?.answerable) return null;
   const reason = staleReason(hub.state, l);
   const denyKey = denyActionKey(itemKey);
   const denyPending = pending.has(denyKey);
+  if (hasMultiOptions(l.options)) {
+    return (
+      <PermissionOptionList
+        options={l.options}
+        busyKey={typeof busy === "number" ? busy : null}
+        disabled={busy !== null}
+        reason={reason}
+        compact
+        denyPending={denyPending}
+        onCancelDeny={() => onDeny()}
+        onSelect={(opt) => {
+          if (opt.kind === "deny") {
+            onDeny(opt);
+            return;
+          }
+          if (busy !== null || reason || denyPending) return;
+          setBusy(opt.n);
+          const approve = opt.kind === "approve" || opt.kind === "always_allow";
+          void hub.answer(d, approve, l, opt).finally(() => setBusy(null));
+        }}
+      />
+    );
+  }
   return (
     <span className="btn-pair answer">
       <button
         type="button"
         className="btn btn-small btn-approve"
-        disabled={!!busy || !!reason || denyPending}
+        disabled={busy !== null || !!reason || denyPending}
         title={reason ?? `Approve: ${l.msg ?? ""}`}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (busy || reason || denyPending) return;
+          if (busy !== null || reason || denyPending) return;
           setBusy("approve");
           void hub.answer(d, true, l).finally(() => setBusy(null));
         }}
@@ -440,14 +466,14 @@ function InboxAnswerButtons({
       <button
         type="button"
         className={`btn btn-small${denyPending ? " btn-undo-pending" : ""}`}
-        disabled={!denyPending && (!!busy || !!reason)}
+        disabled={!denyPending && (busy !== null || !!reason)}
         title={
           denyPending ? "Cancel deny" : (reason ?? "Deny prompt (5s undo)")
         }
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (!denyPending && (busy || reason)) return;
+          if (!denyPending && (busy !== null || reason)) return;
           onDeny();
         }}
       >
@@ -750,7 +776,7 @@ export function InboxView() {
   }, [sheetKey, sheetItem]);
 
   const scheduleDenyItem = useCallback(
-    (it: Item) => {
+    (it: Item, opt?: PromptOption) => {
       const l = it.live ?? it.d.live;
       if (!l?.answerable || l.stale) return;
       const key = denyActionKey(it.key);
@@ -762,7 +788,7 @@ export function InboxView() {
         key,
         delayMs: UNDO_MS,
         onCommit: () => {
-          void hub.answer(it.d, false, it.live);
+          void hub.answer(it.d, false, it.live, opt);
         },
       });
       toast("Denying prompt in 5s…", undefined, {
@@ -1020,6 +1046,25 @@ export function InboxView() {
                 detail: { key: current.key, n },
               }),
             );
+          } else if (
+            current?.rp &&
+            hasMultiOptions(current.rp.prompt.options) &&
+            current.rp.prompt.options.some((o) => o.n === n)
+          ) {
+            window.dispatchEvent(
+              new CustomEvent("wh:inbox-perm-option", {
+                detail: { key: current.key, n },
+              }),
+            );
+          } else if (current?.kind === "blocked") {
+            const l = current.live ?? current.d.live;
+            if (l?.answerable && !l.stale && !l.unreachable && hasMultiOptions(l.options)) {
+              const opt = l.options.find((o) => o.n === n);
+              if (opt) {
+                if (opt.kind === "deny") scheduleDenyItem(current, opt);
+                else void hub.answer(current.d, opt.kind === "approve" || opt.kind === "always_allow", current.live, opt);
+              }
+            }
           }
         },
       ]),
@@ -1192,7 +1237,7 @@ export function InboxView() {
             </span>
           )}
           {it.rp ? (
-            <PromptCard key={`${it.rp.binding}:${it.rp.generation}`} p={it.rp} row />
+            <PromptCard key={`${it.rp.binding}:${it.rp.generation}`} p={it.rp} row itemKey={it.key} />
           ) : isPickable ? (
             <span className="inbox-actions inbox-picker-wrap">
               <QuestionPicker
@@ -1207,7 +1252,7 @@ export function InboxView() {
                       itemKey={it.key}
                       d={it.d}
                       live={it.live}
-                      onDeny={() => scheduleDenyItem(it)}
+                      onDeny={(opt) => scheduleDenyItem(it, opt)}
                     />
                   ) : null
                 }
@@ -1241,7 +1286,7 @@ export function InboxView() {
                   itemKey={it.key}
                   d={it.d}
                   live={it.live}
-                  onDeny={() => scheduleDenyItem(it)}
+                  onDeny={(opt) => scheduleDenyItem(it, opt)}
                 />
               </span>
               {staleNote && (
@@ -1256,7 +1301,7 @@ export function InboxView() {
                   itemKey={it.key}
                   d={it.d}
                   live={it.live}
-                  onDeny={() => scheduleDenyItem(it)}
+                  onDeny={(opt) => scheduleDenyItem(it, opt)}
                 />
               </span>
               {staleNote && (
