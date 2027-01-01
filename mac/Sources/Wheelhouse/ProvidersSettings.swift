@@ -384,6 +384,7 @@ private struct ProviderCard: View {
     @State private var mode: ProviderPanelMode?
 
     var body: some View {
+        let healthSummary = provider.health?.summary
         VStack(alignment: .leading, spacing: 10) {
             Button(action: onToggle) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -397,6 +398,12 @@ private struct ProviderCard: View {
                             .foregroundStyle(K.text)
                             .lineLimit(1)
                         Chip(text: provider.state.rawValue, color: K.execution(provider.tone))
+                        if let healthSummary {
+                            ForEach(healthSummary.chips) { ch in
+                                Chip(text: ch.label, color: K.execution(ch.tone))
+                                    .help(ch.help)
+                            }
+                        }
                         ForEach(provider.pools) { pool in
                             Chip(text: pool.name, color: K.accent)
                         }
@@ -424,6 +431,22 @@ private struct ProviderCard: View {
                                 Text(provider.quarantineReason ?? "Contradictory evidence. Revoke this provider and re-enroll it with a fresh invite.")
                                     .font(.system(size: 12))
                                     .foregroundStyle(K.text2)
+                            }
+                        }
+                    }
+
+                    if let healthSummary, !healthSummary.banners.isEmpty {
+                        ForEach(healthSummary.banners) { banner in
+                            Callout(tone: banner.tone == .error ? .error : .blocked) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(banner.headline)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(K.text)
+                                    Text(banner.detail)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(K.text2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
                     }
@@ -457,6 +480,32 @@ private struct ProviderCard: View {
 
     private var factsGrid: some View {
         Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
+            if let health = provider.health {
+                let summary = health.summary
+                GridRow {
+                    Text("health")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(K.muted)
+                        .gridColumnAlignment(.trailing)
+                    HStack(spacing: 6) {
+                        ForEach(summary.chips) { ch in
+                            Chip(text: ch.label, color: K.execution(ch.tone))
+                                .help(ch.help)
+                        }
+                        if health.codexAuth == "ok" {
+                            Chip(text: "Codex auth OK", color: K.working)
+                        }
+                        if health.tailscaleSocks5Ok == true {
+                            Chip(text: "Tailscale SOCKS5 OK", color: K.working)
+                        }
+                        if let checked = health.checkedAt {
+                            Text("checked \(agoLong(checked))")
+                                .font(.system(size: 11))
+                                .foregroundStyle(K.muted)
+                        }
+                    }
+                }
+            }
             factRow("kind", "\(provider.kind) · trust \(provider.grant.trust) · rev \(provider.revision) · enrollment \(provider.enrollment)")
             if !provider.grant.pools.isEmpty {
                 factRow("grant pools", provider.grant.pools.joined(separator: ", "))

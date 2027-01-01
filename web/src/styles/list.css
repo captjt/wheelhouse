@@ -359,28 +359,38 @@
 }
 .li-done,
 .li-idle,
-.li-starting {
+.li-starting,
+.li-suspended {
   color: var(--idle);
 }
-.li-working {
+.li-working,
+.li-waking {
   position: relative;
 }
-.li-working .pulse {
+.li-working .pulse,
+.li-waking .pulse {
   position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--working);
 }
+.li-waking .pulse {
+  background: var(--progress);
+}
 /* The ring: scaled and faded, which the compositor does on its own. A
    box-shadow that grows repaints every frame, on every working agent's dot. */
-.li-working .pulse::after {
+.li-working .pulse::after,
+.li-waking .pulse::after {
   content: "";
   position: absolute;
   inset: 0;
   border-radius: 50%;
   background: color-mix(in srgb, var(--working) 55%, transparent);
   animation: pulse 1.8s infinite;
+}
+.li-waking .pulse::after {
+  background: color-mix(in srgb, var(--progress) 60%, transparent);
 }
 @keyframes pulse {
   0% {
@@ -394,7 +404,8 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .li-working .pulse::after {
+  .li-working .pulse::after,
+  .li-waking .pulse::after {
     animation: none;
     opacity: 0;
   }

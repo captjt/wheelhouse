@@ -55,6 +55,7 @@ export type RemoteLive = {
   app: string;
   role?: string | null;
   state: string;
+  attempt_phase?: string | null;
   state_since?: string | null;
   since?: string | null;
   msg?: string | null;
@@ -242,7 +243,7 @@ export type HubAgent = Live & {
 
 /** Where an agent sorts among others: what needs you, then what failed, then what's working, then the rest. */
 export const agentStateRank = (state?: string | null) =>
-  ({ blocked: 0, error: 1, working: 2, starting: 3 })[state ?? ""] ?? 4;
+  ({ blocked: 0, error: 1, working: 2, waking: 2, starting: 3, suspended: 4 })[state ?? ""] ?? 4;
 
 /**
  * The Agents view's groups: by the session each pane is in (or worker for remote
@@ -443,6 +444,171 @@ export type DocketAgent = AgentRef & {
   member?: string | null;
 };
 
+/** Per-model breakdown inside `DocketUsage`. */
+export type DocketUsageModel = {
+  provider: string;
+  model: string;
+  tokens: number;
+  cost_micros: number;
+  cost_usd: number;
+};
+
+/** Per-docket cost & sandbox budget state (`DocketUsage.budget`). */
+export type DocketBudget = {
+  warn_usd?: number | null;
+  cap_usd?: number | null;
+  max_sandboxes?: number | null;
+  override_cap_usd?: number | null;
+  unlimited?: boolean;
+  effective_cap_usd?: number | null;
+  warn_exceeded?: boolean;
+  cap_exceeded?: boolean;
+  sandbox_cap_exceeded?: boolean;
+};
+
+/** Per-docket usage & budget telemetry (`docket.usage` and `GET /api/v1/dockets/{id}/usage`). */
+export type DocketUsage = {
+  docket: string;
+  tokens: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  cost_micros: number;
+  cost_usd: number;
+  unpriced_tokens?: number;
+  by_model?: DocketUsageModel[];
+  sandbox_runs: number;
+  sandbox_active_runs?: number;
+  sandbox_active_secs?: number;
+  budget?: DocketBudget | null;
+};
+
+/** Sandboxes breakdown on `GET /api/recap`. */
+export type RecapSandboxes = {
+  runs: number;
+  dockets: number;
+  active_secs: number;
+  tokens: number;
+  cost_micros: number;
+  cost_usd: number;
+};
+
+/** Compact token count formatter (`420`, `14k`, `1.2M`, `1.5B`). */
+export function formatCompactTokens(n?: number | null): string {
+  if (!n || !Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`;
+  if (n >= 1e4) return `${Math.round(n / 1e3)}k`;
+  return Math.round(n).toLocaleString();
+}
+
+/** Compact active duration formatter (`0s`, `45s`, `12m`, `2h 15m`, `1d 3h`). */
+export function formatActiveDuration(secs?: number | null): string {
+  if (secs == null || !Number.isFinite(secs) || secs <= 0) return "0s";
+  const s = Math.round(secs);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.round(s / 60)}m`;
+  if (s < 86400) {
+    const h = Math.floor(s / 3600);
+    const m = Math.round((s % 3600) / 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  const d = Math.floor(s / 86400);
+  const h = Math.round((s % 86400) / 3600);
+  return h > 0 ? `${d}d ${h}h` : `${d}d`;
+}
+
+export type DocketUsageSummary = {
+  visible: boolean;
+  tone: "idle" | "warn" | "error";
+  costPct: number | null;
+  sandboxPct: number | null;
+  effectiveCapUsd: number | null;
+  maxSandboxes: number | null;
+  warnExceeded: boolean;
+  capExceeded: boolean;
+  sandboxCapExceeded: boolean;
+  unlimited: boolean;
+  hasOverride: boolean;
+};
+
+/** Derive display visibility, cap progress fractions, and warning/error tone for `DocketUsage`. */
+export function summarizeDocketUsage(u?: DocketUsage | null): DocketUsageSummary {
+  if (!u) {
+    return {
+      visible: false,
+      tone: "idle",
+      costPct: null,
+      sandboxPct: null,
+      effectiveCapUsd: null,
+      maxSandboxes: null,
+      warnExceeded: false,
+      capExceeded: false,
+      sandboxCapExceeded: false,
+      unlimited: false,
+      hasOverride: false,
+    };
+  }
+  const b = u.budget ?? null;
+  const unlimited = Boolean(b?.unlimited);
+  const effectiveCapUsd =
+    !unlimited && typeof b?.effective_cap_usd === "number" && b.effective_cap_usd > 0
+      ? b.effective_cap_usd
+      : !unlimited && typeof b?.override_cap_usd === "number" && b.override_cap_usd > 0
+        ? b.override_cap_usd
+        : !unlimited && typeof b?.cap_usd === "number" && b.cap_usd > 0
+          ? b.cap_usd
+          : null;
+  const maxSandboxes = !unlimited && typeof b?.max_sandboxes === "number" && b.max_sandboxes > 0 ? b.max_sandboxes : null;
+  const costPct = effectiveCapUsd ? Math.min(1, Math.max(0, (u.cost_usd ?? 0) / effectiveCapUsd)) : null;
+  const sandboxPct = maxSandboxes ? Math.min(1, Math.max(0, (u.sandbox_runs ?? 0) / maxSandboxes)) : null;
+  const capExceeded = Boolean(b?.cap_exceeded);
+  const sandboxCapExceeded = Boolean(b?.sandbox_cap_exceeded);
+  const warnExceeded = Boolean(b?.warn_exceeded);
+  const hasOverride = unlimited || (typeof b?.override_cap_usd === "number" && b.override_cap_usd > 0);
+  const visible =
+    u.tokens > 0 ||
+    u.cost_micros > 0 ||
+    u.cost_usd > 0 ||
+    u.sandbox_runs > 0 ||
+    effectiveCapUsd !== null ||
+    maxSandboxes !== null ||
+    capExceeded ||
+    warnExceeded ||
+    sandboxCapExceeded ||
+    hasOverride;
+  const tone: "idle" | "warn" | "error" =
+    capExceeded || sandboxCapExceeded ? "error" : warnExceeded ? "warn" : "idle";
+  return {
+    visible,
+    tone,
+    costPct,
+    sandboxPct,
+    effectiveCapUsd,
+    maxSandboxes,
+    warnExceeded,
+    capExceeded,
+    sandboxCapExceeded,
+    unlimited,
+    hasOverride,
+  };
+}
+
+export const docketUsagePath = (id: string) => `/api/v1/dockets/${encodeURIComponent(id)}/usage`;
+export const docketBudgetOverridePath = (id: string) => `/api/v1/dockets/${encodeURIComponent(id)}/budget-override`;
+
+/** Request body for `POST /api/v1/dockets/{id}/budget-override`. */
+export type BudgetOverrideRequest = {
+  cap_usd: number | null;
+  unlimited: boolean;
+};
+
+/** Update a docket's owner cost-cap override (`POST /api/v1/dockets/{id}/budget-override`). */
+export function setDocketBudgetOverride(id: string, body: BudgetOverrideRequest): Promise<DocketUsage> {
+  return post<DocketUsage>(docketBudgetOverridePath(id), body);
+}
+
 export type Docket = {
   id: string;
   title: string;
@@ -501,6 +667,8 @@ export type Docket = {
   /** A shared docket's owners and members, by handle. */
   owners?: string[];
   members?: string[];
+  /** Per-docket usage & budget cap summary (`GET /api/dockets/{id}`). */
+  usage?: DocketUsage | null;
 };
 
 /** One witnessed check: the hub ran it itself, at a commit (src/checks.rs). */
@@ -1068,6 +1236,7 @@ export type DocketPage = {
   decisions?: Decision[];
   evidence?: Evidence;
   calls?: CallView[];
+  usage?: DocketUsage | null;
 };
 
 /** A refusal from the hub: its sentence, and its status (409: not now, or not on what was said). */

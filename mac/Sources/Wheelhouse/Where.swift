@@ -753,6 +753,18 @@ struct PlacementState: Equatable, Sendable {
     }
 
     static func targetNote(_ t: PlacementTarget) -> String {
+        if t.isSandboxPool {
+            var parts: [String] = []
+            if let prov = t.providerLabel, !prov.isEmpty, !t.label.hasPrefix("\(prov):") {
+                parts.append(prov)
+            }
+            if let active = t.activeSandboxes, active > 0, (t.maxSandboxes ?? 0) <= 0 {
+                parts.append("\(active) active")
+            }
+            let base = t.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !base.isEmpty { parts.append(base) }
+            return parts.joined(separator: " · ")
+        }
         if t.kind == .pool {
             return t.members.isEmpty ? t.note : "\(t.note) (\(t.members.joined(separator: ", ")))"
         }
@@ -762,6 +774,244 @@ struct PlacementState: Equatable, Sendable {
             return t.note.isEmpty ? ratio : "\(ratio) · \(t.note)"
         }
         return t.note
+    }
+
+    static func targetBadges(_ t: PlacementTarget) -> [PlacementTargetBadge] {
+        if t.kind == .auto {
+            let pools = (t.autoPools ?? []).filter { !$0.isEmpty }
+            guard !pools.isEmpty else { return [] }
+            return [
+                PlacementTargetBadge(
+                    key: "auto_pools",
+                    label: "Includes sandbox pools",
+                    tone: .done,
+                    help: "Opted-in sandbox pools: \(pools.joined(separator: ", "))"
+                )
+            ]
+        }
+        guard t.isSandboxPool else {
+            return t.kind == .pool
+                ? [PlacementTargetBadge(key: "pool", label: "pool", tone: .idle, help: nil)]
+                : []
+        }
+        var badges: [PlacementTargetBadge] = []
+        if let iso = t.formattedIsolation {
+            badges.append(PlacementTargetBadge(
+                key: "isolation",
+                label: iso,
+                tone: iso == "gVisor" ? .working : .idle,
+                help: "Isolation: \(iso)"
+            ))
+        }
+        if let profile = t.egressProfile?.trimmingCharacters(in: .whitespacesAndNewlines), !profile.isEmpty {
+            badges.append(PlacementTargetBadge(
+                key: "egress",
+                label: profile,
+                tone: .idle,
+                help: "Egress profile: \(profile)"
+            ))
+        }
+        if t.autoEligible == true {
+            badges.append(PlacementTargetBadge(
+                key: "auto",
+                label: "auto",
+                tone: .done,
+                help: "Opted into Auto placement"
+            ))
+        }
+        let cap = t.sandboxCapacityLabel
+        let atCap = (t.maxSandboxes ?? 0) > 0 && (t.activeSandboxes ?? 0) >= (t.maxSandboxes ?? 0)
+        badges.append(PlacementTargetBadge(
+            key: "capacity",
+            label: cap,
+            tone: atCap ? .warn : .idle,
+            help: cap == "elastic" ? "Elastic sandbox capacity" : "\(t.activeSandboxes ?? 0) of \(t.maxSandboxes ?? 0) sandboxes active"
+        ))
+        return badges
+    }
+
+    static func groupTargets(_ targets: [PlacementTarget]) -> [PlacementTargetGroup] {
+        var auto: [PlacementTarget] = []
+        var workers: [PlacementTarget] = []
+        var hostPools: [PlacementTarget] = []
+        var sandboxPools: [PlacementTarget] = []
+        for t in targets {
+            switch t.kind {
+            case .auto: auto.append(t)
+            case .worker: workers.append(t)
+            case .pool where t.isSandboxPool: sandboxPools.append(t)
+            default: hostPools.append(t)
+            }
+        }
+        return [
+            PlacementTargetGroup(id: .auto, title: "Auto", targets: auto),
+            PlacementTargetGroup(id: .workers, title: "Macs", targets: workers),
+            PlacementTargetGroup(id: .hostPools, title: "Host pools", targets: hostPools),
+            PlacementTargetGroup(id: .sandboxPools, title: "Sandbox pools (Yard)", targets: sandboxPools),
+        ].filter { !$0.targets.isEmpty }
+    }
+
+    static func targetMenuText(_ t: PlacementTarget) -> String {
+        let badges = targetBadges(t)
+        let note = targetNote(t)
+        if t.isSandboxPool {
+            let meta = (badges.map(\.label) + (note.isEmpty ? [] : [note])).joined(separator: " · ")
+            return meta.isEmpty ? t.label : "\(t.label) — \(meta)"
+        }
+        if t.kind == .auto, let first = badges.first {
+            return "\(t.label) (\(first.label))"
+        }
+        return note.isEmpty ? t.label : "\(t.label) (\(note))"
+    }
+
+    static let suggestedRequires: [String] = ["os:macos", "os:linux", "xcode", "gvisor"]
+
+    static func isValidAutoPool(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let colon = s.firstIndex(of: ":"),
+              colon > s.startIndex,
+              s.index(after: colon) < s.endIndex,
+              s.lastIndex(of: ":") == colon
+        else { return false }
+        return s.unicodeScalars.allSatisfy { !$0.properties.isWhitespace && $0.value >= 0x20 && $0.value != 0x7F }
+    }
+
+    struct ProviderPoolOption: Equatable, Hashable, Sendable, Identifiable {
+        let name: String
+        let label: String
+        let subtitle: String
+        let reachable: Bool
+        let autoEligible: Bool
+        var id: String { name }
+    }
+
+    struct PlacementSettingOption: Equatable, Hashable, Sendable, Identifiable {
+        enum Group: String, Equatable, Hashable, Sendable {
+            case inherit
+            case auto
+            case sandboxPools = "sandbox_pools"
+            case hostPools = "host_pools"
+            case workers
+            case custom
+        }
+
+        let value: String
+        let label: String
+        let group: Group
+        var id: String { value.isEmpty ? "__inherit" : value }
+    }
+
+    static func providerPoolOptions(from targets: [PlacementTarget]) -> [ProviderPoolOption] {
+        var out: [ProviderPoolOption] = []
+        var seen = Set<String>()
+        for t in targets where t.isSandboxPool {
+            let rawName = (t.pool ?? t.label).trimmingCharacters(in: .whitespacesAndNewlines)
+            let name: String
+            if isValidAutoPool(rawName) {
+                name = rawName
+            } else if let prov = t.providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !prov.isEmpty,
+                      !rawName.isEmpty,
+                      isValidAutoPool("\(prov):\(rawName)")
+            {
+                name = "\(prov):\(rawName)"
+            } else {
+                continue
+            }
+            guard seen.insert(name).inserted else { continue }
+            let egress = t.egressProfile?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bits = [
+                t.formattedIsolation,
+                egress?.isEmpty == false ? egress : nil,
+                t.sandboxCapacityLabel,
+                t.reachable ? nil : "offline",
+            ].compactMap { $0 }
+            out.append(ProviderPoolOption(
+                name: name,
+                label: t.label.isEmpty ? name : t.label,
+                subtitle: bits.joined(separator: " · "),
+                reachable: t.reachable,
+                autoEligible: t.autoEligible == true
+            ))
+        }
+        return out
+    }
+
+    static func settingOptions(
+        from targets: [PlacementTarget],
+        workers: [WorkerView] = [],
+        allowInherit: Bool = false,
+        currentValue: String? = nil
+    ) -> [PlacementSettingOption] {
+        var out: [PlacementSettingOption] = []
+        var seen = Set<String>()
+        func push(_ opt: PlacementSettingOption) {
+            if seen.insert(opt.value).inserted { out.append(opt) }
+        }
+
+        if allowInherit {
+            push(PlacementSettingOption(value: "", label: "Inherit repo default", group: .inherit))
+        }
+
+        let autoPools = targets.first(where: { $0.kind == .auto })?.autoPools?.filter { !$0.isEmpty } ?? []
+        push(PlacementSettingOption(
+            value: "auto",
+            label: autoPools.isEmpty ? "Auto" : "Auto (includes sandbox pools)",
+            group: .auto
+        ))
+
+        for t in targets where t.isSandboxPool {
+            let poolName = (t.pool ?? t.label).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !poolName.isEmpty, !poolName.contains(where: \.isWhitespace) else { continue }
+            let egress = t.egressProfile?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bits = [
+                "Sandbox",
+                t.formattedIsolation,
+                egress?.isEmpty == false ? egress : nil,
+                t.sandboxCapacityLabel,
+                t.reachable ? nil : "offline",
+            ].compactMap { $0 }
+            push(PlacementSettingOption(
+                value: "pool:\(poolName)",
+                label: "\(poolName) — \(bits.joined(separator: " · "))",
+                group: .sandboxPools
+            ))
+        }
+
+        for t in targets where t.kind == .pool && !t.isSandboxPool {
+            let poolName = (t.pool ?? t.label).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !poolName.isEmpty, !poolName.contains(where: \.isWhitespace) else { continue }
+            let members = t.members.isEmpty ? "" : " (\(t.members.joined(separator: ", ")))"
+            let off = t.reachable ? "" : " · offline"
+            push(PlacementSettingOption(
+                value: "pool:\(poolName)",
+                label: "\(poolName) — Host pool\(members)\(off)",
+                group: .hostPools
+            ))
+        }
+
+        for t in targets where t.kind == .worker {
+            var token: String?
+            if !t.label.isEmpty, !t.label.contains(where: \.isWhitespace) {
+                token = t.label
+            } else if let wid = t.worker {
+                if let match = workers.first(where: { $0.worker == wid }), !match.label.isEmpty, !match.label.contains(where: \.isWhitespace) {
+                    token = match.label
+                } else if !wid.isEmpty, !wid.contains(where: \.isWhitespace) {
+                    token = wid
+                }
+            }
+            guard let pinToken = token else { continue }
+            let off = t.reachable ? "" : " (offline)"
+            let display = t.label == pinToken ? "\(t.label)\(off)" : "\(t.label) (\(pinToken))\(off)"
+            push(PlacementSettingOption(value: "pin:\(pinToken)", label: display, group: .workers))
+        }
+
+        if let cur = currentValue?.trimmingCharacters(in: .whitespacesAndNewlines), !cur.isEmpty, !seen.contains(cur) {
+            push(PlacementSettingOption(value: cur, label: "\(cur) (saved)", group: .custom))
+        }
+
+        return out
     }
 
     /// Merge server default without clobbering user edits.
@@ -874,28 +1124,6 @@ struct PlacementState: Equatable, Sendable {
     /// Stable key driving the 300 ms debounced preview task.
     func previewKey(docket: String?, app: String) -> String {
         "\(docket ?? "new")|\(app)|\(workspace.rawValue)|\(host)|\(cwd.trimmingCharacters(in: .whitespacesAndNewlines))|\(repo.trimmingCharacters(in: .whitespacesAndNewlines))|\(gitRef.trimmingCharacters(in: .whitespacesAndNewlines))|\(head.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(target.key)|\(requires.trimmingCharacters(in: .whitespacesAndNewlines))|\(priority.rawValue)"
-    }
-}
-
-extension PlacementTarget {
-    init(
-        kind: TargetKind,
-        worker: String?,
-        pool: String?,
-        label: String,
-        reachable: Bool,
-        slots: SlotPair?,
-        members: [String],
-        note: String
-    ) {
-        self.kind = kind
-        self.worker = worker
-        self.pool = pool
-        self.label = label
-        self.reachable = reachable
-        self.slots = slots
-        self.members = members
-        self.note = note
     }
 }
 
@@ -1071,18 +1299,22 @@ struct PlacementPicker: View {
                             .foregroundStyle(K.text2)
                     }
                 } else {
+                    let groups = PlacementState.groupTargets(shownTargets)
                     Menu {
-                        ForEach(shownTargets, id: \.label) { t in
-                            let key = PlacementState.targetKey(t)
-                            let note = PlacementState.targetNote(t)
-                            Button {
-                                state.target = PlacementState.choice(from: t)
-                            } label: {
-                                let text = note.isEmpty ? t.label : "\(t.label) (\(note))"
-                                if key == state.target.key {
-                                    Label(text, systemImage: "checkmark")
-                                } else {
-                                    Text(text)
+                        ForEach(groups) { group in
+                            Section(group.title) {
+                                ForEach(group.targets, id: \.self) { t in
+                                    let key = PlacementState.targetKey(t)
+                                    let text = PlacementState.targetMenuText(t)
+                                    Button {
+                                        state.target = PlacementState.choice(from: t)
+                                    } label: {
+                                        if key == state.target.key {
+                                            Label(text, systemImage: "checkmark")
+                                        } else {
+                                            Text(text)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1092,12 +1324,19 @@ struct PlacementPicker: View {
                     .menuStyle(.button)
                     .fixedSize()
                     if let row = selectedRow {
+                        let badges = PlacementState.targetBadges(row)
                         let note = PlacementState.targetNote(row)
-                        if !note.isEmpty {
-                            Text(note)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(row.reachable ? K.muted : K.blocked)
-                                .lineLimit(1)
+                        HStack(spacing: 4) {
+                            ForEach(badges) { badge in
+                                Chip(text: badge.label, color: K.execution(badge.tone))
+                                    .help(badge.help ?? badge.label)
+                            }
+                            if !note.isEmpty {
+                                Text(note)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(row.reachable ? K.muted : K.blocked)
+                                    .lineLimit(1)
+                            }
                         }
                     }
                 }

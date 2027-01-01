@@ -75,6 +75,8 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
     /// Its run is running, its pane bound, and its worker heard from.
     let ready: Bool
     let state: LiveState?
+    /// Underlying attempt phase (`running`, `suspended`, `waking`, …), when known.
+    let attemptPhase: String?
     /// When `state` began (`state_since` / `since`).
     let stateSince: String?
     /// The full prompt currently waiting in this binding, if any.
@@ -104,6 +106,7 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
         app: String? = nil,
         ready: Bool,
         state: LiveState?,
+        attemptPhase: String? = nil,
         stateSince: String? = nil,
         prompt: RunLive.Prompt? = nil,
         unreachable: Bool,
@@ -120,6 +123,7 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
         self.app = app
         self.ready = ready
         self.state = state
+        self.attemptPhase = attemptPhase
         self.stateSince = stateSince
         self.prompt = prompt
         self.unreachable = unreachable
@@ -143,6 +147,9 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
                 if case let .unreachable(since) = obs { return since }
                 return nil
             }()
+            let waking = r.status == .waking || a.phase == .waking || obs.isWaking
+            let suspended = !waking && (r.status == .suspended || a.phase == .suspended || obs.isSuspended)
+            let liveState: LiveState? = r.live?.state.flatMap(LiveState.init(rawValue:)) ?? (waking ? .waking : suspended ? .suspended : nil)
             let interactive = w.capabilities.map { $0.features.contains("interactive.v1") }
             return RemoteAgent(
                 run: r.run,
@@ -152,8 +159,9 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
                 block: b.block,
                 worker: w.label.isEmpty ? a.workerLabel : w.label,
                 app: nil,
-                ready: !unreachable && a.phase == .running && b.state == .live,
-                state: r.live?.state.flatMap(LiveState.init(rawValue:)),
+                ready: !unreachable && !waking && !suspended && a.phase == .running && b.state == .live,
+                state: liveState,
+                attemptPhase: a.phase.rawValue,
                 stateSince: r.live?.stateSince,
                 prompt: r.live?.prompt,
                 unreachable: unreachable,
@@ -171,6 +179,8 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
               let worker = rl.worker, !worker.isEmpty
         else { return nil }
         let unreachable = rl.unreachable
+        let waking = rl.state == .waking || rl.attemptPhase == "waking"
+        let suspended = !waking && (rl.state == .suspended || rl.attemptPhase == "suspended")
         return RemoteAgent(
             run: run,
             alias: rl.alias ?? run,
@@ -179,8 +189,9 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
             block: rl.block,
             worker: worker,
             app: rl.app.isEmpty ? nil : rl.app,
-            ready: !unreachable,
+            ready: !unreachable && !waking && !suspended,
             state: rl.state,
+            attemptPhase: rl.attemptPhase,
             stateSince: rl.stateSince,
             prompt: rl.promptObj,
             unreachable: unreachable,
@@ -206,6 +217,10 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
                 continue
             }
             let unreachable = rl.unreachable || r.unreachable
+            let nextState = rl.j["state"].exists ? rl.state : r.state
+            let nextPhase = rl.attemptPhase ?? r.attemptPhase
+            let waking = nextState == .waking || nextPhase == "waking"
+            let suspended = !waking && (nextState == .suspended || nextPhase == "suspended")
             let nextPrompt: RunLive.Prompt? = rl.j["prompt"].exists ? rl.promptObj : r.prompt
             let nextBlockedBy: RunBinding.BlockedBy? = rl.j["blocked_by"].exists ? rl.blockedBy : r.blockedBy
             out.append(RemoteAgent(
@@ -216,8 +231,9 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
                 block: r.block.isEmpty ? rl.block : r.block,
                 worker: r.worker,
                 app: rl.app.isEmpty ? r.app : rl.app,
-                ready: !unreachable && r.ready,
-                state: rl.j["state"].exists ? rl.state : r.state,
+                ready: !unreachable && !waking && !suspended && r.ready,
+                state: nextState,
+                attemptPhase: nextPhase,
                 stateSince: rl.stateSince ?? r.stateSince,
                 prompt: nextPrompt,
                 unreachable: unreachable,
@@ -254,20 +270,24 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
     }
 
     private static func urgency(_ r: RemoteAgent) -> Int {
-        if r.unreachable { return 2 }
-        if r.waiting { return 5 }
-        if r.state == .error { return 4 }
-        if r.busy { return 3 }
+        if r.unreachable { return 3 }
+        if r.waiting { return 7 }
+        if r.state == .error { return 6 }
+        if r.isWaking { return 5 }
+        if r.busy { return 4 }
+        if r.isSuspended { return 2 }
         if r.ready { return 1 }
         return 0
     }
 
+    var isWaking: Bool { state == .waking || attemptPhase == "waking" }
+    var isSuspended: Bool { !isWaking && (state == .suspended || attemptPhase == "suspended") }
     var waiting: Bool { asks != nil || state == .blocked }
     var busy: Bool { state == .working || state == .starting }
 
     /// Whether this remote agent supports mid-turn steering (`Send now` with `steer: true`).
     func canSteer(fallbackApp: String? = nil) -> Bool {
-        guard ready, !unreachable, !unclear, !waiting, busy, interactive != false else { return false }
+        guard ready, !unreachable, !unclear, !waiting, !isWaking, !isSuspended, busy, interactive != false else { return false }
         return supportsSteer(app ?? fallbackApp)
     }
 
@@ -275,15 +295,25 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
     var icon: LiveState {
         if unreachable { return .idle }
         if waiting { return .blocked }
+        if isWaking { return .waking }
+        if isSuspended { return .suspended }
         return state ?? (ready ? .idle : .starting)
     }
 
-    /// What it's doing, and where: "Idle on mbp", or "Not heard from mbp[ since HH:mm UTC]".
+    /// What it's doing, and where: "Idle on mbp", "Waking sandbox on yard…", "Suspended on yard", or unreachable.
     var words: String {
         if unreachable { return notHeardWords(worker: worker, since: unreachableSince) }
-        if waiting { return "Needs you on \(worker)" }
+        if waiting {
+            if isWaking { return "Waiting · waking sandbox on \(worker)…" }
+            if isSuspended { return "Waiting (suspended) on \(worker)" }
+            return "Needs you on \(worker)"
+        }
+        if isWaking { return "Waking sandbox on \(worker)…" }
+        if isSuspended { return "Suspended on \(worker)" }
         switch state {
         case .working, .starting: return "Working on \(worker)"
+        case .waking: return "Waking sandbox on \(worker)…"
+        case .suspended: return "Suspended on \(worker)"
         case .error: return "Failed on \(worker)"
         case .done, .idle: return "Idle on \(worker)"
         case .blocked, nil: return ready ? "Running on \(worker)" : "Starting on \(worker)"
@@ -295,6 +325,8 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
     func refuses(_ app: String) -> String? {
         if unreachable { return "\(words): message it once it's back" }
         if unclear { return "An earlier message may have gone in: resolve it above first" }
+        if isWaking { return "Waking sandbox on \(worker)…" }
+        if isSuspended { return "\(app) on \(worker) is suspended: wake it to send messages" }
         if !ready { return "\(app) isn't ready on \(worker) yet" }
         if waiting {
             if prompt?.kind == "question" {

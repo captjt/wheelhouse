@@ -19,11 +19,13 @@ import {
   fetchPlacementRepos,
   fetchPreview,
   fetchTargets,
+  groupPlacementTargets,
   isValidRepo,
   mergeKnownRepos,
   ownerFolderHosts,
   previewTone,
   PRIORITIES,
+  targetBadges,
   targetKey,
   targetNote,
   targetSelected,
@@ -644,7 +646,7 @@ export function WherePicker(p: {
   );
 }
 
-/** Selectable rows for Auto, This Mac, each worker (reachable, used/total), and each pool. */
+/** Selectable rows grouped by Auto, Macs, Host pools, and Sandbox pools (Yard). */
 function TargetRows({
   rows,
   choice,
@@ -654,28 +656,44 @@ function TargetRows({
   choice: WhereValue["target"];
   onPick: (t: PlacementTarget) => void;
 }) {
+  const groups = useMemo(() => groupPlacementTargets(rows), [rows]);
+  const showHeadings = groups.length > 1 || groups[0]?.id === "sandbox_pools";
   return (
     <div className="where-target-list" role="radiogroup" aria-label="Placement target">
-      {rows.map((t) => {
-        const selected = targetSelected(t, choice);
-        const note = targetNote(t);
-        return (
-          <button
-            type="button"
-            key={targetKey(t)}
-            role="radio"
-            aria-checked={selected}
-            className={`where-target-row${selected ? " on" : ""}${!t.reachable ? " away" : ""}`}
-            onClick={() => onPick(t)}
-          >
-            <span className={`where-dot ${t.reachable ? "reachable" : "unreachable"}`} aria-hidden />
-            <span className="where-target-name">{t.label}</span>
-            {t.kind === "pool" && <span className="run-chip run-idle where-kind-chip">pool</span>}
-            <span className="spacer" />
-            {note && <span className="where-target-note">{note}</span>}
-          </button>
-        );
-      })}
+      {groups.map((group) => (
+        <div key={group.id} className="where-target-group">
+          {showHeadings && <div className="where-target-group-head">{group.title}</div>}
+          {group.targets.map((t) => {
+            const selected = targetSelected(t, choice);
+            const note = targetNote(t);
+            const badges = targetBadges(t);
+            return (
+              <button
+                type="button"
+                key={targetKey(t)}
+                role="radio"
+                aria-checked={selected}
+                className={`where-target-row${selected ? " on" : ""}${!t.reachable ? " away" : ""}`}
+                onClick={() => onPick(t)}
+              >
+                <span className={`where-dot ${t.reachable ? "reachable" : "unreachable"}`} aria-hidden />
+                <span className="where-target-name">{t.label}</span>
+                {badges.length > 0 && (
+                  <span className="where-target-badges">
+                    {badges.map((b) => (
+                      <span key={b.key} className={`run-chip run-${b.tone} where-kind-chip`} title={b.title}>
+                        {b.label}
+                      </span>
+                    ))}
+                  </span>
+                )}
+                <span className="spacer" />
+                {note && <span className="where-target-note">{note}</span>}
+              </button>
+            );
+          })}
+        </div>
+      ))}
     </div>
   );
 }

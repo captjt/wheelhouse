@@ -84,6 +84,84 @@
   border-color: color-mix(in oklch, var(--error) 40%, transparent);
   background: var(--danger-tint);
 }
+.docket-usage {
+  margin-top: 12px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--recessed);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+.docket-usage-warn {
+  border-color: color-mix(in oklch, var(--blocked) 45%, var(--line));
+  background: var(--warning-tint);
+}
+.docket-usage-error {
+  border-color: color-mix(in oklch, var(--error) 45%, var(--line));
+  background: var(--danger-tint);
+}
+.docket-usage-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.docket-usage-stats {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.docket-usage-num,
+.docket-usage-cost {
+  font-weight: 500;
+  color: var(--text);
+}
+.docket-usage-bad {
+  color: var(--error);
+  font-weight: 500;
+}
+.docket-usage-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.docket-usage-track {
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--line-2) 70%, transparent);
+  overflow: hidden;
+}
+.docket-usage-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.docket-usage-fill-warn {
+  background: var(--blocked);
+}
+.docket-usage-fill-error {
+  background: var(--error);
+}
+.docket-usage-edit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.docket-usage-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .callout-body {
   min-width: 0;
   flex: 1;

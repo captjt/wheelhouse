@@ -30,6 +30,7 @@ import { providerOfferWords } from "./pools";
 import {
   attemptShort,
   newCommandId,
+  providerHealthSummary,
   runHref,
   seenNote,
   slotsWords,
@@ -343,6 +344,7 @@ function ProviderRow({
   const sandboxes = providerSandboxes(p, workers);
   const pools = p.pools ?? [];
   const live = p.attempts?.length ?? 0;
+  const health = providerHealthSummary(p.health);
   return (
     <li className={`worker-row${open ? " open" : ""}`}>
       <button type="button" className="worker-line" onClick={onToggle} aria-expanded={open}>
@@ -350,6 +352,11 @@ function ProviderRow({
           <span className="worker-label">{p.label}</span>
           <span className={`run-chip run-${workerTone(p)}`}>{p.state}</span>
           <span className="run-chip run-idle where-kind-chip">{p.kind}</span>
+          {health?.chips.map((ch) => (
+            <span key={ch.key} className={`run-chip run-${ch.tone} where-kind-chip`} title={ch.title}>
+              {ch.label}
+            </span>
+          ))}
           {pools.map((pool) => (
             <span key={pool.name} className="run-chip run-done where-kind-chip">
               {pool.name}
@@ -407,6 +414,7 @@ function ProviderDetail({
   const attempts = p.attempts ?? [];
   const acts = providerActions(p);
   const canGrant = canEditProviderGrant(p);
+  const health = providerHealthSummary(p.health);
 
   const done = (updated?: ProviderView) => {
     if (updated) runBook.putProvider(updated);
@@ -423,7 +431,40 @@ function ProviderDetail({
           Quarantined: {p.quarantine_reason}
         </div>
       )}
+      {health && health.banners.length > 0 && (
+        <div className="provider-health-banners">
+          {health.banners.map((b) => (
+            <div
+              key={b.key}
+              className={`callout ${b.tone === "error" ? "callout-error" : "callout-blocked"} run-said`}
+              role="alert"
+            >
+              <div>
+                <strong>{b.headline}</strong>
+                <div className="small">{b.detail}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
       <dl className="run-facts">
+        {p.health && (
+          <>
+            <dt>health</dt>
+            <dd>
+              <span className="worker-chips">
+                {health?.chips.map((ch) => (
+                  <span key={ch.key} className={`run-chip run-${ch.tone}`} title={ch.title}>
+                    {ch.label}
+                  </span>
+                ))}
+                {p.health.codex_auth === "ok" && <span className="run-chip run-working">Codex auth OK</span>}
+                {p.health.tailscale_socks5_ok === true && <span className="run-chip run-working">Tailscale SOCKS5 OK</span>}
+                {p.health.checked_at && <span className="muted small">checked {since(p.health.checked_at)}</span>}
+              </span>
+            </dd>
+          </>
+        )}
         <dt>kind</dt>
         <dd>
           {p.kind}
