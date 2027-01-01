@@ -319,8 +319,11 @@ private func decodeJSON<T: Decodable>(_ type: T.Type, _ raw: String) throws -> T
     let wakingRemote = try #require(RemoteAgent.fromState(wakingLive))
     #expect(wakingRemote.isWaking)
     #expect(!wakingRemote.isSuspended)
+    #expect(wakingRemote.ready)
+    #expect(wakingRemote.refuses("Claude Code") == nil)
     #expect(wakingRemote.icon == .waking)
     #expect(wakingRemote.words == "Waking sandbox on yard-prod…")
+    #expect(wakingRemote.chatStatusWords == "Waking sandbox on yard-prod… · send a message to queue it")
     #expect(!wakingRemote.canSteer())
 
     let suspendedLiveJson = try JSON.parse(Data("""
@@ -341,9 +344,40 @@ private func decodeJSON<T: Decodable>(_ type: T.Type, _ raw: String) throws -> T
     let suspendedLive = try #require(Live.fromRemoteLive(suspendedLiveJson))
     let suspendedRemote = try #require(RemoteAgent.fromState(suspendedLive))
     #expect(suspendedRemote.isSuspended)
+    #expect(suspendedRemote.ready)
+    #expect(suspendedRemote.refuses("Claude Code") == nil)
+    #expect(!suspendedRemote.canSteer())
     #expect(suspendedRemote.icon == .suspended)
     #expect(suspendedRemote.words == "Suspended on yard-prod")
+    #expect(suspendedRemote.chatStatusWords == "Suspended on yard-prod · send a message to wake it")
     #expect(RemoteAgent.mostUrgent(in: [suspendedRemote, wakingRemote])?.binding == wakingRemote.binding)
+
+    // Unreachable suspended sandbox still refuses compose
+    let unreachableSuspendedJson = try JSON.parse(Data("""
+    {
+      "block": "block:3",
+      "app": "claude-code",
+      "state": "suspended",
+      "attempt_phase": "suspended",
+      "worker": "yard-prod",
+      "binding": "ffffffffffffffffffffffffffffffff",
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "alias": "S-180/r1",
+      "generation": 1,
+      "remote": true,
+      "unreachable": true
+    }
+    """.utf8))
+    let unreachableLive = try #require(Live.fromRemoteLive(unreachableSuspendedJson))
+    let unreachableRemote = try #require(RemoteAgent.fromState(unreachableLive))
+    #expect(!unreachableRemote.ready)
+    #expect(unreachableRemote.refuses("Claude Code") != nil)
+
+    // Merging state overlay onto a suspended/waking base keeps ready=true for wake-on-message
+    let merged = RemoteAgent.mergeState([suspendedRemote], stateRemotes: [suspendedLive])
+    #expect(merged.first?.ready == true)
+    #expect(merged.first?.refuses("Claude Code") == nil)
+    #expect(merged.first?.canSteer() == false)
 
     // RunBook.wakeRun sends POST /api/v1/runs/{run}/commands with action="wake"
     let transport = ScriptedTransport()

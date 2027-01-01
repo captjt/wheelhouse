@@ -44,8 +44,8 @@ export type RemoteAgent = {
 };
 
 /** Whether a remote agent's app supports mid-turn steering. */
-export const canSteerRemote = (r: Pick<RemoteAgent, "app" | "ready" | "liveState" | "prompt" | "observation" | "interactive">): boolean => {
-  if (!r.ready || isUnreachable(r) || r.prompt || r.liveState === "blocked") return false;
+export const canSteerRemote = (r: Pick<RemoteAgent, "app" | "ready" | "liveState" | "attemptPhase" | "prompt" | "observation" | "interactive">): boolean => {
+  if (!r.ready || isUnreachable(r) || isRemoteWaking(r) || isRemoteSuspended(r) || r.prompt || r.liveState === "blocked") return false;
   if (r.liveState !== "working" && r.liveState !== "starting") return false;
   if (r.interactive === false) return false;
   return r.app === "claude-code" || r.app === "claude" || r.app === "codex" || r.app === "agy" || r.app === "antigravity";
@@ -72,14 +72,8 @@ export function remoteAgentFromState(rl: RemoteLive): RemoteAgent {
     worker: rl.worker,
     app: rl.app,
     role: rl.role ?? null,
-    ready: !unreachable && !waking && !suspended,
-    why: unreachable
-      ? notHeardWords(rl.worker, rl.since ?? rl.state_since)
-      : waking
-        ? `Waking sandbox on ${rl.worker}…`
-        : suspended
-          ? `Suspended on ${rl.worker}: wake it to continue`
-          : null,
+    ready: !unreachable,
+    why: unreachable ? notHeardWords(rl.worker, rl.since ?? rl.state_since) : null,
     liveState: rl.state ?? null,
     attemptPhase: rl.attempt_phase ?? null,
     stateSince: rl.state_since ?? rl.since ?? null,
@@ -140,14 +134,12 @@ export function mergeRemoteState(base: RemoteAgent[], stateRemotes?: readonly Re
           ? null
           : r.prompt,
       blockedBy: rl.blocked_by?.delivery ? { delivery: rl.blocked_by.delivery, state: rl.blocked_by.state } : rl.blocked_by === null ? null : r.blockedBy,
-      ready: !unreachable && !waking && !suspended && r.ready,
+      ready: !unreachable && (waking || suspended || r.ready),
       why: unreachable
         ? notHeardWords(r.worker, (r.observation && "since" in r.observation ? r.observation.since : null) ?? rl.since ?? rl.state_since)
-        : waking
-          ? `Waking sandbox on ${r.worker}…`
-          : suspended
-            ? `Suspended on ${r.worker}: wake it to continue`
-            : r.why,
+        : waking || suspended
+          ? null
+          : r.why,
       terminalInteractive: !unreachable && !waking && !suspended && (rl.terminal_interactive ?? r.terminalInteractive ?? false),
     };
     if (unreachable && !next.observation) {
@@ -198,19 +190,15 @@ export function remoteAgents(
     const unreachable = obs?.quality === "unreachable";
     const waking = r.status === "waking" || a.phase === "waking" || obs?.quality === "waking";
     const suspended = !waking && (r.status === "suspended" || a.phase === "suspended" || obs?.quality === "suspended");
-    const ready = !unreachable && !waking && !suspended && a.phase === "running" && b.state === "live";
+    const ready = !unreachable && (a.phase === "running" || waking || suspended) && b.state === "live";
     const worker = w.label || a.worker_label;
     const why = ready
       ? null
       : unreachable
         ? notHeardWords(worker, "since" in obs ? obs.since : null)
-        : waking
-          ? `Waking sandbox on ${worker}…`
-          : suspended
-            ? `Suspended on ${worker}: wake it to continue`
-            : a.phase !== "running"
-              ? `${r.alias} on ${worker} is ${statusWord(r)}: it takes no messages now`
-              : `${r.alias} on ${worker} is still opening its pane: it takes no messages yet`;
+        : a.phase !== "running" && !waking && !suspended
+          ? `${r.alias} on ${worker} is ${statusWord(r)}: it takes no messages now`
+          : `${r.alias} on ${worker} is still opening its pane: it takes no messages yet`;
     const item: RemoteAgent = {
       run: r.run,
       alias: r.alias,
@@ -367,8 +355,8 @@ export function remoteNowWords(r: Pick<RemoteAgent, "alias" | "worker" | "liveSt
     const sinceIso = r.observation && "since" in r.observation ? r.observation.since : null;
     return notHeardWords(r.worker, sinceIso);
   }
-  if (isRemoteWaking(r)) return `Waking sandbox on ${r.worker}…`;
-  if (isRemoteSuspended(r)) return `${r.alias} on ${r.worker} is suspended · wake it to send messages`;
+  if (isRemoteWaking(r)) return `Waking sandbox on ${r.worker}… · send a message to queue it`;
+  if (isRemoteSuspended(r)) return `${r.alias} on ${r.worker} is suspended · send a message to wake it`;
   if (!r.ready) return r.why ?? `${r.alias} on ${r.worker} takes no messages now`;
   if (r.prompt) {
     if (r.prompt.kind === "question") return `${r.alias} on ${r.worker} has a question: answer it in its pane`;

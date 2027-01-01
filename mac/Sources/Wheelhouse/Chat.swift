@@ -271,7 +271,11 @@ struct ChatView: View {
                                 ? "Steer \(app) on \(remote?.worker ?? "worker") (Send now ⌘⇧↩)…"
                                 : remote != nil && reason != nil
                                     ? reason!
-                                    : state == .error
+                                    : remote?.isSuspended == true
+                                        ? "Message \(app) to wake sandbox on \(remote?.worker ?? "worker")…"
+                                        : remote?.isWaking == true
+                                            ? "Message \(app) (delivers when sandbox wakes)…"
+                                            : state == .error
                                         ? "\(app) stopped with an error"
                                         : willQueue
                                             ? "Queue a message for \(app)…"
@@ -596,7 +600,7 @@ struct RemoteNowLine: View {
         } else {
             HStack(spacing: 6) {
                 LiveIcon(state: remote.icon, size: 12)
-                Text("\(name) · \(remote.words)")
+                Text("\(name) · \(remote.chatStatusWords)")
                 if let since = remote.stateSince {
                     Text("· \(ago(since))").foregroundStyle(K.faint)
                 }

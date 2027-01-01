@@ -10,6 +10,7 @@ import {
   type RemoteLive,
 } from "../src/api.ts";
 import {
+  canSteerRemote,
   isRemoteSuspended,
   isRemoteWaking,
   mergeRemoteState,
@@ -378,14 +379,20 @@ test("remote agents render waking and suspended distinctly across bindings helpe
     generation: 1,
     remote: true,
     unreachable: false,
+    terminal_interactive: true,
   };
   const wakingAgent = remoteAgentFromState(wakingLive);
   assert.ok(wakingAgent);
   assert.equal(isRemoteWaking(wakingAgent), true);
   assert.equal(isRemoteSuspended(wakingAgent), false);
+  // Wake-on-message stays enabled while terminal VT streaming and mid-turn steering stay disabled
+  assert.equal(wakingAgent.ready, true);
+  assert.equal(wakingAgent.why, null);
+  assert.equal(wakingAgent.terminalInteractive, false);
+  assert.equal(canSteerRemote(wakingAgent), false);
   assert.equal(remoteLiveIcon(wakingAgent), "waking");
   assert.equal(remoteInspectorWords(wakingAgent), "Waking sandbox on yard-prod…");
-  assert.equal(remoteNowWords(wakingAgent), "Waking sandbox on yard-prod…");
+  assert.equal(remoteNowWords(wakingAgent), "Waking sandbox on yard-prod… · send a message to queue it");
   assert.equal(remoteOptionLabel(wakingAgent), "S-180/r1 · yard-prod · waking");
 
   const suspendedLive: RemoteLive = {
@@ -396,13 +403,22 @@ test("remote agents render waking and suspended distinctly across bindings helpe
   const suspendedAgent = remoteAgentFromState(suspendedLive);
   assert.ok(suspendedAgent);
   assert.equal(isRemoteSuspended(suspendedAgent), true);
+  assert.equal(suspendedAgent.ready, true);
+  assert.equal(suspendedAgent.why, null);
+  assert.equal(suspendedAgent.terminalInteractive, false);
+  assert.equal(canSteerRemote(suspendedAgent), false);
   assert.equal(remoteLiveIcon(suspendedAgent), "suspended");
   assert.equal(remoteInspectorWords(suspendedAgent), "Suspended on yard-prod");
-  assert.equal(remoteNowWords(suspendedAgent), "S-180/r1 on yard-prod is suspended · wake it to send messages");
+  assert.equal(remoteNowWords(suspendedAgent), "S-180/r1 on yard-prod is suspended · send a message to wake it");
   assert.equal(remoteOptionLabel(suspendedAgent), "S-180/r1 · yard-prod · suspended");
   assert.ok(remoteUrgency(wakingAgent) > remoteUrgency(suspendedAgent));
 
-  // Merging stateRemotes preserves waking phase from /api/state
+  // Unreachable suspended sandbox still refuses compose
+  const unreachableSuspended = remoteAgentFromState({ ...suspendedLive, unreachable: true });
+  assert.equal(unreachableSuspended.ready, false);
+  assert.ok(unreachableSuspended.why);
+
+  // Merging stateRemotes preserves waking phase, keeps ready=true for wake-on-message, and disables terminalInteractive
   const wakingRun = sampleRun({
     status: "waking",
     attempts: [
@@ -423,8 +439,14 @@ test("remote agents render waking and suspended distinctly across bindings helpe
   const fromRuns = remoteAgents([wakingRun], sampleWorkers);
   assert.equal(fromRuns.length, 1);
   assert.equal(isRemoteWaking(fromRuns[0]), true);
+  assert.equal(fromRuns[0].ready, true);
+  assert.equal(fromRuns[0].why, null);
   const merged = mergeRemoteState(fromRuns, [wakingLive]);
   assert.equal(isRemoteWaking(merged[0]), true);
+  assert.equal(merged[0].ready, true);
+  assert.equal(merged[0].why, null);
+  assert.equal(merged[0].terminalInteractive, false);
+  assert.equal(canSteerRemote(merged[0]), false);
 });
 
 // ---- 4. Provider Health Display ----

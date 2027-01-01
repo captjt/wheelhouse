@@ -159,7 +159,7 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
                 block: b.block,
                 worker: w.label.isEmpty ? a.workerLabel : w.label,
                 app: nil,
-                ready: !unreachable && !waking && !suspended && a.phase == .running && b.state == .live,
+                ready: !unreachable && (a.phase == .running || waking || suspended) && b.state == .live,
                 state: liveState,
                 attemptPhase: a.phase.rawValue,
                 stateSince: r.live?.stateSince,
@@ -179,8 +179,6 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
               let worker = rl.worker, !worker.isEmpty
         else { return nil }
         let unreachable = rl.unreachable
-        let waking = rl.state == .waking || rl.attemptPhase == "waking"
-        let suspended = !waking && (rl.state == .suspended || rl.attemptPhase == "suspended")
         return RemoteAgent(
             run: run,
             alias: rl.alias ?? run,
@@ -189,7 +187,7 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
             block: rl.block,
             worker: worker,
             app: rl.app.isEmpty ? nil : rl.app,
-            ready: !unreachable && !waking && !suspended,
+            ready: !unreachable,
             state: rl.state,
             attemptPhase: rl.attemptPhase,
             stateSince: rl.stateSince,
@@ -231,7 +229,7 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
                 block: r.block.isEmpty ? rl.block : r.block,
                 worker: r.worker,
                 app: rl.app.isEmpty ? r.app : rl.app,
-                ready: !unreachable && !waking && !suspended && r.ready,
+                ready: !unreachable && (waking || suspended || r.ready),
                 state: nextState,
                 attemptPhase: nextPhase,
                 stateSince: rl.stateSince ?? r.stateSince,
@@ -320,13 +318,19 @@ struct RemoteAgent: Hashable, Sendable, Identifiable {
         }
     }
 
+    /// Helpful status copy for Chat (`RemoteNowLine`), noting wake-on-message for suspended/waking sandboxes.
+    var chatStatusWords: String {
+        if isWaking { return "Waking sandbox on \(worker)… · send a message to queue it" }
+        if isSuspended { return "Suspended on \(worker) · send a message to wake it" }
+        return words
+    }
+
     /// Why it takes no message now, or nil when it does. A worker takes one
-    /// only between turns, never queued (unless steered mid-turn).
+    /// between turns, never queued (unless steered mid-turn); suspended/waking
+    /// sandboxes accept messages and wake automatically on delivery.
     func refuses(_ app: String) -> String? {
         if unreachable { return "\(words): message it once it's back" }
         if unclear { return "An earlier message may have gone in: resolve it above first" }
-        if isWaking { return "Waking sandbox on \(worker)…" }
-        if isSuspended { return "\(app) on \(worker) is suspended: wake it to send messages" }
         if !ready { return "\(app) isn't ready on \(worker) yet" }
         if waiting {
             if prompt?.kind == "question" {
