@@ -163,6 +163,24 @@ test("docketTabCounts computes accurate badges and Verify status", () => {
     "fail",
   );
 
+  // Broken verifiable record -> verifyStatus "fail" even without failing checks
+  assert.equal(
+    docketTabCounts({
+      docket: { status: "in_progress" },
+      entries: [],
+      verify: { ok: false, entries: 3, problems: ["#2: the chain breaks here"] },
+      evidence: {
+        needs: false,
+        running: false,
+        checks: [],
+        verdicts: [],
+        evidence: [],
+        configured: [],
+      },
+    }).verifyStatus,
+    "fail",
+  );
+
   // Running checks -> verifyStatus "running"
   assert.equal(
     docketTabCounts({

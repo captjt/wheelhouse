@@ -233,7 +233,9 @@ impl Hub {
 
     /// The repo whose checkout holds `dir`, and its checks.
     pub fn repo_of(&self, dir: &std::path::Path) -> Option<(String, Vec<config::CheckSpec>)> {
-        self.config.as_ref().and_then(|(c, _, _, _)| c.repos.iter().find(|(_, r)| dir.starts_with(&r.checkout)).map(|(k, r)| (k.clone(), r.checks.clone())))
+        self.config
+            .as_ref()
+            .and_then(|(c, _, _, _)| c.repos.iter().find(|(_, r)| !r.checkout.as_os_str().is_empty() && dir.starts_with(&r.checkout)).map(|(k, r)| (k.clone(), r.checks.clone())))
     }
 }
 

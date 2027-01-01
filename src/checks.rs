@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,6 +47,101 @@ pub fn check_def(spec: &CheckSpec) -> CheckDef {
 
 /// Dockets with a run going, and its name, so two never overlap.
 static RUNNING: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// Repos currently running a dry-run check test from Settings, so two never overlap.
+static TESTING_REPO: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+struct TestingRepoGuard(String);
+impl Drop for TestingRepoGuard {
+    fn drop(&mut self) {
+        TESTING_REPO.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// Errors from [`test_repo_checks`], mapped cleanly to HTTP status codes.
+#[derive(Debug)]
+pub enum RepoCheckError {
+    NotFound(String),
+    Conflict(String),
+    Bad(String),
+}
+
+/// Dry-run one or all saved witnessed checks for `repo` in its local checkout,
+/// behind the exact same wall (`run_walled`) as witnessed docket checks.
+/// Writes nothing to any docket record.
+pub async fn test_repo_checks(shared: &Shared, repo: &str, check_name: Option<&str>) -> std::result::Result<Value, RepoCheckError> {
+    let repo = repo.trim();
+    if repo.is_empty() {
+        return Err(RepoCheckError::Bad("repo is required".into()));
+    }
+    let shared_cfg = shared.clone();
+    let cfg = tokio::task::spawn_blocking(move || crate::build::config(&shared_cfg))
+        .await
+        .map_err(|e| RepoCheckError::Bad(format!("{e}")))?
+        .map_err(|e| RepoCheckError::Bad(format!("{e:#}")))?;
+    let repo_cfg = cfg.repos.get(repo).ok_or_else(|| RepoCheckError::NotFound(format!("unknown repo {repo}")))?;
+    let want = check_name.map(str::trim).filter(|s| !s.is_empty());
+    let specs: Vec<CheckSpec> = match want {
+        Some(name) => {
+            let found = repo_cfg.checks.iter().find(|s| s.name == name).cloned().ok_or_else(|| RepoCheckError::NotFound(format!("{repo} has no check named {name}")))?;
+            vec![found]
+        }
+        None => {
+            if repo_cfg.checks.is_empty() {
+                return Err(RepoCheckError::Conflict(format!("{repo} has no checks configured yet")));
+            }
+            repo_cfg.checks.clone()
+        }
+    };
+    let dir = repo_cfg.checkout.clone();
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
+        return Err(RepoCheckError::Conflict(format!("{repo} has no local checkout at {} to test checks in", crate::paths::tilde(&dir.to_string_lossy()))));
+    }
+    let is_wt = git(&dir, &["rev-parse", "--is-inside-work-tree"]).await.ok().is_some_and(|s| s.trim() == "true");
+    if !is_wt {
+        return Err(RepoCheckError::Conflict(format!("{repo}'s path {} isn't a git working tree", crate::paths::tilde(&dir.to_string_lossy()))));
+    }
+    let _guard = {
+        let mut set = TESTING_REPO.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(repo.to_string()) {
+            return Err(RepoCheckError::Conflict(format!("{repo}'s checks are already being tested")));
+        }
+        TestingRepoGuard(repo.to_string())
+    };
+    let head = git(&dir, &["rev-parse", "HEAD"]).await.ok().map(|s| s.trim().to_string()).unwrap_or_default();
+    let dirty = !git(&dir, &["status", "--porcelain", "--untracked-files=no"]).await.unwrap_or_default().trim().is_empty();
+    let mut results = Vec::with_capacity(specs.len());
+    let mut all_ok = true;
+    let mut required_ok = true;
+    for spec in &specs {
+        let (exit, out, took) = run_walled(&spec.run, spec.timeout, &dir, &cfg.path_dirs, OUTPUT_MAX).await;
+        let ok = exit == Some(0);
+        if !ok {
+            all_ok = false;
+            if spec.required {
+                required_ok = false;
+            }
+        }
+        results.push(json!({
+            "name": spec.name,
+            "command": spec.run,
+            "required": spec.required,
+            "ok": ok,
+            "exit": exit,
+            "ms": took.as_millis() as u64,
+            "output": String::from_utf8_lossy(&out),
+        }));
+    }
+    Ok(json!({
+        "repo": repo,
+        "dir": crate::paths::tilde(&dir.to_string_lossy()),
+        "head": head,
+        "dirty": dirty,
+        "ok": all_ok,
+        "required_ok": required_ok,
+        "results": results,
+    }))
+}
 
 /// Where a docket's checks run, and which.
 #[derive(Clone, Debug)]

@@ -5,6 +5,100 @@
 .verify {
   margin-top: 18px;
 }
+.vf-record {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--elev);
+}
+.vf-record.ok {
+  border-color: color-mix(in oklch, var(--working) 30%, var(--line));
+}
+.vf-record.bad {
+  border-color: color-mix(in oklch, var(--error) 45%, var(--line));
+  background: var(--danger-tint);
+}
+.vf-record-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.vf-record-icon {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  margin-top: 1px;
+}
+.vf-record-icon.ok {
+  color: var(--working);
+  background: var(--success-tint);
+}
+.vf-record-icon.bad {
+  color: var(--error);
+  background: var(--danger-tint);
+}
+.vf-record-main {
+  flex: 1;
+  min-width: 0;
+}
+.vf-record-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+}
+.vf-head-btn {
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line-2);
+  background: var(--recessed);
+  color: var(--muted);
+  font-size: 11px;
+}
+.vf-head-btn:hover {
+  color: var(--text);
+  border-color: var(--line);
+}
+.vf-record-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.vf-record-err {
+  color: var(--error);
+}
+.vf-record-problems {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--error);
+}
+.vf-record-acts {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.vf-checks-head {
+  margin-top: 4px;
+}
+@media (max-width: 760px) {
+  .vf-record-row {
+    flex-wrap: wrap;
+  }
+  .vf-record-acts {
+    width: 100%;
+    padding-left: 34px;
+  }
+}
 .vf-block {
   margin-top: 8px;
 }
