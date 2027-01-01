@@ -1,0 +1,49 @@
+Wheelhouse Yard connector deployed!
+
+  Provider label : {{ .Values.providerLabel }}
+  Control plane  : {{ .Values.controlUrl }}
+  Yard API       : {{ .Values.yard.url }}
+  Namespace      : {{ .Release.Namespace }}
+  Pools          :
+{{- range .Values.pools }}
+    - {{ $.Values.providerLabel }}:{{ .name }}  (YardTemplate: {{ .yardTemplate }}, max {{ .max }}, {{ .arch }}/{{ .isolation }})
+{{- end }}
+
+Checklist:
+  1. Ensure your YardTenant allows the YardTemplate(s) listed above.
+  2. Create required Secrets in namespace {{ .Release.Namespace }} (never commit to git):
+       - {{ .Values.yard.tokenSecretName }} (key: token — scopes read,manage ONLY, never attach)
+     {{- if .Values.enroll.secretName }}
+       - {{ .Values.enroll.secretName }} (key: code — from `wh workers invite {{ .Values.providerLabel }} --provider ...`)
+     {{- end }}
+     {{- if .Values.tailscale.enabled }}
+       - {{ .Values.tailscale.authKeySecretName }} (key: TS_AUTHKEY — tagged {{ .Values.tailscale.tags }})
+     {{- end }}
+     {{- $auth := .Values.agentAuth | default dict }}
+     {{- if $auth.claudeOauthSecretName }}
+       - {{ $auth.claudeOauthSecretName }} (key: oauth-token — from `claude setup-token` for Claude Pro/Max subscription)
+     {{- end }}
+     {{- if ($auth.anthropicApiKeySecretName | default (.Values.modelToken).secretName) }}
+       - {{ $auth.anthropicApiKeySecretName | default (.Values.modelToken).secretName }} (key: token — Anthropic API key or sk-ant-oat* token)
+     {{- end }}
+     {{- if $auth.claudeCredentialsSecretName }}
+       - {{ $auth.claudeCredentialsSecretName }} (key: credentials.json — ~/.claude/.credentials.json)
+     {{- end }}
+     {{- if $auth.codexAuthSecretName }}
+       - {{ $auth.codexAuthSecretName }} (key: auth.json — ~/.codex/auth.json for ChatGPT Plus/Pro Codex subscription)
+     {{- end }}
+     {{- if $auth.agyAuthSecretName }}
+       - {{ $auth.agyAuthSecretName }} (key: oauth-token-unified[, oauth-session] — from `agy login --no-browser` for Antigravity subscription)
+     {{- end }}
+     {{- if $auth.agyAdcSecretName }}
+       - {{ $auth.agyAdcSecretName }} (key: adc.json — Google Cloud ADC JSON for Antigravity)
+     {{- end }}
+  3. Watch connector logs:
+       kubectl -n {{ .Release.Namespace }} logs -f deploy/{{ include "wheelhouse-yard.fullname" . }} -c connector
+  4. Verify on your Wheelhouse control plane:
+       wh providers ls
+       wh pools ls
+{{- if .Values.enroll.secretName }}
+  5. Once enrolled (pin persisted on PVC), you may delete the one-time invite Secret:
+       kubectl -n {{ .Release.Namespace }} delete secret {{ .Values.enroll.secretName }}
+{{- end }}

@@ -2069,6 +2069,19 @@ fn say_prepare_deferred_once(me: AttemptRef, worker: WorkerId, feature: &'static
     }
 }
 
+fn prepare_offer_context(has_provider: bool, run: &cs::RunRow, spec: &crate::execution::spec::RunSpec, worker: WorkerId, me: AttemptRef) -> Option<wire::PrepareOffer> {
+    if !has_provider {
+        return None;
+    }
+    Some(wire::PrepareOffer {
+        docket: run.docket.clone(),
+        workspace: spec.workspace.clone(),
+        workspace_key: crate::execution::workspace::WorkspaceKey(workspace_key(&spec.workspace, worker, me)),
+        agent: spec.agent.app,
+        resources: spec.resources.clone(),
+    })
+}
+
 /// A reserved offer is prepared: Prepare, once. Folder workspaces, `LocalClone`
 /// sources, and already-cached bundles are queued here synchronously; uncached
 /// bundles are built off the hub lock by [`prepare_bundles`].
@@ -2077,16 +2090,18 @@ fn prepare(core: &mut Core) -> Result<bool> {
     core.store.write(|tx| {
         let c = tx.conn();
         let mut st = c.prepare(
-            "SELECT a.run_id, a.n, a.offer_id, a.worker_id, a.revision FROM exec_attempts a
+            "SELECT a.run_id, a.n, a.offer_id, a.worker_id, a.revision, a.provider_id FROM exec_attempts a
              WHERE a.phase = 'reserved' AND a.offer_id IS NOT NULL AND a.worker_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM exec_outbox o WHERE o.run_id = a.run_id AND o.n = a.n AND o.body LIKE '%\"type\":\"prepare\"%')",
         )?;
         let rows = st
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))?
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<String>>(5)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(st);
         let mut any = false;
-        for (run_s, n, offer_s, worker_s, rev) in &rows {
+        for (run_s, n, offer_s, worker_s, rev, provider_s) in &rows {
             let run_id = RunId::parse(run_s).map_err(|e| anyhow!("{e}"))?;
             let me = AttemptRef { run: run_id, n: *n };
             let w = WorkerId::parse(worker_s).map_err(|e| anyhow!("{e}"))?;
@@ -2104,6 +2119,7 @@ fn prepare(core: &mut Core) -> Result<bool> {
                 lease_ms: wire::Tuning::default().prepare_lease_ms,
                 checkpoint,
                 lineage_generation,
+                offer_context: prepare_offer_context(provider_s.is_some(), &run, &spec, w, me),
             });
             match cs::outbox_push(c, &cs::worker_principal(w), Lane::Run, Some(me), Some(*rev as u64), body, &at) {
                 Ok(_) => any = true,
@@ -2127,21 +2143,24 @@ pub async fn prepare_bundles(shared: &Shared) -> Result<usize> {
         worker: WorkerId,
         rev: u64,
         inputs: Vec<crate::execution::wire::InputRef>,
+        offer_context: Option<wire::PrepareOffer>,
         choice: PrepareChoice,
     }
     let jobs: Vec<Job> = {
         let core = shared.lock();
         let c = core.store.conn();
         let mut st = c.prepare(
-            "SELECT a.run_id, a.n, a.offer_id, a.worker_id, a.revision FROM exec_attempts a
+            "SELECT a.run_id, a.n, a.offer_id, a.worker_id, a.revision, a.provider_id FROM exec_attempts a
              WHERE a.phase = 'reserved' AND a.offer_id IS NOT NULL AND a.worker_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM exec_outbox o WHERE o.run_id = a.run_id AND o.n = a.n AND o.body LIKE '%\"type\":\"prepare\"%')",
         )?;
         let rows = st
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))?
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<String>>(5)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut out = Vec::new();
-        for (run_s, n, offer_s, worker_s, rev) in rows {
+        for (run_s, n, offer_s, worker_s, rev, provider_s) in rows {
             let run_id = RunId::parse(&run_s).map_err(|e| anyhow!("{e}"))?;
             let me = AttemptRef { run: run_id, n };
             let offer = OfferId::parse(&offer_s).map_err(|e| anyhow!("{e}"))?;
@@ -2150,7 +2169,15 @@ pub async fn prepare_bundles(shared: &Shared) -> Result<usize> {
             let Ok(spec) = run.spec() else { continue };
             let choice = prepare_choice(c, &run, me, worker, &spec)?;
             if !matches!(choice, PrepareChoice::Ready { .. }) {
-                out.push(Job { me, offer, worker, rev: rev as u64, inputs: super::results::policy_inputs(&run.policy()), choice });
+                out.push(Job {
+                    me,
+                    offer,
+                    worker,
+                    rev: rev as u64,
+                    inputs: super::results::policy_inputs(&run.policy()),
+                    offer_context: prepare_offer_context(provider_s.is_some(), &run, &spec, worker, me),
+                    choice,
+                });
             }
         }
         out
@@ -2189,6 +2216,7 @@ pub async fn prepare_bundles(shared: &Shared) -> Result<usize> {
                                 lease_ms: wire::Tuning::default().prepare_lease_ms,
                                 checkpoint,
                                 lineage_generation,
+                                offer_context: job.offer_context.clone(),
                             });
                             match cs::outbox_push(c, &cs::worker_principal(job.worker), Lane::Run, Some(job.me), Some(job.rev), body, &at) {
                                 Ok(_) => Ok(true),

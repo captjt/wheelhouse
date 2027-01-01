@@ -146,6 +146,7 @@ async fn nothing_one_control_plane_sends_touches_the_others_rows() {
         lease_ms: 60_000,
         checkpoint: None,
         lineage_generation: None,
+        offer_context: None,
     }));
     let release = next(Command::ReleaseOffer(crate::execution::wire::ReleaseOffer { offer: offer_id, attempt: a }));
     let activate = next(Command::Activate(crate::execution::wire::Activate {

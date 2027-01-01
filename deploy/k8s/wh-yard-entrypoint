@@ -1,0 +1,141 @@
+#!/bin/sh
+# Wheelhouse layer entrypoint for Yard's multi-agent sandbox image (Claude Code, Codex, Antigravity).
+# 1. Configures native subscription or API-key auth for Claude, Codex, and Antigravity (`agy`)
+#    from Yard's rex-only `/run/yard/files/` slots, preventing API-key / OAuth conflicts.
+# 2. Initializes Codex hooks (`[features] codex_hooks = true`), pre-creates skill directories,
+#    and installs Wheelhouse hooks + skill for Claude Code, Codex, and Antigravity once per `wh` version.
+# 3. Hands off to Yard's own `yard-entrypoint` (which sets up Rex's skill, merges Claude
+#    apiKeyHelper only when an API key is present, and execs `rex server run`).
+set -eu
+
+: "${HOME:=/home/agent}"
+: "${YARD_LLM_TOKEN_FILE:=/run/yard/files/token}"
+
+mkdir -p \
+    "$HOME/.yard" \
+    "$HOME/work/wh" \
+    "$HOME/.agents/skills" \
+    "$HOME/.claude/skills" \
+    "$HOME/.codex/skills" \
+    "$HOME/.gemini/config/skills" \
+    "$HOME/.gemini/antigravity-cli"
+
+# ---- 1. Claude Code subscription / API key auth ---------------------------------------
+# Claude Pro/Max subscription long-lived OAuth token (`claude setup-token`, sk-ant-oat01-...).
+oauth_file=""
+if [ -r /run/yard/files/oauth-token ] && [ -s /run/yard/files/oauth-token ]; then
+    oauth_file="/run/yard/files/oauth-token"
+elif [ -r "$YARD_LLM_TOKEN_FILE" ] && [ -s "$YARD_LLM_TOKEN_FILE" ]; then
+    first_line="$(tr -d '\r\n' < "$YARD_LLM_TOKEN_FILE")"
+    case "$first_line" in
+        sk-ant-oat*)
+            oauth_file="$YARD_LLM_TOKEN_FILE"
+            # Prevent yard-entrypoint from wiring an OAuth subscription token into apiKeyHelper.
+            export YARD_LLM_TOKEN_FILE="/run/yard/files/.disabled-oauth"
+            ;;
+    esac
+fi
+
+if [ -n "$oauth_file" ]; then
+    CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '\r\n' < "$oauth_file")"
+    export CLAUDE_CODE_OAUTH_TOKEN
+    unset ANTHROPIC_API_KEY
+fi
+
+# Optional raw Claude OAuth credentials (~/.claude/.credentials.json).
+if [ -r /run/yard/files/claude-credentials ] && [ -s /run/yard/files/claude-credentials ]; then
+    if [ ! -s "$HOME/.claude/.credentials.json" ]; then
+        (
+            umask 077
+            cp /run/yard/files/claude-credentials "$HOME/.claude/.credentials.json.tmp"
+            chmod 0600 "$HOME/.claude/.credentials.json.tmp"
+            mv "$HOME/.claude/.credentials.json.tmp" "$HOME/.claude/.credentials.json"
+        )
+    fi
+fi
+
+# ---- 2. Codex (ChatGPT Plus / Pro subscription) auth & hooks --------------------------
+# Always sync the connector-managed stripped `auth.json` when it changed so resumed
+# sandboxes pick up freshly rotated access tokens immediately.
+if [ -r /run/yard/files/codex-auth ] && [ -s /run/yard/files/codex-auth ]; then
+    if ! cmp -s /run/yard/files/codex-auth "$HOME/.codex/auth.json" 2>/dev/null; then
+        (
+            umask 077
+            cp /run/yard/files/codex-auth "$HOME/.codex/auth.json.tmp"
+            chmod 0600 "$HOME/.codex/auth.json.tmp"
+            mv "$HOME/.codex/auth.json.tmp" "$HOME/.codex/auth.json"
+        )
+    fi
+fi
+
+# Ensure Codex hooks are enabled in ~/.codex/config.toml when no config exists yet.
+if [ ! -s "$HOME/.codex/config.toml" ]; then
+    printf '[features]\ncodex_hooks = true\n' >"$HOME/.codex/config.toml"
+fi
+
+# ---- 3. Antigravity (agy: Google AI Pro / Ultra / Workspace / Team or ADC) ------------
+# Unified Google OAuth (`agy 1.6+`) stores `antigravity-oauth-token-unified` alongside
+# the unified session flag `antigravity-oauth-token-unified-session`; legacy installs use
+# `antigravity-oauth-token`. Sync whenever the Yard file slot changes so resumed sandboxes
+# pick up updated Secrets immediately.
+if [ -r /run/yard/files/agy-oauth-token-unified ] && [ -s /run/yard/files/agy-oauth-token-unified ]; then
+    if ! cmp -s /run/yard/files/agy-oauth-token-unified "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" 2>/dev/null; then
+        (
+            umask 077
+            cp /run/yard/files/agy-oauth-token-unified "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified.tmp"
+            chmod 0600 "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified.tmp"
+            mv "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified.tmp" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"
+        )
+    fi
+    if [ ! -e "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" ] && [ ! -r /run/yard/files/agy-oauth-session ]; then
+        (umask 077 && touch "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" && chmod 0600 "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session")
+    fi
+fi
+
+if [ -r /run/yard/files/agy-oauth-token ] && [ -s /run/yard/files/agy-oauth-token ]; then
+    if ! cmp -s /run/yard/files/agy-oauth-token "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" 2>/dev/null; then
+        (
+            umask 077
+            cp /run/yard/files/agy-oauth-token "$HOME/.gemini/antigravity-cli/antigravity-oauth-token.tmp"
+            chmod 0600 "$HOME/.gemini/antigravity-cli/antigravity-oauth-token.tmp"
+            mv "$HOME/.gemini/antigravity-cli/antigravity-oauth-token.tmp" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+        )
+    fi
+fi
+
+if [ -r /run/yard/files/agy-oauth-session ]; then
+    if ! cmp -s /run/yard/files/agy-oauth-session "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" 2>/dev/null; then
+        (
+            umask 077
+            cp /run/yard/files/agy-oauth-session "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session.tmp"
+            chmod 0600 "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session.tmp"
+            mv "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session.tmp" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session"
+        )
+    fi
+fi
+
+if [ -r /run/yard/files/agy-adc ] && [ -s /run/yard/files/agy-adc ]; then
+    export GOOGLE_APPLICATION_CREDENTIALS="/run/yard/files/agy-adc"
+    export AGY_ADC_AUTH="true"
+fi
+
+# Pre-complete Antigravity CLI first-run onboarding (color scheme & onboarding flags) so
+# headless gVisor sandboxes go straight to the agent prompt, matching yard-entrypoint for Claude.
+agy_settings="$HOME/.gemini/antigravity-cli/settings.json"
+[ -s "$agy_settings" ] || echo '{}' >"$agy_settings"
+jq '.colorScheme = (.colorScheme // "terminal") | .onboardingComplete = true' "$agy_settings" >"$agy_settings.wh" \
+    && mv "$agy_settings.wh" "$agy_settings"
+agy_onboarding="$HOME/.gemini/antigravity-cli/onboarding.json"
+[ -s "$agy_onboarding" ] || echo '{}' >"$agy_onboarding"
+jq '.onboardingComplete = true | .consumerOnboardingComplete = true | .enterpriseOnboardingComplete = true' "$agy_onboarding" >"$agy_onboarding.wh" \
+    && mv "$agy_onboarding.wh" "$agy_onboarding"
+
+# ---- 4. Wheelhouse hooks & skill (Claude Code, Codex, Antigravity) --------------------
+wh_ver="$(wh --version 2>/dev/null || echo dev)"
+if [ "$(cat "$HOME/.yard/wh-setup" 2>/dev/null || true)" != "$wh_ver" ]; then
+    wh hooks install >/dev/null 2>&1 || echo "wh-yard-entrypoint: warning: wh hooks install failed" >&2
+    wh skill install >/dev/null 2>&1 || echo "wh-yard-entrypoint: warning: wh skill install failed" >&2
+    printf '%s\n' "$wh_ver" >"$HOME/.yard/wh-setup"
+fi
+
+exec /usr/local/bin/yard-entrypoint "$@"

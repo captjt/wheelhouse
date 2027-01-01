@@ -402,6 +402,7 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
                     lease_ms: 60_000,
                     checkpoint: None,
                     lineage_generation: None,
+                    offer_context: None,
                 }),
             ),
         )
@@ -467,6 +468,7 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
                     lease_ms: 60_000,
                     checkpoint: None,
                     lineage_generation: None,
+                    offer_context: None,
                 }),
             ),
         )
@@ -519,6 +521,7 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
                     lease_ms: 60_000,
                     checkpoint: None,
                     lineage_generation: None,
+                    offer_context: None,
                 }),
             ),
         )
@@ -573,6 +576,7 @@ async fn m4_blind_clone_and_isolated_from_full_and_thin_bundles_with_real_git() 
                     lease_ms: 60_000,
                     checkpoint: None,
                     lineage_generation: None,
+                    offer_context: None,
                 }),
             ),
         )
@@ -701,6 +705,7 @@ async fn m4_inputs_valid_purposes_and_invalid_refused_a6r() {
                 lease_ms: 60_000,
                 checkpoint: None,
                 lineage_generation: None,
+                offer_context: None,
             }),
         ),
     )
@@ -829,6 +834,7 @@ async fn m4_writable_lineage_checkpoint_cut_verify_and_restore_to_empty_worker_t
                     lease_ms: 60_000,
                     checkpoint: None,
                     lineage_generation: None,
+                    offer_context: None,
                 }),
             ),
         )
@@ -992,6 +998,7 @@ async fn m4_writable_lineage_checkpoint_cut_verify_and_restore_to_empty_worker_t
             lease_ms: 60_000,
             checkpoint: Some(cp_digest.clone()),
             lineage_generation: Some(2),
+            offer_context: None,
         });
         cs::outbox_push(c, &cs::worker_principal(studio_id), Lane::Run, Some(me2), Some(1), prep_cmd, &at).unwrap();
         (run2, me2, offer2)
@@ -1036,6 +1043,7 @@ async fn m4_writable_lineage_checkpoint_cut_verify_and_restore_to_empty_worker_t
                     lease_ms: 60_000,
                     checkpoint: Some(cp_digest.clone()),
                     lineage_generation: Some(2),
+                    offer_context: None,
                 }),
             ),
         )
@@ -1309,6 +1317,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
                         lease_ms: 60_000,
                         checkpoint: Some(cp_good.clone()),
                         lineage_generation: Some(2),
+                        offer_context: None,
                     }),
                 ),
             )
@@ -1356,6 +1365,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
                 lease_ms: 60_000,
                 checkpoint: Some(cp_good.clone()),
                 lineage_generation: Some(2),
+                offer_context: None,
             }),
             &at,
         )
@@ -1697,6 +1707,7 @@ async fn m4_blob_routes_grace_window_quotas_range_and_chunked_upload() {
             lease_ms: 60_000,
             checkpoint: None,
             lineage_generation: None,
+            offer_context: None,
         });
         cs::outbox_push(core.store.conn(), &cs::worker_principal(caller.worker), Lane::Run, Some(me), Some(1), prep, &at).unwrap();
     }
@@ -2199,6 +2210,7 @@ async fn m4_settle_beyond_embedded_refresh_and_v19_feature_gating() {
                 lease_ms: 60_000,
                 checkpoint: None,
                 lineage_generation: None,
+                offer_context: None,
             }),
         ),
     )
@@ -3248,6 +3260,7 @@ async fn r1_should_fix_and_nits_regressions() {
                     lease_ms: 60_000,
                     checkpoint: Some(cp_stub.clone()),
                     lineage_generation: Some(2),
+                    offer_context: None,
                 });
                 cs::outbox_push(c, &cs::worker_principal(w1), Lane::Run, Some(me_mv), Some(1), prep, &at)?;
                 Ok(())
@@ -4821,6 +4834,7 @@ async fn r7_second_register_never_requeues_a_row_twice() {
                 inputs: vec![],
                 checkpoint: Some(cp_digest.clone()),
                 lineage_generation: None,
+                offer_context: None,
             }),
             &at,
         )
@@ -4839,6 +4853,7 @@ async fn r7_second_register_never_requeues_a_row_twice() {
                 inputs: vec![],
                 checkpoint: Some(cp_digest),
                 lineage_generation: None,
+                offer_context: None,
             }),
             &at,
         )

@@ -1,0 +1,77 @@
+# Wheelhouse Yard worker pool values for mbp's local kind test bed (`mbp-k8s`).
+# Deploy after running deploy/k8s/bootstrap-kind.sh and creating the required Secrets in
+# namespace `wheelhouse-system` (wh-yard-enroll, wh-yard-ts-authkey, and subscription Secrets
+# via deploy/k8s/create-auth-secrets.sh).
+#
+#   KUBECONFIG=.kube/wh-yard-kind.config helm upgrade --install wheelhouse-yard charts/wheelhouse-yard \
+#     -n wheelhouse-system --create-namespace -f deploy/k8s/values-mbp-kind.yaml \
+#     --set controlUrl=https://<your-studio>.<tailnet>.ts.net:7500
+
+providerLabel: mbp-k8s
+# Override via --set controlUrl=... (or edit locally; never commit private hostnames/tokens).
+controlUrl: ""
+
+yard:
+  url: http://yard.yard-system.svc.cluster.local
+  tokenSecretName: wh-yard-token
+
+enroll:
+  secretName: wh-yard-enroll
+
+tailscale:
+  enabled: true
+  authKeySecretName: wh-yard-ts-authkey
+  tags: "tag:yard-connector"
+  hostname: wh-yard-mbp-k8s
+
+# Native subscription Secrets (mounted ONLY into `rex`, never `worker`).
+# Populate any combination with `deploy/k8s/create-auth-secrets.sh` and set their names below
+# (or pass via `--set agentAuth.claudeOauthSecretName=wh-yard-claude-auth ...`).
+agentAuth:
+  claudeOauthSecretName: ""
+  anthropicApiKeySecretName: ""
+  codexAuthSecretName: ""
+  agyAuthSecretName: ""
+
+connector:
+  image:
+    repository: wh-yard-connector
+    tag: dev
+    pullPolicy: Never
+  storage:
+    size: 128Mi
+
+pools:
+  - name: rex
+    yardTemplate: rex-wh
+    createTemplate: true
+    arch: arm64
+    isolation: gvisor
+    max: 2
+    affinity: docket
+    maxBundleMb: 256
+    agents: [claude-code, codex, agy]
+    tools: [git, node, npm, rg, jq]
+    startTimeout: 5m
+    stopGrace: 60s
+    idle:
+      after: 15m
+      waitingAfter: 2h
+      releaseAfter: 1d
+      ignoreClients: [wheelhouse-worker]
+    volume:
+      size: 2Gi
+    rexImage:
+      repository: wh-sandbox-rex
+      tag: dev
+      pullPolicy: Never
+    workerImage:
+      repository: wh-sandbox-worker
+      tag: dev
+      pullPolicy: Never
+    rexResources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { cpu: "2", memory: 3Gi }
+    workerResources:
+      requests: { cpu: 25m, memory: 64Mi }
+      limits: { memory: 256Mi }

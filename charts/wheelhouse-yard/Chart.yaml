@@ -1,0 +1,14 @@
+apiVersion: v2
+name: wheelhouse-yard
+description: Wheelhouse Kubernetes sandbox-provider connector (wh yard serve), Tailscale userspace sidecar, and YardTemplate for running Wheelhouse agents in Yard sandboxes.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - wheelhouse
+  - yard
+  - kubernetes
+  - agents
+home: https://getwheelhouse.dev
+sources:
+  - https://github.com/captjt/wheelhouse

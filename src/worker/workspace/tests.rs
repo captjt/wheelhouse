@@ -198,7 +198,8 @@ impl H {
     /// Offer an attempt with `ws`, and Prepare it from `source`.
     async fn offer_and_prepare(&self, ws: WorkspaceSpec, source: Option<CodeSource>) -> (AttemptRef, OfferId) {
         let (a, offer) = self.offer(ws, None).await;
-        self.apply(Command::Prepare(Prepare { offer, attempt: a, source, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None })).await;
+        self.apply(Command::Prepare(Prepare { offer, attempt: a, source, inputs: vec![], lease_ms: 120_000, checkpoint: None, lineage_generation: None, offer_context: None }))
+            .await;
         (a, offer)
     }
 
@@ -1113,6 +1114,7 @@ async fn a_second_prepare_never_touches_the_worktree() {
             lease_ms: 120_000,
             checkpoint: None,
             lineage_generation: None,
+            offer_context: None,
         })
     };
     for _ in 0..400 {

@@ -133,7 +133,7 @@ pub fn call_http(base: &str, method: &str, path: &str, headers: &[(&str, &str)],
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().context("starting HTTP client runtime")?;
         rt.block_on(async move {
             let connect_timeout = timeout.min(Duration::from_secs(10));
-            let http = crate::crypto::http_client_builder().connect_timeout(connect_timeout).timeout(timeout).build().context("building HTTP client")?;
+            let http = crate::crypto::http_client_builder_for(&url, None).await?.connect_timeout(connect_timeout).timeout(timeout).build().context("building HTTP client")?;
             let m = reqwest::Method::from_bytes(method_owned.as_bytes()).with_context(|| format!("invalid HTTP method {method_owned:?}"))?;
             let mut req = http.request(m, &url).header("X-Wheelhouse", "cli").header("Accept", "application/json").header("Accept-Encoding", "gzip");
             if let Some(tok) = owner_token {
@@ -233,10 +233,24 @@ pub fn run_dir() -> Option<std::path::PathBuf> {
 }
 
 /// One request to `/agent/v1/<path>` with the run's token.
+///
+/// On a Mac worker, `WH_SOCKET` routes through the local worker Unix socket.
+/// Inside a Kubernetes sandbox (where `WH_SOCKET` is unset and `WH_CONTROL` is
+/// set), calls go straight to the control plane over HTTPS (honoring
+/// `WH_CONTROL_RELAY` if set) using the scoped `whrun1_` bearer token.
 pub fn agent(method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<(u16, Vec<u8>)> {
     let token = run_token().ok_or_else(|| anyhow!("this pane's run token can't be read"))?;
     let auth = format!("Bearer {token}");
-    call_with(method, &format!("/agent/v1/{path}"), &[("Authorization", auth.as_str())], body, timeout)
+    let full_path = format!("/agent/v1/{path}");
+    let has_socket = std::env::var_os("WH_SOCKET").is_some_and(|v| !v.is_empty());
+    if !has_socket
+        && !is_forced_local()
+        && let Ok(raw) = std::env::var("WH_CONTROL")
+        && let Some(base) = normalize_base_url(&raw)
+    {
+        return call_http(&base, method, &full_path, &[("Authorization", auth.as_str())], body, timeout);
+    }
+    call_with(method, &full_path, &[("Authorization", auth.as_str())], body, timeout)
 }
 
 /// An agent API error's words: `{"error": {"message": …}}`, or a string.

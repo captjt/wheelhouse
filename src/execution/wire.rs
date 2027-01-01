@@ -14,7 +14,7 @@ use super::ids::{
 };
 use super::input::{Answer, Delivery, DeliveryDisposition, InputReadiness};
 use super::journal::{JournalLaunch, JournalReservation};
-use super::spec::{AgentProfile, Resources, ResultSpec, RoleSpec, WorkspaceSpec};
+use super::spec::{AgentApp, AgentProfile, Resources, ResultSpec, RoleSpec, WorkspaceSpec};
 use super::state::WakePolicy;
 use super::worker::{Affinity, Capabilities, Grant, WorkerConfig, WorkerConfigReport};
 use super::workspace::{CodeSource, ReturnBundle, WorkspaceKey};
@@ -592,6 +592,18 @@ pub struct Offer {
     pub ttl_ms: u32, // from receipt, on the worker's monotonic clock
 }
 
+/// Offer metadata carried inside `Prepare` for sandbox workers whose attempt
+/// was reserved via a provider (`ReserveCapacity` / `CapacityReserved`) without
+/// a prior `Command::Offer` to the sandbox worker itself.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrepareOffer {
+    pub docket: String,
+    pub workspace: WorkspaceSpec,
+    pub workspace_key: WorkspaceKey,
+    pub agent: AgentApp,
+    pub resources: Resources,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prepare {
     pub offer: OfferId,
@@ -607,6 +619,9 @@ pub struct Prepare {
     /// (M4) Target generation of a writable lineage; sent only when `lineages.v1` (or `checkpoints.v1` with `checkpoint`) was negotiated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage_generation: Option<u32>,
+    /// Sandbox-only offer context (populated only for provider-reserved sandbox attempts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_context: Option<PrepareOffer>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

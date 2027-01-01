@@ -112,17 +112,21 @@ const DUPLICATE: &str = "Another pane already holds this launch: this one gets n
 /// pid holds it: 409. A registration before the create's reply proves the
 /// creation and fills in the identity.
 async fn register(State(w): State<Worker>, peer: SocketPeer, Json(b): Json<RegisterBody>) -> Response {
-    // The pid it names is the caller's own, or its direct parent's, as the
-    // kernel and `ps` say: never another process's, live or not.
-    // On a Unix socket (`OnSocket`), a missing peer pid fails closed.
-    if peer.on_socket && peer.pid.is_none() {
-        return error(ErrorCode::Forbidden, "Wheelhouse can't tell which process is registering on its socket.");
-    }
-    if let Some(p) = peer.pid
-        && p != b.pid as i32
-        && !may_register(&ancestry().await, p, b.pid as i32)
-    {
-        return error(ErrorCode::Forbidden, "The pid a wrapper registers is its own, or its parent's.");
+    // On a host worker, the pid a wrapper registers is its own or its direct
+    // parent's (`SO_PEERCRED`/`LOCAL_PEEREPID`). Inside a Kubernetes sandbox
+    // pod, `worker` and `rex` do not share a PID namespace, so the 0600 socket
+    // on `/run/wh`, the 128-bit correlation secret, and Rex's pane block ID
+    // govern registration instead of `ps` ancestry.
+    if !w.is_sandbox() {
+        if peer.on_socket && peer.pid.is_none() {
+            return error(ErrorCode::Forbidden, "Wheelhouse can't tell which process is registering on its socket.");
+        }
+        if let Some(p) = peer.pid
+            && p != b.pid as i32
+            && !may_register(&ancestry().await, p, b.pid as i32)
+        {
+            return error(ErrorCode::Forbidden, "The pid a wrapper registers is its own, or its parent's.");
+        }
     }
     match w.register(&b) {
         Ok(r) => r,
@@ -185,6 +189,9 @@ impl Worker {
 /// live registered wrapper or a process under it. On a
 /// Unix socket (`OnSocket`), a missing peer pid fails closed.
 async fn check_wrapper_peer(w: &Worker, peer: SocketPeer, correlation: CorrelationId, message: &str) -> Option<Response> {
+    if w.is_sandbox() {
+        return None;
+    }
     if peer.on_socket && peer.pid.is_none() {
         return Some(error(ErrorCode::Forbidden, "Wheelhouse can't tell which process is calling on its socket."));
     }
@@ -274,12 +281,25 @@ impl Worker {
             let extra = tokio::task::spawn_blocking(move || crate::review::agentcli::codex_mcp_off(&program)).await.unwrap_or_default();
             apply_codex_mcp_off(&mut launch, extra);
         }
-        launch.env.insert("PATH".into(), self.path_env().await);
-        // A remote run's agent reaches `wh` through this worker: its
-        // socket, its run and binding, and its token's file. These are the
-        // worker's to say, and win over the Activate's.
-        if self.is_remote(l.control) {
-            launch.env.insert("WH_SOCKET".into(), self.settings.socket.to_string_lossy().into_owned());
+        if let Some(sb) = self.sandbox() {
+            apply_sandbox_codex_flags(&mut launch);
+            // In a Kubernetes sandbox, preserve the `rex` container's PATH unless
+            // bootstrap explicitly overrides it, omit WH_SOCKET (the wrapper socket
+            // does not proxy `/agent/v1/*`), and point the agent's `wh` and hooks
+            // directly at the control plane through the in-cluster TCP relay.
+            if let Some(path) = &self.settings.path {
+                launch.env.insert("PATH".into(), path.clone());
+            }
+            launch.env.remove("WH_SOCKET");
+            if !launch.unset.iter().any(|k| k == "WH_SOCKET") {
+                launch.unset.push("WH_SOCKET".into());
+            }
+            launch.env.insert("WH_CONTROL".into(), sb.bootstrap.control_url.clone());
+            if let Some(relay) = &sb.bootstrap.relay {
+                launch.env.insert("WH_CONTROL_RELAY".into(), relay.clone());
+            } else {
+                launch.env.remove("WH_CONTROL_RELAY");
+            }
             launch.env.insert("WH_RUN".into(), l.attempt.run.hex());
             launch.env.insert("WH_BINDING".into(), l.binding.hex());
             launch.env.remove(TOKEN_FILE);
@@ -289,12 +309,36 @@ impl Worker {
                         launch.env.insert(TOKEN_FILE.into(), file.to_string_lossy().into_owned());
                     }
                     Ok(None) => {}
-                    // The control plane can't be reached: the wrapper asks
-                    // again, within its own budget.
                     Err(e) => {
                         say!("worker: {}'s run token: {e:#}; the wrapper asks again", l.attempt);
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         return Ok(Some(wait()));
+                    }
+                }
+            }
+        } else {
+            launch.env.insert("PATH".into(), self.path_env().await);
+            // A remote run's agent reaches `wh` through this worker: its
+            // socket, its run and binding, and its token's file. These are the
+            // worker's to say, and win over the Activate's.
+            if self.is_remote(l.control) {
+                launch.env.insert("WH_SOCKET".into(), self.settings.socket.to_string_lossy().into_owned());
+                launch.env.insert("WH_RUN".into(), l.attempt.run.hex());
+                launch.env.insert("WH_BINDING".into(), l.binding.hex());
+                launch.env.remove(TOKEN_FILE);
+                if launch.token {
+                    match self.run_token(&l, fresh).await {
+                        Ok(Some(file)) => {
+                            launch.env.insert(TOKEN_FILE.into(), file.to_string_lossy().into_owned());
+                        }
+                        Ok(None) => {}
+                        // The control plane can't be reached: the wrapper asks
+                        // again, within its own budget.
+                        Err(e) => {
+                            say!("worker: {}'s run token: {e:#}; the wrapper asks again", l.attempt);
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                            return Ok(Some(wait()));
+                        }
                     }
                 }
             }
@@ -307,26 +351,28 @@ impl Worker {
 /// journal, admit (A11, or A23a), then journal `started` and answer 200.
 /// The wrapper execs only after that 200.
 async fn exec(State(w): State<Worker>, peer: SocketPeer, Json(b): Json<ExecBody>) -> Response {
-    if peer.on_socket && peer.pid.is_none() {
-        return error(ErrorCode::Forbidden, "Wheelhouse can't tell which process is calling on its socket.");
-    }
-    if let Some(p) = peer.pid
-        && let Ok(Some(l)) = w.read(|t| t.launch_by_correlation(b.correlation))
-        && let Some(r) = &l.registered
-    {
-        let post_admission = matches!(l.activation.as_ref().and_then(|a| a.exec.as_ref()), Some(ExecReport::Started | ExecReport::Failed { .. } | ExecReport::Refused { .. }));
-        if !b.ok && post_admission {
-            // Once admitted, the wrapper's pid belongs to the agent and
-            // its children. Accept a post-admission exec failure only from
-            // the registered pid itself while its `ps comm` is still the
-            // wrapper (`wh __activate` before `execvp` succeeds).
-            let wrapper = w.settings.wrapper_name();
-            let ok = p == r.pid as i32 && ancestry().await.get(&p).is_some_and(|(_, comm)| comm == &wrapper);
-            if !ok {
-                return error(ErrorCode::Forbidden, "Only a launch's own live wrapper reports a post-admission exec failure.");
+    if !w.is_sandbox() {
+        if peer.on_socket && peer.pid.is_none() {
+            return error(ErrorCode::Forbidden, "Wheelhouse can't tell which process is calling on its socket.");
+        }
+        if let Some(p) = peer.pid
+            && let Ok(Some(l)) = w.read(|t| t.launch_by_correlation(b.correlation))
+            && let Some(r) = &l.registered
+        {
+            let post_admission = matches!(l.activation.as_ref().and_then(|a| a.exec.as_ref()), Some(ExecReport::Started | ExecReport::Failed { .. } | ExecReport::Refused { .. }));
+            if !b.ok && post_admission {
+                // Once admitted, the wrapper's pid belongs to the agent and
+                // its children. Accept a post-admission exec failure only from
+                // the registered pid itself while its `ps comm` is still the
+                // wrapper (`wh __activate` before `execvp` succeeds).
+                let wrapper = w.settings.wrapper_name();
+                let ok = p == r.pid as i32 && ancestry().await.get(&p).is_some_and(|(_, comm)| comm == &wrapper);
+                if !ok {
+                    return error(ErrorCode::Forbidden, "Only a launch's own live wrapper reports a post-admission exec failure.");
+                }
+            } else if p != r.pid as i32 && !may_activate(&ancestry().await, p, r.pid as i32) {
+                return error(ErrorCode::Forbidden, "Only a launch's own live wrapper reports its exec.");
             }
-        } else if p != r.pid as i32 && !may_activate(&ancestry().await, p, r.pid as i32) {
-            return error(ErrorCode::Forbidden, "Only a launch's own live wrapper reports its exec.");
         }
     }
     match w.exec(&b).await {
@@ -504,9 +550,13 @@ async fn agent_routes(State(a): State<Agents>, req: axum::extract::Request, next
     a.handle(req).await
 }
 
-/// A run's own folder on this worker: `<journal>/runs/<run>.<n>` (0700).
+/// A run's own folder on this worker: `<journal>/runs/<run>.<n>` (or
+/// `<run_dir_root>/<run>.<n>` in sandbox mode), mode `0700`.
 impl Worker {
     pub fn run_dir(&self, a: crate::execution::ids::AttemptRef) -> anyhow::Result<std::path::PathBuf> {
+        if let Some(root) = &self.settings.run_dir_root {
+            return Ok(root.join(format!("{}.{}", a.run, a.n)));
+        }
         let base = self.journal(|j| Ok(j.path().parent().map(|p| p.to_path_buf()).unwrap_or_default()))?;
         Ok(base.join("runs").join(format!("{}.{}", a.run, a.n)))
     }
@@ -607,8 +657,13 @@ impl Worker {
     pub fn prune_run_tokens(&self) {
         let Ok(live) = self.read(super::open_launches) else { return };
         let live: std::collections::HashSet<String> = live.iter().map(|l| format!("{}.{}", l.attempt.run, l.attempt.n)).collect();
-        let Ok(base) = self.journal(|j| Ok(j.path().parent().map(|p| p.join("runs")))) else { return };
-        let Some(base) = base else { return };
+        let base = if let Some(root) = &self.settings.run_dir_root {
+            root.clone()
+        } else {
+            let Ok(base) = self.journal(|j| Ok(j.path().parent().map(|p| p.join("runs")))) else { return };
+            let Some(base) = base else { return };
+            base
+        };
         let Ok(dirs) = std::fs::read_dir(&base) else { return };
         for d in dirs.flatten() {
             let name = d.file_name().to_string_lossy().into_owned();
@@ -751,21 +806,28 @@ pub(crate) async fn signed(
     bearer: Option<&str>,
     timeout: std::time::Duration,
 ) -> anyhow::Result<(u16, axum::http::HeaderMap, axum::body::Bytes)> {
-    let now = crate::time::unix_ms();
-    let heads = crate::control::worker_api::sign_request(&w.signer.key(), pin.control, pin.worker, pin.enrollment, method, path, &body, now);
-    let client = crate::crypto::http_client_builder().timeout(timeout).connect_timeout(std::time::Duration::from_secs(10)).build()?;
-    let method = reqwest::Method::from_bytes(method.as_bytes())?;
-    let mut rb = client.request(method, format!("{}{path}", pin.endpoint)).header("content-type", "application/json").body(body);
-    for (k, v) in heads {
-        rb = rb.header(k, v);
+    let client = w.http_client_for(&pin.endpoint, timeout).await?;
+    let method_req = reqwest::Method::from_bytes(method.as_bytes())?;
+    for attempt in 0..2u8 {
+        let heads = w.auth_headers(pin, method, path, &body).await?;
+        let mut rb = client.request(method_req.clone(), format!("{}{path}", pin.endpoint)).header("content-type", "application/json").body(body.clone());
+        for (k, v) in heads {
+            rb = rb.header(k, v);
+        }
+        if let Some(t) = bearer {
+            rb = rb.header("authorization", format!("Bearer {t}"));
+        }
+        let res = rb.send().await.map_err(|e| anyhow::anyhow!("reaching {}: {}", pin.endpoint, crate::runtime::redact_secrets(&e.to_string())))?;
+        let status = res.status().as_u16();
+        let headers = res.headers().clone();
+        let bytes = res.bytes().await?;
+        if status == 401 && w.is_sandbox() && attempt == 0 {
+            w.invalidate_sandbox_cred().await;
+            continue;
+        }
+        return Ok((status, headers, bytes));
     }
-    if let Some(t) = bearer {
-        rb = rb.header("authorization", format!("Bearer {t}"));
-    }
-    let res = rb.send().await.map_err(|e| anyhow::anyhow!("reaching {}: {}", pin.endpoint, crate::runtime::redact_secrets(&e.to_string())))?;
-    let status = res.status().as_u16();
-    let headers = res.headers().clone();
-    Ok((status, headers, res.bytes().await?))
+    unreachable!()
 }
 
 /// Every process now: its parent and its name (`ps`, as `hooks` reads it).
@@ -1517,6 +1579,17 @@ pub(crate) fn apply_codex_mcp_off(launch: &mut crate::execution::wire::Launch, e
     if launch.disable_codex_mcp {
         launch.argv.extend(extra);
         launch.disable_codex_mcp = false;
+    }
+}
+
+/// In an externally sandboxed Kubernetes Yard pod, the sandbox image itself
+/// installs Wheelhouse's vetted `~/.codex/hooks.json`. Without
+/// `--dangerously-bypass-hook-trust`, Codex 0.180+ stalls every fresh sandbox
+/// on an interactive "Hooks need review" dialog before running the first turn.
+pub(crate) fn apply_sandbox_codex_flags(launch: &mut crate::execution::wire::Launch) {
+    let is_codex = launch.argv.first().and_then(|p| std::path::Path::new(p).file_name()).and_then(|n| n.to_str()).is_some_and(|n| n == "codex");
+    if is_codex && !launch.argv.iter().any(|a| a == "--dangerously-bypass-hook-trust") {
+        launch.argv.insert(1, "--dangerously-bypass-hook-trust".into());
     }
 }
 

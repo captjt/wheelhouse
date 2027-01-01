@@ -6860,7 +6860,16 @@ mod tests {
             let core = shared.lock();
             let input = InputRef { digest: digest.clone(), bytes: blob_bytes.len() as u64, name: "payload.txt".into(), purpose: "file".into() };
             let offer = cs::attempt(core.store.conn(), me).unwrap().unwrap().offer_id.unwrap();
-            let prep = Command::Prepare(Prepare { offer, attempt: me, source: None, inputs: vec![input], lease_ms: 1000, checkpoint: None, lineage_generation: None });
+            let prep = Command::Prepare(Prepare {
+                offer,
+                attempt: me,
+                source: None,
+                inputs: vec![input],
+                lease_ms: 1000,
+                checkpoint: None,
+                lineage_generation: None,
+                offer_context: None,
+            });
             cs::outbox_push(core.store.conn(), &cs::worker_principal(c.worker), Lane::Run, Some(me), None, prep, &crate::time::now_ms()).unwrap();
         }
         let (st, h, got) = send_worker(c.request("GET", &blob_q, b""), true).await;

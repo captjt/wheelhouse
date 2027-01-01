@@ -3,5 +3,6 @@ mac/
 web/node_modules/
 web/dist/
 .tmp/
+.kube/
 .git/
 .env*

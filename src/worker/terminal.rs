@@ -31,7 +31,6 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use super::Worker;
 use super::rex::{LiveTerminalEvent, LiveTerminalStream};
 use crate::control::terminal::{ControlWsMsg, MAX_WS_FRAME_BYTES, TERMINAL_CAPS_HEADER, TERMINAL_SIZE_HEADER, WorkerWsMsg};
-use crate::control::worker_api::sign_request;
 use crate::execution::codes::ErrorCode;
 use crate::execution::ids::{BindingId, CommandId, ControlId};
 use crate::execution::wire::RpcReply;
@@ -206,10 +205,15 @@ pub async fn open_stream(w: &Worker, control: ControlId, rpc_id: CommandId, stre
     // its WASM grid before painting frame 0 (ignored by older hubs).
     let initial_size = live_stream.size().await.ok();
 
-    // Sign the upgrade request using the exact shared `worker_api::sign_request` helper.
-    let key = w.signer.key();
-    let signed = sign_request(&key, pin.control, pin.worker, pin.enrollment, "GET", &path, &[], crate::time::unix_ms());
-    for (k, v) in signed {
+    // Authenticate the upgrade request (signed headers for host workers, `Bearer whsbx1.` for sandboxes).
+    let auth = match w.auth_headers(&pin, "GET", &path, &[]).await {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = live_stream.close().await;
+            return fallback_reply(rpc_id, "auth_failed", format!("Terminal WebSocket auth failed: {e:#}"));
+        }
+    };
+    for (k, v) in auth {
         if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
             req.headers_mut().insert(name, val);
         }
@@ -227,12 +231,25 @@ pub async fn open_stream(w: &Worker, control: ControlId, rpc_id: CommandId, stre
 
     let remaining_ms = (expires_ms - crate::time::unix_ms()).clamp(250, CONNECT_TIMEOUT.as_millis() as i64) as u64;
     let connect_wait = Duration::from_millis(remaining_ms);
-    let ws_stream = match tokio::time::timeout(connect_wait, tokio_tungstenite::connect_async_tls_with_config(req, Some(ws_cfg), false, Some(ws_tls_connector()))).await {
-        Ok(Ok((ws, _resp))) => ws,
+    let env_relay = crate::crypto::control_relay();
+    let relay = w.sandbox_relay().or(env_relay.as_deref()).map(str::to_string);
+    let connect_fut = async move {
+        if let Some(relay_hp) = relay {
+            let addr = crate::crypto::resolve_socket_addr(&relay_hp).await.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            let tcp = tokio::net::TcpStream::connect(addr).await.with_context(|| format!("connecting terminal relay {relay_hp}"))?;
+            let (ws, _resp) = tokio_tungstenite::client_async_tls_with_config(req, tcp, Some(ws_cfg), Some(ws_tls_connector())).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok::<ClientWs, anyhow::Error>(ws)
+        } else {
+            let (ws, _resp) = tokio_tungstenite::connect_async_tls_with_config(req, Some(ws_cfg), false, Some(ws_tls_connector())).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok::<ClientWs, anyhow::Error>(ws)
+        }
+    };
+    let ws_stream = match tokio::time::timeout(connect_wait, connect_fut).await {
+        Ok(Ok(ws)) => ws,
         Ok(Err(e)) => {
-            say!("worker: terminal WebSocket {stream_id} connect failed: {e}");
+            say!("worker: terminal WebSocket {stream_id} connect failed: {e:#}");
             let _ = live_stream.close().await;
-            return fallback_reply(rpc_id, "ws_connect_failed", format!("WebSocket connect failed: {e}"));
+            return fallback_reply(rpc_id, "ws_connect_failed", format!("WebSocket connect failed: {e:#}"));
         }
         Err(_) => {
             say!("worker: terminal WebSocket {stream_id} connect timed out");

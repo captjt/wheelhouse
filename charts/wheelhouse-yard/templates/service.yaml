@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "wheelhouse-yard.fullname" . }}-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "wheelhouse-yard.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "wheelhouse-yard.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: relay
+      port: {{ .Values.connector.relayPort }}
+      targetPort: relay
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "wheelhouse-yard.fullname" . }}-cred
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "wheelhouse-yard.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "wheelhouse-yard.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: cred
+      port: {{ .Values.connector.credPort }}
+      targetPort: cred
+      protocol: TCP

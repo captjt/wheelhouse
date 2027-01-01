@@ -88,6 +88,8 @@ mod watch;
 // embedded control link to drive it.
 #[allow(dead_code)]
 mod worker;
+#[allow(dead_code)]
+mod yard;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -319,6 +321,11 @@ enum Cmd {
     Worker {
         #[command(subcommand)]
         cmd: runs_cli::WorkerCmd,
+    },
+    /// Kubernetes / Yard sandbox provider connector (`wh yard serve`).
+    Yard {
+        #[command(subcommand)]
+        cmd: yard::YardCmd,
     },
     /// Cryptographic owner client tokens (`wh auth token create|ls|revoke`).
     Auth {
@@ -829,6 +836,7 @@ fn main() {
         Some(Cmd::Pools { cmd }) => runs_cli::pools(cmd),
         Some(Cmd::Providers { cmd }) => runs_cli::providers(cmd),
         Some(Cmd::Worker { cmd }) => runs_cli::worker(cmd),
+        Some(Cmd::Yard { cmd }) => yard::run(cmd),
         Some(Cmd::Auth { cmd }) => runs_cli::auth(cmd),
         Some(Cmd::Store { cmd }) => store_cli::run(cmd),
         Some(Cmd::Effect { cmd }) => runs_cli::effect(cmd),

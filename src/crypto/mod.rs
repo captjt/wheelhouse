@@ -532,6 +532,53 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().tls_backend_rustls()
 }
 
+/// Optional TCP TLS-passthrough relay (`host:port`) from `WH_CONTROL_RELAY`.
+pub fn control_relay() -> Option<String> {
+    std::env::var("WH_CONTROL_RELAY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Extract the hostname (without scheme, port, or IPv6 brackets) from an HTTP/HTTPS URL.
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).or_else(|| url.strip_prefix("wss://")).or_else(|| url.strip_prefix("ws://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let end = after_open.find(']')?;
+        let host = &after_open[..end];
+        return (!host.is_empty()).then(|| host.to_string());
+    }
+    let host = authority.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(authority, |(h, _)| h);
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Resolve `host:port` to its first socket address (asynchronously).
+pub async fn resolve_socket_addr(host_port: &str) -> Result<std::net::SocketAddr> {
+    let mut addrs = tokio::net::lookup_host(host_port).await.with_context(|| format!("resolving relay address {host_port}"))?;
+    addrs.next().ok_or_else(|| anyhow!("relay address {host_port} resolved to no socket addresses"))
+}
+
+/// Outbound HTTPS `reqwest::ClientBuilder` configured for `endpoint`, routing
+/// TCP through `relay_override` (or `WH_CONTROL_RELAY`) while preserving full
+/// end-to-end TLS SNI and certificate verification for `endpoint`'s hostname.
+///
+/// When a relay is active, `.no_proxy()` is applied so container-level
+/// `HTTPS_PROXY` (such as Yard's egress proxy) never intercepts in-cluster
+/// relay traffic.
+pub async fn http_client_builder_for(endpoint: &str, relay_override: Option<&str>) -> Result<reqwest::ClientBuilder> {
+    let mut builder = http_client_builder();
+    let env_relay = control_relay();
+    let relay = relay_override.map(str::trim).filter(|s| !s.is_empty()).or(env_relay.as_deref());
+    if let Some(relay_hp) = relay
+        && let Some(host) = url_host(endpoint)
+    {
+        let addr = resolve_socket_addr(relay_hp).await?;
+        builder = builder.no_proxy().resolve(&host, addr);
+    }
+    Ok(builder)
+}
+
 /// Default outbound HTTPS client configured with `aws_lc_rs` + `X25519MLKEM768`.
 #[allow(dead_code)]
 pub fn http_client() -> Result<reqwest::Client> {

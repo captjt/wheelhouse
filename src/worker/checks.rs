@@ -294,15 +294,14 @@ async fn put_check_output(w: &Worker, control: ControlId, lineage: &str, generat
     }
     let pin = w.pins()?.into_iter().find(|p| p.control == control).ok_or_else(|| anyhow!("control plane {} isn't pinned here", control.short()))?;
     let path = check_output_path(digest, lineage, generation);
-    let client = crate::crypto::http_client_builder().timeout(Duration::from_secs(60)).connect_timeout(Duration::from_secs(10)).build()?;
+    let client = w.http_client_for(&pin.endpoint, Duration::from_secs(60)).await?;
     let url = format!("{}{path}", pin.endpoint);
     let mut last_err = None;
     for attempt in 0..3u32 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
         }
-        let now = crate::time::unix_ms();
-        let headers = crate::control::worker_api::sign_request(&w.signer.key(), pin.control, pin.worker, pin.enrollment, "PUT", &path, bytes, now);
+        let headers = w.auth_headers(&pin, "PUT", &path, bytes).await?;
         let mut rb = client.put(&url).header("content-type", "application/octet-stream").body(bytes.to_vec());
         for (k, v) in headers {
             rb = rb.header(k, v);
@@ -311,6 +310,11 @@ async fn put_check_output(w: &Worker, control: ControlId, lineage: &str, generat
             Ok(res) if res.status().is_success() => return Ok(()),
             Ok(res) => {
                 let st = res.status().as_u16();
+                if st == 401 && w.is_sandbox() {
+                    w.invalidate_sandbox_cred().await;
+                    last_err = Some(anyhow!("PUT {path} returned 401 (refreshing sandbox credential)"));
+                    continue;
+                }
                 let body = res.text().await.unwrap_or_default();
                 let err = anyhow!("PUT {path} returned {st}: {}", crate::runtime::redact_secrets(&body));
                 if st < 500 && st != 429 {
