@@ -1,7 +1,11 @@
 # Wheelhouse Yard worker pool values for mbp's local kind test bed (`mbp-k8s`).
-# Deploy after running deploy/k8s/bootstrap-kind.sh and creating the required Secrets in
-# namespace `wheelhouse-system` (wh-yard-enroll, wh-yard-ts-authkey, and subscription Secrets
-# via deploy/k8s/create-auth-secrets.sh).
+# Deploy after running `deploy/k8s/bootstrap-kind.sh` (pass `--cni cilium` to enforce
+# NetworkPolicy on kind) and creating Secrets:
+#   - In `wheelhouse-system`: `wh-yard-enroll`, `wh-yard-ts-authkey`
+#   - Agent auth (pick one):
+#       * Yard 0.2+ zero-secret mode: `deploy/k8s/create-auth-secrets.sh --mode yard-egress --all`
+#         plus `--set 'egressAuth.inject={anthropic,codex,google}'` (leave `agentAuth.*` empty).
+#       * Yard 0.1 direct-file mode: `deploy/k8s/create-auth-secrets.sh --all` plus `agentAuth.*`.
 #
 #   KUBECONFIG=.kube/wh-yard-kind.config helm upgrade --install wheelhouse-yard charts/wheelhouse-yard \
 #     -n wheelhouse-system --create-namespace -f deploy/k8s/values-mbp-kind.yaml \
@@ -12,7 +16,7 @@ providerLabel: mbp-k8s
 controlUrl: ""
 
 yard:
-  url: http://yard.yard-system.svc.cluster.local
+  url: http://yard.yard-system.svc.cluster.local.
   tokenSecretName: wh-yard-token
 
 enroll:
@@ -24,9 +28,16 @@ tailscale:
   tags: "tag:yard-connector"
   hostname: wh-yard-mbp-k8s
 
-# Native subscription Secrets (mounted ONLY into `rex`, never `worker`).
+# Yard 0.2 zero-secret credential injection via `yard-egress`.
+# Populate Secrets in `yard-system` via `deploy/k8s/create-auth-secrets.sh --mode yard-egress`
+# and override with `--set 'egressAuth.inject={anthropic,codex,google}'` when running Yard 0.2+.
+egressAuth:
+  inject: []
+
+# Legacy direct-file subscription Secrets (mounted ONLY into `rex`, never `worker`).
 # Populate any combination with `deploy/k8s/create-auth-secrets.sh` and set their names below
 # (or pass via `--set agentAuth.claudeOauthSecretName=wh-yard-claude-auth ...`).
+# Leave empty when using `egressAuth.inject` on Yard 0.2+.
 agentAuth:
   claudeOauthSecretName: ""
   anthropicApiKeySecretName: ""
@@ -49,6 +60,42 @@ pools:
     isolation: gvisor
     max: 2
     affinity: docket
+    egressProfile: build
+    maxBundleMb: 256
+    agents: [claude-code, codex, agy]
+    tools: [git, node, npm, rg, jq]
+    startTimeout: 5m
+    stopGrace: 60s
+    idle:
+      after: 15m
+      waitingAfter: 2h
+      releaseAfter: 1d
+      ignoreClients: [wheelhouse-worker]
+    volume:
+      size: 2Gi
+    rexImage:
+      repository: wh-sandbox-rex
+      tag: dev
+      pullPolicy: Never
+    workerImage:
+      repository: wh-sandbox-worker
+      tag: dev
+      pullPolicy: Never
+    rexResources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { cpu: "2", memory: 3Gi }
+    workerResources:
+      requests: { cpu: 25m, memory: 64Mi }
+      limits: { memory: 256Mi }
+  - name: rex-review
+    yardTemplate: rex-review-wh
+    createTemplate: true
+    description: Locked-down blind-review sandbox (model API hosts only; blocks GitHub and package registries).
+    arch: arm64
+    isolation: gvisor
+    max: 2
+    affinity: none
+    egressProfile: review
     maxBundleMb: 256
     agents: [claude-code, codex, agy]
     tools: [git, node, npm, rg, jq]

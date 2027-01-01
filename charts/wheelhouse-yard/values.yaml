@@ -50,7 +50,19 @@ tailscale:
     limits:
       memory: 256Mi
 
-# Native subscription & API authentication for sandboxes (mounted ONLY into `rex`, never `worker`).
+# Yard 0.2 zero-secret credential injection via `yard-egress` (recommended on Yard >= 0.2).
+# Populate Secrets in `yard-system` via `deploy/k8s/create-auth-secrets.sh --mode yard-egress`,
+# configure Yard's `egress.auth.*SecretName` values, and list providers to inject here
+# (`anthropic`, `codex`, `google`). Leave empty on Yard 0.1 clusters for full compatibility.
+# When a provider is injected by `yard-egress`, leave its legacy `agentAuth.*` secret empty so
+# real subscription/API credentials never enter sandbox containers. Individual pools may override
+# this list with `pools[].egressInject`.
+egressAuth:
+  inject: []
+
+# Legacy direct-file subscription & API authentication (Yard 0.1 or non-inject Yard 0.2).
+# Mounted ONLY into `rex`, never `worker`. Prefer `egressAuth.inject` on Yard 0.2+ so zero
+# real credentials exist inside sandboxes.
 # Run `deploy/k8s/create-auth-secrets.sh` to populate any combination of these Secrets safely.
 # Pair subscriptions with `execution.accounts` in Wheelhouse Settings to share concurrency caps
 # across Macs and Kubernetes pools on the same subscription.
@@ -80,6 +92,7 @@ modelToken:
 connector:
   image:
     repository: ghcr.io/captjt/wh-yard-connector
+    # Defaults to Chart.appVersion when empty.
     tag: "0.1.0"
     pullPolicy: IfNotPresent
   relayPort: 7500
@@ -137,10 +150,12 @@ pools:
       storageClass: ""
     rexImage:
       repository: ghcr.io/captjt/wh-sandbox-rex
+      # Defaults to Chart.appVersion when empty.
       tag: "0.1.0"
       pullPolicy: IfNotPresent
     workerImage:
       repository: ghcr.io/captjt/wh-sandbox-worker
+      # Defaults to Chart.appVersion when empty.
       tag: "0.1.0"
       pullPolicy: IfNotPresent
     rexResources:
@@ -156,31 +171,20 @@ pools:
         memory: 128Mi
       limits:
         memory: 512Mi
-    egressHosts:
-      # Claude Code (Pro/Max subscription & Anthropic API)
-      - api.anthropic.com
-      - claude.ai
-      - console.anthropic.com
-      - platform.claude.com
-      # Codex (ChatGPT Plus/Pro subscription & OpenAI API)
-      - api.openai.com
-      - auth.openai.com
-      - chatgpt.com
-      - .chatgpt.com
-      - .openai.com
-      # Antigravity / agy (Google AI Pro/Ultra/Workspace & Gemini Enterprise)
-      - antigravity.google
-      - .antigravity.google
-      - accounts.google.com
-      - auth.cloud.google.com
-      - .googleapis.com
-      # GitHub & package registries
-      - github.com
-      - .github.com
-      - .githubusercontent.com
-      - registry.npmjs.org
-      - crates.io
-      - .crates.io
-      - pypi.org
-      - files.pythonhosted.org
+    # Egress host preset for `yard-egress`:
+    #   - "build"  : model API hosts, interactive login portals, GitHub, and package registries.
+    #   - "review" : locked-down blind-review preset (exact headless model API hosts ONLY;
+    #                blocks GitHub, package registries, login portals, and wildcard .googleapis.com).
+    #   - "custom" : use `egressHosts` verbatim (even if empty `[]`).
+    # Backwards compatibility: if `egressProfile` is omitted and `egressHosts` is non-empty,
+    # `egressHosts` is used verbatim; if both are omitted, defaults to "build".
+    egressProfile: build
+    # Optional extra hosts appended to "review" or "build" profiles (deduplicated).
+    extraEgressHosts: []
+    # Explicit host list used when `egressProfile: custom` (or legacy omitted `egressProfile`).
+    egressHosts: []
+    # Optional per-pool Yard 0.2 `yard-egress` provider injection override (`anthropic`, `codex`,
+    # `google`). Omit or leave null to inherit `egressAuth.inject`; set `[]` to disable injection
+    # on this pool even when `egressAuth.inject` is set globally.
+    # egressInject: []
     extraEgressServices: []

@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
-# Bootstrap a local kind + gVisor + agent-sandbox + Yard 0.1.0 cluster for Wheelhouse Kubernetes
+# Bootstrap a local kind + gVisor + agent-sandbox + Yard cluster for Wheelhouse Kubernetes
 # worker pool testing (e.g. on mbp). Safe to re-run: each step skips what is already in place,
 # uses an isolated kubeconfig (.kube/wh-yard-kind.config) so ~/.kube/config is never touched,
 # and never prints or logs Yard tenant tokens.
 #
 # Usage:
-#   deploy/k8s/bootstrap-kind.sh [--build] [--no-images]
+#   deploy/k8s/bootstrap-kind.sh [--build] [--no-images] [--cni kindnet|cilium] \
+#     [--yard-chart PATH_OR_OCI] [--yard-version VER] \
+#     [--yard-system-image IMG:TAG] [--yard-base-image IMG:TAG]
 #
 # Options:
-#   --build      Always rebuild wh-yard-connector:dev, wh-sandbox-worker:dev, wh-sandbox-rex:dev
-#                and load them into the kind node.
-#   --no-images  Skip building/loading the three Wheelhouse images (bootstrap cluster + Yard only).
+#   --build                    Always rebuild wh-yard-connector:dev, wh-sandbox-worker:dev,
+#                              wh-sandbox-rex:dev and load them into the kind node.
+#   --no-images                Skip building/loading the three Wheelhouse images (bootstrap cluster + Yard only).
+#   --cni kindnet|cilium       CNI to install (default: kindnet; use `cilium` for real NetworkPolicy enforcement).
+#   --yard-chart PATH_OR_OCI   Yard Helm chart directory or OCI ref (env: WH_YARD_CHART).
+#   --yard-version VER         Yard OCI chart version & default image tag (env: WH_YARD_VERSION, default: 0.1.0).
+#   --yard-system-image IMG    Override yard-system image (env: WH_YARD_SYSTEM_IMAGE).
+#   --yard-base-image IMG      Override yard-base image (env: WH_YARD_BASE_IMAGE).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -20,10 +27,12 @@ NODE="${CLUSTER}-control-plane"
 YARD_NS="yard-system"
 TENANT_NS="wheelhouse-yard"
 CONN_NS="wheelhouse-system"
-YARD_VERSION="0.1.0"
-YARD_CHART="oci://ghcr.io/captjt/charts/yard"
-YARD_SYSTEM_IMAGE="ghcr.io/captjt/yard-system:${YARD_VERSION}"
-YARD_BASE_IMAGE="ghcr.io/captjt/yard-base:${YARD_VERSION}"
+CNI="${WH_KIND_CNI:-kindnet}"
+CILIUM_VERSION="1.20.6"
+YARD_VERSION="${WH_YARD_VERSION:-0.1.0}"
+YARD_CHART="${WH_YARD_CHART:-oci://ghcr.io/captjt/charts/yard}"
+YARD_SYSTEM_IMAGE="${WH_YARD_SYSTEM_IMAGE:-}"
+YARD_BASE_IMAGE="${WH_YARD_BASE_IMAGE:-}"
 AGENT_SANDBOX_URL="https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.13/sandbox-with-extensions.yaml"
 GVISOR_RELEASE="20261130"
 
@@ -37,20 +46,82 @@ gvisor_sha512() {
     esac
 }
 
+usage() {
+    echo "usage: deploy/k8s/bootstrap-kind.sh [--build] [--no-images] [--cni kindnet|cilium] [--yard-chart PATH_OR_OCI] [--yard-version VER] [--yard-system-image IMG:TAG] [--yard-base-image IMG:TAG]" >&2
+    exit 2
+}
+
+need_arg() {
+    if [[ "$2" -lt 2 ]]; then
+        echo "missing value for $1" >&2
+        usage
+    fi
+}
+
 force_build=false
 build_images=true
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --build)     force_build=true ;;
         --no-images) build_images=false ;;
+        --cni)
+            need_arg "$1" "$#"
+            CNI="$2"
+            shift
+            ;;
+        --yard-chart)
+            need_arg "$1" "$#"
+            YARD_CHART="$2"
+            shift
+            ;;
+        --yard-version)
+            need_arg "$1" "$#"
+            YARD_VERSION="$2"
+            shift
+            ;;
+        --yard-system-image)
+            need_arg "$1" "$#"
+            YARD_SYSTEM_IMAGE="$2"
+            shift
+            ;;
+        --yard-base-image)
+            need_arg "$1" "$#"
+            YARD_BASE_IMAGE="$2"
+            shift
+            ;;
         -h|--help)
             awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
             exit 0
             ;;
-        *) echo "usage: deploy/k8s/bootstrap-kind.sh [--build] [--no-images]" >&2; exit 2 ;;
+        *) usage ;;
     esac
     shift
 done
+
+case "$CNI" in
+    kindnet|cilium) ;;
+    *) echo "error: --cni must be 'kindnet' or 'cilium' (got '$CNI')" >&2; exit 2 ;;
+esac
+
+YARD_SYSTEM_IMAGE="${YARD_SYSTEM_IMAGE:-ghcr.io/captjt/yard-system:${YARD_VERSION}}"
+YARD_BASE_IMAGE="${YARD_BASE_IMAGE:-ghcr.io/captjt/yard-base:${YARD_VERSION}}"
+
+split_image_ref() {
+    local ref="$1"
+    local last_segment="${ref##*/}"
+    if [[ "$last_segment" == *:* ]]; then
+        IMG_REPO="${ref%:*}"
+        IMG_TAG="${ref##*:}"
+    else
+        IMG_REPO="$ref"
+        IMG_TAG="latest"
+    fi
+    if [[ "$IMG_TAG" == "dev" ]]; then
+        IMG_PULL_POLICY="Never"
+    else
+        IMG_PULL_POLICY="IfNotPresent"
+    fi
+}
 
 t0=$(date +%s)
 say() { printf '%5ss  %s\n' "$(($(date +%s) - t0))" "$*"; }
@@ -107,14 +178,46 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Create or reuse kind cluster
+# 1. Create or reuse kind cluster (with CNI mismatch guard & optional Cilium install)
 mkdir -p "$(dirname "$KUBECONFIG")" "$ROOT/.tmp/k8s"
 if grep -qx "$CLUSTER" < <(kind get clusters 2>/dev/null); then
     say "kind cluster $CLUSTER already exists"
     kind export kubeconfig --name "$CLUSTER" --kubeconfig "$KUBECONFIG" >/dev/null
+    has_kindnet=false
+    kubectl -n kube-system get ds kindnet >/dev/null 2>&1 && has_kindnet=true
+    if [[ "$CNI" == "cilium" ]] && $has_kindnet; then
+        die "kind cluster $CLUSTER was created with kindnet, not cilium; recreate it (kind delete cluster --name $CLUSTER --kubeconfig $KUBECONFIG) and re-run with --cni cilium"
+    fi
+    if [[ "$CNI" == "kindnet" ]] && ! $has_kindnet; then
+        die "kind cluster $CLUSTER was created without kindnet (likely --cni cilium); pass --cni cilium or recreate it (kind delete cluster --name $CLUSTER --kubeconfig $KUBECONFIG)"
+    fi
 else
-    say "creating kind cluster $CLUSTER"
-    kind create cluster --name "$CLUSTER" --config "$HERE/kind-cluster.yaml" --kubeconfig "$KUBECONFIG" --wait 120s
+    if [[ "$CNI" == "cilium" ]]; then
+        say "creating kind cluster $CLUSTER (without default CNI; Cilium next)"
+        kind create cluster --name "$CLUSTER" --config "$HERE/kind-cluster-cilium.yaml" --kubeconfig "$KUBECONFIG"
+    else
+        say "creating kind cluster $CLUSTER"
+        kind create cluster --name "$CLUSTER" --config "$HERE/kind-cluster.yaml" --kubeconfig "$KUBECONFIG" --wait 120s
+    fi
+fi
+
+if [[ "$CNI" == "cilium" ]]; then
+    if ! kubectl -n kube-system get ds cilium >/dev/null 2>&1; then
+        say "installing Cilium ${CILIUM_VERSION} (real NetworkPolicy enforcement)"
+        helm upgrade --install cilium cilium --repo https://helm.cilium.io/ --version "$CILIUM_VERSION" \
+            --namespace kube-system \
+            --set image.pullPolicy=IfNotPresent \
+            --set ipam.mode=kubernetes \
+            --set kubeProxyReplacement=false \
+            --set operator.replicas=1 \
+            --wait --timeout 5m >/dev/null
+    else
+        say "Cilium is already installed in $CLUSTER"
+    fi
+    say "waiting for Cilium, CoreDNS, and node $NODE"
+    kubectl -n kube-system rollout status ds/cilium --timeout=300s >/dev/null
+    kubectl -n kube-system rollout status deploy/coredns --timeout=180s >/dev/null
+    kubectl wait --for=condition=Ready "node/$NODE" --timeout=180s >/dev/null
 fi
 
 # 2. Install pinned gVisor into kind node
@@ -162,35 +265,57 @@ kubectl wait --for=condition=Established --timeout=60s \
     crd/sandboxwarmpools.extensions.agents.x-k8s.io >/dev/null
 kubectl -n agent-sandbox-system rollout status deploy/agent-sandbox-controller --timeout=300s >/dev/null
 
-# 4. Pull released Yard 0.1.0 images into the kind node & host Docker
+# 4. Load local or pull released Yard images into the kind node & host Docker
 for img in "$YARD_SYSTEM_IMAGE" "$YARD_BASE_IMAGE"; do
-    if ! docker image inspect "$img" >/dev/null 2>&1; then
+    split_image_ref "$img"
+    if docker image inspect "$img" >/dev/null 2>&1; then
+        if [[ "$IMG_TAG" == "dev" ]] || ! docker exec "$NODE" crictl inspecti "$img" >/dev/null 2>&1; then
+            say "loading local image $img into kind cluster $CLUSTER"
+            if ! kind load docker-image "$img" --name "$CLUSTER" >/dev/null 2>&1; then
+                if [[ "$IMG_TAG" == "dev" ]]; then
+                    die "failed to load local dev image $img into kind cluster $CLUSTER"
+                fi
+                say "falling back to crictl pull for $img in kind node $NODE"
+                docker exec "$NODE" crictl pull "$img" >/dev/null
+            fi
+        fi
+    else
         say "pulling $img into Docker"
         docker pull -q "$img" >/dev/null
-    fi
-    if ! docker exec "$NODE" crictl inspecti "$img" >/dev/null 2>&1; then
-        say "pulling $img into kind node $NODE"
-        docker exec "$NODE" crictl pull "$img" >/dev/null
+        if ! docker exec "$NODE" crictl inspecti "$img" >/dev/null 2>&1; then
+            say "pulling $img into kind node $NODE"
+            docker exec "$NODE" crictl pull "$img" >/dev/null
+        fi
     fi
 done
 
-# 5. Install Yard 0.1.0 Helm chart with tenant `wheelhouse-yard` allowed `rex-claude-wh`
+# 5. Install Yard Helm chart with tenant `wheelhouse-yard` allowed Wheelhouse templates
 case "$(docker exec "$NODE" uname -m)" in
     aarch64|arm64) node_arch=arm64 ;;
     *)             node_arch=amd64 ;;
 esac
 
+split_image_ref "$YARD_SYSTEM_IMAGE"
+SYS_REPO="$IMG_REPO"
+SYS_TAG="$IMG_TAG"
+SYS_PULL_POLICY="$IMG_PULL_POLICY"
+
+split_image_ref "$YARD_BASE_IMAGE"
+BASE_REPO="$IMG_REPO"
+BASE_TAG="$IMG_TAG"
+BASE_PULL_POLICY="$IMG_PULL_POLICY"
+
 yard_vals="$ROOT/.tmp/k8s/yard-values.yaml"
 cat >"$yard_vals" <<YAML
 images:
   system:
-    repository: ghcr.io/captjt/yard-system
-    tag: "${YARD_VERSION}"
-    pullPolicy: IfNotPresent
+    repository: ${SYS_REPO}
+    tag: "${SYS_TAG}"
+    pullPolicy: ${SYS_PULL_POLICY}
   base:
-    repository: ghcr.io/captjt/yard-base
-    tag: "${YARD_VERSION}"
-    pullPolicy: IfNotPresent
+    repository: ${BASE_REPO}
+    tag: "${BASE_TAG}"
+    pullPolicy: ${BASE_PULL_POLICY}
 api:
   service:
     type: NodePort
@@ -203,14 +328,21 @@ tenants:
   - name: ${TENANT_NS}
     templates:
       - rex-wh
+      - rex-review-wh
       - rex-claude-wh
 YAML
 
-say "installing Yard ${YARD_VERSION} chart (${node_arch}, tenant ${TENANT_NS})"
-if kubectl get crd yardtemplates.yard.dev >/dev/null 2>&1; then
-    helm show crds "$YARD_CHART" --version "$YARD_VERSION" | kubectl apply --server-side --force-conflicts -f - >/dev/null
+yard_chart_args=("$YARD_CHART")
+if [[ -d "$YARD_CHART" ]]; then
+    say "installing local Yard chart ${YARD_CHART} (${node_arch}, tenant ${TENANT_NS})"
+else
+    yard_chart_args+=(--version "$YARD_VERSION")
+    say "installing Yard ${YARD_VERSION} chart (${node_arch}, tenant ${TENANT_NS})"
 fi
-helm upgrade --install yard "$YARD_CHART" --version "$YARD_VERSION" \
+if kubectl get crd yardtemplates.yard.dev >/dev/null 2>&1; then
+    helm show crds "${yard_chart_args[@]}" | kubectl apply --server-side --force-conflicts -f - >/dev/null
+fi
+helm upgrade --install yard "${yard_chart_args[@]}" \
     --namespace "$YARD_NS" --create-namespace --take-ownership \
     --values "$yard_vals" --wait --timeout 5m >/dev/null
 kubectl wait --for=condition=Established --timeout=60s \
