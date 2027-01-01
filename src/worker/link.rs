@@ -259,7 +259,7 @@ impl Worker {
                 .filter(|(app, _, k)| match m.prompt_screens.get(k) {
                     None => true,
                     Some(c) => {
-                        let missing = if app == "codex" { c.summary.is_none() } else { c.options.is_empty() };
+                        let missing = if app == "codex" { c.summary.is_none() } else { !c.verified };
                         missing && c.attempts < 3
                     }
                 })
@@ -271,14 +271,23 @@ impl Worker {
         let mut changed = false;
         for (app, session, key) in fetch {
             let screen = self.rex.capture(&session, &key.0, 80).await.ok();
-            let (summary, options) = match (app.as_str(), screen.as_deref()) {
-                ("codex", Some(s)) => (crate::approve::codex_prompt_summary(s), Vec::new()),
-                ("agy", Some(s)) => (None, crate::approve::agy_options(s).unwrap_or_default()),
-                _ => (None, Vec::new()),
+            let (summary, options, verified) = match (app.as_str(), screen.as_deref()) {
+                ("codex", Some(s)) => {
+                    let sum = crate::approve::codex_prompt_summary(s);
+                    let ok = sum.is_some();
+                    (sum, Vec::new(), ok)
+                }
+                ("agy", Some(s)) => {
+                    let opts = crate::approve::agy_options(s).unwrap_or_default();
+                    let ok = !opts.is_empty() || crate::approve::agy_keys(s).is_some();
+                    (None, opts, ok)
+                }
+                _ => (None, Vec::new(), false),
             };
             let moved = self.mem(|m| {
                 let entry = m.prompt_screens.entry(key).or_default();
                 entry.attempts = entry.attempts.saturating_add(1);
+                entry.verified |= verified;
                 if entry.summary != summary || entry.options != options {
                     entry.summary = summary;
                     entry.options = options;

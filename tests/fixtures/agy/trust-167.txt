@@ -1,0 +1,15 @@
+Accessing workspace:
+
+/Users/you/git/wheelhouse/.tmp/worktrees/fix-agy-yes
+-no
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit,
+and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ navigate · enter confirm
+                                 Gemini Neon · xhigh

@@ -428,6 +428,18 @@ fn parse_agy_options(block: &[&str]) -> Option<(usize, Vec<PromptOption>)> {
     Some((first_idx, parsed))
 }
 
+fn is_agy_nav_footer(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(rest) = trimmed.strip_prefix("↑/↓") else { return false };
+    let rest = rest.trim_start();
+    rest.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("navigate")) && rest.as_bytes().get(8).is_none_or(|b| !b.is_ascii_alphabetic())
+}
+
+fn is_agy_picker_footer(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.contains("esc skip") || lower.ends_with("esc back")
+}
+
 fn agy_trailing_is_status(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() {
@@ -438,13 +450,7 @@ fn agy_trailing_is_status(line: &str) -> bool {
     }
     // Reject anything below the footer that looks like an active composer,
     // picker input box, wrapped picker skip/back hint, or non-prompt UI.
-    !(t == ">"
-        || t.starts_with("> ")
-        || t.contains("? for shortcuts")
-        || t == "Your answer:"
-        || t.contains("Press up to edit")
-        || t.contains("esc Skip")
-        || t.ends_with("esc Back"))
+    !(t == ">" || t.starts_with("> ") || t.contains("? for shortcuts") || t == "Your answer:" || t.contains("Press up to edit") || is_agy_picker_footer(t))
 }
 
 /// Parse an Antigravity permission prompt or workspace trust dialog at the
@@ -470,7 +476,7 @@ fn parse_agy_prompt(screen: &str) -> Option<AgyPrompt> {
             continue;
         }
         non_empty_seen += 1;
-        if raw[i].trim_start().starts_with("↑/↓ Navigate") {
+        if is_agy_nav_footer(raw[i]) {
             at = Some(i);
             break;
         }
@@ -479,7 +485,7 @@ fn parse_agy_prompt(screen: &str) -> Option<AgyPrompt> {
         }
     }
     let at = at?;
-    if !plain(Some(raw[at])) || raw[at].contains("esc Skip") || raw[at].trim_end().ends_with("esc Back") {
+    if !plain(Some(raw[at])) || is_agy_picker_footer(raw[at]) {
         return None;
     }
     if !raw[at + 1..].iter().all(|l| agy_trailing_is_status(l)) {
@@ -497,11 +503,15 @@ fn parse_agy_prompt(screen: &str) -> Option<AgyPrompt> {
     }
 
     // Unnumbered folder trust dialog: last two non-empty lines above the footer.
-    let non_empty_above: Vec<&str> = raw[end.saturating_sub(20)..end].iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    let non_empty_above: Vec<&str> = raw[end.saturating_sub(24)..end].iter().copied().filter(|l| !l.trim().is_empty()).collect();
     if let [.., yes, no] = non_empty_above.as_slice()
-        && *yes == "> Yes, I trust this folder"
+        && matches!(yes.trim(), "> Yes, I trust this folder" | "› Yes, I trust this folder")
         && no.trim() == "No, exit"
     {
+        let start = non_empty_above.iter().rposition(|l| l.trim() == "Accessing workspace:").unwrap_or(0);
+        if !non_empty_above[start..].iter().all(|l| plain(Some(l))) {
+            return None;
+        }
         return Some(AgyPrompt { approve_keys: &["enter"], deny_keys: &["escape"], options: Vec::new() });
     }
 
@@ -1414,8 +1424,45 @@ mod tests {
         // Unnumbered folder trust dialog: Enter / Escape, no numbered options list.
         assert_eq!(agy_keys(&agy("trust")), Some((&["enter"][..], &["escape"][..])), "Trust this folder?");
         assert_eq!(agy_options(&agy("trust")), None);
-        // The cursor moved to "No, exit": Enter would quit it.
+        // Live agy 1.6.7 trust dialog: lowercase `↑/↓ navigate · enter confirm` + narrow wrapped path/body.
+        let trust167 = agy("trust-167");
+        assert_eq!(agy_keys(&trust167), Some((&["enter"][..], &["escape"][..])), "agy 1.6.7 Trust this folder?");
+        assert_eq!(agy_options(&trust167), None);
+        assert_eq!(resolve_answer("agy", &trust167, true, None, None), Some(ResolvedAnswer { keys: &["enter"], option: None }));
+        assert_eq!(resolve_answer("agy", &trust167, false, None, None), Some(ResolvedAnswer { keys: &["escape"], option: None }));
+        // Wrapped lowercase footer, leading indent, and `›` cursor on trust dialog also parse cleanly.
+        assert_eq!(agy_keys(&trust167.replace("  ↑/↓ navigate · enter confirm", "  ↑/↓ navigate ·\nenter confirm")), Some((&["enter"][..], &["escape"][..])));
+        assert_eq!(agy_keys(&trust167.replace("> Yes, I trust this folder", "  › Yes, I trust this folder")), Some((&["enter"][..], &["escape"][..])));
+        // The cursor moved to "No, exit", missing cursor, or hidden char in workspace path fails closed.
         assert_eq!(agy_keys(&agy("trust").replace("> Yes, I trust", "  Yes, I trust").replace("  No, exit", "> No, exit")), None);
+        assert_eq!(agy_keys(&trust167.replace("> Yes, I trust", "  Yes, I trust").replace("  No, exit", "> No, exit")), None);
+        assert_eq!(agy_keys(&trust167.replace("> Yes, I trust", "  Yes, I trust")), None);
+        assert_eq!(agy_keys(&trust167.replace("/Users/you/", "/Users/you/\u{202E}")), None, "bidi in trust path");
+
+        // Lowercase `↑/↓ navigate` on 2-option numbered yes/no and 4-option command prompts works too.
+        let edit_lower = edit.replace("↑/↓ Navigate", "↑/↓ navigate");
+        assert_eq!(agy_keys(&edit_lower), Some((&["1"][..], &["2"][..])));
+        assert_eq!(agy_options(&edit_lower).map(|o| o.len()), Some(2));
+        let short_yes_no = "Run this command?\n> 1. Yes\n  2. No\n\n  ↑/↓ navigate · enter confirm\n";
+        assert_eq!(agy_keys(short_yes_no), Some((&["1"][..], &["2"][..])));
+        assert_eq!(resolve_answer("agy", short_yes_no, true, None, None).map(|r| r.keys), Some(&["1"][..]));
+        assert_eq!(resolve_answer("agy", short_yes_no, false, None, None).map(|r| r.keys), Some(&["2"][..]));
+        assert_eq!(agy_keys(&cmd.replace("↑/↓ Navigate", "↑/↓ navigate")), Some((&["1"][..], &["4"][..])));
+        // Live agy 1.6.7 narrow 1-4 command prompt with lowercase `↑/↓ navigate · tab amend`.
+        let narrow_167 = narrow.replace("↑/↓ Navigate · tab Amend", "↑/↓ navigate · tab amend");
+        assert_eq!(agy_keys(&narrow_167), Some((&["1"][..], &["4"][..])));
+        assert_eq!(agy_options(&narrow_167), Some(narrow_opts.clone()));
+        assert_eq!(resolve_answer("agy", &narrow_167, true, Some(1), Some(&narrow_opts[0].label)).map(|r| r.keys), Some(&["1"][..]));
+        assert_eq!(resolve_answer("agy", &narrow_167, true, Some(2), Some(&narrow_opts[1].label)).map(|r| r.keys), Some(&["2"][..]));
+        assert_eq!(resolve_answer("agy", &narrow_167, true, Some(3), Some(&narrow_opts[2].label)).map(|r| r.keys), Some(&["3"][..]));
+        assert_eq!(resolve_answer("agy", &narrow_167, false, Some(4), Some(&narrow_opts[3].label)).map(|r| r.keys), Some(&["4"][..]));
+
+        // Lowercase picker footers (`esc skip`, `esc back`) and agy 1.6.7 sign-in screen still fail closed.
+        assert_eq!(agy_keys(&agy("multi").replace("↑/↓ Navigate", "↑/↓ navigate").replace("esc Skip", "esc skip")), None);
+        assert_eq!(agy_keys(&wrapped_skip.replace("↑/↓ Navigate", "↑/↓ navigate").replace("esc Skip", "esc skip")), None);
+        assert_eq!(agy_keys(&wrapped_back.replace("↑/↓ Navigate", "↑/↓ navigate").replace("esc Back", "esc back")), None);
+        let sign_in = " Welcome to the Antigravity CLI. You are currently not signed in.\n\n Select login method:\n > 1. Continue with Google\n   2. Use enterprise SSO\n\n ↑/↓ navigate · enter select\n";
+        assert_eq!(agy_keys(sign_in), None, "login overlay must fail closed");
 
         // Cursor moved down to option 2 still parses cleanly and resolves every option.
         let cmd_cursor2 = cmd.replace("> 1. Yes, run command", "  1. Yes, run command").replace("  2. Yes, and always allow", "> 2. Yes, and always allow");
