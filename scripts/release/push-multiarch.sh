@@ -24,6 +24,7 @@ tmp=$(mktemp -d)
 manifest="localhost/wh-multiarch-$(basename "$image")-${version}-$$"
 cleanup() {
   buildah manifest rm "$manifest" >/dev/null 2>&1 || true
+  buildah rmi --prune >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
 trap cleanup EXIT
