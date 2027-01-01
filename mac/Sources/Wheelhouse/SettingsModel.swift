@@ -824,6 +824,28 @@ enum SettingsLive {
     }
 }
 
+/// One check's dry-run result from `POST /api/settings/repos/test-checks`.
+struct RepoCheckTestItem: Hashable, Identifiable {
+    let name: String
+    let command: String
+    let required: Bool
+    let ok: Bool
+    let exit: Int?
+    let ms: Int
+    let output: String
+    let head: String
+    let dirty: Bool
+
+    var id: String { name }
+    var timedOut: Bool { exit == nil }
+    var shortHead: String { String(head.prefix(7)) }
+    var outcome: String {
+        if ok { return "passed" }
+        if timedOut { return "timed out" }
+        return "failed\(exit.map { ", exit \($0)" } ?? "")"
+    }
+}
+
 /// Settings' state: the hub's view of it, and what each change said.
 @Observable @MainActor
 final class SettingsModel {
@@ -837,6 +859,12 @@ final class SettingsModel {
     var conflicts: [String: (conflict: SettingsLive.FieldConflict, retryPatch: [String: Any]?)] = [:]
     /// What a change did that's worth a word, by key.
     var notes: [String: String] = [:]
+    /// Active dry-run check test per repo (`slug -> checkName` or `"__all__"`).
+    var testingChecks: [String: String] = [:]
+    /// Dry-run check test results per repo (`slug -> [checkName: item]`).
+    var checkTestResults: [String: [String: RepoCheckTestItem]] = [:]
+    /// Dry-run check test errors per repo.
+    var checkTestErrors: [String: String] = [:]
     /// Keys from the most recent live `settings` event, with a monotonic sequence counter
     /// and a bounded log so consumers never miss keys across overlapping reloads.
     private(set) var lastChanged: Set<String> = []
@@ -1123,5 +1151,49 @@ final class SettingsModel {
         await load()
         Store.shared.reload()
         return r
+    }
+
+    // ---- repo witnessed check dry-run ----
+
+    func clearRepoCheckResult(slug: String, name: String) {
+        checkTestResults[slug]?.removeValue(forKey: name)
+    }
+
+    func testRepoChecks(slug: String, check: String? = nil) async {
+        guard testingChecks[slug] == nil else { return }
+        testingChecks[slug] = check ?? "__all__"
+        checkTestErrors[slug] = nil
+        defer { testingChecks[slug] = nil }
+        var body: [String: Any] = ["repo": slug]
+        if let check { body["check"] = check }
+        do {
+            let raw = try await hub.rawPost("/api/settings/repos/test-checks", body, timeout: 1800)
+            let parsed = (try? JSON.parse(raw.data)) ?? .null
+            guard (200 ..< 300).contains(raw.status) else {
+                let msg = parsed["error"]["message"].text ?? parsed["error"].text ?? String(decoding: raw.data, as: UTF8.self)
+                checkTestErrors[slug] = msg.isEmpty ? "The hub answered \(raw.status)" : msg
+                return
+            }
+            let head = parsed["head"].str ?? ""
+            let dirty = parsed["dirty"].bool
+            var byName = checkTestResults[slug] ?? [:]
+            for item in parsed["results"].array {
+                guard let name = item["name"].str else { continue }
+                byName[name] = RepoCheckTestItem(
+                    name: name,
+                    command: item["command"].str ?? "",
+                    required: item["required"].exists ? item["required"].bool : true,
+                    ok: item["ok"].bool,
+                    exit: item["exit"].int,
+                    ms: item["ms"].int ?? 0,
+                    output: item["output"].str ?? "",
+                    head: head,
+                    dirty: dirty,
+                )
+            }
+            checkTestResults[slug] = byName
+        } catch {
+            checkTestErrors[slug] = Store.words(error)
+        }
     }
 }

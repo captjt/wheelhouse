@@ -11,9 +11,126 @@ func inlineMarkdown(_ s: String) -> AttributedString {
     (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
 }
 
-/// The docket's Verify section: what its done rests on, its checks, the
-/// checker's verdicts, and a close on your word. Hidden when there's
-/// nothing to show.
+/// Verifiable record card at the top of a docket's Verify tab: signed entry
+/// chain status, head hash, live full re-verification (including pinned file
+/// hashes), direct open into RecordSheet, and standalone `.jsonl` export.
+struct VerifiableRecordCard: View {
+    let page: DocketPage
+    @Environment(Store.self) private var store
+    @Environment(Nav.self) private var nav
+    @State private var checked: Verify?
+    @State private var checking = false
+    @State private var checkError: String?
+    @State private var copied = false
+
+    private var active: Verify { checked ?? page.verify }
+
+    var body: some View {
+        let d = page.docket
+        let v = active
+        let tint = v.ok ? K.working : K.error
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: v.ok ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(tint)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(v.ok ? "Verifiable record · \(v.entries) signed" : "Verifiable record doesn't check")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(K.text)
+                        if !d.shortHead.isEmpty {
+                            Button(copied ? "Copied" : d.shortHead) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString("Docket: \(d.id) @ \(d.shortHead)", forType: .string)
+                                copied = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    copied = false
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(K.muted)
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(K.main, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(K.line2))
+                            .help("Copy “Docket: \(d.id) @ \(d.shortHead)”")
+                        }
+                    }
+                    if let checkError {
+                        Text(checkError).font(.system(size: 12)).foregroundStyle(K.error)
+                    } else if v.ok {
+                        Text(checked != nil
+                            ? "Full check passed: every signature, hash chain link, and pinned file matches (\(v.entries) \(v.entries == 1 ? "entry" : "entries"))."
+                            : "Every entry is signed and hash-chained. Open the record to inspect signatures and DSSE envelopes.")
+                            .font(.system(size: 12)).foregroundStyle(K.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        ForEach(Array(v.problems.prefix(6).enumerated()), id: \.offset) { _, p in
+                            Text(p).font(.system(size: 12)).foregroundStyle(K.error)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Button("Open Record") { nav.record = d.id }
+                        .controlSize(.small)
+                    Button {
+                        reverify(d.id)
+                    } label: {
+                        if checking {
+                            HStack(spacing: 4) {
+                                ProgressView().controlSize(.mini)
+                                Text("Verifying…")
+                            }
+                        } else {
+                            Label("Verify Now", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(checking)
+                    .help("Run a full verification of every signature, chain link, and pinned file on disk")
+                    Button("Export…") { Exporter.export(d.id, store: store) }
+                        .controlSize(.small)
+                        .help("Save \(d.id).jsonl: checks offline without the hub (wh verify --file)")
+                }
+            }
+        }
+        .padding(12)
+        .background(v.ok ? K.elev : K.error.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(v.ok ? K.working.opacity(0.28) : K.error.opacity(0.4)))
+        .onChange(of: page.verify.head) { _, _ in
+            checked = nil
+            checkError = nil
+        }
+        .onChange(of: page.docket.id) { _, _ in
+            checked = nil
+            checkError = nil
+        }
+    }
+
+    private func reverify(_ id: String) {
+        guard !checking else { return }
+        checking = true
+        checkError = nil
+        Task {
+            do {
+                let r = try await store.hub.get("/api/dockets/\(id)/verify")
+                checked = Verify(j: r)
+            } catch {
+                checkError = Store.words(error)
+            }
+            checking = false
+        }
+    }
+}
+
+/// The docket's Verify section: its cryptographic verifiable record, what its
+/// done rests on, its witnessed checks, the checker's verdicts, and any close
+/// on your word.
 struct VerifySection: View {
     let page: DocketPage
     @Environment(Store.self) private var store
@@ -24,38 +141,94 @@ struct VerifySection: View {
     var body: some View {
         let d = page.docket
         let ev = page.evidence
-        if !ev.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Text("Verify").font(.system(size: 13, weight: .semibold)).foregroundStyle(K.text)
-                    Text(Self.subtitle(ev)).font(.system(size: 12)).foregroundStyle(K.muted).lineLimit(1)
-                    Spacer()
-                    if ev.running || starting {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text("Running…").font(.system(size: 12)).foregroundStyle(K.muted)
+        VStack(alignment: .leading, spacing: 14) {
+            if page.verify.j.exists {
+                VerifiableRecordCard(page: page)
+            }
+            if !ev.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("Witnessed checks").font(.system(size: 13, weight: .semibold)).foregroundStyle(K.text)
+                        Text(Self.subtitle(ev)).font(.system(size: 12)).foregroundStyle(K.muted).lineLimit(1)
+                        Spacer()
+                        if ev.running || starting {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text("Running…").font(.system(size: 12)).foregroundStyle(K.muted)
+                            }
+                        } else if !ev.configured.isEmpty || ev.repo != nil {
+                            Button("Run Checks", systemImage: "play") { run(d.id) }
+                                .buttonStyle(.borderless).controlSize(.small)
+                                .disabled(ev.cantRun != nil)
+                                .help(ev.cantRun ?? "Run \(ev.configured.map(\.name).joined(separator: ", ")) at the folder's commit, as the hub, and keep the results on the record")
                         }
-                    } else if !ev.configured.isEmpty || ev.repo != nil {
-                        Button("Run Checks", systemImage: "play") { run(d.id) }
-                            .buttonStyle(.borderless).controlSize(.small)
-                            .disabled(ev.cantRun != nil)
-                            .help(ev.cantRun ?? "Run \(ev.configured.map(\.name).joined(separator: ", ")) at the folder's commit, as the hub, and keep the results on the record")
+                    }
+                    VStack(spacing: 0) {
+                        rows(d, ev)
+                    }
+                    .background(K.elev, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(K.line))
+                    if ev.cantRun != nil, ev.configured.isEmpty, ev.needs {
+                        Text(ev.cantRun ?? "").font(.system(size: 11.5)).foregroundStyle(K.faint)
                     }
                 }
-                VStack(spacing: 0) {
-                    rows(d, ev)
+            } else if !ev.configured.isEmpty || ev.running || starting {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("Witnessed checks").font(.system(size: 13, weight: .semibold)).foregroundStyle(K.text)
+                        if let repo = ev.repo { Text(repo).font(.system(size: 12)).foregroundStyle(K.muted).lineLimit(1) }
+                        Spacer()
+                        if ev.running || starting {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text("Running…").font(.system(size: 12)).foregroundStyle(K.muted)
+                            }
+                        } else {
+                            Button("Run Checks", systemImage: "play") { run(d.id) }
+                                .buttonStyle(.borderless).controlSize(.small)
+                                .disabled(ev.cantRun != nil)
+                                .help(ev.cantRun ?? "Run \(ev.configured.map(\.name).joined(separator: ", ")) at the folder's commit, as the hub, and keep the results on the record")
+                        }
+                    }
+                    VStack(spacing: 0) {
+                        ForEach(Array(ev.configured.enumerated()), id: \.element.name) { i, c in
+                            if i > 0 { Divider().opacity(0.6) }
+                            HStack(alignment: .firstTextBaseline, spacing: 9) {
+                                Image(systemName: "circle.dashed").font(.system(size: 12)).foregroundStyle(K.faint).frame(width: 16)
+                                Text(c.name).font(.system(size: 12.5, weight: .medium, design: .monospaced)).foregroundStyle(K.text)
+                                Text(ev.running ? "running" : "not run yet").font(.system(size: 12)).foregroundStyle(K.muted)
+                                if !c.required { Chip(text: "optional", color: K.muted) }
+                                Spacer(minLength: 6)
+                                Text(c.run).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(K.faint).lineLimit(1).truncationMode(.middle).help(c.run)
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 9)
+                        }
+                    }
+                    .background(K.elev, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(K.line))
                 }
+            } else {
+                HStack(spacing: 10) {
+                    Text("No witnessed checks configured\(ev.repo.map { " for \($0)" } ?? "")")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(K.muted)
+                    Spacer()
+                    Button("Open Settings") {
+                        UserDefaults.standard.set("repos", forKey: "settingsTab")
+                        Windows.openSettings?()
+                    }
+                    .controlSize(.small)
+                    .help(ev.cantRun ?? "Configure witnessed checks in Settings › Repos")
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
                 .background(K.elev, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(K.line))
-                if ev.cantRun != nil, ev.configured.isEmpty, ev.needs {
-                    Text(ev.cantRun ?? "").font(.system(size: 11.5)).foregroundStyle(K.faint)
-                }
             }
-            .id("verify")
-            .sheet(item: $output) { c in CheckOutputSheet(docket: d.id, check: c) }
-            .onReceive(NotificationCenter.default.publisher(for: .snapshotOutput)) { n in
-                output = ev.checks.first { $0.name == n.object as? String }
-            }
+        }
+        .id("verify")
+        .sheet(item: $output) { c in CheckOutputSheet(docket: d.id, check: c) }
+        .onReceive(NotificationCenter.default.publisher(for: .snapshotOutput)) { n in
+            output = ev.checks.first { $0.name == n.object as? String }
         }
     }
 

@@ -182,7 +182,7 @@ export function docketTabCounts(
     | Partial<
         Pick<
           DocketPage,
-          "docket" | "entries" | "calls" | "decisions" | "evidence"
+          "docket" | "entries" | "calls" | "decisions" | "evidence" | "verify"
         >
       >
     | null
@@ -203,7 +203,8 @@ export function docketTabCounts(
   );
   const verify = verifiedChecks.length + verdicts.length || verified.length;
   let verifyStatus: DocketTabCounts["verifyStatus"] = "none";
-  if (ev?.running) verifyStatus = "running";
+  if (page?.verify && page.verify.ok === false) verifyStatus = "fail";
+  else if (ev?.running) verifyStatus = "running";
   else if (
     verifiedChecks.some((c) => c.required && !c.ok) ||
     verdicts.some((v) => v.verdict === "fail")
@@ -1701,7 +1702,13 @@ export function DocketScreen({
                   />
                 )}
                 {!agentsNow && sectionTab === "verify" && (
-                  <VerifySection d={d} ev={ev} onCheck={setCheckOut} />
+                  <VerifySection
+                    d={d}
+                    ev={ev}
+                    verify={verify}
+                    onCheck={setCheckOut}
+                    onOpenRecord={() => setRecord(true)}
+                  />
                 )}
                 {!agentsNow && sectionTab === "artifacts" &&
                   (counts.artifacts > 0 ? (

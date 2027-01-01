@@ -1,16 +1,128 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { appName, type CheckRun, type Docket, type DocketPage, type Evidence, type VerdictView } from "./api";
-import { IconBuild, IconCheck, IconHistory, IconPR, IconPause, IconPlay, IconShield, IconX, LiveIcon, StatusIcon } from "./icons";
+import { appName, get, type CheckRun, type Docket, type DocketPage, type Evidence, type VerdictView, type Verify } from "./api";
+import { IconBuild, IconCheck, IconDownload, IconHistory, IconPR, IconPause, IconPlay, IconRefresh, IconShield, IconX, LiveIcon, StatusIcon } from "./icons";
 import { ago, agoLong, go, stamp, useData, useHub } from "./live";
 import { InlineMd, Kbd, Modal } from "./ui";
 import { cantRun, checkState, checkWord, duration, evidenceMarkLabel, evidenceTooltip, independence, notRun, reportedEvidence, shortSha, verifiedEvidence, whyWord } from "./evidence";
 
 /**
- * Verify, on a docket: what its done rests on, the checks Wheelhouse ran
- * itself, the checker's verdicts, and whether it's held or was closed on
- * your word. Hidden when there's nothing to say (see `verifyShown`).
+ * Verifiable record summary card shown at the top of a docket's Verify tab:
+ * signed entry chain status, head hash, full re-verification (including pinned
+ * blob hashes), direct open into RecordViewer, and standalone `.jsonl` export.
  */
-export function VerifySection({ d, ev, onCheck }: { d: Docket; ev?: Evidence | null; onCheck: (c: CheckRun) => void }) {
+function VerifiableRecordCard({ d, verify, onOpenRecord }: { d: Docket; verify: Verify; onOpenRecord?: () => void }) {
+  const [checked, setChecked] = useState<Verify | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [checkErr, setCheckErr] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  // Reset live full-check banner whenever the docket or its head advances.
+  useEffect(() => {
+    setChecked(null);
+    setCheckErr(null);
+  }, [d.id, verify.head, verify.entries]);
+
+  const active = checked ?? verify;
+  const fullChecked = !!checked;
+  const reverify = () => {
+    if (checking) return;
+    setChecking(true);
+    setCheckErr(null);
+    get<Verify>(`/api/dockets/${d.id}/verify`)
+      .then((r) => setChecked(r))
+      .catch((e: Error) => setCheckErr(e.message))
+      .finally(() => setChecking(false));
+  };
+  const copyHead = () => {
+    void navigator.clipboard?.writeText(`Docket: ${d.id} @ ${d.short_head}`).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    });
+  };
+
+  return (
+    <div className={`vf-record ${active.ok ? "ok" : "bad"}`}>
+      <div className="vf-record-row">
+        <span className={`vf-record-icon ${active.ok ? "ok" : "bad"}`}>
+          <IconShield size={15} />
+        </span>
+        <div className="vf-record-main">
+          <div className="vf-record-title">
+            <strong>{active.ok ? `Verifiable record · ${active.entries} signed` : "Verifiable record doesn't check"}</strong>
+            {d.short_head && (
+              <button type="button" className="vf-head-btn mono-s" onClick={copyHead} title={`Copy: Docket: ${d.id} @ ${d.short_head}`}>
+                {copied ? "Copied" : d.short_head}
+              </button>
+            )}
+          </div>
+          <div className="vf-record-sub">
+            {checkErr ? (
+              <span className="vf-record-err">{checkErr}</span>
+            ) : active.ok ? (
+              fullChecked ? (
+                `Full check passed: every signature, hash chain link, and pinned file matches (${active.entries} ${active.entries === 1 ? "entry" : "entries"}).`
+              ) : (
+                "Every entry is signed and hash-chained. Open the record to inspect signatures and DSSE envelopes."
+              )
+            ) : (
+              active.problems[0] || "The record failed verification."
+            )}
+          </div>
+          {!active.ok && active.problems.length > 1 && (
+            <ul className="vf-record-problems">
+              {active.problems.slice(0, 6).map((p) => (
+                <li key={p}>{p}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+        <div className="vf-record-acts">
+          {onOpenRecord && (
+            <button type="button" className="btn btn-small" onClick={onOpenRecord}>
+              Open record
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-ghost btn-small"
+            disabled={checking}
+            onClick={reverify}
+            title="Run a full verification of every entry signature, hash chain link, and pinned file on disk"
+          >
+            <IconRefresh size={12} /> {checking ? "Verifying…" : "Verify now"}
+          </button>
+          <a
+            className="btn btn-ghost btn-small"
+            href={`/api/dockets/${d.id}/export`}
+            download={`${d.id}.jsonl`}
+            title="Download standalone JSONL record (checks offline with wh verify --file)"
+          >
+            <IconDownload size={12} /> {d.id}.jsonl
+          </a>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Verify, on a docket: the docket's cryptographic verifiable record, what its
+ * done rests on, the witnessed checks Wheelhouse ran itself, the checker's
+ * verdicts, and whether it's held or was closed on your word.
+ */
+export function VerifySection({
+  d,
+  ev,
+  verify,
+  onCheck,
+  onOpenRecord,
+}: {
+  d: Docket;
+  ev?: Evidence | null;
+  verify?: Verify | null;
+  onCheck: (c: CheckRun) => void;
+  onOpenRecord?: () => void;
+}) {
   const hub = useHub();
   const [busy, setBusy] = useState(false);
   const why = ev ? cantRun(ev) : "No witnessed checks configured";
@@ -26,23 +138,39 @@ export function VerifySection({ d, ev, onCheck }: { d: Docket; ev?: Evidence | n
     const configured = ev?.configured ?? [];
     if (configured.length > 0) {
       return (
-        <section className="verify verify-folded" id="verify">
-          <div className="empty-inline">
-            <span className="empty-inline-text">
-              No checks run yet · {configured.map((c) => c.name).join(", ")}
-            </span>
+        <section className="verify" id="verify">
+          {verify && <VerifiableRecordCard d={d} verify={verify} onOpenRecord={onOpenRecord} />}
+          <div className="intent-head vf-checks-head">
+            <span className="intent-label">Witnessed checks</span>
+            {ev?.repo && <span className="intent-meta">{ev.repo}</span>}
             <span className="spacer" />
-            <button className="btn btn-ghost btn-small" onClick={run} disabled={!!why || busy} title={why ?? `Run ${configured.map((c) => c.name).join(", ")} now`}>
+            <button className="btn btn-small" onClick={run} disabled={!!why || busy} title={why ?? `Run ${configured.map((c) => c.name).join(", ")} now, at the docket's commit. Wheelhouse runs them itself and writes down what it saw.`}>
               <IconPlay size={12} /> Run checks
             </button>
+          </div>
+          <div className="vf-checks">
+            {configured.map((c) => (
+              <div key={c.name} className="vf-check st-none">
+                <span className="vf-icon">
+                  <span className="vf-dot" />
+                </span>
+                <span className="vf-name">{c.name}</span>
+                <span className="vf-result">not run yet</span>
+                {!c.required && <span className="vf-opt">optional</span>}
+                <span className="vf-cmd" title={c.run}>
+                  {c.run}
+                </span>
+              </div>
+            ))}
           </div>
         </section>
       );
     }
     return (
       <section className="verify verify-folded" id="verify">
+        {verify && <VerifiableRecordCard d={d} verify={verify} onOpenRecord={onOpenRecord} />}
         <div className="empty-inline">
-          <span className="empty-inline-text">No witnessed checks configured</span>
+          <span className="empty-inline-text">No witnessed checks configured{ev?.repo ? ` for ${ev.repo}` : ""}</span>
           <span className="spacer" />
           <a className="btn btn-ghost btn-small" href="#/settings/repos" title={why ?? "Configure witnessed checks in Settings"}>
             Open Settings
@@ -61,8 +189,9 @@ export function VerifySection({ d, ev, onCheck }: { d: Docket; ev?: Evidence | n
   ].filter(Boolean);
   return (
     <section className="verify" id="verify">
-      <div className="intent-head">
-        <span className="intent-label">Verify</span>
+      {verify && <VerifiableRecordCard d={d} verify={verify} onOpenRecord={onOpenRecord} />}
+      <div className="intent-head vf-checks-head">
+        <span className="intent-label">Witnessed checks</span>
         {meta.length > 0 && <span className="intent-meta">{meta.join(" · ")}</span>}
         <span className="spacer" />
         {(ev.configured.length > 0 || ev.running || ev.needs) && (

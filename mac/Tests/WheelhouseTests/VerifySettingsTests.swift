@@ -133,3 +133,28 @@ private func canon(_ v: Any) throws -> String {
     #expect(SettingsPatch.usedBy("build: guides.plan_format") == "Build's plan format")
     #expect(SettingsPatch.usedBy("odd") == "odd")
 }
+
+@Test func repoCheckTestItemFormatsOutcomes() {
+    let pass = RepoCheckTestItem(name: "fmt", command: "cargo fmt --check", required: true, ok: true, exit: 0, ms: 320, output: "", head: "abcdef123456", dirty: false)
+    #expect(pass.outcome == "passed" && pass.shortHead == "abcdef1" && !pass.timedOut)
+
+    let fail = RepoCheckTestItem(name: "test", command: "cargo test", required: true, ok: false, exit: 101, ms: 4200, output: "boom", head: "abcdef123456", dirty: true)
+    #expect(fail.outcome == "failed, exit 101" && !fail.timedOut)
+
+    let timeout = RepoCheckTestItem(name: "e2e", command: "just e2e", required: false, ok: false, exit: nil, ms: 60_000, output: "", head: "", dirty: false)
+    #expect(timeout.outcome == "timed out" && timeout.timedOut)
+}
+
+@Test func docketTabsFlagsBrokenVerifiableRecord() throws {
+    let page = DocketPage(try json("""
+    {
+      "docket": {"id": "S-1", "title": "Broken", "status": "in_progress", "protocol": "agent"},
+      "entries": [],
+      "verify": {"ok": false, "entries": 2, "problems": ["#2: the chain breaks here"]},
+      "evidence": {"needs": false, "evidence": [], "checks": [], "configured": [], "running": false, "verdicts": []}
+    }
+    """))
+    let tabs = docketTabs(for: page)
+    let verifyTab = try #require(tabs.first { $0.tab == .verify })
+    #expect(verifyTab.badge == "Fail")
+}

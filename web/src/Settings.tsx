@@ -30,7 +30,8 @@ import {
 } from "./config";
 import { diffCounts, foldDiff, lineDiff } from "./diff";
 import { MarkdownEditor, markdownKeys, type EditorHandle } from "./Editor";
-import { IconBuild, IconCode, IconFile, IconPR, IconPause, IconPlay, IconPlus, IconSettings, IconShield } from "./icons";
+import { IconBuild, IconCheck, IconCode, IconFile, IconHistory, IconPR, IconPause, IconPlay, IconPlus, IconSettings, IconShield, IconX } from "./icons";
+import { checkState, checkWord, duration, shortSha } from "./evidence";
 import { useChanges, useData, useHub } from "./live";
 import { LargeTitle } from "./mobile";
 import {
@@ -1771,14 +1772,53 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
 
 type Draft = { name: string; run: string; required: boolean; timeout: string; old?: string };
 
+type RepoCheckTestItem = {
+  name: string;
+  command: string;
+  required: boolean;
+  ok: boolean;
+  exit: number | null;
+  ms: number;
+  output: string;
+};
+
+type RepoCheckTestResponse = {
+  repo: string;
+  dir: string;
+  head: string;
+  dirty: boolean;
+  ok: boolean;
+  required_ok: boolean;
+  results: RepoCheckTestItem[];
+};
+
 function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[] }) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [checkBase, setCheckBase] = useState<Record<string, unknown> | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const [testing, setTesting] = useState<string | null>(null);
+  const [testErr, setTestErr] = useState<string | null>(null);
+  const [testMeta, setTestMeta] = useState<{ head: string; dirty: boolean; dir: string } | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, RepoCheckTestItem>>({});
+  const [openOut, setOpenOut] = useState<Record<string, boolean>>({});
   const where = `repo.${slug}.checks`;
   const checksKey = `build.repos.${slug}.checks`;
   const lock = c.lockFor(checksKey);
   const path = (name: string): Path => ["build", "repos", slug, "checks", name];
+  const clearResult = (name: string) => {
+    setTestResults((prev) => {
+      if (!(name in prev)) return prev;
+      const next = { ...prev };
+      delete next[name];
+      return next;
+    });
+    setOpenOut((prev) => {
+      if (!(name in prev)) return prev;
+      const next = { ...prev };
+      delete next[name];
+      return next;
+    });
+  };
   const openDraft = (d: Draft) => {
     setCheckBase(captureExpect(c.schema, [checksKey], {}));
     setDraft(d);
@@ -1790,11 +1830,39 @@ function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[]
     const p = checkProblem(spec, checks.map((x) => x.name).filter((n) => n !== draft.old));
     setProblem(p);
     if (p) return;
-    c.change(where, patchAt(path(spec.name), checkValue(spec)), draft.old ? `Saved ${spec.name}` : `Added ${spec.name}: Wheelhouse runs it in ${slug} from now on`, checkBase ?? undefined).then((s) => s && (setDraft(null), setCheckBase(null)));
+    c.change(where, patchAt(path(spec.name), checkValue(spec)), draft.old ? `Saved ${spec.name}` : `Added ${spec.name}: Wheelhouse runs it in ${slug} from now on`, checkBase ?? undefined).then(
+      (s) => s && (clearResult(spec.name), setDraft(null), setCheckBase(null)),
+    );
   };
   const remove = (name: string) =>
-    c.change(where, patchAt(path(name), null), (s) => (s.build.config?.repos[slug]?.checks.some((x) => x.name === name) ? `${name} is back to build.lua's` : `Removed ${name}`));
-  const removeLua = (name: string) => c.change(where, patchAt(path(name), false), `Removed ${name}. build.lua still lists it; Settings keeps it off`);
+    c.change(where, patchAt(path(name), null), (s) => (s.build.config?.repos[slug]?.checks.some((x) => x.name === name) ? `${name} is back to build.lua's` : `Removed ${name}`)).then(
+      (s) => s && clearResult(name),
+    );
+  const removeLua = (name: string) =>
+    c.change(where, patchAt(path(name), false), `Removed ${name}. build.lua still lists it; Settings keeps it off`).then((s) => s && clearResult(name));
+  const runTest = (checkName?: string) => {
+    if (testing !== null) return;
+    setTesting(checkName ?? "__all__");
+    setTestErr(null);
+    post<RepoCheckTestResponse>("/api/settings/repos/test-checks", checkName ? { repo: slug, check: checkName } : { repo: slug })
+      .then((res) => {
+        setTestMeta({ head: res.head, dirty: res.dirty, dir: res.dir });
+        setTestResults((prev) => {
+          const next = { ...prev };
+          for (const r of res.results) next[r.name] = r;
+          return next;
+        });
+        setOpenOut((prev) => {
+          const next = { ...prev };
+          for (const r of res.results) {
+            if (!r.ok && r.output.trim()) next[r.name] = true;
+          }
+          return next;
+        });
+      })
+      .catch((e: Error) => setTestErr(e.message))
+      .finally(() => setTesting(null));
+  };
   const editor = draft && (
     <div className="set-check-edit">
       <div className="set-check-fields">
@@ -1844,44 +1912,92 @@ function Checks({ c, slug, checks }: { c: Ctl; slug: string; checks: CheckSpec[]
     <Row label="Checks">
       <div className="set-checks">
         {checks.length === 0 && !draft && <div className="set-empty-line">No checks. Add the commands that show this repo works, like its tests.</div>}
-        {checks.map((x) =>
-          draft?.old === x.name ? (
-            <div key={x.name}>{editor}</div>
-          ) : (
-            <div key={x.name} className="set-check">
-              <span className="set-check-name">{x.name}</span>
-              <span className="set-check-cmd mono-s" title={x.run}>
-                {x.run}
-              </span>
-              <span className={`set-check-req${x.required ? "" : " opt"}`}>{x.required ? "required" : "optional"}</span>
-              <span className="set-check-to muted" title={`Stops it after ${x.timeout} seconds`}>
-                {timeoutWord(x.timeout)}
-              </span>
-              <span className="set-check-src muted">{setHere(c.s.set, path(x.name)) ? "set here" : "build.lua"}</span>
-              <span className="set-check-acts">
-                <button className="set-link" disabled={!!lock} title={lock ?? undefined} onClick={() => openDraft({ name: x.name, run: x.run, required: x.required, timeout: String(x.timeout), old: x.name })}>
-                  Edit
-                </button>
-                {setHere(c.s.set, path(x.name)) ? (
-                  <button className="set-link" disabled={c.busy === where || !!lock} onClick={() => remove(x.name)} title={lock ?? "Take it out of settings.json"}>
-                    Remove
+        {checks.map((x) => {
+          if (draft?.old === x.name) return <div key={x.name}>{editor}</div>;
+          const res = testResults[x.name];
+          const isTesting = testing === x.name || testing === "__all__";
+          const st = res ? checkState(res) : null;
+          return (
+            <div key={x.name} className="set-check-item">
+              <div className="set-check">
+                <span className="set-check-name">{x.name}</span>
+                <span className="set-check-cmd mono-s" title={x.run}>
+                  {x.run}
+                </span>
+                <span className={`set-check-req${x.required ? "" : " opt"}`}>{x.required ? "required" : "optional"}</span>
+                <span className="set-check-to muted" title={`Stops it after ${x.timeout} seconds`}>
+                  {timeoutWord(x.timeout)}
+                </span>
+                <span className="set-check-src muted">{setHere(c.s.set, path(x.name)) ? "set here" : "build.lua"}</span>
+                <span className="set-check-acts">
+                  <button
+                    className="set-link"
+                    disabled={testing !== null || !!lock}
+                    title={lock ?? `Dry-run ${x.name} behind Wheelhouse's wall in ${slug}'s checkout`}
+                    onClick={() => runTest(x.name)}
+                  >
+                    {isTesting ? "Testing…" : "Test"}
                   </button>
-                ) : (
-                  <button className="set-link" disabled={c.busy === where || !!lock} onClick={() => removeLua(x.name)} title={lock ?? "build.lua lists it; Settings turns it off"}>
-                    Remove
+                  <button className="set-link" disabled={!!lock} title={lock ?? undefined} onClick={() => openDraft({ name: x.name, run: x.run, required: x.required, timeout: String(x.timeout), old: x.name })}>
+                    Edit
                   </button>
-                )}
-              </span>
+                  {setHere(c.s.set, path(x.name)) ? (
+                    <button className="set-link" disabled={c.busy === where || !!lock} onClick={() => remove(x.name)} title={lock ?? "Take it out of settings.json"}>
+                      Remove
+                    </button>
+                  ) : (
+                    <button className="set-link" disabled={c.busy === where || !!lock} onClick={() => removeLua(x.name)} title={lock ?? "build.lua lists it; Settings turns it off"}>
+                      Remove
+                    </button>
+                  )}
+                </span>
+              </div>
+              {res && st && (
+                <div className={`set-check-res st-${st}`}>
+                  <span className={`vf-icon st-${st}`}>
+                    {st === "pass" ? <IconCheck size={12} /> : st === "timeout" ? <IconHistory size={12} /> : <IconX size={12} />}
+                  </span>
+                  <span className="set-check-res-word">{checkWord(res)}</span>
+                  <span className="muted small">
+                    {duration(res.ms)}
+                    {testMeta?.head ? ` · at ${shortSha(testMeta.head)}${testMeta.dirty ? "+" : ""}` : ""}
+                  </span>
+                  <span className="spacer" />
+                  <button
+                    type="button"
+                    className="set-link"
+                    onClick={() => setOpenOut((prev) => ({ ...prev, [x.name]: !prev[x.name] }))}
+                  >
+                    {openOut[x.name] ? "Hide output" : "Output"}
+                  </button>
+                </div>
+              )}
+              {res && openOut[x.name] && (
+                <pre className="set-check-out">{res.output.trim() ? res.output : "(no output)"}</pre>
+              )}
             </div>
-          ),
-        )}
+          );
+        })}
         {draft && !draft.old && editor}
         {!draft && (
-          <button className="btn btn-small btn-ghost set-add" disabled={!!lock} title={lock ?? undefined} onClick={() => openDraft({ name: "", run: "", required: true, timeout: String(CHECK_TIMEOUT) })}>
-            <IconPlus size={12} /> Add a check
-          </button>
+          <div className="set-check-foot">
+            <button className="btn btn-small btn-ghost set-add" disabled={!!lock} title={lock ?? undefined} onClick={() => openDraft({ name: "", run: "", required: true, timeout: String(CHECK_TIMEOUT) })}>
+              <IconPlus size={12} /> Add a check
+            </button>
+            {checks.length > 0 && (
+              <button
+                className="btn btn-small btn-ghost"
+                disabled={testing !== null || !!lock}
+                title={lock ?? `Dry-run all ${checks.length} checks behind Wheelhouse's wall in ${slug}'s checkout`}
+                onClick={() => runTest()}
+              >
+                <IconPlay size={12} /> {testing === "__all__" ? "Testing all…" : "Test all"}
+              </button>
+            )}
+          </div>
         )}
       </div>
+      {testErr && <div className="set-err">{testErr}</div>}
       {problem && !draft && <div className="set-err">{problem}</div>}
       <span className="set-sentence">Wheelhouse runs these itself, at the commit, before a PR opens or a round pushes, and writes down what it saw.</span>
       <Err c={c} where={where} />
