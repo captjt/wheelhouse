@@ -6,6 +6,16 @@
 REPO=${WH_RELEASE_REPO:-captjt/wheelhouse}
 # shellcheck disable=SC2034
 IMAGE=${WH_RELEASE_IMAGE:-ghcr.io/captjt/wheelhouse-workspace}
+# shellcheck disable=SC2034
+IMAGE_CONNECTOR=${WH_RELEASE_IMAGE_CONNECTOR:-ghcr.io/captjt/wh-yard-connector}
+# shellcheck disable=SC2034
+IMAGE_SANDBOX_WORKER=${WH_RELEASE_IMAGE_SANDBOX_WORKER:-ghcr.io/captjt/wh-sandbox-worker}
+# shellcheck disable=SC2034
+IMAGE_SANDBOX_REX=${WH_RELEASE_IMAGE_SANDBOX_REX:-ghcr.io/captjt/wh-sandbox-rex}
+# shellcheck disable=SC2034
+K8S_IMAGES=("$IMAGE_CONNECTOR" "$IMAGE_SANDBOX_WORKER" "$IMAGE_SANDBOX_REX")
+# shellcheck disable=SC2034
+CHART_OCI=${WH_RELEASE_CHART_OCI:-oci://ghcr.io/captjt/charts}
 # A tag made by `just release-local` carries this line: the release
 # workflow leaves that tag to the Mac that built it.
 # shellcheck disable=SC2034
@@ -21,6 +31,30 @@ check_version() {
 
 cargo_version() { sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1; }
 web_version() { sed -n 's/^  "version": "\(.*\)",$/\1/p' web/package.json | head -1; }
+chart_version() { sed -n 's/^version:[[:space:]]*"\{0,1\}\([^"[:space:]]*\)"\{0,1\}[[:space:]]*$/\1/p' charts/wheelhouse-yard/Chart.yaml | head -1; }
+chart_app_version() { sed -n 's/^appVersion:[[:space:]]*"\{0,1\}\([^"[:space:]]*\)"\{0,1\}[[:space:]]*$/\1/p' charts/wheelhouse-yard/Chart.yaml | head -1; }
+
+# Verify every Wheelhouse GHCR image tag in a Helm values YAML file matches VERSION.
+check_values_tags() {
+  local file=$1 v=$2 bad
+  bad=$(awk -v v="$v" '
+    /repository:[[:space:]]*ghcr\.io\/captjt\/wh-(yard-connector|sandbox-rex|sandbox-worker)([[:space:]]|$)/ { want = 1; next }
+    want && /^[[:space:]]*#/ { next }
+    want && /^[[:space:]]*tag:/ {
+      line = $0
+      sub(/^[[:space:]]*tag:[[:space:]]*/, "", line)
+      sub(/[[:space:]]*#.*$/, "", line)
+      gsub(/^["'\'']|["'\'']$/, "", line)
+      count++
+      if (line != v) printf "%s:%d:%s ", FILENAME, NR, line
+      want = 0
+      next
+    }
+    want { want = 0 }
+    END { if (count < 3) printf "%s:found_%d_tags ", FILENAME, count + 0 }
+  ' "$file")
+  [[ -z $bad ]] || die "$file image tags are not at $v ($bad): just bump $v first"
+}
 
 # The CHANGELOG section for a version, without its heading.
 changelog_section() {
@@ -37,6 +71,10 @@ check_sources() {
   [[ $(web_version) == "$v" ]] || die "web/package.json is $(web_version), not $v: just bump $v first"
   grep -q "^name = \"wheelhouse\"$" Cargo.toml || die "Cargo.toml isn't wheelhouse's"
   grep -Fq "version = \"$v\"" <(sed -n '/^name = "wheelhouse"$/,/^$/p' Cargo.lock) || die "Cargo.lock isn't at $v: just bump $v first"
+  [[ $(chart_version) == "$v" ]] || die "charts/wheelhouse-yard/Chart.yaml version is $(chart_version), not $v: just bump $v first"
+  [[ $(chart_app_version) == "$v" ]] || die "charts/wheelhouse-yard/Chart.yaml appVersion is $(chart_app_version), not $v: just bump $v first"
+  check_values_tags charts/wheelhouse-yard/values.yaml "$v"
+  check_values_tags deploy/k8s/values-cloud-example.yaml "$v"
   [[ -n $(changelog_section "$v" | tr -d '[:space:]') ]] || die "CHANGELOG.md has no entry for $v"
 }
 

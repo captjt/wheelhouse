@@ -57,11 +57,11 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-      # The Rust the Linux build's image has (examples/workspace/Dockerfile).
+      # The Rust the Linux build images have (examples/workspace/Dockerfile, deploy/k8s/Dockerfile.wh).
       - name: Rust
         run: |
-          rustup toolchain install 1.93 --profile minimal
-          rustup default 1.93
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
       - name: Toolchain
         run: |
           xcodebuild -version
@@ -82,41 +82,58 @@ jobs:
   linux:
     needs: preflight
     if: needs.preflight.outputs.build == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build
+      - name: Build workspace image and Linux tarball
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
-        run: scripts/release/dist-linux.sh "$VERSION" dist image/workspace.tar.gz
+          ARCH: ${{ matrix.arch }}
+        run: |
+          scripts/release/dist-linux.sh --arch "$ARCH" "$VERSION" dist "images/wheelhouse-workspace-${ARCH}.tar.gz"
+          docker rmi -f "wheelhouse-workspace:${VERSION}-${ARCH}" || true
+          docker builder prune -af || true
+      - name: Build Kubernetes / Yard images
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: scripts/release/dist-k8s.sh "$VERSION" "$ARCH" images
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux
+          name: linux-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: image
-          path: image/
+          name: images-${{ matrix.arch }}
+          path: images/
           if-no-files-found: error
           retention-days: 7
 
   publish:
     needs: [preflight, macos, linux]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     environment: release
     permissions:
       contents: write # the GitHub Release
       id-token: write # attestations: the workflow's identity
       attestations: write
-      packages: write # the workspace image on GHCR
+      packages: write # multi-arch images and OCI Helm chart on GHCR
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
     steps:
@@ -129,12 +146,20 @@ jobs:
           path: dist/
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux
+          name: linux-amd64
           path: dist/
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: image
-          path: image/
+          name: linux-arm64
+          path: dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images-amd64
+          path: images/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images-arm64
+          path: images/
       - name: Assemble
         run: scripts/release/assemble.sh "$VERSION" dist
       - name: Attest the files
@@ -146,27 +171,94 @@ jobs:
             dist/SHA256SUMS
       # Before the release goes public: a failure here leaves only a draft,
       # and a re-run starts over cleanly.
-      - name: Push the workspace image
-        id: image
+      - name: Push multi-arch OCI images
+        id: images
         env:
           GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
         run: |
           source scripts/release/lib.sh
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
-          gunzip -c image/workspace.tar.gz | docker load
-          for t in "$VERSION" latest; do
-            docker tag "wheelhouse-workspace:$VERSION" "$IMAGE:$t"
-            docker push "$IMAGE:$t"
-          done
-          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$VERSION")
-          echo "name=$IMAGE" >> "$GITHUB_OUTPUT"
-          echo "digest=${digest#*@}" >> "$GITHUB_OUTPUT"
-      - name: Attest the image
+          if ! command -v buildah >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends buildah
+          fi
+          printf '%s' "$GH_TOKEN" | buildah login --username "$ACTOR" --password-stdin ghcr.io
+
+          ws_digest=$(scripts/release/push-multiarch.sh "$IMAGE" "$VERSION" \
+            images/wheelhouse-workspace-amd64.tar.gz images/wheelhouse-workspace-arm64.tar.gz)
+          rm -f images/wheelhouse-workspace-amd64.tar.gz images/wheelhouse-workspace-arm64.tar.gz
+
+          conn_digest=$(scripts/release/push-multiarch.sh "$IMAGE_CONNECTOR" "$VERSION" \
+            images/wh-yard-connector-amd64.tar.gz images/wh-yard-connector-arm64.tar.gz)
+          rm -f images/wh-yard-connector-amd64.tar.gz images/wh-yard-connector-arm64.tar.gz
+
+          worker_digest=$(scripts/release/push-multiarch.sh "$IMAGE_SANDBOX_WORKER" "$VERSION" \
+            images/wh-sandbox-worker-amd64.tar.gz images/wh-sandbox-worker-arm64.tar.gz)
+          rm -f images/wh-sandbox-worker-amd64.tar.gz images/wh-sandbox-worker-arm64.tar.gz
+
+          rex_digest=$(scripts/release/push-multiarch.sh "$IMAGE_SANDBOX_REX" "$VERSION" \
+            images/wh-sandbox-rex-amd64.tar.gz images/wh-sandbox-rex-arm64.tar.gz)
+          rm -f images/wh-sandbox-rex-amd64.tar.gz images/wh-sandbox-rex-arm64.tar.gz
+
+          {
+            echo "workspace_name=$IMAGE"
+            echo "workspace_digest=$ws_digest"
+            echo "connector_name=$IMAGE_CONNECTOR"
+            echo "connector_digest=$conn_digest"
+            echo "sandbox_worker_name=$IMAGE_SANDBOX_WORKER"
+            echo "sandbox_worker_digest=$worker_digest"
+            echo "sandbox_rex_name=$IMAGE_SANDBOX_REX"
+            echo "sandbox_rex_digest=$rex_digest"
+          } >> "$GITHUB_OUTPUT"
+      - name: Attest workspace image
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ steps.image.outputs.name }}
-          subject-digest: ${{ steps.image.outputs.digest }}
+          subject-name: ${{ steps.images.outputs.workspace_name }}
+          subject-digest: ${{ steps.images.outputs.workspace_digest }}
+          push-to-registry: true
+      - name: Attest wh-yard-connector image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.images.outputs.connector_name }}
+          subject-digest: ${{ steps.images.outputs.connector_digest }}
+          push-to-registry: true
+      - name: Attest wh-sandbox-worker image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.images.outputs.sandbox_worker_name }}
+          subject-digest: ${{ steps.images.outputs.sandbox_worker_digest }}
+          push-to-registry: true
+      - name: Attest wh-sandbox-rex image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.images.outputs.sandbox_rex_name }}
+          subject-digest: ${{ steps.images.outputs.sandbox_rex_digest }}
+          push-to-registry: true
+      - name: Push OCI Helm chart
+        id: chart
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          source scripts/release/lib.sh
+          command -v helm >/dev/null || die "helm is required on the publish runner"
+          deploy/k8s/test-chart.sh
+          mkdir -p chart-dist
+          helm package charts/wheelhouse-yard --version "$VERSION" --app-version "$VERSION" --destination chart-dist
+          printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "$ACTOR" --password-stdin
+          push_out=$(helm push "chart-dist/wheelhouse-yard-${VERSION}.tgz" "$CHART_OCI" 2>&1)
+          printf '%s\n' "$push_out"
+          digest=$(printf '%s\n' "$push_out" | sed -n 's/^Digest:[[:space:]]*\(sha256:[0-9a-f]\{64\}\)[[:space:]]*$/\1/p' | tail -n 1)
+          [[ -n $digest ]] || die "failed to parse OCI chart digest from helm push output"
+          {
+            echo "name=${CHART_OCI#oci://}/wheelhouse-yard"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+      - name: Attest OCI Helm chart
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.chart.outputs.name }}
+          subject-digest: ${{ steps.chart.outputs.digest }}
           push-to-registry: true
       - name: Publish the release
         env:
@@ -179,4 +271,7 @@ jobs:
         run: scripts/release/tap.sh "$VERSION"
       - name: Log out of GHCR
         if: always()
-        run: docker logout ghcr.io || true
+        run: |
+          buildah logout ghcr.io || true
+          docker logout ghcr.io || true
+          helm registry logout ghcr.io || true

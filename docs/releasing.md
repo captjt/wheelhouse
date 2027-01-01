@@ -11,14 +11,21 @@ for pull requests or branches, so checks stay local.
 | File | What it holds | Who uses it |
 | --- | --- | --- |
 | `wheelhouse-X.Y.Z-macos-arm64.tar.gz` | `bin/wh` (with Ghostty-enabled web assets and `WH_COMMIT` baked in) and `Wheelhouse.app` (with `WHBuild` stamped), both signed ad hoc, with `LICENSE`, `README.md` and `CHANGELOG.md`, all in `wheelhouse-X.Y.Z/` | The Homebrew formula and `install.sh` |
-| `wheelhouse-X.Y.Z-linux-x86_64.tar.gz` | A static `bin/wh` (musl), for a workspace hub | Anyone running a workspace hub without Docker |
+| `wheelhouse-X.Y.Z-linux-x86_64.tar.gz` | Debian Trixie glibc/`libstdc++` `bin/wh` (`amd64`), for a workspace hub | Anyone running a workspace hub on x86_64 Linux without Docker |
+| `wheelhouse-X.Y.Z-linux-aarch64.tar.gz` | Debian Trixie glibc/`libstdc++` `bin/wh` (`arm64`), for a workspace hub | Anyone running a workspace hub on arm64 Linux without Docker |
 | `install.sh` | The installer ([scripts/install.sh](../scripts/install.sh)) | `curl … \| sh` (pass `--worker` for a thin worker) |
-| `SHA256SUMS` | The SHA-256 of the three files above | The installer, and anyone checking by hand |
-| `ghcr.io/captjt/wheelhouse-workspace:X.Y.Z` | The workspace hub image, holding that same Linux `wh` | [docs/teams.md](teams.md) |
+| `SHA256SUMS` | The SHA-256 of the tarballs and `install.sh` above | The installer, and anyone checking by hand |
+| `ghcr.io/captjt/wheelhouse-workspace:X.Y.Z` | Multi-arch (`amd64`, `arm64`) `distroless/cc-debian13:nonroot` workspace hub image holding that same Linux `wh` | [docs/teams.md](teams.md) |
+| `ghcr.io/captjt/wh-yard-connector:X.Y.Z` | Multi-arch (`amd64`, `arm64`) `distroless/cc-debian13:nonroot` Yard provider connector (`wh yard serve`) | [docs/fleet.md](fleet.md) |
+| `ghcr.io/captjt/wh-sandbox-worker:X.Y.Z` | Multi-arch (`amd64`, `arm64`) Debian Trixie sandbox worker sidecar (`wh worker serve --sandbox`) | [docs/fleet.md](fleet.md) |
+| `ghcr.io/captjt/wh-sandbox-rex:X.Y.Z` | Multi-arch (`amd64`, `arm64`) Yard sandbox image (`yard-base` + Codex CLI + checksum-pinned `agy` + `wh`) | [docs/fleet.md](fleet.md) |
+| `oci://ghcr.io/captjt/charts/wheelhouse-yard` (`--version X.Y.Z`) | OCI Helm chart for deploying `charts/wheelhouse-yard` (SemVer tag only, never `:latest`) | [docs/fleet.md](fleet.md) |
 
-The workflow attests each of these: a signed statement, kept by GitHub,
-that this repo's release workflow built that file at that tag. It also
-updates `Formula/wheelhouse.rb` in
+The workflow attests each of these (every file in `dist/`, all four
+multi-arch OCI image index digests, and the OCI Helm chart digest): a
+signed statement, kept by GitHub and pushed alongside OCI artifacts,
+that this repo's release workflow built that artifact at that tag. It
+also updates `Formula/wheelhouse.rb` in
 [captjt/homebrew-tap](https://github.com/captjt/homebrew-tap).
 
 `wh` and `Wheelhouse.app` always ship together, at one version.
@@ -89,8 +96,13 @@ tag (`v0.1.0` / `v0.2.0`):
      attestations, and GHCR image, and logs that the tap formula was left
      at its previous version.
 4. **Verify GHCR package visibility:** after the first release pushes
-   `ghcr.io/captjt/wheelhouse-workspace`, confirm the package is set to
-   **Public** in GitHub Packages settings if GitHub created it private.
+   the OCI packages to GHCR, confirm all five packages are set to
+   **Public** in GitHub Packages settings if GitHub created them private:
+   - `ghcr.io/captjt/wheelhouse-workspace`
+   - `ghcr.io/captjt/wh-yard-connector`
+   - `ghcr.io/captjt/wh-sandbox-worker`
+   - `ghcr.io/captjt/wh-sandbox-rex`
+   - `ghcr.io/captjt/charts/wheelhouse-yard`
 5. **Smoke-test the first tag:** in a fresh macOS account, run
    `brew install captjt/tap/wheelhouse && wh setup` (and on a worker Mac,
    `wh setup --worker`), then run `wh doctor`.
@@ -98,8 +110,12 @@ tag (`v0.1.0` / `v0.2.0`):
 ## Cutting a release
 
 1. **Bump.** On a branch, run `just bump X.Y.Z`. It sets the version in
-   `Cargo.toml`, `Cargo.lock`, `web/package.json` and its lock. It also
-   turns `## Unreleased` in [CHANGELOG.md](../CHANGELOG.md) into
+   `Cargo.toml`, `Cargo.lock`, `web/package.json` and its lock,
+   `charts/wheelhouse-yard/Chart.yaml` (`version` and `appVersion`),
+   `charts/wheelhouse-yard/values.yaml`, and
+   `deploy/k8s/values-cloud-example.yaml` (leaving
+   `deploy/k8s/values-mbp-kind.yaml` at `tag: dev`). It also turns
+   `## Unreleased` in [CHANGELOG.md](../CHANGELOG.md) into
    `## X.Y.Z (date)` under a fresh `## Unreleased`. It refuses an empty
    Unreleased section. Commit it as `chore(release): X.Y.Z` and merge the
    PR.
@@ -109,8 +125,8 @@ tag (`v0.1.0` / `v0.2.0`):
    then pushes an annotated `vX.Y.Z`.
 3. **Watch.** The workflow runs four jobs:
    - **`preflight`** checks the tag. It must be `vX.Y.Z`, annotated, on
-     `main`, and matching the tree's version and CHANGELOG. A tag that
-     fails any of these builds nothing.
+     `main`, and matching the tree's version (Cargo, web, Helm chart and
+     values) and CHANGELOG. A tag that fails any of these builds nothing.
    - **`macos`** (`macos-26`) runs
      [dist-macos.sh](../scripts/release/dist-macos.sh). It builds the web
      app with Ghostty WASM (`--ignore-scripts`), builds `wh` (`--locked`
@@ -118,15 +134,24 @@ tag (`v0.1.0` / `v0.2.0`):
      the architecture, version, embedded commit, ad-hoc signatures, and
      that nothing links outside `/usr/lib/` and `/System/Library/`, then
      re-checks everything after a round trip through the tarball.
-   - **`linux`** (`ubuntu-24.04`) runs
-     [dist-linux.sh](../scripts/release/dist-linux.sh). It builds the
-     image from
-     [examples/workspace/Dockerfile](../examples/workspace/Dockerfile),
-     then takes the static `wh` out of it.
-   - **`publish`** gathers the files
+   - **`linux`** (native read-only matrix: `ubuntu-24.04` for `amd64`
+     and `ubuntu-24.04-arm` for `arm64`) runs
+     [dist-linux.sh](../scripts/release/dist-linux.sh) against
+     [examples/workspace/Dockerfile](../examples/workspace/Dockerfile)
+     (Debian Trixie + `distroless/cc-debian13:nonroot`, checking `wh`'s
+     shared-library allowlist via `readelf` and extracting the Linux
+     tarball) and [dist-k8s.sh](../scripts/release/dist-k8s.sh) against
+     [deploy/k8s/Dockerfile.wh](../deploy/k8s/Dockerfile.wh) (building
+     `wh-yard-connector`, `wh-sandbox-worker`, and `wh-sandbox-rex`).
+   - **`publish`** (`environment: release`, the only job with write
+     permissions) gathers the files
      ([assemble.sh](../scripts/release/assemble.sh)) and attests them.
-     It pushes and attests the image while the release is still a draft.
-     Then it publishes the release as the latest
+     It assembles and pushes true multi-arch OCI manifest lists for all
+     four images ([push-multiarch.sh](../scripts/release/push-multiarch.sh)),
+     packages and pushes the OCI Helm chart
+     (`oci://ghcr.io/captjt/charts/wheelhouse-yard`, SemVer tag only),
+     and attests every OCI image index and chart digest while the release
+     is still a draft. Then it publishes the release as the latest
      ([publish.sh](../scripts/release/publish.sh)) and updates the
      formula ([tap.sh](../scripts/release/tap.sh)).
    - A tag older than the latest release builds nothing, so the
@@ -164,6 +189,10 @@ is pushed only with `WH_RELEASE_PUSH_IMAGE=1`, after
 shasum -a 256 -c SHA256SUMS --ignore-missing
 gh attestation verify wheelhouse-X.Y.Z-macos-arm64.tar.gz --repo captjt/wheelhouse
 gh attestation verify oci://ghcr.io/captjt/wheelhouse-workspace:X.Y.Z --repo captjt/wheelhouse
+gh attestation verify oci://ghcr.io/captjt/wh-yard-connector:X.Y.Z --repo captjt/wheelhouse
+gh attestation verify oci://ghcr.io/captjt/wh-sandbox-worker:X.Y.Z --repo captjt/wheelhouse
+gh attestation verify oci://ghcr.io/captjt/wh-sandbox-rex:X.Y.Z --repo captjt/wheelhouse
+gh attestation verify oci://ghcr.io/captjt/charts/wheelhouse-yard:X.Y.Z --repo captjt/wheelhouse
 ```
 
 The installer does the first two itself. It checks the attestation when

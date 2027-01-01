@@ -13,8 +13,11 @@
 {{- $codexAuthSecret := $auth.codexAuthSecretName | default "" -}}
 {{- $agyAuthSecret := $auth.agyAuthSecretName | default "" -}}
 {{- $agyAdcSecret := $auth.agyAdcSecretName | default "" -}}
+{{- $_ := include "wheelhouse-yard.validateEgressInjectJson" (dict "label" "egressAuth.inject" "providers" ((.Values.egressAuth | default dict).inject)) -}}
 {{- $pools := list -}}
 {{- range $p := .Values.pools -}}
+  {{- $egressProfile := include "wheelhouse-yard.effectiveEgressProfile" $p -}}
+  {{- $_ := include "wheelhouse-yard.effectiveEgressInjectJson" (dict "pool" $p "root" $) -}}
   {{- $poolObj := dict
       "pool" (printf "%s:%s" $.Values.providerLabel $p.name)
       "template" $p.yardTemplate
@@ -23,6 +26,7 @@
       "max" ($p.max | int)
       "affinity" ($p.affinity | default "docket")
       "max_bundle_mb" ($p.maxBundleMb | default 256 | int)
+      "egress_profile" $egressProfile
   -}}
   {{- $authFiles := dict -}}
   {{- if $claudeOauthSecret -}}

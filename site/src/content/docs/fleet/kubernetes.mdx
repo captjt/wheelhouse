@@ -10,10 +10,12 @@ import Experimental from "../../../components/Experimental.astro";
 
 Mac workers run agents directly under your macOS user account. To isolate
 agents from your Mac's files, keys, and worker state, enroll a Kubernetes
-cluster running [Yard](https://github.com/captjt/yard) (`0.1.0+`) as a
-sandbox **provider**. One reusable Helm chart (`charts/wheelhouse-yard`) works
-identically on a local `kind` test bed (such as a MacBook Pro) and on cloud
-Kubernetes clusters (GKE, EKS, k3s, or bare-metal).
+cluster running [Yard](https://github.com/captjt/yard) (`0.1.0+`, with Yard
+`0.2+` recommended for zero-secret proxy credential injection) as a sandbox
+**provider**. One reusable OCI Helm chart
+(`oci://ghcr.io/captjt/charts/wheelhouse-yard`) and multi-arch (`amd64` +
+`arm64`) GHCR images work identically on a local `kind` test bed (such as a
+MacBook Pro) and on cloud Kubernetes clusters (GKE, EKS, k3s, or bare-metal).
 
 Yard stays completely standalone: Wheelhouse talks only to Yard's public HTTP
 API v0, with zero Wheelhouse code or configuration inside Yard.
@@ -57,11 +59,64 @@ probe on `GET http://127.0.0.1:7400/busy`, so `deckhand` pauses idle
 sandboxes automatically while keeping active runs and live terminal viewers
 awake.
 
-## Native subscriptions without per-sandbox logins
+## Per-pool egress profiles (`review`, `build`, `custom`)
 
-Run `deploy/k8s/create-auth-secrets.sh` against any cluster's `KUBECONFIG` to
-populate any combination of native subscription Secrets in `wheelhouse-system`
-(mounted only into `rex`, never into `worker`):
+Each pool in `charts/wheelhouse-yard` declares an `egressProfile` rendered into
+its `YardTemplate.spec.egress.hosts` (and exported to the connector as
+`egress_profile`):
+
+| Profile | Allowed HTTPS egress | Typical use |
+| --- | --- | --- |
+| `review` | Exact headless model API hosts **only** (`api.anthropic.com`, `api.openai.com`, `chatgpt.com`, `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `autopush-cloudcode-pa.googleapis.com`, `generativelanguage.googleapis.com`). Blocks `github.com`, package registries (`npm`, `crates.io`, `pypi`), login portals, and wildcard `.googleapis.com` | Blind PR review pool (`rex-review`, `yardTemplate: rex-review-wh`, `affinity: none`) |
+| `build` | All model API hosts above plus interactive login portals, GitHub, and package registries | General coding & build pool (`rex`, `yardTemplate: rex-wh`, `affinity: docket`) |
+| `custom` | Explicit `egressHosts` verbatim (even `[]`) | Air-gapped or custom corporate registries |
+
+Append extra hostnames to `review` or `build` with `extraEgressHosts: []`.
+
+## Zero-secret auth with Yard 0.2 `yard-egress` (recommended)
+
+On Yard `0.2+`, real Claude, Codex, and Google credentials never enter sandbox
+containers at all. Instead, Yard's authenticating `yard-egress` proxy holds
+them in `yard-system` and injects auth headers on model API calls while
+`yard-entrypoint` installs the cluster CA bundle and benign placeholders
+inside `rex`:
+
+```sh
+# 1. Create provider Secrets in yard-system (matches Yard 0.2 egress.auth.*SecretName)
+./deploy/k8s/create-auth-secrets.sh --mode yard-egress --all
+# Optional enterprise GCP ADC JSON:
+# ./deploy/k8s/create-auth-secrets.sh --mode yard-egress --agy-adc /path/to/adc.json
+
+# 2. Wire the printed --set egress.auth.* flags into Yard, then enable injection on Wheelhouse
+#    (leaving agentAuth.* empty so zero real credentials mount into sandboxes):
+helm upgrade --install wheelhouse-yard oci://ghcr.io/captjt/charts/wheelhouse-yard \
+  --version X.Y.Z -n wheelhouse-system --create-namespace \
+  -f values-gke-us.yaml \
+  --set 'egressAuth.inject={anthropic,codex,google}'
+```
+
+When upgrading an existing sandbox PVC from Yard `0.1` direct-file mode to Yard
+`0.2` zero-secret mode, `wh-yard-entrypoint` automatically scrubs stale
+provider credential files from the PVC before `yard-entrypoint` writes fresh
+zero-secret placeholders. Verify any live sandbox pod with:
+
+```sh
+./deploy/k8s/verify-sandbox-security.sh --pod <sandbox-pod> --namespace wheelhouse-yard --profile review
+```
+
+This audits `env`, `/run/yard/files/`, `~/.claude*`, `~/.codex*`, and
+`~/.gemini*` for real credentials or non-empty refresh tokens, validates all
+CA bundle environment variables, checks that cloud metadata (`169.254.169.254`)
+and direct unproxied internet egress fail, confirms `github.com` and
+`registry.npmjs.org` are blocked in `review` mode, and checks model API TLS
+handshake trust through `yard-egress`.
+
+## Legacy direct-file subscriptions (Yard 0.1 compatible)
+
+On Yard `0.1` clusters (where `egressAuth.inject` stays empty `[]`), run
+`deploy/k8s/create-auth-secrets.sh` (`--mode direct`, default) against any
+cluster's `KUBECONFIG` to populate native subscription Secrets in
+`wheelhouse-system` (mounted only into `rex`, never into `worker`):
 
 | Agent | Secret (`wheelhouse-system`) | How it stays signed in |
 | --- | --- | --- |
@@ -81,18 +136,22 @@ To run a local Kubernetes test pool (for example, `mbp-k8s` on a MacBook Pro):
 
 <Steps>
 
-1. **Bootstrap `kind`, gVisor, Yard `0.1.0`, and dev images** on the host Mac:
+1. **Bootstrap `kind`, Cilium (`NetworkPolicy`), gVisor, Yard, and dev images** on the host Mac:
 
    ```sh
-   ./deploy/k8s/bootstrap-kind.sh
+   ./deploy/k8s/bootstrap-kind.sh --cni cilium
    ```
 
-   This creates an isolated `kind` cluster (`wh-yard`, kubeconfig at
+   Pass `--cni cilium` (recommended) to install pinned Cilium `1.20.6` so
+   Kubernetes `NetworkPolicy` rules are actually enforced on `kind` (omit for
+   default `kindnet`). You can also pass `--yard-chart <path-or-oci>` and
+   `--yard-version <ver>` to test local Yard `0.2` checkouts or newer OCI
+   releases. This creates an isolated `kind` cluster (`wh-yard`, kubeconfig at
    `.kube/wh-yard-kind.config`), installs gVisor (`release-20261130`),
-   `agent-sandbox v1.0.13`, and Yard `0.1.0` with tenant `wheelhouse-yard`,
-   mints a `read,manage` Yard token into `wheelhouse-system/wh-yard-token`,
-   and builds and loads `wh-yard-connector:dev`, `wh-sandbox-worker:dev`, and
-   `wh-sandbox-rex:dev`.
+   `agent-sandbox v1.0.13`, and Yard with tenant `wheelhouse-yard` allowing
+   `rex-wh`, `rex-review-wh`, and `rex-claude-wh`, mints a `read,manage` Yard
+   token into `wheelhouse-system/wh-yard-token`, and builds and loads
+   `wh-yard-connector:dev`, `wh-sandbox-worker:dev`, and `wh-sandbox-rex:dev`.
 
 2. **Mint a provider invite** on the Studio:
 
@@ -143,28 +202,32 @@ To run a local Kubernetes test pool (for example, `mbp-k8s` on a MacBook Pro):
 ## Deploy to a cloud Kubernetes cluster
 
 Any cluster with `agent-sandbox v1.0.13`, a gVisor `RuntimeClass`, a
-NetworkPolicy-enforcing CNI, and Yard `0.1.0+` uses the exact same chart and
-workflow:
+NetworkPolicy-enforcing CNI, and Yard `0.1.0+` (or `0.2+` for zero-secret
+`yard-egress` injection) can pull the released multi-arch (`amd64` + `arm64`)
+GHCR images and OCI Helm chart directly with no local Docker build:
 
 <Steps>
 
 1. **Copy `deploy/k8s/values-cloud-example.yaml`** (for example, to
    `values-gke-us.yaml`) and set `providerLabel` (such as `gke-us`),
-   `controlUrl`, `pools[0].arch` (`amd64` or `arm64`), `storageClass`, pool
-   `max`, and your published image repositories/tags (built from
-   `deploy/k8s/Dockerfile.wh`).
+   `controlUrl`, `pools[].arch` (`amd64` or `arm64`), `storageClass`, pool
+   `max`, and `egressAuth.inject` (for Yard `0.2+`). Image repositories default
+   to the attested multi-arch GHCR releases (`ghcr.io/captjt/wh-yard-connector`,
+   `wh-sandbox-worker`, `wh-sandbox-rex`).
 
 2. **Mint a provider invite** on the Studio (`wh workers invite gke-us
-   --provider --pool gke-us:rex ...`).
+   --provider --pool gke-us:rex --pool gke-us:rex-review ...`).
 
-3. **Create the Secrets** in `wheelhouse-system` against that cluster's
-   `KUBECONFIG` (`wh-yard-token`, `wh-yard-enroll`, `wh-yard-ts-authkey`, and
-   `./deploy/k8s/create-auth-secrets.sh --all`).
+3. **Create the Secrets** against that cluster's `KUBECONFIG` (`wh-yard-token`,
+   `wh-yard-enroll`, `wh-yard-ts-authkey` in `wheelhouse-system`, plus
+   `./deploy/k8s/create-auth-secrets.sh --mode yard-egress --all` in
+   `yard-system` for Yard `0.2+` — or `--mode direct --all` for Yard `0.1`).
 
-4. **Install the chart:**
+4. **Install the OCI Helm chart:**
 
    ```sh
-   helm upgrade --install wheelhouse-yard ./charts/wheelhouse-yard \
+   helm upgrade --install wheelhouse-yard oci://ghcr.io/captjt/charts/wheelhouse-yard \
+     --version X.Y.Z \
      -n wheelhouse-system --create-namespace \
      -f values-gke-us.yaml
    ```
@@ -262,7 +325,7 @@ via **GKE Sandbox** and eBPF `NetworkPolicy` enforcement via **Dataplane V2**.
      arch: amd64
    tenants:
      - name: wheelhouse-yard
-       templates: [rex-wh, rex-claude]
+       templates: [rex-wh, rex-review-wh, rex-claude]
    ```
 
    Install Yard and mint a `read,manage` tenant token (never `attach`) into
@@ -283,7 +346,13 @@ via **GKE Sandbox** and eBPF `NetworkPolicy` enforcement via **Dataplane V2**.
    rm -f /tmp/yard.token
    ```
 
-3. **Build and push `linux/amd64` images** (to Artifact Registry or GHCR):
+3. **Use released GHCR images (or mirror to Artifact Registry):**
+
+   The release workflow publishes attested multi-arch (`amd64` + `arm64`)
+   images to `ghcr.io/captjt/wh-yard-connector`,
+   `ghcr.io/captjt/wh-sandbox-worker`, and `ghcr.io/captjt/wh-sandbox-rex`
+   alongside `oci://ghcr.io/captjt/charts/wheelhouse-yard`. To build and push
+   your own copy to Artifact Registry instead:
 
    ```sh
    export REG="us-central1-docker.pkg.dev/${PROJECT_ID}/wheelhouse"
@@ -303,12 +372,13 @@ via **GKE Sandbox** and eBPF `NetworkPolicy` enforcement via **Dataplane V2**.
    Secret in `wheelhouse-yard`) and `wheelhouse-yard` (`imagePullSecrets`, with
    the Secret in `wheelhouse-system`).
 
-4. **Create the Wheelhouse Secrets** in `wheelhouse-system`:
+4. **Create the Wheelhouse Secrets:**
 
    ```sh
    # On your Studio: mint a provider invite
    wh workers invite gke-us --provider \
      --pool gke-us:rex \
+     --pool gke-us:rex-review \
      --projects 'acme/*' \
      --roles agent,reviewer,checker
 
@@ -316,16 +386,18 @@ via **GKE Sandbox** and eBPF `NetworkPolicy` enforcement via **Dataplane V2**.
    kubectl -n wheelhouse-system create secret generic wh-yard-enroll --from-file=code=/path/to/invite.code
    kubectl -n wheelhouse-system create secret generic wh-yard-ts-authkey --from-file=TS_AUTHKEY=/path/to/ts.key
 
-   # Native subscriptions (--all, or any subset of --claude, --codex, --agy)
-   ./deploy/k8s/create-auth-secrets.sh --all --rex-image "${REG}/wh-sandbox-rex:${TAG}"
+   # Yard 0.2+ zero-secret mode (or omit --mode yard-egress for Yard 0.1 direct mode)
+   ./deploy/k8s/create-auth-secrets.sh --mode yard-egress --all --rex-image "ghcr.io/captjt/wh-sandbox-rex:${TAG}"
    ```
 
-5. **Install `charts/wheelhouse-yard`** using `deploy/k8s/values-cloud-example.yaml`
+5. **Install `wheelhouse-yard`** using `deploy/k8s/values-cloud-example.yaml`
    customized for GKE (`arch: amd64`, `storageClass: standard-rwo` or
-   `premium-rwo`, and your image repository/tag):
+   `premium-rwo`, and `egressAuth.inject: [anthropic, codex, google]` on Yard
+   `0.2+`):
 
    ```sh
-   helm upgrade --install wheelhouse-yard ./charts/wheelhouse-yard \
+   helm upgrade --install wheelhouse-yard oci://ghcr.io/captjt/charts/wheelhouse-yard \
+     --version "${TAG}" \
      -n wheelhouse-system --create-namespace \
      -f values-gke-us.yaml --wait
    ```
