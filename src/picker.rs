@@ -484,10 +484,11 @@ pub fn parse_agy(screen: &str) -> Option<Picker> {
     let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
     // The footer, over the status bar.
     let foot_at = (end.saturating_sub(1)..=end).rev().find(|&i| {
-        let f = lines[i].trim();
-        f.contains("esc Skip") || f.ends_with("esc Back")
+        let f = lines[i].trim().to_ascii_lowercase();
+        f.contains("esc skip") || f.ends_with("esc back")
     })?;
     let foot = lines[foot_at].trim();
+    let foot_lower = foot.to_ascii_lowercase();
     // The question's line, the picker's top, a rule or two over it.
     let floor = foot_at.saturating_sub(MAX_LINES);
     let top = (floor..foot_at).rev().find(|&i| agy_header(lines[i]).is_some())?;
@@ -498,8 +499,9 @@ pub fn parse_agy(screen: &str) -> Option<Picker> {
     let body = &lines[top + 1..foot_at];
     // The box for your own words: open by the footer and its "Your answer:".
     let boxed = body.iter().rposition(|l| l.trim() == "Your answer:");
-    let typing = foot.ends_with("esc Back");
-    if boxed.is_some() != typing || (!typing && !foot.starts_with("↑/↓ Navigate")) {
+    let typing = foot_lower.ends_with("esc back");
+    let has_nav = foot_lower.strip_prefix("↑/↓").is_some_and(|r| r.trim_start().starts_with("navigate"));
+    if boxed.is_some() != typing || (!typing && !has_nav) {
         return None;
     }
     let (above, typed) = match boxed {
@@ -540,9 +542,9 @@ pub fn parse_agy(screen: &str) -> Option<Picker> {
         draft = (!words.is_empty()).then(|| words.join(" "));
     }
     let multi = out.iter().any(|o| o.checked.is_some());
-    let next = if foot.contains("→ Next") {
+    let next = if foot_lower.contains("→ next") {
         Some("Next".to_string())
-    } else if multi && foot.contains("enter Submit") {
+    } else if multi && foot_lower.contains("enter submit") {
         Some(AGY_SEND.to_string())
     } else {
         None
@@ -561,7 +563,7 @@ pub fn parse_agy(screen: &str) -> Option<Picker> {
         typing,
         draft,
         layout: Layout::Agy,
-        back: foot.contains("← Back"),
+        back: foot_lower.contains("← back"),
         on_other,
     })
 }
@@ -1228,6 +1230,15 @@ Enter to select · Tab/Arrow keys to navigate · ctrl+g to edit in VS Code · Es
         let p = parse_agy(&boxed).unwrap();
         assert!(p.multi && p.typing);
         assert!(plan(&p, &act("next", "Which size?", None, None, None)).is_err());
+        // Lowercase agy 1.6.7 footer hints (`↑/↓ navigate`, `→ next`, `← back`, `enter submit`, `esc skip`, `esc back`) still parse.
+        let lower_multi = agy("multi").replace("↑/↓ Navigate · → Next · space Toggle · enter Submit · esc Skip", "↑/↓ navigate · → next · space toggle · enter submit · esc skip");
+        let pm = parse_agy(&lower_multi).expect("lowercase multi picker");
+        assert!(pm.multi && pm.next.as_deref() == Some("Next") && !pm.back);
+        let lower_last = agy("last").replace("↑/↓ Navigate · ← Back · enter Submit All · esc Skip", "↑/↓ navigate · ← back · enter submit all · esc skip");
+        let pl = parse_agy(&lower_last).expect("lowercase last picker");
+        assert!(pl.back && !pl.typing);
+        let lower_write = agy("write-in").replace("enter Submit All · esc Back", "enter submit all · esc back");
+        assert!(parse_agy(&lower_write).is_some_and(|p| p.typing));
     }
 
     #[test]

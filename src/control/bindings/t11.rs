@@ -1181,4 +1181,29 @@ async fn agy_multi_option_remote_approvals_through_the_worker() {
     assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{v}");
     assert_eq!(keys(&b, &block).len(), 2);
     assert_eq!(keys(&b, &block)[1]["keys"], json!(["4"]));
+
+    // 3. Live agy 1.6.7 unnumbered folder trust dialog (`↑/↓ navigate · enter confirm`):
+    //    approve sends ["enter"], deny sends ["escape"], and no numbered options are exposed.
+    let trust_screen = fixture("trust-167");
+    let trust_at1 = "2099-12-30T20:02:00Z";
+    let trust_msg = "Trust this folder?";
+    pane(&b, &block, json!([{ "id": "", "state": "blocked", "kind": "permission", "app": "antigravity", "msg": trust_msg, "updated_at": trust_at1 }]), Some(&trust_screen)).await;
+    b.until("Studio surfaces agy 1.6.7 trust dialog", || {
+        a.shared.lock().live.get(bound.binding_id).and_then(|v| v.prompt).is_some_and(|p| p.updated_at == trust_at1 && p.options.is_empty())
+    })
+    .await;
+    let d_trust1 = digest("", trust_at1, trust_msg);
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d_trust1, "approve"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 3);
+    assert_eq!(keys(&b, &block)[2]["keys"], json!(["enter"]));
+
+    let trust_at2 = "2099-12-30T20:02:05Z";
+    pane(&b, &block, json!([{ "id": "", "state": "blocked", "kind": "permission", "app": "antigravity", "msg": trust_msg, "updated_at": trust_at2 }]), Some(&trust_screen)).await;
+    b.until("Studio surfaces second agy 1.6.7 trust dialog", || a.shared.lock().live.get(bound.binding_id).and_then(|v| v.prompt).is_some_and(|p| p.updated_at == trust_at2)).await;
+    let d_trust2 = digest("", trust_at2, trust_msg);
+    let (s, v) = owner(&a.shared, "POST", &uri, Some(ask(DeliveryId(cs::new_id()), 1, &d_trust2, "deny"))).await;
+    assert_eq!((s, v["result"].as_str()), (StatusCode::OK, Some("confirmed")), "{v}");
+    assert_eq!(keys(&b, &block).len(), 4);
+    assert_eq!(keys(&b, &block)[3]["keys"], json!(["escape"]));
 }
