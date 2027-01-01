@@ -2,8 +2,8 @@
 name = "wheelhouse"
 version = "0.1.0"
 edition = "2024"
-# Let chains (`if let … && …`) need 1.88.
-rust-version = "1.88"
+# `ort-sys` 2.0.0-rc.15 and let chains (`if let … && …`) need 1.92+.
+rust-version = "1.92"
 description = "Wheelhouse: every piece of agent work as a docket, on a record you can check"
 license = "MIT"
 repository = "https://github.com/captjt/wheelhouse"

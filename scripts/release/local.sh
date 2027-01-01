@@ -23,7 +23,7 @@ dist=$(mktemp -d)
 image=$(mktemp -d)
 trap 'rm -rf "$dist" "$image"' EXIT
 scripts/release/dist-macos.sh "$version" "$dist"
-scripts/release/dist-linux.sh "$version" "$dist" "$image/workspace.tar.gz"
+scripts/release/dist-linux.sh --arch amd64 "$version" "$dist" "$image/workspace-amd64.tar.gz"
 scripts/release/assemble.sh "$version" "$dist"
 
 ready_to_tag "$version"
@@ -32,9 +32,9 @@ git push origin "refs/tags/v$version"
 scripts/release/publish.sh "$version" "$dist"
 
 if [[ ${WH_RELEASE_PUSH_IMAGE:-} == 1 ]]; then
-  gunzip -c "$image/workspace.tar.gz" | docker load
+  gunzip -c "$image/workspace-amd64.tar.gz" | docker load
   for t in "$version" latest; do
-    docker tag "wheelhouse-workspace:$version" "$IMAGE:$t"
+    docker tag "wheelhouse-workspace:${version}-amd64" "$IMAGE:$t"
     docker push "$IMAGE:$t"
   done
 else

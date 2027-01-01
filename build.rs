@@ -10,14 +10,18 @@ fn main() {
             .expect("writing web/dist/index.html");
     }
     println!("cargo:rerun-if-changed=web/dist");
+    println!("cargo:rerun-if-env-changed=WH_COMMIT");
+    println!("cargo:rerun-if-env-changed=WH_BRANCH");
     // The commit it's built from, so `wh doctor` can tell a running hub
-    // that's older than the `wh` you just installed.
+    // that's older than the `wh` you just installed. Prefer WH_COMMIT when
+    // set (e.g. Docker builds where `.git/` is excluded) before calling git.
+    let env_nonempty = |key: &str| std::env::var(key).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let git =
         |args: &[&str]| std::process::Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let commit = git(&["rev-parse", "--short=10", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let commit = env_nonempty("WH_COMMIT").or_else(|| git(&["rev-parse", "--short=10", "HEAD"])).unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=WH_COMMIT={commit}");
     // And its branch, for the build Wheelhouse Dev shows on its badge.
-    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let branch = env_nonempty("WH_BRANCH").or_else(|| git(&["rev-parse", "--abbrev-ref", "HEAD"])).unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=WH_BRANCH={branch}");
     // Build again when HEAD moves. In a worktree `.git` is a file: ask git
     // where its HEAD and the shared refs are.
