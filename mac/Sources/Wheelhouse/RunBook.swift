@@ -1130,6 +1130,13 @@ final class RunBook {
         }
     }
 
+    /// One-click Wake command for a suspended sandbox run (`POST /api/v1/runs/{run}/commands`
+    /// with `{ command_id, action: "wake", expected_revision }`).
+    func wakeRun(_ run: RunState, commandId: String = Store.pressNonce()) async -> RunCommandOutcome {
+        let draft = RunCommandDraft.initial(for: run, action: .wake)
+        return await sendRunCommand(run: run, draft: draft, commandId: commandId, expectedAttempt: nil)
+    }
+
     /// Send drain, undrain or revoke (`POST /api/v1/workers/{worker}/commands`)
     /// checked against `expected_enrollment`.
     func sendWorkerCommand(
@@ -1813,6 +1820,50 @@ final class RunBook {
                let left = try? JSONDecoder().decode(LeaveWorkerResponse.self, from: res.data)
             {
                 return .success(left)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    // MARK: - Per-docket usage & budget override
+
+    /// Fetch current per-docket usage & budget summary (`GET /api/v1/dockets/{id}/usage`).
+    func fetchDocketUsage(docket: String) async -> Result<DocketUsage, FeedSyncError> {
+        let path = "/api/v1/dockets/\(Self.pathEncode(docket))/usage"
+        do {
+            let res = try await transport.get(path, longPoll: false)
+            if (200 ..< 300).contains(res.status),
+               let usage = try? await Self.decodeOffMain(DocketUsage.self, from: res.data)
+            {
+                return .success(usage)
+            }
+            let err = Self.decodeApiError(res)
+            return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))
+        } catch {
+            return .failure(.http(status: 0, message: Self.errorMessage(error)))
+        }
+    }
+
+    /// Update a docket's owner cost-cap override (`POST /api/v1/dockets/{id}/budget-override`).
+    func setDocketBudgetOverride(
+        docket: String,
+        capUsd: Double?,
+        unlimited: Bool
+    ) async -> Result<DocketUsage, FeedSyncError> {
+        let path = "/api/v1/dockets/\(Self.pathEncode(docket))/budget-override"
+        let body: [String: Any] = [
+            "cap_usd": capUsd.map { $0 as Any } ?? NSNull(),
+            "unlimited": unlimited,
+        ]
+        do {
+            let res = try await transport.post(path, body: body, timeout: Self.commandTimeoutSeconds)
+            if (200 ..< 300).contains(res.status),
+               let usage = try? JSONDecoder().decode(DocketUsage.self, from: res.data)
+            {
+                return .success(usage)
             }
             let err = Self.decodeApiError(res)
             return .failure(.http(status: res.status, message: err.message, retryAfterMs: err.retryAfterMs))

@@ -15,6 +15,8 @@ import {
   agentsOn,
   appName,
   effectiveLive,
+  formatActiveDuration,
+  formatCompactTokens,
   hasMultiOptions,
   wordlessAsk,
   entryBlock,
@@ -24,16 +26,20 @@ import {
   pressNonce,
   runtimeOf,
   runtimeTitle,
+  setDocketBudgetOverride,
   spawnRuntime,
   staleAnswerReason,
   staleReason,
+  summarizeDocketUsage,
   type ApiError,
   type CheckRun,
   type Docket,
   type DocketAgent,
   type DocketPage,
+  type DocketUsage,
   type EntryView,
 } from "./api";
+import { money } from "./cost";
 import {
   AppAvatar,
   HubAvatar,
@@ -95,7 +101,7 @@ import { useToast } from "./ui";
 import { STATUSES, canStartAgent, startLabel, statusItems } from "./views";
 import { CheckOutput, VerifySection } from "./Verify";
 import { checkState, checkWord, independence, shortSha } from "./evidence";
-import { runAliases, runLine } from "./runs";
+import { canWakeRun, runAliases, runLine, wakeRun, type RunState } from "./runs";
 import { docketCrumb } from "./effects";
 import {
   blockWords,
@@ -111,7 +117,7 @@ import {
   type RemoteAgent,
 } from "./bindings";
 import { DeliveryBlock, PromptCard, useRemoteAgentsWithReload, type Block } from "./Remote";
-import { fetchV1 } from "./book";
+import { fetchV1, runBook, useDocketRuns } from "./book";
 import { IconAgents, IconPause, IconPlay } from "./icons";
 import { RunsPanel } from "./RunViews";
 import { DocketEffectsPanel } from "./EffectViews";
@@ -288,7 +294,29 @@ export function DocketScreen({
     { paged: true, quiet: QUIET_PAGE },
   );
   const { remote, reload: reloadRemote } = useRemoteAgentsWithReload({ id });
+  const { runs: docketRuns } = useDocketRuns(id);
   const primaryRemote = mostUrgentRemoteAgent(remote);
+  const [wakingRunId, setWakingRunId] = useState<string | null>(null);
+  const wakeableRun: RunState | undefined =
+    (primaryRemote ? docketRuns?.find((r) => r.run === primaryRemote.run && (canWakeRun(r) || r.status === "waking")) : undefined) ??
+    docketRuns?.find((r) => canWakeRun(r) || r.status === "waking");
+  const wakeDocketRun = async (r: RunState) => {
+    if (wakingRunId === r.run || r.status === "waking") return;
+    setWakingRunId(r.run);
+    const out = await wakeRun(fetchV1, r);
+    setWakingRunId((cur) => (cur === r.run ? null : cur));
+    if (out.kind === "done") {
+      runBook.put(out.run);
+      hub.reload();
+      reloadRemote();
+      toast(`Waking ${out.run.alias}…`);
+      return;
+    }
+    if (out.kind === "stale" && out.run) {
+      runBook.put(out.run, null);
+    }
+    toast(out.message, "error");
+  };
   const stateLive = liveKey(hub.byId.get(id));
   const pageLive = liveKey(data?.docket);
   useEffect(() => {
@@ -309,6 +337,7 @@ export function DocketScreen({
   const [record, setRecord] = useState(false);
   const [checkOut, setCheckOut] = useState<CheckRun | null>(null);
   const [addingCall, setAddingCall] = useState(false);
+  const [usageOverride, setUsageOverride] = useState<DocketUsage | null>(null);
   // Agent dockets open on Chat by default on desktop, phone, and Inbox detail; Terminal and Docket are one click away.
   const [tab, setTab] = useState<"chat" | "terminal" | "docket" | null>(null);
   const [sectionTab, setSectionTab] = useState<DocketTabKey>("activity");
@@ -335,7 +364,13 @@ export function DocketScreen({
     setSectionTab("activity");
     setOnAgents(false);
     setFeed(NO_FILTER);
+    setUsageOverride(null);
   }, [id]);
+
+  // Clear local usage override once the server docket page refreshes with matching data.
+  useEffect(() => {
+    setUsageOverride(null);
+  }, [data?.docket.usage, data?.usage]);
 
   // Keep active section tab visible when docket tab visibility changes via preferences.
   useEffect(() => {
@@ -720,7 +755,17 @@ export function DocketScreen({
               {!d.live && primaryRemote ? (
                 <span className={`prop-val live-${remoteLiveIcon(primaryRemote)}`}>
                   <LiveIcon state={remoteLiveIcon(primaryRemote)} />
-                  {remoteInspectorWords(primaryRemote)}
+                  <span>{remoteInspectorWords(primaryRemote)}</span>
+                  {wakeableRun && (
+                    <button
+                      type="button"
+                      className="btn btn-small btn-primary docket-wake-btn"
+                      disabled={wakingRunId === wakeableRun.run || wakeableRun.status === "waking"}
+                      onClick={() => void wakeDocketRun(wakeableRun)}
+                    >
+                      {wakingRunId === wakeableRun.run || wakeableRun.status === "waking" ? "Waking…" : "Wake"}
+                    </button>
+                  )}
                 </span>
               ) : !d.live && canStartAgent(d) ? (
                 <button
@@ -1081,6 +1126,16 @@ export function DocketScreen({
                       </span>
                     )
                   )}
+                  {wakeableRun && (
+                    <button
+                      type="button"
+                      className="btn btn-small btn-primary docket-wake-btn"
+                      disabled={wakingRunId === wakeableRun.run || wakeableRun.status === "waking"}
+                      onClick={() => void wakeDocketRun(wakeableRun)}
+                    >
+                      {wakingRunId === wakeableRun.run || wakeableRun.status === "waking" ? "Waking…" : "Wake"}
+                    </button>
+                  )}
                   {d.hold && (
                     <button
                       className="docket-status-pill held"
@@ -1125,6 +1180,16 @@ export function DocketScreen({
                         {remoteInspectorWords(primaryRemote)}
                       </span>
                     )
+                  )}
+                  {wakeableRun && (
+                    <button
+                      type="button"
+                      className="btn btn-small btn-primary docket-wake-btn"
+                      disabled={wakingRunId === wakeableRun.run || wakeableRun.status === "waking"}
+                      onClick={() => void wakeDocketRun(wakeableRun)}
+                    >
+                      {wakingRunId === wakeableRun.run || wakeableRun.status === "waking" ? "Waking…" : "Wake"}
+                    </button>
                   )}
                   <StaleChip live={d.live} />
                   {d.review && (
@@ -1340,6 +1405,14 @@ export function DocketScreen({
                 .map((m) => (
                   <MessageCard key={m.id} m={m} />
                 ))}
+              <DocketUsageBar
+                docketId={d.id}
+                usage={usageOverride ?? d.usage ?? data.usage ?? null}
+                onUpdated={(next) => {
+                  setUsageOverride(next);
+                  reload();
+                }}
+              />
               <ReviewPanel d={d} />
               <BuildPanel d={d} />
               <DocketLineagesPanel d={d} />
@@ -3475,5 +3548,186 @@ function SharedProps({ d }: { d: Docket }) {
         </Prop>
       )}
     </>
+  );
+}
+
+/** Compact per-docket usage, sandbox count, and budget cap bar with owner override controls. */
+function DocketUsageBar({
+  docketId,
+  usage,
+  onUpdated,
+}: {
+  docketId: string;
+  usage: DocketUsage | null;
+  onUpdated: (next: DocketUsage) => void;
+}) {
+  const toast = useToast();
+  const [editing, setEditing] = useState(false);
+  const [capInput, setCapInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const s = summarizeDocketUsage(usage);
+  if (!usage || !s.visible) return null;
+
+  const allUnpriced = usage.tokens > 0 && (usage.unpriced_tokens ?? 0) >= usage.tokens;
+  const costText = allUnpriced ? "unpriced" : money(usage.cost_usd);
+  const modelTooltip =
+    usage.by_model && usage.by_model.length > 0
+      ? usage.by_model.map((m) => `${m.model} (${m.provider}): ${formatCompactTokens(m.tokens)} · ${money(m.cost_usd)}`).join("\n")
+      : undefined;
+
+  const openEditor = () => {
+    const base = s.effectiveCapUsd ?? Math.max(usage.cost_usd, 1);
+    const suggested = Math.max(1, Math.ceil(base * 2));
+    setCapInput(String(suggested));
+    setErr(null);
+    setEditing(true);
+  };
+
+  const applyOverride = async (capUsd: number | null, unlimited: boolean, label: string) => {
+    if (busy) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const updated = await setDocketBudgetOverride(docketId, { cap_usd: capUsd, unlimited });
+      setBusy(false);
+      setEditing(false);
+      onUpdated(updated);
+      toast(label);
+    } catch (e) {
+      setBusy(false);
+      setErr((e as Error).message || "Could not update budget override.");
+    }
+  };
+
+  const saveCap = () => {
+    const n = Number(capInput.trim());
+    if (!Number.isFinite(n) || n <= 0) {
+      setErr("Enter a positive dollar cap.");
+      return;
+    }
+    void applyOverride(n, false, `Updated ${docketId} cap to ${money(n)}`);
+  };
+
+  const showQuickActions = s.capExceeded || s.warnExceeded || s.sandboxCapExceeded;
+  const showOverrideLink = !showQuickActions && (s.effectiveCapUsd !== null || s.maxSandboxes !== null || s.hasOverride);
+
+  return (
+    <div className={`docket-usage docket-usage-${s.tone}`} role="region" aria-label="Docket usage and budget">
+      <div className="docket-usage-top">
+        <span className="docket-usage-stats" title={modelTooltip}>
+          <span className="docket-usage-num">{formatCompactTokens(usage.tokens)} tokens</span>
+          <span className="act-dot">·</span>
+          <span className="docket-usage-cost">{costText}</span>
+          {s.effectiveCapUsd !== null && <span className="muted"> / {money(s.effectiveCapUsd)} cap</span>}
+          {s.unlimited && <span className="run-chip run-done where-kind-chip">unlimited</span>}
+          {usage.sandbox_runs > 0 && (
+            <>
+              <span className="act-dot">·</span>
+              <span className={s.sandboxCapExceeded ? "docket-usage-bad" : ""}>
+                {usage.sandbox_runs} sandbox{usage.sandbox_runs === 1 ? "" : "es"}
+                {s.maxSandboxes !== null ? ` / ${s.maxSandboxes}` : ""}
+                {usage.sandbox_active_runs ? ` (${usage.sandbox_active_runs} active)` : ""}
+                {usage.sandbox_active_secs ? ` · ${formatActiveDuration(usage.sandbox_active_secs)}` : ""}
+              </span>
+            </>
+          )}
+        </span>
+        {s.capExceeded && <span className="run-chip run-error where-kind-chip">Cap reached</span>}
+        {!s.capExceeded && s.sandboxCapExceeded && <span className="run-chip run-error where-kind-chip">Sandbox cap reached</span>}
+        {!s.capExceeded && !s.sandboxCapExceeded && s.warnExceeded && <span className="run-chip run-warn where-kind-chip">Near cap</span>}
+        <span className="spacer" />
+        {!editing && showQuickActions && (
+          <span className="docket-usage-acts">
+            <button type="button" className="btn btn-small" disabled={busy} onClick={openEditor}>
+              Raise cap
+            </button>
+            <button
+              type="button"
+              className="btn btn-small btn-primary"
+              disabled={busy}
+              onClick={() => void applyOverride(null, true, `Allowed unlimited spend for ${docketId}`)}
+            >
+              Allow unlimited
+            </button>
+          </span>
+        )}
+        {!editing && showOverrideLink && (
+          <button type="button" className="link-btn small" disabled={busy} onClick={openEditor}>
+            {s.hasOverride ? "Edit override" : "Override cap"}
+          </button>
+        )}
+      </div>
+
+      {s.costPct !== null && (
+        <div
+          className="docket-usage-track"
+          role="progressbar"
+          aria-valuenow={Math.round(s.costPct * 100)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label="Docket cost cap usage"
+        >
+          <span
+            className={`docket-usage-fill docket-usage-fill-${s.tone}`}
+            style={{ width: `${Math.max(2, Math.round(s.costPct * 100))}%` }}
+          />
+        </div>
+      )}
+
+      {editing && (
+        <div className="docket-usage-edit">
+          <label className="docket-usage-field">
+            <span className="muted small">Cap (USD)</span>
+            <input
+              type="number"
+              min="0.01"
+              step="0.5"
+              className="set-input set-num"
+              value={capInput}
+              disabled={busy}
+              onChange={(e) => {
+                setCapInput(e.target.value);
+                setErr(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  saveCap();
+                } else if (e.key === "Escape") {
+                  setEditing(false);
+                }
+              }}
+            />
+          </label>
+          <button type="button" className="btn btn-small btn-primary" disabled={busy} onClick={saveCap}>
+            {busy ? "Saving…" : "Save cap"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-small"
+            disabled={busy}
+            onClick={() => void applyOverride(null, true, `Allowed unlimited spend for ${docketId}`)}
+          >
+            Allow unlimited
+          </button>
+          {s.hasOverride && (
+            <button
+              type="button"
+              className="btn btn-small btn-ghost"
+              disabled={busy}
+              onClick={() => void applyOverride(null, false, `Reset budget override for ${docketId}`)}
+            >
+              Reset
+            </button>
+          )}
+          <button type="button" className="btn btn-small btn-ghost" disabled={busy} onClick={() => (setEditing(false), setErr(null))}>
+            Cancel
+          </button>
+          {err && <div className="set-err">{err}</div>}
+        </div>
+      )}
+    </div>
   );
 }

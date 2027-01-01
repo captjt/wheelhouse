@@ -25,8 +25,10 @@ export type RemoteAgent = {
   ready: boolean;
   /** Why not, when it doesn't: `S-61/r1 on mbp is uncertain: it takes no messages now`. */
   why: string | null;
-  /** What `control::live` says the agent is doing now (`working`, `idle`, `blocked`, …). */
+  /** What `control::live` says the agent is doing now (`working`, `idle`, `blocked`, `waking`, `suspended`, …). */
   liveState?: string | null;
+  /** Underlying attempt phase (`running`, `suspended`, `waking`, …), when known. */
+  attemptPhase?: string | null;
   /** When `liveState` began (`state_since` / `since`). */
   stateSince?: string | null;
   /** The permission prompt waiting in this binding now, if any (`control::live`). */
@@ -42,16 +44,26 @@ export type RemoteAgent = {
 };
 
 /** Whether a remote agent's app supports mid-turn steering. */
-export const canSteerRemote = (r: Pick<RemoteAgent, "app" | "ready" | "liveState" | "prompt" | "observation" | "interactive">): boolean => {
-  if (!r.ready || isUnreachable(r) || r.prompt || r.liveState === "blocked") return false;
+export const canSteerRemote = (r: Pick<RemoteAgent, "app" | "ready" | "liveState" | "attemptPhase" | "prompt" | "observation" | "interactive">): boolean => {
+  if (!r.ready || isUnreachable(r) || isRemoteWaking(r) || isRemoteSuspended(r) || r.prompt || r.liveState === "blocked") return false;
   if (r.liveState !== "working" && r.liveState !== "starting") return false;
   if (r.interactive === false) return false;
   return r.app === "claude-code" || r.app === "claude" || r.app === "codex" || r.app === "agy" || r.app === "antigravity";
 };
 
+/** Whether a remote agent is currently waking a suspended sandbox. */
+export const isRemoteWaking = (r: Pick<RemoteAgent, "liveState" | "attemptPhase" | "observation">): boolean =>
+  r.liveState === "waking" || r.attemptPhase === "waking" || r.observation?.quality === "waking";
+
+/** Whether a remote agent's sandbox is currently suspended. */
+export const isRemoteSuspended = (r: Pick<RemoteAgent, "liveState" | "attemptPhase" | "observation">): boolean =>
+  !isRemoteWaking(r) && (r.liveState === "suspended" || r.attemptPhase === "suspended" || r.observation?.quality === "suspended");
+
 /** Build a `RemoteAgent` directly from `/api/state`'s `docket.remote_agents` entry. */
 export function remoteAgentFromState(rl: RemoteLive): RemoteAgent {
   const unreachable = !!rl.unreachable;
+  const waking = rl.state === "waking" || rl.attempt_phase === "waking";
+  const suspended = !waking && (rl.state === "suspended" || rl.attempt_phase === "suspended");
   const item: RemoteAgent = {
     run: rl.run,
     alias: rl.alias,
@@ -63,8 +75,9 @@ export function remoteAgentFromState(rl: RemoteLive): RemoteAgent {
     ready: !unreachable,
     why: unreachable ? notHeardWords(rl.worker, rl.since ?? rl.state_since) : null,
     liveState: rl.state ?? null,
+    attemptPhase: rl.attempt_phase ?? null,
     stateSince: rl.state_since ?? rl.since ?? null,
-    terminalInteractive: !unreachable && !!rl.terminal_interactive,
+    terminalInteractive: !unreachable && !waking && !suspended && !!rl.terminal_interactive,
     prompt: rl.prompt
       ? {
           record: rl.prompt.record ?? "",
@@ -78,6 +91,8 @@ export function remoteAgentFromState(rl: RemoteLive): RemoteAgent {
   };
   if (rl.block) item.block = rl.block;
   if (unreachable) item.observation = { quality: "unreachable", since: rl.since ?? rl.state_since ?? undefined };
+  else if (waking) item.observation = { quality: "waking", since: rl.since ?? rl.state_since ?? undefined };
+  else if (suspended) item.observation = { quality: "suspended", since: rl.since ?? rl.state_since ?? undefined };
   return item;
 }
 
@@ -96,11 +111,16 @@ export function mergeRemoteState(base: RemoteAgent[], stateRemotes?: readonly Re
       continue;
     }
     const unreachable = !!rl.unreachable || isUnreachable(r);
+    const attemptPhase = rl.attempt_phase ?? r.attemptPhase ?? null;
+    const liveState = rl.state ?? r.liveState;
+    const waking = liveState === "waking" || attemptPhase === "waking" || r.observation?.quality === "waking";
+    const suspended = !waking && (liveState === "suspended" || attemptPhase === "suspended" || r.observation?.quality === "suspended");
     const next: RemoteAgent = {
       ...r,
       app: rl.app || r.app,
       role: rl.role ?? r.role,
-      liveState: rl.state ?? r.liveState,
+      liveState,
+      attemptPhase,
       stateSince: rl.state_since ?? rl.since ?? r.stateSince,
       prompt: rl.prompt
         ? {
@@ -114,9 +134,13 @@ export function mergeRemoteState(base: RemoteAgent[], stateRemotes?: readonly Re
           ? null
           : r.prompt,
       blockedBy: rl.blocked_by?.delivery ? { delivery: rl.blocked_by.delivery, state: rl.blocked_by.state } : rl.blocked_by === null ? null : r.blockedBy,
-      ready: !unreachable && r.ready,
-      why: unreachable ? notHeardWords(r.worker, (r.observation && "since" in r.observation ? r.observation.since : null) ?? rl.since ?? rl.state_since) : r.why,
-      terminalInteractive: !unreachable && (rl.terminal_interactive ?? r.terminalInteractive ?? false),
+      ready: !unreachable && (waking || suspended || r.ready),
+      why: unreachable
+        ? notHeardWords(r.worker, (r.observation && "since" in r.observation ? r.observation.since : null) ?? rl.since ?? rl.state_since)
+        : waking || suspended
+          ? null
+          : r.why,
+      terminalInteractive: !unreachable && !waking && !suspended && (rl.terminal_interactive ?? r.terminalInteractive ?? false),
     };
     if (unreachable && !next.observation) {
       next.observation = { quality: "unreachable", since: rl.since ?? rl.state_since ?? undefined };
@@ -164,25 +188,36 @@ export function remoteAgents(
     if (!w || w.kind === "embedded") continue;
     const obs = r.live?.seen ?? a.observation;
     const unreachable = obs?.quality === "unreachable";
-    const ready = !unreachable && a.phase === "running" && b.state === "live";
+    const waking = r.status === "waking" || a.phase === "waking" || obs?.quality === "waking";
+    const suspended = !waking && (r.status === "suspended" || a.phase === "suspended" || obs?.quality === "suspended");
+    const ready = !unreachable && (a.phase === "running" || waking || suspended) && b.state === "live";
     const worker = w.label || a.worker_label;
     const why = ready
       ? null
       : unreachable
         ? notHeardWords(worker, "since" in obs ? obs.since : null)
-        : a.phase !== "running"
+        : a.phase !== "running" && !waking && !suspended
           ? `${r.alias} on ${worker} is ${statusWord(r)}: it takes no messages now`
           : `${r.alias} on ${worker} is still opening its pane: it takes no messages yet`;
-    const item: RemoteAgent = { run: r.run, alias: r.alias, binding: b.binding, generation: b.generation ?? 1, worker, ready, why };
+    const item: RemoteAgent = {
+      run: r.run,
+      alias: r.alias,
+      binding: b.binding,
+      generation: b.generation ?? 1,
+      worker,
+      ready,
+      why,
+    };
+    if (waking || suspended) item.attemptPhase = a.phase;
     if (b.block) item.block = b.block;
     const features = w.link?.features ?? w.capabilities?.features;
     if (features) {
       item.interactive = features.includes("interactive.v1");
-      item.terminalInteractive = !unreachable && features.includes("terminal.v1");
+      item.terminalInteractive = !unreachable && !waking && !suspended && features.includes("terminal.v1");
     }
     if (obs && obs.quality !== "current") item.observation = obs;
     if (r.live) {
-      item.liveState = r.live.state ?? null;
+      item.liveState = r.live.state ?? (waking ? "waking" : suspended ? "suspended" : null);
       if (r.live.state_since) item.stateSince = r.live.state_since;
       item.prompt = r.live.prompt
         ? {
@@ -193,6 +228,10 @@ export function remoteAgents(
             digest: r.live.prompt.digest,
           }
         : null;
+    } else if (waking) {
+      item.liveState = "waking";
+    } else if (suspended) {
+      item.liveState = "suspended";
     }
     if (b.blocked_by?.delivery) {
       item.blockedBy = { delivery: b.blocked_by.delivery, state: b.blocked_by.state };
@@ -211,11 +250,13 @@ export function pickRemoteAgent(remote: RemoteAgent[], chosen: string | null): R
   return remote.find((r) => r.ready) ?? remote[0];
 }
 
-function remoteUrgency(r: RemoteAgent): number {
+export function remoteUrgency(r: RemoteAgent): number {
   if (isUnreachable(r)) return 2;
   if (r.prompt || r.liveState === "blocked") return 5;
   if (r.liveState === "error") return 4;
+  if (isRemoteWaking(r)) return 3.5;
   if (r.liveState === "working" || r.liveState === "starting") return 3;
+  if (isRemoteSuspended(r)) return 1.5;
   if (r.ready) return 1;
   return 0;
 }
@@ -277,22 +318,30 @@ export function shouldReloadRemote(c: Change, docket: string, runIds: ReadonlySe
 }
 
 /** The LiveIcon state key for a remote agent, from `control::live` and observation. */
-export function remoteLiveIcon(r: Pick<RemoteAgent, "liveState" | "prompt" | "ready" | "observation">): string {
+export function remoteLiveIcon(r: Pick<RemoteAgent, "liveState" | "attemptPhase" | "prompt" | "ready" | "observation">): string {
   if (isUnreachable(r)) return "idle";
   if (r.prompt || r.liveState === "blocked") return "blocked";
+  if (isRemoteWaking(r)) return "waking";
+  if (isRemoteSuspended(r)) return "suspended";
   if (r.liveState === "working" || r.liveState === "starting") return "working";
   if (r.liveState === "error") return "error";
   if (r.liveState === "done") return "done";
   return "idle";
 }
 
-/** Short live state for the docket inspector and header pill (e.g. "Working on mbp", "Idle on mbp", or unreachable). */
-export function remoteInspectorWords(r: Pick<RemoteAgent, "liveState" | "prompt" | "ready" | "worker" | "observation">): string {
+/** Short live state for the docket inspector and header pill (e.g. "Working on mbp", "Waking sandbox on yard…", "Suspended on yard"). */
+export function remoteInspectorWords(r: Pick<RemoteAgent, "liveState" | "attemptPhase" | "prompt" | "ready" | "worker" | "observation">): string {
   if (isUnreachable(r)) {
     const sinceIso = r.observation && "since" in r.observation ? r.observation.since : null;
     return notHeardWords(r.worker, sinceIso);
   }
-  if (r.prompt || r.liveState === "blocked") return `Waiting on ${r.worker}`;
+  if (r.prompt || r.liveState === "blocked") {
+    if (isRemoteWaking(r)) return `Waiting · waking sandbox on ${r.worker}…`;
+    if (isRemoteSuspended(r)) return `Waiting (suspended) on ${r.worker}`;
+    return `Waiting on ${r.worker}`;
+  }
+  if (isRemoteWaking(r)) return `Waking sandbox on ${r.worker}…`;
+  if (isRemoteSuspended(r)) return `Suspended on ${r.worker}`;
   if (r.liveState === "working" || r.liveState === "starting") return `Working on ${r.worker}`;
   if (r.liveState === "error") return `Error on ${r.worker}`;
   if (r.liveState === "idle" || r.liveState === "done") return `Idle on ${r.worker}`;
@@ -301,11 +350,13 @@ export function remoteInspectorWords(r: Pick<RemoteAgent, "liveState" | "prompt"
 }
 
 /** Status line at the bottom of the Chat for a remote agent, preferring attempt/live observation and wording blocked states by kind. */
-export function remoteNowWords(r: Pick<RemoteAgent, "alias" | "worker" | "liveState" | "prompt" | "ready" | "why" | "observation">): string {
+export function remoteNowWords(r: Pick<RemoteAgent, "alias" | "worker" | "liveState" | "attemptPhase" | "prompt" | "ready" | "why" | "observation">): string {
   if (isUnreachable(r)) {
     const sinceIso = r.observation && "since" in r.observation ? r.observation.since : null;
     return notHeardWords(r.worker, sinceIso);
   }
+  if (isRemoteWaking(r)) return `Waking sandbox on ${r.worker}… · send a message to queue it`;
+  if (isRemoteSuspended(r)) return `${r.alias} on ${r.worker} is suspended · send a message to wake it`;
   if (!r.ready) return r.why ?? `${r.alias} on ${r.worker} takes no messages now`;
   if (r.prompt) {
     if (r.prompt.kind === "question") return `${r.alias} on ${r.worker} has a question: answer it in its pane`;
@@ -319,18 +370,22 @@ export function remoteNowWords(r: Pick<RemoteAgent, "alias" | "worker" | "liveSt
 }
 
 /** Label for a remote agent in the Chat's target picker. */
-export function remoteOptionLabel(r: Pick<RemoteAgent, "alias" | "worker" | "liveState" | "prompt" | "ready" | "observation">): string {
+export function remoteOptionLabel(r: Pick<RemoteAgent, "alias" | "worker" | "liveState" | "attemptPhase" | "prompt" | "ready" | "observation">): string {
   const suffix = isUnreachable(r)
     ? "unreachable"
     : r.prompt || r.liveState === "blocked"
       ? "waiting"
-      : r.liveState === "working" || r.liveState === "starting"
-        ? "working"
-        : r.liveState === "idle" || r.liveState === "done"
-          ? "idle"
-          : !r.ready
-            ? "not ready"
-            : null;
+      : isRemoteWaking(r)
+        ? "waking"
+        : isRemoteSuspended(r)
+          ? "suspended"
+          : r.liveState === "working" || r.liveState === "starting"
+            ? "working"
+            : r.liveState === "idle" || r.liveState === "done"
+              ? "idle"
+              : !r.ready
+                ? "not ready"
+                : null;
   return suffix ? `${r.alias} · ${r.worker} · ${suffix}` : `${r.alias} · ${r.worker}`;
 }
 

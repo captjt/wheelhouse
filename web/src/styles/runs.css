@@ -121,6 +121,47 @@
   background: var(--recessed);
   box-shadow: inset 0 0 0 1px var(--line);
 }
+.run-waking {
+  gap: 5px;
+  color: var(--progress);
+  background: var(--warning-tint);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--progress) 40%, transparent);
+}
+.run-waking-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--progress);
+  animation: run-waking-pulse 1.4s ease-in-out infinite;
+}
+@keyframes run-waking-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.75);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .run-waking-dot {
+    animation: none;
+  }
+}
+.run-row-head-wrap {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.run-row-head-wrap > .run-line {
+  flex: 1 1 auto;
+}
+.run-wake-btn {
+  flex: none;
+  margin-right: 10px;
+}
 .run-warn {
   color: var(--blocked);
   background: var(--warning-tint);
@@ -184,6 +225,13 @@
 .run-phase-running,
 .run-phase-waiting {
   color: var(--working);
+}
+.run-phase-waking {
+  color: var(--progress);
+  font-weight: 500;
+}
+.run-phase-suspended {
+  color: var(--muted);
 }
 .run-facts {
   display: grid;
@@ -544,6 +592,26 @@
   text-align: left;
   font-size: 12.5px;
   color: var(--text);
+}
+.where-target-group + .where-target-group {
+  border-top: 1px solid var(--line);
+}
+.where-target-group-head {
+  padding: 5px 10px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: var(--group);
+  border-bottom: 1px solid var(--line);
+}
+.where-target-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
 }
 .where-target-row + .where-target-row {
   border-top: 1px solid var(--line);
@@ -1163,6 +1231,15 @@
 /* Effect payload preview (EffectViews.tsx) */
 .provider-subblock {
   margin-top: 12px;
+}
+.provider-health-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.provider-health-banners .run-said {
+  margin: 0;
 }
 
 .effect-preview {

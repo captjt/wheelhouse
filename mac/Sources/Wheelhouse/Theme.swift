@@ -57,6 +57,8 @@ enum K {
     static func live(_ s: LiveState?) -> Color {
         switch s {
         case .working: working
+        case .waking: progress
+        case .suspended: muted
         case .blocked: blocked
         case .error: error
         case .done: accent
@@ -159,6 +161,20 @@ struct LiveIcon: View {
                 Color.clear
             case .working?:
                 Pulse(color: K.working)
+            case .waking?:
+                Pulse(color: K.progress)
+            case .suspended?:
+                Canvas { ctx, sz in
+                    let s = sz.width / 14
+                    let c = K.muted
+                    ctx.stroke(Path(ellipseIn: CGRect(x: 1.5 * s, y: 1.5 * s, width: 11 * s, height: 11 * s)), with: .color(c), lineWidth: 1.4 * s)
+                    var bars = Path()
+                    bars.move(to: CGPoint(x: 5.5 * s, y: 4.8 * s))
+                    bars.addLine(to: CGPoint(x: 5.5 * s, y: 9.2 * s))
+                    bars.move(to: CGPoint(x: 8.5 * s, y: 4.8 * s))
+                    bars.addLine(to: CGPoint(x: 8.5 * s, y: 9.2 * s))
+                    ctx.stroke(bars, with: .color(c), style: StrokeStyle(lineWidth: 1.4 * s, lineCap: .round))
+                }
             case .blocked?, .error?:
                 Canvas { ctx, sz in
                     let s = sz.width / 14
@@ -903,7 +919,7 @@ final class UiPrefs {
         switch d.effectiveLive?.state {
         case .blocked: 0
         case .error: 1
-        case .working, .starting: 2
+        case .working, .starting, .waking: 2
         case .done: 3
         default: d.status == .in_progress ? 4 : 5
         }

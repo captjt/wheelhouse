@@ -57,12 +57,25 @@
 .docket-status-pill.live-working {
   color: var(--working);
 }
+.docket-status-pill.live-waking {
+  color: var(--progress);
+  border-color: color-mix(in oklch, var(--progress) 40%, var(--line));
+}
+.docket-status-pill.live-suspended {
+  color: var(--muted);
+}
 .docket-status-pill.live-blocked,
 .docket-status-pill.held {
   color: var(--blocked);
 }
 .docket-status-pill.live-error {
   color: var(--error);
+}
+.docket-wake-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 12px;
 }
 
 /* ---- Docket tabbed workspace ---- */

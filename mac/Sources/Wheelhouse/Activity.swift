@@ -69,6 +69,7 @@ func runLine(_ data: JSON, alias: String? = nil) -> String? {
     case "reconciled": return "Run \(attempt) reconciled"
     case "quarantined": return "Run \(attempt) quarantined\(why)"
     case "suspended": return "Run \(attempt) suspended"
+    case "waking": return "Run \(attempt) waking"
     case "resumed": return "Run \(attempt) resumed"
     default: return "Run \(run) \(event.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " "))"
     }

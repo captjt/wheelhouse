@@ -11,8 +11,11 @@ import {
   bindingScreenPath,
   blockWords,
   canSteerRemote,
+  isRemoteSuspended,
+  isRemoteWaking,
   isUnreachable,
   remoteBlockOf,
+  remoteLiveIcon,
   remoteNowWords,
   remoteOptionLabel,
   remotePromptAsk,
@@ -414,7 +417,7 @@ function RemoteNowLine({ d, r, onTerminal }: { d: Docket; r: RemoteAgent; onTerm
   return (
     <div className="chat-now chat-remote">
       <div className="chat-now-row">
-        {idle && <LiveIcon state="idle" size={14} />}
+        {(idle || isRemoteWaking(r) || isRemoteSuspended(r)) && <LiveIcon state={remoteLiveIcon(r)} size={14} />}
         <span>{remoteNowWords(r)}</span>
         <span className="spacer" />
         {!unreachable && (
@@ -717,9 +720,13 @@ export const ChatView = forwardRef<
                     ? block
                       ? "Resolve the message above to type more"
                       : ra.ready
-                        ? several
-                          ? `Message ${ra.alias} on ${ra.worker}…`
-                          : `Message the agent on ${ra.worker}…`
+                        ? isRemoteSuspended(ra)
+                          ? `Message ${ra.alias} to wake sandbox on ${ra.worker}…`
+                          : isRemoteWaking(ra)
+                            ? `Message ${ra.alias} (delivers when sandbox wakes)…`
+                            : several
+                              ? `Message ${ra.alias} on ${ra.worker}…`
+                              : `Message the agent on ${ra.worker}…`
                         : (ra.why ?? `${app} isn't running`)
                     : `${app} isn't running`
                   : state === "error"

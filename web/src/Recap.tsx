@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { formatActiveDuration, type RecapSandboxes } from "./api";
 import { AppAvatar, IconBuild, IconChart, IconClipboard, IconExternal, IconPR, StatusIcon } from "./icons";
 import { COST_FLOOR, costOf, costWords, money, moneyDelta, nothingPriced, priceWords, sparkTop, type Price } from "./cost";
 import { ago, useData } from "./live";
@@ -56,6 +57,7 @@ type RecapData = {
   };
   you: { decisions: { docket: string; title: string; choice: string; at: string }[]; decided?: number; approved: number; denied: number; asked: number; answered: number; intents: number };
   usage?: Usage;
+  sandboxes?: RecapSandboxes | null;
 };
 
 type Split = { input: number; cache_read: number; cache_write: number; output: number; cache_write_1h?: number };
@@ -457,6 +459,34 @@ export function RecapView() {
             )}
 
             {data.usage && <UsageSection u={data.usage} words={meta.words} />}
+
+            {data.sandboxes && data.sandboxes.runs > 0 && (
+              <section className="rc-section rc-sandboxes" aria-label="Sandboxes">
+                <h2>Sandboxes</h2>
+                <div className="rc-sandbox-card">
+                  <div className="rc-sandbox-stat">
+                    <span className="rc-sandbox-label">Runs</span>
+                    <span className="rc-sandbox-val">{data.sandboxes.runs.toLocaleString()}</span>
+                  </div>
+                  <div className="rc-sandbox-stat">
+                    <span className="rc-sandbox-label">Dockets</span>
+                    <span className="rc-sandbox-val">{data.sandboxes.dockets.toLocaleString()}</span>
+                  </div>
+                  <div className="rc-sandbox-stat">
+                    <span className="rc-sandbox-label">Active time</span>
+                    <span className="rc-sandbox-val">{formatActiveDuration(data.sandboxes.active_secs)}</span>
+                  </div>
+                  <div className="rc-sandbox-stat">
+                    <span className="rc-sandbox-label">Tokens</span>
+                    <span className="rc-sandbox-val">{compact(data.sandboxes.tokens)}</span>
+                  </div>
+                  <div className="rc-sandbox-stat">
+                    <span className="rc-sandbox-label">Cost</span>
+                    <span className="rc-sandbox-val">{money(data.sandboxes.cost_usd)}</span>
+                  </div>
+                </div>
+              </section>
+            )}
 
             <section className="rc-section">
               <h2>Reviews</h2>

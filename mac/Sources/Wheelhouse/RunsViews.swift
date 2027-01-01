@@ -21,7 +21,20 @@ extension K {
 struct RunChip: View {
     let run: RunState
     var body: some View {
-        Chip(text: run.statusWord, color: K.execution(run.tone))
+        if run.status == .waking {
+            HStack(spacing: 5) {
+                LiveIcon(state: .waking, size: 10)
+                Text(run.statusWord)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(K.progress)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(K.warningTint, in: Capsule())
+            .overlay(Capsule().strokeBorder(K.progress.opacity(0.35)))
+        } else {
+            Chip(text: run.statusWord, color: K.execution(run.tone))
+        }
     }
 }
 
@@ -119,49 +132,66 @@ private struct RunRowButton: View {
     let effects: [EffectView]
     let onOpen: () -> Void
     let onOpenEffect: (String) -> Void
+    @Environment(Store.self) private var store
     @State private var hover = false
+    @State private var waking = false
 
     var body: some View {
         let current = run.currentAttempt
         let detail = rowDetail(run: run, current: current)
+        let showWake = run.canWake || run.status == .waking
+        let wakeBusy = waking || run.status == .waking
         VStack(alignment: .leading, spacing: 4) {
-            Button(action: onOpen) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(run.alias)
-                            .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(K.text)
-                            .fixedSize()
-                        RunChip(run: run)
-                        Text(run.role.displayText)
-                            .font(.system(size: 11))
-                            .foregroundStyle(K.muted)
-                            .lineLimit(1)
-                        Spacer(minLength: 8)
-                        if let whereLabel = current?.workerLabel, !whereLabel.isEmpty {
-                            Text(whereLabel)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(K.text2)
+            HStack(alignment: .center, spacing: 8) {
+                Button(action: onOpen) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(run.alias)
+                                .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(K.text)
+                                .fixedSize()
+                            RunChip(run: run)
+                            Text(run.role.displayText)
+                                .font(.system(size: 11))
+                                .foregroundStyle(K.muted)
                                 .lineLimit(1)
-                                .truncationMode(.tail)
+                            Spacer(minLength: 8)
+                            if let whereLabel = current?.workerLabel, !whereLabel.isEmpty {
+                                Text(whereLabel)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(K.text2)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            Text(ago(run.createdAt))
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(K.muted)
+                                .fixedSize()
                         }
-                        Text(ago(run.createdAt))
-                            .font(.system(size: 11.5).monospacedDigit())
-                            .foregroundStyle(K.muted)
-                            .fixedSize()
+                        if let detail {
+                            Text(detail)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(run.tone == .error ? K.error : run.tone == .warn ? K.blocked : K.muted)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    if let detail {
-                        Text(detail)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(run.tone == .error ? K.error : run.tone == .warn ? K.blocked : K.muted)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+
+                if showWake {
+                    Button(wakeBusy ? "Waking…" : "Wake") {
+                        Task { await wakeNow() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(K.accent)
+                    .controlSize(.small)
+                    .disabled(wakeBusy)
+                    .help(wakeBusy ? "Waking \(run.alias)…" : "Wake suspended sandbox \(run.alias)")
+                }
             }
-            .buttonStyle(.plain)
 
             if !run.results.isEmpty || !effects.isEmpty {
                 HStack(spacing: 6) {
@@ -208,6 +238,22 @@ private struct RunRowButton: View {
         }
         return cancelPrefix.isEmpty ? nil : "canceling"
     }
+
+    private func wakeNow() async {
+        guard !waking, run.status != .waking else { return }
+        waking = true
+        let res = await store.runBook.wakeRun(run)
+        waking = false
+        switch res {
+        case let .done(updated):
+            store.reload()
+            store.toast("Waking \(updated.alias)…")
+        case let .stale(msg, _, _, _):
+            store.toast(msg, error: true)
+        case let .refused(_, msg), let .unknown(msg):
+            store.toast(msg, error: true)
+        }
+    }
 }
 
 // MARK: - Run detail sheet & view
@@ -241,6 +287,7 @@ struct RunDetailView: View {
     @State private var loading = false
     @State private var busyFileKey: String?
     @State private var asking: RunAction?
+    @State private var waking = false
 
     init(
         runId: String,
@@ -626,14 +673,28 @@ struct RunDetailView: View {
                     .foregroundStyle(K.muted)
             } else {
                 let actions = run.permittedActions
-                if actions.isEmpty {
+                let showWakingPill = run.status == .waking && !actions.contains(where: { $0.action == .wake })
+                if actions.isEmpty && !showWakingPill {
                     Text("Nothing to do on it now.")
                         .font(.system(size: 12))
                         .foregroundStyle(K.muted)
                 } else {
                     HStack(spacing: 8) {
+                        if showWakingPill {
+                            Button("Waking…") {}
+                                .controlSize(.small)
+                                .disabled(true)
+                        }
                         ForEach(actions) { act in
-                            if act.action == .retry {
+                            if act.action == .wake {
+                                Button(waking || run.status == .waking ? "Waking…" : act.label) {
+                                    Task { await wakeDetailRun(run) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(K.accent)
+                                .controlSize(.small)
+                                .disabled(waking || run.status == .waking)
+                            } else if act.action == .retry {
                                 Button(act.label) { asking = act.action }
                                     .buttonStyle(.borderedProminent)
                                     .tint(K.accent)
@@ -665,6 +726,22 @@ struct RunDetailView: View {
             if store.runBook.run(runId) == nil {
                 loadError = Store.words(error)
             }
+        }
+    }
+
+    private func wakeDetailRun(_ run: RunState) async {
+        guard !waking, run.status != .waking else { return }
+        waking = true
+        let res = await store.runBook.wakeRun(run)
+        waking = false
+        switch res {
+        case let .done(updated):
+            store.reload()
+            store.toast("Waking \(updated.alias)…")
+        case let .stale(msg, _, _, _):
+            store.toast(msg, error: true)
+        case let .refused(_, msg), let .unknown(msg):
+            store.toast(msg, error: true)
         }
     }
 }

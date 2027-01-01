@@ -23,7 +23,7 @@ enum Status: String, CaseIterable, Identifiable {
 
 /// What an agent is doing, from its program status in its runtime.
 enum LiveState: String {
-    case working, blocked, error, done, idle, starting
+    case working, blocked, error, done, idle, starting, waking, suspended
 
     var word: String {
         switch self {
@@ -33,6 +33,8 @@ enum LiveState: String {
         case .done: "Finished"
         case .idle: "Idle"
         case .starting: "Starting"
+        case .waking: "Waking"
+        case .suspended: "Suspended"
         }
     }
 }
@@ -179,6 +181,7 @@ struct Live: Hashable {
     var host: String? { j["host"].text }
     var app: String { j["app"].str ?? "" }
     var state: LiveState { LiveState(rawValue: j["state"].str ?? "") ?? .idle }
+    var attemptPhase: String? { j["attempt_phase"].text }
     var kind: String? { j["kind"].text ?? j["prompt"]["kind"].text }
     var msg: String? { j["msg"].text ?? j["prompt"]["words"].text }
     var since: String? { j["since"].text ?? j["state_since"].text }
@@ -377,6 +380,8 @@ struct Docket: Hashable, Identifiable {
     var linear: LinearRef? { j["linear"].object == nil ? nil : LinearRef(j: j["linear"]) }
     var linearAlso: [LinearRef] { j["linear_also"].array.map(LinearRef.init) }
     var review: ReviewRef? { j["review"].object == nil ? nil : ReviewRef(j: j["review"]) }
+    /// Per-docket usage and cost/sandbox budget summary (`GET /api/dockets/{id}`).
+    var usage: DocketUsage? { DocketUsage(json: j["usage"]) }
     var isOpen: Bool { status.isOpen }
     /// It can take an agent now: open, not a Review's or a call's, and no agent working on it.
     /// A hub that lists agents adds one beside those on it.
@@ -1076,6 +1081,315 @@ struct DocketPage: Hashable {
         return a.map(CallView.init)
     }
     var queued: [(id: Int, body: String, at: String)] { j["queued"].array.map { ($0["id"].int ?? 0, $0["body"].str ?? "", $0["at"].str ?? "") } }
+    /// Optional top-level usage object on `GET /api/dockets/{id}` (falls back to `docket.usage`).
+    var usage: DocketUsage? { DocketUsage(json: j["usage"]) }
+    var resolvedUsage: DocketUsage? { docket.usage ?? usage }
+}
+
+// ---- Usage & Budget Caps ----
+
+/// Per-model token and cost slice inside `DocketUsage.byModel`.
+struct DocketUsageModel: Codable, Equatable, Hashable, Sendable {
+    var provider: String
+    var model: String
+    var tokens: Int
+    var costMicros: Int64
+    var costUsd: Double
+
+    enum CodingKeys: String, CodingKey {
+        case provider, model, tokens
+        case costMicros = "cost_micros"
+        case costUsd = "cost_usd"
+    }
+
+    init(provider: String, model: String, tokens: Int, costMicros: Int64, costUsd: Double) {
+        self.provider = provider
+        self.model = model
+        self.tokens = tokens
+        self.costMicros = costMicros
+        self.costUsd = costUsd
+    }
+
+    init?(json j: JSON) {
+        guard j.object != nil else { return nil }
+        provider = j["provider"].str ?? ""
+        model = j["model"].str ?? ""
+        tokens = j["tokens"].int ?? 0
+        costMicros = j["cost_micros"].double.map { Int64($0.rounded()) } ?? 0
+        costUsd = j["cost_usd"].double ?? 0
+    }
+}
+
+/// Per-docket cost and sandbox budget cap state (`DocketUsage.budget`).
+struct DocketBudget: Codable, Equatable, Hashable, Sendable {
+    var warnUsd: Double?
+    var capUsd: Double?
+    var maxSandboxes: Int?
+    var overrideCapUsd: Double?
+    var unlimited: Bool?
+    var effectiveCapUsd: Double?
+    var warnExceeded: Bool?
+    var capExceeded: Bool?
+    var sandboxCapExceeded: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case warnUsd = "warn_usd"
+        case capUsd = "cap_usd"
+        case maxSandboxes = "max_sandboxes"
+        case overrideCapUsd = "override_cap_usd"
+        case unlimited
+        case effectiveCapUsd = "effective_cap_usd"
+        case warnExceeded = "warn_exceeded"
+        case capExceeded = "cap_exceeded"
+        case sandboxCapExceeded = "sandbox_cap_exceeded"
+    }
+
+    init(
+        warnUsd: Double? = nil,
+        capUsd: Double? = nil,
+        maxSandboxes: Int? = nil,
+        overrideCapUsd: Double? = nil,
+        unlimited: Bool? = nil,
+        effectiveCapUsd: Double? = nil,
+        warnExceeded: Bool? = nil,
+        capExceeded: Bool? = nil,
+        sandboxCapExceeded: Bool? = nil
+    ) {
+        self.warnUsd = warnUsd
+        self.capUsd = capUsd
+        self.maxSandboxes = maxSandboxes
+        self.overrideCapUsd = overrideCapUsd
+        self.unlimited = unlimited
+        self.effectiveCapUsd = effectiveCapUsd
+        self.warnExceeded = warnExceeded
+        self.capExceeded = capExceeded
+        self.sandboxCapExceeded = sandboxCapExceeded
+    }
+
+    init?(json j: JSON) {
+        guard j.object != nil else { return nil }
+        warnUsd = j["warn_usd"].double
+        capUsd = j["cap_usd"].double
+        maxSandboxes = j["max_sandboxes"].int
+        overrideCapUsd = j["override_cap_usd"].double
+        unlimited = j["unlimited"].exists ? j["unlimited"].bool : nil
+        effectiveCapUsd = j["effective_cap_usd"].double
+        warnExceeded = j["warn_exceeded"].exists ? j["warn_exceeded"].bool : nil
+        capExceeded = j["cap_exceeded"].exists ? j["cap_exceeded"].bool : nil
+        sandboxCapExceeded = j["sandbox_cap_exceeded"].exists ? j["sandbox_cap_exceeded"].bool : nil
+    }
+}
+
+/// Per-docket token, cost, sandbox, and budget telemetry (`docket.usage` and `GET /api/v1/dockets/{id}/usage`).
+struct DocketUsage: Codable, Equatable, Hashable, Sendable {
+    var docket: String
+    var tokens: Int
+    var inputTokens: Int?
+    var outputTokens: Int?
+    var cacheReadTokens: Int?
+    var cacheWriteTokens: Int?
+    var costMicros: Int64
+    var costUsd: Double
+    var unpricedTokens: Int?
+    var byModel: [DocketUsageModel]?
+    var sandboxRuns: Int
+    var sandboxActiveRuns: Int?
+    var sandboxActiveSecs: Double?
+    var budget: DocketBudget?
+
+    enum CodingKeys: String, CodingKey {
+        case docket, tokens
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case cacheWriteTokens = "cache_write_tokens"
+        case costMicros = "cost_micros"
+        case costUsd = "cost_usd"
+        case unpricedTokens = "unpriced_tokens"
+        case byModel = "by_model"
+        case sandboxRuns = "sandbox_runs"
+        case sandboxActiveRuns = "sandbox_active_runs"
+        case sandboxActiveSecs = "sandbox_active_secs"
+        case budget
+    }
+
+    init(
+        docket: String,
+        tokens: Int = 0,
+        inputTokens: Int? = nil,
+        outputTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheWriteTokens: Int? = nil,
+        costMicros: Int64 = 0,
+        costUsd: Double = 0,
+        unpricedTokens: Int? = nil,
+        byModel: [DocketUsageModel]? = nil,
+        sandboxRuns: Int = 0,
+        sandboxActiveRuns: Int? = nil,
+        sandboxActiveSecs: Double? = nil,
+        budget: DocketBudget? = nil
+    ) {
+        self.docket = docket
+        self.tokens = tokens
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.costMicros = costMicros
+        self.costUsd = costUsd
+        self.unpricedTokens = unpricedTokens
+        self.byModel = byModel
+        self.sandboxRuns = sandboxRuns
+        self.sandboxActiveRuns = sandboxActiveRuns
+        self.sandboxActiveSecs = sandboxActiveSecs
+        self.budget = budget
+    }
+
+    init?(json j: JSON) {
+        guard j.object != nil else { return nil }
+        guard j["docket"].str != nil || j["tokens"].exists || j["sandbox_runs"].exists || j["budget"].object != nil else {
+            return nil
+        }
+        docket = j["docket"].str ?? ""
+        tokens = j["tokens"].int ?? 0
+        inputTokens = j["input_tokens"].int
+        outputTokens = j["output_tokens"].int
+        cacheReadTokens = j["cache_read_tokens"].int
+        cacheWriteTokens = j["cache_write_tokens"].int
+        costMicros = j["cost_micros"].double.map { Int64($0.rounded()) } ?? 0
+        costUsd = j["cost_usd"].double ?? 0
+        unpricedTokens = j["unpriced_tokens"].int
+        let models = j["by_model"].array.compactMap(DocketUsageModel.init(json:))
+        byModel = j["by_model"].exists ? models : nil
+        sandboxRuns = j["sandbox_runs"].int ?? 0
+        sandboxActiveRuns = j["sandbox_active_runs"].int
+        sandboxActiveSecs = j["sandbox_active_secs"].double
+        budget = DocketBudget(json: j["budget"])
+    }
+
+    enum Tone: String, Equatable, Sendable {
+        case idle, warn, error
+    }
+
+    struct Summary: Equatable, Sendable {
+        var visible: Bool
+        var tone: Tone
+        var costPct: Double?
+        var sandboxPct: Double?
+        var effectiveCapUsd: Double?
+        var maxSandboxes: Int?
+        var warnExceeded: Bool
+        var capExceeded: Bool
+        var sandboxCapExceeded: Bool
+        var unlimited: Bool
+        var hasOverride: Bool
+    }
+
+    var summary: Summary {
+        let unlimited = budget?.unlimited == true
+        let effectiveCapUsd: Double? = {
+            guard !unlimited else { return nil }
+            if let v = budget?.effectiveCapUsd, v > 0 { return v }
+            if let v = budget?.overrideCapUsd, v > 0 { return v }
+            if let v = budget?.capUsd, v > 0 { return v }
+            return nil
+        }()
+        let maxSandboxes: Int? = {
+            guard !unlimited, let v = budget?.maxSandboxes, v > 0 else { return nil }
+            return v
+        }()
+        let costPct = effectiveCapUsd.map { min(1.0, max(0.0, costUsd / $0)) }
+        let sandboxPct = maxSandboxes.map { min(1.0, max(0.0, Double(sandboxRuns) / Double($0))) }
+        let capExceeded = budget?.capExceeded == true
+        let sandboxCapExceeded = budget?.sandboxCapExceeded == true
+        let warnExceeded = budget?.warnExceeded == true
+        let hasOverride = unlimited || ((budget?.overrideCapUsd ?? 0) > 0)
+        let visible = tokens > 0
+            || costMicros > 0
+            || costUsd > 0
+            || sandboxRuns > 0
+            || effectiveCapUsd != nil
+            || maxSandboxes != nil
+            || capExceeded
+            || warnExceeded
+            || sandboxCapExceeded
+            || hasOverride
+        let tone: Tone = (capExceeded || sandboxCapExceeded) ? .error : (warnExceeded ? .warn : .idle)
+        return Summary(
+            visible: visible,
+            tone: tone,
+            costPct: costPct,
+            sandboxPct: sandboxPct,
+            effectiveCapUsd: effectiveCapUsd,
+            maxSandboxes: maxSandboxes,
+            warnExceeded: warnExceeded,
+            capExceeded: capExceeded,
+            sandboxCapExceeded: sandboxCapExceeded,
+            unlimited: unlimited,
+            hasOverride: hasOverride
+        )
+    }
+
+    /// Compact token count formatter (`420`, `14k`, `1.2M`, `1.5B`).
+    static func formatCompactTokens(_ n: Int) -> String {
+        guard n > 0 else { return "0" }
+        if n >= 1_000_000_000 { return String(format: "%.1fB", Double(n) / 1e9) }
+        if n >= 1_000_000 { return String(format: n >= 10_000_000 ? "%.0fM" : "%.1fM", Double(n) / 1e6) }
+        if n >= 10_000 { return "\(Int((Double(n) / 1000.0).rounded()))k" }
+        return n.formatted()
+    }
+
+    /// Compact active duration formatter (`0s`, `45s`, `12m`, `2h 15m`, `1d 3h`).
+    static func formatActiveDuration(_ secs: Double?) -> String {
+        guard let secs, secs.isFinite, secs > 0 else { return "0s" }
+        let s = Int(secs.rounded())
+        if s < 60 { return "\(s)s" }
+        if s < 3600 { return "\(Int((Double(s) / 60.0).rounded()))m" }
+        if s < 86_400 {
+            let h = s / 3600
+            let m = Int((Double(s % 3600) / 60.0).rounded())
+            return m > 0 ? "\(h)h \(m)m" : "\(h)h"
+        }
+        let d = s / 86_400
+        let h = Int((Double(s % 86_400) / 3600.0).rounded())
+        return h > 0 ? "\(d)d \(h)h" : "\(d)d"
+    }
+}
+
+/// Sandboxes breakdown on `GET /api/recap`.
+struct RecapSandboxes: Codable, Equatable, Hashable, Sendable {
+    var runs: Int
+    var dockets: Int
+    var activeSecs: Double
+    var tokens: Int
+    var costMicros: Int64
+    var costUsd: Double
+
+    enum CodingKeys: String, CodingKey {
+        case runs, dockets, tokens
+        case activeSecs = "active_secs"
+        case costMicros = "cost_micros"
+        case costUsd = "cost_usd"
+    }
+
+    init(runs: Int, dockets: Int, activeSecs: Double, tokens: Int, costMicros: Int64, costUsd: Double) {
+        self.runs = runs
+        self.dockets = dockets
+        self.activeSecs = activeSecs
+        self.tokens = tokens
+        self.costMicros = costMicros
+        self.costUsd = costUsd
+    }
+
+    init?(json j: JSON) {
+        guard j.object != nil else { return nil }
+        runs = j["runs"].int ?? 0
+        dockets = j["dockets"].int ?? 0
+        activeSecs = j["active_secs"].double ?? 0
+        tokens = j["tokens"].int ?? 0
+        costMicros = j["cost_micros"].double.map { Int64($0.rounded()) } ?? 0
+        costUsd = j["cost_usd"].double ?? 0
+    }
 }
 
 // ---- Verify ----

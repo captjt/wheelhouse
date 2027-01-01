@@ -46,6 +46,8 @@ export function runLine(data: RunData, alias?: string): string | null {
       return `Run ${attempt} quarantined${why}`;
     case "suspended":
       return `Run ${attempt} suspended`;
+    case "waking":
+      return `Run ${attempt} waking`;
     case "resumed":
       return `Run ${attempt} resumed`;
     default:
@@ -75,7 +77,18 @@ export function runAliases(entries: { data?: unknown }[]): Map<string, string> {
 // is pure but `RunBook`'s reads, which go through the `Fetcher` it's given,
 // so `npm test` runs all of it.
 
-export type RunStatus = "queued" | "placing" | "starting" | "running" | "waiting" | "suspended" | "finishing" | "uncertain" | "stopping" | "ended";
+export type RunStatus =
+  | "queued"
+  | "placing"
+  | "starting"
+  | "running"
+  | "waiting"
+  | "suspended"
+  | "waking"
+  | "finishing"
+  | "uncertain"
+  | "stopping"
+  | "ended";
 export type AttemptPhase =
   | "offered"
   | "reserved"
@@ -84,6 +97,7 @@ export type AttemptPhase =
   | "running"
   | "waiting"
   | "suspended"
+  | "waking"
   | "finishing"
   | "stopping"
   | "unknown"
@@ -95,6 +109,7 @@ export type Observation =
   | { quality: "current"; age_ms?: number }
   | { quality: "stale"; age_ms?: number; reason?: string }
   | { quality: "suspended"; since?: string; wake?: string }
+  | { quality: "waking"; since?: string }
   | { quality: "unreachable"; since?: string }
   | { quality: "unknown"; reason?: string };
 
@@ -128,7 +143,7 @@ export type AttemptState = {
 };
 
 /** One of a run's commands, as `permitted` names them. */
-export type Action = "cancel" | "retry" | "resolve" | "mark_lost";
+export type Action = "cancel" | "retry" | "resolve" | "mark_lost" | "wake";
 
 export type RunAllocation = { attempt: number; class: string; amount: number; state: string };
 
@@ -384,6 +399,80 @@ export type WorkerView = {
   key_algorithm?: string | null;
 };
 
+/** Optional health telemetry reported by a sandbox provider (`ProviderView.health`). */
+export type ProviderHealth = {
+  yard_ok?: boolean;
+  yard_error?: string | null;
+  codex_auth?: "ok" | "expiring" | "permanently_invalid" | "unconfigured" | string | null;
+  codex_auth_detail?: string | null;
+  tailscale_socks5_ok?: boolean | null;
+  tailscale_error?: string | null;
+  checked_at?: string | null;
+};
+
+export type ProviderHealthChip = {
+  key: string;
+  label: string;
+  tone: "working" | "warn" | "error";
+  title?: string;
+};
+
+export type ProviderHealthBanner = {
+  key: string;
+  tone: "warn" | "error";
+  headline: string;
+  detail: string;
+};
+
+export type ProviderHealthSummary = {
+  ok: boolean;
+  chips: ProviderHealthChip[];
+  banners: ProviderHealthBanner[];
+};
+
+/** Summarize optional `ProviderView.health` into concise row chips and detail warnings. */
+export function providerHealthSummary(health?: ProviderHealth | null): ProviderHealthSummary | null {
+  if (!health) return null;
+  const chips: ProviderHealthChip[] = [];
+  const banners: ProviderHealthBanner[] = [];
+
+  if (health.yard_ok === false) {
+    const err = health.yard_error?.trim() || "Yard API is unreachable.";
+    chips.push({ key: "yard", label: "Yard unreachable", tone: "error", title: err });
+    banners.push({ key: "yard", tone: "error", headline: "Yard API unreachable", detail: err });
+  }
+
+  if (health.codex_auth === "permanently_invalid") {
+    const detail = health.codex_auth_detail?.trim();
+    const msg = detail
+      ? `${detail} Re-seed Codex credentials in the Yard cluster secret.`
+      : "Re-seed Codex OAuth credentials in the Yard cluster secret and restart the provider.";
+    chips.push({ key: "codex", label: "Codex auth invalid", tone: "error", title: msg });
+    banners.push({ key: "codex", tone: "error", headline: "Codex auth invalid", detail: msg });
+  } else if (health.codex_auth === "expiring") {
+    const detail = health.codex_auth_detail?.trim() || "Refresh or re-seed Codex OAuth credentials before expiry.";
+    chips.push({ key: "codex", label: "Codex auth expiring", tone: "warn", title: detail });
+    banners.push({ key: "codex", tone: "warn", headline: "Codex auth expiring", detail });
+  }
+
+  if (health.tailscale_socks5_ok === false) {
+    const err = health.tailscale_error?.trim() || "Tailscale SOCKS5 proxy is unreachable.";
+    chips.push({ key: "tailscale", label: "Tailscale SOCKS5 down", tone: "error", title: err });
+    banners.push({ key: "tailscale", tone: "error", headline: "Tailscale SOCKS5 down", detail: err });
+  }
+
+  if (chips.length === 0) {
+    chips.push({
+      key: "ok",
+      label: "Yard OK",
+      tone: "working",
+      title: health.checked_at ? `Yard provider healthy · checked ${health.checked_at}` : "Yard provider healthy",
+    });
+    return { ok: true, chips, banners };
+  }
+  return { ok: false, chips, banners };
+}
+
 /** A sandbox provider as served by `/api/v1/providers*` and the `provider:` feed subject. */
 export type ProviderView = {
   provider: string;
@@ -401,6 +490,8 @@ export type ProviderView = {
   last_seen_at?: string | null;
   /** Signing key algorithm (`mldsa65` or legacy `ed25519`). */
   key_algorithm?: string | null;
+  /** Optional provider health diagnostics (Yard API, Codex auth, Tailscale SOCKS5). */
+  health?: ProviderHealth | null;
 };
 
 /** One pool member on PoolView. */
@@ -635,7 +726,7 @@ export function seenWords(a: Pick<AttemptState, "phase" | "observation">): strin
  */
 export function seenNote(a: Pick<AttemptState, "phase" | "observation">): string | null {
   const q = a.observation?.quality;
-  return q === "stale" || q === "unreachable" || q === "suspended" ? seenWords(a) : null;
+  return q === "stale" || q === "unreachable" || q === "suspended" || q === "waking" ? seenWords(a) : null;
 }
 
 /** How an attempt ended: `canceled: canceled by owner, exit 0`, or `completed`. */
@@ -667,6 +758,8 @@ export function runTone(r: RunState): Tone {
       return "warn";
     case "suspended":
       return "idle";
+    case "waking":
+      return "progress";
     default:
       return "progress";
   }
@@ -686,13 +779,19 @@ export function uncertainNow(r: RunState): boolean {
   return r.status !== "ended" && (p === "unknown" || p === "quarantined");
 }
 
+/** Whether a run can be woken right now with one click (`status === "suspended"` and `"wake"` permitted or unstated). */
+export function canWakeRun(r: Pick<RunState, "status" | "permitted">): boolean {
+  return r.status === "suspended" && (r.permitted === undefined || r.permitted.includes("wake"));
+}
+
 /** A command as a person asks for it. */
 export type Command =
   | { action: "cancel"; keep_pane: boolean; reason?: string }
   | { action: "retry"; supersede: boolean }
   /** `as` has no default, as `wh run resolve` requires `--as`. */
   | { action: "resolve"; as: "lost" | "canceled" | null; reason: string }
-  | { action: "mark_lost"; reason: string };
+  | { action: "mark_lost"; reason: string }
+  | { action: "wake" };
 
 /** One of the run's actions, as its button and its question say it. */
 export type ActionView = { action: Action; label: string; ask: string; needsReason: boolean; detail: string };
@@ -715,6 +814,8 @@ export function actionView(r: RunState, action: Action): ActionView {
       return { action, label: "Resolve", ask: "Resolve it now?", needsReason: true, detail: `${at} ends as lost or canceled, once its pane is shown closed.` };
     case "mark_lost":
       return { action, label: "Mark lost", ask: "Mark it lost now?", needsReason: true, detail: `${at} ends lost, with no new attempt. Its slot stays held until its pane is shown closed.` };
+    case "wake":
+      return { action, label: "Wake", ask: "Wake this sandbox now?", needsReason: false, detail: `${r.alias} resumes its suspended sandbox.` };
   }
 }
 
@@ -724,7 +825,7 @@ export function actionView(r: RunState, action: Action): ActionView {
  * it first (`wh run retry --supersede`); of an ended run it doesn't.
  */
 export function actionsFor(r: RunState): ActionView[] {
-  const known: Action[] = ["cancel", "retry", "resolve", "mark_lost"];
+  const known: Action[] = ["wake", "cancel", "retry", "resolve", "mark_lost"];
   return (r.permitted ?? []).filter((p) => known.includes(p)).map((p) => actionView(r, p));
 }
 
@@ -739,6 +840,8 @@ export function commandFor(r: RunState, action: Action): Command {
       return { action, as: null, reason: "" };
     case "mark_lost":
       return { action, reason: "" };
+    case "wake":
+      return { action: "wake" };
   }
 }
 
@@ -874,6 +977,18 @@ export async function sendCommand(f: Fetcher, r: RunState, c: Command, commandId
   }
   if (!fresh) return { kind: "stale", message: err.message, run: null, again: false, reread: reread ?? "the hub's answer had no run" };
   return { kind: "stale", message: err.message, run: fresh, again: !!fresh.permitted?.includes(c.action) };
+}
+
+/**
+ * One-click Wake command for a suspended sandbox run (`POST /api/v1/runs/{run}/commands`
+ * with `{ command_id, action: "wake", expected_revision }`).
+ */
+export function wakeRun(
+  f: Fetcher,
+  r: Pick<RunState, "run" | "alias" | "revision">,
+  commandId: string = newCommandId(),
+): Promise<Sent> {
+  return sendCommand(f, r as RunState, { action: "wake" }, commandId);
 }
 
 /** Past this many runs in one burst, their docket's list is read once instead of each run. */
@@ -1854,6 +1969,7 @@ export function workerTone(w: Pick<WorkerView, "state" | "observation">): Tone {
   const q = w.observation?.quality;
   if (q === "unreachable") return "warn";
   if (q === "current") return "working";
+  if (q === "waking") return "progress";
   if (q === "suspended") return "idle";
   return "idle";
 }

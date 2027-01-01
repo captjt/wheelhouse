@@ -764,6 +764,7 @@ struct RepoForm: View {
     let slug: String
     var onRemoved: (() -> Void)? = nil
     @Environment(SettingsModel.self) private var model
+    @Environment(Store.self) private var store
     @State private var notes = ""
     @State private var base = ""
     @State private var notesBase: [String: Any]?
@@ -775,6 +776,7 @@ struct RepoForm: View {
     @State private var adding = false
     @State private var selectedCheck: String?
     @State private var confirmRemove = false
+    @State private var placementTargets: [PlacementTarget] = []
     @FocusState private var baseFocused: Bool
 
     private var b: JSON { model.build["repos"][slug] }
@@ -973,9 +975,11 @@ struct RepoForm: View {
                     Text("Wheelhouse runs these itself, at a Build's commit, before its PR opens or a round pushes, and when you press Run Checks on a docket in this repo. A required one that fails holds the PR; an optional one only informs.")
                         .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
+                RepoPlacementSection(slug: slug, part: "build", targets: placementTargets)
             }
             if inReview {
                 ReviewGuidePicker(slug: slug).id("posting")
+                RepoPlacementSection(slug: slug, part: "review", targets: placementTargets)
             }
             let repoExtra = extraRepoEntries
             if !repoExtra.isEmpty {
@@ -995,6 +999,11 @@ struct RepoForm: View {
             notesBase = nil
             baseBase = nil
             loaded = true
+        }
+        .task(id: "\(slug):\(store.runBook.version)") {
+            if let res = await store.runBook.fetchPlacementTargets(docket: nil) {
+                placementTargets = res.targets
+            }
         }
         .onChange(of: notes) { old, new in
             if loaded, notesBase == nil,
@@ -1127,10 +1136,21 @@ struct RepoForm: View {
             "build.repos.\(slug).base",
             "build.repos.\(slug).plan",
             "build.repos.\(slug).checks",
+            "build.repos.\(slug).placement",
+            "build.repos.\(slug).prereview_placement",
+            "build.repos.\(slug).builder_placement",
+            "build.repos.\(slug).checker_placement",
+            "build.repos.\(slug).auto_pools",
+            "build.repos.\(slug).requires",
             "review.repos.\(slug).checkout",
             "review.repos.\(slug).notes",
             "review.repos.\(slug).post",
             "review.repos.\(slug).guides.review",
+            "review.repos.\(slug).placement",
+            "review.repos.\(slug).reviewer_placement",
+            "review.repos.\(slug).checker_placement",
+            "review.repos.\(slug).auto_pools",
+            "review.repos.\(slug).requires",
         ]
         guard let items = model.schema?["settings"].array else { return [] }
         let bPrefix = "build.repos.\(slug)."
@@ -2132,7 +2152,11 @@ struct RegistryEntryRow: View {
                 case "path":
                     PathSettingRow(entry: entry, label: label, help: help, lock: lock)
                 case "list":
-                    ListSettingRow(entry: entry, label: label, help: help, lock: lock)
+                    if key == "execution.auto_pools" || key.hasSuffix(".auto_pools") {
+                        AutoPoolsSettingRow(entry: entry, label: label, help: help, lock: lock)
+                    } else {
+                        ListSettingRow(entry: entry, label: label, help: help, lock: lock)
+                    }
                 case "agent":
                     AgentSettingRow(entry: entry, label: label, help: help, lock: lock)
                 case "agent_cfg":
@@ -2660,7 +2684,9 @@ private struct NumericSettingRow: View {
         let maxI = kind == "duration" ? (entry["type"]["max_s"].int ?? 3600) : (entry["type"]["max"].int ?? 100)
         let minF = entry["type"]["min"].double ?? 0
         let maxF = entry["type"]["max"].double ?? 1
-        let useStepper = kind == "int" && (maxI - minI) <= 25
+        let allowNull = entry["default"].isNull
+        let isUsd = key.hasSuffix("_usd")
+        let useStepper = kind == "int" && !allowNull && (maxI - minI) <= 25
 
         VStack(alignment: .leading, spacing: 4) {
             if useStepper {
@@ -2680,7 +2706,10 @@ private struct NumericSettingRow: View {
             } else {
                 LabeledContent {
                     HStack(spacing: 6) {
-                        TextField(label, text: $draft)
+                        if isUsd {
+                            Text("$").font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        TextField(label, text: $draft, prompt: allowNull ? Text("Off") : nil)
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12.5, design: .monospaced))
@@ -4738,6 +4767,496 @@ struct SetupHubSections: View {
                 actionErrors[group] = Store.words(error)
             }
             busyAction = nil
+        }
+    }
+}
+
+// MARK: - S-180 Structured Placement, Auto-Pools & Requires Controls
+
+private struct SettingsChipFlow: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowH: CGFloat = 0
+        var usedW: CGFloat = 0
+        for sub in subviews {
+            let sz = sub.sizeThatFits(.unspecified)
+            if x > 0 && x + sz.width > maxW {
+                x = 0
+                y += rowH + spacing
+                rowH = 0
+            }
+            usedW = max(usedW, x + sz.width)
+            x += sz.width + spacing
+            rowH = max(rowH, sz.height)
+        }
+        return CGSize(width: usedW, height: y + rowH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowH: CGFloat = 0
+        for sub in subviews {
+            let sz = sub.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + sz.width > bounds.maxX {
+                x = bounds.minX
+                y += rowH + spacing
+                rowH = 0
+            }
+            sub.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(sz))
+            x += sz.width + spacing
+            rowH = max(rowH, sz.height)
+        }
+    }
+}
+
+/// Structured placement pickers, auto-pools toggle chips, and requires chips for one repo protocol (`build` or `review`).
+private struct RepoPlacementSection: View {
+    let slug: String
+    let part: String
+    let targets: [PlacementTarget]
+
+    var body: some View {
+        Section {
+            if part == "build" {
+                PlacementSettingRow(
+                    slug: slug, part: part, field: "placement",
+                    title: "Build placement",
+                    help: "Default placement for Build roles in this repo.",
+                    allowInherit: false, targets: targets
+                )
+                PlacementSettingRow(
+                    slug: slug, part: part, field: "prereview_placement",
+                    title: "Pre-review placement",
+                    help: "Override placement for blind pre-reviewers.",
+                    allowInherit: true, targets: targets
+                )
+                PlacementSettingRow(
+                    slug: slug, part: part, field: "builder_placement",
+                    title: "Builder placement",
+                    help: "Override placement for the builder role.",
+                    allowInherit: true, targets: targets
+                )
+                PlacementSettingRow(
+                    slug: slug, part: part, field: "checker_placement",
+                    title: "Build checker placement",
+                    help: "Override placement for the Build checker.",
+                    allowInherit: true, targets: targets
+                )
+            } else {
+                PlacementSettingRow(
+                    slug: slug, part: part, field: "placement",
+                    title: "Review placement",
+                    help: "Default placement for Review roles in this repo.",
+                    allowInherit: false, targets: targets
+                )
+                PlacementSettingRow(
+                    slug: slug, part: part, field: "reviewer_placement",
+                    title: "Reviewer placement",
+                    help: "Override placement for blind reviewers.",
+                    allowInherit: true, targets: targets
+                )
+                PlacementSettingRow(
+                    slug: slug, part: part, field: "checker_placement",
+                    title: "Review checker placement",
+                    help: "Override placement for the Review checker.",
+                    allowInherit: true, targets: targets
+                )
+            }
+            RepoAutoPoolsRow(slug: slug, part: part, targets: targets)
+            RepoRequiresRow(slug: slug, part: part)
+        } header: {
+            Text(part == "build" ? "Build placement" : "Review placement")
+        } footer: {
+            Text("Pick Auto, a Sandbox or Host pool, or a pinned Mac. Unset role overrides inherit the repo default.")
+                .font(.system(size: 11.5)).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct PlacementSettingRow: View {
+    let slug: String
+    let part: String
+    let field: String
+    let title: String
+    let help: String
+    let allowInherit: Bool
+    let targets: [PlacementTarget]
+
+    @Environment(SettingsModel.self) private var model
+    @Environment(Store.self) private var store
+
+    private var key: String { "\(part).repos.\(slug).\(field)" }
+    private var path: [String] { ["repos", slug, field] }
+
+    var body: some View {
+        let entry = model.schemaEntry(key)
+        let saved = entry?["value"].str?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effective = saved.isEmpty ? (allowInherit ? "" : "auto") : saved
+        let lock = (entry.flatMap(SettingsLive.envLockReason)) ?? model.lockReason(for: key)
+        let options = PlacementState.settingOptions(
+            from: targets,
+            workers: store.runBook.orderedWorkers,
+            allowInherit: allowInherit,
+            currentValue: saved.isEmpty ? nil : saved
+        )
+        let topOpts = options.filter { $0.group == .inherit || $0.group == .auto }
+        let groups: [(PlacementState.PlacementSettingOption.Group, String)] = [
+            (.sandboxPools, "Sandbox pools (Yard)"),
+            (.hostPools, "Host pools"),
+            (.workers, "Macs"),
+            (.custom, "Saved"),
+        ]
+        let selectedLabel = options.first(where: { $0.value == effective })?.label ?? (effective.isEmpty ? "Inherit repo default" : effective)
+
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledContent {
+                Menu {
+                    ForEach(topOpts) { opt in
+                        optionButton(opt, selected: opt.value == effective)
+                    }
+                    ForEach(groups, id: \.0) { grp, heading in
+                        let items = options.filter { $0.group == grp }
+                        if !items.isEmpty {
+                            Section(heading) {
+                                ForEach(items) { opt in
+                                    optionButton(opt, selected: opt.value == effective)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Text(selectedLabel)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .menuStyle(.button)
+                .frame(maxWidth: 280, alignment: .trailing)
+                .disabled(model.isBusy(key) || lock != nil)
+                .help(lock ?? selectedLabel)
+            } label: {
+                Described(title: title, text: help)
+            }
+            SetHere(part: part, path: path, key: key)
+            ErrorLine(key: key)
+        }
+    }
+
+    @ViewBuilder
+    private func optionButton(_ opt: PlacementState.PlacementSettingOption, selected: Bool) -> some View {
+        Button {
+            let val: Any? = opt.value.isEmpty ? nil : opt.value
+            Task { await model.change(key, SettingsPatch.make(part, path, val)) }
+        } label: {
+            if selected {
+                Label(opt.label, systemImage: "checkmark")
+            } else {
+                Text(opt.label)
+            }
+        }
+    }
+}
+
+private struct RepoAutoPoolsRow: View {
+    let slug: String
+    let part: String
+    let targets: [PlacementTarget]
+
+    @Environment(SettingsModel.self) private var model
+
+    private var key: String { "\(part).repos.\(slug).auto_pools" }
+    private var path: [String] { ["repos", slug, "auto_pools"] }
+
+    var body: some View {
+        let entry = model.schemaEntry(key)
+        let lock = (entry.flatMap(SettingsLive.envLockReason)) ?? model.lockReason(for: key)
+        let inherited = entry == nil || entry!["value"].isNull
+        let saved = entry?["value"].strings ?? []
+        AutoPoolsEditor(
+            key: key,
+            label: part == "build" ? "Build auto pools" : "Review auto pools",
+            help: "Sandbox pools opted into Auto placement for this repo (unset inherits execution.auto_pools).",
+            saved: saved,
+            inherited: inherited,
+            inheritActionLabel: inherited ? nil : "Inherit global",
+            targets: targets,
+            lock: lock,
+            onSave: { next in
+                Task { await model.change(key, SettingsPatch.make(part, path, next)) }
+            },
+            onInherit: {
+                Task { await model.change(key, SettingsPatch.make(part, path, nil)) }
+            }
+        )
+    }
+}
+
+/// Registry-rendered control for `execution.auto_pools` (and any `*.auto_pools` schema entry).
+private struct AutoPoolsSettingRow: View {
+    let entry: JSON
+    let label: String
+    let help: String
+    let lock: String?
+
+    @Environment(SettingsModel.self) private var model
+    @Environment(Store.self) private var store
+    @State private var targets: [PlacementTarget] = []
+
+    private var key: String { entry["key"].str ?? "execution.auto_pools" }
+
+    var body: some View {
+        let saved = entry["value"].strings
+        AutoPoolsEditor(
+            key: key,
+            label: label,
+            help: help,
+            saved: saved,
+            inherited: false,
+            inheritActionLabel: nil,
+            targets: targets,
+            lock: lock,
+            onSave: { next in
+                Task { await model.change(key, SettingsLive.patchForDottedKey(key, value: next)) }
+            },
+            onInherit: nil
+        )
+        .task(id: store.runBook.version) {
+            if let res = await store.runBook.fetchPlacementTargets(docket: nil) {
+                targets = res.targets
+            }
+        }
+    }
+}
+
+private struct AutoPoolsEditor: View {
+    let key: String
+    let label: String
+    let help: String
+    let saved: [String]
+    let inherited: Bool
+    let inheritActionLabel: String?
+    let targets: [PlacementTarget]
+    let lock: String?
+    let onSave: ([String]) -> Void
+    let onInherit: (() -> Void)?
+
+    @Environment(SettingsModel.self) private var model
+    @State private var manual = ""
+    @State private var problem: String?
+
+    var body: some View {
+        let available = PlacementState.providerPoolOptions(from: targets)
+        let availableNames = Set(available.map(\.name))
+        let extraSaved = saved.filter { !availableNames.contains($0) }
+        let disabled = model.isBusy(key) || lock != nil
+
+        VStack(alignment: .leading, spacing: 6) {
+            Described(title: label, text: help)
+
+            if !available.isEmpty || !extraSaved.isEmpty {
+                SettingsChipFlow(spacing: 6) {
+                    ForEach(available) { pool in
+                        let on = saved.contains(pool.name)
+                        Button {
+                            let next = on ? saved.filter { $0 != pool.name } : saved + [pool.name]
+                            problem = nil
+                            onSave(next)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(pool.name)
+                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                if !pool.subtitle.isEmpty {
+                                    Text("· \(pool.subtitle)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(on ? K.accent.opacity(0.85) : K.muted)
+                                }
+                            }
+                            .foregroundStyle(on ? K.accent : K.text2)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(on ? K.accentSoft : K.recessed, in: Capsule())
+                            .overlay(Capsule().strokeBorder(on ? K.accent.opacity(0.45) : K.line2))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(disabled)
+                        .help(lock ?? (pool.subtitle.isEmpty ? pool.name : "\(pool.name) — \(pool.subtitle)"))
+                    }
+                    ForEach(extraSaved, id: \.self) { name in
+                        HStack(spacing: 4) {
+                            Text(name)
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            Button {
+                                problem = nil
+                                onSave(saved.filter { $0 != name })
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(disabled)
+                        }
+                        .foregroundStyle(K.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(K.accentSoft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(K.accent.opacity(0.45)))
+                        .help("Saved pool (provider currently offline)")
+                    }
+                }
+            } else if inherited {
+                Text("Inheriting execution.auto_pools")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 6) {
+                TextField(
+                    "Pool",
+                    text: $manual,
+                    prompt: Text(available.isEmpty ? "yard:review (no providers enrolled yet)" : "Add pool (provider:pool)")
+                )
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12, design: .monospaced))
+                .disabled(disabled)
+                .onSubmit { addManual() }
+                Button("Add") { addManual() }
+                    .controlSize(.small)
+                    .disabled(manual.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || disabled)
+                if let inheritActionLabel, let onInherit {
+                    Button(inheritActionLabel) {
+                        problem = nil
+                        onInherit()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11.5))
+                    .disabled(disabled)
+                }
+            }
+
+            if let problem {
+                Text(problem).font(.system(size: 11.5)).foregroundStyle(K.error)
+            }
+            ErrorLine(key: key)
+        }
+    }
+
+    private func addManual() {
+        let raw = manual.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        guard PlacementState.isValidAutoPool(raw) else {
+            problem = "Use <provider>:<pool> (for example, yard:review) with no spaces."
+            return
+        }
+        manual = ""
+        problem = nil
+        if !saved.contains(raw) {
+            onSave(saved + [raw])
+        }
+    }
+}
+
+private struct RepoRequiresRow: View {
+    let slug: String
+    let part: String
+
+    @Environment(SettingsModel.self) private var model
+    @State private var adding = ""
+    @State private var problem: String?
+
+    private var key: String { "\(part).repos.\(slug).requires" }
+    private var path: [String] { ["repos", slug, "requires"] }
+
+    var body: some View {
+        let entry = model.schemaEntry(key)
+        let saved = entry?["value"].strings ?? []
+        let suggestedSet = Set(PlacementState.suggestedRequires)
+        let customSaved = saved.filter { !suggestedSet.contains($0) }
+        let lock = (entry.flatMap(SettingsLive.envLockReason)) ?? model.lockReason(for: key)
+        let disabled = model.isBusy(key) || lock != nil
+
+        VStack(alignment: .leading, spacing: 6) {
+            Described(
+                title: part == "build" ? "Build requires" : "Review requires",
+                text: "Tools, labels, or platform tags workers need for this repo."
+            )
+
+            SettingsChipFlow(spacing: 6) {
+                ForEach(PlacementState.suggestedRequires, id: \.self) { tag in
+                    let on = saved.contains(tag)
+                    Button {
+                        let next = on ? saved.filter { $0 != tag } : saved + [tag]
+                        problem = nil
+                        Task { await model.change(key, SettingsPatch.make(part, path, next)) }
+                    } label: {
+                        Text(tag)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(on ? K.accent : K.text2)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(on ? K.accentSoft : K.recessed, in: Capsule())
+                            .overlay(Capsule().strokeBorder(on ? K.accent.opacity(0.45) : K.line2))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(disabled)
+                }
+                ForEach(customSaved, id: \.self) { tag in
+                    HStack(spacing: 4) {
+                        Text(tag)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        Button {
+                            problem = nil
+                            Task { await model.change(key, SettingsPatch.make(part, path, saved.filter { $0 != tag })) }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(disabled)
+                    }
+                    .foregroundStyle(K.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(K.accentSoft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(K.accent.opacity(0.45)))
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField("Tag", text: $adding, prompt: Text("tool:cargo, label:gpu"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                    .disabled(disabled)
+                    .onSubmit { addTag(saved: saved) }
+                Button("Add") { addTag(saved: saved) }
+                    .controlSize(.small)
+                    .disabled(adding.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || disabled)
+            }
+
+            if let problem {
+                Text(problem).font(.system(size: 11.5)).foregroundStyle(K.error)
+            }
+            SetHere(part: part, path: path, key: key)
+            ErrorLine(key: key)
+        }
+    }
+
+    private func addTag(saved: [String]) {
+        let raw = adding.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        guard !raw.contains(where: \.isWhitespace) else {
+            problem = "Requirement tags cannot contain spaces."
+            return
+        }
+        adding = ""
+        problem = nil
+        if !saved.contains(raw) {
+            Task { await model.change(key, SettingsPatch.make(part, path, saved + [raw])) }
         }
     }
 }

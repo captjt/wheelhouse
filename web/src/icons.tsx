@@ -104,6 +104,19 @@ export function LiveIcon({ state, size = 14 }: { state?: string | null; size?: n
         <span className="pulse" />
       </span>
     );
+  if (state === "waking")
+    return (
+      <span className="li li-waking" style={{ width: s, height: s }} aria-label="Waking">
+        <span className="pulse" />
+      </span>
+    );
+  if (state === "suspended")
+    return (
+      <svg width={s} height={s} viewBox="0 0 14 14" className="li li-suspended" aria-label="Suspended">
+        <circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
+        <path d="M5.5 4.8v4.4M8.5 4.8v4.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    );
   // done (finished its turn), idle, starting
   return (
     <svg width={s} height={s} viewBox="0 0 14 14" className={`li li-${state}`} aria-label={state}>
@@ -113,7 +126,16 @@ export function LiveIcon({ state, size = 14 }: { state?: string | null; size?: n
 }
 
 export const liveWord = (state?: string | null) =>
-  ({ working: "Working", blocked: "Needs you", error: "Failed", done: "Finished", idle: "Idle", starting: "Starting" })[state ?? ""] ?? "";
+  ({
+    working: "Working",
+    waking: "Waking",
+    suspended: "Suspended",
+    blocked: "Needs you",
+    error: "Failed",
+    done: "Finished",
+    idle: "Idle",
+    starting: "Starting",
+  })[state ?? ""] ?? "";
 
 // An agent's avatar: a rounded square with the app's mark.
 export function AppAvatar({ app, size = 18 }: { app?: string | null; size?: number }) {
