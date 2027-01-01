@@ -390,6 +390,10 @@ fn build_pool_offers(cfg: &ConnectorConfig, templates: &[YardTemplate]) -> Vec<P
         };
         let mut tools: BTreeSet<String> = t.capabilities.tools.iter().cloned().collect();
         tools.extend(m.tools.iter().cloned());
+        let iso = t.isolation.trim().to_ascii_lowercase();
+        if !iso.is_empty() {
+            tools.insert(iso);
+        }
         let caps = Capabilities {
             protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: PROTOCOL_MINOR },
             features: [
@@ -986,16 +990,30 @@ impl Connector {
         let offer_rec = OfferRecord { offer: rc.offer, attempt: rc.attempt };
 
         // 1. Look for an existing live sandbox owned by this provider for the same affinity & template.
-        let existing = self.yard.list_sandboxes(&[(LABEL_PROVIDER, &prov_hex), (LABEL_AFFINITY, &aff_hash)]).await?;
-        let refused = self.lock().refused_sandboxes.clone();
-        if let Some(sb) = existing.sandboxes.into_iter().find(|s| s.template == mapping.template && s.phase.is_live_for_affinity() && !refused.contains(&s.name)) {
-            let mut sb = if matches!(sb.phase, Phase::Paused | Phase::Released) { self.yard.resume_sandbox(&sb.name).await? } else { sb };
-            if mapping.auth_files.contains_key("codex-auth") {
-                self.refresh_and_push_codex_auth_to(&sb.name).await;
+        // Never reuse when the pool mapping sets `affinity = none`, and never double-book a
+        // single-slot Yard sandbox that already holds another active offer in `ANN_OFFERS`.
+        if mapping.affinity != Some(Affinity::None) {
+            let existing = self.yard.list_sandboxes(&[(LABEL_PROVIDER, &prov_hex), (LABEL_AFFINITY, &aff_hash)]).await?;
+            let refused = self.lock().refused_sandboxes.clone();
+            if let Some(sb) = existing.sandboxes.into_iter().find(|s| {
+                if s.template != mapping.template || !s.phase.is_live_for_affinity() || refused.contains(&s.name) {
+                    return false;
+                }
+                let existing_offers = parse_offers_ann(s);
+                if existing_offers.iter().any(|o| o.offer == rc.offer || o.attempt == rc.attempt) {
+                    return true;
+                }
+                // Yard sandboxes currently have `slots == 1`: do not reuse if another offer is still active.
+                existing_offers.is_empty()
+            }) {
+                let mut sb = if matches!(sb.phase, Phase::Paused | Phase::Released) { self.yard.resume_sandbox(&sb.name).await? } else { sb };
+                if mapping.auth_files.contains_key("codex-auth") {
+                    self.refresh_and_push_codex_auth_to(&sb.name).await;
+                }
+                sb = self.append_offer_annotation(&sb, &offer_rec).await?;
+                self.finish_reservation(rc.offer, &sb);
+                return Ok(());
             }
-            sb = self.append_offer_annotation(&sb, &offer_rec).await?;
-            self.finish_reservation(rc.offer, &sb);
-            return Ok(());
         }
 
         // 2. Otherwise create a fresh Yard sandbox with a deterministic name & ML-DSA-65 receipt key.
@@ -1223,6 +1241,29 @@ impl Connector {
         }
     }
 
+    async fn clear_offers_annotation(&self, initial: &Sandbox) {
+        let mut sb = initial.clone();
+        for _ in 0..3 {
+            if parse_offers_ann(&sb).is_empty() {
+                return;
+            }
+            let mut patch = BTreeMap::new();
+            patch.insert(ANN_OFFERS.into(), None);
+            match self.yard.patch_sandbox(&sb.name, &sb.revision, patch).await {
+                Ok(PatchOutcome::Updated(_)) => return,
+                Ok(PatchOutcome::PreconditionFailed(Some(latest))) => sb = latest,
+                Ok(PatchOutcome::PreconditionFailed(None)) => match self.yard.get_sandbox(&sb.name).await {
+                    Ok(Some(latest)) => sb = latest,
+                    _ => return,
+                },
+                Err(e) => {
+                    say!("yard connector: clearing {ANN_OFFERS} on released sandbox {} failed: {e:#}", sb.name);
+                    return;
+                }
+            }
+        }
+    }
+
     async fn handle_release(&self, rs: &ReleaseSandbox) -> Result<()> {
         let refused = rs.reason.as_deref() == Some("sandbox_refused");
         if refused {
@@ -1233,7 +1274,11 @@ impl Connector {
         let volume_kept = match res {
             Some(sb) => {
                 self.lock().phases.insert(sb.name.clone(), sb.phase);
-                keep_volume && sb.phase == Phase::Released
+                let kept = keep_volume && sb.phase == Phase::Released;
+                if kept {
+                    self.clear_offers_annotation(&sb).await;
+                }
+                kept
             }
             None => false,
         };

@@ -129,15 +129,22 @@ fn context_blob_text(core: &Core, e: &Pr, name: &str) -> Option<String> {
 }
 
 /// Resolve a repo's configured `placement` and `requires` into `RawPlacement`.
+#[allow(dead_code)]
 pub(crate) fn resolve_placement(core: &Core, repo: &config::Repo) -> Result<RawPlacement> {
-    let requires = repo.requires.clone();
-    if repo.placement == "auto" || repo.placement.is_empty() {
+    resolve_placement_str(core, &repo.placement, &repo.requires)
+}
+
+/// Resolve an explicit placement string (`auto`, `pool:<name>`, `pin:<label>`)
+/// and worker `requires` into `RawPlacement`.
+pub(crate) fn resolve_placement_str(core: &Core, placement: &str, requires: &[String]) -> Result<RawPlacement> {
+    let requires = requires.to_vec();
+    if placement == "auto" || placement.is_empty() {
         return Ok(RawPlacement::Auto { requires });
     }
-    if let Some(pool) = repo.placement.strip_prefix("pool:") {
+    if let Some(pool) = placement.strip_prefix("pool:") {
         return Ok(RawPlacement::Pool { pool: pool.to_string(), requires });
     }
-    if let Some(label) = repo.placement.strip_prefix("pin:") {
+    if let Some(label) = placement.strip_prefix("pin:") {
         let worker = match WorkerId::parse(label) {
             Ok(id) => id,
             Err(_) => {
@@ -154,7 +161,7 @@ pub(crate) fn resolve_placement(core: &Core, repo: &config::Repo) -> Result<RawP
         };
         return Ok(RawPlacement::Pin { worker, requires });
     }
-    bail!("unsupported review placement {:?}", repo.placement)
+    bail!("unsupported review placement {placement:?}")
 }
 
 /// Effort policy view for v2 PRs: reads `pr.json`, `delta.diff`, and admitted
@@ -478,7 +485,7 @@ fn submit_reviewer_run(
             inputs.push(put_input_blob(&mut core, "pi-wall.ts", "brief", agentcli::pi_wall_source().as_bytes())?);
         }
         let repo_cfg = cfg.repos.get(&e.repo).ok_or_else(|| anyhow!("{} isn't in the review config", e.repo))?;
-        let placement = resolve_placement(&core, repo_cfg)?;
+        let placement = resolve_placement_str(&core, repo_cfg.effective_reviewer_placement(), &repo_cfg.requires)?;
         (inputs, placement)
     };
 
@@ -960,7 +967,7 @@ async fn start_checker_inner(shared: &Shared, key: &str, allow_partial: bool) ->
             inputs.push(InputRef { digest: dig, bytes: bytes.len() as u64, name: prior_name, purpose: "draft".into() });
         }
         let repo_cfg = cfg.repos.get(&e.repo).ok_or_else(|| anyhow!("{} isn't in the review config", e.repo))?;
-        let placement = resolve_placement(&core, repo_cfg)?;
+        let placement = resolve_placement_str(&core, repo_cfg.effective_checker_placement(), &repo_cfg.requires)?;
         let instance = format!("review:{}/r{round}/check", e.key());
         let prev = cs::run_holding(core.store.conn(), &instance)?.map(|row| row.run_id);
         (inputs, placement, prev)
@@ -1314,8 +1321,9 @@ pub async fn send_deltas(shared: &Shared, key: &str) -> Result<()> {
             continue;
         };
 
-        // Only refresh once the attempt has a prepared workspace and live binding.
-        if !matches!(phase, AttemptPhase::Starting | AttemptPhase::Running | AttemptPhase::Waiting) {
+        // Only refresh once the attempt has a prepared workspace and live binding
+        // (including suspended/waking sandboxes, which `dispatch::refresh` wakes).
+        if !matches!(phase, AttemptPhase::Starting | AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Waking) {
             continue;
         }
 

@@ -136,6 +136,9 @@ pub fn permitted(r: &RunRow, current: Option<&AttemptRow>) -> Vec<&'static str> 
     if r.status != RunStatus::Ended && r.desired == Desired::Run && phase != Some(AttemptPhase::Quarantined) {
         out.push("cancel");
     }
+    if phase == Some(AttemptPhase::Suspended) && current.is_some_and(|a| a.provider_id.is_some()) {
+        out.push("wake");
+    }
     let retryable = r.status == RunStatus::Ended && matches!(r.outcome, Some(Outcome::Failed | Outcome::Lost | Outcome::NotStarted | Outcome::Superseded));
     if retryable || uncertain {
         out.push("retry");

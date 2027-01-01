@@ -5,6 +5,7 @@
 //! read from [`REGISTRY`]. No other code describes a setting.
 
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 use super::{GATES, SettingsError};
 
@@ -197,6 +198,18 @@ pub const REGISTRY: &[Setting] = &[
         default: Some("[]"),
         label: "Agent accounts",
         help: "Accounts whose agents are limited, such as a Claude subscription: each a name, the apps it covers, the workers (labels, or *) and how many agents at once. A run that would go over waits.",
+        section: "Agents",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.auto_pools",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: Some("[]"),
+        label: "Provider pools opted into Auto placement",
+        help: "Provider pools (<provider>:<pool>) that --auto placement may use. Empty by default so macOS/Xcode runs never spill onto Linux sandboxes unless explicitly opted in.",
         section: "Agents",
         access: Access::Edit,
         restart: false,
@@ -866,6 +879,54 @@ pub const REGISTRY: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "build.repos.*.auto_pools",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: None,
+        label: "Build Auto provider pools",
+        help: "Per-repo override of provider pools (<provider>:<pool>) opted into --auto placement for Build roles (unset inherits execution.auto_pools).",
+        section: "Build",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.repos.*.prereview_placement",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Build pre-review placement",
+        help: "Override placement for Build pre-reviewers in this repo: auto, pool:<name>, or pin:<label> (defaults to build.repos.<repo>.placement).",
+        section: "Build",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.repos.*.builder_placement",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Build builder placement",
+        help: "Override placement for Build builders in this repo: auto, pool:<name>, or pin:<label> (defaults to build.repos.<repo>.placement).",
+        section: "Build",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "build.repos.*.checker_placement",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Build checker placement",
+        help: "Override placement for Build checkers in this repo: auto, pool:<name>, or pin:<label> (defaults to build.repos.<repo>.placement).",
+        section: "Build",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
         key: "build.repos.*.requires",
         store: Store::Settings,
         kind: Kind::List(&KIND_TEXT_LINE),
@@ -1269,6 +1330,42 @@ pub const REGISTRY: &[Setting] = &[
         default: Some("\"auto\""),
         label: "Review placement",
         help: "Where Review places this repo's roles: auto, pool:<name>, or pin:<label>.",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.repos.*.auto_pools",
+        store: Store::Settings,
+        kind: Kind::List(&KIND_TEXT_LINE),
+        default: None,
+        label: "Review Auto provider pools",
+        help: "Per-repo override of provider pools (<provider>:<pool>) opted into --auto placement for Review roles (unset inherits execution.auto_pools).",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.repos.*.reviewer_placement",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Review blind reviewer placement",
+        help: "Override placement for Review blind reviewers in this repo: auto, pool:<name>, or pin:<label> (defaults to review.repos.<repo>.placement).",
+        section: "Review",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "review.repos.*.checker_placement",
+        store: Store::Settings,
+        kind: Kind::Text { multiline: false },
+        default: None,
+        label: "Review checker placement",
+        help: "Override placement for Review checkers in this repo: auto, pool:<name>, or pin:<label> (defaults to review.repos.<repo>.placement).",
         section: "Review",
         access: Access::Edit,
         restart: false,
@@ -3028,6 +3125,12 @@ pub struct ExecutionSettings {
     /// This worker's slots (`Limits.slots`): 0 is unlimited.
     pub slots: u32,
     pub accounts: Vec<AccountSetting>,
+    /// Global provider pools (`<provider>:<pool>`) explicitly opted into `Placement::Auto`.
+    pub auto_pools: BTreeSet<String>,
+    /// Per-repo overrides for `review.repos.<repo>.auto_pools`.
+    pub review_repo_auto_pools: std::collections::BTreeMap<String, BTreeSet<String>>,
+    /// Per-repo overrides for `build.repos.<repo>.auto_pools`.
+    pub build_repo_auto_pools: std::collections::BTreeMap<String, BTreeSet<String>>,
     pub interactive_reserve: u32,
     pub max_preparing: u32,
     pub max_offers_per_pass: u32,
@@ -3051,6 +3154,51 @@ pub struct ExecutionSettings {
     pub blob_grace_ms: u64,
     /// M4: `execution.lineage_auto_move`, in milliseconds.
     pub lineage_auto_move_ms: u64,
+}
+
+impl ExecutionSettings {
+    /// Resolve per-repo `auto_pools` override for `(repo, origin, role)`.
+    /// Returns `Some(set)` when a matching per-repo override is configured
+    /// (even if empty, opting out of global `execution.auto_pools`), or `None`
+    /// to inherit `self.auto_pools`.
+    pub fn repo_auto_pools_for(&self, repo: &str, origin: &str, role: crate::execution::spec::RoleKind) -> Option<&BTreeSet<String>> {
+        use crate::execution::spec::RoleKind;
+        match (origin, role) {
+            ("review", _) | (_, RoleKind::Reviewer) => self.review_repo_auto_pools.get(repo),
+            ("build", _) | (_, RoleKind::Builder) => self.build_repo_auto_pools.get(repo),
+            (_, RoleKind::Checker) => self.review_repo_auto_pools.get(repo).or_else(|| self.build_repo_auto_pools.get(repo)),
+            _ => None,
+        }
+    }
+}
+
+fn parse_auto_pools_list(v: &Value) -> Option<BTreeSet<String>> {
+    let arr = v.as_array()?;
+    let mut out = BTreeSet::new();
+    for item in arr {
+        let s = item.as_str()?.trim();
+        if !auto_pool_ok(s) {
+            return None;
+        }
+        out.insert(s.to_string());
+    }
+    Some(out)
+}
+
+fn repo_auto_pools_from(set: &Value, section: &str) -> std::collections::BTreeMap<String, BTreeSet<String>> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(repos) = set.get(section).and_then(|s| s.get("repos")).and_then(Value::as_object) else {
+        return out;
+    };
+    for (repo, cfg) in repos {
+        if let Some(ap) = cfg.get("auto_pools")
+            && !ap.is_null()
+            && let Some(parsed) = parse_auto_pools_list(ap)
+        {
+            out.insert(repo.clone(), parsed);
+        }
+    }
+    out
 }
 
 /// `ExecutionSettings` from what Settings set.
@@ -3078,9 +3226,13 @@ pub fn execution_settings_from(set: &Value) -> ExecutionSettings {
     let aging = |k: &str| duration_secs(&object_key("execution.aging", k)).unwrap_or(0).saturating_mul(1000);
     let admission = |k: &str| object_key("execution.admission", k).as_u64().unwrap_or(0);
     let events_keep_ms = ms("execution.events_keep");
+    let auto_pools = parse_auto_pools_list(&value("execution.auto_pools")).unwrap_or_default();
     ExecutionSettings {
         slots: u32_of("execution.slots"),
         accounts: serde_json::from_value(value("execution.accounts")).unwrap_or_default(),
+        auto_pools,
+        review_repo_auto_pools: repo_auto_pools_from(set, "review"),
+        build_repo_auto_pools: repo_auto_pools_from(set, "build"),
         interactive_reserve: u32_of("execution.interactive_reserve"),
         max_preparing: u32_of("execution.max_preparing"),
         max_offers_per_pass: u32_of("execution.max_offers_per_pass"),
@@ -3107,10 +3259,25 @@ pub fn execution_settings_from(set: &Value) -> ExecutionSettings {
     }
 }
 
-/// `execution_settings_from` what Settings set now.
+/// `execution_settings_from` what Settings set now (plus Lua-configured repo `auto_pools` when unset in Settings).
 #[allow(dead_code)] // As `execution_settings_from`.
 pub fn execution_settings() -> ExecutionSettings {
-    execution_settings_from(&super::load().unwrap_or_default())
+    let mut cfg = execution_settings_from(&super::load().unwrap_or_default());
+    if let Ok(rc) = crate::review::config::load() {
+        for (repo, r) in rc.repos {
+            if let Some(ap) = r.auto_pools {
+                cfg.review_repo_auto_pools.entry(repo).or_insert_with(|| ap.into_iter().collect());
+            }
+        }
+    }
+    if let Ok(bc) = crate::build::config::load() {
+        for (repo, r) in bc.repos {
+            if let Some(ap) = r.auto_pools {
+                cfg.build_repo_auto_pools.entry(repo).or_insert_with(|| ap.into_iter().collect());
+            }
+        }
+    }
+    cfg
 }
 
 fn is_review_guide_slot(key: &str) -> bool {
@@ -3399,11 +3566,39 @@ fn check_value(key: &str, v: &Value) -> Result<(), SettingsError> {
         ("execution.control", Some(u)) if !u.is_empty() && control_url(u).is_none() => {
             bad(format!("{u} isn't a control plane's address: an https:// URL with a host and no path, as https://studio.<tailnet>.ts.net:7500 (http:// only for a test hub)"))
         }
-        (k, Some(p)) if (k.starts_with("build.repos.") || k.starts_with("review.repos.")) && k.ends_with(".placement") && !placement_setting_ok(p) => {
-            bad(format!("{p:?} isn't a placement: use auto, pool:<name>, or pin:<label>"))
+        (k, Some(p)) if is_repo_placement_key(k) && !placement_setting_ok(p) => bad(format!("{p:?} isn't a placement: use auto, pool:<name>, or pin:<label>")),
+        (k, _) if is_auto_pools_key(k) => {
+            if let Some(arr) = v.as_array() {
+                for item in arr {
+                    let s = item.as_str().map(str::trim).unwrap_or("");
+                    if !auto_pool_ok(s) {
+                        return bad(format!("{item} isn't a provider pool name: use <provider>:<pool> (for example, yard:rex-claude)"));
+                    }
+                }
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
+}
+
+fn is_repo_placement_key(k: &str) -> bool {
+    (k.starts_with("build.repos.") || k.starts_with("review.repos."))
+        && (k.ends_with(".placement")
+            || k.ends_with(".reviewer_placement")
+            || k.ends_with(".checker_placement")
+            || k.ends_with(".prereview_placement")
+            || k.ends_with(".builder_placement"))
+}
+
+fn is_auto_pools_key(k: &str) -> bool {
+    k == "execution.auto_pools" || ((k.starts_with("build.repos.") || k.starts_with("review.repos.")) && k.ends_with(".auto_pools"))
+}
+
+/// An `auto_pools` entry: `<non-empty>:<non-empty>` with no whitespace or control characters.
+pub fn auto_pool_ok(s: &str) -> bool {
+    let Some((prov, pool)) = s.split_once(':') else { return false };
+    !prov.is_empty() && !pool.is_empty() && !pool.contains(':') && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// A per-repo `placement` setting: `auto`, `pool:<name>`, or `pin:<label>`.
@@ -3615,6 +3810,9 @@ pub fn liveness_settings_from(set: &Value) -> crate::control::liveness::Settings
     out.starting_stall = out.starting_stall.max(floor);
     if let Some(n) = secs("execution.unknown_stall") {
         out.unknown_stall = std::time::Duration::from_secs(n);
+    }
+    if let Some(n) = secs("execution.sandbox_start_after") {
+        out.wake_stall = std::time::Duration::from_secs(n);
     }
     out
 }
@@ -3877,6 +4075,9 @@ mod tests {
             ExecutionSettings {
                 slots: 0,
                 accounts: vec![],
+                auto_pools: Default::default(),
+                review_repo_auto_pools: Default::default(),
+                build_repo_auto_pools: Default::default(),
                 interactive_reserve: 1,
                 max_preparing: 4,
                 max_offers_per_pass: 64,
@@ -3975,6 +4176,46 @@ mod tests {
         let (auto_move, _) = find("execution.lineage_auto_move").unwrap();
         assert!(auto_move.kind.validate("execution.lineage_auto_move", &json!(299)).is_err());
         assert!(auto_move.kind.validate("execution.lineage_auto_move", &json!(300)).is_ok());
+
+        // S-180 PR 3: execution.auto_pools and per-repo role placements + auto_pools.
+        for key in [
+            "execution.auto_pools",
+            "build.repos.*.auto_pools",
+            "build.repos.*.prereview_placement",
+            "build.repos.*.builder_placement",
+            "build.repos.*.checker_placement",
+            "review.repos.*.auto_pools",
+            "review.repos.*.reviewer_placement",
+            "review.repos.*.checker_placement",
+        ] {
+            assert!(REGISTRY.iter().any(|s| s.key == key), "{key} missing");
+        }
+        assert!(check_value("execution.auto_pools", &json!(["yard:rex", "gke-us:rex-claude"])).is_ok());
+        assert!(check_value("execution.auto_pools", &json!([])).is_ok());
+        for bad_pool in ["yard", ":rex", "yard:", "yard:a:b", "yard:has space"] {
+            assert!(check_value("execution.auto_pools", &json!([bad_pool])).is_err(), "{bad_pool}");
+            assert!(check_value("review.repos.acme/api.auto_pools", &json!([bad_pool])).is_err(), "{bad_pool}");
+            assert!(check_value("build.repos.acme/api.auto_pools", &json!([bad_pool])).is_err(), "{bad_pool}");
+        }
+        for k in [
+            "review.repos.acme/api.reviewer_placement",
+            "review.repos.acme/api.checker_placement",
+            "build.repos.acme/api.prereview_placement",
+            "build.repos.acme/api.builder_placement",
+            "build.repos.acme/api.checker_placement",
+        ] {
+            assert!(check_value(k, &json!("pool:yard:rex")).is_ok(), "{k}");
+            assert!(check_value(k, &json!("bad_mode")).is_err(), "{k}");
+        }
+        let s180 = execution_settings_from(&json!({
+            "execution": { "auto_pools": ["yard:rex"] },
+            "review": { "repos": { "acme/api": { "auto_pools": ["gke:blind"] } } },
+            "build": { "repos": { "acme/api": { "auto_pools": [] } } }
+        }));
+        assert_eq!(s180.auto_pools, ["yard:rex".to_string()].into());
+        assert_eq!(s180.repo_auto_pools_for("acme/api", "review", crate::execution::spec::RoleKind::Reviewer), Some(&["gke:blind".to_string()].into()));
+        assert_eq!(s180.repo_auto_pools_for("acme/api", "build", crate::execution::spec::RoleKind::Builder), Some(&BTreeSet::new()));
+        assert_eq!(s180.repo_auto_pools_for("acme/other", "review", crate::execution::spec::RoleKind::Reviewer), None);
     }
 
     #[test]

@@ -607,6 +607,15 @@ pub async fn start(bootstrap: SandboxBootstrap, rex_override: Option<RexAdapter>
     tasks.push(tokio::spawn(async move {
         w_run.run().await;
     }));
+    // 2b. Result marker watcher + return-bundle uploader (`results.v1`) and workspace cleanup.
+    let w_res = w.clone();
+    tasks.push(tokio::spawn(async move {
+        super::results::run(w_res).await;
+    }));
+    let w_ws = w.clone();
+    tasks.push(tokio::spawn(async move {
+        super::workspace::run(w_ws).await;
+    }));
     // 3. Control-plane link (Register, Exchange, RPC, terminal.v1) using Bearer whsbx1.
     let w_rem = w.clone();
     tasks.push(tokio::spawn(async move {

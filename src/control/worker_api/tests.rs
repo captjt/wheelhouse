@@ -349,6 +349,7 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
         needs: ["inputs.v1".to_string(), "results.v1".to_string()].into(),
         declined: Vec::new(),
         writer_key: None,
+        auto_pools: None,
     };
     let snap = crate::scheduler::Snapshot { workers: vec![cand0], ..Default::default() };
     let planned = crate::scheduler::plan(&snap, std::slice::from_ref(&demand), &crate::scheduler::Fair::default());

@@ -141,11 +141,15 @@ impl RpcHub {
 
 /// Check that `worker` is reachable and negotiated `"interactive.v1"`, enqueue
 /// `req`, poke the worker's exchange immediately, and wait off-lock up to `timeout`.
+/// If the target is a suspended or waking sandbox worker for an interactive RPC,
+/// triggers `providers::wake_sandbox()` + pokes its provider and returns a clear
+/// retryable `503 Unavailable` (`retry_after_ms`) saying the sandbox is waking.
 pub async fn call(shared: &Shared, worker: WorkerId, req: RpcRequest, timeout: Duration) -> std::result::Result<Value, ApiError> {
     let (rpc, rpc_id, rx, label) = {
-        let core = shared.lock();
-        let c = core.store.conn();
-        let row: Option<(String, String, String)> = c
+        let mut core = shared.lock();
+        let row: Option<(String, String, String)> = core
+            .store
+            .conn()
             .query_row("SELECT kind, label, state FROM exec_workers WHERE worker_id = ?1", [worker.hex()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(|e| api_error(ErrorCode::Unavailable, format!("Wheelhouse couldn't read that worker just now: {e:#}")))?;
@@ -155,15 +159,46 @@ pub async fn call(shared: &Shared, worker: WorkerId, req: RpcRequest, timeout: D
         if !matches!(state.as_str(), "active" | "draining") {
             return Err(api_error(ErrorCode::Unavailable, format!("{label} is {state} right now.")));
         }
+        let wakes_sandbox = matches!(
+            req,
+            RpcRequest::Pick { .. }
+                | RpcRequest::CaptureScreen { .. }
+                | RpcRequest::TerminalWrite { .. }
+                | RpcRequest::SendKeys { .. }
+                | RpcRequest::OpenTerminalStream { .. }
+                | RpcRequest::ReadPicker { .. }
+                | RpcRequest::FocusPane { .. }
+        );
+        let sandbox_asleep = kind == "sandbox"
+            && core
+                .store
+                .conn()
+                .query_row("SELECT EXISTS (SELECT 1 FROM exec_attempts WHERE worker_id = ?1 AND phase IN ('suspended', 'waking'))", [worker.hex()], |r| r.get::<_, bool>(0))
+                .unwrap_or(false);
         let linked = match kind.as_str() {
             "embedded" => core.runs.linked(),
             _ => core.workers.registered(worker) && core.workers.since(worker) < STALE_AFTER,
         };
+        if wakes_sandbox && kind == "sandbox" && (sandbox_asleep || !linked) {
+            let at = core.clock.wall();
+            let woke = core
+                .store
+                .write(|tx| super::providers::wake_sandbox(tx.conn(), worker, &at))
+                .map_err(|e| api_error(ErrorCode::Unavailable, format!("Wheelhouse couldn't wake {label} just now: {e:#}")))?;
+            if let Some(p) = woke {
+                core.runs.outbox.notify_waiters();
+                core.workers.poke(&cs::provider_principal(p));
+                core.live_changed();
+                let mut e = api_error(ErrorCode::Unavailable, format!("{label}'s sandbox is waking up. Try again in a few seconds."));
+                e.retry_after_ms = Some(3000);
+                return Err(e);
+            }
+        }
         if !linked {
             return Err(api_error(ErrorCode::Unavailable, format!("{label} can't be reached right now.")));
         }
         let principal = cs::worker_principal(worker);
-        let features = cs::principal_features(c, &principal).map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))?;
+        let features = cs::principal_features(core.store.conn(), &principal).map_err(|e| api_error(ErrorCode::Unavailable, format!("{e:#}")))?;
         let need = req.required_feature();
         if !features.contains(need) {
             return Err(api_error(ErrorCode::UnsupportedFeature, format!("{label} doesn't speak {need} yet: update Wheelhouse on {label}.")));

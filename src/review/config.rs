@@ -47,12 +47,30 @@ pub struct Repo {
     pub post: Option<Post>,
     /// Placement mode for v2 roles (`auto`, `pool:<name>`, or `pin:<label>`).
     pub placement: String,
+    /// Per-repo override of provider pools opted into `auto` placement.
+    pub auto_pools: Option<Vec<String>>,
+    /// Per-repo placement override for blind reviewers (defaults to `placement`).
+    pub reviewer_placement: Option<String>,
+    /// Per-repo placement override for checkers (defaults to `placement`).
+    pub checker_placement: Option<String>,
     /// Required worker tools/labels/tags for v2 roles.
     pub requires: Vec<String>,
     /// Per-repo blind reviewers overriding global `review.reviewers`, if set.
     pub reviewers: Option<Vec<ReviewerCfg>>,
     /// Per-repo checker overriding global `review.checker`, if set (`(agent, extra_args)`).
     pub checker: Option<(String, Vec<String>)>,
+}
+
+impl Repo {
+    /// Effective placement string for blind reviewers in this repo.
+    pub fn effective_reviewer_placement(&self) -> &str {
+        self.reviewer_placement.as_deref().unwrap_or(&self.placement)
+    }
+
+    /// Effective placement string for checkers in this repo.
+    pub fn effective_checker_placement(&self) -> &str {
+        self.checker_placement.as_deref().unwrap_or(&self.placement)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +275,41 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
             None | Some(_) if r["placement"].is_null() => "auto".to_string(),
             _ => bail!("repos[\"{slug}\"].placement must be a string (auto, pool:<name>, or pin:<label>)"),
         };
+        let parse_opt_placement = |field: &str| -> Result<Option<String>> {
+            match &r[field] {
+                Value::Null => Ok(None),
+                Value::String(p) => {
+                    let p = p.trim();
+                    if p.is_empty() {
+                        return Ok(None);
+                    }
+                    if !crate::settings::registry::placement_setting_ok(p) {
+                        bail!("repos[\"{slug}\"].{field}: {p:?} isn't a placement: use auto, pool:<name>, or pin:<label>");
+                    }
+                    Ok(Some(p.to_string()))
+                }
+                other => bail!("repos[\"{slug}\"].{field} must be a string (auto, pool:<name>, or pin:<label>), not {other}"),
+            }
+        };
+        let reviewer_placement = parse_opt_placement("reviewer_placement")?;
+        let checker_placement = parse_opt_placement("checker_placement")?;
+        let auto_pools = match &r["auto_pools"] {
+            Value::Null => None,
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str().map(str::trim) else {
+                        bail!("repos[\"{slug}\"].auto_pools entries must be strings (<provider>:<pool>), not {item}");
+                    };
+                    if !crate::settings::registry::auto_pool_ok(s) {
+                        bail!("repos[\"{slug}\"].auto_pools: {s:?} isn't a provider pool name (<provider>:<pool>)");
+                    }
+                    out.push(s.to_string());
+                }
+                Some(out)
+            }
+            other => bail!("repos[\"{slug}\"].auto_pools must be a list of <provider>:<pool> strings, not {other}"),
+        };
         let requires = strings(&r["requires"]);
         let repo_reviewers = match (&r["reviewers"], &r["reviewer"]) {
             (Value::Array(a), _) => Some(parse_reviewers_list(a, &format!("repos[\"{slug}\"].reviewers"))?),
@@ -268,7 +321,18 @@ pub fn from_value(path: PathBuf, raw: Value) -> Result<Config> {
         let repo_checker = if r["checker"].is_null() { None } else { Some(parse_checker_value(&r["checker"], &checker, &format!("repos[\"{slug}\"].checker"))?) };
         repos.insert(
             slug.clone(),
-            Repo { checkout, notes: r["notes"].as_str().unwrap_or("").to_string(), post, placement, requires, reviewers: repo_reviewers, checker: repo_checker },
+            Repo {
+                checkout,
+                notes: r["notes"].as_str().unwrap_or("").to_string(),
+                post,
+                placement,
+                auto_pools,
+                reviewer_placement,
+                checker_placement,
+                requires,
+                reviewers: repo_reviewers,
+                checker: repo_checker,
+            },
         );
     }
     if repos.is_empty() {

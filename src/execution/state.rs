@@ -26,6 +26,7 @@ pub enum RunStatus {
     Running,
     Waiting,
     Suspended,
+    Waking,
     Finishing,
     Uncertain,
     Stopping,
@@ -92,6 +93,7 @@ pub enum AttemptPhase {
     Running,     // activation consumed and the agent exec'd
     Waiting,     // on a person: a blocked prompt (reason says which)
     Suspended,   // the sandbox is paused with its state kept; wakeable
+    Waking,      // wake has been requested; waiting for the sandbox worker to boot and reconnect
     Finishing,   // the process ended; outputs being collected
     Stopping,    // cancel committed; waiting for stop proof
     Unknown,     // may be running; prior phase and locks kept until resolved
@@ -100,7 +102,7 @@ pub enum AttemptPhase {
 }
 
 impl AttemptPhase {
-    pub const ALL: [AttemptPhase; 12] = [
+    pub const ALL: [AttemptPhase; 13] = [
         AttemptPhase::Offered,
         AttemptPhase::Reserved,
         AttemptPhase::Preparing,
@@ -108,6 +110,7 @@ impl AttemptPhase {
         AttemptPhase::Running,
         AttemptPhase::Waiting,
         AttemptPhase::Suspended,
+        AttemptPhase::Waking,
         AttemptPhase::Finishing,
         AttemptPhase::Stopping,
         AttemptPhase::Unknown,
@@ -122,9 +125,9 @@ impl AttemptPhase {
     pub fn holds(self) -> bool {
         !self.is_terminal()
     }
-    /// Counts against slots (Suspended keeps the workspace, frees the slot).
+    /// Counts against slots (Suspended and Waking keep the workspace lock, free the slot until woken).
     pub fn charges_slot(self) -> bool {
-        !matches!(self, AttemptPhase::Ended | AttemptPhase::Suspended | AttemptPhase::Offered)
+        !matches!(self, AttemptPhase::Ended | AttemptPhase::Suspended | AttemptPhase::Waking | AttemptPhase::Offered)
     }
     /// A pen move on its docket must wait (replaces M0's in-memory pending set).
     /// `control::store::blocking_pen` also skips basic attempts: a basic
@@ -147,6 +150,8 @@ pub enum Observation {
     Stale { age_ms: u64, reason: ReasonCode },
     /// Paused on purpose by its provider: state kept, wakeable.
     Suspended { since: String, wake: WakePolicy },
+    /// Wake has been dispatched to the provider; waiting for the sandbox pod to reconnect.
+    Waking { since: String },
     /// The worker missed 3 exchange intervals (a sleeping laptop).
     Unreachable { since: String },
     /// Nothing trustworthy: a new boot not yet reconciled, or a gap.
@@ -226,7 +231,7 @@ mod tests {
     #[test]
     fn phase_predicates_follow_section_3_4() {
         let holds: Vec<_> = AttemptPhase::ALL.into_iter().filter(|p| p.holds()).collect();
-        assert_eq!(holds.len(), 11, "everything but Ended holds its lock");
+        assert_eq!(holds.len(), 12, "everything but Ended holds its lock");
         let charges: Vec<_> = AttemptPhase::ALL.into_iter().filter(|p| p.charges_slot()).collect();
         assert_eq!(charges, [Reserved, Preparing, Starting, Running, Waiting, Finishing, Stopping, Unknown, Quarantined]);
         let blocks: Vec<_> = AttemptPhase::ALL.into_iter().filter(|p| p.blocks_pen()).collect();

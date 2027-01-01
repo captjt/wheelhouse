@@ -167,6 +167,13 @@ pub enum RunCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Wake a suspended sandbox run (idempotent if already waking or active).
+    Wake {
+        #[arg(add = complete::runs())]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -874,6 +881,7 @@ pub fn run(cmd: RunCmd) -> Result<()> {
         RunCmd::Retry { run, supersede, json: json_out } => command(&run, json!({ "action": "retry", "supersede": supersede }), "Retry it now?", json_out),
         RunCmd::Resolve { run, as_, reason, json: json_out } => command(&run, json!({ "action": "resolve", "as": as_, "reason": reason }), "Resolve it now?", json_out),
         RunCmd::MarkLost { run, reason, json: json_out } => command(&run, json!({ "action": "mark_lost", "reason": reason }), "Mark it lost now?", json_out),
+        RunCmd::Wake { run, json: json_out } => command(&run, json!({ "action": "wake" }), "Wake it now?", json_out),
     }
 }
 
@@ -1162,7 +1170,11 @@ fn command(run: &str, mut body: Value, again: &str, json_out: bool) -> Result<()
                     (Some(s), _) => s.to_string(),
                     _ => "?".into(),
                 };
-                println!("{alias} {status}");
+                if body["action"] == "wake" && matches!(status.as_str(), "running" | "waiting") {
+                    println!("{alias} already active ({status})");
+                } else {
+                    println!("{alias} {status}");
+                }
             }
             return Ok(());
         }
@@ -1270,7 +1282,7 @@ fn follow_end(r: &Value, until_bound: bool, json_out: bool, run: &str) -> Option
             _ => Err(exit(4, None)),
         });
     }
-    if until_bound && matches!(status, "running" | "waiting" | "suspended" | "finishing") {
+    if until_bound && matches!(status, "running" | "waiting" | "suspended" | "waking" | "finishing") {
         return Some(Ok(()));
     }
     if until_bound && status == "uncertain" {

@@ -706,7 +706,8 @@ fn a_store_opens_from_every_fixture_and_converges() {
             let s = crate::store::Store::open(&path).unwrap();
             let c = s.conn();
             let phases: Vec<AttemptPhase> = (1..=12u8).map(|i| attempt(c, AttemptRef { run: rid(i), n: 1 }).unwrap().unwrap().phase).collect();
-            assert_eq!(phases, AttemptPhase::ALL, "a run in every phase, read back");
+            let m1_phases: Vec<AttemptPhase> = AttemptPhase::ALL.iter().copied().filter(|p| *p != AttemptPhase::Waking).collect();
+            assert_eq!(phases, m1_phases, "a run in every M1 phase, read back");
             let lost = attempt(c, AttemptRef { run: rid(20), n: 1 }).unwrap().unwrap();
             assert!(lost.held && lost.outcome == Some(Outcome::Lost));
             assert_eq!(blocking_pen(c, "D-4").unwrap(), ["D-4/r1.1"], "Starting blocks the pen");

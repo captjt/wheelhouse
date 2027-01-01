@@ -214,6 +214,49 @@ until_ "run 1 wakes to running" 20 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCK
 until_ "delivered text reached sandbox" 15 bash -c "curl -fsS '$yard_url/status' | jq -e --arg s '$SBX_NAME' '.sandboxes[\$s].delivered_texts | index(\"wake up yard sandbox\") != null'"
 ok "suspended sandbox woke on Deliver (A17) and received the delivered text"
 
+step "explicit wh run wake and first-class waking state"
+yard_api "/suspend" -X POST -d "{\"sandbox\":\"$SBX_NAME\"}" >/dev/null
+until_ "run 1 reaches suspended for wh run wake" 15 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN1' --json | jq -r .status)\" = suspended ]"
+on a "$wh" run show "$RUN1" --json | jq -e '.permitted | index("wake") != null' >/dev/null || fail "suspended sandbox run missing permitted=wake"
+
+yard_api "/go-quiet" -X POST -d '{"quiet":true}' >/dev/null
+wake_out=$(on a "$wh" run wake "$RUN1" --json) || fail "wh run wake: $wake_out"
+jq -e '.run.status == "waking" and .run.attempts[-1].phase == "waking" and .run.attempts[-1].observation.quality == "waking"' <<<"$wake_out" >/dev/null || fail "unexpected wh run wake output: $wake_out"
+[ "$(run_status "$RUN1")" = waking ] || fail "run 1 status after wake != waking"
+
+wake_out2=$(on a "$wh" run wake "$RUN1" --json) || fail "idempotent wh run wake: $wake_out2"
+jq -e '.run.status == "waking"' <<<"$wake_out2" >/dev/null || fail "second wake not idempotent: $wake_out2"
+WAKE_PENDING=$(db "SELECT COUNT(*) FROM exec_outbox WHERE principal = 'provider:$PROV_ID' AND state = 'pending' AND json_extract(body, '\$.body.type') = 'wake' AND json_extract(body, '\$.body.body.sandbox') = '$SBX_NAME'")
+[ "$WAKE_PENDING" = 1 ] || fail "expected 1 pending Wake command, got $WAKE_PENDING"
+
+yard_api "/go-quiet" -X POST -d '{"quiet":false}' >/dev/null
+until_ "run 1 wakes to running after wh run wake" 20 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN1' --json | jq -r '.attempts[-1].phase')\" = running ]"
+on a "$wh" run wake "$RUN1" --json | jq -e '.run.status == "running"' >/dev/null || fail "wh run wake on running run failed"
+ok "wh run wake transitions suspended -> waking (idempotently) and wakes sandbox to running"
+
+step "approval on suspended sandbox enters waking with 120s TTL and wakes sandbox"
+yard_api "/suspend" -X POST -d "{\"sandbox\":\"$SBX_NAME\"}" >/dev/null
+until_ "run 1 reaches suspended for approval wake" 15 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN1' --json | jq -r '.attempts[-1].phase')\" = suspended ]"
+yard_api "/go-quiet" -X POST -d '{"quiet":true}' >/dev/null
+
+ANS_NONCE=$(python3 -c 'import os; print(os.urandom(16).hex())')
+ANS_PROMPT="sha256:$(python3 -c 'import hashlib; print(hashlib.sha256(b"perm-e2e-wake").hexdigest())')"
+curl -fsS -H 'x-wheelhouse: 1' -H 'content-type: application/json' "$a_url/api/v1/bindings/$BINDING1/answer" -X POST \
+  -d "{\"nonce\":\"$ANS_NONCE\",\"generation\":1,\"prompt\":\"$ANS_PROMPT\",\"choice\":\"approve\"}" >/dev/null 2>&1 &
+ans_pid=$!
+
+until_ "run 1 enters waking on suspended approval" 10 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN1' --json | jq -r '.attempts[-1].phase')\" = waking ]"
+ANS_TTL=$(db "SELECT json_extract(body, '\$.body.body.ttl_ms') FROM exec_outbox WHERE principal = 'worker:$ACTUAL_WID' AND json_extract(body, '\$.body.type') = 'answer' AND json_extract(body, '\$.body.body.nonce') = '$ANS_NONCE' LIMIT 1")
+[ "$ANS_TTL" = 120000 ] || fail "expected waking approval ttl_ms=120000, got $ANS_TTL"
+ANS_WAKES=$(db "SELECT COUNT(*) FROM exec_outbox WHERE principal = 'provider:$PROV_ID' AND state = 'pending' AND json_extract(body, '\$.body.type') = 'wake' AND json_extract(body, '\$.body.body.sandbox') = '$SBX_NAME'")
+[ "$ANS_WAKES" -ge 1 ] || fail "expected pending Wake queued by approval on suspended sandbox, got $ANS_WAKES"
+
+yard_api "/go-quiet" -X POST -d '{"quiet":false}' >/dev/null
+until_ "run 1 wakes to running after approval wake" 20 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN1' --json | jq -r '.attempts[-1].phase')\" = running ]"
+kill "$ans_pid" 2>/dev/null || true
+wait "$ans_pid" 2>/dev/null || true
+ok "approval on suspended sandbox queued Answer(ttl_ms=120000) + Wake, showed waking, and resumed sandbox to running"
+
 step "complete run 1 (ordinary docket auto-closes -> keep_volume=false), reuse derived worker on run 2"
 yard_api "/complete" -X POST -d "{\"sandbox\":\"$SBX_NAME\",\"run\":\"$RUN1\",\"outcome\":\"exited\",\"exit\":0}" >/dev/null
 until_ "run 1 ends" 15 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN1' --json | jq -r .status)\" = ended ]"
@@ -252,6 +295,30 @@ yard_api "/complete" -X POST -d "{\"sandbox\":\"$SBX_NAME\",\"run\":\"$RUN3\",\"
 until_ "run 3 ends with enrollment-2 receipt" 15 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN3' --json | jq -r .status)\" = ended ]"
 [ "$(on a "$wh" run show "$RUN3" --json | jq -r .outcome)" = exited ] || fail "run 3 outcome != exited"
 ok "recreated sandbox minted a new receipt key, learned enrollment 2 from Welcome, and completed run 3 with a verified receipt"
+
+step "opt-in execution.auto_pools routes --auto to yard:rex-claude (default-off & os:macos safe)"
+prev_off=$(on a "$wh" run start --auto --repo acme/api --head "$SHA" --requires os:linux --preview --json "Preview default-off") || fail "preview default-off: $prev_off"
+jq -e '.candidates | all(.eligible == false)' <<<"$prev_off" >/dev/null || fail "default-off auto_pools unexpectedly eligible for os:linux: $prev_off"
+r_off=$(on a "$wh" run start --auto --repo acme/api --head "$SHA" --requires os:linux --json "Default-off auto run") || fail "start default-off: $r_off"
+RUN_OFF=$(jq -r .run.run <<<"$r_off")
+sleep 2
+[ "$(run_status "$RUN_OFF")" = queued ] || fail "default-off --auto --requires os:linux left queued: $(run_status "$RUN_OFF")"
+on a "$wh" run cancel "$RUN_OFF" --json </dev/null >/dev/null || fail "cancel default-off run"
+until_ "default-off run ends" 15 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN_OFF' --json | jq -r .status)\" = ended ]"
+
+echo '{"fleet": {"node": "studio", "prefix": "S"}, "execution": {"slots": 2, "auto_pools": ["yard:rex-claude"]}}' >"$t/a/settings.json"
+prev_mac=$(on a "$wh" run start --auto --repo acme/api --head "$SHA" --requires os:macos --preview --json "Preview macOS safety") || fail "preview macos: $prev_mac"
+jq -e '.candidates | any(.kind == "pool" and .label == "yard:rex-claude" and .eligible == false and (.reasons | index("os_mismatch") != null))' <<<"$prev_mac" >/dev/null || fail "macos preview did not exclude Linux yard pool: $prev_mac"
+
+r_auto=$(on a "$wh" run start --auto --repo acme/api --head "$SHA" --requires os:linux --json "Opted-in auto pool run") || fail "start opted-in auto: $r_auto"
+RUN_AUTO=$(jq -r .run.run <<<"$r_auto")
+until_ "opted-in --auto run reaches running on yard:rex-claude" 25 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN_AUTO' --json | jq -r '.attempts[-1].phase')\" = running ]"
+AUTO_POOL=$(db "SELECT pool FROM exec_attempts WHERE run_id = '$RUN_AUTO' AND n = 1")
+[ "$AUTO_POOL" = "yard:rex-claude" ] || fail "expected exec_attempts.pool='yard:rex-claude', got '$AUTO_POOL'"
+on a "$wh" run cancel "$RUN_AUTO" --json </dev/null >/dev/null || fail "cancel auto run"
+until_ "opted-in auto run ends" 20 bash -c "[ \"\$(WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' '$wh' run show '$RUN_AUTO' --json | jq -r .status)\" = ended ]"
+echo '{"fleet": {"node": "studio", "prefix": "S"}, "execution": {"slots": 2}}' >"$t/a/settings.json"
+ok "execution.auto_pools default-off keeps --auto off provider pools; opt-in routes os:linux to yard:rex-claude (exec_attempts.pool tracked) while excluding os:macos"
 
 api "/api/dockets/$D1/set" -X POST -d '{"status":"in_progress"}' >/dev/null || fail "reopen docket $D1 for run 4"
 r4=$(on a "$wh" run start --docket "$D1" --repo acme/api --head "$SHA" --pool yard:rex-claude --json "Run 4 for revoke check") || fail "start run 4: $r4"

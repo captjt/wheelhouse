@@ -639,7 +639,7 @@ mod tests {
         let c = worker_candidates(&workers);
         assert_eq!((values(&c), helps(&c)), (vec!["mbp".to_string()], vec!["embedded · active".to_string()]));
         // The commands are there to complete (M3).
-        assert_eq!(tab(&["wh", "run", ""]), ["start", "ls", "show", "why", "follow", "cancel", "retry", "resolve", "mark-lost", "help"]);
+        assert_eq!(tab(&["wh", "run", ""]), ["start", "ls", "show", "why", "follow", "cancel", "retry", "resolve", "mark-lost", "wake", "help"]);
         assert_eq!(tab(&["wh", "workers", ""]), ["ls", "show", "invite", "grant", "config", "drain", "undrain", "revoke", "help"]);
         assert_eq!(tab(&["wh", "worker", ""]), ["serve", "enroll", "status", "rotate", "leave", "help"]);
         assert_eq!(tab(&["wh", "pools", ""]), ["ls", "show", "set", "rm", "help"]);

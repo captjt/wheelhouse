@@ -2502,7 +2502,7 @@ fn verdicts(
                         && let Ok(step) = tr::step(&a.attempt(), &Event::Reconcile(Evidence::Live), Actor::Observer)
                     {
                         admit::apply(tx, s, &run, &a, step, Effects::default())?;
-                    } else if a.phase == AttemptPhase::Suspended
+                    } else if matches!(a.phase, AttemptPhase::Suspended | AttemptPhase::Waking)
                         && let Some(pane) = live_pane
                     {
                         // A woken sandbox registers with the
@@ -2542,7 +2542,13 @@ fn verdicts(
                 && let (Some(run), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?)
                 && matches!(
                     a.phase,
-                    AttemptPhase::Starting | AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Finishing | AttemptPhase::Unknown
+                    AttemptPhase::Starting
+                        | AttemptPhase::Running
+                        | AttemptPhase::Waiting
+                        | AttemptPhase::Suspended
+                        | AttemptPhase::Waking
+                        | AttemptPhase::Finishing
+                        | AttemptPhase::Unknown
                 )
             {
                 reconcile_sandbox_missing(tx, s, &run, &a, at)?;
@@ -3273,11 +3279,16 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         if let Stream::Attempt { attempt } = t.stream {
             // Clear offer/reserved in-memory tracking once an attempt moves
             // past the pre-bind phases or ends.
-            if let Ok(Some(a)) = cs::attempt(core.store.conn(), attempt)
-                && !matches!(a.phase, AttemptPhase::Offered | AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Stopping)
-            {
-                links.clear_offer_tracking(attempt);
-                core.runs.clear_offer_queued(attempt);
+            if let Ok(Some(a)) = cs::attempt(core.store.conn(), attempt) {
+                if !matches!(a.phase, AttemptPhase::Offered | AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Stopping) {
+                    links.clear_offer_tracking(attempt);
+                    core.runs.clear_offer_queued(attempt);
+                }
+                if a.phase == AttemptPhase::Ended
+                    && let Some(pid) = a.provider_id
+                {
+                    links.poke(&cs::provider_principal(pid));
+                }
             }
             core.runs.changed(attempt.run);
         }

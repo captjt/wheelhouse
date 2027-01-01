@@ -199,6 +199,9 @@ pub struct Runs {
     /// When each pending Offer was committed this boot: `(mono_ms, worker_exchange_seq)`
     /// on the hub's clock, for early withdrawal of unanswered offers.
     offer_queued: HashMap<AttemptRef, (u64, u64)>,
+    /// When each `Waking` sandbox attempt was first observed waking (`Clock::mono_ms`),
+    /// so stalled wakes move to `Unknown` past `execution.sandbox_start_after` on a monotonic clock.
+    waking_since: HashMap<AttemptRef, u64>,
     /// Workers that lost an unacked Offer to early withdrawal, keyed by their `exchange_seq`
     /// at withdrawal: treated as unreachable by the scheduler until they exchange
     /// again so withdrawn offers never bounce to another silent worker.
@@ -788,7 +791,7 @@ pub fn snapshot(c: &rusqlite::Connection) -> Result<Snapshot> {
 /// demand, nor one whose current attempt hasn't ended.
 pub fn snapshot_on(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<(Snapshot, Vec<Demand>)> {
     let mut snap = snapshot_of(c, f, s)?;
-    let demand = demand_of(c, f, &mut snap)?;
+    let demand = demand_of(c, f, s, &mut snap)?;
     Ok((snap, demand))
 }
 
@@ -839,7 +842,7 @@ fn snapshot_of(c: &rusqlite::Connection, f: &Facts, s: &Settings) -> Result<Snap
         min_disk_mb: e.min_disk_mb,
         declined_for_ms: e.declined_for_ms,
     };
-    Ok(Snapshot { embedded, workers, pools, host_pools, accounts, runtimes, hosts: BTreeMap::new(), active, locked, tuning })
+    Ok(Snapshot { embedded, workers, pools, host_pools, accounts, runtimes, hosts: BTreeMap::new(), active, locked, auto_pools: e.auto_pools.clone(), tuning })
 }
 
 /// Every worker not revoked, as a candidate: its grant, capabilities and
@@ -945,18 +948,24 @@ fn nothing_capable() -> crate::execution::worker::Capabilities {
 fn pools_of(c: &rusqlite::Connection, f: &Facts, stale_after_ms: u64, charges: &BTreeMap<String, u64>) -> Result<Vec<scheduler::PoolCandidate>> {
     use crate::execution::worker::{Grant, TrustClass};
     let charge = |class: &str| u32::try_from(charges.get(class).copied().unwrap_or(0)).unwrap_or(u32::MAX);
-    // Count offered/reserved/preparing attempts per provider pool (via run spec placement).
+    // Count offered/reserved/preparing attempts per provider pool (reading `a.pool`
+    // first so `Placement::Auto` offers are tracked, falling back to `Placement::Pool`
+    // on `r.spec` for legacy rows written before `exec_attempts.pool`).
     let mut preparing: BTreeMap<(String, String), u32> = BTreeMap::new();
     {
         let mut st = c.prepare(
-            "SELECT a.provider_id, r.spec FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id
+            "SELECT a.provider_id, a.pool, r.spec FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id
              WHERE a.provider_id IS NOT NULL AND a.phase IN ('offered', 'reserved', 'preparing')",
         )?;
-        let rows: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        for (pid, spec_str) in rows {
-            if let Ok(spec) = serde_json::from_str::<RunSpec>(&spec_str)
-                && let Placement::Pool { pool, .. } = spec.placement
-            {
+        let rows: Vec<(String, Option<String>, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (pid, pool_col, spec_str) in rows {
+            let pool = pool_col.or_else(|| {
+                serde_json::from_str::<RunSpec>(&spec_str).ok().and_then(|spec| match spec.placement {
+                    Placement::Pool { pool, .. } => Some(pool),
+                    _ => None,
+                })
+            });
+            if let Some(pool) = pool {
                 *preparing.entry((pid, pool)).or_default() += 1;
             }
         }
@@ -1014,6 +1023,7 @@ fn host_pools_of(c: &rusqlite::Connection) -> Result<BTreeMap<String, scheduler:
 /// The workers and host pools as `scheduler::any_other` reads them, with
 /// no settings and no link facts (rows 1 and 3 to 11 don't read them): for
 /// admission's per-worker permanent failure.
+#[allow(dead_code)]
 pub fn candidates(c: &rusqlite::Connection) -> Result<(Vec<Candidate>, BTreeMap<String, scheduler::HostPool>)> {
     let f = Facts {
         clock: Arc::new(crate::clock::SystemClock),
@@ -1029,11 +1039,40 @@ pub fn candidates(c: &rusqlite::Connection) -> Result<(Vec<Candidate>, BTreeMap<
     Ok((workers_of(c, &f, 0, &cs::charges(c)?)?, host_pools_of(c)?))
 }
 
+/// Like [`candidates`], also returning provider pools and the effective opted-in
+/// `auto_pools` set for `run` so `scheduler::any_other_with_pools` accounts for
+/// opted-in provider pools when a host worker permanently declines a run.
+#[allow(clippy::type_complexity)]
+pub fn candidates_with_pools(
+    c: &rusqlite::Connection,
+    run: &RunRow,
+    spec: &RunSpec,
+) -> Result<(Vec<Candidate>, BTreeMap<String, scheduler::HostPool>, Vec<scheduler::PoolCandidate>, BTreeSet<String>)> {
+    let f = Facts {
+        clock: Arc::new(crate::clock::SystemClock),
+        now_mono_ms: 0,
+        now: String::new(),
+        embedded_linked: true,
+        links: BTreeMap::new(),
+        provider_links: BTreeMap::new(),
+        held: BTreeMap::new(),
+        fair: Default::default(),
+        pass: 0,
+    };
+    let charges = cs::charges(c)?;
+    let s = Settings::last();
+    let auto_pools = match &spec.workspace {
+        WorkspaceSpec::Git { repo, .. } => s.exec.repo_auto_pools_for(repo, &run.origin, spec.role.kind).cloned().unwrap_or_else(|| s.exec.auto_pools.clone()),
+        _ => s.exec.auto_pools.clone(),
+    };
+    Ok((workers_of(c, &f, 0, &charges)?, host_pools_of(c)?, pools_of(c, &f, 0, &charges)?, auto_pools))
+}
+
 /// Every queued run the plan may take, oldest place first.
 /// Each basic run's host's Rex `host_id`, as its accept recorded it
 /// (its policy's `instance`), goes into `snap.hosts`, so a Rex enrolled as a
 /// worker since then waits `identity_conflict` (one driver per Rex).
-fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &mut Snapshot) -> Result<Vec<Demand>> {
+fn demand_of(c: &rusqlite::Connection, f: &Facts, s: &Settings, snap: &mut Snapshot) -> Result<Vec<Demand>> {
     let busy: BTreeSet<String> = c
         .prepare(
             "SELECT r.run_id FROM exec_runs r JOIN exec_attempts a ON a.run_id = r.run_id AND a.n = r.current_n
@@ -1066,6 +1105,10 @@ fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &mut Snapshot) -> Result
         let since = r.queued_at.clone().unwrap_or_else(|| r.updated_at.clone());
         let (lineage_home, lineage_exclude, lineage_parked, lineage_moving) = lineage_demand_fields(c, writer.as_deref())?;
         let needs = super::results::policy_features(&r.policy());
+        let auto_pools = match &spec.workspace {
+            WorkspaceSpec::Git { repo, .. } => s.exec.repo_auto_pools_for(repo, &r.origin, spec.role.kind).cloned(),
+            _ => None,
+        };
         out.push(Demand {
             run: r.run_id,
             revision: r.revision,
@@ -1080,6 +1123,7 @@ fn demand_of(c: &rusqlite::Connection, f: &Facts, snap: &mut Snapshot) -> Result
             lineage_moving,
             needs,
             writer_key: writer,
+            auto_pools,
             docket: r.docket.clone(),
             spec,
         });
@@ -1277,11 +1321,34 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
             prov_due.push((me, p, label, "whose offer expired".to_string(), ReasonCode::OfferExpired));
         }
     }
+    let at = clock.wall();
+    // Stalled `Waking` sandbox attempts past `execution.sandbox_start_after`:
+    // track monotonic wake start on `core.runs.waking_since` so NTP jumps or
+    // simulated clocks never spuriously expire wakes; move `Waking -> Unknown`
+    // via A22 (`Reconcile(Doubt)`, `SandboxStartTimeout`).
+    let waking_due: Vec<AttemptRef> = {
+        let mut st = core.store.conn().prepare("SELECT run_id, n FROM exec_attempts WHERE phase = 'waking'")?;
+        let active: Vec<AttemptRef> = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(run, n)| RunId::parse(&run).ok().map(|run| AttemptRef { run, n }))
+            .collect();
+        let active_set: BTreeSet<AttemptRef> = active.iter().copied().collect();
+        core.runs.waking_since.retain(|me, _| active_set.contains(me));
+        let mut expired = Vec::new();
+        for me in active {
+            let since = *core.runs.waking_since.entry(me).or_insert(now_mono);
+            if now_mono.saturating_sub(since) >= start_allowance {
+                expired.push(me);
+            }
+        }
+        expired
+    };
     let sweep_closed = super::providers::has_closed_docket_sandboxes(core.store.conn())?;
-    if due.is_empty() && prov_due.is_empty() && !sweep_closed {
+    if due.is_empty() && prov_due.is_empty() && waking_due.is_empty() && !sweep_closed {
         return Ok(Vec::new());
     }
-    let at = clock.wall();
     let ((moved, release_providers), _) = core.commit(&[Who::Hub], |tx, s| {
         let mut moved = Vec::new();
         for (me, w, label, why, counted, reason) in &due {
@@ -1294,11 +1361,23 @@ pub fn withdraw_with(core: &mut Core, clock: &dyn Clock, settings: &Settings) ->
                 moved.push(*me);
             }
         }
+        for &me in &waking_due {
+            let (Some(r), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
+            if a.phase != AttemptPhase::Waking {
+                continue;
+            }
+            if let Ok(step) = tr::step(&a.attempt(), &Event::Reconcile(tr::Evidence::Doubt), Actor::Observer) {
+                admit::apply(tx, s, &r, &a, step, Effects { reason: Some(ReasonCode::SandboxStartTimeout), at: Some(at.clone()), ..Default::default() })?;
+                say!("runs: {}.{} stalled waking past sandbox_start_after: moved to unknown", r.alias(), a.n);
+                moved.push(me);
+            }
+        }
         let release_providers = if sweep_closed { super::providers::sweep_closed_docket_sandboxes(tx.conn(), &at)? } else { Vec::new() };
         Ok((moved, release_providers))
     })?;
     for me in &moved {
         core.runs.offer_queued.remove(me);
+        core.runs.waking_since.remove(me);
         core.workers.clear_offer_tracking(*me);
         core.runs.changed(me.run);
         for &(vme, w, seq) in &v18_workers {
@@ -1742,17 +1821,27 @@ fn offer_in(
             let begin = tr::begin(AttemptKind::Remote);
             cs::insert_provider_attempt(
                 c,
-                &cs::NewProviderAttempt { run_id: o.run, n, provider_id: *provider, offer_id: offer, workspace_key: &key, placement: Some(&placement), at },
+                &cs::NewProviderAttempt { run_id: o.run, n, provider_id: *provider, pool: Some(pool), offer_id: offer, workspace_key: &key, placement: Some(&placement), at },
             )?;
             cs::allocate(c, me, &pclass, spec.resources.slots, "provisional", at)?;
             for a in &applying {
                 cs::allocate(c, me, &cs::permit_class(&a.name), 1, "provisional", at)?;
             }
+            let affinity_key = if matches!(spec.workspace, WorkspaceSpec::Git { mode: IsolationMode::Blind, .. }) || po.affinity == crate::execution::worker::Affinity::None {
+                format!("run:{}", r.run_id.hex())
+            } else if po.affinity == crate::execution::worker::Affinity::Lineage {
+                match &spec.workspace {
+                    WorkspaceSpec::Git { repo, lineage: Some(lin), .. } if !lin.is_empty() => format!("git:{repo}:writable:{lin}"),
+                    _ => r.docket.clone(),
+                }
+            } else {
+                r.docket.clone()
+            };
             let body = Command::ReserveCapacity(wire::ReserveCapacity {
                 offer,
                 attempt: me,
                 pool: pool.clone(),
-                affinity_key: r.docket.clone(),
+                affinity_key,
                 resources: spec.resources.clone(),
                 ttl_ms: wire::Tuning::default().offer_ttl_ms,
             });
@@ -2508,7 +2597,7 @@ fn fill_session(core: &mut Core, run: RunId) -> Result<()> {
     let Some(n) = cs::run(c, run)?.and_then(|r| r.current_n) else { return Ok(()) };
     let me = AttemptRef { run, n };
     let Some(a) = cs::attempt(c, me)? else { return Ok(()) };
-    let runs = matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Finishing);
+    let runs = matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Waking | AttemptPhase::Finishing);
     if a.kind != AttemptKind::Embedded || !runs {
         return Ok(());
     }
@@ -2549,7 +2638,7 @@ pub fn bound_now(c: &rusqlite::Connection, run: RunId) -> Result<Option<Bound>> 
         }));
     };
     Ok(match a.phase {
-        AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Finishing => {
+        AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Waking | AttemptPhase::Finishing => {
             let b = cs::binding_of(c, a.attempt_ref())?.and_then(|b| b.binding());
             b.map(|binding| {
                 let created = crate::runtime::Created { session_id: binding.session.clone(), window_id: binding.window.clone(), block_id: binding.block.clone() };
@@ -2608,6 +2697,8 @@ struct After {
     forget: Vec<String>,
     /// Attempts ended in this commit whose in-memory offer tracking must be cleared.
     ended_attempts: Vec<AttemptRef>,
+    /// Providers to poke after queueing `Wake` for a canceled suspended/waking sandbox.
+    wake_providers: Vec<ProviderId>,
     outbox: bool,
 }
 
@@ -2896,12 +2987,15 @@ fn cancel_tx(
         && let Some(w) = a.worker_id
     {
         // An agent that never ran has no pane to keep.
-        let close = req.pane == Pane::Close || !matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Unknown);
+        let close =
+            req.pane == Pane::Close || !matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Waking | AttemptPhase::Unknown);
         let body = Command::Cancel(wire::Cancel { attempt: a.attempt_ref(), generation: binding.as_ref().map(|b| b.generation), reason: reason_code, close_pane: close });
         cs::outbox_push(tx.conn(), &cs::worker_principal(w), Lane::Control, Some(a.attempt_ref()), Some(applied.attempt.revision), body, &at)?;
-        // If canceling a Suspended sandbox, wake it so it receives the Cancel.
-        if a.phase == AttemptPhase::Suspended {
-            let _ = super::providers::wake_sandbox(tx.conn(), w, &at)?;
+        // If canceling a Suspended or Waking sandbox, wake it so it receives the Cancel.
+        if matches!(a.phase, AttemptPhase::Suspended | AttemptPhase::Waking)
+            && let Some(p) = super::providers::wake_sandbox(tx.conn(), w, &at)?
+        {
+            after.wake_providers.push(p);
         }
         after.outbox = true;
     } else if let Some((session, block)) = pane {
@@ -2932,6 +3026,9 @@ fn finish_cancel(core: &mut Core, run: RunId, after: After) {
     }
     if after.outbox {
         core.runs.outbox.notify_waiters();
+    }
+    for p in &after.wake_providers {
+        core.workers.poke(&cs::provider_principal(*p));
     }
     core.runs.changed(run);
     core.runs.wake();
@@ -3005,6 +3102,8 @@ pub fn cancel_for_share(core: &mut Core, docket: &str, to: &str) -> Result<Vec<S
 pub fn finish(shared: &Shared, _by: &Submitter, run: RunId) -> Result<RunState, ApiError> {
     let mut close_pane: Option<(String, String)> = None;
     let mut outbox = false;
+    let mut wake_worker: Option<WorkerId> = None;
+    let mut wake_provider: Option<ProviderId> = None;
     let state = {
         let mut core = shared.lock();
         let at = core.clock.wall();
@@ -3051,7 +3150,13 @@ pub fn finish(shared: &Shared, _by: &Submitter, run: RunId) -> Result<RunState, 
                 if let Some(w) = a.worker_id {
                     let body = Command::Finish(wire::Finish { attempt: me, generation: b.generation });
                     match cs::outbox_push(c, &cs::worker_principal(w), Lane::Control, Some(me), Some(a.revision), body, &at) {
-                        Ok(_) => outbox = true,
+                        Ok(_) => {
+                            outbox = true;
+                            wake_worker = Some(w);
+                            if matches!(a.phase, AttemptPhase::Suspended | AttemptPhase::Waking) {
+                                wake_provider = super::providers::wake_sandbox(c, w, &at)?;
+                            }
+                        }
                         Err(cs::OutboxError::UnsupportedFeature { feature, .. }) => {
                             return Err(Refused(api_error(ErrorCode::UnsupportedFeature, format!("Worker {} lacks {feature}.", w.short()))).into());
                         }
@@ -3073,6 +3178,13 @@ pub fn finish(shared: &Shared, _by: &Submitter, run: RunId) -> Result<RunState, 
         };
         if outbox {
             core.runs.outbox.notify_waiters();
+            if let Some(w) = wake_worker {
+                core.workers.poke(&cs::worker_principal(w));
+            }
+            if let Some(p) = wake_provider {
+                core.workers.poke(&cs::provider_principal(p));
+                core.live_changed();
+            }
         }
         core.runs.changed(run);
         core.runs.wake();
@@ -3125,11 +3237,15 @@ pub async fn refresh(shared: &Shared, attempt: AttemptRef, head: crate::executio
 
     let mut core = shared.lock();
     let at = core.clock.wall();
+    let mut wake_provider = None;
     let pushed = core.store.write(|tx| {
         let c = tx.conn();
         let Some(a) = cs::attempt(c, attempt)? else { return Ok(false) };
         if a.phase == AttemptPhase::Ended || a.worker_id != Some(worker) {
             return Ok(false);
+        }
+        if matches!(a.phase, AttemptPhase::Suspended | AttemptPhase::Waking) {
+            wake_provider = super::providers::wake_sandbox(c, worker, &at)?;
         }
         let body = Command::Refresh(wire::Refresh { attempt, source, head, git_ref: git_ref.to_string() });
         cs::outbox_push(c, &cs::worker_principal(worker), Lane::Run, Some(attempt), Some(a.revision), body, &at).map_err(|e| anyhow!("{e}"))?;
@@ -3137,6 +3253,12 @@ pub async fn refresh(shared: &Shared, attempt: AttemptRef, head: crate::executio
     })?;
     if pushed {
         core.runs.outbox.notify_waiters();
+        core.workers.poke(&cs::worker_principal(worker));
+        if let Some(p) = wake_provider {
+            core.workers.poke(&cs::provider_principal(p));
+            core.runs.changed(attempt.run);
+            core.live_changed();
+        }
     }
     Ok(())
 }

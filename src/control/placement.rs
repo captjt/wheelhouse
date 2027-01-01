@@ -287,6 +287,10 @@ pub fn preview_on(c: &Connection, f: &Facts, s: &Settings, spec: &RunSpec) -> Re
     let run = RunId(Id128::from_bytes([0; 16]));
     let writer = dispatch::writer_key(&spec.workspace, run);
     let (lineage_home, lineage_exclude, lineage_parked, lineage_moving) = dispatch::lineage_demand_fields(c, writer.as_deref())?;
+    let auto_pools = match &spec.workspace {
+        crate::execution::spec::WorkspaceSpec::Git { repo, .. } => s.exec.repo_auto_pools_for(repo, "", spec.role.kind).cloned(),
+        _ => None,
+    };
     let d = Demand {
         run,
         revision: 0,
@@ -306,6 +310,7 @@ pub fn preview_on(c: &Connection, f: &Facts, s: &Settings, spec: &RunSpec) -> Re
         needs: Default::default(),
         declined: Vec::new(),
         writer_key: writer,
+        auto_pools,
     };
     let mut x = scheduler::preview(&snap, &d, &f.fair);
     x.at = f.now.clone();
@@ -345,8 +350,9 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
         worker: None,
         pool: None,
         label: "Auto".into(),
-        // As for a pool: some worker reachable and active.
-        reachable: snap.workers.iter().any(|c| c.reachable && c.state == WorkerState::Active),
+        // As for a pool: some worker reachable and active, or an opted-in auto provider pool reachable and active.
+        reachable: snap.workers.iter().any(|c| c.reachable && c.state == WorkerState::Active)
+            || snap.pools.iter().any(|p| snap.auto_pools.contains(&p.pool) && p.reachable && p.state == WorkerState::Active),
         slots: None,
         members: Vec::new(),
         note: "the best worker for each run".into(),

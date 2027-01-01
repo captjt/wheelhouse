@@ -161,16 +161,19 @@ pub fn apply(tx: &mut Tx<'_>, s: &mut Signer<'_>, run: &RunRow, a: &AttemptRow, 
         c.execute("UPDATE exec_allocations SET state = 'claimed', updated_at = ?3 WHERE run_id = ?1 AND n = ?2 AND state = 'provisional'", params![me.run.hex(), me.n, at])?;
     }
     // A16 releases only `slot:<worker>` and keeps `pool:` (a paused sandbox
-    // still counts against the pool's `max`), permits, and workspace. Any edge
-    // out of Suspended to a phase that charges a slot (woken: A17, A17w;
-    // Unknown: A22; Quarantined: A26; Stopping: A20) charges `slot:<worker>`
-    // again.
+    // still counts against the pool's `max`), permits, and workspace. A16w
+    // transitions Suspended -> Waking without charging `slot:<worker>` yet.
+    // Any edge out of Suspended or Waking to a phase that charges a slot
+    // (woken: A17, A17w; Unknown: A22; Quarantined: A26; Stopping: A20)
+    // charges `slot:<worker>` again.
     if step.edge == Edge::A16 {
         c.execute("UPDATE exec_attempts SET obs_quality = 'suspended', obs_reason = 'paused', obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![me.run.hex(), me.n, at])?;
         if let Some(w) = a.worker_id {
             cs::release_class(c, me, &cs::slot_class(w), &at)?;
         }
-    } else if a.phase == AttemptPhase::Suspended && step.to != AttemptPhase::Suspended {
+    } else if step.edge == Edge::A16w {
+        c.execute("UPDATE exec_attempts SET obs_quality = 'waking', obs_reason = 'waking', obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![me.run.hex(), me.n, at])?;
+    } else if matches!(a.phase, AttemptPhase::Suspended | AttemptPhase::Waking) && !matches!(step.to, AttemptPhase::Suspended | AttemptPhase::Waking) {
         if matches!(step.edge, Edge::A17 | Edge::A17w) {
             c.execute("UPDATE exec_attempts SET obs_quality = 'current', obs_reason = NULL, obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![me.run.hex(), me.n, at])?;
         }
@@ -888,10 +891,10 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
                 Err(e) => return refused(e.reason.into()),
             };
             let pool_caps = cs::provider(c, provider)?.and_then(|p| p.pools).and_then(|s| serde_json::from_str::<Vec<wire::PoolOffer>>(&s).ok()).and_then(|offers| {
-                let want = match run.spec().ok()?.placement {
-                    crate::execution::spec::Placement::Pool { pool, .. } => pool,
-                    _ => return None,
-                };
+                let want = a.pool.clone().or_else(|| match run.spec().ok()?.placement {
+                    crate::execution::spec::Placement::Pool { pool, .. } => Some(pool),
+                    _ => None,
+                })?;
                 offers.into_iter().find(|o| o.pool == want).map(|o| o.capabilities)
             });
             let enrollment = super::providers::upsert_sandbox_worker(c, provider, &sandbox, worker, Some(&receipt_key), receipt_pubkey_col.as_deref(), pool_caps.as_ref(), at)?;
@@ -959,7 +962,7 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
         EventBody::SandboxSuspended { sandbox } => {
             let worker = cs::sandbox_worker_by(c, provider, &sandbox)?.map(|w| w.worker_id).unwrap_or_else(|| super::enroll::sandbox_worker(provider, &sandbox));
             let rows: Vec<(String, u32)> = {
-                let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND phase IN ('running', 'waiting')")?;
+                let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND phase IN ('running', 'waiting', 'waking')")?;
                 st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
             };
             for (run_hex, n) in rows {
@@ -973,8 +976,19 @@ fn admit_provider(tx: &mut Tx<'_>, s: &mut Signer<'_>, provider: ProviderId, ev:
         }
         EventBody::SandboxResumed { sandbox } => {
             let worker = cs::sandbox_worker_by(c, provider, &sandbox)?.map(|w| w.worker_id).unwrap_or_else(|| super::enroll::sandbox_worker(provider, &sandbox));
-            c.execute(
-                "UPDATE exec_attempts SET obs_quality = 'unknown', obs_reason = 'woken', obs_at = ?2 WHERE worker_id = ?1 AND phase = 'suspended'",
+            let rows: Vec<(String, u32)> = {
+                let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND phase = 'suspended'")?;
+                st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+            };
+            for (run_hex, n) in rows {
+                let me = AttemptRef { run: crate::execution::ids::RunId::parse(&run_hex).map_err(|e| anyhow!("{e}"))?, n };
+                let (Some(run), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?) else { continue };
+                if let Ok(step) = tr::step(&a.attempt(), &Event::WakeRequested, Actor::Observer) {
+                    apply(tx, s, &run, &a, step, Effects { at: Some(at.to_string()), ..Default::default() })?;
+                }
+            }
+            tx.conn().execute(
+                "UPDATE exec_attempts SET obs_quality = 'waking', obs_reason = 'woken', obs_at = ?2 WHERE worker_id = ?1 AND phase = 'waking'",
                 params![worker.hex(), at],
             )?;
             Ok((Disposition::Admitted, None, None))
@@ -1379,7 +1393,7 @@ fn admit_one(
     // Only for a live attempt: an Ended or Quarantined one refuses it
     // (`no_edge`), as before (R2-8).
     if let EventBody::Bound { binding: b } = &body
-        && matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Finishing)
+        && matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Waking | AttemptPhase::Finishing)
         && let Some(row) = cs::binding(tx.conn(), b.binding)?
         && row.session.is_none()
         && row.block.as_deref() == Some(b.block.as_str())
@@ -1514,13 +1528,19 @@ fn admit_one(
     if a.kind == AttemptKind::Remote && matches!(step.edge, Edge::A19 | Edge::A21 | Edge::A21u) && ran {
         super::agent_tx::status_on_release(tx, s, &run.docket, "done")?;
     }
-    // Decide `keep_volume` from the docket's state AFTER A19's
-    // status rule runs: an ordinary docket closes `done` when its last run ends,
-    // releasing its sandbox (`keep_volume: false`) at once; Review and Build
-    // dockets stay open (`keep_volume: true`) until closed or dropped later.
+    // Decide `keep_volume` from the workspace isolation mode and docket state AFTER
+    // A19's status rule runs:
+    // - Blind-review sandboxes are ephemeral: immediately reclaim their PVCs with
+    //   `keep_volume: false, reason: "blind_run_ended"` so they never linger until
+    //   the PR docket closes.
+    // - Ordinary dockets auto-close `done` -> `keep_volume: false`.
+    // - Interactive/writable runs on open dockets keep their volume (`keep_volume: true`)
+    //   until closed or dropped later.
     if step.to == AttemptPhase::Ended && a.provider_id.is_some() {
-        let keep_volume = tx.state(&run.docket)?.is_some_and(|st| st.is_open());
-        let _ = super::providers::release_sandbox_if_idle(tx.conn(), worker, keep_volume, at)?;
+        let is_blind =
+            run.spec().ok().is_some_and(|sp| matches!(sp.workspace, crate::execution::spec::WorkspaceSpec::Git { mode: crate::execution::spec::IsolationMode::Blind, .. }));
+        let (keep_volume, reason) = if is_blind { (false, Some("blind_run_ended".to_string())) } else { (tx.state(&run.docket)?.is_some_and(|st| st.is_open()), None) };
+        let _ = super::providers::release_sandbox_if_idle_with_reason(tx.conn(), worker, keep_volume, reason, at)?;
     }
     follow_up(tx, s, &run, &applied, step, &body)?;
     // The entry it produced; or, when its docket was shared after the fact,
@@ -1724,8 +1744,8 @@ fn declined_fate(c: &rusqlite::Connection, run: &RunRow, worker: WorkerId, reaso
     let now = crate::time::now_ms(); // only for `declined`'s ages, which this doesn't read
     let mut excluded: std::collections::BTreeSet<WorkerId> = super::dispatch::declined(c, run, &now)?.into_iter().filter(|d| d.permanent).map(|d| d.worker).collect();
     excluded.insert(worker);
-    let (workers, pools) = super::dispatch::candidates(c)?;
-    Ok(if crate::scheduler::any_other(&workers, &pools, &spec, &excluded) { (true, false) } else { (false, true) })
+    let (workers, pools, provider_pools, auto_pools) = super::dispatch::candidates_with_pools(c, run, &spec)?;
+    Ok(if crate::scheduler::any_other_with_pools(&workers, &pools, &provider_pools, &auto_pools, &spec, &excluded) { (true, false) } else { (false, true) })
 }
 
 /// A remote worker's receipt, checked (A19): it names this attempt and

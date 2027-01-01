@@ -21,6 +21,14 @@ pub struct Repo {
     pub checks: Vec<CheckSpec>,
     /// Per-repo placement: `auto`, `pool:<name>`, or `pin:<label>`.
     pub placement: Option<String>,
+    /// Per-repo override of provider pools opted into `auto` placement.
+    pub auto_pools: Option<Vec<String>>,
+    /// Per-repo placement override for pre-reviewers (defaults to `placement`).
+    pub prereview_placement: Option<String>,
+    /// Per-repo placement override for builders (defaults to `placement`).
+    pub builder_placement: Option<String>,
+    /// Per-repo placement override for checkers (defaults to `placement`).
+    pub checker_placement: Option<String>,
     /// Per-repo worker requirements (labels/tools).
     pub requires: Vec<String>,
 }
@@ -28,13 +36,31 @@ pub struct Repo {
 impl Repo {
     /// Resolve this repo's `placement` and `requires` into a [`RawPlacement`]
     /// for Build's dispatched roles.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn raw_placement(&self, c: &rusqlite::Connection) -> Result<crate::execution::spec::RawPlacement> {
+        self.raw_placement_str(c, self.placement.as_deref())
+    }
+
+    /// Resolve the role-specific placement (`prereview_placement`,
+    /// `builder_placement`, `checker_placement`, defaulting to `placement`).
+    pub fn raw_placement_for(&self, c: &rusqlite::Connection, role: crate::execution::spec::RoleKind) -> Result<crate::execution::spec::RawPlacement> {
+        use crate::execution::spec::RoleKind;
+        let effective = match role {
+            RoleKind::Reviewer => self.prereview_placement.as_deref().or(self.placement.as_deref()),
+            RoleKind::Builder => self.builder_placement.as_deref().or(self.placement.as_deref()),
+            RoleKind::Checker => self.checker_placement.as_deref().or(self.placement.as_deref()),
+            _ => self.placement.as_deref(),
+        };
+        self.raw_placement_str(c, effective)
+    }
+
+    fn raw_placement_str(&self, c: &rusqlite::Connection, placement: Option<&str>) -> Result<crate::execution::spec::RawPlacement> {
         use crate::execution::ids::WorkerId;
         use crate::execution::spec::RawPlacement;
         use rusqlite::OptionalExtension;
 
         let reqs = self.requires.clone();
-        match self.placement.as_deref() {
+        match placement {
             None | Some("auto") => Ok(RawPlacement::Auto { requires: reqs }),
             Some(s) if s.starts_with("pool:") => {
                 let pool = s.strip_prefix("pool:").unwrap_or_default().to_string();
@@ -182,7 +208,19 @@ pub fn from_value(path: Option<PathBuf>, raw: Value, review: Option<&crate::revi
         for (slug, r) in &rc.repos {
             repos.insert(
                 slug.clone(),
-                Repo { checkout: r.checkout.clone(), notes: r.notes.clone(), base: None, plan: None, checks: Vec::new(), placement: None, requires: Vec::new() },
+                Repo {
+                    checkout: r.checkout.clone(),
+                    notes: r.notes.clone(),
+                    base: None,
+                    plan: None,
+                    checks: Vec::new(),
+                    placement: None,
+                    auto_pools: None,
+                    prereview_placement: None,
+                    builder_placement: None,
+                    checker_placement: None,
+                    requires: Vec::new(),
+                },
             );
         }
     }
@@ -211,16 +249,42 @@ pub fn from_value(path: Option<PathBuf>, raw: Value, review: Option<&crate::revi
             Value::Null => None,
             other => bail!("repos[\"{slug}\"].plan is full, summary, off or false, not {other}"),
         };
-        let placement = match &r["placement"] {
-            Value::Null => prev.as_ref().and_then(|p| p.placement.clone()),
-            Value::String(s) => {
-                let s = s.trim();
-                if !crate::settings::registry::placement_setting_ok(s) {
-                    bail!("repos[\"{slug}\"].placement {s:?} isn't valid: use auto, pool:<name>, or pin:<label>");
+        let parse_opt_placement = |field: &str, fallback: Option<String>| -> Result<Option<String>> {
+            match &r[field] {
+                Value::Null => Ok(fallback),
+                Value::String(s) => {
+                    let s = s.trim();
+                    if s.is_empty() {
+                        return Ok(None);
+                    }
+                    if !crate::settings::registry::placement_setting_ok(s) {
+                        bail!("repos[\"{slug}\"].{field} {s:?} isn't valid: use auto, pool:<name>, or pin:<label>");
+                    }
+                    Ok(Some(s.to_string()))
                 }
-                Some(s.to_string())
+                other => bail!("repos[\"{slug}\"].{field} must be a string, not {other}"),
             }
-            other => bail!("repos[\"{slug}\"].placement must be a string, not {other}"),
+        };
+        let placement = parse_opt_placement("placement", prev.as_ref().and_then(|p| p.placement.clone()))?;
+        let prereview_placement = parse_opt_placement("prereview_placement", prev.as_ref().and_then(|p| p.prereview_placement.clone()))?;
+        let builder_placement = parse_opt_placement("builder_placement", prev.as_ref().and_then(|p| p.builder_placement.clone()))?;
+        let checker_placement = parse_opt_placement("checker_placement", prev.as_ref().and_then(|p| p.checker_placement.clone()))?;
+        let auto_pools = match &r["auto_pools"] {
+            Value::Null => prev.as_ref().and_then(|p| p.auto_pools.clone()),
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str().map(str::trim) else {
+                        bail!("repos[\"{slug}\"].auto_pools entries must be strings (<provider>:<pool>), not {item}");
+                    };
+                    if !crate::settings::registry::auto_pool_ok(s) {
+                        bail!("repos[\"{slug}\"].auto_pools: {s:?} isn't a provider pool name (<provider>:<pool>)");
+                    }
+                    out.push(s.to_string());
+                }
+                Some(out)
+            }
+            other => bail!("repos[\"{slug}\"].auto_pools must be a list of <provider>:<pool> strings, not {other}"),
         };
         let requires = if r["requires"].is_array() { strings(&r["requires"]) } else { prev.as_ref().map(|p| p.requires.clone()).unwrap_or_default() };
         repos.insert(
@@ -232,6 +296,10 @@ pub fn from_value(path: Option<PathBuf>, raw: Value, review: Option<&crate::revi
                 plan,
                 checks: checks(&r["checks"]).map_err(|e| anyhow::anyhow!("repos[\"{slug}\"].{e}"))?,
                 placement,
+                auto_pools,
+                prereview_placement,
+                builder_placement,
+                checker_placement,
                 requires,
             },
         );

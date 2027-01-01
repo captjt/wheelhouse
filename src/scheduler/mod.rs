@@ -83,6 +83,8 @@ pub struct Demand {
     pub declined: Vec<Declined>,
     /// The workspace key it needs while it waits, for `Snapshot::locked` (M4's writable lineages).
     pub writer_key: Option<String>,
+    /// Per-run override of provider pools opted into `Placement::Auto` (when `Some`, overrides `Snapshot::auto_pools`).
+    pub auto_pools: Option<BTreeSet<String>>,
 }
 
 /// One earlier attempt of the run that a worker declined or couldn't prepare.
@@ -211,6 +213,9 @@ pub struct Snapshot {
     pub active: BTreeMap<ProjectKey, u32>,
     /// Non-folder workspace keys an attempt not Ended, or `held`, holds.
     pub locked: BTreeSet<String>,
+    /// Global provider pools (`<provider>:<pool>`) explicitly opted into `Placement::Auto`.
+    /// Empty by default so `--auto` never routes to provider sandboxes unless opted in.
+    pub auto_pools: BTreeSet<String>,
     pub tuning: Tuning,
 }
 
@@ -742,6 +747,11 @@ pub fn eligible_pool(snap: &Snapshot, d: &Demand, p: &PoolCandidate) -> Result<(
     if fails.is_empty() { Ok(()) } else { Err(fails.into_iter().map(|(_, r)| r).collect()) }
 }
 
+/// Effective provider pools opted into `Placement::Auto` for run `d`.
+fn effective_auto_pools<'a>(snap: &'a Snapshot, d: &'a Demand) -> &'a BTreeSet<String> {
+    d.auto_pools.as_ref().unwrap_or(&snap.auto_pools)
+}
+
 /// Numbered failing rows for a provider pool candidate at the given load.
 fn pool_fails(snap: &Snapshot, d: &Demand, p: &PoolCandidate, charged: u32, preparing: u32, permits: &[u32], pass_locked: bool) -> Vec<Fail> {
     let mut out = Vec::new();
@@ -753,7 +763,12 @@ fn pool_fails(snap: &Snapshot, d: &Demand, p: &PoolCandidate, charged: u32, prep
     if !p.reachable {
         out.push((2, ReasonCode::WorkerUnreachable));
     }
-    if !matches!(&d.spec.placement, Placement::Pool { pool, .. } if *pool == p.pool) || !p.grant.pools.contains(&p.pool) {
+    let placement_allows = match &d.spec.placement {
+        Placement::Pool { pool, .. } => *pool == p.pool,
+        Placement::Auto { .. } => effective_auto_pools(snap, d).contains(&p.pool),
+        _ => false,
+    };
+    if !placement_allows || !p.grant.pools.contains(&p.pool) {
         out.push((3, ReasonCode::NotInPool));
     }
     // 4 to 11 as a sandbox worker with the offer's capabilities: no local
@@ -800,6 +815,25 @@ fn pool_fails(snap: &Snapshot, d: &Demand, p: &PoolCandidate, charged: u32, prep
     out
 }
 
+/// Whether a run's workspace requests Blind isolation (security-first pool preference).
+fn is_blind_workspace(spec: &RunSpec) -> bool {
+    matches!(spec.workspace, WorkspaceSpec::Git { mode: IsolationMode::Blind, .. })
+}
+
+/// Isolation tier for a provider pool when ranking `Blind` runs:
+/// 2 = explicitly advertised `gvisor` sandbox pool, 1 = other isolated sandbox pool.
+fn pool_isolation_tier(p: &PoolCandidate) -> u8 {
+    if p.offer.capabilities.tools.contains("gvisor") { 2 } else { 1 }
+}
+
+/// Pick the best eligible provider pool from `seen_pools` for run `d`.
+fn best_eligible_pool<'a>(snap: &Snapshot, d: &Demand, seen_pools: &'a [Seen]) -> Option<&'a Seen> {
+    let blind = is_blind_workspace(&d.spec);
+    seen_pools.iter().filter(|s| s.eligible()).max_by(|a, b| {
+        if blind { (pool_isolation_tier(&snap.pools[a.i]), a.rank.key()).cmp(&(pool_isolation_tier(&snap.pools[b.i]), b.rank.key())) } else { a.rank.key().cmp(&b.rank.key()) }
+    })
+}
+
 /// Whether a run's placement names a provider pool (`<provider>:<template>`).
 fn provider_pool_name(spec: &RunSpec) -> Option<&str> {
     match &spec.placement {
@@ -827,7 +861,21 @@ fn d_pool(d: &Demand) -> Option<String> {
 /// Rows 1 and 3 to 11 pass for a worker not in `excluded`, a named host pool's roles and projects included: whether a
 /// per-worker permanent failure leaves the run another candidate, so its
 /// requeue is uncounted. A pin has none.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn any_other(workers: &[Candidate], pools: &BTreeMap<String, HostPool>, spec: &RunSpec, excluded: &BTreeSet<WorkerId>) -> bool {
+    any_other_with_pools(workers, pools, &[], &BTreeSet::new(), spec, excluded)
+}
+
+/// Like [`any_other`], also considering opted-in provider pools for `Placement::Auto`
+/// (and matching provider pools for `Placement::Pool`).
+pub fn any_other_with_pools(
+    workers: &[Candidate],
+    pools: &BTreeMap<String, HostPool>,
+    provider_pools: &[PoolCandidate],
+    auto_pools: &BTreeSet<String>,
+    spec: &RunSpec,
+    excluded: &BTreeSet<WorkerId>,
+) -> bool {
     if matches!(spec.placement, Placement::Pin { .. } | Placement::Basic { .. }) {
         return false;
     }
@@ -836,10 +884,51 @@ pub fn any_other(workers: &[Candidate], pools: &BTreeMap<String, HostPool>, spec
         Placement::Pool { pool, .. } => pools.get(pool),
         _ => None,
     };
-    workers
+    let has_worker = workers
         .iter()
         .filter(|c| c.kind != WorkerKind::Sandbox && !excluded.contains(&c.worker))
-        .any(|c| state_row(c).is_none() && grant_and_caps(spec, c, pool, embedded, &BTreeSet::new(), false, None, None, None, false).is_empty())
+        .any(|c| state_row(c).is_none() && grant_and_caps(spec, c, pool, embedded, &BTreeSet::new(), false, None, None, None, false).is_empty());
+    if has_worker {
+        return true;
+    }
+    // Check opted-in provider pools for Placement::Auto (or matching provider pool for Placement::Pool).
+    provider_pools.iter().any(|p| {
+        if p.state != WorkerState::Active || !p.grant.pools.contains(&p.pool) {
+            return false;
+        }
+        let allowed = match &spec.placement {
+            Placement::Auto { .. } => auto_pools.contains(&p.pool),
+            Placement::Pool { pool, .. } => *pool == p.pool,
+            _ => false,
+        };
+        if !allowed {
+            return false;
+        }
+        let mut caps = p.offer.capabilities.clone();
+        caps.workspace.folder = false;
+        caps.workspace.local_clone = false;
+        caps.workspace.repos.clear();
+        let as_worker = Candidate {
+            worker: WorkerId(p.provider.0),
+            label: p.label.clone(),
+            kind: WorkerKind::Sandbox,
+            state: WorkerState::Active,
+            enrollment: 1,
+            revision: 0,
+            reachable: true,
+            grant: p.grant.clone(),
+            minor: caps.protocol.minor_max,
+            features: caps.features.clone(),
+            slots: u32::MAX,
+            charged: 0,
+            unmanaged: 0,
+            preparing: 0,
+            disk_free_mb: None,
+            repos: BTreeSet::new(),
+            caps: Some(caps),
+        };
+        grant_and_caps(spec, &as_worker, None, None, &BTreeSet::new(), false, None, None, None, false).into_iter().all(|(n, _)| n == 3)
+    })
 }
 
 // ---- the plan ----------------------------------------------------------------
@@ -891,8 +980,8 @@ struct Planner<'a> {
     at_start: Vec<bool>,
     reached: Vec<bool>,
     fate: Vec<Option<Fate>>,
-    /// What a placed run's evaluation saw when it was placed.
-    placed_seen: BTreeMap<usize, Vec<Seen>>,
+    /// What a placed run's evaluation saw when it was placed: `(workers, pools)`.
+    placed_seen: BTreeMap<usize, (Vec<Seen>, Vec<Seen>)>,
     offers: Vec<Planned>,
     budget: u32,
     trace: Option<Vec<Try>>,
@@ -927,6 +1016,7 @@ impl<'a> Planner<'a> {
         match &self.demand[k].spec.placement {
             Placement::Basic { host } => self.snap.embedded.is_some() && enrolled(self.snap, host).is_none(),
             Placement::Pool { pool, .. } if pool.contains(':') => self.see_pools(k, pool).iter().any(Seen::eligible),
+            Placement::Auto { .. } => self.see(k).iter().any(Seen::eligible) || self.see_auto_pools(k).iter().any(Seen::eligible),
             _ => self.see(k).iter().any(Seen::eligible),
         }
     }
@@ -940,6 +1030,31 @@ impl<'a> Planner<'a> {
             .iter()
             .enumerate()
             .filter(|(_, p)| p.pool == pool_name)
+            .map(|(i, p)| {
+                let fails = pool_fails(self.snap, d, p, self.load.pool_charged[i], self.load.pool_preparing[i], &self.load.permits, pass_locked);
+                let rank = pool_rank(d, p, self.load.pool_charged[i]);
+                Seen { i, fails, rank }
+            })
+            .collect()
+    }
+
+    /// Opted-in provider pool candidates for an `Auto` run `k`, at the pass's load now.
+    /// Returns empty when `effective_auto_pools` is empty (default-off).
+    fn see_auto_pools(&self, k: usize) -> Vec<Seen> {
+        let d = &self.demand[k];
+        if !matches!(d.spec.placement, Placement::Auto { .. }) {
+            return Vec::new();
+        }
+        let opted = effective_auto_pools(self.snap, d);
+        if opted.is_empty() {
+            return Vec::new();
+        }
+        let pass_locked = d.writer_key.as_ref().is_some_and(|w| self.load.locked.contains(w));
+        self.snap
+            .pools
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| opted.contains(&p.pool))
             .map(|(i, p)| {
                 let fails = pool_fails(self.snap, d, p, self.load.pool_charged[i], self.load.pool_preparing[i], &self.load.permits, pass_locked);
                 let rank = pool_rank(d, p, self.load.pool_charged[i]);
@@ -1035,7 +1150,7 @@ impl<'a> Planner<'a> {
             let name = host.strip_prefix("rex:").unwrap_or(host);
             let note = PlacementNote { codes: vec![ReasonCode::Pinned], text: format!("{name} · basic · the hub drives its Rex") };
             let rank = Rank { affinity: 0, origin: false, free_permille: 1000, tie: tie(d.run, worker.0) };
-            self.commit(k, Destination::Basic { worker }, Vec::new(), rank, note, Vec::new());
+            self.commit(k, Destination::Basic { worker }, Vec::new(), rank, note, Vec::new(), Vec::new());
             return true;
         }
         if let Some(pool_name) = provider_pool_name(&d.spec) {
@@ -1044,31 +1159,53 @@ impl<'a> Planner<'a> {
                 let rows = seen.iter().map(|s| (self.snap.pools[s.i].pool.clone(), s.fails.iter().map(|(_, r)| *r).collect())).collect();
                 trace.push(Try { class, flow: flow.clone(), run: d.run, rows });
             }
-            let Some(best) = seen.iter().filter(|s| s.eligible()).max_by(|a, b| a.rank.key().cmp(&b.rank.key())) else { return false };
+            let Some(best) = best_eligible_pool(self.snap, d, &seen) else { return false };
             let (i, rank) = (best.i, best.rank.clone());
             let p = &self.snap.pools[i];
             let note = PlacementNote { codes: Vec::new(), text: format!("{} · pool", p.pool) };
             let permits: Vec<String> = self.snap.accounts.iter().filter(|a| a.applies(d.spec.agent.app, &p.label)).map(|a| a.name.clone()).collect();
             let to = Destination::Pool { provider: p.provider, pool: p.pool.clone() };
-            self.commit(k, to, permits, rank, note, seen);
+            self.commit(k, to, permits, rank, note, Vec::new(), seen);
             return true;
         }
         let seen = self.see(k);
+        let seen_pools = self.see_auto_pools(k);
         if let Some(trace) = &mut self.trace {
-            let rows = seen.iter().map(|s| (self.snap.workers[s.i].label.clone(), s.fails.iter().map(|(_, r)| *r).collect())).collect();
+            let mut rows: Vec<(String, Vec<ReasonCode>)> = seen.iter().map(|s| (self.snap.workers[s.i].label.clone(), s.fails.iter().map(|(_, r)| *r).collect())).collect();
+            rows.extend(seen_pools.iter().map(|s| (self.snap.pools[s.i].pool.clone(), s.fails.iter().map(|(_, r)| *r).collect())));
             trace.push(Try { class, flow: flow.clone(), run: d.run, rows });
         }
-        let Some(best) = seen.iter().filter(|s| s.eligible()).max_by(|a, b| a.rank.key().cmp(&b.rank.key())) else { return false };
+        let best_worker = seen.iter().filter(|s| s.eligible()).max_by(|a, b| a.rank.key().cmp(&b.rank.key()));
+        let best_pool = best_eligible_pool(self.snap, d, &seen_pools);
+
+        // Deterministic ranking between host workers and opted-in provider pools:
+        // - Blind workspaces prefer opted-in isolated provider pools first (security-first).
+        // - Non-blind workspaces prefer eligible host/Mac workers first, spilling over to
+        //   opted-in provider pools when host workers are full/unavailable or don't match.
+        let pick_pool = if is_blind_workspace(&d.spec) { best_pool.is_some() } else { best_worker.is_none() && best_pool.is_some() };
+        if pick_pool {
+            let best = best_pool.expect("checked is_some");
+            let (i, rank) = (best.i, best.rank.clone());
+            let p = &self.snap.pools[i];
+            let kind_note = if is_blind_workspace(&d.spec) { "auto · isolated pool" } else { "auto · pool" };
+            let note = PlacementNote { codes: Vec::new(), text: format!("{} · {kind_note}", p.pool) };
+            let permits: Vec<String> = self.snap.accounts.iter().filter(|a| a.applies(d.spec.agent.app, &p.label)).map(|a| a.name.clone()).collect();
+            let to = Destination::Pool { provider: p.provider, pool: p.pool.clone() };
+            self.commit(k, to, permits, rank, note, seen, seen_pools);
+            return true;
+        }
+        let Some(best) = best_worker else { return false };
         let (i, rank) = (best.i, best.rank.clone());
         let c = &self.snap.workers[i];
         let note = note_for(d, c, &seen, best);
         let permits: Vec<String> = self.snap.accounts.iter().filter(|a| a.applies(d.spec.agent.app, &c.label)).map(|a| a.name.clone()).collect();
         let to = Destination::Worker { worker: c.worker, kind: kind_of(c) };
-        self.commit(k, to, permits, rank, note, seen);
+        self.commit(k, to, permits, rank, note, seen, seen_pools);
         true
     }
 
-    fn commit(&mut self, k: usize, to: Destination, permits: Vec<String>, rank: Rank, note: PlacementNote, seen: Vec<Seen>) {
+    #[allow(clippy::too_many_arguments)]
+    fn commit(&mut self, k: usize, to: Destination, permits: Vec<String>, rank: Rank, note: PlacementNote, seen_workers: Vec<Seen>, seen_pools: Vec<Seen>) {
         let d = &self.demand[k];
         match &to {
             Destination::Worker { worker, .. } => {
@@ -1105,7 +1242,7 @@ impl<'a> Planner<'a> {
         self.fair.served.insert(flow.clone(), self.fair.clock);
         self.budget = self.budget.saturating_sub(1);
         self.fate[k] = Some(Fate::Placed(self.offers.len()));
-        self.placed_seen.insert(k, seen);
+        self.placed_seen.insert(k, (seen_workers, seen_pools));
         self.offers.push(Planned { run: d.run, revision: d.revision, to, slots: d.spec.resources.slots, permits, flow, effective: self.effective[k], rank, note });
     }
 
@@ -1134,7 +1271,18 @@ impl<'a> Planner<'a> {
         if let Some(pool_name) = provider_pool_name(&d.spec) {
             return why_pool(self.snap, d, &self.see_pools(k, pool_name), &self.load);
         }
-        why(self.snap, d, &self.see(k), &self.load)
+        let seen_workers = self.see(k);
+        let seen_pools = self.see_auto_pools(k);
+        if seen_pools.is_empty() {
+            return why(self.snap, d, &seen_workers, &self.load);
+        }
+        let w_reach = seen_workers.iter().filter(|s| !s.eligible()).map(Seen::reach).max().unwrap_or(0);
+        let p_reach = seen_pools.iter().filter(|s| !s.eligible()).map(Seen::reach).max().unwrap_or(0);
+        if seen_workers.is_empty() || p_reach > w_reach || (p_reach == w_reach && is_blind_workspace(&d.spec) && p_reach > 0) {
+            why_pool(self.snap, d, &seen_pools, &self.load)
+        } else {
+            why(self.snap, d, &seen_workers, &self.load)
+        }
     }
 
     fn plan(&self) -> Plan {
@@ -1443,26 +1591,28 @@ pub fn explain(snap: &Snapshot, demand: &[Demand], fair: &Fair, run: RunId) -> E
     let (stage, code, text, candidates) = match p.fate[k] {
         Some(Fate::Placed(o)) => {
             let offer = &p.offers[o];
-            let seen = p.placed_seen.get(&k).cloned().unwrap_or_default();
-            if is_prov_pool.is_some() {
-                let chosen = match &offer.to {
-                    Destination::Pool { provider, pool } => snap.pools.iter().position(|x| x.provider == *provider && x.pool == *pool),
-                    _ => None,
-                };
-                (Stage::Queue, None, format!("Placing · {}", offer.note.text), pool_views(snap, &seen, chosen, &p.load))
-            } else {
-                let chosen = match &offer.to {
-                    Destination::Worker { worker, .. } => snap.workers.iter().position(|c| c.worker == *worker),
-                    _ => None,
-                };
-                (Stage::Queue, None, format!("Placing · {}", offer.note.text), views(snap, &seen, chosen, &p.load))
-            }
+            let (seen_w, seen_p) = p.placed_seen.get(&k).cloned().unwrap_or_default();
+            let chosen_w = match &offer.to {
+                Destination::Worker { worker, .. } => snap.workers.iter().position(|c| c.worker == *worker),
+                _ => None,
+            };
+            let chosen_p = match &offer.to {
+                Destination::Pool { provider, pool } => snap.pools.iter().position(|x| x.provider == *provider && x.pool == *pool),
+                _ => None,
+            };
+            let mut cands = views(snap, &seen_w, chosen_w, &p.load);
+            cands.extend(pool_views(snap, &seen_p, chosen_p, &p.load));
+            (Stage::Queue, None, format!("Placing · {}", offer.note.text), cands)
         }
         _ => {
             let (code, text) = p.wait_of(k);
             let cands = match is_prov_pool {
                 Some(pool_name) => pool_views(snap, &p.see_pools(k, pool_name), None, &p.load),
-                None => views(snap, &p.see(k), None, &p.load),
+                None => {
+                    let mut cands = views(snap, &p.see(k), None, &p.load);
+                    cands.extend(pool_views(snap, &p.see_auto_pools(k), None, &p.load));
+                    cands
+                }
             };
             (stage_of(code), Some(code), text, cands)
         }
@@ -1491,7 +1641,7 @@ pub fn preview(snap: &Snapshot, d: &Demand, fair: &Fair) -> Explanation {
     p.at_start[0] = false;
     if let Some(pool_name) = provider_pool_name(&d.spec) {
         let seen = p.see_pools(0, pool_name);
-        let best = seen.iter().filter(|s| s.eligible()).max_by(|a, b| a.rank.key().cmp(&b.rank.key()));
+        let best = best_eligible_pool(snap, d, &seen);
         let (stage, code, text, chosen) = match best {
             Some(b) => {
                 let pool = &snap.pools[b.i];
@@ -1520,41 +1670,48 @@ pub fn preview(snap: &Snapshot, d: &Demand, fair: &Fair) -> Explanation {
         };
     }
     let seen = p.see(0);
-    let best = seen.iter().filter(|s| s.eligible()).max_by(|a, b| a.rank.key().cmp(&b.rank.key()));
-    let (stage, code, text, chosen) = match (best, &d.spec.placement) {
-        (_, Placement::Basic { host }) => match snap.embedded.filter(|_| enrolled(snap, host).is_none()) {
-            Some(_) => (Stage::Queue, None, format!("Would start on {} · basic", host.strip_prefix("rex:").unwrap_or(host)), None),
-            None => {
-                let (code, text) = p.wait_of(0);
-                (stage_of(code), Some(code), text, None)
+    let seen_pools = p.see_auto_pools(0);
+    let best_worker = seen.iter().filter(|s| s.eligible()).max_by(|a, b| a.rank.key().cmp(&b.rank.key()));
+    let best_pool = best_eligible_pool(snap, d, &seen_pools);
+    let pick_pool =
+        !matches!(d.spec.placement, Placement::Basic { .. }) && if is_blind_workspace(&d.spec) { best_pool.is_some() } else { best_worker.is_none() && best_pool.is_some() };
+    let (stage, code, text, chosen_w, chosen_p) = if pick_pool {
+        let b = best_pool.expect("checked is_some");
+        let pool = &snap.pools[b.i];
+        let room = match pool.offer.max {
+            Some(m) => format!("{} of {m} free", m.saturating_sub(p.load.pool_charged[b.i])),
+            None => "elastic".into(),
+        };
+        let how = if is_blind_workspace(&d.spec) { "auto · isolated pool" } else { "auto · pool" };
+        (Stage::Queue, None, format!("Would start on {} · {how} · {room}", pool.pool), None, Some(b.i))
+    } else {
+        match (best_worker, &d.spec.placement) {
+            (_, Placement::Basic { host }) => match snap.embedded.filter(|_| enrolled(snap, host).is_none()) {
+                Some(_) => (Stage::Queue, None, format!("Would start on {} · basic", host.strip_prefix("rex:").unwrap_or(host)), None, None),
+                None => {
+                    let (code, text) = p.wait_of(0);
+                    (stage_of(code), Some(code), text, None, None)
+                }
+            },
+            (Some(b), _) => {
+                // "Would start on studio · checkout here · 6 of 8 free".
+                let c = &snap.workers[b.i];
+                let note = note_for(d, c, &seen, b);
+                let how: Vec<&str> = note.text.split(" · ").skip(1).collect();
+                let room = if unlimited(c.slots) { "no slot limit".to_string() } else { format!("{} of {} free", c.slots.saturating_sub(p.load.used(snap, b.i)), c.slots) };
+                let text =
+                    std::iter::once(format!("Would start on {}", c.label)).chain(how.iter().map(|w| w.to_string())).chain(std::iter::once(room)).collect::<Vec<_>>().join(" · ");
+                (Stage::Queue, None, text, Some(b.i), None)
             }
-        },
-        (Some(b), _) => {
-            // "Would start on studio · checkout here · 6 of 8 free".
-            let c = &snap.workers[b.i];
-            let note = note_for(d, c, &seen, b);
-            let how: Vec<&str> = note.text.split(" · ").skip(1).collect();
-            let room = if unlimited(c.slots) { "no slot limit".to_string() } else { format!("{} of {} free", c.slots.saturating_sub(p.load.used(snap, b.i)), c.slots) };
-            let text = std::iter::once(format!("Would start on {}", c.label)).chain(how.iter().map(|w| w.to_string())).chain(std::iter::once(room)).collect::<Vec<_>>().join(" · ");
-            (Stage::Queue, None, text, Some(b.i))
-        }
-        (None, _) => {
-            let (code, text) = why(snap, d, &seen, &p.load);
-            (stage_of(code), Some(code), text, None)
+            (None, _) => {
+                let (code, text) = p.wait_of(0);
+                (stage_of(code), Some(code), text, None, None)
+            }
         }
     };
-    Explanation {
-        run: None,
-        revision: None,
-        status: None,
-        stage,
-        code,
-        text,
-        queue: None,
-        candidates: views(snap, &seen, chosen, &p.load),
-        permits: permits(snap, &p.load),
-        at: String::new(),
-    }
+    let mut candidates = views(snap, &seen, chosen_w, &p.load);
+    candidates.extend(pool_views(snap, &seen_pools, chosen_p, &p.load));
+    Explanation { run: None, revision: None, status: None, stage, code, text, queue: None, candidates, permits: permits(snap, &p.load), at: String::new() }
 }
 
 /// The explanation for a run on a held docket: nothing is tried; its
