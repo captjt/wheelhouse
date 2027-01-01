@@ -146,7 +146,7 @@ scan_text_for_secrets() {
     local text="$2"
     local hit=0
 
-    if grep -Fq 'sk-ant-api03-' <<<"$text"; then
+    if grep -Fq 'sk-ant-api' <<<"$text"; then
         fail "secret-audit: ${source_label} matched rule anthropic-api-key"
         hit=1
     fi
@@ -154,8 +154,16 @@ scan_text_for_secrets() {
         fail "secret-audit: ${source_label} matched rule anthropic-oauth-token"
         hit=1
     fi
+    if grep -Eq 'sk-(proj|svcacct)-' <<<"$text"; then
+        fail "secret-audit: ${source_label} matched rule openai-api-key"
+        hit=1
+    fi
     if grep -Fq 'whsbx1.' <<<"$text"; then
         fail "secret-audit: ${source_label} matched rule wheelhouse-sandbox-token"
+        hit=1
+    fi
+    if grep -Fq 'whrun1_' <<<"$text"; then
+        fail "secret-audit: ${source_label} matched rule wheelhouse-run-token"
         hit=1
     fi
     if grep -Fq 'whown1_' <<<"$text"; then
@@ -187,7 +195,7 @@ scan_file_for_secrets() {
         return "$hit"
     fi
 
-    if grep -Fq 'sk-ant-api03-' "$file_path" 2>/dev/null; then
+    if grep -Fq 'sk-ant-api' "$file_path" 2>/dev/null; then
         fail "secret-audit: ${file_path} matched rule anthropic-api-key"
         hit=1
     fi
@@ -195,8 +203,16 @@ scan_file_for_secrets() {
         fail "secret-audit: ${file_path} matched rule anthropic-oauth-token"
         hit=1
     fi
+    if grep -Eq 'sk-(proj|svcacct)-' "$file_path" 2>/dev/null; then
+        fail "secret-audit: ${file_path} matched rule openai-api-key"
+        hit=1
+    fi
     if grep -Fq 'whsbx1.' "$file_path" 2>/dev/null; then
         fail "secret-audit: ${file_path} matched rule wheelhouse-sandbox-token"
+        hit=1
+    fi
+    if grep -Fq 'whrun1_' "$file_path" 2>/dev/null; then
+        fail "secret-audit: ${file_path} matched rule wheelhouse-run-token"
         hit=1
     fi
     if grep -Fq 'whown1_' "$file_path" 2>/dev/null; then
@@ -222,7 +238,7 @@ scan_file_for_secrets() {
             ;;
     esac
 
-    # Check non-empty refresh_token in Codex / Antigravity credential files.
+    # Check non-empty refresh_token and non-empty OPENAI_API_KEY in Codex / Antigravity credential files.
     case "$base" in
         auth.json|codex-auth|antigravity-oauth-token*|agy-oauth-token*)
             if command -v jq >/dev/null 2>&1 && jq empty "$file_path" >/dev/null 2>&1; then
@@ -230,9 +246,19 @@ scan_file_for_secrets() {
                     fail "secret-audit: ${file_path} matched rule non-empty-refresh-token"
                     hit=1
                 fi
-            elif grep -Eq '"refresh_token"[[:space:]]*:[[:space:]]*"[^"]+"' "$file_path" 2>/dev/null; then
-                fail "secret-audit: ${file_path} matched rule non-empty-refresh-token"
-                hit=1
+                if jq -e '[.. | objects | .OPENAI_API_KEY? | select(type == "string" and length > 0)] | length > 0' "$file_path" >/dev/null 2>&1; then
+                    fail "secret-audit: ${file_path} matched rule non-empty-openai-api-key"
+                    hit=1
+                fi
+            else
+                if grep -Eq '"refresh_token"[[:space:]]*:[[:space:]]*"[^"]+"' "$file_path" 2>/dev/null; then
+                    fail "secret-audit: ${file_path} matched rule non-empty-refresh-token"
+                    hit=1
+                fi
+                if grep -Eq '"OPENAI_API_KEY"[[:space:]]*:[[:space:]]*"[^"]+"' "$file_path" 2>/dev/null; then
+                    fail "secret-audit: ${file_path} matched rule non-empty-openai-api-key"
+                    hit=1
+                fi
             fi
             ;;
     esac
@@ -247,6 +273,10 @@ while IFS= read -r env_key; do
     [[ -n "$env_key" ]] || continue
     env_val="${!env_key-}"
     if ! scan_text_for_secrets "env:${env_key}" "$env_val"; then
+        secret_hits=$((secret_hits + 1))
+    fi
+    if [[ "$env_key" == "OPENAI_API_KEY" && -n "$env_val" ]]; then
+        fail "secret-audit: env:${env_key} matched rule non-empty-openai-api-key"
         secret_hits=$((secret_hits + 1))
     fi
     if [[ "$env_key" == *RECEIPT_SEED* ]]; then
@@ -301,7 +331,7 @@ if [[ "$expect_inject" == "true" ]]; then
         fail "proxy wiring: HTTPS_PROXY is unset or empty"
     fi
 
-    for var_name in SSL_CERT_FILE NODE_EXTRA_CA_CERTS CODEX_CA_CERTIFICATE; do
+    for var_name in SSL_CERT_FILE NODE_EXTRA_CA_CERTS CODEX_CA_CERTIFICATE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE; do
         ca_path="${!var_name:-}"
         if [[ -z "$ca_path" ]]; then
             fail "ca-bundle: ${var_name} is unset"

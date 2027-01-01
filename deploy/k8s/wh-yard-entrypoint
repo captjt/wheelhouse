@@ -28,6 +28,36 @@ mkdir -p \
     "$HOME/.gemini/config/skills" \
     "$HOME/.gemini/antigravity-cli"
 
+# ---- 0. Scrub stale PVC secrets on Yard 0.1 -> 0.2 zero-secret upgrade ----------------
+# If a persistent sandbox volume previously ran in legacy direct-file mode and is later
+# upgraded to Yard 0.2 zero-secret injection (`YARD_EGRESS_INJECT`), remove stale credential
+# files for each injected provider whose legacy `/run/yard/files/*` slot is no longer
+# mounted so `yard-entrypoint` immediately recreates fresh zero-secret placeholders.
+inject_list=",$(printf '%s' "${YARD_EGRESS_INJECT:-}" | tr -d '[:space:]'),"
+case "$inject_list" in
+    *,anthropic,*)
+        if [ ! -s "$YARD_FILES_DIR/claude-credentials" ]; then
+            rm -f "$HOME/.claude/.credentials.json"
+        fi
+        ;;
+esac
+case "$inject_list" in
+    *,codex,*)
+        if [ ! -s "$YARD_FILES_DIR/codex-auth" ]; then
+            rm -f "$HOME/.codex/auth.json"
+        fi
+        ;;
+esac
+case "$inject_list" in
+    *,google,*)
+        if [ ! -s "$YARD_FILES_DIR/agy-oauth-token-unified" ] && [ ! -s "$YARD_FILES_DIR/agy-oauth-token" ]; then
+            rm -f \
+                "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" \
+                "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+        fi
+        ;;
+esac
+
 # ---- 1. Claude Code subscription / API key auth (legacy direct-file mode only) --------
 # Claude Pro/Max subscription long-lived OAuth token (`claude setup-token`, sk-ant-oat01-...).
 # When running under Yard 0.2 zero-secret injection (`YARD_EGRESS_INJECT`), these files are

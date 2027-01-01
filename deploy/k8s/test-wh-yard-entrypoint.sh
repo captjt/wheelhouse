@@ -273,5 +273,59 @@ assert_eq "legacy token API key: CLAUDE_CODE_OAUTH_TOKEN left unset" \
 assert_eq "legacy token API key: YARD_LLM_TOKEN_FILE passed through for apiKeyHelper" \
     "$(jq -r '.YARD_LLM_TOKEN_FILE' "$t4b/out.json")" "$t4b/files/token"
 
+# ---- Test 5: Stale PVC secret scrub on Yard 0.1 -> 0.2 upgrade ------------------------
+t5="$TMP_ROOT/t5-pvc-upgrade"
+mkdir -p "$t5/home/.claude" "$t5/home/.codex" "$t5/home/.gemini/antigravity-cli" "$t5/files"
+printf '{"claudeAiOauth":{"accessToken":"stale-claude"}}\n' >"$t5/home/.claude/.credentials.json"
+printf '{"auth_mode":"chatgpt","tokens":{"access_token":"stale-codex","refresh_token":"stale-rt"}}\n' >"$t5/home/.codex/auth.json"
+printf '{"access_token":"stale-google-u","refresh_token":"stale-rt"}\n' >"$t5/home/.gemini/antigravity-cli/antigravity-oauth-token-unified"
+printf '{"access_token":"stale-google-l","refresh_token":"stale-rt"}\n' >"$t5/home/.gemini/antigravity-cli/antigravity-oauth-token"
+
+# 5a. Without YARD_EGRESS_INJECT (legacy Yard 0.1 boot), existing PVC files are preserved.
+run_entrypoint "$t5/home" "$t5/files" "$t5/wh.log" "$t5/out-legacy.json"
+if [[ -s "$t5/home/.claude/.credentials.json" \
+    && -s "$t5/home/.codex/auth.json" \
+    && -s "$t5/home/.gemini/antigravity-cli/antigravity-oauth-token-unified" \
+    && -s "$t5/home/.gemini/antigravity-cli/antigravity-oauth-token" ]]; then
+    pass "pvc-upgrade: legacy boot without YARD_EGRESS_INJECT preserves existing PVC files"
+else
+    fail "pvc-upgrade: legacy boot unexpectedly removed PVC files"
+fi
+
+# 5b. Partial YARD_EGRESS_INJECT=anthropic scrubs only Claude credentials.
+run_entrypoint "$t5/home" "$t5/files" "$t5/wh.log" "$t5/out-partial.json" \
+    YARD_EGRESS_INJECT="anthropic"
+assert_file_absent "pvc-upgrade: YARD_EGRESS_INJECT=anthropic scrubs stale ~/.claude/.credentials.json" \
+    "$t5/home/.claude/.credentials.json"
+if [[ -s "$t5/home/.codex/auth.json" \
+    && -s "$t5/home/.gemini/antigravity-cli/antigravity-oauth-token-unified" \
+    && -s "$t5/home/.gemini/antigravity-cli/antigravity-oauth-token" ]]; then
+    pass "pvc-upgrade: YARD_EGRESS_INJECT=anthropic leaves non-injected provider files intact"
+else
+    fail "pvc-upgrade: YARD_EGRESS_INJECT=anthropic scrubbed non-injected provider files"
+fi
+
+# 5c. Full YARD_EGRESS_INJECT=anthropic,codex,google with empty /run/yard/files scrubs all stale PVC secrets.
+printf '{"claudeAiOauth":{"accessToken":"stale-claude-2"}}\n' >"$t5/home/.claude/.credentials.json"
+run_entrypoint "$t5/home" "$t5/files" "$t5/wh.log" "$t5/out-full.json" \
+    YARD_EGRESS_INJECT="anthropic,codex,google"
+assert_file_absent "pvc-upgrade: full inject scrubs stale ~/.claude/.credentials.json" \
+    "$t5/home/.claude/.credentials.json"
+assert_file_absent "pvc-upgrade: full inject scrubs stale ~/.codex/auth.json" \
+    "$t5/home/.codex/auth.json"
+assert_file_absent "pvc-upgrade: full inject scrubs stale antigravity-oauth-token-unified" \
+    "$t5/home/.gemini/antigravity-cli/antigravity-oauth-token-unified"
+assert_file_absent "pvc-upgrade: full inject scrubs stale antigravity-oauth-token" \
+    "$t5/home/.gemini/antigravity-cli/antigravity-oauth-token"
+
+# 5d. Hybrid mode: when a legacy file slot IS mounted alongside YARD_EGRESS_INJECT, sync preserves it.
+printf '{"auth_mode":"chatgpt","tokens":{"access_token":"direct-slot-codex","refresh_token":""}}\n' >"$t5/files/codex-auth"
+run_entrypoint "$t5/home" "$t5/files" "$t5/wh.log" "$t5/out-hybrid.json" \
+    YARD_EGRESS_INJECT="anthropic,codex,google"
+assert_eq "pvc-upgrade: mounted legacy codex-auth slot synced instead of scrubbed" \
+    "$(jq -r '.tokens.access_token' "$t5/home/.codex/auth.json")" "direct-slot-codex"
+assert_file_mode_0600 "pvc-upgrade: mounted legacy codex-auth keeps mode 0600" \
+    "$t5/home/.codex/auth.json"
+
 printf '\nSummary: %d passed, %d failed\n' "$passed" "$failed"
 [[ "$failed" -eq 0 ]]
