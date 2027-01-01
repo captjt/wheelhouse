@@ -67,12 +67,16 @@ pub type Names = HashMap<String, (String, &'static str)>;
 /// The recap, all at once (the usage reads files: see `gather`).
 #[cfg(test)]
 pub fn recap(core: &mut Core, since: &str, until: &str, label: &str) -> Result<Value> {
-    let (out, work, names) = gather(core, since, until)?;
+    let (mut out, work, names) = gather(core, since, until)?;
     let (from, read_from, to) = bounds(core, since, until, OffsetDateTime::now_utc().unix_timestamp())?;
     let local_worker = crate::subagents::local_worker_label(core.store.conn());
     let live = read_for(&work, read_from, local_worker.as_deref()).rows;
     let kept = core.store.usage_between(from, to)?;
-    Ok(finish(out, &names, &merge(kept, live), &crate::pricing::Prices::built_in(), label))
+    let prices = crate::pricing::Prices::built_in();
+    if let Ok(w) = window(since, until) {
+        out["sandboxes"] = sandboxes_summary(core.store.conn(), &w, &prices)?;
+    }
+    Ok(finish(out, &names, &merge(kept, live), &prices, label))
 }
 
 /// What a docket's agents' tokens count as.
@@ -592,7 +596,81 @@ pub fn part(shared: &crate::hub::Shared, since: &str, until: &str) -> Result<Val
     };
     // Prices from settings.json: one that's broken or missing leaves the
     // built-in ones, never no recap.
-    Ok(with_usage(out, &names, &rows, &crate::pricing::Prices::load()))
+    let prices = crate::pricing::Prices::load();
+    let mut out = with_usage(out, &names, &rows, &prices);
+    if let Ok(w) = window(since, until) {
+        let core = shared.lock();
+        out["sandboxes"] = sandboxes_summary(core.store.conn(), &w, &prices)?;
+    }
+    Ok(out)
+}
+
+/// Sandbox activity and sandbox-worker model spend in `[w.since, w.until)` for `GET /api/recap`.
+fn sandboxes_summary(conn: &rusqlite::Connection, w: &Window, prices: &crate::pricing::Prices) -> Result<Value> {
+    use crate::pricing::Spend;
+    use std::collections::BTreeSet;
+
+    let now = OffsetDateTime::now_utc();
+    let mut st = conn.prepare(
+        "SELECT r.docket, a.phase, a.created_at, a.ended_at, a.updated_at
+         FROM exec_attempts a
+         JOIN exec_runs r ON r.run_id = a.run_id
+         LEFT JOIN exec_workers w ON w.worker_id = a.worker_id
+         WHERE a.provider_id IS NOT NULL OR w.kind = 'sandbox'",
+    )?;
+    let rows: Vec<(String, String, String, Option<String>, String)> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+
+    let mut runs = 0u32;
+    let mut dockets: BTreeSet<String> = BTreeSet::new();
+    let mut active_secs = 0u64;
+    for (docket, phase, created_at, ended_at, updated_at) in rows {
+        let Some(start) = at(Some(&created_at)) else { continue };
+        let end = if phase != "ended" { now } else { at(ended_at.as_deref()).or_else(|| at(Some(&updated_at))).unwrap_or(now) };
+        if end < w.since || start >= w.until {
+            continue;
+        }
+        runs = runs.saturating_add(1);
+        dockets.insert(docket);
+        let clipped_start = start.max(w.since);
+        let clipped_end = end.min(w.until);
+        if clipped_end > clipped_start {
+            active_secs = active_secs.saturating_add((clipped_end - clipped_start).whole_seconds().max(0) as u64);
+        }
+    }
+
+    // Usage rows reported by sandbox workers in the recap window.
+    let from_s = w.since.unix_timestamp();
+    let to_s = w.until.unix_timestamp();
+    let mut ust = conn.prepare(
+        "SELECT u.minute, u.provider, u.model, u.input, u.cache_read, u.cache_write, u.output, u.write_1h
+         FROM usage u
+         WHERE u.minute >= ?1 AND u.minute < ?2
+           AND u.worker <> ''
+           AND EXISTS (SELECT 1 FROM exec_workers w WHERE w.kind = 'sandbox' AND w.label = u.worker)",
+    )?;
+    type URow = (i64, String, String, i64, i64, i64, i64, i64);
+    let urows: Vec<URow> = ust
+        .query_map(rusqlite::params![from_s, to_s], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut tokens = 0i64;
+    let mut spend = Spend::default();
+    for (minute, provider, model, inp, cr, cw, out, w1h) in urows {
+        let toks = [inp.max(0), cr.max(0), cw.max(0), out.max(0)];
+        let n = toks.iter().fold(0i64, |a, &x| a.saturating_add(x));
+        tokens = tokens.saturating_add(n);
+        let cost = prices.at(&provider, &model, minute).map(|p| p.cost(toks, w1h));
+        spend.add(cost, n);
+    }
+
+    Ok(json!({
+        "runs": runs,
+        "dockets": dockets.len() as u32,
+        "active_secs": active_secs,
+        "tokens": tokens,
+        "cost_micros": spend.micros(),
+        "cost_usd": spend.usd(),
+    }))
 }
 
 /// A docket's hold on a file (an index into the plan's files): its calls
@@ -857,6 +935,24 @@ fn keep(shared: &crate::hub::Shared, rows: &[crate::usage::Row]) -> Result<()> {
         shared.lock().store.put_usage(&rows[start..end])?;
         start = end;
     }
+    let settings = crate::settings::registry::execution_settings();
+    if !rows.is_empty() {
+        let dockets: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.docket.as_str()).filter(|d| !d.is_empty()).collect();
+        if !dockets.is_empty() {
+            let mut core = shared.lock();
+            let has_any_override: bool =
+                core.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM docket_budget_overrides WHERE cap_usd IS NOT NULL AND unlimited = 0)", [], |r| r.get(0)).unwrap_or(false);
+            if settings.docket_cost_warn_usd.is_some() || settings.docket_cost_cap_usd.is_some() || has_any_override {
+                let at = core.clock.wall();
+                let _ = core.commit(&[crate::hub::Who::Hub], |tx, s| {
+                    for docket in &dockets {
+                        let _ = crate::control::admit::enforce_docket_budget_in_tx(tx, s, docket, &at);
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1092,6 +1188,20 @@ pub fn markdown(r: &Value, label: &str) -> String {
             };
             md.push_str(&format!("- {name}: {}{}\n", compact(n(&d["tokens"])), cost_of(d)));
         }
+    }
+    let sb = &r["sandboxes"];
+    if n(&sb["runs"]) > 0 || n(&sb["tokens"]) > 0 {
+        let runs = n(&sb["runs"]);
+        let dockets = n(&sb["dockets"]);
+        let secs = n(&sb["active_secs"]);
+        let mut bits = vec![format!("{runs} run{}", if runs == 1 { "" } else { "s" }), format!("{dockets} docket{}", if dockets == 1 { "" } else { "s" })];
+        if secs > 0 {
+            bits.push(format!("{} active", duration(secs)));
+        }
+        if n(&sb["tokens"]) > 0 {
+            bits.push(format!("{} tokens ({})", compact(n(&sb["tokens"])), crate::pricing::money(n(&sb["cost_micros"]))));
+        }
+        md.push_str(&format!("\n**Sandboxes:** {}\n", bits.join(" · ")));
     }
     let you = &r["you"];
     let ds = you["decisions"].as_array().cloned().unwrap_or_default();
@@ -1629,5 +1739,47 @@ mod tests {
         // The clock went back a day: the mark is ignored, and the whole period read.
         let (prev, from, _) = bounds(&core, "2027-01-10T00:00:00Z", "2027-01-17T00:00:00Z", 1_800_000_000 - 86400).unwrap();
         assert_eq!(from, prev);
+    }
+
+    #[test]
+    fn s180_pr4_recap_sandboxes_breakdown_and_markdown() {
+        let mut core = test_core();
+        let now = OffsetDateTime::now_utc();
+        let since = (now - time::Duration::hours(1)).format(&time::format_description::well_known::Rfc3339).unwrap();
+        let until = (now + time::Duration::hours(1)).format(&time::format_description::well_known::Rfc3339).unwrap();
+        let start_1 = (now - time::Duration::minutes(10)).format(&time::format_description::well_known::Rfc3339).unwrap();
+        let end_1 = (now - time::Duration::minutes(5)).format(&time::format_description::well_known::Rfc3339).unwrap();
+        let min_ts = ((now - time::Duration::minutes(8)).unix_timestamp() / 60) * 60;
+
+        core.store
+            .conn()
+            .execute_batch(&format!(
+                "INSERT INTO exec_workers (worker_id, kind, label, state, enrollment, obs_quality, grant_json, created_at, updated_at)
+                   VALUES ('w_sbx', 'sandbox', 'sb-recap-1', 'active', 1, 'current', '{{}}', '{start_1}', '{start_1}'),
+                          ('w_host', 'host', 'mbp', 'active', 1, 'current', '{{}}', '{start_1}', '{start_1}');
+                 INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, status, desired, revision, current_n, created_at, updated_at)
+                   VALUES ('r_sbx', 'D-10', 1, 'agent', '{{}}', 'sha256:00', '{{}}', 'owner', 'api', 'ended', 'run', 1, 1, '{start_1}', '{end_1}'),
+                          ('r_host', 'D-11', 1, 'agent', '{{}}', 'sha256:00', '{{}}', 'owner', 'api', 'ended', 'run', 1, 1, '{start_1}', '{end_1}');
+                 INSERT INTO exec_attempts (run_id, n, kind, activation, offer_id, workspace_key, worker_id, phase, obs_quality, revision, created_at, updated_at, ended_at)
+                   VALUES ('r_sbx', 1, 'remote', 'required', 'off_sbx', 'ws_sbx', 'w_sbx', 'ended', 'current', 1, '{start_1}', '{end_1}', '{end_1}'),
+                          ('r_host', 1, 'remote', 'required', 'off_host', 'ws_host', 'w_host', 'ended', 'current', 1, '{start_1}', '{end_1}', '{end_1}');
+                 INSERT INTO usage (file, minute, provider, model, docket, input, cache_read, cache_write, output, write_1h, worker)
+                   VALUES ('sbx:1.jsonl', {min_ts}, 'anthropic', 'Opus 5.5', 'D-10', 100000, 0, 0, 10000, 0, 'sb-recap-1'),
+                          ('host:1.jsonl', {min_ts}, 'anthropic', 'Opus 5.5', 'D-11', 50000, 0, 0, 5000, 0, 'mbp');"
+            ))
+            .unwrap();
+
+        let out = recap(&mut core, &since, &until, "today").unwrap();
+        let sb = &out["sandboxes"];
+        assert_eq!(sb["runs"], 1);
+        assert_eq!(sb["dockets"], 1);
+        assert_eq!(sb["active_secs"], 300);
+        assert_eq!(sb["tokens"], 110_000);
+        assert!(sb["cost_micros"].as_i64().unwrap() > 0, "sandbox cost_micros expected > 0: {sb}");
+        assert!(sb["cost_usd"].as_f64().unwrap() > 0.0, "sandbox cost_usd expected > 0: {sb}");
+
+        let md = markdown(&out, "Today");
+        assert!(md.contains("**Sandboxes:**"), "recap markdown should include Sandboxes section:\n{md}");
+        assert!(md.contains("1 run · 1 docket"), "recap markdown should render sandbox count:\n{md}");
     }
 }

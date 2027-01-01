@@ -652,7 +652,15 @@ async fn s180_waking_state_action_wake_active_remotes_answer_ttl_and_rpc_wake() 
         principal: Principal::Provider { provider, enrollment: 1 },
         boot: prov_boot,
         capabilities: None,
-        pools: vec![PoolOffer { pool: "yard:rex".into(), template: "rex".into(), capabilities: caps.clone(), affinity: Affinity::Docket, max: Some(4) }],
+        pools: vec![PoolOffer {
+            pool: "yard:rex".into(),
+            template: "rex".into(),
+            capabilities: caps.clone(),
+            affinity: Affinity::Docket,
+            max: Some(4),
+            egress_profile: None,
+            isolation: None,
+        }],
         inventory: Inventory {
             revision: 1,
             base: None,

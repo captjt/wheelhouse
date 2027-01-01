@@ -28,9 +28,9 @@ use rusqlite::{Connection, params};
 use crate::clock::Clock;
 use crate::execution::codes::{ApiError, ErrorCode};
 use crate::execution::ids::RequestId;
-use crate::execution::spec::RunSpec;
+use crate::execution::spec::{Placement, RunSpec, Target};
 use crate::hub::Shared;
-use crate::settings::registry::AdmissionSetting;
+use crate::settings::registry::{AdmissionSetting, ExecutionSettings};
 
 /// The most jitter on a bucket's wait: 0 to 250 ms.
 pub const BUCKET_JITTER_MS: u64 = 250;
@@ -174,6 +174,82 @@ pub fn decide(a: &Admission, principal: &str, project: &str, n: &Counts, l: &Adm
         .map_err(|wait| pressure(format!("{} faster than Wheelhouse takes them: try again in a moment.", submitter_words(principal)), wait + jitter(BUCKET_JITTER_MS)))
 }
 
+/// Check per-docket hard cost cap (`effective_cap_usd`) and sandbox run cap
+/// (`docket_max_sandboxes`) before admitting a new run onto an existing docket.
+/// Returns `Ok(())` immediately when neither guardrail is enabled.
+#[allow(clippy::result_large_err)]
+pub fn check_docket_budget(c: &Connection, spec: &RunSpec, settings: &ExecutionSettings, now: &str) -> std::result::Result<(), ApiError> {
+    let Target::Docket { docket } = &spec.target else {
+        return Ok(());
+    };
+    let has_override: bool =
+        c.query_row("SELECT EXISTS (SELECT 1 FROM docket_budget_overrides WHERE docket = ?1 AND cap_usd IS NOT NULL AND unlimited = 0)", [docket], |r| r.get(0)).unwrap_or(false);
+    if settings.docket_cost_cap_usd.is_none() && settings.docket_max_sandboxes.is_none() && !has_override {
+        return Ok(());
+    }
+    let prices = crate::pricing::Prices::load();
+    let usage = match crate::store::docket_usage_on(c, docket, &prices, settings, now) {
+        Ok(u) => u,
+        Err(e) => {
+            say!("runs: budget check couldn't read usage for {docket}, letting submit continue: {e:#}");
+            return Ok(());
+        }
+    };
+    if usage.budget.cap_exceeded {
+        let spent = crate::pricing::money(usage.cost_micros);
+        let cap = usage.budget.effective_cap_usd.map(|v| crate::pricing::money((v * 1e6).round() as i64)).unwrap_or_else(|| "cap".into());
+        let mut err = crate::control::accept::api_error(
+            ErrorCode::BudgetExceeded,
+            format!("{docket} spent {spent} (cap {cap}; budget_exceeded). Override via POST /api/v1/dockets/{docket}/budget-override or raise execution.docket_cost_cap_usd."),
+        );
+        err.docket = Some(docket.clone());
+        return Err(err);
+    }
+    if usage.budget.sandbox_cap_exceeded && targets_provider_pool(c, spec, settings) {
+        let max = usage.budget.max_sandboxes.unwrap_or(0);
+        let mut err = crate::control::accept::api_error(
+            ErrorCode::BudgetExceeded,
+            format!(
+                "{docket} reached its sandbox limit ({} of {max}; budget_exceeded). Override via POST /api/v1/dockets/{docket}/budget-override or raise execution.docket_max_sandboxes.",
+                usage.sandbox_runs
+            ),
+        );
+        err.docket = Some(docket.clone());
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Whether `spec.placement` targets a provider/sandbox pool (explicitly via
+/// `Placement::Pool`, or via `Placement::Auto` when opted-in `auto_pools` is
+/// configured and no active host worker can take it).
+fn targets_provider_pool(c: &Connection, spec: &RunSpec, settings: &ExecutionSettings) -> bool {
+    match &spec.placement {
+        Placement::Pool { pool, .. } => {
+            let is_host: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM exec_pools WHERE name = ?1)", [pool], |r| r.get(0)).unwrap_or(false);
+            !is_host && (pool.contains(':') || c.query_row("SELECT EXISTS (SELECT 1 FROM exec_providers WHERE state <> 'revoked')", [], |r| r.get(0)).unwrap_or(false))
+        }
+        Placement::Auto { .. } => {
+            let has_auto = !settings.auto_pools.is_empty()
+                || match &spec.workspace {
+                    crate::execution::spec::WorkspaceSpec::Git { repo, .. } => {
+                        settings.review_repo_auto_pools.get(repo).is_some_and(|s| !s.is_empty()) || settings.build_repo_auto_pools.get(repo).is_some_and(|s| !s.is_empty())
+                    }
+                    _ => false,
+                };
+            if !has_auto {
+                return false;
+            }
+            if matches!(spec.workspace, crate::execution::spec::WorkspaceSpec::Git { mode: crate::execution::spec::IsolationMode::Blind, .. }) {
+                return true;
+            }
+            let active_hosts: i64 = c.query_row("SELECT COUNT(*) FROM exec_workers WHERE kind IN ('embedded', 'host') AND state = 'active'", [], |r| r.get(0)).unwrap_or(0);
+            active_hosts == 0
+        }
+        _ => false,
+    }
+}
+
 /// The check, off the hub lock: a replay passes; then the queue caps, then
 /// the principal's bucket. `spec` is normalized: its project key is
 /// the one accept keeps. A failure to read is no refusal: the submit goes
@@ -190,7 +266,16 @@ pub fn admit(shared: &Shared, principal: &str, request: RequestId, spec: &RunSpe
     };
     let a = shared.admission();
     let l = a.limits();
-    decide(a, principal, &project, &n, &l, jitter)
+    decide(a, principal, &project, &n, &l, jitter)?;
+    if !n.replay && matches!(spec.target, Target::Docket { .. }) {
+        let exec_settings = crate::settings::registry::execution_settings();
+        let now = shared.lock().clock.wall();
+        let budget_res = read(shared, |c| Ok(check_docket_budget(c, spec, &exec_settings, &now)));
+        if let Ok(Err(api)) = budget_res {
+            return Err(api);
+        }
+    }
+    Ok(())
 }
 
 /// Read on a reader of its own, never under the hub lock; a store in

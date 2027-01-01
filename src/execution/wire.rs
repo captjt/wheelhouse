@@ -265,6 +265,29 @@ pub struct ExchangeRequest {
     /// Updated worker capabilities (`config.v1`), sent whenever slots/repos/tools/agents change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Capabilities>,
+    /// Periodic connector self-health report from sandbox providers (`wh doctor` / `ProviderView`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_health: Option<ProviderHealth>,
+}
+
+/// Self-reported connector health piggybacked by sandbox providers on `ExchangeRequest`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderHealth {
+    #[serde(default)]
+    pub yard_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yard_error: Option<String>,
+    /// `"ok"` | `"expiring"` | `"permanently_invalid"` | `"unconfigured"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_auth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_auth_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_socks5_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1103,6 +1126,10 @@ pub struct PoolOffer {
     pub affinity: Affinity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

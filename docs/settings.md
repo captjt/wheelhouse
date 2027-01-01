@@ -243,6 +243,9 @@ its trust boundary (docs/security.md).
 
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
+| `execution.docket_cost_warn_usd` | number (0.001..100000.000) | none | none | Soft spend warning threshold per docket in USD. Records a warning note once reached; unset disables. |
+| `execution.docket_cost_cap_usd` | number (0.001..100000.000) | none | none | Hard spend cap per docket in USD. Holds the docket and refuses new runs once reached unless overridden per docket; unset disables. |
+| `execution.docket_max_sandboxes` | integer (1..10000) | none | none | Maximum sandbox runs permitted on one docket before refusing further sandbox placement; unset disables. |
 | `prices` | model price map (USD / 1M tokens) | none | none | Custom token prices in dollars per million tokens for Recap. |
 
 ### Build

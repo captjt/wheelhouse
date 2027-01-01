@@ -240,6 +240,28 @@ pub fn attention(core: &Core, states: &[std::sync::Arc<DocketState>]) -> Vec<Val
     // worker silent a day, a duplicate Rex, a rotation stuck, a stream
     // stopped at a conflict.
     out.extend(crate::control::health::attention(core).into_iter().map(|v| (1, v)));
+    // Budget warning markers (set once per docket by budget guardrail enforcement).
+    let budget_warned: std::collections::HashMap<String, String> = core
+        .store
+        .conn()
+        .prepare("SELECT k, v FROM meta WHERE k LIKE 'budget.warned.%'")
+        .ok()
+        .and_then(|mut st| {
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).filter_map(|(k, v)| k.strip_prefix("budget.warned.").map(|d| (d.to_string(), v))).collect())
+        })
+        .unwrap_or_default();
+    for st in states {
+        if !st.is_open() {
+            continue;
+        }
+        if let Some(h) = st.hold.as_deref().filter(|h| h.starts_with("budget_exceeded")) {
+            out.push((1, json!({ "docket": st.id, "title": st.title, "kind": "budget", "text": format!("{} held ({h})", st.id), "at": st.updated_at })));
+        } else if let Some(at) = budget_warned.get(&st.id) {
+            out.push((2, json!({ "docket": st.id, "title": st.title, "kind": "budget", "text": format!("{} reached its budget warning threshold", st.id), "at": at })));
+        }
+    }
     // Publisher alerts, stuck/unknown/waiting
     // effects, and parked or stuck lineages.
     out.extend(effect_attention(core, states));

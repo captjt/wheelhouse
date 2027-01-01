@@ -2385,6 +2385,50 @@ fn show(d: &str) -> Result<()> {
             a["pane"].as_str().unwrap_or_default()
         );
     }
+    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+        let tokens = u["tokens"].as_i64().unwrap_or(0);
+        let cost_micros = u["cost_micros"].as_i64().unwrap_or(0);
+        let sbx_runs = u["sandbox_runs"].as_u64().unwrap_or(0);
+        let sbx_secs = u["sandbox_active_secs"].as_u64().unwrap_or(0);
+        let b = &u["budget"];
+        let has_cap = b["effective_cap_usd"].as_f64().is_some() || b["unlimited"].as_bool() == Some(true) || b["max_sandboxes"].as_u64().is_some();
+        if tokens > 0 || sbx_runs > 0 || has_cap {
+            let mut bits = Vec::new();
+            if tokens > 0 {
+                bits.push(format!("{tokens} tokens ({})", pricing::money(cost_micros)));
+            }
+            if sbx_runs > 0 {
+                let active = u["sandbox_active_runs"].as_u64().unwrap_or(0);
+                let mut s = format!("{sbx_runs} sandbox run{}", if sbx_runs == 1 { "" } else { "s" });
+                if active > 0 {
+                    s.push_str(&format!(" ({active} active)"));
+                }
+                if sbx_secs > 0 {
+                    s.push_str(&format!(", {}s", sbx_secs));
+                }
+                bits.push(s);
+            }
+            if b["unlimited"].as_bool() == Some(true) {
+                bits.push("budget: unlimited".into());
+            } else if let Some(cap) = b["effective_cap_usd"].as_f64() {
+                let flag = if b["cap_exceeded"].as_bool() == Some(true) {
+                    " [CAP EXCEEDED]"
+                } else if b["warn_exceeded"].as_bool() == Some(true) {
+                    " [WARN]"
+                } else {
+                    ""
+                };
+                bits.push(format!("cap {}{flag}", pricing::money((cap * 1e6).round() as i64)));
+            }
+            if let Some(max_sbx) = b["max_sandboxes"].as_u64() {
+                let flag = if b["sandbox_cap_exceeded"].as_bool() == Some(true) { " [SANDBOX CAP EXCEEDED]" } else { "" };
+                bits.push(format!("max sandboxes {max_sbx}{flag}"));
+            }
+            if !bits.is_empty() {
+                println!("    usage: {}", bits.join(" · "));
+            }
+        }
+    }
     println!();
     let entries = v["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
     let width = entries.iter().map(|e| who_wrote(e).chars().count()).max().unwrap_or(0).min(24);

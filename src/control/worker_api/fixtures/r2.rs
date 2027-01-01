@@ -31,6 +31,7 @@ async fn r2_proto_s3_a_started_never_issued_is_a_conflict_not_a_start() {
         rpc_replies: vec![],
         config_report: None,
         capabilities: None,
+        provider_health: None,
     };
     exchange(&shared, &who(), req).await.unwrap();
     let a = attempt(&shared);

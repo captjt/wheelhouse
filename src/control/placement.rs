@@ -345,6 +345,8 @@ fn last_placement(c: &Connection, docket: &str) -> Result<Option<Placement>> {
 /// the docket's last run's placement, else this device for a folder, else
 /// `auto`.
 pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> PlacementTargets {
+    let auto_pools_vec: Vec<String> = snap.auto_pools.iter().cloned().collect();
+    let has_auto_pools = !auto_pools_vec.is_empty();
     let mut out = vec![PlacementTarget {
         kind: TargetKind::Auto,
         worker: None,
@@ -355,7 +357,15 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
             || snap.pools.iter().any(|p| snap.auto_pools.contains(&p.pool) && p.reachable && p.state == WorkerState::Active),
         slots: None,
         members: Vec::new(),
-        note: "the best worker for each run".into(),
+        note: if has_auto_pools { "the best worker for each run (includes sandbox pools)".into() } else { "the best worker for each run".into() },
+        pool_kind: None,
+        provider_label: None,
+        isolation: None,
+        egress_profile: None,
+        active_sandboxes: None,
+        max_sandboxes: None,
+        auto_eligible: None,
+        auto_pools: has_auto_pools.then_some(auto_pools_vec),
     }];
     for c in snap.workers.iter().filter(|c| c.kind != WorkerKind::Sandbox) {
         let open = scheduler::unlimited(c.slots);
@@ -377,6 +387,14 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
             slots: (!open).then_some((used, c.slots)),
             members: Vec::new(),
             note,
+            pool_kind: None,
+            provider_label: None,
+            isolation: None,
+            egress_profile: None,
+            active_sandboxes: None,
+            max_sandboxes: None,
+            auto_eligible: None,
+            auto_pools: None,
         });
     }
     for name in snap.host_pools.keys() {
@@ -390,6 +408,14 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
             slots: None,
             note: if members.len() == 1 { "1 worker".into() } else { format!("{} workers", members.len()) },
             members: members.iter().map(|c| c.label.clone()).collect(),
+            pool_kind: Some("host".into()),
+            provider_label: None,
+            isolation: None,
+            egress_profile: None,
+            active_sandboxes: None,
+            max_sandboxes: None,
+            auto_eligible: None,
+            auto_pools: None,
         });
     }
     for p in &snap.pools {
@@ -403,6 +429,12 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
                 None => "elastic".into(),
             },
         };
+        let isolation = p
+            .offer
+            .isolation
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ["gvisor", "kata", "firecracker", "runc"].into_iter().find(|t| p.offer.capabilities.tools.contains(*t)).map(str::to_string));
         out.push(PlacementTarget {
             kind: TargetKind::Pool,
             worker: None,
@@ -412,6 +444,14 @@ pub fn targets(snap: &Snapshot, last: Option<&Placement>, folder: bool) -> Place
             slots: p.offer.max.map(|m| (p.charged, m)),
             members: vec![p.label.clone()],
             note,
+            pool_kind: Some("provider".into()),
+            provider_label: Some(p.label.clone()),
+            isolation,
+            egress_profile: p.offer.egress_profile.clone(),
+            active_sandboxes: Some(p.charged),
+            max_sandboxes: p.offer.max,
+            auto_eligible: Some(snap.auto_pools.contains(&p.pool)),
+            auto_pools: None,
         });
     }
     let default = match last {

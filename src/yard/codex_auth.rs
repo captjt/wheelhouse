@@ -156,6 +156,7 @@ struct Inner {
     /// `refresh_token_invalidated`, `invalid_grant`). Cleared automatically if
     /// the operator uploads a fresh seed Secret (changing `seed_sha256`).
     permanently_invalid: bool,
+    last_error: Option<String>,
     retry_after: Option<Instant>,
     retry_backoff: Duration,
 }
@@ -172,7 +173,43 @@ impl CodexAuthManager {
         let http =
             crate::crypto::http_client_builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30)).build().context("building Codex OAuth HTTP client")?;
         let persisted = load_state(&cfg.state_dir)?;
-        Ok(Self { cfg, http, inner: Mutex::new(Inner { state: persisted, permanently_invalid: false, retry_after: None, retry_backoff: MIN_RETRY_BACKOFF }) })
+        Ok(Self { cfg, http, inner: Mutex::new(Inner { state: persisted, permanently_invalid: false, last_error: None, retry_after: None, retry_backoff: MIN_RETRY_BACKOFF }) })
+    }
+
+    /// Report health status (`"ok"` | `"expiring"` | `"permanently_invalid"` | `"unconfigured"`)
+    /// and a concise detail string (never containing token material) for `ProviderHealth`.
+    pub async fn health(&self) -> (String, Option<String>) {
+        let inner = self.inner.lock().await;
+        if inner.permanently_invalid {
+            let detail = inner.last_error.clone().unwrap_or_else(|| "refresh token rejected permanently; re-seed required".into());
+            return ("permanently_invalid".into(), Some(detail));
+        }
+        let Some(current) = inner.state.as_ref() else {
+            return ("unconfigured".into(), Some("no Codex auth seed loaded".into()));
+        };
+        if !current.auth.has_oauth_refresh_token() {
+            return ("ok".into(), Some("API key auth configured".into()));
+        }
+        if let Some(tokens) = current.auth.tokens.as_ref()
+            && let Some(exp) = jwt_exp_secs(&tokens.access_token)
+        {
+            let now_secs = crate::time::unix_ms() / 1000;
+            let remaining = exp - now_secs;
+            if remaining <= 0 {
+                let extra = inner.last_error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
+                return ("expiring".into(), Some(format!("access token expired{extra}")));
+            }
+            if remaining <= self.cfg.expiry_lead.as_secs() as i64 {
+                let hours = (remaining / 3600).max(1);
+                let extra = inner.last_error.as_deref().map(|e| format!("; last refresh error: {e}")).unwrap_or_default();
+                return ("expiring".into(), Some(format!("access token expires in ~{hours}h{extra}")));
+            }
+        }
+        if self.needs_refresh(&current.auth) {
+            let detail = inner.last_error.clone().unwrap_or_else(|| "token refresh overdue".into());
+            return ("expiring".into(), Some(detail));
+        }
+        ("ok".into(), Some("OAuth token valid".into()))
     }
 
     /// Reconcile the mounted seed file against persisted PVC state and, if due,
@@ -190,15 +227,18 @@ impl CodexAuthManager {
                 match self.refresh_locked(&mut inner).await {
                     Ok(()) => {
                         changed = true;
+                        inner.last_error = None;
                         inner.retry_after = None;
                         inner.retry_backoff = MIN_RETRY_BACKOFF;
                     }
                     Err(RefreshErr::Permanent(msg)) => {
                         inner.permanently_invalid = true;
+                        inner.last_error = Some(crate::runtime::redact_secrets(&msg));
                         say!("yard codex-auth: refresh rejected permanently ({msg}); run deploy/k8s/create-auth-secrets.sh --codex to upload a fresh session");
                     }
                     Err(RefreshErr::Transient(msg)) => {
                         let wait = inner.retry_backoff;
+                        inner.last_error = Some(crate::runtime::redact_secrets(&msg));
                         inner.retry_after = Some(Instant::now() + wait);
                         inner.retry_backoff = (wait * 2).min(MAX_RETRY_BACKOFF);
                         say!("yard codex-auth: transient refresh failure ({msg}); retrying in {}s", wait.as_secs());
@@ -243,6 +283,7 @@ impl CodexAuthManager {
         save_state(&self.cfg.state_dir, &next)?;
         inner.state = Some(next);
         inner.permanently_invalid = false;
+        inner.last_error = None;
         inner.retry_after = None;
         inner.retry_backoff = MIN_RETRY_BACKOFF;
         say!("yard codex-auth: {} Codex auth state from {}", if was_reseed { "re-seeded" } else { "seeded" }, self.cfg.seed_file.display());

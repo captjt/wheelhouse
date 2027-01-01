@@ -3321,10 +3321,14 @@ fn take_provider(shared: &Shared, links: &Links, who: &Authed, p: ProviderId, pr
     if !now.is_some_and(|(s, conn, state)| s.as_deref() == Some(h.session.hex().as_str()) && conn as u64 == h.connection && state != "revoked") {
         return Ok(None);
     }
+    let health_json = req.provider_health.as_ref().map(serde_json::to_string).transpose()?;
     core.store.write(|tx| {
         let c = tx.conn();
         cs::ack_commands(c, principal, req.ack_commands)?;
         c.execute("UPDATE exec_providers SET last_seen_at = ?2, commands_acked = MAX(commands_acked, ?3) WHERE provider_id = ?1", params![p.hex(), at, req.ack_commands as i64])?;
+        if let Some(ref hj) = health_json {
+            c.execute("UPDATE exec_providers SET health_json = ?2, updated_at = ?3 WHERE provider_id = ?1", params![p.hex(), hj, at])?;
+        }
         c.execute("UPDATE exec_providers SET obs_quality = 'current', updated_at = ?2 WHERE provider_id = ?1 AND obs_quality <> 'current'", params![p.hex(), at])?;
         // Unbound offers waiting on this provider regain current/unknown observation once it talks again.
         c.execute(

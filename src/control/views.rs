@@ -423,6 +423,7 @@ pub fn provider_view(c: &Connection, p: ProviderId, links: &dyn LinkSource, now:
         None
     };
     let key_algorithm = crate::crypto::Algorithm::from_keyid(&row.key).map(|a| a.as_str().to_string());
+    let health = row.health_json.as_deref().and_then(|s| serde_json::from_str::<crate::execution::wire::ProviderHealth>(s).ok());
     Ok(Some(ProviderView {
         provider: p,
         label: row.label,
@@ -438,6 +439,7 @@ pub fn provider_view(c: &Connection, p: ProviderId, links: &dyn LinkSource, now:
         quarantine_reason,
         last_seen_at: row.last_seen_at,
         key_algorithm,
+        health,
     }))
 }
 

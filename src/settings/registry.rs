@@ -276,6 +276,42 @@ pub const REGISTRY: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "execution.docket_cost_warn_usd",
+        store: Store::Settings,
+        kind: Kind::Float { min_milli: 1, max_milli: 100_000_000 },
+        default: None,
+        label: "Docket cost warning (USD)",
+        help: "Soft spend warning threshold per docket in USD. Records a warning note once reached; unset disables.",
+        section: "Costs",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.docket_cost_cap_usd",
+        store: Store::Settings,
+        kind: Kind::Float { min_milli: 1, max_milli: 100_000_000 },
+        default: None,
+        label: "Docket cost cap (USD)",
+        help: "Hard spend cap per docket in USD. Holds the docket and refuses new runs once reached unless overridden per docket; unset disables.",
+        section: "Costs",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
+        key: "execution.docket_max_sandboxes",
+        store: Store::Settings,
+        kind: Kind::Int { min: 1, max: 10_000 },
+        default: None,
+        label: "Max sandbox runs per docket",
+        help: "Maximum sandbox runs permitted on one docket before refusing further sandbox placement; unset disables.",
+        section: "Costs",
+        access: Access::Edit,
+        restart: false,
+        env: None,
+    },
+    Setting {
         key: "execution.min_disk",
         store: Store::Settings,
         kind: Kind::Int { min: 0, max: 1_048_576 },
@@ -3154,6 +3190,12 @@ pub struct ExecutionSettings {
     pub blob_grace_ms: u64,
     /// M4: `execution.lineage_auto_move`, in milliseconds.
     pub lineage_auto_move_ms: u64,
+    /// S-180: optional soft per-docket cost warning threshold in USD (`None` = disabled).
+    pub docket_cost_warn_usd: Option<f64>,
+    /// S-180: optional hard per-docket cost cap in USD (`None` = disabled).
+    pub docket_cost_cap_usd: Option<f64>,
+    /// S-180: optional per-docket sandbox run cap (`None` = disabled).
+    pub docket_max_sandboxes: Option<u32>,
 }
 
 impl ExecutionSettings {
@@ -3256,6 +3298,9 @@ pub fn execution_settings_from(set: &Value) -> ExecutionSettings {
         publisher_on: value("execution.publisher").as_str() != Some("hold"),
         blob_grace_ms: ms("execution.blob_grace"),
         lineage_auto_move_ms: ms("execution.lineage_auto_move"),
+        docket_cost_warn_usd: value("execution.docket_cost_warn_usd").as_f64().filter(|v| v.is_finite() && *v > 0.0),
+        docket_cost_cap_usd: value("execution.docket_cost_cap_usd").as_f64().filter(|v| v.is_finite() && *v > 0.0),
+        docket_max_sandboxes: value("execution.docket_max_sandboxes").as_u64().filter(|n| *n >= 1).map(|n| n.min(u64::from(u32::MAX)) as u32),
     }
 }
 
@@ -4096,6 +4141,9 @@ mod tests {
                 publisher_on: true,
                 blob_grace_ms: 600_000,
                 lineage_auto_move_ms: 1_800_000,
+                docket_cost_warn_usd: None,
+                docket_cost_cap_usd: None,
+                docket_max_sandboxes: None,
             },
             "the defaults; the scheduler's tuning and admission read the same numbers"
         );

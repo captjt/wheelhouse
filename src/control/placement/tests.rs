@@ -16,7 +16,16 @@ fn targets_json_is_the_snapshot_after_the_pass() {
     let want = crate::scheduler::fixtures::load("targets.json");
     let d62 = demand.iter().find(|d| d.docket == "D-62").unwrap();
     let got = targets(&after, Some(&d62.spec.placement), false);
-    assert_eq!(serde_json::to_value(&got).unwrap(), want["response"]["body"]);
+    let mut got_json = serde_json::to_value(&got).unwrap();
+    // S-180 PR 4a adds `pool_kind: "host"` to host pools while preserving every M3 field.
+    let mac = got_json["targets"].as_array().unwrap().iter().find(|t| t["pool"] == "mac").expect("mac host pool");
+    assert_eq!(mac["pool_kind"], "host");
+    for t in got_json["targets"].as_array_mut().unwrap() {
+        if t["pool_kind"] == "host" {
+            t.as_object_mut().unwrap().remove("pool_kind");
+        }
+    }
+    assert_eq!(got_json, want["response"]["body"]);
     // No run on the docket yet: a folder's is this device, anything else auto.
     assert!(matches!(targets(&after, None, true).default, PlacementDefault::Worker { worker } if Some(worker) == after.embedded));
     assert!(matches!(targets(&after, None, false).default, PlacementDefault::Auto));
@@ -270,4 +279,141 @@ async fn s141_t23_refs_repos_and_git_ref_resolution() {
     assert_eq!(st, StatusCode::ACCEPTED, "{r3}");
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn s180_pr4_enriched_placement_targets_contract() {
+    use crate::execution::ids::ProviderId;
+    use crate::execution::wire::PoolOffer;
+    use crate::execution::worker::{Affinity, Capabilities, Grant, Limits, ProtocolRange, TrustClass, WorkspaceCaps};
+    use crate::scheduler::{HostPool, PoolCandidate, Snapshot, Tuning};
+
+    let prov = ProviderId(cs::new_id());
+    let base_caps = Capabilities {
+        protocol: ProtocolRange { major: 1, minor_min: 0, minor_max: 1 },
+        features: BTreeSet::new(),
+        os: "linux".into(),
+        arch: "aarch64".into(),
+        agents: vec![],
+        tools: ["git".into(), "gvisor".into()].into(),
+        workspace: WorkspaceCaps { folder: false, modes: BTreeSet::new(), local_clone: false, bundles: true, repos: BTreeSet::new() },
+        ephemeral: true,
+        runtimes: vec![],
+        limits: Limits { slots: 1, disk_free_mb: 32_768, max_bundle_mb: 128 },
+    };
+    let grant = Grant {
+        revision: 1,
+        projects: BTreeSet::new(),
+        roles: BTreeSet::new(),
+        pools: ["gke-us:review-claude".into(), "gke-us:build-claude".into()].into(),
+        max_slots: 0,
+        trust: TrustClass::Sandbox,
+        labels: BTreeSet::new(),
+    };
+    let mut host_pools = BTreeMap::new();
+    host_pools.insert("mac".into(), HostPool { name: "mac".into(), generation: 1, revision: 1, projects: BTreeSet::new(), roles: BTreeSet::new() });
+    let mut snap = Snapshot {
+        embedded: None,
+        workers: vec![],
+        pools: vec![
+            PoolCandidate {
+                provider: prov,
+                label: "gke-us".into(),
+                pool: "gke-us:review-claude".into(),
+                state: WorkerState::Active,
+                reachable: true,
+                grant: grant.clone(),
+                offer: PoolOffer {
+                    pool: "gke-us:review-claude".into(),
+                    template: "review-claude".into(),
+                    capabilities: base_caps.clone(),
+                    affinity: Affinity::Docket,
+                    max: Some(6),
+                    egress_profile: Some("review".into()),
+                    isolation: Some("gvisor".into()),
+                },
+                charged: 2,
+                preparing: 0,
+            },
+            PoolCandidate {
+                provider: prov,
+                label: "gke-us".into(),
+                pool: "gke-us:build-claude".into(),
+                state: WorkerState::Active,
+                reachable: true,
+                grant,
+                offer: PoolOffer {
+                    pool: "gke-us:build-claude".into(),
+                    template: "build-claude".into(),
+                    capabilities: base_caps,
+                    affinity: Affinity::Docket,
+                    max: None,
+                    egress_profile: Some("build".into()),
+                    isolation: None, // falls back to "gvisor" in capabilities.tools
+                },
+                charged: 1,
+                preparing: 0,
+            },
+        ],
+        host_pools,
+        accounts: vec![],
+        runtimes: BTreeMap::new(),
+        hosts: BTreeMap::new(),
+        active: BTreeMap::new(),
+        locked: BTreeSet::new(),
+        auto_pools: BTreeSet::new(),
+        tuning: Tuning {
+            interactive_reserve: 1,
+            max_offers_per_pass: 16,
+            max_preparing: 8,
+            normal_ages_ms: 60_000,
+            background_ages_ms: 300_000,
+            project_max_active: None,
+            min_disk_mb: 1024,
+            declined_for_ms: 60_000,
+        },
+    };
+
+    // 1. No auto_pools, no host workers -> Auto unreachable, standard note, auto_pools omitted.
+    let v_no_auto = serde_json::to_value(targets(&snap, None, false)).unwrap();
+    let auto0 = &v_no_auto["targets"][0];
+    assert_eq!(auto0["kind"], "auto");
+    assert_eq!(auto0["reachable"], false);
+    assert_eq!(auto0["note"], "the best worker for each run");
+    assert!(auto0.get("auto_pools").is_none());
+
+    // 2. Opt in `gke-us:review-claude` -> Auto reachable via sandbox pool, updated note, auto_pools present!
+    snap.auto_pools.insert("gke-us:review-claude".into());
+    let v = serde_json::to_value(targets(&snap, None, false)).unwrap();
+    let list = v["targets"].as_array().unwrap();
+    assert_eq!(list[0]["kind"], "auto");
+    assert_eq!(list[0]["reachable"], true);
+    assert_eq!(list[0]["note"], "the best worker for each run (includes sandbox pools)");
+    assert_eq!(list[0]["auto_pools"], json!(["gke-us:review-claude"]));
+
+    let host_pool = list.iter().find(|t| t["pool"] == "mac").unwrap();
+    assert_eq!(host_pool["pool_kind"], "host");
+    assert!(host_pool.get("provider_label").is_none());
+    assert!(host_pool.get("active_sandboxes").is_none());
+
+    let review_pool = list.iter().find(|t| t["pool"] == "gke-us:review-claude").unwrap();
+    assert_eq!(review_pool["pool_kind"], "provider");
+    assert_eq!(review_pool["provider_label"], "gke-us");
+    assert_eq!(review_pool["isolation"], "gvisor");
+    assert_eq!(review_pool["egress_profile"], "review");
+    assert_eq!(review_pool["active_sandboxes"], 2);
+    assert_eq!(review_pool["max_sandboxes"], 6);
+    assert_eq!(review_pool["auto_eligible"], true);
+    assert_eq!(review_pool["slots"], json!([2, 6]));
+    assert_eq!(review_pool["note"], "4 of 6 free");
+
+    let build_pool = list.iter().find(|t| t["pool"] == "gke-us:build-claude").unwrap();
+    assert_eq!(build_pool["pool_kind"], "provider");
+    assert_eq!(build_pool["provider_label"], "gke-us");
+    assert_eq!(build_pool["isolation"], "gvisor");
+    assert_eq!(build_pool["egress_profile"], "build");
+    assert_eq!(build_pool["active_sandboxes"], 1);
+    assert!(build_pool.get("max_sandboxes").is_none());
+    assert_eq!(build_pool["auto_eligible"], false);
+    assert_eq!(build_pool["note"], "elastic");
 }

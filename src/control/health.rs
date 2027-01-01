@@ -357,16 +357,22 @@ fn reporting(ws: &[WorkerRow], f: &Facts, out: &mut Vec<Check>) {
     }
 }
 
-/// Providers: offline/unreachable, quarantined, or draining sandbox providers.
+/// Providers: offline/unreachable, quarantined, draining, 0-pool or grant/offer
+/// mismatches, stuck Wake/ReleaseSandbox commands, long-queued offers, stalled
+/// waking attempts, orphaned closed-docket sandbox volumes, and connector self-health.
 fn providers(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
-    type Row = (String, String, String, String, Option<String>);
-    let mut st = c.prepare("SELECT provider_id, label, state, obs_quality, last_seen_at FROM exec_providers WHERE state <> 'revoked' ORDER BY label")?;
-    let rows: Vec<Row> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+    type Row = (String, String, String, String, Option<String>, String, Option<String>, Option<String>);
+    let mut st =
+        c.prepare("SELECT provider_id, label, state, obs_quality, last_seen_at, grant_json, pools, health_json FROM exec_providers WHERE state <> 'revoked' ORDER BY label")?;
+    let rows: Vec<Row> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?.collect::<rusqlite::Result<_>>()?;
     if rows.is_empty() {
         return Ok(());
     }
+    const STUCK_CMD_MS: i64 = 5 * 60 * 1000;
+    const LONG_QUEUED_MS: i64 = 5 * 60 * 1000;
+    let wake_limit_ms = f.settings.sandbox_start_after_ms.max(1_000) as i64;
     let mut issues = 0usize;
-    for (id, label, state, obs_quality, last_seen_at) in &rows {
+    for (id, label, state, obs_quality, last_seen_at, grant_json, pools_json, health_json) in &rows {
         let subj = format!("provider:{id}");
         if state == "quarantined" {
             let why: Option<String> = rusqlite::OptionalExtension::optional(c.query_row(
@@ -383,11 +389,14 @@ fn providers(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
                     format!("provider {label} is quarantined: {}", why.unwrap_or_else(|| "contradictory evidence".into())),
                     Some(format!("wh providers revoke {label} --reason TEXT")),
                 )
-                .about(subj),
+                .about(subj.clone()),
             );
         } else if state == "draining" {
             issues += 1;
-            out.push(Check::new("providers", Level::Note, format!("provider {label} is draining: it gets no new runs"), Some(format!("wh providers undrain {label}"))).about(subj));
+            out.push(
+                Check::new("providers", Level::Note, format!("provider {label} is draining: it gets no new runs"), Some(format!("wh providers undrain {label}")))
+                    .about(subj.clone()),
+            );
         } else if obs_quality == "unreachable" || last_seen_at.as_deref().and_then(|at| age_ms(at, &f.now)).is_some_and(|a| a >= 10 * 60 * 1000) {
             let age = last_seen_at.as_deref().and_then(|at| age_ms(at, &f.now));
             let level = if age.is_some_and(|a| a >= 24 * 3600 * 1000) { Level::Bad } else { Level::Warn };
@@ -396,9 +405,205 @@ fn providers(c: &Connection, f: &Facts, out: &mut Vec<Check>) -> Result<()> {
                 None => format!("provider {label} is unreachable"),
             };
             issues += 1;
-            out.push(Check::new("providers", level, text, Some(format!("wh providers show {label}"))).about(subj).since(last_seen_at.clone()));
+            out.push(Check::new("providers", level, text, Some(format!("wh providers show {label}"))).about(subj.clone()).since(last_seen_at.clone()));
+        }
+
+        // 1. Active providers advertising 0 pools, or offering pools blocked by `grant.pools`.
+        let offers: Vec<crate::execution::wire::PoolOffer> = pools_json.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        if state == "active" && pools_json.is_some() && offers.is_empty() {
+            issues += 1;
+            out.push(
+                Check::new(
+                    "providers",
+                    Level::Warn,
+                    format!("provider {label} is active but advertises 0 pools"),
+                    Some(format!("check Yard templates and run `wh yard doctor` for {label}")),
+                )
+                .about(subj.clone()),
+            );
+        } else if let Ok(grant) = serde_json::from_str::<crate::execution::worker::Grant>(grant_json) {
+            let blocked: Vec<String> = offers.iter().filter(|o| !grant.pools.contains(&o.pool)).map(|o| o.pool.clone()).collect();
+            if !blocked.is_empty() {
+                let mut wanted: Vec<String> = grant.pools.iter().cloned().collect();
+                for b in &blocked {
+                    if !wanted.contains(b) {
+                        wanted.push(b.clone());
+                    }
+                }
+                let pool_list = wanted.join(",");
+                issues += 1;
+                out.push(
+                    Check::new(
+                        "providers",
+                        Level::Warn,
+                        format!("provider {label} offers pool(s) blocked by its grant: {}", blocked.join(", ")),
+                        Some(format!("wh providers grant {label} --pools {pool_list}")),
+                    )
+                    .about(subj.clone()),
+                );
+            }
+        }
+
+        // 2. Provider outbox stuck Wake / ReleaseSandbox commands pending > 5 min.
+        let mut cmd_st = c.prepare(
+            "SELECT json_extract(body, '$.body.type'), created_at
+             FROM exec_outbox
+             WHERE principal = ?1 AND state = 'pending'
+               AND json_valid(body)
+               AND json_extract(body, '$.body.type') IN ('wake', 'release_sandbox')
+             ORDER BY created_at",
+        )?;
+        let stuck_cmds: Vec<(String, String, i64)> = cmd_st
+            .query_map([&subj], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(kind, at)| age_ms(&at, &f.now).filter(|a| *a >= STUCK_CMD_MS).map(|age| (kind, at, age)))
+            .collect();
+        if !stuck_cmds.is_empty() {
+            let oldest = &stuck_cmds[0];
+            issues += 1;
+            out.push(
+                Check::new(
+                    "providers",
+                    Level::Warn,
+                    format!("provider {label} has {} pending wake/release command(s) stuck for up to {}", stuck_cmds.len(), span(oldest.2)),
+                    Some(format!("wh providers show {label}; inspect connector logs")),
+                )
+                .about(subj.clone())
+                .since(Some(oldest.1.clone())),
+            );
+        }
+
+        // 3. Long-queued provider offers (> 5 min) and attempts stuck in `waking` past `sandbox_start_after`.
+        let mut q_st = c.prepare(
+            "SELECT run_id, n, COALESCE(obs_at, created_at)
+             FROM exec_attempts
+             WHERE provider_id = ?1 AND phase = 'offered' AND worker_id IS NULL
+             ORDER BY created_at",
+        )?;
+        let long_queued: Vec<(String, u32, String, i64)> = q_st
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(rid, n, at)| age_ms(&at, &f.now).filter(|a| *a >= LONG_QUEUED_MS).map(|age| (rid, n, at, age)))
+            .collect();
+        if !long_queued.is_empty() {
+            let oldest = &long_queued[0];
+            issues += 1;
+            out.push(
+                Check::new(
+                    "providers",
+                    Level::Warn,
+                    format!("provider {label} has {} capacity offer(s) queued for up to {}", long_queued.len(), span(oldest.3)),
+                    Some(format!("wh providers show {label}; check cluster capacity or pool max")),
+                )
+                .about(subj.clone())
+                .since(Some(oldest.2.clone())),
+            );
+        }
+
+        let mut w_st = c.prepare("SELECT run_id, n, COALESCE(obs_at, updated_at) FROM exec_attempts WHERE provider_id = ?1 AND phase = 'waking' ORDER BY updated_at")?;
+        let stuck_waking: Vec<(String, u32, String, i64)> = w_st
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(rid, n, at)| age_ms(&at, &f.now).filter(|a| *a >= wake_limit_ms).map(|age| (rid, n, at, age)))
+            .collect();
+        for (rid, n, since, age) in stuck_waking {
+            let alias =
+                crate::execution::ids::RunId::parse(&rid).ok().and_then(|r| cs::run(c, r).ok().flatten()).map(|r| r.alias()).unwrap_or_else(|| rid[..rid.len().min(8)].to_string());
+            issues += 1;
+            out.push(
+                Check::new(
+                    "providers",
+                    Level::Warn,
+                    format!("{alias}.{n} has been waking on provider {label} for {} (past execution.sandbox_start_after)", span(age)),
+                    Some(format!("wh run show {alias}; check Yard pod events for provider {label}")),
+                )
+                .about(format!("run:{rid}"))
+                .since(Some(since)),
+            );
+        }
+
+        // 4. Connector self-reported ProviderHealth diagnostics.
+        if let Some(h) = health_json.as_deref().and_then(|s| serde_json::from_str::<crate::execution::wire::ProviderHealth>(s).ok()) {
+            if !h.yard_ok {
+                let err = h.yard_error.as_deref().unwrap_or("Yard API unreachable");
+                issues += 1;
+                out.push(
+                    Check::new(
+                        "providers",
+                        Level::Bad,
+                        format!("provider {label} cannot reach Yard API: {err}"),
+                        Some("run `wh yard doctor --config <path>` inside the connector pod and check Yard health".into()),
+                    )
+                    .about(subj.clone())
+                    .since(h.checked_at.clone()),
+                );
+            }
+            match h.codex_auth.as_deref() {
+                Some("permanently_invalid") => {
+                    let detail = h.codex_auth_detail.as_deref().unwrap_or("refresh token rejected");
+                    issues += 1;
+                    out.push(
+                        Check::new(
+                            "providers",
+                            Level::Bad,
+                            format!("provider {label}'s Codex OAuth session is permanently invalid: {detail}"),
+                            Some("re-seed Codex auth secret (`deploy/k8s/create-auth-secrets.sh --codex`)".into()),
+                        )
+                        .about(subj.clone())
+                        .since(h.checked_at.clone()),
+                    );
+                }
+                Some("expiring") => {
+                    let detail = h.codex_auth_detail.as_deref().unwrap_or("token nearing expiry");
+                    issues += 1;
+                    out.push(
+                        Check::new(
+                            "providers",
+                            Level::Warn,
+                            format!("provider {label}'s Codex OAuth token is expiring: {detail}"),
+                            Some(format!("wh providers show {label}; check connector OAuth refresh logs")),
+                        )
+                        .about(subj.clone())
+                        .since(h.checked_at.clone()),
+                    );
+                }
+                _ => {}
+            }
+            if h.tailscale_socks5_ok == Some(false) {
+                let err = h.tailscale_error.as_deref().unwrap_or("SOCKS5 proxy unreachable");
+                issues += 1;
+                out.push(
+                    Check::new(
+                        "providers",
+                        Level::Bad,
+                        format!("provider {label}'s Tailscale SOCKS5 proxy is down: {err}"),
+                        Some("inspect the connector pod's Tailscale sidecar logs and auth key".into()),
+                    )
+                    .about(subj.clone())
+                    .since(h.checked_at.clone()),
+                );
+            }
         }
     }
+
+    // 5. Orphaned sandbox volumes whose latest docket is closed (`done`/`dropped`).
+    let orphaned: Vec<String> = {
+        let mut ost = c.prepare(crate::control::providers::CLOSED_DOCKET_SANDBOXES_SQL)?;
+        ost.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    if !orphaned.is_empty() {
+        issues += 1;
+        out.push(Check::new(
+            "providers",
+            Level::Warn,
+            format!("{} orphaned sandbox volume{} remain unreleased on closed dockets", orphaned.len(), if orphaned.len() == 1 { "" } else { "s" }),
+            Some("check provider connectivity (`wh providers ls`); volumes release automatically once the provider exchanges".into()),
+        ));
+    }
+
     if issues == 0 {
         out.push(Check::new("providers", Level::Ok, format!("{} provider{} reporting", rows.len(), if rows.len() == 1 { "" } else { "s" }), None));
     }
@@ -770,6 +975,24 @@ fn stopped_streams(c: &Connection, ws: &[WorkerRow], out: &mut Vec<Check>) -> Re
             .since(Some(at)),
         );
     }
+    // 3. A non-revoked provider's principal stream stopped at a conflict.
+    let mut prov_st = c.prepare("SELECT provider_id, label FROM exec_providers WHERE state <> 'revoked' ORDER BY label")?;
+    let provs: Vec<(String, String)> = prov_st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (pid, label) in provs {
+        let principal = format!("provider:{pid}");
+        let at: Option<String> = marker.query_row([&principal, "principal!conflict"], |r| r.get(0))?;
+        let Some(at) = at else { continue };
+        out.push(
+            Check::new(
+                "stopped_streams",
+                Level::Bad,
+                format!("provider {label}'s events for principal stopped at a conflict"),
+                Some(format!("wh providers show {label}; then inspect provider {label}")),
+            )
+            .about(principal)
+            .since(Some(at)),
+        );
+    }
     Ok(())
 }
 
@@ -1084,13 +1307,15 @@ pub fn attention(core: &crate::hub::Core) -> Vec<Value> {
             .into_iter()
             .filter(|c| c.level == Level::Bad)
             .map(|c| {
-                let title = c
-                    .subject
-                    .as_deref()
-                    .and_then(|s| s.strip_prefix("worker:"))
-                    .and_then(|w| WorkerId::parse(w).ok())
-                    .and_then(|w| cs::worker(core.store.conn(), w).ok().flatten())
-                    .map(|w| w.label);
+                let title = c.subject.as_deref().and_then(|s| {
+                    if let Some(w) = s.strip_prefix("worker:") {
+                        WorkerId::parse(w).ok().and_then(|w| cs::worker(core.store.conn(), w).ok().flatten()).map(|w| w.label)
+                    } else if let Some(p) = s.strip_prefix("provider:") {
+                        crate::execution::ids::ProviderId::parse(p).ok().and_then(|p| cs::provider(core.store.conn(), p).ok().flatten()).map(|p| p.label)
+                    } else {
+                        None
+                    }
+                });
                 json!({
                     "docket": null, "title": title.unwrap_or_else(|| "fleet".into()), "kind": "fleet", "check": c.check, "text": c.text,
                     "at": c.since, "subject": c.subject, "actions": c.fix.into_iter().collect::<Vec<_>>(),

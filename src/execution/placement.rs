@@ -115,6 +115,22 @@ pub struct PlacementTarget {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>, // a host pool's worker labels
     pub note: String,    // `6 of 8 free`, `isn't reporting`, `draining`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sandboxes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sandboxes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_eligible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_pools: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

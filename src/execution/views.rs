@@ -9,7 +9,7 @@ use super::codes::ReasonCode;
 use super::ids::{AttemptRef, ConnectionGen, Digest, EnrollmentGen, GitOid, ProviderId, WorkerId};
 use super::spec::RoleKind;
 use super::state::{AttemptPhase, Observation};
-use super::wire::{CapacityNow, Coverage, PoolOffer};
+use super::wire::{CapacityNow, Coverage, PoolOffer, ProviderHealth};
 use super::worker::{Capabilities, Grant, ProviderKind, WorkerConfig, WorkerConfigReport, WorkerKind, WorkerState};
 use super::workspace::Excluded;
 
@@ -99,6 +99,9 @@ pub struct ProviderView {
     /// Signing key algorithm (`"mldsa65"` or `"ed25519"`), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_algorithm: Option<String>,
+    /// Last self-reported connector health diagnostics, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<ProviderHealth>,
 }
 
 /// A pool: a host pool an owner defined, or a provider's.

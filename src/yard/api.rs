@@ -272,6 +272,17 @@ impl YardClient {
         Ok(format!("Bearer {}", self.token()?))
     }
 
+    pub async fn healthz(&self) -> Result<()> {
+        let url = format!("{}/healthz", self.base);
+        let res = self.http.get(&url).send().await.with_context(|| format!("GET {url}"))?;
+        let status = res.status();
+        let body = res.bytes().await?;
+        if !status.is_success() {
+            bail!("Yard GET /healthz failed ({}): {}", status.as_u16(), err_msg(&body));
+        }
+        Ok(())
+    }
+
     pub async fn templates(&self) -> Result<Vec<YardTemplate>> {
         let url = format!("{}/v1/templates", self.base);
         let res = self.http.get(&url).header("authorization", self.auth_header()?).send().await.with_context(|| format!("GET {url}"))?;

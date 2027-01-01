@@ -138,6 +138,7 @@ pub(crate) fn exchange_body(header: &Header, ack: u64, events: Vec<WireEvent>, w
         rpc_replies: vec![],
         config_report: None,
         capabilities: None,
+        provider_health: None,
     })
     .unwrap()
 }
@@ -286,8 +287,17 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
     }
 
     // Exchange on minor 0: Inspect (seq 1) arrives and is acked on the next exchange.
-    let ex0 =
-        ExchangeRequest { header: w0.header.clone(), ack_commands: 0, events: vec![], inventory: None, wait_ms: 0, rpc_replies: vec![], config_report: None, capabilities: None };
+    let ex0 = ExchangeRequest {
+        header: w0.header.clone(),
+        ack_commands: 0,
+        events: vec![],
+        inventory: None,
+        wait_ms: 0,
+        rpc_replies: vec![],
+        config_report: None,
+        capabilities: None,
+        provider_health: None,
+    };
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex0).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
     let resp0: ExchangeResponse = serde_json::from_slice(&bytes).unwrap();
@@ -433,6 +443,7 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
         rpc_replies: vec![],
         config_report: None,
         capabilities: None,
+        provider_health: None,
     };
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_back).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
@@ -464,6 +475,7 @@ async fn minor_0_worker_gets_no_minor_1_commands_and_is_ineligible_for_minor_1_r
         rpc_replies: vec![],
         config_report: None,
         capabilities: None,
+        provider_health: None,
     };
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_ack).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
@@ -752,6 +764,7 @@ async fn an_inventory_delta_on_another_base_asks_for_a_snapshot() {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let (shared, req) = (shared.clone(), c.request("POST", "/worker/v1/exchange", &body));
@@ -919,6 +932,7 @@ async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_req
         rpc_replies: vec![],
         config_report: None,
         capabilities: None,
+        provider_health: None,
     };
     let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_res).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
@@ -991,6 +1005,7 @@ async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_req
         rpc_replies: vec![],
         config_report: None,
         capabilities: None,
+        provider_health: None,
     };
     let (status, _, bytes) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex0).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
@@ -1025,6 +1040,7 @@ async fn r2_sf1_superseded_prepare_names_real_offer_releases_reservation_and_req
         rpc_replies: vec![],
         config_report: None,
         capabilities: None,
+        provider_health: None,
     };
     let (status, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_dec).unwrap())).await;
     assert_eq!(status, StatusCode::OK);
@@ -1254,6 +1270,7 @@ async fn subagents_v1_negotiation_live_inventory_durable_finish_outbox_and_wrong
         rpc_replies: vec![],
         config_report: None,
         capabilities: None,
+        provider_health: None,
     };
     let (st, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_live).unwrap())).await;
     assert_eq!(st, StatusCode::OK);
@@ -1322,6 +1339,7 @@ async fn subagents_v1_negotiation_live_inventory_durable_finish_outbox_and_wrong
         rpc_replies: vec![],
         config_report: None,
         capabilities: None,
+        provider_health: None,
     };
     let (st, _, b_done) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_done).unwrap())).await;
     assert_eq!(st, StatusCode::OK);
@@ -1352,6 +1370,7 @@ async fn subagents_v1_negotiation_live_inventory_durable_finish_outbox_and_wrong
         rpc_replies: vec![],
         config_report: None,
         capabilities: None,
+        provider_health: None,
     };
     let (st, _, _) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex_dup).unwrap())).await;
     assert_eq!(st, StatusCode::OK);

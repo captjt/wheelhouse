@@ -913,6 +913,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let req_ex = Request::builder()
@@ -1087,6 +1088,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let (est, ev) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex), ex).await;
@@ -1204,6 +1206,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let (st1, v1) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex1), ex1).await;
@@ -1230,6 +1233,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let (st2, v2) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex2), ex2).await;
@@ -1329,10 +1333,36 @@ mod tests {
                 capabilities: caps.clone(),
                 affinity: crate::execution::worker::Affinity::Docket,
                 max: Some(4),
+                egress_profile: None,
+                isolation: None,
             },
-            wire::PoolOffer { pool: "mac".into(), template: "mac".into(), capabilities: caps.clone(), affinity: crate::execution::worker::Affinity::Docket, max: Some(4) },
-            wire::PoolOffer { pool: "other:gpu".into(), template: "gpu".into(), capabilities: caps.clone(), affinity: crate::execution::worker::Affinity::Docket, max: Some(4) },
-            wire::PoolOffer { pool: "yard:wrong".into(), template: "rex-claude".into(), capabilities: caps, affinity: crate::execution::worker::Affinity::Docket, max: Some(4) },
+            wire::PoolOffer {
+                pool: "mac".into(),
+                template: "mac".into(),
+                capabilities: caps.clone(),
+                affinity: crate::execution::worker::Affinity::Docket,
+                max: Some(4),
+                egress_profile: None,
+                isolation: None,
+            },
+            wire::PoolOffer {
+                pool: "other:gpu".into(),
+                template: "gpu".into(),
+                capabilities: caps.clone(),
+                affinity: crate::execution::worker::Affinity::Docket,
+                max: Some(4),
+                egress_profile: None,
+                isolation: None,
+            },
+            wire::PoolOffer {
+                pool: "yard:wrong".into(),
+                template: "rex-claude".into(),
+                capabilities: caps,
+                affinity: crate::execution::worker::Affinity::Docket,
+                max: Some(4),
+                egress_profile: None,
+                isolation: None,
+            },
         ];
         let pboot = BootId(cs::new_id());
         let preg = serde_json::to_vec(&r2_provider_reg(control, provider, pboot, offers)).unwrap();
@@ -1437,6 +1467,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let (st_ex, v_ex) = r2_send(&shared, "POST", "/worker/v1/exchange", vec![("authorization".into(), format!("Bearer {cred}"))], ex_body).await;

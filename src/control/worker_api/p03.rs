@@ -129,6 +129,7 @@ async fn pass(n: usize, quiet: usize, slow_inventory: bool, offsets: bool) -> Re
                     rpc_replies: vec![],
                     config_report: None,
                     capabilities: None,
+                    provider_health: None,
                 })
                 .unwrap();
                 let (status, bytes) = s.post("/worker/v1/exchange", body).await;
@@ -342,6 +343,7 @@ async fn v18_withdraws_offer_when_worker_goes_dark_mid_long_poll() {
         rpc_replies: vec![],
         config_report: None,
         capabilities: None,
+        provider_health: None,
     })
     .unwrap();
     let (st, _) = dark.post("/worker/v1/exchange", body).await;
@@ -361,6 +363,7 @@ async fn v18_withdraws_offer_when_worker_goes_dark_mid_long_poll() {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let (st, bytes) = dark_bg.post("/worker/v1/exchange", body).await;
@@ -469,6 +472,7 @@ async fn v18_never_fires_on_healthy_long_polling_workers() {
                     rpc_replies: vec![],
                     config_report: None,
                     capabilities: None,
+                    provider_health: None,
                 })
                 .unwrap();
                 let (status, bytes) = s.post("/worker/v1/exchange", body).await;

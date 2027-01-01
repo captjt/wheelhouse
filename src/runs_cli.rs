@@ -2463,6 +2463,23 @@ pub fn provider_text(p: &Value) -> String {
             l.get("commands_pending").and_then(Value::as_u64).unwrap_or(0),
         ));
     }
+    if let Some(h) = p["health"].as_object() {
+        let yard = if h.get("yard_ok").and_then(Value::as_bool) == Some(true) {
+            "ok".to_string()
+        } else {
+            format!("error ({})", h.get("yard_error").and_then(Value::as_str).unwrap_or("unreachable"))
+        };
+        let mut parts = vec![format!("yard {yard}")];
+        if let Some(ca) = h.get("codex_auth").and_then(Value::as_str) {
+            let detail = h.get("codex_auth_detail").and_then(Value::as_str).map(|d| format!(" ({d})")).unwrap_or_default();
+            parts.push(format!("codex_auth {ca}{detail}"));
+        }
+        if let Some(ts_ok) = h.get("tailscale_socks5_ok").and_then(Value::as_bool) {
+            let ts = if ts_ok { "ok".to_string() } else { format!("error ({})", h.get("tailscale_error").and_then(Value::as_str).unwrap_or("unreachable")) };
+            parts.push(format!("tailscale_socks5 {ts}"));
+        }
+        out.push_str(&format!("  health: {}\n", parts.join(" · ")));
+    }
     out
 }
 

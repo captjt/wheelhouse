@@ -1180,6 +1180,7 @@ fn admit_one(
                 }
                 if !valid.is_empty() {
                     crate::store::upsert_usage_rows(c, &valid, &worker_label)?;
+                    enforce_docket_budget_in_tx(tx, s, &run.docket, at)?;
                 }
                 return Ok((Disposition::Admitted, None, None));
             }
@@ -1556,6 +1557,78 @@ fn admit_one(
         })
     });
     Ok((Disposition::Admitted, None, entry))
+}
+
+/// Evaluate per-docket soft warn (`docket_cost_warn_usd`) and hard cap
+/// (`effective_cap_usd`) inside an open store transaction after usage rows are
+/// recorded. Fast no-op when no budget guardrails are configured.
+pub(crate) fn enforce_docket_budget_in_tx(tx: &mut Tx<'_>, s: &mut Signer<'_>, docket: &str, at: &str) -> Result<()> {
+    let settings = crate::settings::registry::execution_settings();
+    let has_override: bool = tx
+        .conn()
+        .query_row("SELECT EXISTS (SELECT 1 FROM docket_budget_overrides WHERE docket = ?1 AND cap_usd IS NOT NULL AND unlimited = 0)", [docket], |r| r.get(0))
+        .unwrap_or(false);
+    if settings.docket_cost_warn_usd.is_none() && settings.docket_cost_cap_usd.is_none() && !has_override {
+        return Ok(());
+    }
+    if s.writable(tx, docket).is_err() {
+        return Ok(());
+    }
+    let Some(st) = tx.state(docket)? else {
+        return Ok(());
+    };
+    if !st.is_open() {
+        return Ok(());
+    }
+    let prices = crate::pricing::Prices::load();
+    let usage = crate::store::docket_usage_on(tx.conn(), docket, &prices, &settings, at)?;
+
+    // Soft warning: record a concise docket note + meta marker at most once per docket.
+    if usage.budget.warn_exceeded
+        && let Some(warn_usd) = usage.budget.warn_usd
+    {
+        let meta_key = format!("budget.warned.{docket}");
+        let already: bool = tx.conn().query_row("SELECT EXISTS (SELECT 1 FROM meta WHERE k = ?1)", [&meta_key], |r| r.get(0))?;
+        if !already {
+            tx.conn().execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)", params![meta_key, at])?;
+            let spent = crate::pricing::money(usage.cost_micros);
+            let thresh = crate::pricing::money((warn_usd * 1e6).round() as i64);
+            let body = format!("Budget warning: {docket} spend reached {spent} (warning threshold {thresh}).");
+            let data = json!({
+                "what": "budget",
+                "reason": "budget_warn",
+                "cost_usd": usage.cost_usd,
+                "warn_usd": warn_usd,
+            });
+            let note = s.sign(tx, docket, "note", &Who::Hub, Some(body), data, Vec::new())?;
+            tx.append_staged(&note)?;
+        }
+    }
+
+    // Hard cap: place a docket hold (if not already held) and note how to override.
+    if usage.budget.cap_exceeded
+        && st.hold.is_none()
+        && let Some(cap_usd) = usage.budget.effective_cap_usd
+    {
+        let spent = crate::pricing::money(usage.cost_micros);
+        let cap_words = crate::pricing::money((cap_usd * 1e6).round() as i64);
+        let hold_reason = format!("budget_exceeded: spend {spent} reached cap {cap_words}");
+        let set = s.sign(tx, docket, "set", &Who::Hub, None, json!({ "hold": hold_reason }), Vec::new())?;
+        tx.append_staged(&set)?;
+        let body = format!(
+            "Docket held ({}): {docket} spend reached {spent} (cap {cap_words}). Override via POST /api/v1/dockets/{docket}/budget-override or raise execution.docket_cost_cap_usd.",
+            cs::word(&ReasonCode::BudgetExceeded)
+        );
+        let data = json!({
+            "what": "budget",
+            "reason": ReasonCode::BudgetExceeded,
+            "cost_usd": usage.cost_usd,
+            "cap_usd": cap_usd,
+        });
+        let note = s.sign(tx, docket, "note", &Who::Hub, Some(body), data, Vec::new())?;
+        tx.append_staged(&note)?;
+    }
+    Ok(())
 }
 
 /// The claim a remote attempt's start writes (A11's Record column): as

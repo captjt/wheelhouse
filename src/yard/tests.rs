@@ -46,6 +46,7 @@ struct FakeYardState {
 struct FakeSandboxRec {
     sandbox: Sandbox,
     files: BTreeMap<String, Vec<u8>>,
+    ttl: Option<String>,
     rev_num: u64,
 }
 
@@ -93,6 +94,7 @@ impl FakeYardServer {
             notify: Arc::new(Notify::new()),
         }));
         let app = Router::new()
+            .route("/healthz", get(|| async { (StatusCode::OK, "ok") }))
             .route("/v1/templates", get(yard_templates))
             .route("/v1/sandboxes", get(yard_list_sandboxes))
             .route("/v1/sandboxes/{name}", get(yard_get_sandbox).put(yard_put_sandbox).patch(yard_patch_sandbox).delete(yard_delete_sandbox))
@@ -156,6 +158,10 @@ impl FakeYardServer {
 
     fn sandbox_of(&self, name: &str) -> Option<Sandbox> {
         self.state.lock().unwrap().sandboxes.get(name).map(|r| r.sandbox.clone())
+    }
+
+    fn ttl_of(&self, name: &str) -> Option<String> {
+        self.state.lock().unwrap().sandboxes.get(name).and_then(|r| r.ttl.clone())
     }
 }
 
@@ -224,6 +230,7 @@ async fn yard_put_sandbox(State(st): State<Arc<Mutex<FakeYardState>>>, headers: 
         return *r;
     }
     let template = spec["template"].as_str().unwrap_or("").to_string();
+    let ttl = spec["ttl"].as_str().map(str::to_string);
     let labels: BTreeMap<String, String> = serde_json::from_value(spec["labels"].clone()).unwrap_or_default();
     let annotations: BTreeMap<String, String> = serde_json::from_value(spec["annotations"].clone()).unwrap_or_default();
     let raw_files: BTreeMap<String, String> = serde_json::from_value(spec["files"].clone()).unwrap_or_default();
@@ -269,7 +276,7 @@ async fn yard_put_sandbox(State(st): State<Arc<Mutex<FakeYardState>>>, headers: 
         position: sb.position,
         reason: sb.reason.clone(),
     });
-    s.sandboxes.insert(name, FakeSandboxRec { sandbox: sb.clone(), files, rev_num: 1 });
+    s.sandboxes.insert(name, FakeSandboxRec { sandbox: sb.clone(), files, ttl, rev_num: 1 });
     s.notify.notify_waiters();
     (StatusCode::CREATED, Json(sb)).into_response()
 }
@@ -543,6 +550,8 @@ async fn connector_and_sandbox_worker_end_to_end() {
             affinity: None,
             max_bundle_mb: Some(128),
             idle: IdleOverrides::default(),
+            egress_profile: None,
+            sandbox_ttl: None,
         }],
         k8s_lease: None,
         cred_ttl_secs: Some(300),
@@ -921,6 +930,8 @@ async fn connector_rotates_codex_oauth_and_pushes_stripped_auth_to_live_sandboxe
             affinity: None,
             max_bundle_mb: Some(128),
             idle: IdleOverrides::default(),
+            egress_profile: None,
+            sandbox_ttl: None,
         }],
         k8s_lease: None,
         cred_ttl_secs: Some(300),
@@ -1073,6 +1084,8 @@ async fn yard_pause_human_approval_waking_resume_confirmed_and_bundle_handback()
             affinity: None,
             max_bundle_mb: Some(128),
             idle: IdleOverrides::default(),
+            egress_profile: None,
+            sandbox_ttl: None,
         }],
         k8s_lease: None,
         cred_ttl_secs: Some(300),
@@ -1418,6 +1431,8 @@ async fn yard_parallel_blind_review_round_isolates_sandboxes_and_reclaims_pvcs()
             affinity: Some(Affinity::Docket),
             max_bundle_mb: Some(128),
             idle: IdleOverrides::default(),
+            egress_profile: None,
+            sandbox_ttl: None,
         }],
         k8s_lease: None,
         cred_ttl_secs: Some(300),
@@ -1710,6 +1725,8 @@ async fn yard_opt_in_auto_pools_end_to_end_tracks_exec_attempts_pool() {
             affinity: None,
             max_bundle_mb: Some(128),
             idle: IdleOverrides::default(),
+            egress_profile: None,
+            sandbox_ttl: None,
         }],
         k8s_lease: None,
         cred_ttl_secs: Some(300),
@@ -1801,4 +1818,243 @@ async fn yard_opt_in_auto_pools_end_to_end_tracks_exec_attempts_pool() {
     }
 
     conn.stop();
+}
+
+/// PR 4a end-to-end: connector advertises `egress_profile` + `isolation` into
+/// enriched `GET /api/v1/placement/targets`, maps `sandbox_ttl` to Yard
+/// `SandboxSpec.ttl`, and piggybacks `ProviderHealth` onto `ExchangeRequest`
+/// -> `exec_providers.health_json` -> `ProviderView.health`.
+#[tokio::test]
+async fn s180_pr4_connector_egress_ttl_and_provider_health_e2e() {
+    use crate::execution::ids::AttemptRef;
+    use crate::execution::state::AttemptPhase;
+
+    let _lock = YARD_TEST_LOCK.lock().await;
+    let _env_lock = crate::settings::ENV_LOCK.lock().await;
+
+    let tmp = TestDir(std::env::temp_dir().join(format!("wh-yard-pr4-e2e-{}", random_id().short())));
+    std::fs::create_dir_all(&tmp.0).unwrap();
+    let settings_path = tmp.0.join("settings.json");
+    std::fs::write(&settings_path, "{\"execution\":{\"auto_pools\":[\"mbp-k8s:rex-claude\"]}}\n").unwrap();
+    let _env_guard = crate::settings::EnvGuard::set(&[("WH_SETTINGS", Some(settings_path.as_path()))]);
+
+    let plane = Plane::start(&tmp.0.join("studio")).await;
+    let repo_dir = tmp.0.join("acme-api");
+    let head_sha = make_git_repo(&repo_dir);
+    struct BundlesGuard;
+    impl Drop for BundlesGuard {
+        fn drop(&mut self) {
+            crate::control::bundles::set_test_settings(None);
+        }
+    }
+    crate::control::bundles::set_test_settings(Some(crate::control::bundles::Settings {
+        clones: Some([("acme/api".to_string(), repo_dir)].into_iter().collect()),
+        ..Default::default()
+    }));
+    let _bundles_guard = BundlesGuard;
+
+    let yard_token = "yard-secret-pr4-e2e-token";
+    let fake_yard = FakeYardServer::start(yard_token, false).await;
+
+    let token_file = tmp.0.join("yard.token");
+    std::fs::write(&token_file, format!("{yard_token}\n")).unwrap();
+    let invite_req: InviteRequest = serde_json::from_value(json!({
+        "label": "mbp-k8s",
+        "kind": "provider",
+        "grant": { "roles": ["agent"], "projects": ["acme/*"], "pools": ["mbp-k8s:rex-claude"], "trust": "sandbox" }
+    }))
+    .unwrap();
+    let invite = enroll::invite(&plane.shared, invite_req).unwrap();
+    let code_file = tmp.0.join("enroll.code");
+    std::fs::write(&code_file, format!("{}\n", invite.code)).unwrap();
+
+    let cfg = ConnectorConfig {
+        control_url: plane.url(),
+        control_socks5: None,
+        yard_url: fake_yard.url(),
+        yard_token_file: token_file,
+        enroll_code_file: Some(code_file),
+        provider_label: "mbp-k8s".into(),
+        state_dir: tmp.0.join("connector-state"),
+        relay_listen: "127.0.0.1:0".into(),
+        relay_advertise: None,
+        cred_listen: "127.0.0.1:0".into(),
+        cred_advertise: None,
+        pools: vec![PoolMapping {
+            pool: "mbp-k8s:rex-claude".into(),
+            template: "rex-claude-wh".into(),
+            model_token_file: None,
+            model_token_slot: None,
+            auth_files: BTreeMap::new(),
+            agents: vec![AgentApp::ClaudeCode],
+            tools: vec![],
+            max: Some(2),
+            affinity: None,
+            max_bundle_mb: Some(128),
+            idle: IdleOverrides::default(),
+            egress_profile: Some("review".into()),
+            sandbox_ttl: Some("2h".into()),
+        }],
+        k8s_lease: None,
+        cred_ttl_secs: Some(300),
+        codex_auth_seed_file: None,
+        codex_refresh_url: None,
+        codex_refresh_interval_secs: None,
+        codex_expiry_lead_secs: None,
+        codex_poll_interval_secs: None,
+    };
+    let conn = super::connector::start(cfg).await.expect("connector started");
+
+    // Wait for connector registration + first health probe piggybacked on exchange.
+    assert!(
+        wait_for(Duration::from_secs(8), || { providers::get_one(&plane.shared, "mbp-k8s").ok().is_some_and(|v| !v.pools.is_empty() && v.health.is_some()) }).await,
+        "provider registered pools and reported ProviderHealth"
+    );
+
+    let view = providers::get_one(&plane.shared, "mbp-k8s").unwrap();
+    let health = view.health.expect("ProviderView.health populated");
+    assert!(health.yard_ok, "health.yard_ok should be true: {health:?}");
+    assert_eq!(health.codex_auth.as_deref(), Some("unconfigured"));
+    assert!(health.checked_at.is_some());
+    assert_eq!(view.pools[0].offer.as_ref().and_then(|o| o.egress_profile.as_deref()), Some("review"));
+    assert_eq!(view.pools[0].offer.as_ref().and_then(|o| o.isolation.as_deref()), Some("gvisor"));
+
+    // Verify enriched PlacementTarget contract via control::placement::targets().
+    {
+        let core = plane.shared.lock();
+        let f = crate::control::dispatch::facts(&core);
+        let (snap, _) = crate::control::dispatch::snapshot_on(core.store.conn(), &f, &crate::control::dispatch::Settings::now()).unwrap();
+        let t = serde_json::to_value(crate::control::placement::targets(&snap, None, false)).unwrap();
+        let targets = t["targets"].as_array().unwrap();
+        assert_eq!(targets[0]["kind"], "auto");
+        assert_eq!(targets[0]["auto_pools"], json!(["mbp-k8s:rex-claude"]));
+        assert_eq!(targets[0]["note"], "the best worker for each run (includes sandbox pools)");
+        let pool_t = targets.iter().find(|x| x["pool"] == "mbp-k8s:rex-claude").expect("provider pool target");
+        assert_eq!(pool_t["pool_kind"], "provider");
+        assert_eq!(pool_t["provider_label"], "mbp-k8s");
+        assert_eq!(pool_t["isolation"], "gvisor");
+        assert_eq!(pool_t["egress_profile"], "review");
+        assert_eq!(pool_t["max_sandboxes"], 2);
+        assert_eq!(pool_t["auto_eligible"], true);
+    }
+
+    // Submit a run to the pool -> connector creates Yard sandbox with `ttl: "2h"`.
+    let spec = json!({
+        "v": 1,
+        "target": { "kind": "new_docket" },
+        "role": { "kind": "agent" },
+        "agent": { "app": "claude-code" },
+        "prompt": { "text": "Check sandbox_ttl" },
+        "workspace": { "kind": "git", "repo": "acme/api", "head": head_sha, "base": head_sha, "mode": "isolated" },
+        "placement": { "mode": "pool", "pool": "mbp-k8s:rex-claude" }
+    });
+    let run_id = crate::control::dispatch::submit(
+        &plane.shared,
+        &crate::control::dispatch::Submitter::Owner,
+        serde_json::from_value(json!({ "v": 1, "request_id": cs::new_id(), "spec": spec })).unwrap(),
+        crate::control::dispatch::Origin::Api,
+        crate::control::dispatch::PolicyInput::start(),
+    )
+    .unwrap()
+    .run;
+    plane.shared.lock().runs.wake();
+
+    assert!(
+        wait_for(Duration::from_secs(8), || {
+            let core = plane.shared.lock();
+            cs::attempt(core.store.conn(), AttemptRef { run: run_id, n: 1 }).ok().flatten().is_some_and(|a| a.worker_id.is_some() && a.phase != AttemptPhase::Offered)
+        })
+        .await,
+        "sandbox reserved on Yard"
+    );
+    let names = fake_yard.sandbox_names();
+    assert_eq!(names.len(), 1);
+    assert_eq!(fake_yard.ttl_of(&names[0]).as_deref(), Some("2h"), "PoolMapping.sandbox_ttl must be sent on Yard SandboxSpec.ttl");
+
+    conn.stop();
+}
+
+/// PR 4a read-only `wh yard doctor`: verifies healthy config, token permission
+/// warnings, missing templates, unreachable SOCKS5, and guarantees secrets never
+/// leak into report output.
+#[tokio::test]
+async fn s180_pr4_yard_doctor_checks_config_secrets_templates_and_socks5() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TestDir(std::env::temp_dir().join(format!("wh-yard-doctor-{}", random_id().short())));
+    std::fs::create_dir_all(&tmp.0).unwrap();
+    let secret = "SUPER_SECRET_YARD_TOKEN_987654321";
+    let fake_yard = FakeYardServer::start(secret, false).await;
+
+    // Live local TCP listener acting as a reachable SOCKS5 endpoint.
+    let socks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_addr = socks_listener.local_addr().unwrap();
+
+    let token_file = tmp.0.join("yard.token");
+    std::fs::write(&token_file, format!("{secret}\n")).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let state_dir = tmp.0.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let cfg_path = tmp.0.join("connector.json");
+
+    let write_cfg = |template: &str, socks: Option<String>, tok: &std::path::Path| {
+        let cfg = json!({
+            "control_url": "https://studio.example.ts.net:7500",
+            "control_socks5": socks,
+            "yard_url": fake_yard.url(),
+            "yard_token_file": tok,
+            "provider_label": "gke-us",
+            "state_dir": state_dir,
+            "pools": [{
+                "pool": "gke-us:rex-claude",
+                "template": template,
+                "agents": ["claude-code"],
+                "egress_profile": "review",
+                "sandbox_ttl": "4h"
+            }]
+        });
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    };
+
+    // 1. Healthy config + 0600 token + valid template + reachable SOCKS5 -> ok == true, zero secrets in output.
+    write_cfg("rex-claude-wh", Some(socks_addr.to_string()), &token_file);
+    let rep_ok = super::doctor(&cfg_path).await;
+    assert!(rep_ok.ok && rep_ok.bad == 0 && rep_ok.warn == 0, "expected clean doctor report: {rep_ok:?}");
+    let json_ok = serde_json::to_string(&rep_ok).unwrap();
+    assert!(!json_ok.contains(secret), "yard doctor must never print secrets: {json_ok}");
+
+    // 2. Permissive token mode (0644) -> warn, still no secret leak.
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let rep_perm = super::doctor(&cfg_path).await;
+        assert!(rep_perm.ok && rep_perm.warn >= 1, "expected 0644 token warning: {rep_perm:?}");
+        assert!(rep_perm.checks.iter().any(|c| c.check == "yard_token" && c.level == "warn"));
+        assert!(!serde_json::to_string(&rep_perm).unwrap().contains(secret));
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 3. Missing Yard template -> bad.
+    write_cfg("nonexistent-template", Some(socks_addr.to_string()), &token_file);
+    let rep_tmpl = super::doctor(&cfg_path).await;
+    assert!(!rep_tmpl.ok && rep_tmpl.bad >= 1, "expected missing template failure: {rep_tmpl:?}");
+    assert!(rep_tmpl.checks.iter().any(|c| c.check == "yard_templates" && c.level == "bad" && c.text.contains("nonexistent-template")));
+
+    // 4. Unreachable control_socks5 -> bad.
+    drop(socks_listener);
+    write_cfg("rex-claude-wh", Some(socks_addr.to_string()), &token_file);
+    let rep_socks = super::doctor(&cfg_path).await;
+    assert!(!rep_socks.ok && rep_socks.bad >= 1, "expected unreachable SOCKS5 failure: {rep_socks:?}");
+    assert!(rep_socks.checks.iter().any(|c| c.check == "control_socks5" && c.level == "bad"));
+
+    // 5. Missing token file -> bad (and fails Yard auth too), zero secret leak.
+    let missing_tok = tmp.0.join("missing.token");
+    write_cfg("rex-claude-wh", None, &missing_tok);
+    let rep_tok = super::doctor(&cfg_path).await;
+    assert!(!rep_tok.ok && rep_tok.bad >= 1);
+    assert!(rep_tok.checks.iter().any(|c| c.check == "yard_token" && c.level == "bad"));
+    assert!(!serde_json::to_string(&rep_tok).unwrap().contains(secret));
 }

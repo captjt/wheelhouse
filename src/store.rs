@@ -361,6 +361,13 @@ CREATE TABLE IF NOT EXISTS usage (  -- derived: each transcript's model calls by
   PRIMARY KEY (file, minute, provider, model)
 );
 CREATE INDEX IF NOT EXISTS usage_minute ON usage(minute);
+CREATE INDEX IF NOT EXISTS usage_docket ON usage(docket);
+CREATE TABLE IF NOT EXISTS docket_budget_overrides (
+  docket TEXT PRIMARY KEY,
+  cap_usd REAL,
+  unlimited INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
 ";
 
 /// The schema this `wh` writes, kept in SQLite's `user_version`. Raise it
@@ -372,7 +379,9 @@ CREATE INDEX IF NOT EXISTS usage_minute ON usage(minute);
 /// - 1: pre-Fleet-v2 release schema
 /// - 2: Fleet v2 (`exec_*` control-plane tables, strands, `usage.worker`)
 ///   and ML-DSA-65 `keys.pubkey` column
-pub const SCHEMA_VERSION: i64 = 2;
+/// - 3: S-180 (`exec_attempts.pool`, `'waking'` phase, `exec_providers.health_json`,
+///   `usage_docket` index, and `docket_budget_overrides`)
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Refuse a database a newer `wh` wrote, before anything else touches it.
 fn check_version(conn: &Connection, path: &str) -> Result<()> {
@@ -673,6 +682,15 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("usage", "worker")? {
         conn.execute_batch("ALTER TABLE usage ADD COLUMN worker TEXT NOT NULL DEFAULT '';")?;
     }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS usage_docket ON usage(docket);
+         CREATE TABLE IF NOT EXISTS docket_budget_overrides (
+           docket TEXT PRIMARY KEY,
+           cap_usd REAL,
+           unlimited INTEGER NOT NULL DEFAULT 0,
+           updated_at TEXT NOT NULL
+         );",
+    )?;
     if !has("messages", "entry")? {
         conn.execute_batch("ALTER TABLE messages ADD COLUMN entry TEXT; CREATE INDEX IF NOT EXISTS messages_entry ON messages(entry)")?;
     }
@@ -1959,6 +1977,192 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// Per-docket token, cost, sandbox activity, and budget guardrail summary.
+    pub fn docket_usage(&self, docket: &str, prices: &crate::pricing::Prices, settings: &crate::settings::registry::ExecutionSettings) -> Result<DocketUsage> {
+        docket_usage_on(&self.conn, docket, prices, settings, &crate::time::now_ms())
+    }
+
+    /// Upsert or clear a per-docket budget override (`docket_budget_overrides`).
+    pub fn set_docket_budget_override(&self, docket: &str, cap_usd: Option<f64>, unlimited: bool, at: &str) -> Result<()> {
+        set_docket_budget_override(&self.conn, docket, cap_usd, unlimited, at)
+    }
+}
+
+/// Per-model token and cost breakdown inside [`DocketUsage`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DocketModelUsage {
+    pub provider: String,
+    pub model: String,
+    pub tokens: i64,
+    pub cost_micros: i64,
+    pub cost_usd: f64,
+}
+
+/// Effective budget thresholds and guardrail status inside [`DocketUsage`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DocketBudget {
+    pub warn_usd: Option<f64>,
+    pub cap_usd: Option<f64>,
+    pub max_sandboxes: Option<u32>,
+    pub override_cap_usd: Option<f64>,
+    pub unlimited: bool,
+    pub effective_cap_usd: Option<f64>,
+    pub warn_exceeded: bool,
+    pub cap_exceeded: bool,
+    pub sandbox_cap_exceeded: bool,
+}
+
+/// Per-docket model spend, sandbox runtime, and budget guardrail state (`GET /api/v1/dockets/{id}/usage`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DocketUsage {
+    pub docket: String,
+    pub tokens: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cost_micros: i64,
+    pub cost_usd: f64,
+    pub unpriced_tokens: i64,
+    pub by_model: Vec<DocketModelUsage>,
+    pub sandbox_runs: u32,
+    pub sandbox_active_runs: u32,
+    pub sandbox_active_secs: u64,
+    pub budget: DocketBudget,
+}
+
+/// Upsert (or remove, when `cap_usd.is_none() && !unlimited`) a per-docket budget override.
+pub fn set_docket_budget_override(conn: &Connection, docket: &str, cap_usd: Option<f64>, unlimited: bool, at: &str) -> Result<()> {
+    if cap_usd.is_none() && !unlimited {
+        conn.execute("DELETE FROM docket_budget_overrides WHERE docket = ?1", [docket])?;
+    } else {
+        conn.execute(
+            "INSERT INTO docket_budget_overrides (docket, cap_usd, unlimited, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (docket) DO UPDATE SET
+               cap_usd = excluded.cap_usd,
+               unlimited = excluded.unlimited,
+               updated_at = excluded.updated_at",
+            params![docket, cap_usd, i64::from(unlimited), at],
+        )?;
+    }
+    Ok(())
+}
+
+/// Fast per-docket usage and budget calculation over `usage` (via `usage_docket`),
+/// `exec_attempts` + `exec_workers`, and `docket_budget_overrides`.
+pub fn docket_usage_on(
+    conn: &Connection,
+    docket: &str,
+    prices: &crate::pricing::Prices,
+    settings: &crate::settings::registry::ExecutionSettings,
+    now: &str,
+) -> Result<DocketUsage> {
+    use crate::pricing::Spend;
+    use std::collections::BTreeMap;
+
+    let mut st = conn.prepare(
+        "SELECT minute, provider, model, input, cache_read, cache_write, output, write_1h
+         FROM usage WHERE docket = ?1",
+    )?;
+    type URow = (i64, String, String, i64, i64, i64, i64, i64);
+    let rows: Vec<URow> =
+        st.query_map([docket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?.collect::<rusqlite::Result<_>>()?;
+
+    let mut input_tokens = 0i64;
+    let mut cache_read_tokens = 0i64;
+    let mut cache_write_tokens = 0i64;
+    let mut output_tokens = 0i64;
+    let mut total_spend = Spend::default();
+    let mut by_model_map: BTreeMap<(String, String), (i64, Spend)> = BTreeMap::new();
+
+    for (minute, provider, model, inp, cr, cw, out, w1h) in rows {
+        let toks = [inp.max(0), cr.max(0), cw.max(0), out.max(0)];
+        let row_total = toks.iter().fold(0i64, |a, &x| a.saturating_add(x));
+        input_tokens = input_tokens.saturating_add(toks[0]);
+        cache_read_tokens = cache_read_tokens.saturating_add(toks[1]);
+        cache_write_tokens = cache_write_tokens.saturating_add(toks[2]);
+        output_tokens = output_tokens.saturating_add(toks[3]);
+
+        let cost = prices.at(&provider, &model, minute).map(|p| p.cost(toks, w1h));
+        total_spend.add(cost, row_total);
+        let entry = by_model_map.entry((provider, model)).or_default();
+        entry.0 = entry.0.saturating_add(row_total);
+        entry.1.add(cost, row_total);
+    }
+
+    let tokens = input_tokens.saturating_add(cache_read_tokens).saturating_add(cache_write_tokens).saturating_add(output_tokens);
+    let cost_micros = total_spend.micros();
+    let cost_usd = total_spend.usd();
+    let unpriced_tokens = total_spend.unpriced;
+
+    let mut by_model: Vec<DocketModelUsage> =
+        by_model_map.into_iter().map(|((provider, model), (toks, sp))| DocketModelUsage { provider, model, tokens: toks, cost_micros: sp.micros(), cost_usd: sp.usd() }).collect();
+    by_model.sort_by(|a, b| b.cost_micros.cmp(&a.cost_micros).then_with(|| b.tokens.cmp(&a.tokens)).then_with(|| a.model.cmp(&b.model)));
+
+    // Sandbox runs, active runs, and active wall seconds from exec_attempts + exec_workers.
+    let mut sbx_st = conn.prepare(
+        "SELECT a.phase, a.created_at, a.ended_at, a.updated_at
+         FROM exec_attempts a
+         JOIN exec_runs r ON r.run_id = a.run_id
+         LEFT JOIN exec_workers w ON w.worker_id = a.worker_id
+         WHERE r.docket = ?1 AND (a.provider_id IS NOT NULL OR w.kind = 'sandbox')",
+    )?;
+    let sbx_rows: Vec<(String, String, Option<String>, String)> =
+        sbx_st.query_map([docket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+    let now_dt = crate::time::parse(now);
+    let mut sandbox_runs = 0u32;
+    let mut sandbox_active_runs = 0u32;
+    let mut sandbox_active_secs = 0u64;
+    for (phase, created_at, ended_at, updated_at) in sbx_rows {
+        sandbox_runs = sandbox_runs.saturating_add(1);
+        let active = phase != "ended";
+        if active {
+            sandbox_active_runs = sandbox_active_runs.saturating_add(1);
+        }
+        let start = crate::time::parse(&created_at);
+        let end = if active { now_dt } else { ended_at.as_deref().and_then(crate::time::parse).or_else(|| crate::time::parse(&updated_at)).or(now_dt) };
+        if let (Some(s), Some(e)) = (start, end) {
+            let secs = (e - s).whole_seconds().max(0) as u64;
+            sandbox_active_secs = sandbox_active_secs.saturating_add(secs);
+        }
+    }
+
+    // Per-docket budget override (if any).
+    let (override_cap_usd, unlimited): (Option<f64>, bool) = conn
+        .query_row("SELECT cap_usd, unlimited FROM docket_budget_overrides WHERE docket = ?1", [docket], |r| {
+            let cap: Option<f64> = r.get(0)?;
+            let unl: i64 = r.get(1)?;
+            Ok((cap.filter(|v| v.is_finite() && *v > 0.0), unl != 0))
+        })
+        .optional()?
+        .unwrap_or((None, false));
+
+    let warn_usd = settings.docket_cost_warn_usd;
+    let cap_usd = settings.docket_cost_cap_usd;
+    let max_sandboxes = settings.docket_max_sandboxes;
+    let effective_cap_usd = if unlimited { None } else { override_cap_usd.or(cap_usd) };
+    let warn_exceeded = !unlimited && warn_usd.is_some_and(|w| cost_usd >= w);
+    let cap_exceeded = effective_cap_usd.is_some_and(|cap| cost_usd >= cap);
+    let sandbox_cap_exceeded = !unlimited && max_sandboxes.is_some_and(|max| sandbox_runs >= max);
+
+    Ok(DocketUsage {
+        docket: docket.to_string(),
+        tokens,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        cost_micros,
+        cost_usd,
+        unpriced_tokens,
+        by_model,
+        sandbox_runs,
+        sandbox_active_runs,
+        sandbox_active_secs,
+        budget: DocketBudget { warn_usd, cap_usd, max_sandboxes, override_cap_usd, unlimited, effective_cap_usd, warn_exceeded, cap_exceeded, sandbox_cap_exceeded },
+    })
 }
 
 /// One row from the `keys` table.
@@ -2967,13 +3171,21 @@ mod tests {
         assert!(has_exec, "Fleet v2 exec_runs table missing");
         let has_pubkey = s.conn.prepare("PRAGMA table_info(keys)").unwrap().query_map([], |r| r.get::<_, String>(1)).unwrap().any(|c| c.unwrap() == "pubkey");
         assert!(has_pubkey, "keys.pubkey column missing");
+        let has_health_json = s.conn.prepare("PRAGMA table_info(exec_providers)").unwrap().query_map([], |r| r.get::<_, String>(1)).unwrap().any(|c| c.unwrap() == "health_json");
+        assert!(has_health_json, "exec_providers.health_json column missing");
+        let has_budget_table: bool =
+            s.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='docket_budget_overrides')", [], |r| r.get(0)).unwrap();
+        assert!(has_budget_table, "docket_budget_overrides table missing");
+        let has_usage_idx: bool = s.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='usage_docket')", [], |r| r.get(0)).unwrap();
+        assert!(has_usage_idx, "usage_docket index missing");
         drop(s);
 
         let v: i64 = Connection::open(&db).unwrap().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 3);
 
-        // An unversioned (0) or older (1) database opens cleanly and is stamped to SCHEMA_VERSION.
-        for old in [0_i64, 1_i64] {
+        // An unversioned (0) or older (1, 2) database opens cleanly and is stamped to SCHEMA_VERSION.
+        for old in [0_i64, 1_i64, 2_i64] {
             Connection::open(&db).unwrap().pragma_update(None, "user_version", old).unwrap();
             drop(Store::open(&db).unwrap());
             let v: i64 = Connection::open(&db).unwrap().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
@@ -3020,5 +3232,126 @@ mod tests {
         let err = Store::restore_from(&future_backup, &live).unwrap_err();
         assert!(format!("{err:#}").contains("newer wh"), "{err:#}");
         assert!(!dir.join("live.db.before-restore").exists(), "live store must not be moved aside");
+    }
+
+    #[test]
+    fn s180_pr4_docket_usage_and_budget_overrides_contract() {
+        let mut s = Store::in_memory().unwrap();
+        let prices = crate::pricing::Prices::with(&serde_json::json!({
+            "anthropic": { "claude-opus-4-6": { "input": 10.0, "output": 30.0, "cache_read": 1.0, "cache_write": 12.5 } },
+            "openai": { "gpt-5.4": { "input": 2.0, "output": 8.0, "cache_read": 0.5, "cache_write": 0.0 } }
+        }));
+        s.put_usage(&[
+            crate::usage::Row {
+                file: "claude:1.jsonl".into(),
+                minute: 1_765_000_020,
+                provider: "anthropic".into(),
+                model: "claude-opus-4-6".into(),
+                docket: "S-180".into(),
+                tokens: [100_000, 20_000, 10_000, 10_000], // $1.00 + $0.02 + $0.125 + $0.30 = $1.445
+                write_1h: 0,
+            },
+            crate::usage::Row {
+                file: "codex:1.jsonl".into(),
+                minute: 1_765_000_080,
+                provider: "openai".into(),
+                model: "gpt-5.4".into(),
+                docket: "S-180".into(),
+                tokens: [50_000, 0, 0, 0], // $0.10
+                write_1h: 0,
+            },
+            crate::usage::Row {
+                file: "other:1.jsonl".into(),
+                minute: 1_765_000_080,
+                provider: "custom".into(),
+                model: "unpriced-x".into(),
+                docket: "S-180".into(),
+                tokens: [500, 0, 0, 0],
+                write_1h: 0,
+            },
+        ])
+        .unwrap();
+
+        // Insert 2 sandbox attempts (1 ended 300s, 1 active 120s) + 1 host attempt (ignored by sandbox counters).
+        s.conn
+            .execute_batch(
+                "INSERT INTO exec_workers (worker_id, kind, label, state, enrollment, obs_quality, grant_json, created_at, updated_at)
+                   VALUES ('w_sbx', 'sandbox', 'sb-s-180', 'active', 1, 'current', '{}', '2026-12-13T10:00:00Z', '2026-12-13T10:00:00Z'),
+                          ('w_host', 'host', 'mbp', 'active', 1, 'current', '{}', '2026-12-13T10:00:00Z', '2026-12-13T10:00:00Z');
+                 INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, status, desired, revision, current_n, created_at, updated_at)
+                   VALUES ('r1', 'S-180', 1, 'agent', '{}', 'sha256:00', '{}', 'owner', 'api', 'ended', 'run', 1, 1, '2026-12-13T11:00:00Z', '2026-12-13T11:05:00Z'),
+                          ('r2', 'S-180', 2, 'agent', '{}', 'sha256:00', '{}', 'owner', 'api', 'running', 'run', 1, 1, '2026-12-13T11:58:00Z', '2026-12-13T11:58:00Z'),
+                          ('r3', 'S-180', 3, 'agent', '{}', 'sha256:00', '{}', 'owner', 'api', 'ended', 'run', 1, 1, '2026-12-13T11:00:00Z', '2026-12-13T11:10:00Z');
+                 INSERT INTO exec_attempts (run_id, n, kind, activation, offer_id, workspace_key, worker_id, phase, obs_quality, revision, created_at, updated_at, ended_at)
+                   VALUES ('r1', 1, 'remote', 'required', 'off1', 'ws1', 'w_sbx', 'ended', 'current', 1, '2026-12-13T11:00:00Z', '2026-12-13T11:05:00Z', '2026-12-13T11:05:00Z'),
+                          ('r2', 1, 'remote', 'required', 'off2', 'ws2', 'w_sbx', 'running', 'current', 1, '2026-12-13T11:58:00Z', '2026-12-13T11:58:00Z', NULL),
+                          ('r3', 1, 'remote', 'required', 'off3', 'ws3', 'w_host', 'ended', 'current', 1, '2026-12-13T11:00:00Z', '2026-12-13T11:10:00Z', '2026-12-13T11:10:00Z');",
+            )
+            .unwrap();
+
+        let mut settings = crate::settings::registry::execution_settings_from(&serde_json::Value::Null);
+        settings.docket_cost_warn_usd = Some(1.0);
+        settings.docket_cost_cap_usd = Some(1.5);
+        settings.docket_max_sandboxes = Some(2);
+
+        let now = "2026-12-13T12:00:00Z";
+        let u = docket_usage_on(&s.conn, "S-180", &prices, &settings, now).unwrap();
+        let v = serde_json::to_value(&u).unwrap();
+
+        // Exact frozen JSON contract keys & values.
+        assert_eq!(v["docket"], "S-180");
+        assert_eq!(v["input_tokens"], 150_500);
+        assert_eq!(v["output_tokens"], 10_000);
+        assert_eq!(v["cache_read_tokens"], 20_000);
+        assert_eq!(v["cache_write_tokens"], 10_000);
+        assert_eq!(v["tokens"], 190_500);
+        assert_eq!(v["cost_micros"], 1_545_000);
+        assert_eq!(v["cost_usd"], 1.545);
+        assert_eq!(v["unpriced_tokens"], 500);
+        assert_eq!(v["by_model"].as_array().unwrap().len(), 3);
+        assert_eq!(v["by_model"][0]["provider"], "anthropic");
+        assert_eq!(v["by_model"][0]["model"], "claude-opus-4-6");
+        assert_eq!(v["by_model"][0]["cost_micros"], 1_445_000);
+        assert_eq!(v["sandbox_runs"], 2);
+        assert_eq!(v["sandbox_active_runs"], 1);
+        assert_eq!(v["sandbox_active_secs"], 420);
+        assert_eq!(
+            v["budget"],
+            serde_json::json!({
+                "warn_usd": 1.0,
+                "cap_usd": 1.5,
+                "max_sandboxes": 2,
+                "override_cap_usd": null,
+                "unlimited": false,
+                "effective_cap_usd": 1.5,
+                "warn_exceeded": true,
+                "cap_exceeded": true,
+                "sandbox_cap_exceeded": true
+            })
+        );
+
+        // Override cap to $10.0 -> cap_exceeded becomes false while override_cap_usd & effective_cap_usd are 10.0.
+        s.set_docket_budget_override("S-180", Some(10.0), false, now).unwrap();
+        let u2 = docket_usage_on(&s.conn, "S-180", &prices, &settings, now).unwrap();
+        assert_eq!(u2.budget.override_cap_usd, Some(10.0));
+        assert_eq!(u2.budget.effective_cap_usd, Some(10.0));
+        assert!(!u2.budget.cap_exceeded);
+        assert!(u2.budget.warn_exceeded);
+
+        // Unlimited override -> clears effective_cap_usd and disables warn/cap/sandbox exceeded.
+        s.set_docket_budget_override("S-180", None, true, now).unwrap();
+        let u3 = docket_usage_on(&s.conn, "S-180", &prices, &settings, now).unwrap();
+        assert!(u3.budget.unlimited);
+        assert_eq!(u3.budget.effective_cap_usd, None);
+        assert!(!u3.budget.warn_exceeded);
+        assert!(!u3.budget.cap_exceeded);
+        assert!(!u3.budget.sandbox_cap_exceeded);
+
+        // Clear override -> falls back to global settings.
+        s.set_docket_budget_override("S-180", None, false, now).unwrap();
+        let u4 = docket_usage_on(&s.conn, "S-180", &prices, &settings, now).unwrap();
+        assert!(!u4.budget.unlimited);
+        assert_eq!(u4.budget.override_cap_usd, None);
+        assert!(u4.budget.cap_exceeded);
     }
 }

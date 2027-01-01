@@ -908,6 +908,7 @@ pub const M5_COLUMNS: &[(&str, &str)] = &[
     ("exec_workers", "pubkey TEXT"),
     ("exec_worker_keys", "pubkey TEXT"),
     ("exec_providers", "pubkey TEXT"),
+    ("exec_providers", "health_json TEXT"),
     ("exec_attempts", "pool TEXT"),
 ];
 
@@ -1290,18 +1291,19 @@ pub struct ProviderRow {
     pub pools: Option<String>,
     pub last_seen_at: Option<String>,
     pub obs_quality: String,
+    pub health_json: Option<String>,
 }
 
 pub fn provider(c: &Connection, p: crate::execution::ids::ProviderId) -> Result<Option<ProviderRow>> {
-    type Raw = (String, String, String, String, Option<String>, u32, String, i64, String, Option<String>, Option<String>, String);
+    type Raw = (String, String, String, String, Option<String>, u32, String, i64, String, Option<String>, Option<String>, String, Option<String>);
     let row: Option<Raw> = c
         .query_row(
-            "SELECT provider_id, kind, label, key, pubkey, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality FROM exec_providers WHERE provider_id = ?1",
+            "SELECT provider_id, kind, label, key, pubkey, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality, health_json FROM exec_providers WHERE provider_id = ?1",
             [p.hex()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
         )
         .optional()?;
-    row.map(|(pid, kind, label, key, pubkey, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality)| {
+    row.map(|(pid, kind, label, key, pubkey, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality, health_json)| {
         Ok(ProviderRow {
             provider_id: id(&pid, crate::execution::ids::ProviderId)?,
             kind,
@@ -1315,6 +1317,7 @@ pub fn provider(c: &Connection, p: crate::execution::ids::ProviderId) -> Result<
             pools,
             last_seen_at,
             obs_quality,
+            health_json,
         })
     })
     .transpose()

@@ -36,8 +36,8 @@ use crate::execution::ids::{AttemptRef, AuthorityGen, BootId, ControlId, Digest,
 use crate::execution::journal::{JournalReservation, ReservationState};
 use crate::execution::spec::{AgentApp, IsolationMode};
 use crate::execution::wire::{
-    self, CapacityNow, Command, Cursors, EventBody, ExchangeRequest, ExchangeResponse, Header, Inventory, Lane, PROTOCOL_MAJOR, PROTOCOL_MINOR, PoolOffer, Principal, Register,
-    ReleaseSandbox, ReserveCapacity, Stream, StreamCursor, Wake, Welcome, WireCommand, WireEvent,
+    self, CapacityNow, Command, Cursors, EventBody, ExchangeRequest, ExchangeResponse, Header, Inventory, Lane, PROTOCOL_MAJOR, PROTOCOL_MINOR, PoolOffer, Principal,
+    ProviderHealth, Register, ReleaseSandbox, ReserveCapacity, Stream, StreamCursor, Wake, Welcome, WireCommand, WireEvent,
 };
 use crate::execution::worker::{Affinity, AgentCap, Capabilities, CreateIdempotency, InputCaps, Limits, ProtocolRange, RuntimeCap, RuntimeKind, WorkspaceCaps};
 use crate::record::hex;
@@ -58,6 +58,18 @@ pub const ANN_OFFERS: &str = "wheelhouse.offers";
 
 /// Renewal cadence for queued offers (control plane offer TTL is 30 s).
 const QUEUED_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+/// Cadence for piggybacking self-health diagnostics (`ProviderHealth`) on exchanges.
+const HEALTH_REPORT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Quick TCP connect probe for a configured `control_socks5` proxy (`host:port`).
+pub async fn check_socks5(addr: &str) -> Result<()> {
+    let fut = tokio::net::TcpStream::connect(addr);
+    match tokio::time::timeout(Duration::from_secs(3), fut).await {
+        Ok(Ok(_stream)) => Ok(()),
+        Ok(Err(e)) => bail!("TCP connect to SOCKS5 proxy {addr} failed: {e}"),
+        Err(_) => bail!("TCP connect to SOCKS5 proxy {addr} timed out after 3s"),
+    }
+}
 
 /// One mapping from a Wheelhouse pool name (`<provider>:<pool>`) to a Yard template.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +110,12 @@ pub struct PoolMapping {
     /// Optional idle overrides sent on `PUT /v1/sandboxes/{name}`.
     #[serde(default)]
     pub idle: IdleOverrides,
+    /// Optional network egress profile advertised on `PoolOffer` (e.g. `"review"`, `"build"`, `"custom"`).
+    #[serde(default)]
+    pub egress_profile: Option<String>,
+    /// Optional outer wall-clock sandbox TTL passed as `SandboxSpec.ttl` on `PUT /v1/sandboxes/{name}` (e.g. `"4h"`).
+    #[serde(default)]
+    pub sandbox_ttl: Option<String>,
 }
 
 impl PoolMapping {
@@ -392,8 +410,10 @@ fn build_pool_offers(cfg: &ConnectorConfig, templates: &[YardTemplate]) -> Vec<P
         tools.extend(m.tools.iter().cloned());
         let iso = t.isolation.trim().to_ascii_lowercase();
         if !iso.is_empty() {
-            tools.insert(iso);
+            tools.insert(iso.clone());
         }
+        let isolation = (!iso.is_empty()).then_some(iso);
+        let egress_profile = m.egress_profile.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let caps = Capabilities {
             protocol: ProtocolRange { major: PROTOCOL_MAJOR, minor_min: 0, minor_max: PROTOCOL_MINOR },
             features: [
@@ -446,7 +466,15 @@ fn build_pool_offers(cfg: &ConnectorConfig, templates: &[YardTemplate]) -> Vec<P
         };
         let prefix = format!("{}:", cfg.provider_label);
         let pool_template = m.pool.strip_prefix(&prefix).unwrap_or(&t.name).to_string();
-        offers.push(PoolOffer { pool: m.pool.clone(), template: pool_template, capabilities: caps, affinity: m.affinity.unwrap_or(Affinity::Docket), max });
+        offers.push(PoolOffer {
+            pool: m.pool.clone(),
+            template: pool_template,
+            capabilities: caps,
+            affinity: m.affinity.unwrap_or(Affinity::Docket),
+            max,
+            egress_profile,
+            isolation,
+        });
     }
     offers
 }
@@ -735,6 +763,28 @@ impl Connector {
         }
     }
 
+    async fn probe_health(&self) -> ProviderHealth {
+        let (yard_ok, yard_error) = match self.yard.templates().await {
+            Ok(_) => (true, None),
+            Err(e) => (false, Some(crate::runtime::redact_secrets(&format!("{e:#}")))),
+        };
+        let (codex_auth, codex_auth_detail) = match &self.codex_auth {
+            Some(mgr) => {
+                let (st, detail) = mgr.health().await;
+                (Some(st), detail)
+            }
+            None => (Some("unconfigured".into()), None),
+        };
+        let (tailscale_socks5_ok, tailscale_error) = match self.cfg.control_socks5.as_deref() {
+            Some(addr) => match check_socks5(addr).await {
+                Ok(()) => (Some(true), None),
+                Err(e) => (Some(false), Some(format!("{e:#}"))),
+            },
+            None => (None, None),
+        };
+        ProviderHealth { yard_ok, yard_error, codex_auth, codex_auth_detail, tailscale_socks5_ok, tailscale_error, checked_at: Some(crate::time::now_ms()) }
+    }
+
     async fn run_session(&self) -> Result<()> {
         let pin = self.pin();
         let http = control_http_client(&pin.endpoint, self.relay_local, Duration::from_secs(35)).await?;
@@ -789,6 +839,7 @@ impl Connector {
 
         let mut header: Header = welcome.header;
         let max_wait_ms = welcome.tuning.max_wait_ms.clamp(1_000, 10_000);
+        let mut last_health_at: Option<Instant> = None;
         loop {
             let notified = self.wake_exchange.notified();
             tokio::pin!(notified);
@@ -799,8 +850,24 @@ impl Connector {
                 let w = if evs.is_empty() { max_wait_ms } else { 0 };
                 (st.cursors.commands_acked, evs, w)
             };
+            let provider_health = if last_health_at.is_none_or(|t| t.elapsed() >= HEALTH_REPORT_INTERVAL) {
+                last_health_at = Some(Instant::now());
+                Some(self.probe_health().await)
+            } else {
+                None
+            };
             let idle = events.is_empty();
-            let req = ExchangeRequest { header: header.clone(), ack_commands, events, inventory: None, wait_ms, rpc_replies: vec![], config_report: None, capabilities: None };
+            let req = ExchangeRequest {
+                header: header.clone(),
+                ack_commands,
+                events,
+                inventory: None,
+                wait_ms,
+                rpc_replies: vec![],
+                config_report: None,
+                capabilities: None,
+                provider_health,
+            };
             let fut = self.post_signed(&http, "/worker/v1/exchange", serde_json::to_vec(&req)?);
             let res = tokio::select! {
                 _ = self.shutdown.notified() => return Ok(()),
@@ -1060,7 +1127,8 @@ impl Connector {
         }
         annotations.insert(ANN_OFFERS.into(), serde_json::to_string(&vec![&offer_rec])?);
 
-        let mut spec = SandboxSpec { template: mapping.template.clone(), labels, annotations, env: BTreeMap::new(), files: BTreeMap::new(), idle: mapping.idle.clone(), ttl: None };
+        let ttl = mapping.sandbox_ttl.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let mut spec = SandboxSpec { template: mapping.template.clone(), labels, annotations, env: BTreeMap::new(), files: BTreeMap::new(), idle: mapping.idle.clone(), ttl };
         spec.add_file_bytes("receipt-seed", seed_text.as_bytes());
         spec.add_file_bytes("bootstrap", &bootstrap_bytes);
         if let Some(tok_path) = &mapping.model_token_file {
