@@ -266,6 +266,39 @@ scan_file_for_secrets() {
     return "$hit"
 }
 
+# ---- 0. Inspect live `rex` process environment when running via `kubectl exec` --------
+# `yard-entrypoint` exports CA bundle env vars (SSL_CERT_FILE, NODE_EXTRA_CA_CERTS, etc.)
+# and any placeholder/auth env vars into `rex server run`, which agent panes inherit,
+# whereas `kubectl exec` starts a fresh shell with only the Pod spec's static `container.env`.
+# Reading `/proc/<rex_pid>/environ` lets `--pod` audit the real runtime environment that
+# agents see and verify all 5 CA bundle vars + TLS trust accurately (Bash 3.2+ compatible).
+rex_pid=""
+if [[ -d /proc ]]; then
+    for comm_file in /proc/[0-9]*/comm; do
+        [[ -r "$comm_file" ]] || continue
+        if [[ "$(cat "$comm_file" 2>/dev/null || true)" == "rex" ]]; then
+            cand_pid="${comm_file#/proc/}"
+            cand_pid="${cand_pid%/comm}"
+            if [[ -r "/proc/${cand_pid}/environ" ]]; then
+                rex_pid="$cand_pid"
+                break
+            fi
+        fi
+    done
+fi
+
+rex_env_get() {
+    local want="$1"
+    [[ -n "$rex_pid" && -r "/proc/${rex_pid}/environ" ]] || return 0
+    local entry
+    while IFS= read -r -d '' entry; do
+        if [[ "$entry" == "${want}="* ]]; then
+            printf '%s' "${entry#*=}"
+            return 0
+        fi
+    done <"/proc/${rex_pid}/environ"
+}
+
 # ---- 1. Zero-secret audit inside rex --------------------------------------------------
 secret_hits=0
 
@@ -284,6 +317,25 @@ while IFS= read -r env_key; do
         secret_hits=$((secret_hits + 1))
     fi
 done < <(compgen -e)
+
+if [[ -n "$rex_pid" && -r "/proc/${rex_pid}/environ" ]]; then
+    while IFS= read -r -d '' entry; do
+        [[ "$entry" == *=* ]] || continue
+        env_key="${entry%%=*}"
+        env_val="${entry#*=}"
+        if ! scan_text_for_secrets "rex-env:${env_key}" "$env_val"; then
+            secret_hits=$((secret_hits + 1))
+        fi
+        if [[ "$env_key" == "OPENAI_API_KEY" && -n "$env_val" ]]; then
+            fail "secret-audit: rex-env:${env_key} matched rule non-empty-openai-api-key"
+            secret_hits=$((secret_hits + 1))
+        fi
+        if [[ "$env_key" == *RECEIPT_SEED* ]]; then
+            fail "secret-audit: rex-env:${env_key} matched rule receipt-seed"
+            secret_hits=$((secret_hits + 1))
+        fi
+    done <"/proc/${rex_pid}/environ"
+fi
 
 if [[ -e /run/yard/files/receipt-seed ]]; then
     fail "secret-audit: /run/yard/files/receipt-seed matched rule receipt-seed"
@@ -319,11 +371,25 @@ for root in "${scan_roots[@]}"; do
 done
 
 if [[ "$secret_hits" -eq 0 ]]; then
-    pass "zero-secret audit clean (scanned env + ${scanned_files} file(s))"
+    if [[ -n "$rex_pid" ]]; then
+        pass "zero-secret audit clean (scanned env + rex pid ${rex_pid} env + ${scanned_files} file(s))"
+    else
+        pass "zero-secret audit clean (scanned env + ${scanned_files} file(s))"
+    fi
 fi
 
 # ---- 2. CA bundle & proxy wiring check ------------------------------------------------
 proxy_url="${HTTPS_PROXY:-${https_proxy:-}}"
+if [[ -z "$proxy_url" ]]; then
+    proxy_url="$(rex_env_get HTTPS_PROXY)"
+fi
+if [[ -z "$proxy_url" ]]; then
+    proxy_url="$(rex_env_get https_proxy)"
+fi
+effective_ssl_cert_file="${SSL_CERT_FILE:-}"
+if [[ -z "$effective_ssl_cert_file" ]]; then
+    effective_ssl_cert_file="$(rex_env_get SSL_CERT_FILE)"
+fi
 if [[ "$expect_inject" == "true" ]]; then
     if [[ -n "$proxy_url" ]]; then
         pass "proxy wiring: HTTPS_PROXY is set"
@@ -333,6 +399,9 @@ if [[ "$expect_inject" == "true" ]]; then
 
     for var_name in SSL_CERT_FILE NODE_EXTRA_CA_CERTS CODEX_CA_CERTIFICATE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE; do
         ca_path="${!var_name:-}"
+        if [[ -z "$ca_path" ]]; then
+            ca_path="$(rex_env_get "$var_name")"
+        fi
         if [[ -z "$ca_path" ]]; then
             fail "ca-bundle: ${var_name} is unset"
         elif [[ ! -r "$ca_path" || ! -s "$ca_path" ]]; then
@@ -406,8 +475,8 @@ else
             if [[ -n "$proxy_url" ]]; then
                 curl_args+=(-x "$proxy_url")
             fi
-            if [[ -n "${SSL_CERT_FILE:-}" && -r "${SSL_CERT_FILE:-}" ]]; then
-                curl_args+=(--cacert "$SSL_CERT_FILE")
+            if [[ -n "${effective_ssl_cert_file:-}" && -r "${effective_ssl_cert_file:-}" ]]; then
+                curl_args+=(--cacert "$effective_ssl_cert_file")
             fi
             local rc=0 code="000"
             code="$(curl "${curl_args[@]}" "$url" 2>/dev/null)" || rc=$?

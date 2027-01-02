@@ -3195,6 +3195,39 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
                 })?;
                 links.took_inventory(w, inv);
                 apply_inventory_live(&mut core, w, inv);
+                // If a resumed sandbox registered before `rex` reached Complete coverage,
+                // wake any `Suspended`/`Waking` attempt once a subsequent complete inventory
+                // confirms its binding's pane is live (A17 / A17w).
+                if complete(inv) {
+                    let mut woke_any = false;
+                    core.commit(&[Who::Hub], |tx, s| {
+                        for l in &inv.launches {
+                            let Some(pane) =
+                                inv.runtimes.iter().flat_map(|rt| rt.panes.iter()).find(|p| p.binding == Some((l.binding, l.generation)) && p.correlation == Some(l.correlation))
+                            else {
+                                continue;
+                            };
+                            let (Some(run), Some(a)) = (cs::run(tx.conn(), l.attempt.run)?, cs::attempt(tx.conn(), l.attempt)?) else {
+                                continue;
+                            };
+                            if a.worker_id == Some(w) && a.phase == AttemptPhase::Waking {
+                                let waiting = pane.state.as_deref() == Some("blocked") || pane.prompt.is_some();
+                                if let Ok(step) = tr::step(&a.attempt(), &Event::Woken { waiting }, Actor::Worker) {
+                                    admit::apply(tx, s, &run, &a, step, Effects { at: Some(at.clone()), ..Default::default() })?;
+                                    tx.conn().execute(
+                                        "UPDATE exec_attempts SET obs_quality = 'current', obs_reason = NULL, obs_at = ?3 WHERE run_id = ?1 AND n = ?2",
+                                        params![a.run_id.hex(), a.n, at],
+                                    )?;
+                                    woke_any = true;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    if woke_any {
+                        core.runs.wake();
+                    }
+                }
             }
         }
     }

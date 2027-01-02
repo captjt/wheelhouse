@@ -58,6 +58,7 @@ ARG TARGETARCH
 ARG VERSION=dev
 ARG REVISION=unknown
 ARG BRANCH=main
+ARG CARGO_BUILD_JOBS=
 # C/C++ toolchains and helpers for bundled SQLite, aws-lc, and ort-sys.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends build-essential cmake perl pkg-config \
@@ -76,7 +77,15 @@ ENV CARGO_PROFILE_RELEASE_STRIP=symbols
 RUN find src briefs guides skills web/dist build.rs Cargo.toml Cargo.lock -exec touch {} +
 RUN --mount=type=cache,id=wh-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
   --mount=type=cache,id=wh-workspace-target-${TARGETARCH},target=/src/target,sharing=locked \
-  WH_COMMIT="${REVISION}" WH_BRANCH="${BRANCH}" cargo build --release --locked \
+  jobs="${CARGO_BUILD_JOBS}"; \
+  if [ -z "$jobs" ]; then \
+    avail_mb=$(awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 4096); \
+    max_jobs=$((avail_mb / 2048)); \
+    [ "$max_jobs" -lt 1 ] && max_jobs=1; \
+    nproc_val=$(nproc 2>/dev/null || echo 4); \
+    if [ "$max_jobs" -lt "$nproc_val" ]; then jobs="$max_jobs"; else jobs="$nproc_val"; fi; \
+  fi; \
+  WH_COMMIT="${REVISION}" WH_BRANCH="${BRANCH}" CARGO_BUILD_JOBS="$jobs" cargo build --release --locked \
   && install -D -m 0755 target/release/wh /out/wh \
   && install -d -m 0700 /out/state \
   && needed=$(readelf -dW /out/wh | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p') \

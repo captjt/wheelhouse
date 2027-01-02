@@ -1,6 +1,10 @@
 {{- range $p := .Values.pools }}
 {{- $effectiveHosts := (include "wheelhouse-yard.effectiveEgressHostsJson" $p | fromJson).hosts -}}
 {{- $effectiveInject := (include "wheelhouse-yard.effectiveEgressInjectJson" (dict "pool" $p "root" $) | fromJson).inject -}}
+{{- $persistWorker := gt (len $effectiveInject) 0 -}}
+{{- if not (kindIs "invalid" $.Values.yard.persistWorkerState) -}}
+  {{- $persistWorker = $.Values.yard.persistWorkerState -}}
+{{- end -}}
 {{- if ne (toString $p.createTemplate) "false" }}
 {{- if not (has $p.arch (list "amd64" "arm64")) }}
 {{- fail (printf "pool %s: arch must be amd64 or arm64, got %s" $p.name $p.arch) }}
@@ -67,6 +71,12 @@ spec:
     - name: wh
       path: /run/wh
       containers: [rex, worker]
+  {{- if $persistWorker }}
+  private_dirs:
+    - name: state
+      path: /var/lib/wh-worker
+      container: worker
+  {{- end }}
   containers:
     - name: rex
       image: "{{ $p.rexImage.repository }}:{{ $p.rexImage.tag | default $.Chart.AppVersion }}"

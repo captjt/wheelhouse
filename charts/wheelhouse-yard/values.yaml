@@ -19,6 +19,11 @@ yard:
   # `http://yard-egress.yard-system.svc.cluster.local.:3128` on clusters where Kubernetes
   # `ndots:5` search domains (e.g. GKE Sandbox with NodeLocal DNSCache) stall proxy lookups.
   egressProxy: ""
+  # Persist the `worker` sidecar's private journal (`/var/lib/wh-worker`) across Yard pod
+  # pause/resume via Yard 0.2 `private_dirs` (isolated PVC `subPath`, unreadable by `rex`).
+  # Leave null to enable automatically whenever `egressAuth.inject` (Yard 0.2+) is set,
+  # or set explicitly to `true` (Yard 0.2+) / `false` (Yard 0.1 compatibility).
+  persistWorkerState: null
 
 # One-time provider invite code (`wh workers invite <providerLabel> --provider ...`).
 # Mount is optional so you can safely delete the Secret after first enrollment.

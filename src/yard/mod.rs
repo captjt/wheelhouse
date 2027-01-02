@@ -130,12 +130,12 @@ pub async fn doctor(path: &Path) -> YardDoctorReport {
                         #[cfg(unix)]
                         let mode = meta.permissions().mode() & 0o777;
                         #[cfg(unix)]
-                        if mode & 0o077 != 0 {
+                        if mode & 0o077 != 0 && mode != 0o440 {
                             push(
                                 &mut checks,
                                 "yard_token",
                                 "warn",
-                                format!("yard_token_file {} is readable with mode {:04o} (recommend 0600)", cfg.yard_token_file.display(), mode),
+                                format!("yard_token_file {} is readable with mode {:04o} (recommend 0600 or 0440)", cfg.yard_token_file.display(), mode),
                                 Some(format!("chmod 600 {}", cfg.yard_token_file.display())),
                             );
                         } else {

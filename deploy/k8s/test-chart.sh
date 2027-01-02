@@ -403,5 +403,40 @@ else
     fail "empty image tag: did not fall back to Chart.AppVersion (${APP_VERSION})"
 fi
 
+# ---- 5. Yard 0.2 private_dirs (yard.persistWorkerState) --------------------------------
+if ! grep -Fq 'private_dirs:' "$default_out"; then
+    pass "default Yard 0.1 compat: private_dirs omitted when egressAuth.inject is empty"
+else
+    fail "default Yard 0.1 compat: unexpected private_dirs in default render"
+fi
+
+if grep -Fq 'private_dirs:' "$inject_out" \
+    && grep -Fq 'path: /var/lib/wh-worker' "$inject_out" \
+    && grep -Fq 'container: worker' "$inject_out"; then
+    pass "Yard 0.2 egressAuth.inject: auto-enables private_dirs for /var/lib/wh-worker"
+else
+    fail "Yard 0.2 egressAuth.inject: missing private_dirs for /var/lib/wh-worker"
+fi
+
+explicit_true_out="$TMP_DIR/persist-true.yaml"
+helm template wheelhouse-yard "$CHART" -n wheelhouse-system \
+    --set providerLabel=test-k8s --set controlUrl=https://studio.example.ts.net:7500 \
+    --set yard.persistWorkerState=true >"$explicit_true_out"
+if grep -Fq 'private_dirs:' "$explicit_true_out" && grep -Fq 'path: /var/lib/wh-worker' "$explicit_true_out"; then
+    pass "yard.persistWorkerState=true: emits private_dirs even without egressAuth.inject"
+else
+    fail "yard.persistWorkerState=true: did not emit private_dirs"
+fi
+
+explicit_false_out="$TMP_DIR/persist-false.yaml"
+helm template wheelhouse-yard "$CHART" -n wheelhouse-system \
+    --set providerLabel=test-k8s --set controlUrl=https://studio.example.ts.net:7500 \
+    --set 'egressAuth.inject={anthropic}' --set yard.persistWorkerState=false >"$explicit_false_out"
+if ! grep -Fq 'private_dirs:' "$explicit_false_out"; then
+    pass "yard.persistWorkerState=false: explicitly omits private_dirs even with egressAuth.inject"
+else
+    fail "yard.persistWorkerState=false: unexpectedly emitted private_dirs"
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$passed" "$failed"
 [[ "$failed" -eq 0 ]]
