@@ -15,7 +15,7 @@
 #   --no-images                Skip building/loading the three Wheelhouse images (bootstrap cluster + Yard only).
 #   --cni kindnet|cilium       CNI to install (default: kindnet; use `cilium` for real NetworkPolicy enforcement).
 #   --yard-chart PATH_OR_OCI   Yard Helm chart directory or OCI ref (env: WH_YARD_CHART).
-#   --yard-version VER         Yard OCI chart version & default image tag (env: WH_YARD_VERSION, default: 0.1.0).
+#   --yard-version VER         Yard OCI chart version & default image tag (env: WH_YARD_VERSION, default: 0.2.0).
 #   --yard-system-image IMG    Override yard-system image (env: WH_YARD_SYSTEM_IMAGE).
 #   --yard-base-image IMG      Override yard-base image (env: WH_YARD_BASE_IMAGE).
 set -euo pipefail
@@ -29,7 +29,7 @@ TENANT_NS="wheelhouse-yard"
 CONN_NS="wheelhouse-system"
 CNI="${WH_KIND_CNI:-kindnet}"
 CILIUM_VERSION="1.20.6"
-YARD_VERSION="${WH_YARD_VERSION:-0.1.0}"
+YARD_VERSION="${WH_YARD_VERSION:-0.2.0}"
 YARD_CHART="${WH_YARD_CHART:-oci://ghcr.io/captjt/charts/yard}"
 YARD_SYSTEM_IMAGE="${WH_YARD_SYSTEM_IMAGE:-}"
 YARD_BASE_IMAGE="${WH_YARD_BASE_IMAGE:-}"

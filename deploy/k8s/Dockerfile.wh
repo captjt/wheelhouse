@@ -8,15 +8,16 @@
 #   docker build -f deploy/k8s/Dockerfile.wh --target sandbox-rex    -t wh-sandbox-rex:dev .
 #
 # All three targets share one compiled `wh` binary (Debian Trixie glibc, matching Yard's base
-# image and distroless/cc-debian13). Yard 0.1.0 ships Rex 1.0.1, which matches wheelhouse's
-# pinned rex-rs =0.1.1 directly. `sandbox-rex` includes Claude Code (from yard-base), OpenAI
-# Codex CLI, and Google Antigravity CLI (`agy`) so Claude, Codex, and Antigravity subscriptions
-# all run natively inside gVisor sandboxes.
+# image and distroless/cc-debian13). Yard 0.2.0 ships Rex 1.0.1, which matches wheelhouse's
+# pinned rex-rs =0.1.1 directly, plus native CA bundle and zero-secret placeholder setup in
+# `yard-entrypoint`. `sandbox-rex` includes Claude Code (from yard-base), OpenAI Codex CLI,
+# and Google Antigravity CLI (`agy`) so Claude, Codex, and Antigravity subscriptions all run
+# natively inside gVisor sandboxes.
 
 ARG RUST_IMAGE=rust:1.100.1-slim-trixie@sha256:996ea1f6b13cbc7c6af06cca5e109a178aadc9717bfcd58ca64240f9bbc15e7c
 ARG CONNECTOR_BASE=gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 ARG WORKER_BASE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
-ARG YARD_BASE_IMAGE=ghcr.io/captjt/yard-base:0.1.0@sha256:98072befc9d449e55165f72dc9825539ffe50d9e5ea11307b5b56ba4ac7225b5
+ARG YARD_BASE_IMAGE=ghcr.io/captjt/yard-base:0.2.0@sha256:5571a28f551e2260d1bfbaa2ad649db148dbdae88435cb1fb159a2aff6c8a9c5
 ARG CODEX_VERSION=0.180.0
 ARG AGY_VERSION=1.6.7-6098544143237120
 ARG AGY_SHA512_AMD64=2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b
