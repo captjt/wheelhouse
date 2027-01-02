@@ -421,14 +421,54 @@
   flex-direction: column;
   gap: 0;
 }
+.set-check-item {
+  border-bottom: 1px solid var(--line);
+}
 .set-check {
   display: flex;
   align-items: center;
   gap: 10px;
   min-height: 32px;
   padding: 2px 0;
-  border-bottom: 1px solid var(--line);
   font-size: 12.5px;
+}
+.set-check-res {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 0 6px 2px;
+  font-size: 12px;
+}
+.set-check-res-word {
+  color: var(--text-2);
+}
+.set-check-res.st-fail .set-check-res-word,
+.set-check-res.st-timeout .set-check-res-word {
+  color: var(--error);
+}
+.set-check-out {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--recessed);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.set-check-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.set-check-foot .set-add {
+  margin: 0 0 0 -8px;
 }
 .set-check-name {
   flex: none;

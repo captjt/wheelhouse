@@ -92,6 +92,7 @@ import Testing
     #expect(mk("", "Trust this folder? /tmp/work").isTrustDialog)
     #expect(mk("", "Folder access: /tmp/work").isTrustDialog)
     #expect(mk("perm-1", "Do you trust the files in this folder?").isTrustDialog)
+    #expect(mk("", "Do you trust the contents of this project?").isTrustDialog)
     #expect(!mk("", "Run command: touch /tmp/work/touched.txt").isTrustDialog)
 }
 

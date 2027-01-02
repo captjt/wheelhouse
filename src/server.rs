@@ -182,6 +182,7 @@ fn router_inner(shared: Shared, compress: bool) -> Router {
         .route("/api/settings/history", get(settings_history_list))
         .route("/api/settings/history/restore", post(settings_history_restore))
         .route("/api/settings/history/{*id}", get(settings_history_read))
+        .route("/api/settings/repos/test-checks", post(settings_test_repo_checks))
         .merge(crate::setup::routes())
         .route("/api/review/pickup", post(review_pickup))
         .route("/api/review/preview", post(review_native_preview))
@@ -916,6 +917,10 @@ pub(crate) fn show_docket_json(core: &mut crate::hub::Core, id: &str, after: Opt
 }
 
 async fn docket(State(shared): State<Shared>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<DocketQ>) -> ApiResult {
+    if shared.lock().build.config.is_none() {
+        let s = shared.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::build::config(&s)).await;
+    }
     let mut core = shared.lock();
     let st = core.store.state(&id).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no docket {id}")))?;
     let keys: std::collections::BTreeMap<String, String> = core.store.keys().map_err(internal)?.into_iter().collect();
@@ -4029,6 +4034,23 @@ async fn settings_change(State(shared): State<Shared>, Json(patch): Json<Value>)
     .map_err(settings_err)?;
     crate::control::effects::wake_publisher();
     Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct TestRepoChecksReq {
+    repo: String,
+    #[serde(default)]
+    check: Option<String>,
+}
+
+/// Dry-run one or all saved witnessed checks for a configured repo against its
+/// local checkout, behind the check wall, without writing to any docket record.
+async fn settings_test_repo_checks(State(shared): State<Shared>, Json(req): Json<TestRepoChecksReq>) -> ApiResult {
+    crate::checks::test_repo_checks(&shared, &req.repo, req.check.as_deref()).await.map(Json).map_err(|e| match e {
+        crate::checks::RepoCheckError::NotFound(m) => fail(StatusCode::NOT_FOUND, m),
+        crate::checks::RepoCheckError::Conflict(m) => fail(StatusCode::CONFLICT, m),
+        crate::checks::RepoCheckError::Bad(m) => fail(StatusCode::BAD_REQUEST, m),
+    })
 }
 
 #[derive(Deserialize)]
@@ -8348,5 +8370,116 @@ esac
         assert_eq!(ov_err["error"]["code"], "budget_exceeded");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn settings_test_repo_checks_and_docket_evidence_refresh() {
+        let _lock = crate::settings::ENV_LOCK.lock().await;
+        let dir = crate::hub::TestDir(std::env::temp_dir().join(format!("wh-test-repo-checks-{}", crate::control::store::new_id().hex())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let cfg = dir.0.join("cfg");
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(st.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&st.stderr));
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let settings_file = cfg.join("settings.json");
+        let review_lua = cfg.join("review.lua");
+        let build_lua = cfg.join("build.lua");
+        let prev: Vec<(&str, Option<std::ffi::OsString>)> =
+            ["WH_CONFIG", "WH_SETTINGS", "WH_REVIEW_CONFIG", "WH_BUILD_CONFIG"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
+        unsafe {
+            std::env::set_var("WH_CONFIG", &cfg);
+            std::env::set_var("WH_SETTINGS", &settings_file);
+            std::env::set_var("WH_REVIEW_CONFIG", &review_lua);
+            std::env::set_var("WH_BUILD_CONFIG", &build_lua);
+        }
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..).rev() {
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = Restore(prev);
+
+        let store = crate::store::Store::open(&dir.0.join("wh.db")).unwrap();
+        let keys = crate::record::Keyring::open(&dir.0.join("keys")).unwrap();
+        let mut core = crate::hub::Core::new(store, keys, "you").unwrap();
+        let d = core.open(&Who::Owner, "Check test", json!({ "agent": { "app": "claude-code", "host": "local", "block": "b1", "cwd": repo.display().to_string() } })).unwrap();
+        let shared = Shared::new(core);
+        let app = router(shared.clone());
+
+        // Save repo + checks via POST /api/settings (which clears core.build.config = None).
+        let (st, _) = post_json(
+            &app,
+            "/api/settings",
+            json!({
+                "build": {
+                    "repos": {
+                        "acme/api": {
+                            "checkout": repo.display().to_string(),
+                            "checks": {
+                                "ok": { "run": "echo wall=$WH_CHECK", "required": true, "timeout": 30 },
+                                "opt": { "run": "echo oops >&2; exit 2", "required": false, "timeout": 30 }
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        // Simulate a cold cache (e.g. right after startup or file-watch invalidation).
+        shared.lock().build.config = None;
+
+        // GET /api/dockets/{id} immediately primes build config so evidence.configured is populated.
+        let (st, page) = get_json(&app, &format!("/api/dockets/{d}")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(page["evidence"]["repo"], "acme/api");
+        let names: Vec<&str> = page["evidence"]["configured"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+        assert_eq!(names, vec!["ok", "opt"]);
+
+        // Test a single check.
+        let (st, one) = post_json(&app, "/api/settings/repos/test-checks", json!({ "repo": "acme/api", "check": "ok" })).await;
+        assert_eq!(st, StatusCode::OK, "{one}");
+        assert_eq!(one["ok"], true);
+        assert_eq!(one["required_ok"], true);
+        assert_eq!(one["dirty"], false);
+        assert_eq!(one["results"].as_array().unwrap().len(), 1);
+        assert_eq!(one["results"][0]["name"], "ok");
+        assert!(one["results"][0]["output"].as_str().unwrap().contains("wall=1"));
+
+        // Test all checks (required passes, optional fails).
+        let (st, all) = post_json(&app, "/api/settings/repos/test-checks", json!({ "repo": "acme/api" })).await;
+        assert_eq!(st, StatusCode::OK, "{all}");
+        assert_eq!(all["ok"], false);
+        assert_eq!(all["required_ok"], true);
+        assert_eq!(all["results"].as_array().unwrap().len(), 2);
+        assert_eq!(all["results"][1]["name"], "opt");
+        assert_eq!(all["results"][1]["ok"], false);
+        assert_eq!(all["results"][1]["exit"], 2);
+        assert!(all["results"][1]["output"].as_str().unwrap().contains("oops"));
+
+        // Unknown repo / check -> 404.
+        let (st, _) = post_json(&app, "/api/settings/repos/test-checks", json!({ "repo": "acme/missing" })).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = post_json(&app, "/api/settings/repos/test-checks", json!({ "repo": "acme/api", "check": "nope" })).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
     }
 }

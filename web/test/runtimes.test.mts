@@ -22,7 +22,7 @@ import {
   type PromptOption,
   type RuntimeLink,
 } from "../src/api.ts";
-import { answerBody, answeredFrom, promptOf, remotePromptFromAsk, Taps } from "../src/bindings.ts";
+import { answerBody, answeredFrom, mergeRemoteState, promptOf, remoteAgentFromState, remotePromptFromAsk, Taps } from "../src/bindings.ts";
 import { composeWarning } from "../src/compose.ts";
 
 const rex = (o: Partial<RuntimeLink> = {}): RuntimeLink => ({ name: "rex", title: "Rex", connected: true, installed: true, agents: 2, spawn: true, ...o });
@@ -241,6 +241,37 @@ test("multi-option Antigravity prompts propagate options and key remote answer t
     options: opts,
   });
   assert.equal(askFromState?.prompt.options?.length, 4);
+
+  const fromState = remoteAgentFromState({
+    block: "block:1",
+    app: "agy",
+    state: "blocked",
+    worker: "mbp",
+    host: "worker:mbp",
+    binding: "b-1",
+    run: "r-1",
+    alias: "agy",
+    generation: 2,
+    remote: true,
+    prompt: { record: "", updated_at: "2026-12-30T20:00:00Z", kind: "permission", words: "Approve Bash: echo hi", digest: "sha256:abc", options: opts },
+  });
+  assert.equal(fromState.prompt?.options?.length, 4);
+  const merged = mergeRemoteState([{ ...fromState, prompt: null }], [
+    {
+      block: "block:1",
+      app: "agy",
+      state: "blocked",
+      worker: "mbp",
+      host: "worker:mbp",
+      binding: "b-1",
+      run: "r-1",
+      alias: "agy",
+      generation: 2,
+      remote: true,
+      prompt: { record: "", updated_at: "2026-12-30T20:00:00Z", kind: "permission", words: "Approve Bash: echo hi", digest: "sha256:abc", options: opts },
+    },
+  ]);
+  assert.equal(merged[0]?.prompt?.options?.length, 4);
 
   const body = answerBody(ask!, "approve", "nonce-1", opts[1]);
   assert.deepEqual(body, {

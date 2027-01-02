@@ -235,6 +235,7 @@ type RemotePaneSeen = (BindingId, Option<String>, Option<crate::execution::wire:
 pub(super) struct CachedPromptScreen {
     pub summary: Option<String>,
     pub options: Vec<crate::approve::PromptOption>,
+    pub verified: bool,
     pub attempts: u8,
 }
 

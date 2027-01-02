@@ -263,7 +263,7 @@ fx="$here/../tests/fixtures/agy"
 agy_rex() {
   edit_rex '(.sessions[].windows[].blocks[] | select(.block_id == "block:builder-2")) |= (.records = $r | .screen = $s)' --argjson r "$1" --arg s "$(cat "$2")"
 }
-rec_agy() { jq -nc --arg s "$1" --arg k "$2" --arg m "$3" --arg at "$(now_iso)" '[{state: $s, app: "antigravity", updated_at: $at} + (if $k == "" then {} else {kind: $k, msg: $m} end)]'; }
+rec_agy() { jq -nc --arg s "$1" --arg k "$2" --arg m "$3" --arg at "${4:-$(now_iso)}" '[{state: $s, app: "antigravity", updated_at: $at} + (if $k == "" then {} else {kind: $k, msg: $m} end)]'; }
 rex_keys() { jq -c '[.keys[] | select(.block == "block:builder-2") | .keys]' "$t/rex.json"; }
 live_of() { state | jq -c --arg d "$1" '.dockets[] | select(.id == $d) | .live | {record, updated_at: .since, msg}'; }
 
@@ -280,8 +280,9 @@ opt2=$(live_of "$D_AGY" | jq -c '. + {option: 2, option_label: "Yes, and always 
 answered "$D_AGY" approve "$opt2" '.answer == "approve" and .cleared and .option == 2' || fail "Antigravity option 2 wasn't approved: $(said)"
 rex_keys | jq -e '.[-1] == ["2"]' >/dev/null || fail "not 2 for Antigravity option 2"
 # Plain approve sends ["1"].
-agy_rex "$(rec_agy blocked permission 'Approve Bash: echo three > f.txt')" "$fx/command.txt"
-until_ "Antigravity command prompt isn't back" has ".dockets[] | select(.id == \"$D_AGY\") | .live.answerable and .live.msg == \"Approve Bash: echo three > f.txt\""
+at_cmd2=$(now_iso)
+agy_rex "$(rec_agy blocked permission 'Approve Bash: echo three > f.txt' "$at_cmd2")" "$fx/command.txt"
+until_ "Antigravity command prompt isn't back" has ".dockets[] | select(.id == \"$D_AGY\") | .live.answerable and .live.since == \"$at_cmd2\" and .live.msg == \"Approve Bash: echo three > f.txt\""
 answered "$D_AGY" approve "$(live_of "$D_AGY")" '.answer == "approve" and .cleared' || fail "Antigravity command wasn't approved: $(said)"
 rex_keys | jq -e '.[-1] == ["1"]' >/dev/null || fail "not 1 for Antigravity command"
 # Plain deny on 4-option outside-workspace file edit (`Esc disabled during file edits`) sends ["4"].
@@ -299,6 +300,17 @@ agy_rex "$(rec_agy blocked permission 'Trust this folder?')" "$fx/trust.txt"
 until_ "Antigravity trust prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY\") | .live.msg == \"Trust this folder?\""
 answered "$D_AGY" approve "$(live_of "$D_AGY")" '.answer == "approve"' || fail "folder wasn't trusted: $(said)"
 rex_keys | jq -e '.[-1] == ["enter"]' >/dev/null || fail "not Enter for folder"
+# Live agy 1.6.7 trust dialog with lowercase `↑/↓ navigate · enter confirm` approves with Enter and denies with Escape.
+at_trust1=$(now_iso)
+agy_rex "$(rec_agy blocked permission 'Do you trust the contents of this project?' "$at_trust1")" "$fx/trust-167.txt"
+until_ "Antigravity 1.6.7 trust prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY\") | .live.since == \"$at_trust1\" and .live.msg == \"Do you trust the contents of this project?\""
+answered "$D_AGY" approve "$(live_of "$D_AGY")" '.answer == "approve"' || fail "agy 1.6.7 folder wasn't trusted: $(said)"
+rex_keys | jq -e '.[-1] == ["enter"]' >/dev/null || fail "not Enter for agy 1.6.7 folder"
+at_trust2=$(now_iso)
+agy_rex "$(rec_agy blocked permission 'Do you trust the contents of this project?' "$at_trust2")" "$fx/trust-167.txt"
+until_ "Antigravity 1.6.7 trust prompt isn't back" has ".dockets[] | select(.id == \"$D_AGY\") | .live.since == \"$at_trust2\" and .live.msg == \"Do you trust the contents of this project?\""
+answered "$D_AGY" deny "$(live_of "$D_AGY")" '.answer == "deny"' || fail "agy 1.6.7 folder wasn't denied: $(said)"
+rex_keys | jq -e '.[-1] == ["escape"]' >/dev/null || fail "not Escape for agy 1.6.7 folder deny"
 n=$(rex_keys | jq length)
 agy_rex "$(rec_agy blocked permission 'Approve Bash: ls')" "$fx/multi.txt"
 until_ "unknown prompt isn't seen" has ".dockets[] | select(.id == \"$D_AGY\") | .live.msg == \"Approve Bash: ls\""

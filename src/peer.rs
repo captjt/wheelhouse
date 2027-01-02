@@ -190,6 +190,7 @@ pub fn writes_settings(method: &Method, path: &str) -> bool {
             | ["", "api", "settings", "doc", "reset"]
             | ["", "api", "settings", "migrate"]
             | ["", "api", "settings", "history", "restore"]
+            | ["", "api", "settings", "repos", "test-checks"]
             | ["", "api", "build", "settings"]
             | ["", "api", "review", "settings"]
     )

@@ -85,6 +85,7 @@ export function remoteAgentFromState(rl: RemoteLive): RemoteAgent {
           kind: rl.prompt.kind ?? "permission",
           words: rl.prompt.words ?? null,
           digest: rl.prompt.digest,
+          ...(rl.prompt.options?.length ? { options: rl.prompt.options } : {}),
         }
       : null,
     blockedBy: rl.blocked_by?.delivery ? { delivery: rl.blocked_by.delivery, state: rl.blocked_by.state } : null,
@@ -129,6 +130,7 @@ export function mergeRemoteState(base: RemoteAgent[], stateRemotes?: readonly Re
             kind: rl.prompt.kind ?? "permission",
             words: rl.prompt.words ?? null,
             digest: rl.prompt.digest,
+            ...(rl.prompt.options?.length ? { options: rl.prompt.options } : {}),
           }
         : rl.prompt === null
           ? null
@@ -226,6 +228,7 @@ export function remoteAgents(
             kind: r.live.prompt.kind ?? "permission",
             words: r.live.prompt.words ?? null,
             digest: r.live.prompt.digest,
+            ...(r.live.prompt.options?.length ? { options: r.live.prompt.options } : {}),
           }
         : null;
     } else if (waking) {

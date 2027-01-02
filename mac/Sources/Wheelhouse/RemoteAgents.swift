@@ -435,7 +435,10 @@ struct RemotePromptAsk: Hashable, Sendable, Identifiable {
     var isTrustDialog: Bool {
         if prompt.kind == "trust" || prompt.record == "startup/trust" { return true }
         let w = (prompt.words ?? "").lowercased()
-        return w.contains("trust this folder") || w.contains("do you trust the files") || w.contains("folder access")
+        return w.contains("trust this folder")
+            || w.contains("do you trust the files")
+            || w.contains("do you trust the contents")
+            || w.contains("folder access")
     }
 
     var wordsText: String {

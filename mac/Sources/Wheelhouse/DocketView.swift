@@ -43,6 +43,7 @@ func docketTabs(for page: DocketPage, order: [String] = DesktopUiPrefs.defaultDo
     let ev = page.evidence
     let verifiedChecks = ev.checks.filter(\.isVerified)
     let verifyBadge: String? = {
+        if page.verify.j.exists && !page.verify.ok { return "Fail" }
         if verifiedChecks.contains(where: { !$0.ok && $0.required }) { return "Fail" }
         if !verifiedChecks.isEmpty { return "\(verifiedChecks.count)" }
         if ev.needs && ev.verifiedLines.isEmpty { return "Needs" }
@@ -721,12 +722,7 @@ struct DocketBody: View {
                         .id("decisions")
                 }
             case .verify:
-                if !page.evidence.isEmpty {
-                    VerifySection(page: page).id("verify")
-                } else {
-                    CompactEmptyRow(message: "No checks configured yet")
-                        .id("verify")
-                }
+                VerifySection(page: page).id("verify")
             case .artifacts:
                 if page.entries.contains(where: { $0.kind == "artifact" }) {
                     ArtifactsSection(d: d, entries: page.entries).id("artifacts")

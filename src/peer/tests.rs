@@ -26,6 +26,7 @@ fn only_a_prompts_answer_or_settings_write_is_checked() {
         (Method::POST, "/api/settings/doc/reset", Some(Guarded::Settings)),
         (Method::POST, "/api/settings/migrate", Some(Guarded::Settings)),
         (Method::POST, "/api/settings/history/restore", Some(Guarded::Settings)),
+        (Method::POST, "/api/settings/repos/test-checks", Some(Guarded::Settings)),
         (Method::POST, "/api/build/settings", Some(Guarded::Settings)),
         (Method::POST, "/api/review/settings", Some(Guarded::Settings)),
         (Method::POST, "/api/v1/effects/5ff69b3ad5bb7e468bc7b922752f60d2/commands", Some(Guarded::OwnerGate)),

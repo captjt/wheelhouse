@@ -1195,7 +1195,7 @@ struct RepoForm: View {
     }
 }
 
-/// A repo's checks: name, command, required, timeout; add, edit, remove.
+/// A repo's checks: name, command, required, timeout; add, edit, remove, and dry-run test.
 struct ChecksTable: View {
     let slug: String
     let checks: [CheckSpec]
@@ -1203,6 +1203,7 @@ struct ChecksTable: View {
     let edit: (CheckSpec) -> Void
     let add: () -> Void
     @Environment(SettingsModel.self) private var model
+    @State private var viewingOutput: RepoCheckTestItem?
 
     private func setHere(_ name: String) -> Bool { model.isSet("build", ["repos", slug, "checks", name]) }
 
@@ -1210,13 +1211,16 @@ struct ChecksTable: View {
         let key = "checks"
         let sel = checks.first { $0.name == selected }
         let lock = model.lockReason(for: "build.repos.\(slug).checks")
+        let running = model.testingChecks[slug]
+        let results = model.checkTestResults[slug] ?? [:]
         VStack(alignment: .leading, spacing: 8) {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Text("Name").frame(width: 90, alignment: .leading)
+                    Text("Name").frame(width: 96, alignment: .leading)
                     Text("Command").frame(maxWidth: .infinity, alignment: .leading)
-                    Text("Required").frame(width: 62, alignment: .leading)
-                    Text("Timeout").frame(width: 56, alignment: .trailing)
+                    Text("Status").frame(width: 112, alignment: .leading)
+                    Text("Required").frame(width: 60, alignment: .leading)
+                    Text("Timeout").frame(width: 52, alignment: .trailing)
                 }
                 .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                 .padding(.horizontal, 10).padding(.vertical, 6)
@@ -1228,15 +1232,38 @@ struct ChecksTable: View {
                         .padding(10)
                 }
                 ForEach(checks) { c in
+                    let isTesting = running == c.name || running == "__all__"
+                    let res = results[c.name]
                     HStack(spacing: 10) {
-                        Text(c.name).font(.system(size: 12, weight: .medium, design: .monospaced)).lineLimit(1).frame(width: 90, alignment: .leading)
+                        Text(c.name).font(.system(size: 12, weight: .medium, design: .monospaced)).lineLimit(1).frame(width: 96, alignment: .leading)
                         HStack(spacing: 6) {
                             Text(c.run).font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.middle).help(c.run)
                             if setHere(c.name) { Text("set here").font(.system(size: 10.5)).foregroundStyle(K.muted) }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(c.required ? "Required" : "Optional").font(.system(size: 12)).foregroundStyle(c.required ? K.text : K.muted).frame(width: 62, alignment: .leading)
-                        Text(c.timeout % 60 == 0 ? "\(c.timeout / 60) min" : "\(c.timeout) s").font(.system(size: 12)).monospacedDigit().foregroundStyle(K.text2).frame(width: 56, alignment: .trailing)
+                        HStack(spacing: 5) {
+                            if isTesting {
+                                ProgressView().controlSize(.mini)
+                                Text("Testing…").font(.system(size: 11.5)).foregroundStyle(K.muted)
+                            } else if let res {
+                                let tint = res.ok ? K.working : res.timedOut ? K.blocked : res.required ? K.error : K.muted
+                                Image(systemName: res.ok ? "checkmark.circle.fill" : res.timedOut ? "clock.badge.exclamationmark" : "xmark.circle.fill")
+                                    .font(.system(size: 11.5)).foregroundStyle(tint)
+                                Button("\(res.ok ? "Passed" : res.timedOut ? "Timed out" : "Failed") · \(duration(ms: res.ms))") {
+                                    viewingOutput = res
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(res.ok ? K.text2 : tint)
+                                .lineLimit(1)
+                                .help("View output (\(res.outcome)\(res.shortHead.isEmpty ? "" : " at \(res.shortHead)"))")
+                            } else {
+                                Text("—").font(.system(size: 11.5)).foregroundStyle(K.faint)
+                            }
+                        }
+                        .frame(width: 112, alignment: .leading)
+                        Text(c.required ? "Required" : "Optional").font(.system(size: 12)).foregroundStyle(c.required ? K.text : K.muted).frame(width: 60, alignment: .leading)
+                        Text(c.timeout % 60 == 0 ? "\(c.timeout / 60) min" : "\(c.timeout) s").font(.system(size: 12)).monospacedDigit().foregroundStyle(K.text2).frame(width: 52, alignment: .trailing)
                     }
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(selected == c.name ? K.accent.opacity(0.16) : .clear)
@@ -1244,6 +1271,11 @@ struct ChecksTable: View {
                     .onTapGesture(count: 2) { if lock == nil { edit(c) } }
                     .onTapGesture { selected = c.name }
                     .contextMenu {
+                        Button("Test") { Task { await model.testRepoChecks(slug: slug, check: c.name) } }.disabled(running != nil || lock != nil)
+                        if let res {
+                            Button("View Output…") { viewingOutput = res }
+                        }
+                        Divider()
                         Button("Edit…") { edit(c) }.disabled(lock != nil)
                         Button(setHere(c.name) ? "Remove from Settings" : "Remove") { remove(c) }.disabled(lock != nil)
                     }
@@ -1267,6 +1299,20 @@ struct ChecksTable: View {
                     .controlSize(.small)
                     .disabled(sel == nil || lock != nil)
                     .help(lock ?? "")
+                Button(running != nil && running == sel?.name ? "Testing…" : "Test") {
+                    if let sel { Task { await model.testRepoChecks(slug: slug, check: sel.name) } }
+                }
+                .controlSize(.small)
+                .disabled(sel == nil || running != nil || lock != nil)
+                .help(lock ?? "Dry-run the selected check behind Wheelhouse's wall in \(slug)'s checkout")
+                if !checks.isEmpty {
+                    Button(running == "__all__" ? "Testing All…" : "Test All") {
+                        Task { await model.testRepoChecks(slug: slug) }
+                    }
+                    .controlSize(.small)
+                    .disabled(running != nil || lock != nil)
+                    .help(lock ?? "Dry-run all \(checks.count) checks behind Wheelhouse's wall in \(slug)'s checkout")
+                }
                 Spacer()
                 if let sel, !setHere(sel.name) {
                     Text("From \(model.lua("build")): editing it sets it here.").font(.system(size: 11.5)).foregroundStyle(.secondary)
@@ -1274,7 +1320,16 @@ struct ChecksTable: View {
                     Text(note).font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
             }
+            if let testErr = model.checkTestErrors[slug] {
+                Label(testErr, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(K.error)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             ErrorLine(key: key)
+        }
+        .sheet(item: $viewingOutput) { item in
+            RepoCheckOutputSheet(slug: slug, item: item)
         }
     }
 
@@ -1283,6 +1338,7 @@ struct ChecksTable: View {
             // build.lua lists it: `false` here keeps it off (settings.json wins).
             Task {
                 if await model.change("checks", SettingsPatch.make("build", ["repos", slug, "checks", c.name], false)) {
+                    model.clearRepoCheckResult(slug: slug, name: c.name)
                     model.notes["checks"] = "Removed \(c.name). \(model.lua("build")) still lists it; Settings keeps it off."
                     selected = nil
                 }
@@ -1291,12 +1347,51 @@ struct ChecksTable: View {
         }
         Task {
             if await model.change("checks", SettingsPatch.make("build", ["repos", slug, "checks", c.name], nil)) {
+                model.clearRepoCheckResult(slug: slug, name: c.name)
                 // Removing what's set here brings back the Lua's check of that name, if it has one.
                 let back = model.build["repos"][slug]["checks"].array.contains { $0["name"].str == c.name }
                 model.notes["checks"] = back ? "\(model.lua("build"))'s \(c.name) applies again." : "Removed \(c.name)."
                 if !back { selected = nil }
             }
         }
+    }
+}
+
+/// Output sheet for a dry-run repo check test from Settings › Repos.
+struct RepoCheckOutputSheet: View {
+    let slug: String
+    let item: RepoCheckTestItem
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                let tint = item.ok ? K.working : item.timedOut ? K.blocked : item.required ? K.error : K.muted
+                Image(systemName: item.ok ? "checkmark.circle.fill" : item.timedOut ? "clock.badge.exclamationmark" : "xmark.circle.fill")
+                    .foregroundStyle(tint)
+                Text(item.name).font(.system(size: 14, weight: .semibold, design: .monospaced))
+                Text("\(item.outcome)\(item.shortHead.isEmpty ? "" : " at \(item.shortHead)")\(item.dirty ? "+" : "") · \(duration(ms: item.ms)) · \(slug)")
+                    .font(.system(size: 12.5)).foregroundStyle(.secondary)
+                Spacer()
+                Button("Copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(item.output, forType: .string)
+                }
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            .padding(14)
+            Divider()
+            LogText(text: item.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(no output)" : item.output)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            HStack(spacing: 6) {
+                Text("\(item.command) · dry-run behind Wheelhouse's wall (nothing written to any docket record)")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Spacer()
+            }
+            .padding(.horizontal, 14).padding(.vertical, 9)
+        }
+        .frame(minWidth: 680, idealWidth: 760, minHeight: 420, idealHeight: 520)
     }
 }
 
@@ -1368,6 +1463,7 @@ struct CheckEditor: View {
         let n = name.trimmingCharacters(in: .whitespaces)
         Task {
             if await model.change("check.edit", SettingsPatch.make("build", ["repos", slug, "checks", n], SettingsPatch.check(run: run, required: required, timeout: minutes * 60)), expectOverride: expectBase) {
+                model.clearRepoCheckResult(slug: slug, name: n)
                 model.notes["checks"] = nil
                 dismiss()
             }
