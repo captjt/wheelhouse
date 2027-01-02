@@ -203,6 +203,10 @@ fn accept(
     let (docket, made) = match &sub.spec.target {
         Target::Docket { docket } => {
             check_docket(tx, s, docket)?;
+            let exec_settings = crate::settings::registry::execution_settings();
+            if let Err(api) = super::admission::check_docket_budget(tx.conn(), &sub.spec, &exec_settings, &at) {
+                return Err(Refused(api).into());
+            }
             (docket.clone(), false)
         }
         Target::NewDocket => {

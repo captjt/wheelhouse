@@ -2502,7 +2502,7 @@ fn verdicts(
                         && let Ok(step) = tr::step(&a.attempt(), &Event::Reconcile(Evidence::Live), Actor::Observer)
                     {
                         admit::apply(tx, s, &run, &a, step, Effects::default())?;
-                    } else if a.phase == AttemptPhase::Suspended
+                    } else if matches!(a.phase, AttemptPhase::Suspended | AttemptPhase::Waking)
                         && let Some(pane) = live_pane
                     {
                         // A woken sandbox registers with the
@@ -2542,7 +2542,13 @@ fn verdicts(
                 && let (Some(run), Some(a)) = (cs::run(tx.conn(), me.run)?, cs::attempt(tx.conn(), me)?)
                 && matches!(
                     a.phase,
-                    AttemptPhase::Starting | AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Finishing | AttemptPhase::Unknown
+                    AttemptPhase::Starting
+                        | AttemptPhase::Running
+                        | AttemptPhase::Waiting
+                        | AttemptPhase::Suspended
+                        | AttemptPhase::Waking
+                        | AttemptPhase::Finishing
+                        | AttemptPhase::Unknown
                 )
             {
                 reconcile_sandbox_missing(tx, s, &run, &a, at)?;
@@ -3189,6 +3195,39 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
                 })?;
                 links.took_inventory(w, inv);
                 apply_inventory_live(&mut core, w, inv);
+                // If a resumed sandbox registered before `rex` reached Complete coverage,
+                // wake any `Suspended`/`Waking` attempt once a subsequent complete inventory
+                // confirms its binding's pane is live (A17 / A17w).
+                if complete(inv) {
+                    let mut woke_any = false;
+                    core.commit(&[Who::Hub], |tx, s| {
+                        for l in &inv.launches {
+                            let Some(pane) =
+                                inv.runtimes.iter().flat_map(|rt| rt.panes.iter()).find(|p| p.binding == Some((l.binding, l.generation)) && p.correlation == Some(l.correlation))
+                            else {
+                                continue;
+                            };
+                            let (Some(run), Some(a)) = (cs::run(tx.conn(), l.attempt.run)?, cs::attempt(tx.conn(), l.attempt)?) else {
+                                continue;
+                            };
+                            if a.worker_id == Some(w) && a.phase == AttemptPhase::Waking {
+                                let waiting = pane.state.as_deref() == Some("blocked") || pane.prompt.is_some();
+                                if let Ok(step) = tr::step(&a.attempt(), &Event::Woken { waiting }, Actor::Worker) {
+                                    admit::apply(tx, s, &run, &a, step, Effects { at: Some(at.clone()), ..Default::default() })?;
+                                    tx.conn().execute(
+                                        "UPDATE exec_attempts SET obs_quality = 'current', obs_reason = NULL, obs_at = ?3 WHERE run_id = ?1 AND n = ?2",
+                                        params![a.run_id.hex(), a.n, at],
+                                    )?;
+                                    woke_any = true;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    if woke_any {
+                        core.runs.wake();
+                    }
+                }
             }
         }
     }
@@ -3273,11 +3312,16 @@ fn take(shared: &Shared, links: &Links, who: &Authed, principal: &str, req: &Exc
         if let Stream::Attempt { attempt } = t.stream {
             // Clear offer/reserved in-memory tracking once an attempt moves
             // past the pre-bind phases or ends.
-            if let Ok(Some(a)) = cs::attempt(core.store.conn(), attempt)
-                && !matches!(a.phase, AttemptPhase::Offered | AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Stopping)
-            {
-                links.clear_offer_tracking(attempt);
-                core.runs.clear_offer_queued(attempt);
+            if let Ok(Some(a)) = cs::attempt(core.store.conn(), attempt) {
+                if !matches!(a.phase, AttemptPhase::Offered | AttemptPhase::Reserved | AttemptPhase::Preparing | AttemptPhase::Stopping) {
+                    links.clear_offer_tracking(attempt);
+                    core.runs.clear_offer_queued(attempt);
+                }
+                if a.phase == AttemptPhase::Ended
+                    && let Some(pid) = a.provider_id
+                {
+                    links.poke(&cs::provider_principal(pid));
+                }
             }
             core.runs.changed(attempt.run);
         }
@@ -3310,10 +3354,14 @@ fn take_provider(shared: &Shared, links: &Links, who: &Authed, p: ProviderId, pr
     if !now.is_some_and(|(s, conn, state)| s.as_deref() == Some(h.session.hex().as_str()) && conn as u64 == h.connection && state != "revoked") {
         return Ok(None);
     }
+    let health_json = req.provider_health.as_ref().map(serde_json::to_string).transpose()?;
     core.store.write(|tx| {
         let c = tx.conn();
         cs::ack_commands(c, principal, req.ack_commands)?;
         c.execute("UPDATE exec_providers SET last_seen_at = ?2, commands_acked = MAX(commands_acked, ?3) WHERE provider_id = ?1", params![p.hex(), at, req.ack_commands as i64])?;
+        if let Some(ref hj) = health_json {
+            c.execute("UPDATE exec_providers SET health_json = ?2, updated_at = ?3 WHERE provider_id = ?1", params![p.hex(), hj, at])?;
+        }
         c.execute("UPDATE exec_providers SET obs_quality = 'current', updated_at = ?2 WHERE provider_id = ?1 AND obs_quality <> 'current'", params![p.hex(), at])?;
         // Unbound offers waiting on this provider regain current/unknown observation once it talks again.
         c.execute(

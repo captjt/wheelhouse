@@ -208,6 +208,7 @@ its trust boundary (docs/security.md).
 | `execution.rex` | `cli` \| `auto` \| `api` | `"auto"` | none | How this Mac drives its own Rex: the worker's creates and reads, and the hub's follower of the local Rex. auto (the default) uses Rex's own API when Rex answers on it, and the rex command otherwise or when WH_REX is set. api uses the API, with no fallback. cli runs the rex command for each. |
 | `execution.slots` | integer (0..10000) | `0` | none | How many runs this Mac's worker takes at once. 0, the default, is no limit. Set it to have Wheelhouse queue work fairly across projects. |
 | `execution.accounts` | list of accounts (`name`, `apps`, `workers`, `max`) | `[]` | none | Accounts whose agents are limited, such as a Claude subscription: each a name, the apps it covers, the workers (labels, or *) and how many agents at once. A run that would go over waits. |
+| `execution.auto_pools` | list of text | `[]` | none | Provider pools (<provider>:<pool>) that --auto placement may use. Empty by default so macOS/Xcode runs never spill onto Linux sandboxes unless explicitly opted in. |
 | `execution.interactive_reserve` | integer (0..64) | `1` | none | How many of each worker's slots other work leaves free for interactive runs. A worker with no slot limit keeps none. |
 | `execution.max_preparing` | integer (1..256) | `4` | none | How many runs a worker with a slot limit prepares at once, so a burst never takes every worker's preparation. |
 | `execution.max_offers_per_pass` | integer (1..10000) | `64` | none | The most runs one pass of the dispatcher offers to workers. |
@@ -242,6 +243,9 @@ its trust boundary (docs/security.md).
 
 | Key | Type | Default | Env | Notes |
 | --- | --- | --- | --- | --- |
+| `execution.docket_cost_warn_usd` | number (0.001..100000.000) | none | none | Soft spend warning threshold per docket in USD. Records a warning note once reached; unset disables. |
+| `execution.docket_cost_cap_usd` | number (0.001..100000.000) | none | none | Hard spend cap per docket in USD. Holds the docket and refuses new runs once reached unless overridden per docket; unset disables. |
+| `execution.docket_max_sandboxes` | integer (1..10000) | none | none | Maximum sandbox runs permitted on one docket before refusing further sandbox placement; unset disables. |
 | `prices` | model price map (USD / 1M tokens) | none | none | Custom token prices in dollars per million tokens for Recap. |
 
 ### Build
@@ -273,6 +277,10 @@ its trust boundary (docs/security.md).
 | `build.repos.*.plan` | `full` \| `summary` \| `off` | none | none | How much of the plan goes into the pull request description. |
 | `build.repos.*.checks` | witnessed check map | `{}` | none | Commands the hub runs itself at each commit before opening a PR or pushing a round. |
 | `build.repos.*.placement` | text | `"auto"` | none | Where Build places this repo's roles: auto, pool:<name>, or pin:<label>. |
+| `build.repos.*.auto_pools` | list of text | none | none | Per-repo override of provider pools (<provider>:<pool>) opted into --auto placement for Build roles (unset inherits execution.auto_pools). |
+| `build.repos.*.prereview_placement` | text | none | none | Override placement for Build pre-reviewers in this repo: auto, pool:<name>, or pin:<label> (defaults to build.repos.<repo>.placement). |
+| `build.repos.*.builder_placement` | text | none | none | Override placement for Build builders in this repo: auto, pool:<name>, or pin:<label> (defaults to build.repos.<repo>.placement). |
+| `build.repos.*.checker_placement` | text | none | none | Override placement for Build checkers in this repo: auto, pool:<name>, or pin:<label> (defaults to build.repos.<repo>.placement). |
 | `build.repos.*.requires` | list of text | `[]` | none | Tools, labels or platform tags workers need for this repo's Build roles, such as xcode or os:macos. |
 
 ### Guides
@@ -320,6 +328,9 @@ its trust boundary (docs/security.md).
 | `review.repos.*.effort.review` | effort rule (level or `{by_size, default}`) | none | none | Per-repo effort level or PR-size rule for blind reviewers. |
 | `review.repos.*.effort.check` | effort rule (level or `{by_size, default}`) | none | none | Per-repo effort level or PR-size rule for the Review checker. |
 | `review.repos.*.placement` | text | `"auto"` | none | Where Review places this repo's roles: auto, pool:<name>, or pin:<label>. |
+| `review.repos.*.auto_pools` | list of text | none | none | Per-repo override of provider pools (<provider>:<pool>) opted into --auto placement for Review roles (unset inherits execution.auto_pools). |
+| `review.repos.*.reviewer_placement` | text | none | none | Override placement for Review blind reviewers in this repo: auto, pool:<name>, or pin:<label> (defaults to review.repos.<repo>.placement). |
+| `review.repos.*.checker_placement` | text | none | none | Override placement for Review checkers in this repo: auto, pool:<name>, or pin:<label> (defaults to review.repos.<repo>.placement). |
 | `review.repos.*.requires` | list of text | `[]` | none | Tools, labels or platform tags workers need for this repo's Review roles, such as xcode or os:macos. |
 
 ### Lua

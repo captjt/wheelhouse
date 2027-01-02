@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { get, orderRuntimes, post, type ApiError } from "./api";
+import { fetchV1, useProviders, useWorkers } from "./book";
 import {
   AGENTS,
   CHECK_TIMEOUT,
@@ -68,7 +69,16 @@ import {
   type SetupInfo,
 } from "./settings/api";
 import { LuaEditor } from "./settings/LuaEditor";
-import { EffortRuleControl, RegistryControl, RegistryRows, type RegistryCtx } from "./settings/RegistryControl";
+import {
+  AutoPoolsControl,
+  EffortRuleControl,
+  PlacementSelectControl,
+  RegistryControl,
+  RegistryRows,
+  RequiresChipsControl,
+  type RegistryCtx,
+} from "./settings/RegistryControl";
+import { fetchTargets, type PlacementTarget } from "./placement";
 import {
   CostsSection,
   HubSection,
@@ -135,6 +145,10 @@ export function SettingsView({ section, target }: { section?: string; target?: s
   const { data, error, reload } = useData<Settings>("/api/settings", settingsViewFollow, { gap: 1000 });
   const { data: schema, reload: reloadSchema } = useData<SettingsSchema>("/api/settings/schema", settingsFollow, { gap: 200 });
   const { data: setup, reload: reloadSetup } = useData<SetupInfo>("/api/setup", settingsViewFollow, { gap: 1000 });
+  const { workers } = useWorkers();
+  const { providers } = useProviders();
+  const [targets, setTargets] = useState<PlacementTarget[]>([]);
+  const [targetsTick, setTargetsTick] = useState(0);
   const [errs, setErrs] = useState<Record<string, string>>({});
   const [conflicts, setConflicts] = useState<Record<string, FieldConflict>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -151,10 +165,21 @@ export function SettingsView({ section, target }: { section?: string; target?: s
     }
   });
 
+  useEffect(() => {
+    let live = true;
+    void fetchTargets(fetchV1).then((res) => {
+      if (live && res) setTargets(res.targets);
+    });
+    return () => {
+      live = false;
+    };
+  }, [targetsTick, workers?.length, providers?.length]);
+
   const reloadAll = () => {
     reload();
     reloadSchema();
     reloadSetup();
+    setTargetsTick((n) => n + 1);
     hub.reload();
   };
 
@@ -356,10 +381,21 @@ export function SettingsView({ section, target }: { section?: string; target?: s
           `build.repos.${slug}.base`,
           `build.repos.${slug}.plan`,
           `build.repos.${slug}.checks`,
+          `build.repos.${slug}.placement`,
+          `build.repos.${slug}.prereview_placement`,
+          `build.repos.${slug}.builder_placement`,
+          `build.repos.${slug}.checker_placement`,
+          `build.repos.${slug}.auto_pools`,
+          `build.repos.${slug}.requires`,
           `review.repos.${slug}.checkout`,
           `review.repos.${slug}.notes`,
           `review.repos.${slug}.post`,
           `review.repos.${slug}.on_push`,
+          `review.repos.${slug}.placement`,
+          `review.repos.${slug}.reviewer_placement`,
+          `review.repos.${slug}.checker_placement`,
+          `review.repos.${slug}.auto_pools`,
+          `review.repos.${slug}.requires`,
           `review.repos.${slug}.effort.review`,
           `review.repos.${slug}.effort.check`,
           `review.repos.${slug}.guides.review`,
@@ -384,6 +420,8 @@ export function SettingsView({ section, target }: { section?: string; target?: s
     s: data,
     schema,
     setup,
+    targets,
+    workers,
     errs,
     conflicts,
     clearConflict: (where) => setConflict(where, null),
@@ -1569,6 +1607,20 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
     schemaEntry(c.schema, `review.repos.${slug}.guides.check`),
   ].filter((e): e is SchemaEntry => e !== null);
 
+  // Placement schema entries (structured pickers & chips rendered inside RepoCard).
+  const bPlacementEntry = schemaEntry(c.schema, `build.repos.${slug}.placement`);
+  const bPrereviewPlacementEntry = schemaEntry(c.schema, `build.repos.${slug}.prereview_placement`);
+  const bBuilderPlacementEntry = schemaEntry(c.schema, `build.repos.${slug}.builder_placement`);
+  const bCheckerPlacementEntry = schemaEntry(c.schema, `build.repos.${slug}.checker_placement`);
+  const bAutoPoolsEntry = schemaEntry(c.schema, `build.repos.${slug}.auto_pools`);
+  const bRequiresEntry = schemaEntry(c.schema, `build.repos.${slug}.requires`);
+
+  const rPlacementEntry = schemaEntry(c.schema, `review.repos.${slug}.placement`);
+  const rReviewerPlacementEntry = schemaEntry(c.schema, `review.repos.${slug}.reviewer_placement`);
+  const rCheckerPlacementEntry = schemaEntry(c.schema, `review.repos.${slug}.checker_placement`);
+  const rAutoPoolsEntry = schemaEntry(c.schema, `review.repos.${slug}.auto_pools`);
+  const rRequiresEntry = schemaEntry(c.schema, `review.repos.${slug}.requires`);
+
   // Any future per-repo key added to REGISTRY renders automatically inside this RepoCard.
   const knownRepoKeys = new Set([
     `build.repos.${slug}.checkout`,
@@ -1576,10 +1628,21 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
     `build.repos.${slug}.base`,
     `build.repos.${slug}.plan`,
     `build.repos.${slug}.checks`,
+    `build.repos.${slug}.placement`,
+    `build.repos.${slug}.prereview_placement`,
+    `build.repos.${slug}.builder_placement`,
+    `build.repos.${slug}.checker_placement`,
+    `build.repos.${slug}.auto_pools`,
+    `build.repos.${slug}.requires`,
     `review.repos.${slug}.checkout`,
     `review.repos.${slug}.notes`,
     `review.repos.${slug}.post`,
     `review.repos.${slug}.on_push`,
+    `review.repos.${slug}.placement`,
+    `review.repos.${slug}.reviewer_placement`,
+    `review.repos.${slug}.checker_placement`,
+    `review.repos.${slug}.auto_pools`,
+    `review.repos.${slug}.requires`,
     `review.repos.${slug}.effort.review`,
     `review.repos.${slug}.effort.check`,
     `review.repos.${slug}.guides.review`,
@@ -1720,12 +1783,161 @@ function RepoCard({ c, slug }: { c: Ctl; slug: string }) {
           </Row>
         )}
         {b && <Checks c={c} slug={slug} checks={b.checks} />}
+        {b && (
+          <>
+            <Row label="Build placement">
+              <PlacementSelectControl
+                c={c}
+                entryKey={`build.repos.${slug}.placement`}
+                path={["build", "repos", slug, "placement"]}
+                label={`${slug} Build placement`}
+                value={typeof bPlacementEntry?.value === "string" ? bPlacementEntry.value : null}
+                help="Default placement for Build roles in this repo."
+                source={bPlacementEntry?.source}
+                part="build"
+              />
+            </Row>
+            <Row label="Pre-review placement">
+              <PlacementSelectControl
+                c={c}
+                entryKey={`build.repos.${slug}.prereview_placement`}
+                path={["build", "repos", slug, "prereview_placement"]}
+                label={`${slug} Pre-review placement`}
+                value={typeof bPrereviewPlacementEntry?.value === "string" ? bPrereviewPlacementEntry.value : null}
+                allowInherit
+                help="Override placement for blind pre-reviewers."
+                source={bPrereviewPlacementEntry?.source}
+                part="build"
+              />
+            </Row>
+            <Row label="Builder placement">
+              <PlacementSelectControl
+                c={c}
+                entryKey={`build.repos.${slug}.builder_placement`}
+                path={["build", "repos", slug, "builder_placement"]}
+                label={`${slug} Builder placement`}
+                value={typeof bBuilderPlacementEntry?.value === "string" ? bBuilderPlacementEntry.value : null}
+                allowInherit
+                help="Override placement for the builder role."
+                source={bBuilderPlacementEntry?.source}
+                part="build"
+              />
+            </Row>
+            <Row label="Build checker placement">
+              <PlacementSelectControl
+                c={c}
+                entryKey={`build.repos.${slug}.checker_placement`}
+                path={["build", "repos", slug, "checker_placement"]}
+                label={`${slug} Build checker placement`}
+                value={typeof bCheckerPlacementEntry?.value === "string" ? bCheckerPlacementEntry.value : null}
+                allowInherit
+                help="Override placement for the Build checker."
+                source={bCheckerPlacementEntry?.source}
+                part="build"
+              />
+            </Row>
+            <Row label="Build auto pools">
+              <AutoPoolsControl
+                c={c}
+                entryKey={`build.repos.${slug}.auto_pools`}
+                path={["build", "repos", slug, "auto_pools"]}
+                label={`${slug} Build auto pools`}
+                value={bAutoPoolsEntry?.value}
+                inherited={bAutoPoolsEntry?.value === null || bAutoPoolsEntry?.value === undefined}
+                inheritLabel="Inherit global"
+                help="Sandbox pools opted into Auto placement for Build roles in this repo."
+                source={bAutoPoolsEntry?.source}
+                part="build"
+              />
+            </Row>
+            <Row label="Build requires">
+              <RequiresChipsControl
+                c={c}
+                entryKey={`build.repos.${slug}.requires`}
+                path={["build", "repos", slug, "requires"]}
+                label={`${slug} Build requires`}
+                value={bRequiresEntry?.value}
+                help="Capabilities workers need for Build roles in this repo."
+                source={bRequiresEntry?.source}
+                part="build"
+              />
+            </Row>
+          </>
+        )}
         {r && (
           <Row label="Posting">
             <Posting c={c} slug={slug} />
           </Row>
         )}
         {r && onPushEntry && <RegistryControl c={c} entry={onPushEntry} labelOverride="On push" />}
+        {r && (
+          <>
+            <Row label="Review placement">
+              <PlacementSelectControl
+                c={c}
+                entryKey={`review.repos.${slug}.placement`}
+                path={["review", "repos", slug, "placement"]}
+                label={`${slug} Review placement`}
+                value={typeof rPlacementEntry?.value === "string" ? rPlacementEntry.value : null}
+                help="Default placement for Review roles in this repo."
+                source={rPlacementEntry?.source}
+                part="review"
+              />
+            </Row>
+            <Row label="Reviewer placement">
+              <PlacementSelectControl
+                c={c}
+                entryKey={`review.repos.${slug}.reviewer_placement`}
+                path={["review", "repos", slug, "reviewer_placement"]}
+                label={`${slug} Reviewer placement`}
+                value={typeof rReviewerPlacementEntry?.value === "string" ? rReviewerPlacementEntry.value : null}
+                allowInherit
+                help="Override placement for blind reviewers."
+                source={rReviewerPlacementEntry?.source}
+                part="review"
+              />
+            </Row>
+            <Row label="Review checker placement">
+              <PlacementSelectControl
+                c={c}
+                entryKey={`review.repos.${slug}.checker_placement`}
+                path={["review", "repos", slug, "checker_placement"]}
+                label={`${slug} Review checker placement`}
+                value={typeof rCheckerPlacementEntry?.value === "string" ? rCheckerPlacementEntry.value : null}
+                allowInherit
+                help="Override placement for the Review checker."
+                source={rCheckerPlacementEntry?.source}
+                part="review"
+              />
+            </Row>
+            <Row label="Review auto pools">
+              <AutoPoolsControl
+                c={c}
+                entryKey={`review.repos.${slug}.auto_pools`}
+                path={["review", "repos", slug, "auto_pools"]}
+                label={`${slug} Review auto pools`}
+                value={rAutoPoolsEntry?.value}
+                inherited={rAutoPoolsEntry?.value === null || rAutoPoolsEntry?.value === undefined}
+                inheritLabel="Inherit global"
+                help="Sandbox pools opted into Auto placement for Review roles in this repo."
+                source={rAutoPoolsEntry?.source}
+                part="review"
+              />
+            </Row>
+            <Row label="Review requires">
+              <RequiresChipsControl
+                c={c}
+                entryKey={`review.repos.${slug}.requires`}
+                path={["review", "repos", slug, "requires"]}
+                label={`${slug} Review requires`}
+                value={rRequiresEntry?.value}
+                help="Capabilities workers need for Review roles in this repo."
+                source={rRequiresEntry?.source}
+                part="review"
+              />
+            </Row>
+          </>
+        )}
         {r && effortReviewEntry && (
           <Row label="Reviewer effort">
             <EffortRuleControl

@@ -509,6 +509,7 @@ struct DocketBody: View {
     @State private var addingIntent = false
     @State private var draftIntent = ""
     @State private var savingIntent = false
+    @State private var usageOverride: DocketUsage?
 
     var body: some View {
         let d = page.docket
@@ -634,6 +635,10 @@ struct DocketBody: View {
                 }
             }
             ForEach(activeMessages) { m in MessageCard(m: m) }
+            DocketUsageBar(docketId: d.id, usage: usageOverride ?? page.resolvedUsage) { next in
+                usageOverride = next
+                Task { _ = await store.refresh() }
+            }
             ReviewPanel(d: d)
             BuildPanel(d: d)
             LineagesSection(d: d)
@@ -729,6 +734,8 @@ struct DocketBody: View {
         }
         .environment(\.docketImages, page.images)
         .environment(\.carriedImages, page.carried)
+        .onChange(of: d.id) { usageOverride = nil }
+        .onChange(of: page.resolvedUsage) { usageOverride = nil }
         .onReceive(NotificationCenter.default.publisher(for: .snapshotScroll)) { n in
             if let to = n.object as? String, let target = DocketSectionTab(rawValue: to) {
                 sectionTab = target
@@ -746,6 +753,208 @@ struct DocketBody: View {
                 draftIntent = ""
             }
             savingIntent = false
+        }
+    }
+}
+
+private struct DocketUsageBar: View {
+    let docketId: String
+    let usage: DocketUsage?
+    let onUpdated: (DocketUsage) -> Void
+
+    @Environment(Store.self) private var store
+    @State private var editing = false
+    @State private var capInput = ""
+    @State private var busy = false
+    @State private var err: String?
+
+    var body: some View {
+        if let usage, usage.summary.visible {
+            let s = usage.summary
+            let allUnpriced = usage.tokens > 0 && (usage.unpricedTokens ?? 0) >= usage.tokens
+            let costText = allUnpriced ? "unpriced" : Cost.money(usage.costUsd)
+            let modelHelp = (usage.byModel ?? []).isEmpty
+                ? ""
+                : (usage.byModel ?? []).map {
+                    "\($0.model) (\($0.provider)): \(DocketUsage.formatCompactTokens($0.tokens)) · \(Cost.money($0.costUsd))"
+                }.joined(separator: "\n")
+            let showQuickActions = s.capExceeded || s.warnExceeded || s.sandboxCapExceeded
+            let showOverrideLink = !showQuickActions && (s.effectiveCapUsd != nil || s.maxSandboxes != nil || s.hasOverride)
+            let bg: Color = s.tone == .error ? K.dangerTint : s.tone == .warn ? K.warningTint : K.group
+            let border: Color = s.tone == .error ? K.error.opacity(0.35) : s.tone == .warn ? K.blocked.opacity(0.35) : K.line
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("\(DocketUsage.formatCompactTokens(usage.tokens)) tokens")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(K.text)
+                        Text("·").foregroundStyle(K.faint)
+                        Text(costText)
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(K.text)
+                        if let cap = s.effectiveCapUsd {
+                            Text("/ \(Cost.money(cap)) cap")
+                                .font(.system(size: 12).monospacedDigit())
+                                .foregroundStyle(K.muted)
+                        }
+                        if s.unlimited {
+                            Chip(text: "unlimited", color: K.working)
+                        }
+                        if usage.sandboxRuns > 0 {
+                            Text("·").foregroundStyle(K.faint)
+                            Text(sandboxLine(usage: usage, maxSandboxes: s.maxSandboxes))
+                                .font(.system(size: 12).monospacedDigit())
+                                .foregroundStyle(s.sandboxCapExceeded ? K.error : K.muted)
+                        }
+                    }
+                    .help(modelHelp)
+
+                    if s.capExceeded {
+                        Chip(text: "Cap reached", color: K.error)
+                    } else if s.sandboxCapExceeded {
+                        Chip(text: "Sandbox cap reached", color: K.error)
+                    } else if s.warnExceeded {
+                        Chip(text: "Near cap", color: K.blocked)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if showQuickActions {
+                        Button("Raise cap") { openEditor(usage: usage, summary: s) }
+                            .controlSize(.small)
+                            .disabled(busy)
+                            .popover(isPresented: $editing, arrowEdge: .bottom) {
+                                overridePopover(summary: s)
+                            }
+                        Button("Allow unlimited") {
+                            Task { await applyOverride(capUsd: nil, unlimited: true, label: "Allowed unlimited spend for \(docketId)") }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(K.accent)
+                        .controlSize(.small)
+                        .disabled(busy)
+                    } else if showOverrideLink {
+                        Button(s.hasOverride ? "Edit override" : "Override cap") {
+                            openEditor(usage: usage, summary: s)
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11.5))
+                        .disabled(busy)
+                        .popover(isPresented: $editing, arrowEdge: .bottom) {
+                            overridePopover(summary: s)
+                        }
+                    }
+                }
+
+                if let pct = s.costPct {
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(K.recessed)
+                            Capsule()
+                                .fill(s.tone == .error ? K.error : s.tone == .warn ? K.blocked : K.accent)
+                                .frame(width: max(4, g.size.width * CGFloat(pct)))
+                        }
+                    }
+                    .frame(height: 5)
+                    .accessibilityLabel("Docket cost cap usage \(Int((pct * 100).rounded())) percent")
+                }
+
+                if let err, !editing {
+                    Text(err).font(.system(size: 11.5)).foregroundStyle(K.error)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(bg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(border))
+        }
+    }
+
+    private func sandboxLine(usage: DocketUsage, maxSandboxes: Int?) -> String {
+        var out = plural(usage.sandboxRuns, "sandbox", "sandboxes")
+        if let max = maxSandboxes { out += " / \(max)" }
+        if let active = usage.sandboxActiveRuns, active > 0 { out += " (\(active) active)" }
+        if let secs = usage.sandboxActiveSecs, secs > 0 {
+            out += " · \(DocketUsage.formatActiveDuration(secs))"
+        }
+        return out
+    }
+
+    private func openEditor(usage: DocketUsage, summary s: DocketUsage.Summary) {
+        let base = s.effectiveCapUsd ?? max(usage.costUsd, 1)
+        let suggested = max(1, Int(ceil(base * 2)))
+        capInput = "\(suggested)"
+        err = nil
+        editing = true
+    }
+
+    private func overridePopover(summary s: DocketUsage.Summary) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Budget override for \(docketId)")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(K.text)
+            HStack(spacing: 6) {
+                Text("Cap ($)").font(.system(size: 12)).foregroundStyle(K.muted)
+                TextField("e.g. 10", text: $capInput)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 96)
+                    .disabled(busy)
+                    .onSubmit { saveCap() }
+            }
+            if let err {
+                Text(err).font(.system(size: 11.5)).foregroundStyle(K.error).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                Button(busy ? "Saving…" : "Save cap") { saveCap() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(K.accent)
+                    .controlSize(.small)
+                    .disabled(busy)
+                Button("Allow unlimited") {
+                    Task { await applyOverride(capUsd: nil, unlimited: true, label: "Allowed unlimited spend for \(docketId)") }
+                }
+                .controlSize(.small)
+                .disabled(busy)
+                if s.hasOverride {
+                    Button("Reset") {
+                        Task { await applyOverride(capUsd: nil, unlimited: false, label: "Reset budget override for \(docketId)") }
+                    }
+                    .controlSize(.small)
+                    .disabled(busy)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+
+    private func saveCap() {
+        let trimmed = capInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let n = Double(trimmed), n.isFinite, n > 0 else {
+            err = "Enter a positive dollar cap."
+            return
+        }
+        Task { await applyOverride(capUsd: n, unlimited: false, label: "Updated \(docketId) cap to \(Cost.money(n))") }
+    }
+
+    private func applyOverride(capUsd: Double?, unlimited: Bool, label: String) async {
+        guard !busy else { return }
+        busy = true
+        err = nil
+        let res = await store.runBook.setDocketBudgetOverride(docket: docketId, capUsd: capUsd, unlimited: unlimited)
+        busy = false
+        switch res {
+        case let .success(updated):
+            editing = false
+            onUpdated(updated)
+            store.toast(label)
+        case let .failure(error):
+            if case let .http(_, message, _) = error {
+                err = message
+            } else {
+                err = "Could not update budget override."
+            }
         }
     }
 }
@@ -977,6 +1186,19 @@ struct TitleView: View {
 struct Chips: View {
     let d: Docket
     @Environment(Store.self) private var store
+    @State private var wakingRunId: String?
+
+    private var wakeableRun: RunState? {
+        let runs = store.runBook.runs(for: d.id)
+        let remotes = store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents)
+        if let primary = RemoteAgent.mostUrgent(in: remotes),
+           let hit = runs.first(where: { $0.run == primary.run && ($0.canWake || $0.status == .waking) })
+        {
+            return hit
+        }
+        return runs.first(where: { $0.canWake || $0.status == .waking })
+    }
+
     var body: some View {
         HStack(spacing: 6) {
             Menu {
@@ -993,6 +1215,17 @@ struct Chips: View {
                 HStack(spacing: 5) { LiveIcon(state: l.state, size: 12); Text(l.state.word) }.modifier(ChipLook(tint: K.live(l.state)))
             } else if let r = RemoteAgent.mostUrgent(in: store.runBook.remoteAgents(for: d.id, stateRemotes: d.remoteAgents)) {
                 HStack(spacing: 5) { LiveIcon(state: r.icon, size: 12); Text(r.words) }.modifier(ChipLook(tint: K.live(r.icon)))
+            }
+            if let run = wakeableRun {
+                let busy = wakingRunId == run.run || run.status == .waking
+                Button(busy ? "Waking…" : "Wake") {
+                    Task { await wake(run) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(K.accent)
+                .controlSize(.mini)
+                .disabled(busy)
+                .help(busy ? "Waking \(run.alias)…" : "Wake suspended sandbox \(run.alias)")
             }
             if let r = d.review {
                 Link(destination: r.url ?? URL(string: "https://github.com")!) {
@@ -1021,6 +1254,22 @@ struct Chips: View {
             }
         }
         .font(.system(size: 11.5, weight: .medium))
+    }
+
+    private func wake(_ run: RunState) async {
+        guard wakingRunId != run.run, run.status != .waking else { return }
+        wakingRunId = run.run
+        let res = await store.runBook.wakeRun(run)
+        wakingRunId = nil
+        switch res {
+        case let .done(updated):
+            store.reload()
+            store.toast("Waking \(updated.alias)…")
+        case let .stale(msg, _, _, _):
+            store.toast(msg, error: true)
+        case let .refused(_, msg), let .unknown(msg):
+            store.toast(msg, error: true)
+        }
     }
 }
 
@@ -1220,6 +1469,7 @@ struct Properties: View {
     let page: DocketPage
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
+    @State private var wakingRunId: String?
 
     var body: some View {
         let d = page.docket
@@ -1311,12 +1561,38 @@ struct Properties: View {
                         }
                     }
                     prop("Now") {
+                        let runs = store.runBook.runs(for: d.id)
+                        let wakeRun = remote.flatMap { rm in runs.first(where: { $0.run == rm.run && ($0.canWake || $0.status == .waking) }) }
+                            ?? runs.first(where: { $0.canWake || $0.status == .waking })
                         HStack(spacing: 6) {
                             LiveIcon(state: a.live?.state ?? remote?.icon ?? .idle, size: 12)
                             Text(a.live.map { "\($0.state.word)\($0.since.map { " · \(ago($0))" } ?? "")" } ?? remote?.words ?? (a.on ? "Not running" : "Ended\(a.left.map { " · \($0)" } ?? "")"))
                                 .lineLimit(1)
                                 .help(remote?.words ?? "")
-                            if d.canStartAgent {
+                            if let wakeRun {
+                                let busy = wakingRunId == wakeRun.run || wakeRun.status == .waking
+                                Button(busy ? "Waking…" : "Wake") {
+                                    Task {
+                                        guard wakingRunId != wakeRun.run, wakeRun.status != .waking else { return }
+                                        wakingRunId = wakeRun.run
+                                        let res = await store.runBook.wakeRun(wakeRun)
+                                        wakingRunId = nil
+                                        switch res {
+                                        case let .done(updated):
+                                            store.reload()
+                                            store.toast("Waking \(updated.alias)…")
+                                        case let .stale(msg, _, _, _):
+                                            store.toast(msg, error: true)
+                                        case let .refused(_, msg), let .unknown(msg):
+                                            store.toast(msg, error: true)
+                                        }
+                                    }
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(.borderedProminent)
+                                .tint(K.accent)
+                                .disabled(busy)
+                            } else if d.canStartAgent {
                                 Button(on > 0 ? "Add one…" : "Start one…") { nav.starting = d.id }.buttonStyle(.link)
                                     .help(on > 0 ? "Add an agent beside the \(plural(on, "one")) on this docket, in a new \(store.spawnRuntime) pane" : "Start an agent on this docket again, in a new \(store.spawnRuntime) pane")
                             }

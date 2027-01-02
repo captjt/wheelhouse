@@ -594,6 +594,7 @@ enum Action {
     Retry,
     Resolve,
     MarkLost,
+    Wake,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -666,34 +667,48 @@ fn command(shared: &Shared, d: &dyn Dispatch, run: &str, cmd: &CommandBody) -> s
     let res = core.commit(&[Who::Hub], |tx, s| {
         let r = checked(tx.conn(), run, cmd)?;
         let r = match r {
-            Checked::Replay(body) => return Ok((body, true, None, false)),
+            Checked::Replay(body) => return Ok((body, true, None, false, None)),
             Checked::Run(r) => *r,
         };
         let current = r.current_n.map(|n| cs::attempt(tx.conn(), AttemptRef { run: r.run_id, n })).transpose()?.flatten();
-        let (wake, released) = match cmd.action {
-            Action::MarkLost => (None, mark_lost(tx, s, &r, current, cmd, &now)?),
-            Action::Resolve => (None, resolve(tx, s, &r, current, cmd, gone).map(|_| false)?),
-            Action::Retry => (Some(retry(tx, s, &r, current, cmd, &now)?), false),
+        let (wake, released, wake_provider) = match cmd.action {
+            Action::MarkLost => (None, mark_lost(tx, s, &r, current, cmd, &now)?, None),
+            Action::Resolve => (None, resolve(tx, s, &r, current, cmd, gone).map(|_| false)?, None),
+            Action::Retry => (Some(retry(tx, s, &r, current, cmd, &now)?), false, None),
+            Action::Wake => (None, false, wake_run(tx, &r, current, cmd, &now)?),
             Action::Cancel => unreachable!("taken above"),
         };
         let body = answer(tx.conn(), r.run_id)?;
         remember(tx.conn(), &r, cmd, &body)?;
-        Ok((body, false, wake, released))
+        Ok((body, false, wake, released, wake_provider))
     });
-    if matches!(&res, Ok(((_, false, _, true), _))) {
+    if matches!(&res, Ok(((_, false, _, true, _), _))) {
         core.runs.wake();
     }
+    let poke_provider = if let Ok(((_, false, _, _, Some(p)), _)) = &res {
+        core.runs.outbox.notify_waiters();
+        if let Ok(id) = find_run(core.store.conn(), run) {
+            core.runs.changed(id);
+        }
+        core.live_changed();
+        Some((core.workers.clone(), *p))
+    } else {
+        None
+    };
     // A canceled run marked lost: its pane, if the mirror shows it already,
     // closes (the cancel stands).
     if cmd.action == Action::MarkLost
-        && matches!(&res, Ok(((_, false, _, _), _)))
+        && matches!(&res, Ok(((_, false, _, _, _), _)))
         && let Ok(Some(r)) = find_run(core.store.conn(), run).and_then(|id| cs::run(core.store.conn(), id))
     {
         crate::agents::take_unknown_on(&mut core, &r.docket);
     }
     drop(core);
+    if let Some((links, p)) = poke_provider {
+        links.poke(&cs::provider_principal(p));
+    }
     match res {
-        Ok(((body, again, wake, _), _)) => {
+        Ok(((body, again, wake, _, _), _)) => {
             if let Some(run) = wake {
                 d.wake(shared, run);
             }
@@ -746,6 +761,7 @@ fn checked(c: &Connection, run: &str, cmd: &CommandBody) -> Result<Checked> {
         Action::Retry => "retrying",
         Action::Resolve => "resolving",
         Action::MarkLost => "marking it lost",
+        Action::Wake => "waking",
     };
     if r.status == RunStatus::Ended && cmd.action != Action::Retry {
         let what = r.outcome.map(|o| cs::word(&o).replace('_', " ")).unwrap_or_else(|| "ended".into());
@@ -821,6 +837,37 @@ fn writable(r: &RunRow, a: &AttemptRow, doing: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Owner wake command: transitions a `Suspended` sandbox attempt to `Waking`,
+/// queues `Command::Wake` to its provider, and returns the provider ID to poke.
+/// Idempotent no-op when already `Waking`, `Running`, or `Waiting` on a sandbox.
+/// Refuses non-sandbox runs or attempts in other phases with `invalid_state`.
+fn wake_run(tx: &mut Tx<'_>, r: &RunRow, current: Option<AttemptRow>, cmd: &CommandBody, now: &str) -> Result<Option<crate::execution::ids::ProviderId>> {
+    let a = live(r, current.as_ref(), "wake")?;
+    let c = tx.conn();
+    let Some(w) = a.worker_id else {
+        return Err(refused_on(ErrorCode::InvalidState, format!("{} isn't running in a wakeable sandbox.", alias_of(r, a)), r));
+    };
+    let Some((provider, _)) = cs::sandbox_worker_info(c, w)? else {
+        return Err(refused_on(ErrorCode::InvalidState, format!("{} isn't running in a wakeable sandbox.", alias_of(r, a)), r));
+    };
+    match a.phase {
+        AttemptPhase::Suspended => {
+            let Some(prov) = cs::provider(c, provider)? else {
+                return Err(refused_on(ErrorCode::InvalidState, format!("{}'s sandbox provider is gone.", alias_of(r, a)), r));
+            };
+            if prov.state == "revoked" {
+                return Err(refused_on(ErrorCode::InvalidState, format!("{}'s sandbox provider is revoked.", alias_of(r, a)), r));
+            }
+            let p = super::providers::wake_sandbox(c, w, now)?;
+            audit(c, "wake", r, cmd.reason().as_deref())?;
+            Ok(p)
+        }
+        AttemptPhase::Waking => Ok(Some(provider)),
+        AttemptPhase::Running | AttemptPhase::Waiting => Ok(None),
+        p => Err(refused_on(ErrorCode::InvalidState, format!("{} is {}: only a suspended sandbox run can be woken.", alias_of(r, a), cs::word(&p)), r)),
+    }
 }
 
 /// A28 on `mark_lost`: the attempt ends `lost` on your word, with

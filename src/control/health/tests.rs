@@ -792,3 +792,209 @@ fn worker_version_doctor_checks() {
         assert!(wv.iter().any(|c| c.level == Level::Note && c.text.starts_with("mini ")), "{wv:?}");
     }
 }
+
+#[test]
+fn s180_pr4_provider_health_and_stopped_streams_checks() {
+    use crate::execution::ids::{CommandId, ProviderId, RunId};
+    use crate::execution::wire::{Command, Lane, PoolOffer, ProviderHealth, Wake, WireCommand};
+    use crate::execution::worker::{Affinity, Capabilities, Grant, Limits, ProtocolRange, TrustClass, WorkspaceCaps};
+    use std::collections::BTreeSet;
+
+    let shared = crate::control::worker_api::tests::hub();
+    let core = shared.lock();
+    let prov = ProviderId(cs::new_id());
+    let prov_subj = format!("provider:{}", prov.hex());
+    let base_caps = Capabilities {
+        protocol: ProtocolRange { major: 1, minor_min: 0, minor_max: 1 },
+        features: BTreeSet::new(),
+        os: "linux".into(),
+        arch: "aarch64".into(),
+        agents: vec![],
+        tools: BTreeSet::new(),
+        workspace: WorkspaceCaps { folder: false, modes: BTreeSet::new(), local_clone: false, bundles: true, repos: BTreeSet::new() },
+        ephemeral: true,
+        runtimes: vec![],
+        limits: Limits { slots: 1, disk_free_mb: 32_768, max_bundle_mb: 128 },
+    };
+    let grant_empty = serde_json::to_string(&Grant {
+        revision: 1,
+        projects: BTreeSet::new(),
+        roles: BTreeSet::new(),
+        pools: BTreeSet::new(),
+        max_slots: 0,
+        trust: TrustClass::Sandbox,
+        labels: BTreeSet::new(),
+    })
+    .unwrap();
+    sql(
+        &core,
+        "INSERT INTO exec_providers (provider_id, kind, label, key, enrollment, state, obs_quality, last_seen_at, grant_json, pools, created_at, updated_at)
+         VALUES (?1, 'external', 'gke-us', 'mldsa65:1111111111111111111111111111111111111111111111111111111111111111', 1, 'active', 'current', '2026-12-13T11:59:30.000Z', ?2, '[]', ?3, ?3)",
+        [prov.hex(), grant_empty, NOW.into()],
+    );
+
+    // 1. Active provider advertising 0 pools -> Warn.
+    let all0 = run(&core, &facts(&core));
+    let c0 = of(&all0, "providers");
+    assert!(c0.iter().any(|c| c.level == Level::Warn && c.text.contains("advertises 0 pools")), "{c0:?}");
+
+    // 2. Provider offers pool not in grant.pools (even when grant.pools is empty!) -> Warn with exact `wh providers grant` fix.
+    let offers_json = serde_json::to_string(&vec![PoolOffer {
+        pool: "gke-us:review".into(),
+        template: "review".into(),
+        capabilities: base_caps,
+        affinity: Affinity::Docket,
+        max: Some(4),
+        egress_profile: Some("review".into()),
+        isolation: Some("gvisor".into()),
+    }])
+    .unwrap();
+    sql(&core, "UPDATE exec_providers SET pools = ?2 WHERE provider_id = ?1", [prov.hex(), offers_json]);
+    let all1 = run(&core, &facts(&core));
+    let c1 = of(&all1, "providers");
+    assert!(
+        c1.iter().any(|c| c.level == Level::Warn
+            && c.text.contains("blocked by its grant: gke-us:review")
+            && c.fix.as_deref() == Some("wh providers grant gke-us --pools gke-us:review")),
+        "{c1:?}"
+    );
+
+    // Grant the pool so mismatch clears; verify healthy provider emits Level::Ok.
+    let grant_ok = serde_json::to_string(&Grant {
+        revision: 2,
+        projects: BTreeSet::new(),
+        roles: BTreeSet::new(),
+        pools: ["gke-us:review".into()].into(),
+        max_slots: 0,
+        trust: TrustClass::Sandbox,
+        labels: BTreeSet::new(),
+    })
+    .unwrap();
+    sql(&core, "UPDATE exec_providers SET grant_json = ?2 WHERE provider_id = ?1", [prov.hex(), grant_ok]);
+    let all_ok = run(&core, &facts(&core));
+    let c_ok = of(&all_ok, "providers");
+    assert_eq!(c_ok.iter().map(|c| (c.level, c.text.as_str())).collect::<Vec<_>>(), [(Level::Ok, "1 provider reporting")]);
+
+    // 3. Provider stopped principal stream -> Bad in stopped_streams AND surfaced in health::attention with label "gke-us".
+    sql(
+        &core,
+        "INSERT INTO exec_events (principal, stream, seq, event_id, digest, bytes, disposition, reason, received_at)
+         VALUES (?1, 'principal!conflict', 1, 'e1', 'sha256:aa', '{}', 'conflict', 'stream_conflict', '2026-12-13T11:55:00.000Z')",
+        [&prov_subj],
+    );
+    let all_stopped = run(&core, &facts(&core));
+    let stopped = of(&all_stopped, "stopped_streams");
+    assert!(stopped.iter().any(|c| c.level == Level::Bad && c.text.contains("gke-us") && c.subject.as_deref() == Some(prov_subj.as_str())), "{stopped:?}");
+    let attn = attention(&core);
+    assert!(attn.iter().any(|a| a["check"] == "stopped_streams" && a["title"] == "gke-us"), "{attn:?}");
+    sql(&core, "DELETE FROM exec_events WHERE principal = ?1", [&prov_subj]);
+
+    // 4. Stuck Wake outbox command (> 5 min), long-queued offer (> 5 min), and stalled waking attempt (> sandbox_start_after).
+    let wake_cmd = WireCommand {
+        cmd_seq: 1,
+        command: CommandId(cs::new_id()),
+        lane: Lane::Run,
+        attempt: None,
+        expected_revision: None,
+        body: Command::Wake(Wake { sandbox: "sb-d1".into() }),
+    };
+    sql(
+        &core,
+        "INSERT INTO exec_outbox (principal, cmd_seq, command_id, lane, body, state, created_at)
+         VALUES (?1, 1, ?2, 'run', ?3, 'pending', '2026-12-13T11:50:00.000Z')",
+        [prov_subj.clone(), wake_cmd.command.hex(), serde_json::to_string(&wake_cmd).unwrap()],
+    );
+    let r_q = RunId(cs::new_id());
+    let r_w = RunId(cs::new_id());
+    let sbx_wake = WorkerId(cs::new_id());
+    sql(
+        &core,
+        "INSERT INTO exec_workers (worker_id, kind, provider_id, label, state, enrollment, obs_quality, grant_json, created_at, updated_at)
+         VALUES (?1, 'sandbox', ?2, 'sb-d-wake', 'active', 1, 'current', '{}', '2026-12-13T11:00:00.000Z', '2026-12-13T11:00:00.000Z')",
+        [sbx_wake.hex(), prov.hex()],
+    );
+    let spec_json = serde_json::to_string(&spec_a()).unwrap();
+    for (rid, ord) in [(r_q, 1u32), (r_w, 2u32)] {
+        sql(
+            &core,
+            "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, status, desired, revision, current_n, created_at, updated_at)
+             VALUES (?1, 'D-99', ?2, 'agent', ?3, 'sha256:00', '{}', 'owner', 'api', 'starting', 'run', 1, 1, '2026-12-13T11:45:00.000Z', '2026-12-13T11:45:00.000Z')",
+            rusqlite::params![rid.hex(), ord, spec_json],
+        );
+    }
+    sql(
+        &core,
+        "INSERT INTO exec_attempts (run_id, n, kind, activation, offer_id, workspace_key, provider_id, pool, phase, obs_quality, obs_at, revision, created_at, updated_at)
+         VALUES (?1, 1, 'remote', 'required', 'off_q', 'ws_q', ?2, 'gke-us:review', 'offered', 'current', '2026-12-13T11:52:00.000Z', 1, '2026-12-13T11:52:00.000Z', '2026-12-13T11:52:00.000Z')",
+        [r_q.hex(), prov.hex()],
+    );
+    sql(
+        &core,
+        "INSERT INTO exec_attempts (run_id, n, kind, activation, offer_id, workspace_key, worker_id, provider_id, pool, phase, obs_quality, obs_at, revision, created_at, updated_at)
+         VALUES (?1, 1, 'remote', 'required', 'off_w', 'ws_w', ?2, ?3, 'gke-us:review', 'waking', 'waking', '2026-12-13T11:50:00.000Z', 1, '2026-12-13T11:50:00.000Z', '2026-12-13T11:50:00.000Z')",
+        [r_w.hex(), sbx_wake.hex(), prov.hex()],
+    );
+
+    // 5. Orphaned sandbox volume on a closed (`done`) docket.
+    let sbx_w = WorkerId(cs::new_id());
+    let r_done = RunId(cs::new_id());
+    sql(&core, "INSERT INTO dockets (id, n, state) VALUES ('D-CLOSED', 999, '{\"id\":\"D-CLOSED\",\"status\":\"done\"}')", []);
+    sql(
+        &core,
+        "INSERT INTO exec_workers (worker_id, kind, provider_id, label, state, enrollment, obs_quality, grant_json, created_at, updated_at)
+         VALUES (?1, 'sandbox', ?2, 'sb-d-closed', 'active', 1, 'current', '{}', '2026-12-13T11:00:00.000Z', '2026-12-13T11:00:00.000Z')",
+        [sbx_w.hex(), prov.hex()],
+    );
+    sql(
+        &core,
+        "INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, status, desired, revision, current_n, created_at, updated_at)
+         VALUES (?1, 'D-CLOSED', 1, 'agent', ?2, 'sha256:00', '{}', 'owner', 'api', 'ended', 'run', 1, 1, '2026-12-13T11:00:00.000Z', '2026-12-13T11:05:00.000Z')",
+        [r_done.hex(), spec_json],
+    );
+    sql(
+        &core,
+        "INSERT INTO exec_attempts (run_id, n, kind, activation, offer_id, workspace_key, worker_id, provider_id, phase, obs_quality, revision, created_at, updated_at, ended_at)
+         VALUES (?1, 1, 'remote', 'required', 'off_done', 'ws_done', ?2, ?3, 'ended', 'current', 1, '2026-12-13T11:00:00.000Z', '2026-12-13T11:05:00.000Z', '2026-12-13T11:05:00.000Z')",
+        [r_done.hex(), sbx_w.hex(), prov.hex()],
+    );
+
+    // 6. Connector self-reported ProviderHealth failures (`yard_ok=false`, `codex_auth=permanently_invalid`, `tailscale_socks5_ok=false`).
+    let bad_health = ProviderHealth {
+        yard_ok: false,
+        yard_error: Some("connection refused".into()),
+        codex_auth: Some("permanently_invalid".into()),
+        codex_auth_detail: Some("invalid_grant".into()),
+        tailscale_socks5_ok: Some(false),
+        tailscale_error: Some("dial tcp refused".into()),
+        checked_at: Some("2026-12-13T11:59:30.000Z".into()),
+    };
+    sql(&core, "UPDATE exec_providers SET health_json = ?2 WHERE provider_id = ?1", [prov.hex(), serde_json::to_string(&bad_health).unwrap()]);
+
+    let all_found = run(&core, &facts(&core));
+    let found = of(&all_found, "providers");
+    assert!(found.iter().any(|c| c.level == Level::Warn && c.text.contains("pending wake/release command")), "{found:?}");
+    assert!(found.iter().any(|c| c.level == Level::Warn && c.text.contains("capacity offer(s) queued")), "{found:?}");
+    assert!(found.iter().any(|c| c.level == Level::Warn && c.text.contains("has been waking on provider gke-us")), "{found:?}");
+    assert!(found.iter().any(|c| c.level == Level::Warn && c.text.contains("orphaned sandbox volume")), "{found:?}");
+    assert!(found.iter().any(|c| c.level == Level::Bad && c.text.contains("cannot reach Yard API: connection refused")), "{found:?}");
+    assert!(
+        found.iter().any(|c| c.level == Level::Bad && c.text.contains("permanently invalid") && c.fix.as_deref().unwrap_or("").contains("create-auth-secrets.sh --codex")),
+        "{found:?}"
+    );
+    assert!(found.iter().any(|c| c.level == Level::Bad && c.text.contains("Tailscale SOCKS5 proxy is down")), "{found:?}");
+
+    // Expiring Codex auth -> Warn.
+    let exp_health = ProviderHealth {
+        yard_ok: true,
+        yard_error: None,
+        codex_auth: Some("expiring".into()),
+        codex_auth_detail: Some("expires in 2h".into()),
+        tailscale_socks5_ok: Some(true),
+        tailscale_error: None,
+        checked_at: Some("2026-12-13T11:59:30.000Z".into()),
+    };
+    sql(&core, "UPDATE exec_providers SET health_json = ?2 WHERE provider_id = ?1", [prov.hex(), serde_json::to_string(&exp_health).unwrap()]);
+    let all_exp = run(&core, &facts(&core));
+    let found_exp = of(&all_exp, "providers");
+    assert!(found_exp.iter().any(|c| c.level == Level::Warn && c.text.contains("Codex OAuth token is expiring")), "{found_exp:?}");
+}

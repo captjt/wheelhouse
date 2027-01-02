@@ -687,6 +687,7 @@ impl Worker {
                 rpc_replies,
                 config_report: config_report.map(|(r, _)| r),
                 capabilities: capabilities.map(|(c, _)| c),
+                provider_health: None,
             };
             let reply = tokio::select! {
                 r = link.exchange(req) => Some(r),
@@ -1091,6 +1092,7 @@ mod caps_tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         };
         let (st, _, b) = send(&shared, c.request("POST", "/worker/v1/exchange", &serde_json::to_vec(&ex).unwrap())).await;
         assert_eq!(st, axum::http::StatusCode::OK);

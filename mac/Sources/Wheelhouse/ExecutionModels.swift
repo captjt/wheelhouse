@@ -47,7 +47,7 @@ enum Desired: Hashable, Sendable, Codable {
 }
 
 enum RunStatus: Hashable, Sendable, Codable {
-    case queued, placing, starting, running, waiting, suspended, finishing, uncertain, stopping, ended
+    case queued, placing, starting, running, waiting, suspended, waking, finishing, uncertain, stopping, ended
     case other(String)
 
     var rawValue: String {
@@ -58,6 +58,7 @@ enum RunStatus: Hashable, Sendable, Codable {
         case .running: "running"
         case .waiting: "waiting"
         case .suspended: "suspended"
+        case .waking: "waking"
         case .finishing: "finishing"
         case .uncertain: "uncertain"
         case .stopping: "stopping"
@@ -75,6 +76,7 @@ enum RunStatus: Hashable, Sendable, Codable {
         case "running": self = .running
         case "waiting": self = .waiting
         case "suspended": self = .suspended
+        case "waking": self = .waking
         case "finishing": self = .finishing
         case "uncertain": self = .uncertain
         case "stopping": self = .stopping
@@ -90,7 +92,7 @@ enum RunStatus: Hashable, Sendable, Codable {
 }
 
 enum AttemptPhase: Hashable, Sendable, Codable {
-    case offered, reserved, preparing, starting, running, waiting, suspended, finishing, stopping, unknown, quarantined, ended
+    case offered, reserved, preparing, starting, running, waiting, suspended, waking, finishing, stopping, unknown, quarantined, ended
     case other(String)
 
     var rawValue: String {
@@ -102,6 +104,7 @@ enum AttemptPhase: Hashable, Sendable, Codable {
         case .running: "running"
         case .waiting: "waiting"
         case .suspended: "suspended"
+        case .waking: "waking"
         case .finishing: "finishing"
         case .stopping: "stopping"
         case .unknown: "unknown"
@@ -121,6 +124,7 @@ enum AttemptPhase: Hashable, Sendable, Codable {
         case "running": self = .running
         case "waiting": self = .waiting
         case "suspended": self = .suspended
+        case "waking": self = .waking
         case "finishing": self = .finishing
         case "stopping": self = .stopping
         case "unknown": self = .unknown
@@ -264,6 +268,7 @@ enum RunObservation: Hashable, Sendable, Codable {
     case current(ageMs: UInt64?)
     case stale(ageMs: UInt64?, reason: String?)
     case suspended(since: String?, wake: WakePolicy?)
+    case waking(since: String?)
     case unreachable(since: String?)
     case unknown(reason: String?)
     case other(quality: String, reason: String?)
@@ -278,6 +283,7 @@ enum RunObservation: Hashable, Sendable, Codable {
         case .current: "current"
         case .stale: "stale"
         case .suspended: "suspended"
+        case .waking: "waking"
         case .unreachable: "unreachable"
         case .unknown: "unknown"
         case let .other(q, _): q
@@ -301,6 +307,16 @@ enum RunObservation: Hashable, Sendable, Codable {
         return false
     }
 
+    var isWaking: Bool {
+        if case .waking = self { return true }
+        return false
+    }
+
+    var isSuspended: Bool {
+        if case .suspended = self { return true }
+        return false
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let q = try c.decode(String.self, forKey: .quality)
@@ -317,6 +333,8 @@ enum RunObservation: Hashable, Sendable, Codable {
                 since: try c.decodeIfPresent(String.self, forKey: .since),
                 wake: try c.decodeIfPresent(WakePolicy.self, forKey: .wake)
             )
+        case "waking":
+            self = .waking(since: try c.decodeIfPresent(String.self, forKey: .since))
         case "unreachable":
             self = .unreachable(since: try c.decodeIfPresent(String.self, forKey: .since))
         case "unknown":
@@ -338,6 +356,8 @@ enum RunObservation: Hashable, Sendable, Codable {
         case let .suspended(since, wake):
             try c.encodeIfPresent(since, forKey: .since)
             try c.encodeIfPresent(wake, forKey: .wake)
+        case let .waking(since):
+            try c.encodeIfPresent(since, forKey: .since)
         case let .unreachable(since):
             try c.encodeIfPresent(since, forKey: .since)
         case let .unknown(reason):
@@ -527,10 +547,10 @@ struct AttemptState: Hashable, Sendable, Codable, Identifiable {
         return "\(words(observation.quality))\(why)"
     }
 
-    /// What's seen of a live attempt in a compact list: stale, unreachable, or suspended only.
+    /// What's seen of a live attempt in a compact list: stale, unreachable, suspended, or waking only.
     var seenNote: String? {
         switch observation {
-        case .stale, .unreachable, .suspended: seenWords
+        case .stale, .unreachable, .suspended, .waking: seenWords
         default: nil
         }
     }
@@ -558,6 +578,7 @@ struct AttemptState: Hashable, Sendable, Codable, Identifiable {
 
 /// Owner commands a run can permit.
 enum RunAction: String, Hashable, Sendable, Codable, CaseIterable, Identifiable {
+    case wake
     case cancel
     case retry
     case resolve
@@ -727,8 +748,14 @@ struct RunState: Hashable, Sendable, Codable, Identifiable {
         case .running, .waiting, .finishing: return .working
         case .uncertain: return .warn
         case .suspended: return .idle
+        case .waking: return .progress
         default: return .progress
         }
+    }
+
+    /// Whether a suspended sandbox run can be woken with one click.
+    var canWake: Bool {
+        status == .suspended && (permitted == nil || permitted?.contains(.wake) == true)
     }
 
     /// Whether retrying supersedes the current attempt first (A28).
@@ -797,6 +824,15 @@ struct RunState: Hashable, Sendable, Codable, Identifiable {
                 needsReason: true,
                 destructive: true
             )
+        case .wake:
+            return RunActionView(
+                action: action,
+                label: "Wake",
+                ask: "Wake this sandbox now?",
+                detail: "\(alias) resumes its suspended sandbox.",
+                needsReason: false,
+                destructive: false
+            )
         }
     }
 
@@ -848,7 +884,7 @@ struct RunCommandDraft: Hashable, Sendable {
         switch action {
         case .resolve: return resolveAs != nil && !trimmed.isEmpty
         case .markLost: return !trimmed.isEmpty
-        case .cancel, .retry: return true
+        case .cancel, .retry, .wake: return true
         }
     }
 
@@ -872,6 +908,8 @@ struct RunCommandDraft: Hashable, Sendable {
             body["reason"] = trimmed
         case .markLost:
             body["reason"] = trimmed
+        case .wake:
+            break
         }
         return body
     }
@@ -1201,9 +1239,60 @@ struct PlacementTarget: Hashable, Sendable, Codable {
     var slots: SlotPair?
     var members: [String]
     let note: String
+    var poolKind: String?
+    var providerLabel: String?
+    var isolation: String?
+    var egressProfile: String?
+    var activeSandboxes: Int?
+    var maxSandboxes: Int?
+    var autoEligible: Bool?
+    var autoPools: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case kind, worker, pool, label, reachable, slots, members, note
+        case kind, worker, pool, label, reachable, slots, members, note, isolation
+        case poolKind = "pool_kind"
+        case providerLabel = "provider_label"
+        case egressProfile = "egress_profile"
+        case activeSandboxes = "active_sandboxes"
+        case maxSandboxes = "max_sandboxes"
+        case autoEligible = "auto_eligible"
+        case autoPools = "auto_pools"
+    }
+
+    init(
+        kind: TargetKind,
+        worker: String? = nil,
+        pool: String? = nil,
+        label: String,
+        reachable: Bool,
+        slots: SlotPair? = nil,
+        members: [String] = [],
+        note: String,
+        poolKind: String? = nil,
+        providerLabel: String? = nil,
+        isolation: String? = nil,
+        egressProfile: String? = nil,
+        activeSandboxes: Int? = nil,
+        maxSandboxes: Int? = nil,
+        autoEligible: Bool? = nil,
+        autoPools: [String]? = nil
+    ) {
+        self.kind = kind
+        self.worker = worker
+        self.pool = pool
+        self.label = label
+        self.reachable = reachable
+        self.slots = slots
+        self.members = members
+        self.note = note
+        self.poolKind = poolKind
+        self.providerLabel = providerLabel
+        self.isolation = isolation
+        self.egressProfile = egressProfile
+        self.activeSandboxes = activeSandboxes
+        self.maxSandboxes = maxSandboxes
+        self.autoEligible = autoEligible
+        self.autoPools = autoPools
     }
 
     init(from decoder: Decoder) throws {
@@ -1216,7 +1305,54 @@ struct PlacementTarget: Hashable, Sendable, Codable {
         slots = try c.decodeIfPresent(SlotPair.self, forKey: .slots)
         members = try c.decodeIfPresent([String].self, forKey: .members) ?? []
         note = try c.decode(String.self, forKey: .note)
+        poolKind = try c.decodeIfPresent(String.self, forKey: .poolKind)
+        providerLabel = try c.decodeIfPresent(String.self, forKey: .providerLabel)
+        isolation = try c.decodeIfPresent(String.self, forKey: .isolation)
+        egressProfile = try c.decodeIfPresent(String.self, forKey: .egressProfile)
+        activeSandboxes = try c.decodeIfPresent(Int.self, forKey: .activeSandboxes)
+        maxSandboxes = try c.decodeIfPresent(Int.self, forKey: .maxSandboxes)
+        autoEligible = try c.decodeIfPresent(Bool.self, forKey: .autoEligible)
+        autoPools = try c.decodeIfPresent([String].self, forKey: .autoPools)
     }
+
+    var isSandboxPool: Bool {
+        kind == .pool && poolKind == "provider"
+    }
+
+    var formattedIsolation: String? {
+        guard let raw = isolation?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw.lowercased() == "gvisor" ? "gVisor" : raw
+    }
+
+    var sandboxCapacityLabel: String {
+        if let cap = maxSandboxes, cap > 0 {
+            let active = max(0, activeSandboxes ?? 0)
+            return "\(active)/\(cap)"
+        }
+        return "elastic"
+    }
+}
+
+struct PlacementTargetBadge: Equatable, Hashable, Sendable, Identifiable {
+    let key: String
+    let label: String
+    let tone: ExecutionTone
+    let help: String?
+
+    var id: String { key }
+}
+
+struct PlacementTargetGroup: Equatable, Sendable, Identifiable {
+    enum GroupId: String, Equatable, Sendable {
+        case auto
+        case workers
+        case hostPools = "host_pools"
+        case sandboxPools = "sandbox_pools"
+    }
+
+    let id: GroupId
+    let title: String
+    let targets: [PlacementTarget]
 }
 
 enum PlacementDefault: Hashable, Sendable, Codable {
@@ -1711,7 +1847,7 @@ struct AttemptBrief: Hashable, Sendable, Codable, Identifiable {
 
     var seenNote: String? {
         switch observation {
-        case .stale, .unreachable, .suspended:
+        case .stale, .unreachable, .suspended, .waking:
             let why = observation.reason.map { ": \(words($0))" } ?? ""
             return "\(words(observation.quality))\(why)"
         default:
@@ -2565,6 +2701,89 @@ struct LeaveWorkerResponse: Hashable, Sendable, Codable {
 
 // MARK: - Providers
 
+/// Optional health telemetry reported on `ProviderView.health` (`GET /api/v1/providers`).
+struct ProviderHealth: Hashable, Sendable, Codable {
+    var yardOk: Bool?
+    var yardError: String?
+    var codexAuth: String?
+    var codexAuthDetail: String?
+    var tailscaleSocks5Ok: Bool?
+    var tailscaleError: String?
+    var checkedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case yardOk = "yard_ok"
+        case yardError = "yard_error"
+        case codexAuth = "codex_auth"
+        case codexAuthDetail = "codex_auth_detail"
+        case tailscaleSocks5Ok = "tailscale_socks5_ok"
+        case tailscaleError = "tailscale_error"
+        case checkedAt = "checked_at"
+    }
+
+    struct ChipItem: Equatable, Hashable, Sendable, Identifiable {
+        let key: String
+        let label: String
+        let tone: ExecutionTone
+        let help: String
+        var id: String { key }
+    }
+
+    struct BannerItem: Equatable, Hashable, Sendable, Identifiable {
+        let key: String
+        let tone: ExecutionTone
+        let headline: String
+        let detail: String
+        var id: String { key }
+    }
+
+    struct Summary: Equatable, Sendable {
+        let ok: Bool
+        let chips: [ChipItem]
+        let banners: [BannerItem]
+    }
+
+    var summary: Summary {
+        var chips: [ChipItem] = []
+        var banners: [BannerItem] = []
+
+        if yardOk == false {
+            let err = yardError?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = (err?.isEmpty == false ? err! : "Yard API is unreachable.")
+            chips.append(ChipItem(key: "yard", label: "Yard unreachable", tone: .error, help: msg))
+            banners.append(BannerItem(key: "yard", tone: .error, headline: "Yard API unreachable", detail: msg))
+        }
+
+        if codexAuth == "permanently_invalid" {
+            let det = codexAuthDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = (det?.isEmpty == false)
+                ? "\(det!) Re-seed Codex credentials in the Yard cluster secret."
+                : "Re-seed Codex OAuth credentials in the Yard cluster secret and restart the provider."
+            chips.append(ChipItem(key: "codex", label: "Codex auth invalid", tone: .error, help: msg))
+            banners.append(BannerItem(key: "codex", tone: .error, headline: "Codex auth invalid", detail: msg))
+        } else if codexAuth == "expiring" {
+            let det = codexAuthDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = (det?.isEmpty == false ? det! : "Refresh or re-seed Codex OAuth credentials before expiry.")
+            chips.append(ChipItem(key: "codex", label: "Codex auth expiring", tone: .warn, help: msg))
+            banners.append(BannerItem(key: "codex", tone: .warn, headline: "Codex auth expiring", detail: msg))
+        }
+
+        if tailscaleSocks5Ok == false {
+            let err = tailscaleError?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = (err?.isEmpty == false ? err! : "Tailscale SOCKS5 proxy is unreachable.")
+            chips.append(ChipItem(key: "tailscale", label: "Tailscale SOCKS5 down", tone: .error, help: msg))
+            banners.append(BannerItem(key: "tailscale", tone: .error, headline: "Tailscale SOCKS5 down", detail: msg))
+        }
+
+        if chips.isEmpty {
+            let help = checkedAt.map { "Yard provider healthy · checked \($0)" } ?? "Yard provider healthy"
+            chips.append(ChipItem(key: "ok", label: "Yard OK", tone: .working, help: help))
+            return Summary(ok: true, chips: chips, banners: [])
+        }
+        return Summary(ok: false, chips: chips, banners: banners)
+    }
+}
+
 /// Complete provider view served by `GET /api/v1/providers`, `GET /api/v1/providers/{provider}`,
 /// and the change feed (`subject.kind == "provider"`).
 struct ProviderView: Hashable, Sendable, Codable, Identifiable {
@@ -2582,11 +2801,12 @@ struct ProviderView: Hashable, Sendable, Codable, Identifiable {
     var quarantineReason: String?
     var lastSeenAt: String?
     var keyAlgorithm: String?
+    var health: ProviderHealth?
 
     var id: String { provider }
 
     enum CodingKeys: String, CodingKey {
-        case provider, label, kind, state, enrollment, revision, observation, grant, pools, link, attempts
+        case provider, label, kind, state, enrollment, revision, observation, grant, pools, link, attempts, health
         case quarantineReason = "quarantine_reason"
         case lastSeenAt = "last_seen_at"
         case keyAlgorithm = "key_algorithm"
@@ -2608,6 +2828,7 @@ struct ProviderView: Hashable, Sendable, Codable, Identifiable {
         quarantineReason = try c.decodeIfPresent(String.self, forKey: .quarantineReason)
         lastSeenAt = try c.decodeIfPresent(String.self, forKey: .lastSeenAt)
         keyAlgorithm = try c.decodeIfPresent(String.self, forKey: .keyAlgorithm)
+        health = try c.decodeIfPresent(ProviderHealth.self, forKey: .health)
     }
 
     var seenWords: String {

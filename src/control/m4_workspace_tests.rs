@@ -1225,6 +1225,7 @@ async fn m4_all_blocked_handoffs_and_parked_lineage_row_11_and_restore_from_bran
             needs: BTreeSet::new(),
             declined: vec![],
             writer_key: Some("git:acme/api:writable:build:D-41".into()),
+            auto_pools: None,
         };
         let nb = snap.workers.iter().find(|c| c.worker == nobundles_id).unwrap();
         assert!(scheduler::eligible(&snap, &d, nb).unwrap_err().contains(&ReasonCode::UnsupportedMode), "worker without bundles must fail row 11 unsupported_mode");
@@ -3300,6 +3301,7 @@ async fn r1_should_fix_and_nits_regressions() {
             needs: BTreeSet::new(),
             declined: vec![],
             writer_key: Some("git:acme/api:writable:build:D-sf1".into()),
+            auto_pools: None,
         };
         let exp = scheduler::preview(&snap, &dem, &Fair::default());
         let nocp_cand = exp.candidates.iter().find(|c| c.worker == Some(w_no_cp)).unwrap();

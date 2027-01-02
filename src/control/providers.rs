@@ -488,9 +488,12 @@ pub fn upsert_sandbox_worker(
     }
 }
 
-/// Queue `Wake {sandbox}` to `worker`'s provider when `worker` is a sandbox
-/// and no `Wake` for that sandbox is already pending on its provider's outbox.
-/// Returns the provider ID if a Wake was queued (or already pending).
+/// Queue `Wake {sandbox}` to `worker`'s provider when `worker` is a sandbox,
+/// atomically transitioning any `Suspended` attempt on `worker` to `Waking`
+/// (with `obs_quality = 'waking', obs_reason = 'waking', obs_at = at`, firing
+/// `exec_changes` triggers!). Idempotent when already `Waking` or when a
+/// `Wake` for that sandbox is already pending on its provider's outbox.
+/// Returns the provider ID if a wake applies.
 pub fn wake_sandbox(c: &Connection, worker: WorkerId, at: &str) -> Result<Option<ProviderId>> {
     let Some((provider, sandbox)) = cs::sandbox_worker_info(c, worker)? else {
         return Ok(None);
@@ -501,14 +504,40 @@ pub fn wake_sandbox(c: &Connection, worker: WorkerId, at: &str) -> Result<Option
     if prov.state == "revoked" {
         return Ok(None);
     }
+    let suspended: Vec<(String, u32)> = {
+        let mut st = c.prepare("SELECT run_id, n FROM exec_attempts WHERE worker_id = ?1 AND phase = 'suspended' ORDER BY created_at, run_id, n")?;
+        st.query_map([worker.hex()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    let mut transitioned = false;
+    for (run_hex, n) in suspended {
+        let me = AttemptRef { run: RunId::parse(&run_hex).map_err(|e| anyhow!("{e}"))?, n };
+        let (Some(r), Some(a)) = (cs::run(c, me.run)?, cs::attempt(c, me)?) else { continue };
+        if let Ok(step) = tr::step(&a.attempt(), &Event::WakeRequested, Actor::Control) {
+            let mut next_a = a.clone();
+            next_a.phase = step.to;
+            next_a.reason = None;
+            cs::put_attempt_moved(c, &a, &next_a, at, true)?;
+            c.execute("UPDATE exec_attempts SET obs_quality = 'waking', obs_reason = 'waking', obs_at = ?3 WHERE run_id = ?1 AND n = ?2", params![me.run.hex(), me.n, at])?;
+            if r.current_n == Some(a.n)
+                && let Some(st) = tr::status_of(step.to)
+            {
+                let mut next_r = r.clone();
+                next_r.status = st;
+                cs::put_run_moved(c, &r, &next_r, at, true)?;
+            }
+            transitioned = true;
+        }
+    }
     let principal = cs::provider_principal(provider);
-    let already: bool = c.query_row(
+    let already_pending: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM exec_outbox WHERE principal = ?1 AND state = 'pending'
            AND json_valid(body) AND json_extract(body, '$.body.type') = 'wake' AND json_extract(body, '$.body.body.sandbox') = ?2)",
         params![principal, sandbox],
         |r| r.get(0),
     )?;
-    if !already {
+    let already_waking: bool =
+        !transitioned && c.query_row("SELECT EXISTS (SELECT 1 FROM exec_attempts WHERE worker_id = ?1 AND phase = 'waking')", [worker.hex()], |r| r.get(0))?;
+    if !already_pending && !already_waking {
         cs::outbox_push(c, &principal, Lane::Control, None, None, Command::Wake(wire::Wake { sandbox }), at)?;
     }
     Ok(Some(provider))
@@ -518,6 +547,12 @@ pub fn wake_sandbox(c: &Connection, worker: WorkerId, at: &str) -> Result<Option
 /// `worker` has no other live attempts. `keep_volume` follows
 /// the docket's state (open -> true, closed -> false).
 pub fn release_sandbox_if_idle(c: &Connection, worker: WorkerId, keep_volume: bool, at: &str) -> Result<Option<ProviderId>> {
+    release_sandbox_if_idle_with_reason(c, worker, keep_volume, None, at)
+}
+
+/// Queue `ReleaseSandbox {sandbox, keep_volume, reason}` to `worker`'s provider
+/// once `worker` has no other live attempts.
+pub fn release_sandbox_if_idle_with_reason(c: &Connection, worker: WorkerId, keep_volume: bool, reason: Option<String>, at: &str) -> Result<Option<ProviderId>> {
     let Some((provider, sandbox)) = cs::sandbox_worker_info(c, worker)? else {
         return Ok(None);
     };
@@ -538,7 +573,7 @@ pub fn release_sandbox_if_idle(c: &Connection, worker: WorkerId, keep_volume: bo
         return Ok(None);
     }
     let principal = cs::provider_principal(provider);
-    cs::outbox_push(c, &principal, Lane::Run, None, None, Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox, keep_volume, reason: None }), at)?;
+    cs::outbox_push(c, &principal, Lane::Run, None, None, Command::ReleaseSandbox(wire::ReleaseSandbox { sandbox, keep_volume, reason }), at)?;
     if !keep_volume {
         c.execute("UPDATE exec_workers SET volume_released_at = ?2 WHERE worker_id = ?1", params![worker.hex(), at])?;
     }
@@ -878,6 +913,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let req_ex = Request::builder()
@@ -1052,6 +1088,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let (est, ev) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex), ex).await;
@@ -1103,6 +1140,7 @@ mod tests {
                     run_id,
                     n: 1,
                     provider_id: provider,
+                    pool: Some("yard:rex-claude"),
                     offer_id: OfferId(cs::new_id()),
                     workspace_key: "git:acme/api:isolated:1",
                     placement: None,
@@ -1168,6 +1206,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let (st1, v1) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex1), ex1).await;
@@ -1194,6 +1233,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let (st2, v2) = r2_send(&shared, "POST", "/worker/v1/exchange", r2_signed_provider(&pkey, control, provider, 1, "/worker/v1/exchange", &ex2), ex2).await;
@@ -1293,10 +1333,36 @@ mod tests {
                 capabilities: caps.clone(),
                 affinity: crate::execution::worker::Affinity::Docket,
                 max: Some(4),
+                egress_profile: None,
+                isolation: None,
             },
-            wire::PoolOffer { pool: "mac".into(), template: "mac".into(), capabilities: caps.clone(), affinity: crate::execution::worker::Affinity::Docket, max: Some(4) },
-            wire::PoolOffer { pool: "other:gpu".into(), template: "gpu".into(), capabilities: caps.clone(), affinity: crate::execution::worker::Affinity::Docket, max: Some(4) },
-            wire::PoolOffer { pool: "yard:wrong".into(), template: "rex-claude".into(), capabilities: caps, affinity: crate::execution::worker::Affinity::Docket, max: Some(4) },
+            wire::PoolOffer {
+                pool: "mac".into(),
+                template: "mac".into(),
+                capabilities: caps.clone(),
+                affinity: crate::execution::worker::Affinity::Docket,
+                max: Some(4),
+                egress_profile: None,
+                isolation: None,
+            },
+            wire::PoolOffer {
+                pool: "other:gpu".into(),
+                template: "gpu".into(),
+                capabilities: caps.clone(),
+                affinity: crate::execution::worker::Affinity::Docket,
+                max: Some(4),
+                egress_profile: None,
+                isolation: None,
+            },
+            wire::PoolOffer {
+                pool: "yard:wrong".into(),
+                template: "rex-claude".into(),
+                capabilities: caps,
+                affinity: crate::execution::worker::Affinity::Docket,
+                max: Some(4),
+                egress_profile: None,
+                isolation: None,
+            },
         ];
         let pboot = BootId(cs::new_id());
         let preg = serde_json::to_vec(&r2_provider_reg(control, provider, pboot, offers)).unwrap();
@@ -1401,6 +1467,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let (st_ex, v_ex) = r2_send(&shared, "POST", "/worker/v1/exchange", vec![("authorization".into(), format!("Bearer {cred}"))], ex_body).await;

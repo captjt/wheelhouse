@@ -118,6 +118,11 @@ struct RecapScreen: View {
             if d["usage"]["tokens"].int != nil {
                 section("Tokens") { UsageView(u: d["usage"], words: words.now) { id in nav.show(id, store: store) } }
             }
+            if let sb = RecapSandboxes(json: d["sandboxes"]), sb.runs > 0 {
+                section("Sandboxes") {
+                    RecapSandboxesCard(sandboxes: sb)
+                }
+            }
             section("Reviews") {
                 let merged = r["prs"]["merged"].array, open = r["prs"]["open"].array, closed = r["prs"]["closed"].array
                 if merged.isEmpty && open.isEmpty && closed.isEmpty {
@@ -348,6 +353,32 @@ private struct UsageView: View {
         .font(.system(size: 13))
         .padding(.vertical, 6)
         .overlay(alignment: .bottom) { if !last { Rectangle().fill(K.line).frame(height: 1) } }
+    }
+}
+
+private struct RecapSandboxesCard: View {
+    let sandboxes: RecapSandboxes
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 12, alignment: .top)], spacing: 12) {
+            stat("Runs", sandboxes.runs.formatted())
+            stat("Dockets", sandboxes.dockets.formatted())
+            stat("Active time", DocketUsage.formatActiveDuration(sandboxes.activeSecs))
+            stat("Tokens", DocketUsage.formatCompactTokens(sandboxes.tokens))
+            stat("Cost", Cost.money(sandboxes.costUsd))
+        }
+        .padding(14)
+        .background(K.elev, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(K.line))
+    }
+
+    private func stat(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.system(size: 11.5)).foregroundStyle(K.muted)
+            Text(value).font(.system(size: 18, weight: .semibold).monospacedDigit()).foregroundStyle(K.text)
+                .lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

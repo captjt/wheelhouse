@@ -581,3 +581,288 @@ async fn r2_an_approval_whose_asker_was_lost_says_unknown() {
     let entry = crate::control::admit::tests::entries(&shared.lock(), &d).into_iter().find(|e| e.kind == "approval").unwrap();
     assert_eq!(entry.data["by"], "unknown");
 }
+
+/// S-180 PR 3: Waking state, `Action::Wake` idempotency/errors, `active_remotes()`
+/// reporting `"suspended"` and `"waking"`, waking approval using `ANSWER_WAKE_TTL_MS`,
+/// `rpc::call` waking a suspended sandbox, and wake-stall timeout (`Waking -> Unknown`).
+#[tokio::test]
+async fn s180_waking_state_action_wake_active_remotes_answer_ttl_and_rpc_wake() {
+    use crate::control::{api, enroll, live, liveness, providers, rpc, worker_api};
+    use crate::execution::ids::{CommandId, OfferId, ProviderId};
+    use crate::execution::state::{Observation, RunStatus};
+    use crate::execution::wire::{CapacityNow, Cursors, EventBody, Inventory, Lane, PoolOffer, Principal, RpcRequest, Stream};
+    use crate::execution::worker::{Affinity, Capabilities, Limits, ProtocolRange, WorkspaceCaps};
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let shared = hub();
+    // 1. Enroll a provider and register it so `provider_registered` & `provider_since` are fresh.
+    let grant =
+        enroll::GrantInput { projects: ["acme/*".into()].into(), roles: [crate::execution::spec::RoleKind::Agent].into(), pools: ["yard:rex".into()].into(), ..Default::default() };
+    let inv = enroll::invite(&shared, enroll::InviteRequest { label: "yard".into(), kind: enroll::EnrollKind::Provider, rotate: false, grant: Some(grant), ttl_s: None }).unwrap();
+    let pkey = crate::record::keys::Key::from_seed("prov-s180", &[41; 32]).unwrap();
+    let enrolled = enroll::enroll(
+        &shared,
+        &enroll::Enroll {
+            v: 1,
+            code: inv.code,
+            kind: enroll::EnrollKind::Provider,
+            key: pkey.keyid(),
+            pubkey: pkey.pubkey_base64(),
+            label: "yard".into(),
+            capabilities: None,
+            prior: None,
+        },
+    )
+    .unwrap();
+    let provider = ProviderId(enrolled.worker.0);
+    let control = cs::control_id(shared.lock().store.conn()).unwrap();
+    let prov_boot = crate::execution::ids::BootId(cs::new_id());
+    let caps = Capabilities {
+        protocol: ProtocolRange { major: crate::execution::wire::PROTOCOL_MAJOR, minor_min: 0, minor_max: crate::execution::wire::PROTOCOL_MINOR },
+        features: [crate::execution::wire::INTERACTIVE_FEATURE.into(), crate::execution::wire::TERMINAL_FEATURE.into()].into(),
+        os: "linux".into(),
+        arch: "aarch64".into(),
+        runtimes: vec![],
+        agents: vec![],
+        tools: ["git".into(), "gvisor".into()].into(),
+        workspace: WorkspaceCaps { folder: false, modes: [crate::execution::spec::IsolationMode::Isolated].into(), local_clone: false, bundles: true, repos: Default::default() },
+        limits: Limits { slots: 1, disk_free_mb: 8192, max_bundle_mb: 128 },
+        ephemeral: true,
+    };
+    let mk_ev = |stream: Stream, seq: u64, lane: Lane, body: &EventBody| -> WireEvent {
+        let bytes = serde_json::to_string(body).unwrap();
+        WireEvent { stream, seq, event: EventId(cs::new_id()), lane, digest: Digest::of(bytes.as_bytes()), bytes }
+    };
+    let who_prov = worker_api::Authed {
+        worker: enrolled.worker,
+        enrollment: 1,
+        key: pkey.keyid(),
+        control,
+        authority: 1,
+        label: "yard".into(),
+        kind: worker_api::AuthedKind::Provider(provider),
+    };
+    let reg = crate::execution::wire::Register {
+        v: crate::execution::wire::PROTOCOL_MAJOR,
+        minor_min: 0,
+        minor_max: crate::execution::wire::PROTOCOL_MINOR,
+        control,
+        principal: Principal::Provider { provider, enrollment: 1 },
+        boot: prov_boot,
+        capabilities: None,
+        pools: vec![PoolOffer {
+            pool: "yard:rex".into(),
+            template: "rex".into(),
+            capabilities: caps.clone(),
+            affinity: Affinity::Docket,
+            max: Some(4),
+            egress_profile: None,
+            isolation: None,
+        }],
+        inventory: Inventory {
+            revision: 1,
+            base: None,
+            runtimes: vec![],
+            reservations: vec![],
+            launches: vec![],
+            capacity: CapacityNow { slots_total: 4, slots_free: 4, unmanaged_agents: 0, draining: false, disk_free_mb: 8192 },
+            subagents: vec![],
+        },
+        cursors: Cursors { commands_acked: 0, written: vec![] },
+        config_report: None,
+    };
+    worker_api::register(&shared, &who_prov, reg).unwrap();
+
+    // 2. Create a sandbox worker + live running attempt + binding, then suspend it via A16.
+    let sbx = "sb-w1";
+    let sbx_worker = enroll::sandbox_worker(provider, sbx);
+    let rkey = crate::record::keys::Key::from_seed("sbx-s180", &[42; 32]).unwrap();
+    let at = crate::time::now_ms();
+    let (run_id, binding_id) = {
+        let core = shared.lock();
+        let c = core.store.conn();
+        providers::upsert_sandbox_worker(c, provider, sbx, sbx_worker, Some(&rkey.keyid()), rkey.pubkey_base64().as_deref(), Some(&caps), &at).unwrap();
+        let (run_id, binding_id, _docket) = {
+            drop(core);
+            running(&shared, sbx_worker, AgentApp::ClaudeCode, "D-80", "block:80", "sbx-inst", None)
+        };
+        let mut core = shared.lock();
+        core.store
+            .conn()
+            .execute(
+                "UPDATE exec_attempts SET provider_id = ?2, pool = 'yard:rex', offer_id = COALESCE(offer_id, ?3) WHERE run_id = ?1 AND n = 1",
+                params![run_id.hex(), provider.hex(), OfferId(cs::new_id()).hex()],
+            )
+            .unwrap();
+        // Transition Running -> Suspended via Provider SandboxSuspended event (A16).
+        let ev = mk_ev(Stream::Principal, 1, Lane::Control, &EventBody::SandboxSuspended { sandbox: sbx.into() });
+        crate::control::admit::batch(&mut core, &Principal::Provider { provider, enrollment: 1 }, &[ev]).unwrap();
+        (run_id, binding_id)
+    };
+
+    // Verify Suspended state & active_remotes() reporting "suspended".
+    {
+        let core = shared.lock();
+        let c = core.store.conn();
+        let r = cs::run(c, run_id).unwrap().unwrap();
+        let a = cs::attempt(c, AttemptRef { run: run_id, n: 1 }).unwrap().unwrap();
+        assert_eq!(r.status, RunStatus::Suspended);
+        assert_eq!(a.phase, AttemptPhase::Suspended);
+        let st = cs::attempt_state(c, &r, &a).unwrap();
+        assert!(matches!(st.observation, Observation::Suspended { .. }), "expected Suspended obs: {:?}", st.observation);
+        let remotes = live::active_remotes(c, &core.live).unwrap();
+        let rem = remotes.iter().find(|x| x.binding == binding_id).expect("active remote present");
+        assert_eq!(rem.state, "suspended", "active_remotes must report suspended when attempt is Suspended");
+        assert_eq!(rem.attempt_phase.as_deref(), Some("suspended"));
+        let obj = crate::control::views::run_object(c, run_id).unwrap().unwrap();
+        assert!(obj.permitted.contains(&"wake"), "suspended sandbox run must permit wake: {:?}", obj.permitted);
+    }
+
+    // 3. Test Action::Wake via POST /api/v1/runs/{run}/commands.
+    let app = api::routes().with_state(shared.clone());
+    let post_cmd = |app: axum::Router, run: RunId, body: Value| async move {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/runs/{}/commands", run.hex()))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        (status, v)
+    };
+    let rev1 = cs::run(shared.lock().store.conn(), run_id).unwrap().unwrap().revision;
+    let (st, v) = post_cmd(app.clone(), run_id, json!({ "command_id": CommandId(cs::new_id()), "action": "wake", "expected_revision": rev1 })).await;
+    assert_eq!(st, StatusCode::OK, "Action::Wake succeeded: {v}");
+    assert_eq!(v["run"]["status"], "waking");
+    assert_eq!(v["run"]["attempts"][0]["phase"], "waking");
+    assert_eq!(v["run"]["attempts"][0]["observation"]["quality"], "waking");
+
+    // Provider outbox must contain exactly 1 Command::Wake.
+    let pending_wakes = || -> usize {
+        cs::outbox_pending(shared.lock().store.conn(), &cs::provider_principal(provider))
+            .unwrap()
+            .into_iter()
+            .filter(|c| matches!(&c.body, Command::Wake(w) if w.sandbox == sbx))
+            .count()
+    };
+    assert_eq!(pending_wakes(), 1, "one Wake queued on Suspended -> Waking");
+
+    // active_remotes() must now report "waking" (and preserve "blocked" + attempt_phase="waking" when a prompt is attached).
+    {
+        let core = shared.lock();
+        let remotes = live::active_remotes(core.store.conn(), &core.live).unwrap();
+        let rem = remotes.iter().find(|x| x.binding == binding_id).expect("active remote present");
+        assert_eq!(rem.state, "waking");
+        assert_eq!(rem.attempt_phase.as_deref(), Some("waking"));
+    }
+
+    // Second Action::Wake while already Waking is an idempotent 200 no-op and does NOT push a duplicate Wake.
+    let rev2 = cs::run(shared.lock().store.conn(), run_id).unwrap().unwrap().revision;
+    let (st2, v2) = post_cmd(app.clone(), run_id, json!({ "command_id": CommandId(cs::new_id()), "action": "wake", "expected_revision": rev2 })).await;
+    assert_eq!(st2, StatusCode::OK, "second wake idempotent: {v2}");
+    assert_eq!(v2["run"]["status"], "waking");
+    assert_eq!(pending_wakes(), 1, "must not spam duplicate Wake");
+
+    // Non-sandbox run refuses Action::Wake cleanly with 409 invalid_state.
+    let host_stand = Stand::new(&shared, "mac-host", 9, "host-mac").await;
+    let (host_run, _, _) = running(&shared, host_stand.c.worker, AgentApp::ClaudeCode, "D-81", "block:81", "host-mac", None);
+    let hrev = cs::run(shared.lock().store.conn(), host_run).unwrap().unwrap().revision;
+    let (sth, vh) = post_cmd(app.clone(), host_run, json!({ "command_id": CommandId(cs::new_id()), "action": "wake", "expected_revision": hrev })).await;
+    assert_eq!(sth, StatusCode::CONFLICT, "non-sandbox run refuses wake: {vh}");
+    assert_eq!(vh["error"]["code"], "invalid_state");
+
+    // 4. Waking approval uses ANSWER_WAKE_TTL_MS (120_000 ms) while attempt is Waking (or Suspended).
+    // First pause again (Waking -> Suspended via A16) so we also test Suspended -> Waking via answer()!
+    {
+        let mut core = shared.lock();
+        let ev = mk_ev(Stream::Principal, 2, Lane::Control, &EventBody::SandboxSuspended { sandbox: sbx.into() });
+        crate::control::admit::batch(&mut core, &Principal::Provider { provider, enrollment: 1 }, &[ev]).unwrap();
+        assert_eq!(cs::attempt(core.store.conn(), AttemptRef { run: run_id, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Suspended);
+        // Clear previous pending wake so we verify answer() enqueues a fresh Wake.
+        core.store.conn().execute("UPDATE exec_outbox SET state = 'acked' WHERE principal = ?1", [cs::provider_principal(provider)]).unwrap();
+    }
+    let nonce = DeliveryId(cs::new_id());
+    let sh_ans = shared.clone();
+    let ans_task = tokio::spawn(async move {
+        let req = AnswerRequest { nonce, generation: 1, prompt: prompt("p-wake"), choice: AnswerChoice::Approve, option: None, option_label: None };
+        answer(&sh_ans, binding_id, &req, Shown { by: Some(json!("you")), ..Default::default() }).await
+    });
+    // Wait briefly until answer() commits Answer + Wake into outbox.
+    for _ in 0..50 {
+        if !input_commands(&shared, sbx_worker).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cmds = input_commands(&shared, sbx_worker);
+    assert!(
+        cmds.iter().any(|c| matches!(&c.body, Command::Answer(a) if a.nonce == nonce && a.ttl_ms == ANSWER_WAKE_TTL_MS)),
+        "waking approval must use ANSWER_WAKE_TTL_MS ({ANSWER_WAKE_TTL_MS}), got {cmds:?}"
+    );
+    assert_eq!(pending_wakes(), 1, "answer() on Suspended sandbox must enqueue Wake");
+    assert_eq!(cs::attempt(shared.lock().store.conn(), AttemptRef { run: run_id, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Waking);
+
+    // Worker wakes (Woken -> Running) and settles the answer -> confirmed!
+    {
+        let mut core = shared.lock();
+        let ev_woken = mk_ev(Stream::Attempt { attempt: AttemptRef { run: run_id, n: 1 } }, 1, Lane::Control, &EventBody::Woken);
+        let ev_del = mk_ev(
+            Stream::Attempt { attempt: AttemptRef { run: run_id, n: 1 } },
+            2,
+            Lane::Input,
+            &EventBody::Delivered { delivery: nonce, disposition: DeliveryDisposition::Delivered { started: true } },
+        );
+        crate::control::admit::batch(&mut core, &Principal::Worker { worker: sbx_worker, enrollment: 1 }, &[ev_woken, ev_del]).unwrap();
+    }
+    let ans = ans_task.await.unwrap().unwrap();
+    assert_eq!(ans.result, "confirmed");
+    assert_eq!(cs::attempt(shared.lock().store.conn(), AttemptRef { run: run_id, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Running);
+
+    // Action::Wake on already Running sandbox run is idempotent 200.
+    let rev_run = cs::run(shared.lock().store.conn(), run_id).unwrap().unwrap().revision;
+    let (st_run, v_run) = post_cmd(app.clone(), run_id, json!({ "command_id": CommandId(cs::new_id()), "action": "wake", "expected_revision": rev_run })).await;
+    assert_eq!(st_run, StatusCode::OK, "wake on running sandbox is idempotent: {v_run}");
+    assert_eq!(v_run["run"]["status"], "running");
+
+    // 5. rpc::call on a Suspended sandbox triggers wake_sandbox() and returns structured retryable 503.
+    {
+        let mut core = shared.lock();
+        let ev = mk_ev(Stream::Principal, 3, Lane::Control, &EventBody::SandboxSuspended { sandbox: sbx.into() });
+        crate::control::admit::batch(&mut core, &Principal::Provider { provider, enrollment: 1 }, &[ev]).unwrap();
+        core.store.conn().execute("UPDATE exec_outbox SET state = 'acked' WHERE principal = ?1", [cs::provider_principal(provider)]).unwrap();
+    }
+    let rpc_err = rpc::call(&shared, sbx_worker, RpcRequest::CaptureScreen { binding: binding_id, lines: 50, format: None }, Duration::from_secs(2))
+        .await
+        .expect_err("rpc::call on suspended sandbox must return retryable waking error");
+    assert_eq!(rpc_err.code, ErrorCode::Unavailable);
+    assert!(rpc_err.retry_after_ms.is_some(), "waking rpc error must set retry_after_ms: {rpc_err:?}");
+    assert!(rpc_err.message.contains("waking"), "waking rpc message: {}", rpc_err.message);
+    assert_eq!(pending_wakes(), 1, "rpc::call must enqueue Wake");
+    assert_eq!(cs::attempt(shared.lock().store.conn(), AttemptRef { run: run_id, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Waking);
+
+    // 6. Wake timeout: staying in Waking past `wake_stall` (`sandbox_start_after`) moves Waking -> Unknown (A22)!
+    let mut sweep = liveness::Sweep::new(liveness::Settings { wake_stall: Duration::from_secs(10), ..Default::default() }, liveness::embedded_pass(), 0u64);
+    let _ = liveness::sweep(&shared, &mut sweep, 0u64).await;
+    assert_eq!(cs::attempt(shared.lock().store.conn(), AttemptRef { run: run_id, n: 1 }).unwrap().unwrap().phase, AttemptPhase::Waking);
+    let swept = liveness::sweep(&shared, &mut sweep, 11_000u64).await;
+    assert!(swept.moved.iter().any(|(a, e)| *a == AttemptRef { run: run_id, n: 1 } && *e == crate::execution::transition::Edge::A22), "stalled wake moved via A22: {swept:?}");
+    let after_stall = cs::attempt(shared.lock().store.conn(), AttemptRef { run: run_id, n: 1 }).unwrap().unwrap();
+    assert_eq!(after_stall.phase, AttemptPhase::Unknown);
+    assert_eq!(after_stall.prior_phase, Some(AttemptPhase::Waking));
+    assert_eq!(after_stall.reason, Some(crate::execution::codes::ReasonCode::SandboxStartTimeout));
+
+    // Action::Wake on Ended run returns 409 already_ended.
+    {
+        let core = shared.lock();
+        core.store.conn().execute("UPDATE exec_runs SET status = 'ended', outcome = 'exited', revision = revision + 1 WHERE run_id = ?1", [run_id.hex()]).unwrap();
+    }
+    let rev_end = cs::run(shared.lock().store.conn(), run_id).unwrap().unwrap().revision;
+    let (st_end, v_end) = post_cmd(app, run_id, json!({ "command_id": CommandId(cs::new_id()), "action": "wake", "expected_revision": rev_end })).await;
+    assert_eq!(st_end, StatusCode::CONFLICT, "ended run refuses wake: {v_end}");
+    assert_eq!(v_end["error"]["code"], "already_ended");
+}

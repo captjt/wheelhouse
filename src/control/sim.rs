@@ -580,7 +580,7 @@ impl SimWorker {
         };
         let events = self.journal.unacked(self.control)?;
         let ack_commands = self.journal.commands_acked(self.control)?;
-        Ok(ExchangeRequest { header, ack_commands, events, inventory: None, wait_ms, rpc_replies: vec![], config_report: None, capabilities: None })
+        Ok(ExchangeRequest { header, ack_commands, events, inventory: None, wait_ms, rpc_replies: vec![], config_report: None, capabilities: None, provider_health: None })
     }
 
     /// Spawn an in-flight long-poll exchange (`wait_ms > 0`) against the real
@@ -1792,6 +1792,7 @@ mod tests {
                     rpc_replies: vec![],
                     config_report: None,
                     capabilities: None,
+                    provider_health: None,
                 })
                 .await
                 .unwrap();
@@ -1815,6 +1816,7 @@ mod tests {
                     rpc_replies: vec![],
                     config_report: None,
                     capabilities: None,
+                    provider_health: None,
                 })
                 .await
                 .unwrap();
@@ -1838,7 +1840,17 @@ mod tests {
             let ev2 = real_w.journal(|j| j.unacked(w.control)).unwrap();
             let ack2 = real_w.journal(|j| j.commands_acked(w.control)).unwrap();
             let resp2 = real_link
-                .exchange(ExchangeRequest { header, ack_commands: ack2, events: ev2, inventory: None, wait_ms: 0, rpc_replies: vec![], config_report: None, capabilities: None })
+                .exchange(ExchangeRequest {
+                    header,
+                    ack_commands: ack2,
+                    events: ev2,
+                    inventory: None,
+                    wait_ms: 0,
+                    rpc_replies: vec![],
+                    config_report: None,
+                    capabilities: None,
+                    provider_health: None,
+                })
                 .await
                 .unwrap();
             real_w.journal(|j| j.ack(w.control, &resp2.acks)).unwrap();

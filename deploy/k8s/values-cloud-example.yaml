@@ -7,14 +7,22 @@
 #      --cluster-dns-scope=cluster`; if using kube-dns + NodeLocal DNSCache, add
 #      `k8s-app: node-local-dns` in `kube-system` to Yard's `sandboxes.dns.to` and set
 #      `yard.egressProxy` below with a trailing dot to bypass `ndots:5` `.internal` lookups.)
-#   2. Yard Helm chart installed in yard-system with tenant `wheelhouse-yard` allowed `rex-wh`
-#   3. Secrets created in namespace `wheelhouse-system` (use deploy/k8s/create-auth-secrets.sh for agent subs):
-#        - wh-yard-token       (key `token`: Yard read,manage tenant token — never `attach`)
-#        - wh-yard-enroll      (key `code`: one-time `wh workers invite <label> --provider ...`)
-#        - wh-yard-ts-authkey  (key `TS_AUTHKEY`: Tailscale auth key tagged `tag:yard-connector`)
-#        - wh-yard-claude-auth (optional, key `oauth-token`: from `claude setup-token`, Claude Pro/Max sub)
-#        - wh-yard-codex-auth  (optional, key `auth.json`: dedicated `codex login --device-auth`, connector-rotated)
-#        - wh-yard-agy-auth    (optional, key `oauth-token`[, `oauth-session`]: from `agy login --no-browser`)
+#   2. Yard Helm chart installed in yard-system with tenant `wheelhouse-yard` allowed
+#      `rex-wh` and `rex-review-wh`.
+#   3. Secrets created (never commit to git):
+#        In namespace `wheelhouse-system`:
+#          - wh-yard-token       (key `token`: Yard read,manage tenant token — never `attach`)
+#          - wh-yard-enroll      (key `code`: one-time `wh workers invite <label> --provider ...`)
+#          - wh-yard-ts-authkey  (key `TS_AUTHKEY`: Tailscale auth key tagged `tag:yard-connector`)
+#        Agent credentials — pick ONE mode:
+#          - Yard 0.2+ zero-secret mode (recommended): run
+#              deploy/k8s/create-auth-secrets.sh --mode yard-egress --all
+#            to create `wh-egress-anthropic`, `wh-egress-codex`, `wh-egress-google` in `yard-system`,
+#            wire Yard's `egress.auth.*SecretName`, set `egressAuth.inject: [anthropic, codex, google]`
+#            below, and leave `agentAuth.*` empty so real secrets never enter sandboxes.
+#          - Yard 0.1 legacy direct-file mode: run `deploy/k8s/create-auth-secrets.sh --all` to
+#            create `wh-yard-claude-auth`, `wh-yard-codex-auth`, `wh-yard-agy-auth` in
+#            `wheelhouse-system` and set `agentAuth.*` below.
 #
 # Install:
 #   helm upgrade --install wheelhouse-yard charts/wheelhouse-yard \
@@ -38,8 +46,15 @@ tailscale:
   tags: "tag:yard-connector"
   hostname: wh-yard-gke-us
 
-# Native subscriptions for Claude Code, Codex, and Antigravity (`agy`).
-# Leave any unused secret name empty.
+# Yard 0.2 zero-secret credential injection (recommended on Yard >= 0.2).
+# Uncomment providers below after setting Yard's `egress.auth.*SecretName` in `yard-system`,
+# and clear `agentAuth.*` so real credentials never mount inside sandbox containers.
+egressAuth:
+  inject: []
+  # inject: [anthropic, codex, google]
+
+# Legacy direct-file subscriptions (Yard 0.1 or non-inject Yard 0.2).
+# Leave empty when using `egressAuth.inject` on Yard 0.2+.
 agentAuth:
   claudeOauthSecretName: wh-yard-claude-auth
   codexAuthSecretName: wh-yard-codex-auth
@@ -63,6 +78,7 @@ pools:
     isolation: gvisor
     max: 8
     affinity: docket
+    egressProfile: build
     maxBundleMb: 256
     agents: [claude-code, codex, agy]
     tools: [git, node, npm, rg, jq]
@@ -75,6 +91,44 @@ pools:
       ignoreClients: [wheelhouse-worker]
     volume:
       size: 10Gi
+      # storageClass: standard-rwo
+    rexImage:
+      repository: ghcr.io/captjt/wh-sandbox-rex
+      tag: "0.1.0"
+      pullPolicy: IfNotPresent
+    workerImage:
+      repository: ghcr.io/captjt/wh-sandbox-worker
+      tag: "0.1.0"
+      pullPolicy: IfNotPresent
+    rexResources:
+      requests: { cpu: "1", memory: 2Gi }
+      limits: { cpu: "4", memory: 8Gi }
+    workerResources:
+      requests: { cpu: 50m, memory: 128Mi }
+      limits: { memory: 512Mi }
+  - name: rex-review
+    yardTemplate: rex-review-wh
+    createTemplate: true
+    description: Locked-down blind-review sandbox (model API hosts only; blocks GitHub and package registries).
+    arch: amd64 # or arm64 on GKE Tau T2A / EKS Graviton
+    isolation: gvisor
+    max: 4
+    affinity: none
+    egressProfile: review
+    # Optional per-pool Yard 0.2 injection override (inherits egressAuth.inject when omitted).
+    # egressInject: [anthropic, codex, google]
+    maxBundleMb: 256
+    agents: [claude-code, codex, agy]
+    tools: [git, node, npm, rg, jq]
+    startTimeout: 5m
+    stopGrace: 60s
+    idle:
+      after: 15m
+      waitingAfter: 2h
+      releaseAfter: 1d
+      ignoreClients: [wheelhouse-worker]
+    volume:
+      size: 4Gi
       # storageClass: standard-rwo
     rexImage:
       repository: ghcr.io/captjt/wh-sandbox-rex

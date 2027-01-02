@@ -47,12 +47,14 @@ check: deps
     just check-app
     just check-release
 
-# Lint the release scripts, the installer and the workflow (brew install shellcheck actionlint).
+# Lint the release scripts, Kubernetes/Yard scripts, installer, Helm chart, and workflow (brew install shellcheck actionlint helm).
 check-release:
     #!/usr/bin/env bash
     set -euo pipefail
     shellcheck -x -P SCRIPTDIR/../.. scripts/release/*.sh
     shellcheck -s sh scripts/install.sh
+    shellcheck deploy/k8s/*.sh
+    shellcheck -s sh deploy/k8s/wh-yard-entrypoint
     ruby -ryaml -e 'YAML.load_file(".github/workflows/release.yml")'
     if command -v actionlint >/dev/null 2>&1; then
       actionlint .github/workflows/release.yml
@@ -60,6 +62,13 @@ check-release:
       echo "check-release: note: actionlint not installed (brew install actionlint); verified YAML syntax only" >&2
     fi
     scripts/release/test-install.sh
+    scripts/release/test-release-sync.sh
+    deploy/k8s/test-wh-yard-entrypoint.sh
+    if command -v helm >/dev/null 2>&1; then
+      deploy/k8s/test-chart.sh
+    else
+      echo "check-release: note: helm not installed (brew install helm); skipped deploy/k8s/test-chart.sh" >&2
+    fi
 
 # The Mac app: its tests, and a release build. Needs Xcode 26 (Swift 6.2).
 check-app:

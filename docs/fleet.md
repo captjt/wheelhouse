@@ -757,19 +757,50 @@ k3s, or bare-metal) with identical architecture and security boundaries:
     `WH_CONTROL_RELAY` + `WH_RUN_TOKEN_FILE` (`Bearer whrun1_...`), with
     `WH_SOCKET` unset.
 - **Reusable packaging (`deploy/k8s/` and `charts/wheelhouse-yard/`):**
-  - `deploy/k8s/Dockerfile.wh` builds all three Linux images from one Rust
-    compilation (`connector`, `sandbox-worker`, `sandbox-rex` layered on
-    `ghcr.io/captjt/yard-base:0.1.0` with Codex CLI, Antigravity `agy` CLI,
-    `wh`, and `deploy/k8s/wh-yard-entrypoint`).
+  - `deploy/k8s/Dockerfile.wh` builds all three multi-arch (`amd64` +
+    `arm64`) Linux images from one Rust compilation (`wh-yard-connector`,
+    `wh-sandbox-worker`, `wh-sandbox-rex` layered on digest-pinned
+    `ghcr.io/captjt/yard-base` with pinned Codex CLI, SHA-512-verified
+    Antigravity `agy` CLI, `wh`, and `deploy/k8s/wh-yard-entrypoint`).
+    Releases publish attested multi-arch images to GHCR alongside the OCI
+    Helm chart (`oci://ghcr.io/captjt/charts/wheelhouse-yard`).
   - `charts/wheelhouse-yard/` deploys the connector `Deployment` (+ optional
     Tailscale userspace sidecar), Lease RBAC, state PVC, ClusterIP relay &
-    cred `Service`s, and the `rex-wh` `YardTemplate` into its own
+    cred `Service`s, and per-pool `YardTemplate` objects into its own
     namespace (`wheelhouse-system`, isolated from Yard's sandbox tenant
     namespace `wheelhouse-yard`).
-  - **Native subscriptions for Claude, Codex, and Antigravity (`agentAuth`, `rex`-only file slots):**
-    Run `deploy/k8s/create-auth-secrets.sh --all` (or `--claude`, `--codex`,
-    `--agy`) against any cluster's `KUBECONFIG` to create the subscription
-    Secrets without touching git or shell history:
+  - **Per-pool egress profiles (`egressProfile: review | build | custom`):**
+    Each pool selects an egress host preset rendered into its
+    `YardTemplate` (and advertised as `egress_profile` in `connector.json`):
+    - `review` (example pool `rex-review`, `yardTemplate: rex-review-wh`,
+      `affinity: none`): locked-down blind-review allowlist containing ONLY
+      exact headless model API hosts (`api.anthropic.com`, `api.openai.com`,
+      `chatgpt.com`, `cloudcode-pa.googleapis.com`,
+      `daily-cloudcode-pa.googleapis.com`,
+      `autopush-cloudcode-pa.googleapis.com`,
+      `generativelanguage.googleapis.com`), blocking GitHub, package
+      registries, login portals, and wildcard `.googleapis.com`.
+    - `build` (default on `rex`): model API hosts plus interactive login
+      portals, GitHub, and package registries (`npm`, `crates.io`, `pypi`).
+    - `custom`: explicit `egressHosts` verbatim (even `[]`), plus optional
+      `extraEgressHosts` appended to `review` or `build`.
+  - **Zero-secret Yard 0.2 authentication (`egressAuth.inject` — recommended on Yard >= 0.2):**
+    Run `deploy/k8s/create-auth-secrets.sh --mode yard-egress --all`
+    (optional `--agy-adc <path>`) to create `wh-egress-anthropic`,
+    `wh-egress-codex`, and `wh-egress-google` (and optional
+    `wh-egress-google-adc`) directly in `yard-system`, wire Yard's
+    `egress.auth.*SecretName`, set `egressAuth.inject: [anthropic, codex,
+    google]` (or per-pool `egressInject`), and leave `agentAuth.*` empty.
+    Yard's authenticating `yard-egress` proxy injects real credentials at
+    the cluster egress boundary while `wh-yard-entrypoint` scrubs any stale
+    PVC secrets and delegates CA bundle + zero-secret placeholder setup to
+    `yard-entrypoint`, so zero real API/OAuth credentials exist inside `rex`.
+    Verify live pods with `deploy/k8s/verify-sandbox-security.sh --pod
+    <pod> --namespace wheelhouse-yard --profile review`.
+  - **Legacy direct-file subscriptions (`agentAuth`, Yard 0.1 compatible):**
+    Run `deploy/k8s/create-auth-secrets.sh --all` (`--mode direct`, default)
+    against any cluster's `KUBECONFIG` to create `rex`-only subscription
+    Secrets in `wheelhouse-system` without touching git or shell history:
     - **Claude Pro / Max (`agentAuth.claudeOauthSecretName: wh-yard-claude-auth`):**
       Uses a 1-year stateless `sk-ant-oat01-…` token from `claude setup-token`
       (key `oauth-token`). `wh-yard-entrypoint` and `wh __activate` export
@@ -806,19 +837,24 @@ k3s, or bare-metal) with identical architecture and security boundaries:
       concurrency caps cleanly across your Macs and every Kubernetes pool.
   - **Local `kind` test bed (e.g. `mbp`):**
     ```sh
-    ./deploy/k8s/bootstrap-kind.sh                     # kind + gVisor + agent-sandbox + Yard 0.1.0 + dev images
-    KUBECONFIG=.kube/wh-yard-kind.config ./deploy/k8s/create-auth-secrets.sh --all
+    ./deploy/k8s/bootstrap-kind.sh --cni cilium        # kind + Cilium 1.20.6 NetworkPolicy + gVisor + agent-sandbox + Yard + dev images
+    KUBECONFIG=.kube/wh-yard-kind.config ./deploy/k8s/create-auth-secrets.sh --mode yard-egress --all
     ```
-    Then create `wh-yard-enroll` and `wh-yard-ts-authkey` in
-    `wheelhouse-system` and install with `deploy/k8s/values-mbp-kind.yaml`.
+    Pass `--yard-chart <path-or-oci>` / `--yard-version <ver>` to test local
+    Yard 0.2 checkouts or newer OCI releases, then install with
+    `deploy/k8s/values-mbp-kind.yaml` and verify isolation with
+    `deploy/k8s/verify-sandbox-security.sh`.
   - **Cloud Kubernetes clusters (GKE, EKS, k3s, bare-metal):** Copy
     `deploy/k8s/values-cloud-example.yaml`, set `providerLabel` (e.g.
-    `gke-us`), `controlUrl`, `arch`, `storageClass`, and image tags, create
-    the Secrets in `wheelhouse-system` (`create-auth-secrets.sh` falls back
-    to an ephemeral RAM-only cluster pod automatically when Docker is not
-    installed locally), and run `helm upgrade --install wheelhouse-yard
-    charts/wheelhouse-yard -n wheelhouse-system --create-namespace -f
-    values-<cluster>.yaml`.
+    `gke-us`), `controlUrl`, `arch`, `storageClass`, and `egressAuth.inject`,
+    create Secrets (`create-auth-secrets.sh` falls back to an ephemeral
+    RAM-only cluster pod automatically when Docker is not installed locally),
+    and install directly from the released OCI chart and multi-arch GHCR
+    images:
+    ```sh
+    helm upgrade --install wheelhouse-yard oci://ghcr.io/captjt/charts/wheelhouse-yard \
+      --version X.Y.Z -n wheelhouse-system --create-namespace -f values-<cluster>.yaml
+    ```
   - **GKE Standard + GKE Sandbox (gVisor) notes:**
     - Create a GKE Standard cluster with `--enable-dataplane-v2` (eBPF
       `NetworkPolicy` enforcement) and `--cluster-dns=clouddns
@@ -853,11 +889,9 @@ k3s, or bare-metal) with identical architecture and security boundaries:
   deleted volume, going quiet, stale credentials.
 - **Not built yet.** Provider-pool `--auto` placement (provider pools are
   opt-in via `--pool <provider>:<template>` or repo Review/Build
-  `placement = "pool:..."`), published GHCR release images for
-  `wh-yard-connector` / `wh-sandbox-worker` / `wh-sandbox-rex` (built
-  locally via `deploy/k8s/Dockerfile.wh` today), and a provider's merged
-  attempt stream (by design: attempt events come from each sandbox; one
-  from a provider is refused).
+  `placement = "pool:..."`), and a provider's merged attempt stream (by
+  design: attempt events come from each sandbox; one from a provider is
+  refused).
 
 ### Answering from anywhere
 

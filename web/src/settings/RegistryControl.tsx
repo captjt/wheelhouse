@@ -28,6 +28,15 @@ import {
   type WhenDraft,
 } from "../config";
 import { IconCode, IconFile, IconHistory, IconPlus, IconX } from "../icons";
+import {
+  isValidAutoPool,
+  placementSettingOptions,
+  providerPoolOptions,
+  SUGGESTED_REQUIRES,
+  type PlacementSettingGroup,
+  type PlacementTarget,
+} from "../placement";
+import type { WorkerView } from "../runs";
 import { useToast } from "../ui";
 import {
   ADMISSION_FIELDS,
@@ -63,6 +72,10 @@ export type RegistryCtx = {
   s: Settings;
   schema: SettingsSchema | null;
   setup: SetupInfo | null;
+  /** Optional placement targets (`GET /api/v1/placement/targets`) for structured placement/pool pickers. */
+  targets?: PlacementTarget[];
+  /** Optional enrolled workers for resolving embedded worker pin labels. */
+  workers?: WorkerView[];
   change: (
     where: string,
     patch: Record<string, unknown>,
@@ -1118,15 +1131,18 @@ function NumberControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
   const kind = entry.type.kind;
   const isFloat = kind === "float";
   const isDuration = kind === "duration";
+  const isUsd = entry.key.endsWith("_usd");
+  const allowNull = entry.default === null || entry.default === undefined;
   const min = isDuration ? (entry.type.min_s ?? 0) : (entry.type.min ?? 0);
   const max = isDuration ? (entry.type.max_s ?? 3600) : (entry.type.max ?? 10000);
-  const curNum = typeof entry.value === "number" ? entry.value : typeof entry.default === "number" ? entry.default : min;
+  const curNum = typeof entry.value === "number" ? entry.value : typeof entry.default === "number" ? entry.default : null;
+  const serverText = curNum !== null ? String(curNum) : "";
 
   const [draft, setDraft] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
 
-  // Use stepper for small integer ranges
-  if (kind === "int" && max - min <= 20) {
+  // Use stepper for small non-nullable integer ranges
+  if (kind === "int" && !allowNull && curNum !== null && max - min <= 20) {
     return (
       <div className="set-inline-wrap">
         <span className={`set-stepper${lock ? " is-disabled" : ""}`} role="group" aria-label={entry.label} title={lock ?? undefined}>
@@ -1153,18 +1169,25 @@ function NumberControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
     );
   }
 
-  const shown = draft ?? String(curNum);
+  const shown = draft ?? serverText;
   const parsed = Number(shown);
-  const dirty = draft !== null && shown.trim() !== String(curNum);
+  const dirty = draft !== null && shown.trim() !== serverText;
 
   const save = () => {
     const raw = shown.trim();
+    if (!raw && allowNull) {
+      setProblem(null);
+      c.change(where, patchAt(path, null), `${entry.label}: off`).then((s) => {
+        if (s) setDraft(null);
+      });
+      return;
+    }
     const n = Number(raw);
     if (!raw || !Number.isFinite(n)) return setProblem(`Enter a number between ${min} and ${max}.`);
     if (!isFloat && !Number.isInteger(n)) return setProblem(`Enter a whole number between ${min} and ${max}.`);
     if (n < min || n > max) return setProblem(`Must be between ${min} and ${max}${isDuration ? " seconds" : ""}.`);
     setProblem(null);
-    c.change(where, patchAt(path, n), `${entry.label}: ${isDuration ? timeoutWord(n) : n}`).then((s) => {
+    c.change(where, patchAt(path, n), `${entry.label}: ${isDuration ? timeoutWord(n) : isUsd ? `$${n}` : n}`).then((s) => {
       if (s) setDraft(null);
     });
   };
@@ -1172,6 +1195,7 @@ function NumberControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
   return (
     <div className="set-field-col">
       <div className="set-inline-wrap">
+        {isUsd && <span className="muted small">$</span>}
         <input
           type="number"
           className="set-input set-num"
@@ -1179,6 +1203,7 @@ function NumberControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
           max={max}
           step={isFloat ? "0.01" : "1"}
           value={shown}
+          placeholder={allowNull ? "Off" : undefined}
           disabled={!!lock}
           title={lock ?? undefined}
           onChange={(e) => {
@@ -1197,12 +1222,12 @@ function NumberControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
         />
         {isDuration && (
           <span className="muted small">
-            s{Number.isFinite(parsed) && parsed >= 0 ? ` (${timeoutWord(Math.round(parsed))})` : ""}
+            s{shown.trim() && Number.isFinite(parsed) && parsed >= 0 ? ` (${timeoutWord(Math.round(parsed))})` : ""}
           </span>
         )}
         {!isDuration && (
           <span className="muted small">
-            {min} to {max}
+            {isUsd ? `USD${allowNull ? " · blank = off" : ""}` : allowNull ? `${min}–${max} · blank = off` : `${min} to ${max}`}
           </span>
         )}
         {dirty && (
@@ -1216,6 +1241,404 @@ function NumberControl({ c, entry }: { c: RegistryCtx; entry: SchemaEntry }) {
           </>
         )}
       </div>
+      {problem && <div className="set-err">{problem}</div>}
+      <InlineErr c={c} where={where} />
+    </div>
+  );
+}
+
+const PLACEMENT_GROUP_LABELS: Record<Exclude<PlacementSettingGroup, "inherit" | "auto">, string> = {
+  sandbox_pools: "Sandbox pools (Yard)",
+  host_pools: "Host pools",
+  workers: "Macs",
+  custom: "Saved",
+};
+
+/** Structured placement dropdown for per-repo Review/Build placement settings. */
+export function PlacementSelectControl({
+  c,
+  entryKey,
+  path,
+  label,
+  value,
+  allowInherit = false,
+  help,
+  source,
+  part,
+}: {
+  c: RegistryCtx;
+  entryKey: string;
+  path: string[];
+  label: string;
+  value?: string | null;
+  allowInherit?: boolean;
+  help?: string;
+  source?: string;
+  part: "build" | "review";
+}) {
+  const where = `reg.${entryKey}`;
+  const lock = c.lockFor(entryKey);
+  const current = typeof value === "string" ? value.trim() : "";
+  const effective = current || (allowInherit ? "" : "auto");
+  const options = placementSettingOptions(c.targets ?? [], {
+    allowInherit,
+    currentValue: current || null,
+    workers: c.workers,
+  });
+  const topOptions = options.filter((o) => o.group === "inherit" || o.group === "auto");
+  const groupedOrder: Exclude<PlacementSettingGroup, "inherit" | "auto">[] = ["sandbox_pools", "host_pools", "workers", "custom"];
+
+  const onChange = (next: string) => {
+    const patchVal = next === "" ? null : next;
+    const msg = next === "" ? `${label}: inherit repo default` : `${label}: ${next}`;
+    void c.change(where, patchAt(path, patchVal), msg);
+  };
+
+  const fallbackName = c.s[part].lua_exists ? `${part}.lua's` : "the default";
+
+  return (
+    <div className="set-field-col">
+      <div className="set-inline-wrap">
+        <select
+          className="set-select set-placement-select"
+          aria-label={label}
+          value={effective}
+          disabled={c.busy === where || !!lock}
+          title={lock ?? undefined}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          {topOptions.map((o) => (
+            <option key={o.value || "__inherit"} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+          {groupedOrder.map((grp) => {
+            const items = options.filter((o) => o.group === grp);
+            if (items.length === 0) return null;
+            return (
+              <optgroup key={grp} label={PLACEMENT_GROUP_LABELS[grp]}>
+                {items.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </optgroup>
+            );
+          })}
+        </select>
+        {help && <span className="set-sentence">{help}</span>}
+      </div>
+      {source === "settings" && (
+        <span className="set-here">
+          Set here
+          <span className="act-dot">·</span>
+          <button
+            type="button"
+            className="set-link"
+            disabled={c.busy === where || !!lock}
+            onClick={() => c.change(where, patchAt(path, null), `${label}: back to ${fallbackName}`)}
+          >
+            Use {fallbackName}
+          </button>
+        </span>
+      )}
+      <InlineErr c={c} where={where} />
+    </div>
+  );
+}
+
+/** Multi-select chip toggle for `execution.auto_pools` and per-repo `*.auto_pools`. */
+export function AutoPoolsControl({
+  c,
+  entryKey,
+  path,
+  label,
+  value,
+  inherited = false,
+  inheritLabel,
+  help,
+  source,
+  part,
+}: {
+  c: RegistryCtx;
+  entryKey: string;
+  path: string[];
+  label: string;
+  value: unknown;
+  inherited?: boolean;
+  inheritLabel?: string;
+  help?: string;
+  source?: string;
+  part?: "build" | "review";
+}) {
+  const where = `reg.${entryKey}`;
+  const lock = c.lockFor(entryKey);
+  const saved = Array.isArray(value) ? value.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
+  const available = providerPoolOptions(c.targets ?? []);
+  const availableNames = new Set(available.map((p) => p.name));
+  const extraSaved = saved.filter((s) => !availableNames.has(s));
+  const [manual, setManual] = useState("");
+  const [problem, setProblem] = useState<string | null>(null);
+
+  const commit = (next: string[], msg: string) => {
+    setProblem(null);
+    void c.change(where, patchAt(path, next), msg);
+  };
+
+  const toggle = (name: string) => {
+    const has = saved.includes(name);
+    const next = has ? saved.filter((s) => s !== name) : [...saved, name];
+    commit(next, has ? `${label}: removed ${name}` : `${label}: added ${name}`);
+  };
+
+  const addManual = () => {
+    const raw = manual.trim();
+    if (!raw) return;
+    if (!isValidAutoPool(raw)) {
+      setProblem("Use <provider>:<pool> (for example, yard:review) with no spaces.");
+      return;
+    }
+    if (saved.includes(raw)) {
+      setManual("");
+      setProblem(null);
+      return;
+    }
+    setManual("");
+    commit([...saved, raw], `${label}: added ${raw}`);
+  };
+
+  return (
+    <div className="set-field-col">
+      <div className="set-inline-wrap">
+        {available.length > 0 && (
+          <span className="set-chips" role="group" aria-label={label}>
+            {available.map((pool) => {
+              const on = saved.includes(pool.name);
+              return (
+                <button
+                  type="button"
+                  key={pool.name}
+                  className={`set-chip${on ? " on" : ""}`}
+                  aria-pressed={on}
+                  disabled={c.busy === where || !!lock}
+                  title={pool.subtitle ? `${pool.name} — ${pool.subtitle}` : pool.name}
+                  onClick={() => toggle(pool.name)}
+                >
+                  <span className="mono-s">{pool.name}</span>
+                  {pool.subtitle && <span className="set-chip-sub"> · {pool.subtitle}</span>}
+                </button>
+              );
+            })}
+          </span>
+        )}
+        {extraSaved.map((name) => (
+          <span key={name} className="set-chip on set-chip-removable" title="Saved pool (provider currently offline)">
+            <span className="mono-s">{name}</span>
+            <button
+              type="button"
+              className="set-chip-x"
+              aria-label={`Remove ${name}`}
+              disabled={c.busy === where || !!lock}
+              onClick={() => toggle(name)}
+            >
+              <IconX size={10} />
+            </button>
+          </span>
+        ))}
+        {inherited && saved.length === 0 && (
+          <span className="muted small">{inheritLabel ?? "Inheriting execution.auto_pools"}</span>
+        )}
+      </div>
+      <div className="set-inline-wrap">
+        <input
+          className="set-input mono-s"
+          value={manual}
+          disabled={!!lock}
+          placeholder={available.length === 0 ? "yard:review (no providers enrolled yet)" : "Add pool (provider:pool)"}
+          onChange={(e) => {
+            setManual(e.target.value);
+            setProblem(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              addManual();
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="btn btn-small"
+          disabled={!manual.trim() || c.busy === where || !!lock}
+          onClick={addManual}
+        >
+          Add
+        </button>
+        {!inherited && inheritLabel && source === "settings" && (
+          <button
+            type="button"
+            className="set-link"
+            disabled={c.busy === where || !!lock}
+            onClick={() => c.change(where, patchAt(path, null), `${label}: inherit global`)}
+          >
+            {inheritLabel}
+          </button>
+        )}
+      </div>
+      {help && <span className="set-sentence set-help-line">{help}</span>}
+      {part && !inheritLabel && source === "settings" && (
+        <span className="set-here">
+          Set here
+          <span className="act-dot">·</span>
+          <button
+            type="button"
+            className="set-link"
+            disabled={c.busy === where || !!lock}
+            onClick={() => c.change(where, patchAt(path, null), `${label}: reset`)}
+          >
+            Reset
+          </button>
+        </span>
+      )}
+      {problem && <div className="set-err">{problem}</div>}
+      <InlineErr c={c} where={where} />
+    </div>
+  );
+}
+
+/** Chip editor for per-repo `requires` tags (`os:macos`, `os:linux`, `xcode`, `gvisor`, custom). */
+export function RequiresChipsControl({
+  c,
+  entryKey,
+  path,
+  label,
+  value,
+  help,
+  source,
+  part,
+}: {
+  c: RegistryCtx;
+  entryKey: string;
+  path: string[];
+  label: string;
+  value: unknown;
+  help?: string;
+  source?: string;
+  part: "build" | "review";
+}) {
+  const where = `reg.${entryKey}`;
+  const lock = c.lockFor(entryKey);
+  const saved = Array.isArray(value) ? value.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
+  const suggestedSet = new Set<string>(SUGGESTED_REQUIRES);
+  const customSaved = saved.filter((s) => !suggestedSet.has(s));
+  const [adding, setAdding] = useState("");
+  const [problem, setProblem] = useState<string | null>(null);
+
+  const commit = (next: string[], msg: string) => {
+    setProblem(null);
+    void c.change(where, patchAt(path, next), msg);
+  };
+
+  const toggle = (tag: string) => {
+    const has = saved.includes(tag);
+    const next = has ? saved.filter((x) => x !== tag) : [...saved, tag];
+    commit(next, has ? `${label}: removed ${tag}` : `${label}: added ${tag}`);
+  };
+
+  const addCustom = () => {
+    const raw = adding.trim();
+    if (!raw) return;
+    if (/[\s\x00-\x1f\x7f]/.test(raw)) {
+      setProblem("Requirement tags cannot contain spaces.");
+      return;
+    }
+    if (saved.includes(raw)) {
+      setAdding("");
+      setProblem(null);
+      return;
+    }
+    setAdding("");
+    commit([...saved, raw], `${label}: added ${raw}`);
+  };
+
+  const fallbackName = c.s[part].lua_exists ? `${part}.lua's` : "the default";
+
+  return (
+    <div className="set-field-col">
+      <div className="set-inline-wrap">
+        <span className="set-chips" role="group" aria-label={label}>
+          {SUGGESTED_REQUIRES.map((tag) => {
+            const on = saved.includes(tag);
+            return (
+              <button
+                type="button"
+                key={tag}
+                className={`set-chip mono-s${on ? " on" : ""}`}
+                aria-pressed={on}
+                disabled={c.busy === where || !!lock}
+                onClick={() => toggle(tag)}
+              >
+                {tag}
+              </button>
+            );
+          })}
+          {customSaved.map((tag) => (
+            <span key={tag} className="set-chip on set-chip-removable mono-s">
+              <span>{tag}</span>
+              <button
+                type="button"
+                className="set-chip-x"
+                aria-label={`Remove ${tag}`}
+                disabled={c.busy === where || !!lock}
+                onClick={() => toggle(tag)}
+              >
+                <IconX size={10} />
+              </button>
+            </span>
+          ))}
+        </span>
+      </div>
+      <div className="set-inline-wrap">
+        <input
+          className="set-input mono-s"
+          value={adding}
+          disabled={!!lock}
+          placeholder="tool:cargo, label:gpu"
+          onChange={(e) => {
+            setAdding(e.target.value);
+            setProblem(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              addCustom();
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="btn btn-small"
+          disabled={!adding.trim() || c.busy === where || !!lock}
+          onClick={addCustom}
+        >
+          Add
+        </button>
+      </div>
+      {help && <span className="set-sentence set-help-line">{help}</span>}
+      {source === "settings" && (
+        <span className="set-here">
+          Set here
+          <span className="act-dot">·</span>
+          <button
+            type="button"
+            className="set-link"
+            disabled={c.busy === where || !!lock}
+            onClick={() => c.change(where, patchAt(path, null), `${label}: back to ${fallbackName}`)}
+          >
+            Use {fallbackName}
+          </button>
+        </span>
+      )}
       {problem && <div className="set-err">{problem}</div>}
       <InlineErr c={c} where={where} />
     </div>
@@ -2248,14 +2671,32 @@ export function RegistryControl({
       break;
     }
     case "list": {
-      control = (
-        <>
-          <ListControl c={c} entry={entry} />
-          <MetaBadges entry={entry} />
-          {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
-          <ResetLink c={c} entry={entry} where={where} />
-        </>
-      );
+      if (entry.key === "execution.auto_pools" || entry.key.endsWith(".auto_pools")) {
+        control = (
+          <>
+            <AutoPoolsControl
+              c={c}
+              entryKey={entry.key}
+              path={path}
+              label={displayLabel}
+              value={entry.value}
+              help={entry.help}
+              source={entry.source}
+            />
+            <MetaBadges entry={entry} />
+            <ResetLink c={c} entry={entry} where={where} />
+          </>
+        );
+      } else {
+        control = (
+          <>
+            <ListControl c={c} entry={entry} />
+            <MetaBadges entry={entry} />
+            {entry.help && <span className="set-sentence set-help-line">{entry.help}</span>}
+            <ResetLink c={c} entry={entry} where={where} />
+          </>
+        );
+      }
       break;
     }
     case "agent": {

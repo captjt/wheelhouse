@@ -203,6 +203,9 @@ pub struct ActiveRemote {
     pub last_turn: Option<String>,
     pub turn_at: Option<String>,
     pub terminal_interactive: bool,
+    /// Underlying attempt phase (`"suspended"` / `"waking"` when set), surfaced
+    /// alongside prompt state so clients know when a blocked sandbox is asleep or waking.
+    pub attempt_phase: Option<String>,
 }
 
 impl ActiveRemote {
@@ -245,6 +248,7 @@ impl ActiveRemote {
             "short": self.short,
             "plain": self.plain,
             "terminal_interactive": self.terminal_interactive,
+            "attempt_phase": self.attempt_phase,
         });
         if let Some(opts) = self.prompt.as_ref().filter(|p| !p.options.is_empty()).map(|p| &p.options) {
             v["options"] = json!(opts);
@@ -277,6 +281,7 @@ impl ActiveRemote {
             "blocked_by": self.blocked_by,
             "last_turn": self.last_turn,
             "turn_at": self.turn_at,
+            "attempt_phase": self.attempt_phase,
         })
     }
 }
@@ -288,7 +293,8 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
     let mut st = c.prepare(
         "SELECT b.binding_id, b.run_id, b.generation, b.block, b.created_at,
                 r.docket, r.ordinal, r.spec,
-                w.worker_id, w.label, w.obs_quality
+                w.worker_id, w.label, w.obs_quality,
+                a.phase, a.obs_at
          FROM exec_bindings b
          JOIN exec_attempts a ON a.run_id = b.run_id AND a.n = b.n
          JOIN exec_runs r ON r.run_id = b.run_id
@@ -299,9 +305,10 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
            AND w.state IN ('active', 'draining')
          ORDER BY b.created_at",
     )?;
-    type Row = (String, String, u32, Option<String>, String, String, u32, String, String, String, String);
+    #[allow(clippy::type_complexity)]
+    type Row = (String, String, u32, Option<String>, String, String, u32, String, String, String, String, String, Option<String>);
     let rows: Vec<Row> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = Vec::new();
     let mut terminal_v1_cache: HashMap<String, bool> = HashMap::new();
@@ -313,7 +320,7 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
                 .is_some_and(|f| f.contains(crate::execution::wire::TERMINAL_FEATURE))
         })
     };
-    for (bid_s, run_s, generation, block, created_at, docket, ordinal, spec_s, worker_s, worker_label, obs_quality) in rows {
+    for (bid_s, run_s, generation, block, created_at, docket, ordinal, spec_s, worker_s, worker_label, obs_quality, phase_s, obs_at) in rows {
         if embedded.as_deref() == Some(worker_s.as_str()) {
             continue;
         }
@@ -329,13 +336,26 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
         };
         let view = live.get(binding);
         let prompt = view.as_ref().and_then(|v| v.prompt.clone());
-        let state = if prompt.is_some() { "blocked".to_string() } else { view.as_ref().and_then(|v| v.state.clone()).unwrap_or_else(|| "running".into()) };
-        let since = view
-            .as_ref()
-            .and_then(|v| v.state_since.clone())
-            .or_else(|| prompt.as_ref().map(|p| p.updated_at.clone()))
-            .or_else(|| view.as_ref().and_then(|v| v.hook_at.clone()))
-            .or(Some(created_at));
+        let phase = cs::parse::<crate::execution::state::AttemptPhase>(&phase_s).ok();
+        let state = if prompt.is_some() {
+            "blocked".to_string()
+        } else if phase == Some(crate::execution::state::AttemptPhase::Waking) {
+            "waking".to_string()
+        } else if phase == Some(crate::execution::state::AttemptPhase::Suspended) {
+            "suspended".to_string()
+        } else {
+            view.as_ref().and_then(|v| v.state.clone()).unwrap_or_else(|| "running".into())
+        };
+        let attempt_phase = matches!(phase, Some(crate::execution::state::AttemptPhase::Suspended | crate::execution::state::AttemptPhase::Waking)).then(|| phase_s.clone());
+        let since = if matches!(phase, Some(crate::execution::state::AttemptPhase::Suspended | crate::execution::state::AttemptPhase::Waking)) && prompt.is_none() {
+            obs_at.or_else(|| view.as_ref().and_then(|v| v.state_since.clone())).or(Some(created_at))
+        } else {
+            view.as_ref()
+                .and_then(|v| v.state_since.clone())
+                .or_else(|| prompt.as_ref().map(|p| p.updated_at.clone()))
+                .or_else(|| view.as_ref().and_then(|v| v.hook_at.clone()))
+                .or(Some(created_at))
+        };
         let msg =
             prompt.as_ref().and_then(|p| p.words.clone().or_else(|| (!p.record.is_empty()).then(|| p.record.clone()))).or_else(|| view.as_ref().and_then(|v| v.last_turn.clone()));
         let kind = prompt.as_ref().map(|p| p.kind.clone());
@@ -373,6 +393,7 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
             last_turn: view.as_ref().and_then(|v| v.last_turn.clone()),
             turn_at: view.as_ref().and_then(|v| v.turn_at.clone()),
             terminal_interactive,
+            attempt_phase,
         });
     }
     // Also project active adopted hand-opened remote panes (`unmanaged.v1`).
@@ -439,6 +460,7 @@ pub fn active_remotes(c: &Connection, live: &Bindings) -> Result<Vec<ActiveRemot
             last_turn: view.as_ref().and_then(|v| v.last_turn.clone()),
             turn_at: view.as_ref().and_then(|v| v.turn_at.clone()),
             terminal_interactive,
+            attempt_phase: None,
         });
     }
     Ok(out)

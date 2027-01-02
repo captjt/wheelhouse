@@ -102,6 +102,8 @@ fn router_inner(shared: Shared, compress: bool) -> Router {
         .route("/api/fleet", get(fleet))
         .route("/api/dockets", post(new_docket))
         .route("/api/dockets/{id}", get(docket))
+        .route("/api/v1/dockets/{id}/usage", get(docket_usage_route))
+        .route("/api/v1/dockets/{id}/budget-override", post(docket_budget_override_route))
         .route("/api/dockets/{id}/subagents", get(docket_subagents))
         .route("/api/dockets/{id}/note", post(note))
         .route("/api/dockets/{id}/compose", post(compose))
@@ -953,6 +955,11 @@ async fn docket(State(shared): State<Shared>, Path(id): Path<String>, axum::extr
         entries.retain(|v| v["seq"].as_i64().is_some_and(|n| n > a));
     }
     let mut page = json!({ "docket": view(&core, &st), "entries": entries, "head": head, "verify": report, "queued": queued, "decisions": decisions, "evidence": verify_view });
+    let prices = crate::pricing::Prices::load();
+    let exec_settings = crate::settings::registry::execution_settings();
+    if let Ok(usage) = core.store.docket_usage(&id, &prices, &exec_settings) {
+        page["usage"] = json!(usage);
+    }
     if let Some(a) = after {
         page["after"] = json!(a);
     }
@@ -1142,6 +1149,95 @@ async fn hold(State(shared): State<Shared>, Path(id): Path<String>, Json(req): J
     let s = core.append(&id, "set", &Who::Owner, None, data).map_err(internal)?;
     core.build.check_now.notify_one();
     Ok(Json(json!({ "seq": s.seq })))
+}
+
+fn require_owner_docket_route(
+    shared: &Shared,
+    headers: &HeaderMap,
+    agent: Option<&crate::peer::AgentCaller>,
+    owner_tok: Option<&crate::control::auth::OwnerToken>,
+) -> std::result::Result<(), (StatusCode, Json<Value>)> {
+    if agent.is_some() {
+        return Err(fail(StatusCode::FORBIDDEN, "docket budget routes are owner-only"));
+    }
+    if headers.get(header::AUTHORIZATION).is_some() {
+        let ok = crate::control::auth::parse_bearer(headers)
+            .is_some_and(|tok| tok.starts_with(crate::control::auth::OWNER_TOKEN_PREFIX) && (owner_tok.is_some() || crate::control::auth::verify(shared, tok).is_some()));
+        if !ok {
+            return Err(fail(StatusCode::FORBIDDEN, "docket budget routes are owner-only"));
+        }
+    }
+    Ok(())
+}
+
+/// `GET /api/v1/dockets/{id}/usage`: per-docket token, cost, sandbox activity,
+/// and budget guardrail state.
+async fn docket_usage_route(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
+    owner_tok: Option<axum::Extension<crate::control::auth::OwnerToken>>,
+    headers: HeaderMap,
+) -> ApiResult {
+    require_owner_docket_route(&shared, &headers, agent.as_deref(), owner_tok.as_deref())?;
+    let id = id.trim().to_ascii_uppercase();
+    let prices = crate::pricing::Prices::load();
+    let exec_settings = crate::settings::registry::execution_settings();
+    let core = shared.lock();
+    let Some(_) = core.store.state(&id).map_err(internal)? else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
+    };
+    let now = core.clock.wall();
+    let usage = crate::store::docket_usage_on(core.store.conn(), &id, &prices, &exec_settings, &now).map_err(internal)?;
+    Ok(Json(json!(usage)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BudgetOverrideReq {
+    #[serde(default)]
+    cap_usd: Option<f64>,
+    #[serde(default)]
+    unlimited: bool,
+}
+
+/// `POST /api/v1/dockets/{id}/budget-override`: owner-only override for a
+/// docket's hard cost cap (`cap_usd` or `unlimited`), automatically lifting a
+/// `budget_exceeded` docket hold when the override brings the docket under cap.
+async fn docket_budget_override_route(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    agent: Option<axum::Extension<crate::peer::AgentCaller>>,
+    owner_tok: Option<axum::Extension<crate::control::auth::OwnerToken>>,
+    headers: HeaderMap,
+    Json(req): Json<BudgetOverrideReq>,
+) -> ApiResult {
+    require_owner_docket_route(&shared, &headers, agent.as_deref(), owner_tok.as_deref())?;
+    if let Some(cap) = req.cap_usd
+        && (!cap.is_finite() || cap <= 0.0 || cap > 100_000.0)
+    {
+        return Err(fail(StatusCode::BAD_REQUEST, "cap_usd must be a positive finite number up to 100000"));
+    }
+    let id = id.trim().to_ascii_uppercase();
+    let prices = crate::pricing::Prices::load();
+    let exec_settings = crate::settings::registry::execution_settings();
+    let mut core = shared.lock();
+    let Some(st) = core.store.state(&id).map_err(internal)? else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("no docket {id}")));
+    };
+    let now = core.clock.wall();
+    core.store.set_docket_budget_override(&id, req.cap_usd, req.unlimited, &now).map_err(internal)?;
+    let usage = crate::store::docket_usage_on(core.store.conn(), &id, &prices, &exec_settings, &now).map_err(internal)?;
+    if req.unlimited {
+        let _ = core.store.conn().execute("DELETE FROM meta WHERE k = ?1", [format!("budget.warned.{id}")]);
+    }
+    if !usage.budget.cap_exceeded && st.hold.as_deref().is_some_and(|h| h.starts_with("budget_exceeded")) {
+        core.append(&id, "set", &Who::Owner, None, json!({ "hold": null })).map_err(internal)?;
+        core.build.check_now.notify_one();
+        core.review.check_now.notify_one();
+        core.runs.wake();
+    }
+    Ok(Json(json!(usage)))
 }
 
 #[derive(Deserialize)]
@@ -7992,6 +8088,288 @@ esac
         }
         assert_eq!(mock.calls("session.disown_block").len(), 1);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn s180_pr4_docket_usage_budget_override_and_guardrails() {
+        let _env_lock = crate::settings::ENV_LOCK.lock().await;
+        let tmp = std::env::temp_dir().join(format!("wh-pr4-budget-{}", crate::control::store::new_id().short()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let settings_path = tmp.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string(&json!({
+                "execution": {
+                    "docket_cost_warn_usd": 0.50,
+                    "docket_cost_cap_usd": 1.00,
+                    "docket_max_sandboxes": 1
+                },
+                "prices": {
+                    "anthropic": { "claude-opus-4-6": { "input": 10.0, "output": 30.0, "cache_read": 1.0, "cache_write": 12.5 } }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _env = crate::settings::EnvGuard::set(&[("WH_SETTINGS", Some(settings_path.as_path()))]);
+
+        let mut core = crate::hub::test_core();
+        let docket = core.open(&Who::Hub, "PR4 budget guardrails", json!({ "protocol": "agent" })).unwrap();
+        // Seed $0.60 spend (over warn $0.50, under cap $1.00).
+        core.store
+            .put_usage(&[crate::usage::Row {
+                file: "claude:budget.jsonl".into(),
+                minute: 1_765_000_020,
+                provider: "anthropic".into(),
+                model: "claude-opus-4-6".into(),
+                docket: docket.clone(),
+                tokens: [60_000, 0, 0, 0], // $0.60
+                write_1h: 0,
+            }])
+            .unwrap();
+        let shared = Shared::new(core);
+        let app = router(shared.clone());
+
+        // 1. GET /api/v1/dockets/{id}/usage returns exact DocketUsage JSON; 404 for unknown docket.
+        let r_usage =
+            app.clone().oneshot(Request::builder().uri(format!("/api/v1/dockets/{docket}/usage")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r_usage.status(), StatusCode::OK);
+        let usage_v: Value = serde_json::from_slice(&axum::body::to_bytes(r_usage.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(usage_v["docket"], docket);
+        assert_eq!(usage_v["cost_micros"], 600_000);
+        assert_eq!(usage_v["cost_usd"], 0.6);
+        assert_eq!(usage_v["budget"]["warn_exceeded"], true);
+        assert_eq!(usage_v["budget"]["cap_exceeded"], false);
+
+        let r_404 = app.clone().oneshot(Request::builder().uri("/api/v1/dockets/D-99999/usage").header("host", "127.0.0.1:7500").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
+
+        // 2. GET /api/dockets/{id} includes "usage".
+        let r_show = app.clone().oneshot(Request::builder().uri(format!("/api/dockets/{docket}")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r_show.status(), StatusCode::OK);
+        let show_v: Value = serde_json::from_slice(&axum::body::to_bytes(r_show.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(show_v["usage"]["cost_micros"], 600_000);
+        assert_eq!(show_v["usage"]["budget"]["warn_exceeded"], true);
+
+        // 3. Soft warning enforcement fires at most once per docket and surfaces in evidence::attention().
+        {
+            let mut core = shared.lock();
+            let at = core.clock.wall();
+            core.commit(&[Who::Hub], |tx, s| crate::control::admit::enforce_docket_budget_in_tx(tx, s, &docket, &at)).unwrap();
+            core.commit(&[Who::Hub], |tx, s| crate::control::admit::enforce_docket_budget_in_tx(tx, s, &docket, &at)).unwrap();
+            let entries = core.store.entries(&docket).unwrap();
+            let warn_notes: Vec<_> = entries.iter().filter_map(|e| e.entry().ok()).filter(|e| e.kind == "note" && e.data["reason"] == "budget_warn").collect();
+            assert_eq!(warn_notes.len(), 1, "soft budget warning must record a docket note at most once");
+            let states = core.store.states().unwrap();
+            let attn = crate::evidence::attention(&core, &states);
+            assert!(attn.iter().any(|a| a["docket"] == docket && a["kind"] == "budget"), "budget warning must appear in Attention: {attn:?}");
+        }
+
+        // 4. AgentCaller is rejected with 403 on both GET /usage and POST /budget-override.
+        let mut req_agent_get = Request::builder().uri(format!("/api/v1/dockets/{docket}/usage")).header("host", "127.0.0.1:7500").body(Body::empty()).unwrap();
+        req_agent_get.extensions_mut().insert(crate::peer::AgentCaller { pane: "agent/1".into(), block: "block:1".into() });
+        assert_eq!(app.clone().oneshot(req_agent_get).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        let mut req_agent_post = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/dockets/{docket}/budget-override"))
+            .header("host", "127.0.0.1:7500")
+            .header("x-wheelhouse", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"unlimited":true}"#))
+            .unwrap();
+        req_agent_post.extensions_mut().insert(crate::peer::AgentCaller { pane: "agent/1".into(), block: "block:1".into() });
+        assert_eq!(app.clone().oneshot(req_agent_post).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // 5. Invalid cap_usd -> 400 Bad Request.
+        let r_bad_cap = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/dockets/{docket}/budget-override"))
+                    .header("host", "127.0.0.1:7500")
+                    .header("x-wheelhouse", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"cap_usd":-5.0,"unlimited":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_cap.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Push spend over hard cap ($1.20 >= $1.00) -> live telemetry enforcement places `budget_exceeded` hold,
+        //    AND new run submission is refused with 409 `budget_exceeded`.
+        {
+            let mut core = shared.lock();
+            core.store
+                .put_usage(&[crate::usage::Row {
+                    file: "claude:budget.jsonl".into(),
+                    minute: 1_765_000_080,
+                    provider: "anthropic".into(),
+                    model: "claude-opus-4-6".into(),
+                    docket: docket.clone(),
+                    tokens: [60_000, 0, 0, 0], // total $1.20
+                    write_1h: 0,
+                }])
+                .unwrap();
+            let at = core.clock.wall();
+            core.commit(&[Who::Hub], |tx, s| crate::control::admit::enforce_docket_budget_in_tx(tx, s, &docket, &at)).unwrap();
+            let st = core.store.state(&docket).unwrap().unwrap();
+            assert!(st.hold.as_deref().is_some_and(|h| h.starts_with("budget_exceeded")), "docket must be held on budget cap: {:?}", st.hold);
+        }
+
+        let run_body = |req_id: &str, placement: Value| {
+            json!({
+                "v": 1,
+                "request_id": req_id,
+                "spec": {
+                    "v": 1,
+                    "target": { "kind": "docket", "docket": docket },
+                    "role": { "kind": "agent" },
+                    "agent": { "app": "claude-code" },
+                    "prompt": { "text": "test budget" },
+                    "workspace": { "kind": "git", "repo": "acme/api", "head": "1111111111111111111111111111111111111111", "mode": "isolated" },
+                    "placement": placement
+                }
+            })
+            .to_string()
+        };
+        let r_refused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/runs")
+                    .header("host", "127.0.0.1:7500")
+                    .header("x-wheelhouse", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(run_body("b1000000000000000000000000000001", json!({ "mode": "auto" }))))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_refused.status(), StatusCode::CONFLICT);
+        let refused_v: Value = serde_json::from_slice(&axum::body::to_bytes(r_refused.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(refused_v["error"]["code"], "budget_exceeded");
+
+        // 7. POST /budget-override raises cap to $5.00 -> automatically lifts `budget_exceeded` hold!
+        let r_override = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/dockets/{docket}/budget-override"))
+                    .header("host", "127.0.0.1:7500")
+                    .header("x-wheelhouse", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"cap_usd":5.0,"unlimited":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_override.status(), StatusCode::OK);
+        let ov_v: Value = serde_json::from_slice(&axum::body::to_bytes(r_override.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(ov_v["budget"]["override_cap_usd"], 5.0);
+        assert_eq!(ov_v["budget"]["effective_cap_usd"], 5.0);
+        assert_eq!(ov_v["budget"]["cap_exceeded"], false);
+        assert_eq!(shared.lock().store.state(&docket).unwrap().unwrap().hold, None, "budget_exceeded hold must be lifted");
+
+        // 8. Sandbox cap (`docket_max_sandboxes = 1`): insert 1 sandbox attempt -> provider pool submission is refused 409 `budget_exceeded`,
+        //    while non-sandbox `auto` submission succeeds (202 Accepted)!
+        {
+            let core = shared.lock();
+            core.store
+                .conn()
+                .execute_batch(&format!(
+                    "INSERT INTO exec_workers (worker_id, kind, label, state, enrollment, obs_quality, grant_json, created_at, updated_at)
+                       VALUES ('w_sbx_cap', 'sandbox', 'sb-cap', 'active', 1, 'current', '{{}}', '2026-12-13T10:00:00Z', '2026-12-13T10:00:00Z');
+                     INSERT INTO exec_runs (run_id, docket, ordinal, role_kind, spec, spec_digest, policy, principal, origin, status, desired, revision, current_n, created_at, updated_at)
+                       VALUES ('r_sbx_cap', '{docket}', 99, 'agent', '{{}}', 'sha256:00', '{{}}', 'owner', 'api', 'ended', 'run', 1, 1, '2026-12-13T10:00:00Z', '2026-12-13T10:05:00Z');
+                     INSERT INTO exec_attempts (run_id, n, kind, activation, offer_id, workspace_key, worker_id, phase, obs_quality, revision, created_at, updated_at, ended_at)
+                       VALUES ('r_sbx_cap', 1, 'remote', 'required', 'off_cap', 'ws_cap', 'w_sbx_cap', 'ended', 'current', 1, '2026-12-13T10:00:00Z', '2026-12-13T10:05:00Z', '2026-12-13T10:05:00Z');"
+                ))
+                .unwrap();
+        }
+        let r_sbx_refused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/runs")
+                    .header("host", "127.0.0.1:7500")
+                    .header("x-wheelhouse", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(run_body("b1000000000000000000000000000002", json!({ "mode": "pool", "pool": "yard:rex-claude" }))))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sbx_refused.status(), StatusCode::CONFLICT);
+        let sbx_err: Value = serde_json::from_slice(&axum::body::to_bytes(r_sbx_refused.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(sbx_err["error"]["code"], "budget_exceeded");
+
+        let r_host_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/runs")
+                    .header("host", "127.0.0.1:7500")
+                    .header("x-wheelhouse", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(run_body("b1000000000000000000000000000003", json!({ "mode": "auto" }))))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_host_ok.status(), StatusCode::ACCEPTED);
+
+        // 9. Per-docket override cap enforced even when global execution caps are unset!
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string(&json!({
+                "prices": {
+                    "anthropic": { "claude-opus-4-6": { "input": 10.0, "output": 30.0, "cache_read": 1.0, "cache_write": 12.5 } }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let r_low_override = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/dockets/{docket}/budget-override"))
+                    .header("host", "127.0.0.1:7500")
+                    .header("x-wheelhouse", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"cap_usd":1.0,"unlimited":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_low_override.status(), StatusCode::OK);
+        let r_override_refused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/runs")
+                    .header("host", "127.0.0.1:7500")
+                    .header("x-wheelhouse", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(run_body("b1000000000000000000000000000004", json!({ "mode": "auto" }))))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_override_refused.status(), StatusCode::CONFLICT);
+        let ov_err: Value = serde_json::from_slice(&axum::body::to_bytes(r_override_refused.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(ov_err["error"]["code"], "budget_exceeded");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

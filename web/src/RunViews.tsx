@@ -10,6 +10,7 @@ import {
   actionsFor,
   actionView,
   attemptShort,
+  canWakeRun,
   CommandIds,
   commandFor,
   commandReady,
@@ -25,6 +26,7 @@ import {
   seenWords,
   sendCommand,
   statusWord,
+  wakeRun,
   whyWords,
   type Action,
   type AttemptState,
@@ -56,6 +58,14 @@ import { PromptCard } from "./Remote";
 
 /** A run's status as a chip, in the CLI's words and the app's colors. */
 export function RunChip({ r }: { r: RunState }) {
+  if (r.status === "waking") {
+    return (
+      <span className="run-chip run-progress run-waking">
+        <span className="run-waking-dot" aria-hidden />
+        {statusWord(r)}
+      </span>
+    );
+  }
   return <span className={`run-chip run-${runTone(r)}`}>{statusWord(r)}</span>;
 }
 
@@ -76,11 +86,35 @@ const ENDED_SHOWN = 5;
 export function RunsPanel({ d }: { d: Docket }) {
   useClock();
   const route = useRoute();
+  const hub = useHub();
+  const toast = useToast();
   const { runs, more, resyncing } = useDocketRuns(d.id);
   const { effects } = useEffects(d.id);
   const [open, setOpen] = useState<{ id: string; action?: Action } | null>(null);
   const [openEffect, setOpenEffect] = useState<string | null>(null);
+  const [wakingIds, setWakingIds] = useState<Record<string, boolean>>({});
   const [all, setAll] = useState(false);
+
+  const onWake = async (r: RunState) => {
+    if (wakingIds[r.run] || r.status === "waking") return;
+    setWakingIds((prev) => ({ ...prev, [r.run]: true }));
+    const out = await wakeRun(fetchV1, r);
+    setWakingIds((prev) => {
+      const next = { ...prev };
+      delete next[r.run];
+      return next;
+    });
+    if (out.kind === "done") {
+      runBook.put(out.run);
+      hub.reload();
+      toast(`Waking ${out.run.alias}…`);
+      return;
+    }
+    if (out.kind === "stale" && out.run) {
+      runBook.put(out.run, null);
+    }
+    toast(out.message, "error");
+  };
   // `#/d/D-57/run/r1` opens r1's detail (the workers view and the Inbox link here).
   const routed = route[0] === "d" && route[1] === d.id && route[2] === "run" && route[3] ? runs?.find((r) => r.alias === `${d.id}/${route[3]}`) : undefined;
   // Quiet by default: a docket with no runs (or a hub that has none to say) shows nothing.
@@ -119,37 +153,52 @@ export function RunsPanel({ d }: { d: Docket }) {
               const roleText = runRoleLabel(r);
               const runResults = r.results ?? [];
               const runEffects = effectsByRun.get(r.run) ?? [];
+              const showWake = canWakeRun(r) || r.status === "waking";
+              const wakingBusy = Boolean(wakingIds[r.run]) || r.status === "waking";
               return (
                 <li key={r.run} className={`run-row run-row-${runTone(r)}`}>
                   <div className="run-row-shell">
-                    <button
-                      type="button"
-                      className="run-line"
-                      onClick={() => setOpen({ id: r.run })}
-                      title={`${r.alias}: ${roleText}, run ${r.run.slice(0, 8)}, revision ${r.revision}`}
-                    >
-                      <span className="run-top">
-                        <span className="run-alias">{r.alias}</span>
-                        {roleText !== "agent" && <span className="run-role-tag">{roleText}</span>}
-                        <RunChip r={r} />
-                        {runResults.map((res) => (
-                          <span key={`${res.name}-${res.version}`} className="run-chip run-done run-res-chip" title={res.marker}>
-                            {res.name} v{res.version}
+                    <div className="run-row-head-wrap">
+                      <button
+                        type="button"
+                        className="run-line"
+                        onClick={() => setOpen({ id: r.run })}
+                        title={`${r.alias}: ${roleText}, run ${r.run.slice(0, 8)}, revision ${r.revision}`}
+                      >
+                        <span className="run-top">
+                          <span className="run-alias">{r.alias}</span>
+                          {roleText !== "agent" && <span className="run-role-tag">{roleText}</span>}
+                          <RunChip r={r} />
+                          {runResults.map((res) => (
+                            <span key={`${res.name}-${res.version}`} className="run-chip run-done run-res-chip" title={res.marker}>
+                              {res.name} v{res.version}
+                            </span>
+                          ))}
+                          <span className="spacer" />
+                          {a?.worker_label && <span className="run-worker">{a.worker_label}</span>}
+                          <span className="run-when" title={`requested ${r.created_at}`}>
+                            {ago(r.created_at)}
                           </span>
-                        ))}
-                        <span className="spacer" />
-                        {a?.worker_label && <span className="run-worker">{a.worker_label}</span>}
-                        <span className="run-when" title={`requested ${r.created_at}`}>
-                          {ago(r.created_at)}
                         </span>
-                      </span>
-                      {(why || qLine || (r.desired === "cancel" && r.status !== "ended")) && (
-                        <span className="run-why">
-                          {r.desired === "cancel" && r.status !== "ended" ? "canceling · " : ""}
-                          {qLine ?? why}
-                        </span>
+                        {(why || qLine || (r.desired === "cancel" && r.status !== "ended")) && (
+                          <span className="run-why">
+                            {r.desired === "cancel" && r.status !== "ended" ? "canceling · " : ""}
+                            {qLine ?? why}
+                          </span>
+                        )}
+                      </button>
+                      {showWake && (
+                        <button
+                          type="button"
+                          className="btn btn-small btn-primary run-wake-btn"
+                          disabled={wakingBusy}
+                          onClick={() => void onWake(r)}
+                          title={wakingBusy ? `Waking ${r.alias}…` : `Wake suspended sandbox ${r.alias}`}
+                        >
+                          {wakingBusy ? "Waking…" : "Wake"}
+                        </button>
                       )}
-                    </button>
+                    </div>
                     {runEffects.length > 0 && (
                       <div className="run-row-effects">
                         {runEffects.map((ef) => (
@@ -558,18 +607,64 @@ function PermitRow({ pm }: { pm: PermitView }) {
   );
 }
 
-/** The run's `permitted` list as buttons; the first has the focus. */
+/** The run's `permitted` list as buttons; Wake fires one-click directly. */
 function RunActions({ r, onPick }: { r: RunState; onPick: (a: Action) => void }) {
+  const toast = useToast();
+  const hub = useHub();
+  const [waking, setWaking] = useState(false);
+
+  const onWake = async () => {
+    if (waking || r.status === "waking") return;
+    setWaking(true);
+    const out = await wakeRun(fetchV1, r);
+    setWaking(false);
+    if (out.kind === "done") {
+      runBook.put(out.run);
+      hub.reload();
+      toast(`Waking ${out.run.alias}…`);
+      return;
+    }
+    if (out.kind === "stale" && out.run) {
+      runBook.put(out.run, null);
+    }
+    toast(out.message, "error");
+  };
+
   if (!r.permitted) return <p className="muted small">Reading what it permits…</p>;
   const acts = actionsFor(r);
-  if (acts.length === 0) return <p className="muted small run-none">Nothing to do on it now.</p>;
+  const showWakingPill = r.status === "waking" && !acts.some((a) => a.action === "wake");
+  if (acts.length === 0 && !showWakingPill) return <p className="muted small run-none">Nothing to do on it now.</p>;
   return (
     <div className="run-actions">
-      {acts.map((a, i) => (
-        <button key={a.action} autoFocus={i === 0} className={`btn btn-small${a.action === "retry" ? " btn-primary" : ""}`} onClick={() => onPick(a.action)}>
-          {a.label}
+      {showWakingPill && (
+        <button type="button" className="btn btn-small" disabled>
+          Waking…
         </button>
-      ))}
+      )}
+      {acts.map((a, i) =>
+        a.action === "wake" ? (
+          <button
+            key={a.action}
+            type="button"
+            autoFocus={i === 0}
+            className="btn btn-small btn-primary"
+            disabled={waking || r.status === "waking"}
+            onClick={() => void onWake()}
+          >
+            {waking || r.status === "waking" ? "Waking…" : a.label}
+          </button>
+        ) : (
+          <button
+            key={a.action}
+            type="button"
+            autoFocus={i === 0}
+            className={`btn btn-small${a.action === "retry" ? " btn-primary" : ""}`}
+            onClick={() => onPick(a.action)}
+          >
+            {a.label}
+          </button>
+        ),
+      )}
     </div>
   );
 }

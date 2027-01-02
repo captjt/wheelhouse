@@ -22,7 +22,7 @@ use super::codes::{Outcome, ReasonCode};
 use super::state::{ActivationMode, AttemptPhase, Desired, RunStatus};
 use super::wire::EventBody;
 
-use AttemptPhase::{Ended, Finishing, Offered, Preparing, Quarantined, Reserved, Running, Starting, Stopping, Suspended, Unknown, Waiting};
+use AttemptPhase::{Ended, Finishing, Offered, Preparing, Quarantined, Reserved, Running, Starting, Stopping, Suspended, Unknown, Waiting, Waking};
 
 /// How many spawns a launch gets: spawn 1, then one more after a definite
 /// `NotCreated` (A8a). A `NotCreated` for the last one ends the attempt (A8).
@@ -230,6 +230,8 @@ pub enum Event {
     /// A3w (M3): the scheduler takes back an offer no Bind was issued for,
     /// from a worker that stopped reporting, drains or was revoked.
     Withdraw,
+    /// A16w: wake requested for a suspended sandbox attempt (idempotent while waking).
+    WakeRequested,
     /// A3b (M4): the control plane couldn't make the attempt's bundle before
     /// any Prepare was sent.
     SourceFailed,
@@ -281,6 +283,7 @@ pub enum On {
     Adopted,
     Stalled,
     Withdraw,
+    WakeRequested,
     SourceFailed,
 }
 
@@ -329,6 +332,7 @@ impl Event {
             Event::Adopted => On::Adopted,
             Event::Stalled => On::Stalled,
             Event::Withdraw => On::Withdraw,
+            Event::WakeRequested => On::WakeRequested,
             Event::SourceFailed => On::SourceFailed,
         }
     }
@@ -449,8 +453,8 @@ impl Guard {
 
 /// The phases an attempt can leave for Unknown (A9, A22, A31u): the only
 /// prior phases A23 returns to.
-pub const UNKNOWN_FROM: [AttemptPhase; 6] =
-    [AttemptPhase::Starting, AttemptPhase::Running, AttemptPhase::Waiting, AttemptPhase::Suspended, AttemptPhase::Finishing, AttemptPhase::Stopping];
+pub const UNKNOWN_FROM: [AttemptPhase; 7] =
+    [AttemptPhase::Starting, AttemptPhase::Running, AttemptPhase::Waiting, AttemptPhase::Suspended, AttemptPhase::Waking, AttemptPhase::Finishing, AttemptPhase::Stopping];
 
 // ---- Edges --------------------------------------------------------------------
 
@@ -475,6 +479,8 @@ pub enum Edge {
     A14,
     A15,
     A16,
+    /// Wake requested for a suspended sandbox attempt (Suspended/Waking -> Waking).
+    A16w,
     A17,
     A17w,
     A18,
@@ -517,7 +523,7 @@ pub enum Edge {
 }
 
 impl Edge {
-    pub const ALL: [Edge; 50] = [
+    pub const ALL: [Edge; 51] = [
         Edge::A1,
         Edge::A2,
         Edge::A3,
@@ -535,6 +541,7 @@ impl Edge {
         Edge::A14,
         Edge::A15,
         Edge::A16,
+        Edge::A16w,
         Edge::A17,
         Edge::A17w,
         Edge::A18,
@@ -623,7 +630,7 @@ use Guard as G;
 use Target::{Phase, Prior, Same};
 
 /// Any phase but Ended and Quarantined: A26's From.
-const CONFLICTABLE: &[AttemptPhase] = &[Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended, Finishing, Stopping, Unknown];
+const CONFLICTABLE: &[AttemptPhase] = &[Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended, Waking, Finishing, Stopping, Unknown];
 
 /// The attempt's edges, in order. A1, A30 and A32 create an attempt:
 /// they're [`BEGINS`], not rows.
@@ -656,13 +663,20 @@ pub const EDGES: &[Row] = &[
     row(Edge::A12, &[Unknown], &[(On::WrapperGone, Worker), (On::NotAdmitted, Worker)], G::PriorStarting, Phase(Ended)),
     row(Edge::A14, &[Running], &[(On::Waiting, Worker)], G::Always, Phase(Waiting)),
     row(Edge::A15, &[Waiting], &[(On::Resumed, Worker)], G::Always, Phase(Running)),
-    row(Edge::A16, &[Running, Waiting], &[(On::Suspended, Worker), (On::SandboxSuspended, Provider)], G::Always, Phase(Suspended)),
-    row(Edge::A17, &[Suspended], &[(On::Woken, Worker)], G::AgentRunning, Phase(Running)),
-    row(Edge::A17w, &[Suspended], &[(On::Woken, Worker)], G::AgentWaiting, Phase(Waiting)),
-    row(Edge::A18, &[Running, Waiting, Suspended], &[(On::Finishing, Worker)], G::Remote, Phase(Finishing)),
+    row(Edge::A16, &[Running, Waiting, Waking], &[(On::Suspended, Worker), (On::SandboxSuspended, Provider)], G::Always, Phase(Suspended)),
+    row(Edge::A16w, &[Suspended, Waking], &[(On::WakeRequested, Control), (On::WakeRequested, Observer)], G::Always, Phase(Waking)),
+    row(Edge::A17, &[Suspended, Waking], &[(On::Woken, Worker)], G::AgentRunning, Phase(Running)),
+    row(Edge::A17w, &[Suspended, Waking], &[(On::Woken, Worker)], G::AgentWaiting, Phase(Waiting)),
+    row(Edge::A18, &[Running, Waiting, Suspended, Waking], &[(On::Finishing, Worker)], G::Remote, Phase(Finishing)),
     row(Edge::A19, &[Running, Waiting, Finishing, Unknown], &[(On::Ended, Worker)], G::Remote, Phase(Ended)),
-    row(Edge::A19t, &[Running, Waiting, Suspended, Stopping, Unknown], &[(On::Release, Tracker)], G::TrackerOwned, Phase(Ended)),
-    row(Edge::A20, &[Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended, Finishing], &[(On::Cancel, Owner), (On::Cancel, Controller)], G::Always, Phase(Stopping)),
+    row(Edge::A19t, &[Running, Waiting, Suspended, Waking, Stopping, Unknown], &[(On::Release, Tracker)], G::TrackerOwned, Phase(Ended)),
+    row(
+        Edge::A20,
+        &[Offered, Reserved, Preparing, Starting, Running, Waiting, Suspended, Waking, Finishing],
+        &[(On::Cancel, Owner), (On::Cancel, Controller)],
+        G::Always,
+        Phase(Stopping),
+    ),
     // From Unknown, a basic attempt keeps its phase (A20u); any other stops.
     row(Edge::A20, &[Unknown], &[(On::Cancel, Owner), (On::Cancel, Controller)], G::NotBasic, Phase(Stopping)),
     row(Edge::A20u, &[Unknown], &[(On::Cancel, Owner), (On::Cancel, Controller)], G::Basic, Same),
@@ -685,7 +699,7 @@ pub const EDGES: &[Row] = &[
     row(Edge::A20b, &[Stopping], &[(On::Ended, Worker)], G::Remote, Same),
     row(Edge::A21, &[Stopping], &[(On::Stopped, Worker)], G::StopProven, Phase(Ended)),
     row(Edge::A21u, &[Unknown], &[(On::Stopped, Worker)], G::StopProven, Phase(Ended)),
-    row(Edge::A22, &[Starting, Running, Waiting, Suspended, Finishing, Stopping], &[(On::Reconcile, Observer)], G::Doubt, Phase(Unknown)),
+    row(Edge::A22, &[Starting, Running, Waiting, Suspended, Waking, Finishing, Stopping], &[(On::Reconcile, Observer)], G::Doubt, Phase(Unknown)),
     row(Edge::A23, &[Unknown], &[(On::Reconcile, Observer), (On::Reconcile, Tracker)], G::Restorable, Prior),
     row(Edge::A23a, &[Unknown], &[(On::Started, Worker)], G::PriorStarting, Phase(Running)),
     row(Edge::A24, &[Unknown], &[(On::Reconcile, Observer)], G::ProvedUnstarted, Phase(Ended)),
@@ -1117,8 +1131,17 @@ pub struct RunRow {
 }
 
 /// The statuses of a run with a live attempt.
-const LIVE: &[RunStatus] =
-    &[RunStatus::Placing, RunStatus::Starting, RunStatus::Running, RunStatus::Waiting, RunStatus::Suspended, RunStatus::Finishing, RunStatus::Uncertain, RunStatus::Stopping];
+const LIVE: &[RunStatus] = &[
+    RunStatus::Placing,
+    RunStatus::Starting,
+    RunStatus::Running,
+    RunStatus::Waiting,
+    RunStatus::Suspended,
+    RunStatus::Waking,
+    RunStatus::Finishing,
+    RunStatus::Uncertain,
+    RunStatus::Stopping,
+];
 
 /// The run's edges, in order. R1 makes the run: [`run_begin`].
 pub const RUN_EDGES: &[RunRow] = &[
@@ -1209,6 +1232,7 @@ pub fn status_of(phase: AttemptPhase) -> Option<RunStatus> {
         Running => RunStatus::Running,
         Waiting => RunStatus::Waiting,
         Suspended => RunStatus::Suspended,
+        Waking => RunStatus::Waking,
         Finishing => RunStatus::Finishing,
         Unknown | Quarantined => RunStatus::Uncertain,
         Stopping => RunStatus::Stopping,

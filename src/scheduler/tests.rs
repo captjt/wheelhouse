@@ -102,6 +102,7 @@ fn placement_json_replays_through_plan_explain_and_preview() {
         needs: BTreeSet::new(),
         declined: Vec::new(),
         writer_key: None,
+        auto_pools: None,
     };
     let mut p = preview(&after(&snap, &plan), &d, &plan.fair);
     p.at = now.into();
@@ -306,6 +307,7 @@ fn demand(n: u32, repo: &str, priority: Priority) -> Demand {
         needs: BTreeSet::new(),
         declined: Vec::new(),
         writer_key: None,
+        auto_pools: None,
     }
 }
 
@@ -649,6 +651,8 @@ fn eligible_pool_checks_the_provider_and_its_offer() {
             capabilities: offer_caps,
             affinity: crate::execution::worker::Affinity::Docket,
             max: Some(2),
+            egress_profile: None,
+            isolation: None,
         },
         charged: 0,
         preparing: 0,
@@ -1014,7 +1018,15 @@ fn plan_places_onto_provider_pool_never_auto() {
             trust: TrustClass::Sandbox,
             labels: BTreeSet::new(),
         },
-        offer: PoolOffer { pool: "yard:rex-claude".into(), template: "rex-claude".into(), capabilities: caps, affinity: crate::execution::worker::Affinity::Docket, max: Some(2) },
+        offer: PoolOffer {
+            pool: "yard:rex-claude".into(),
+            template: "rex-claude".into(),
+            capabilities: caps,
+            affinity: crate::execution::worker::Affinity::Docket,
+            max: Some(2),
+            egress_profile: None,
+            isolation: None,
+        },
         charged: 0,
         preparing: 0,
     };
@@ -1042,4 +1054,131 @@ fn plan_places_onto_provider_pool_never_auto() {
     let p2 = plan(&s2, &ds[2..], &p.fair);
     assert!(p2.offers.is_empty());
     assert_eq!(p2.waits[0].code, ReasonCode::NoCapacity);
+}
+
+#[test]
+fn opt_in_auto_pools_placement_ranking_and_exclusions() {
+    let provider = ProviderId(wid(9).0);
+    let mut linux_caps = worker(1, 1).caps.unwrap();
+    linux_caps.os = "linux".into();
+    linux_caps.arch = "aarch64".into();
+    linux_caps.tools = ["git".into(), "node".into(), "gvisor".into()].into();
+    linux_caps.workspace = WorkspaceCaps {
+        folder: false,
+        modes: [IsolationMode::Isolated, IsolationMode::Blind, IsolationMode::Writable].into(),
+        local_clone: false,
+        bundles: true,
+        repos: BTreeSet::new(),
+    };
+    linux_caps.ephemeral = true;
+    let yard_pool = PoolCandidate {
+        provider,
+        label: "yard".into(),
+        pool: "yard:rex".into(),
+        state: WorkerState::Active,
+        reachable: true,
+        grant: Grant {
+            revision: 1,
+            projects: ["acme/*".into()].into(),
+            roles: [RoleKind::Agent, RoleKind::Reviewer, RoleKind::Checker, RoleKind::Builder].into(),
+            pools: ["yard:rex".into()].into(),
+            max_slots: 0,
+            trust: TrustClass::Sandbox,
+            labels: BTreeSet::new(),
+        },
+        offer: PoolOffer {
+            pool: "yard:rex".into(),
+            template: "rex".into(),
+            capabilities: linux_caps,
+            affinity: crate::execution::worker::Affinity::Docket,
+            max: Some(2),
+            egress_profile: None,
+            isolation: None,
+        },
+        charged: 0,
+        preparing: 0,
+    };
+    let mut mac = worker(1, 2);
+    mac.label = "studio".into();
+    if let Some(c) = mac.caps.as_mut() {
+        c.os = "macos".into();
+        c.tools.insert("xcode".into());
+        c.tools.insert("macos".into());
+        c.workspace.modes.insert(IsolationMode::Blind);
+    }
+
+    // 1. Default-off (`auto_pools` empty): `--auto` NEVER places onto a provider pool even when no host exists.
+    let mut s_empty = snap_of(vec![]);
+    s_empty.pools.push(yard_pool.clone());
+    let d1 = demand(1, "acme/api", Priority::Interactive);
+    let p_off = plan(&s_empty, std::slice::from_ref(&d1), &Fair::default());
+    assert!(p_off.offers.is_empty(), "default-off auto_pools must never place on provider pool");
+    assert_eq!(codes(eligible_pool(&s_empty, &d1, &yard_pool)), [ReasonCode::NotInPool]);
+    assert!(!any_other_with_pools(&[], &BTreeMap::new(), &s_empty.pools, &BTreeSet::new(), &d1.spec, &BTreeSet::new()));
+
+    // 2. Opted in (`execution.auto_pools = ["yard:rex"]`):
+    //    Non-blind runs prefer eligible Mac workers with free slots first, spilling over to yard:rex when Mac is full.
+    let mut s_opt = snap_of(vec![mac.clone()]);
+    s_opt.pools.push(yard_pool.clone());
+    s_opt.auto_pools.insert("yard:rex".into());
+
+    let ds_spill = vec![demand(10, "acme/api", Priority::Interactive), demand(11, "acme/api", Priority::Interactive), demand(12, "acme/api", Priority::Interactive)];
+    let p_spill = plan(&s_opt, &ds_spill, &Fair::default());
+    assert_eq!(p_spill.offers.len(), 3, "2 on Mac + 1 spillover to yard:rex: {:?}", p_spill.offers);
+    assert!(matches!(p_spill.offers[0].to, Destination::Worker { worker, .. } if worker == mac.worker));
+    assert!(matches!(p_spill.offers[1].to, Destination::Worker { worker, .. } if worker == mac.worker));
+    assert_eq!(p_spill.offers[2].to, Destination::Pool { provider, pool: "yard:rex".into() });
+
+    // `explain()` and `preview()` show both Mac and opted-in pool candidates cleanly.
+    let ex_spill = explain(&s_opt, &ds_spill, &Fair::default(), ds_spill[2].run);
+    assert!(ex_spill.candidates.iter().any(|c| c.kind == "worker" && c.label == "studio"));
+    assert!(ex_spill.candidates.iter().any(|c| c.kind == "pool" && c.label == "yard:rex" && c.chosen));
+
+    // 3. Blind runs prefer opted-in isolated gVisor provider pool OVER host Mac even when Mac has free slots!
+    let mut d_blind = demand(20, "acme/api", Priority::Normal);
+    d_blind.spec.role.kind = RoleKind::Reviewer;
+    if let WorkspaceSpec::Git { mode, .. } = &mut d_blind.spec.workspace {
+        *mode = IsolationMode::Blind;
+    }
+    let p_blind = plan(&s_opt, std::slice::from_ref(&d_blind), &Fair::default());
+    assert_eq!(p_blind.offers.len(), 1);
+    assert_eq!(p_blind.offers[0].to, Destination::Pool { provider, pool: "yard:rex".into() }, "Blind run must prefer isolated gVisor pool over host Mac");
+    let pv_blind = preview(&s_opt, &d_blind, &Fair::default());
+    assert!(pv_blind.candidates.iter().any(|c| c.kind == "pool" && c.label == "yard:rex" && c.chosen), "preview marks gVisor pool chosen: {pv_blind:?}");
+    assert!(pv_blind.candidates.iter().any(|c| c.kind == "worker" && c.label == "studio" && !c.chosen), "preview still lists host Mac candidate: {pv_blind:?}");
+
+    // 4. `--requires os:macos`, `--requires macos`, and `--requires xcode` exclude the Linux Yard pool!
+    let mut s_pool_only = snap_of(vec![]);
+    s_pool_only.pools.push(yard_pool.clone());
+    s_pool_only.auto_pools.insert("yard:rex".into());
+    for (req, want) in [("os:macos", ReasonCode::OsMismatch), ("macos", ReasonCode::MissingTool), ("xcode", ReasonCode::MissingTool)] {
+        let mut d_req = demand(30, "acme/api", Priority::Interactive);
+        d_req.spec.placement = Placement::Auto { requires: [req.to_string()].into() };
+        let p_req = plan(&s_pool_only, std::slice::from_ref(&d_req), &Fair::default());
+        assert!(p_req.offers.is_empty(), "--requires {req} must exclude Linux yard:rex");
+        assert_eq!(p_req.waits[0].code, want, "--requires {req}");
+    }
+
+    // 5. Per-repo `auto_pools` override:
+    //    - Repo opts IN when global is empty -> places on yard:rex.
+    let mut d_repo_in = demand(40, "acme/api", Priority::Interactive);
+    d_repo_in.auto_pools = Some(["yard:rex".into()].into());
+    let p_repo_in = plan(&s_empty, std::slice::from_ref(&d_repo_in), &Fair::default());
+    assert_eq!(p_repo_in.offers.len(), 1);
+    assert_eq!(p_repo_in.offers[0].to, Destination::Pool { provider, pool: "yard:rex".into() });
+    //    - Repo opts OUT (`Some(empty)`) when global has yard:rex -> never places on yard:rex.
+    let mut d_repo_out = demand(41, "acme/api", Priority::Interactive);
+    d_repo_out.auto_pools = Some(BTreeSet::new());
+    let p_repo_out = plan(&s_pool_only, std::slice::from_ref(&d_repo_out), &Fair::default());
+    assert!(p_repo_out.offers.is_empty(), "per-repo empty auto_pools must opt out of global execution.auto_pools");
+
+    // 6. `any_other_with_pools()` sees opted-in provider pool as another candidate when host workers are excluded.
+    assert!(any_other_with_pools(&[mac.clone()], &BTreeMap::new(), &s_opt.pools, &s_opt.auto_pools, &d1.spec, &[mac.worker].into()));
+    assert!(!any_other_with_pools(&[mac.clone()], &BTreeMap::new(), &s_opt.pools, &BTreeSet::new(), &d1.spec, &[mac.worker].into()));
+
+    // 7. `placement::targets()` marks Auto reachable when an opted-in provider pool is active & reachable even with zero host workers.
+    let t_off = crate::control::placement::targets(&s_empty, None, false);
+    assert!(!t_off.targets[0].reachable, "Auto unreachable with no workers and no auto_pools");
+    let t_on = crate::control::placement::targets(&s_pool_only, None, false);
+    assert!(t_on.targets[0].reachable, "Auto reachable with opted-in active provider pool");
 }

@@ -5,8 +5,12 @@ Wheelhouse Yard connector deployed!
   Yard API       : {{ .Values.yard.url }}
   Namespace      : {{ .Release.Namespace }}
   Pools          :
+{{- $anyInject := false -}}
 {{- range .Values.pools }}
-    - {{ $.Values.providerLabel }}:{{ .name }}  (YardTemplate: {{ .yardTemplate }}, max {{ .max }}, {{ .arch }}/{{ .isolation }})
+{{- $egressProfile := include "wheelhouse-yard.effectiveEgressProfile" . -}}
+{{- $inject := (include "wheelhouse-yard.effectiveEgressInjectJson" (dict "pool" . "root" $) | fromJson).inject -}}
+{{- if gt (len $inject) 0 }}{{- $anyInject = true }}{{- end }}
+    - {{ $.Values.providerLabel }}:{{ .name }}  (YardTemplate: {{ .yardTemplate }}, max {{ .max }}, {{ .arch }}/{{ .isolation }}, egress: {{ $egressProfile }}{{- if gt (len $inject) 0 }}, inject: {{ join "," $inject }}{{- end }})
 {{- end }}
 
 Checklist:
@@ -18,6 +22,12 @@ Checklist:
      {{- end }}
      {{- if .Values.tailscale.enabled }}
        - {{ .Values.tailscale.authKeySecretName }} (key: TS_AUTHKEY — tagged {{ .Values.tailscale.tags }})
+     {{- end }}
+     {{- if $anyInject }}
+     Yard 0.2 zero-secret credential injection (`egress.inject`) is enabled:
+       - Populate provider Secrets in `yard-system` via `deploy/k8s/create-auth-secrets.sh --mode yard-egress`
+       - Configure Yard's `egress.auth.*SecretName` values and leave `agentAuth.*` empty for injected providers
+         so real subscription/API credentials never enter sandbox containers.
      {{- end }}
      {{- $auth := .Values.agentAuth | default dict }}
      {{- if $auth.claudeOauthSecretName }}

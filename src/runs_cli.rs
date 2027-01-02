@@ -167,6 +167,13 @@ pub enum RunCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Wake a suspended sandbox run (idempotent if already waking or active).
+    Wake {
+        #[arg(add = complete::runs())]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -874,6 +881,7 @@ pub fn run(cmd: RunCmd) -> Result<()> {
         RunCmd::Retry { run, supersede, json: json_out } => command(&run, json!({ "action": "retry", "supersede": supersede }), "Retry it now?", json_out),
         RunCmd::Resolve { run, as_, reason, json: json_out } => command(&run, json!({ "action": "resolve", "as": as_, "reason": reason }), "Resolve it now?", json_out),
         RunCmd::MarkLost { run, reason, json: json_out } => command(&run, json!({ "action": "mark_lost", "reason": reason }), "Mark it lost now?", json_out),
+        RunCmd::Wake { run, json: json_out } => command(&run, json!({ "action": "wake" }), "Wake it now?", json_out),
     }
 }
 
@@ -1162,7 +1170,11 @@ fn command(run: &str, mut body: Value, again: &str, json_out: bool) -> Result<()
                     (Some(s), _) => s.to_string(),
                     _ => "?".into(),
                 };
-                println!("{alias} {status}");
+                if body["action"] == "wake" && matches!(status.as_str(), "running" | "waiting") {
+                    println!("{alias} already active ({status})");
+                } else {
+                    println!("{alias} {status}");
+                }
             }
             return Ok(());
         }
@@ -1270,7 +1282,7 @@ fn follow_end(r: &Value, until_bound: bool, json_out: bool, run: &str) -> Option
             _ => Err(exit(4, None)),
         });
     }
-    if until_bound && matches!(status, "running" | "waiting" | "suspended" | "finishing") {
+    if until_bound && matches!(status, "running" | "waiting" | "suspended" | "waking" | "finishing") {
         return Some(Ok(()));
     }
     if until_bound && status == "uncertain" {
@@ -2450,6 +2462,23 @@ pub fn provider_text(p: &Value) -> String {
             l.get("minor").and_then(Value::as_u64).unwrap_or(0),
             l.get("commands_pending").and_then(Value::as_u64).unwrap_or(0),
         ));
+    }
+    if let Some(h) = p["health"].as_object() {
+        let yard = if h.get("yard_ok").and_then(Value::as_bool) == Some(true) {
+            "ok".to_string()
+        } else {
+            format!("error ({})", h.get("yard_error").and_then(Value::as_str).unwrap_or("unreachable"))
+        };
+        let mut parts = vec![format!("yard {yard}")];
+        if let Some(ca) = h.get("codex_auth").and_then(Value::as_str) {
+            let detail = h.get("codex_auth_detail").and_then(Value::as_str).map(|d| format!(" ({d})")).unwrap_or_default();
+            parts.push(format!("codex_auth {ca}{detail}"));
+        }
+        if let Some(ts_ok) = h.get("tailscale_socks5_ok").and_then(Value::as_bool) {
+            let ts = if ts_ok { "ok".to_string() } else { format!("error ({})", h.get("tailscale_error").and_then(Value::as_str).unwrap_or("unreachable")) };
+            parts.push(format!("tailscale_socks5 {ts}"));
+        }
+        out.push_str(&format!("  health: {}\n", parts.join(" · ")));
     }
     out
 }

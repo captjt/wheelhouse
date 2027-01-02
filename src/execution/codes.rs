@@ -148,6 +148,8 @@ pub enum ReasonCode {
     Retried,
     // A provider's sandbox that never registered within `execution.sandbox_start_after`.
     SandboxStartTimeout,
+    // S-180: docket cost cap or per-docket sandbox cap reached.
+    BudgetExceeded,
     #[serde(other)]
     Other,
 }
@@ -181,10 +183,11 @@ pub enum ErrorCode {
     OutcomeUnknown,     // 502 same_request the runtime may have acted: replay the request id
     RuntimeEnrolled,    // 409 never        a basic `rex:` start on an enrolled worker's Rex
     InvalidState,       // 409 after_change the run's state doesn't take that command
+    BudgetExceeded,     // 409 after_change docket spend or sandbox cap exceeded
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 25] = [
+    pub const ALL: [ErrorCode; 26] = [
         ErrorCode::Malformed,
         ErrorCode::UnsupportedVersion,
         ErrorCode::UnsupportedFeature,
@@ -210,6 +213,7 @@ impl ErrorCode {
         ErrorCode::OutcomeUnknown,
         ErrorCode::RuntimeEnrolled,
         ErrorCode::InvalidState,
+        ErrorCode::BudgetExceeded,
     ];
 
     /// The HTTP status this code answers with.
@@ -222,7 +226,7 @@ impl ErrorCode {
             Forbidden => 403,
             NotFound => 404,
             RequestConflict | DocketClosed | DocketHeld | DocketNotWritable | RoleBusy | StaleRevision | AlreadyEnded | BindingManaged | DuplicateWrapper | DuplicateWorker
-            | LabelTaken | RuntimeEnrolled | InvalidState => 409,
+            | LabelTaken | RuntimeEnrolled | InvalidState | BudgetExceeded => 409,
             Gone | CursorExpired => 410,
             AdmissionPressure => 429,
             Unavailable => 503,
@@ -234,7 +238,7 @@ impl ErrorCode {
     pub fn retry(self) -> Retry {
         use ErrorCode::*;
         match self {
-            DocketClosed | DocketHeld | DocketNotWritable | RoleBusy | StaleRevision | LabelTaken | InvalidState => Retry::AfterChange,
+            DocketClosed | DocketHeld | DocketNotWritable | RoleBusy | StaleRevision | LabelTaken | InvalidState | BudgetExceeded => Retry::AfterChange,
             AdmissionPressure | Unavailable => Retry::Later,
             OutcomeUnknown => Retry::SameRequest,
             Malformed | UnsupportedVersion | UnsupportedFeature | InvalidSpec | Unauthenticated | Forbidden | NotFound | RequestConflict | AlreadyEnded | BindingManaged
@@ -315,6 +319,7 @@ mod tests {
             ("outcome_unknown", 502, Retry::SameRequest),
             ("runtime_enrolled", 409, Retry::Never),
             ("invalid_state", 409, Retry::AfterChange),
+            ("budget_exceeded", 409, Retry::AfterChange),
         ];
         assert_eq!(cases.len(), ErrorCode::ALL.len());
         for (i, (name, status, retry)) in cases.into_iter().enumerate() {

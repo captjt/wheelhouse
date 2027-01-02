@@ -562,17 +562,20 @@ pub async fn start(bootstrap: SandboxBootstrap, rex_override: Option<RexAdapter>
     // Pre-seed the control-plane pin in `wj_meta` so `remote::run` connects immediately.
     // `enrollment: 0` means "adopt the sandbox row's current enrollment from Welcome"
     // so pod replacements with bumped enrollment generations register cleanly.
+    // Preserve any higher `authority` (or rolled-over control key) already persisted on a
+    // resumed sandbox's private worker volume.
+    let existing_pin = w.pins().ok().and_then(|ps| ps.into_iter().find(|p| p.control == bootstrap.control));
     let pin = Pin {
         control: bootstrap.control,
         worker: worker_id,
         enrollment: 0,
-        key: bootstrap.control_key.clone(),
-        pubkey: bootstrap.control_pubkey.clone(),
+        key: existing_pin.as_ref().map_or_else(|| bootstrap.control_key.clone(), |p| p.key.clone()),
+        pubkey: existing_pin.as_ref().map_or_else(|| bootstrap.control_pubkey.clone(), |p| p.pubkey.clone()),
         endpoint: bootstrap.control_url.clone(),
         label: format!("sandbox:{}", bootstrap.sandbox),
-        authority: 1,
+        authority: existing_pin.as_ref().map_or(1, |p| p.authority.max(1)),
         stopped: None,
-        node: None,
+        node: existing_pin.and_then(|p| p.node),
     };
     w.seed_sandbox_pin(&pin)?;
     let _ = w.rex.refresh().await;
@@ -602,10 +605,30 @@ pub async fn start(bootstrap: SandboxBootstrap, rex_override: Option<RexAdapter>
     tasks.push(tokio::spawn(async move {
         crate::runtime::rex::follow_mirror(m_follow, Some(w_follow)).await;
     }));
+    // On resume from pause (persisted journal already holds open launches), wait briefly for
+    // `rex` to finish restoring its sessions so the first `Register` reports Complete coverage
+    // with the restored pane rather than racing ahead of `rex` startup.
+    let has_open_launches = w.read(|t| Ok(!super::open_launches(t)?.is_empty())).unwrap_or(false);
+    if has_open_launches {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while w.observe.coverage() != crate::mirror::Coverage::Complete && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = w.rex.refresh().await;
+    }
     // 2. Worker core loop (boot reconciliation, sweep, liveness, cleanup).
     let w_run = w.clone();
     tasks.push(tokio::spawn(async move {
         w_run.run().await;
+    }));
+    // 2b. Result marker watcher + return-bundle uploader (`results.v1`) and workspace cleanup.
+    let w_res = w.clone();
+    tasks.push(tokio::spawn(async move {
+        super::results::run(w_res).await;
+    }));
+    let w_ws = w.clone();
+    tasks.push(tokio::spawn(async move {
+        super::workspace::run(w_ws).await;
     }));
     // 3. Control-plane link (Register, Exchange, RPC, terminal.v1) using Bearer whsbx1.
     let w_rem = w.clone();

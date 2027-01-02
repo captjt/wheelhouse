@@ -146,6 +146,7 @@ impl From<SnapshotJ> for Snapshot {
             hosts: s.hosts,
             active: s.active.into_iter().map(|(k, n)| (ProjectKey(k), n)).collect(),
             locked: s.locked,
+            auto_pools: BTreeSet::new(),
             tuning: Tuning {
                 interactive_reserve: s.tuning.interactive_reserve,
                 max_offers_per_pass: s.tuning.max_offers_per_pass,
@@ -202,6 +203,7 @@ impl From<DemandJ> for Demand {
             needs: d.needs,
             declined: d.declined.into_iter().map(|x| Declined { worker: x.worker, reason: x.reason, permanent: x.permanent, ago_ms: x.ago_ms }).collect(),
             writer_key: d.writer_key,
+            auto_pools: None,
         }
     }
 }

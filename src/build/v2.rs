@@ -173,7 +173,7 @@ pub fn submit_role(
 
     let (spec, input_refs) = {
         let mut core = shared.lock();
-        let placement = repo_cfg.raw_placement(core.store.conn())?;
+        let placement = repo_cfg.raw_placement_for(core.store.conn(), role_spec.kind)?;
         let input_refs = stage_inputs(&mut core, inputs)?;
         let raw = RawRunSpec {
             v: crate::execution::spec::SPEC_VERSION,
@@ -248,7 +248,7 @@ fn deliver_if_running(shared: &Shared, t: &mut Task, run_id: RunId) {
         let Some(n) = r.current_n else { return };
         let me = AttemptRef { run: run_id, n };
         let Ok(Some(a)) = cs::attempt(c, me) else { return };
-        if a.phase != AttemptPhase::Running {
+        if !matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Waking) {
             return;
         }
         let Ok(Some(b)) = cs::binding_of(c, me) else { return };
@@ -288,7 +288,7 @@ fn deliver_followup(shared: &Shared, run_id: RunId, tag: &str, text: &str) -> Re
         let Some(n) = r.current_n else { return Ok(false) };
         let me = AttemptRef { run: run_id, n };
         let Some(a) = cs::attempt(c, me)? else { return Ok(false) };
-        if a.phase != AttemptPhase::Running {
+        if !matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Suspended | AttemptPhase::Waking) {
             return Ok(false);
         }
         let Some(b) = cs::binding_of(c, me)? else { return Ok(false) };

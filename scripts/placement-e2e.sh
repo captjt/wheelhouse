@@ -16,12 +16,15 @@ t=$(cd "$(mktemp -d)" && pwd -P)
 port=${PORT:-7800}
 port_b=$((port + 1))
 port_c=$((port + 2))
+port_yard=$((port + 3))
 a_url="http://127.0.0.1:$port"
 b_url="http://127.0.0.1:$port_b"
 c_url="http://127.0.0.1:$port_c"
+yard_url="http://127.0.0.1:$port_yard"
 pid_a=""
 pid_b=""
 pid_c=""
+pid_yard=""
 
 stop() { # pid variable name
   local p=${!1}
@@ -32,6 +35,7 @@ stop() { # pid variable name
   eval "$1=''"
 }
 cleanup() {
+  stop pid_yard
   stop pid_a
   stop pid_b
   stop pid_c
@@ -279,5 +283,58 @@ jq -e --arg r "$RUN_FEED" '.runs | any(.run == $r and .status == "ended" and .ou
 chg=$(api "/api/v1/changes?cursor=$cursor") || fail "changes after cursor $cursor"
 jq -e --arg r "$RUN_FEED" '.changes | any(.subject.kind == "run" and .subject.run == $r)' <<<"$chg" >/dev/null || fail "changes missed $RUN_FEED: $chg"
 ok "wh run start --wait, wh run ls --json, wh run follow, and /api/v1/snapshot -> /api/v1/changes verified"
+
+# --- Case 5: Opt-in execution.auto_pools beside Mac workers (S-180 PR 3) -------
+step "opt-in execution.auto_pools: default-off safety, Linux Yard pool routing, and os:macos/xcode exclusion"
+mkdir -p "$t/yard"
+inv_y=$(on a "$wh" workers invite yard --provider --pool yard:rex-claude --projects 'acme/*' --roles agent --json) || fail "invite yard: $inv_y"
+code_y=$(jq -r .code <<<"$inv_y")
+printf '%s\n' "$code_y" >"$t/yard/code"
+chmod 600 "$t/yard/code"
+python3 "$here/fake-yard" \
+  --server "$a_url" \
+  --code-file "$t/yard/code" \
+  --label yard \
+  --template rex-claude \
+  --max 2 \
+  --state-dir "$t/yard/state" \
+  --control-port "$port_yard" \
+  --queue-s 0 \
+  >>"$t/yard.log" 2>&1 &
+pid_yard=$!
+until_ "fake-yard control port up" 15 curl -fsS "$yard_url/status"
+until_ "provider yard registered on hub A" 15 bash -c "
+  WH_STATE='$t/a/state' WH_SOCKET='$sock_a' WH_HTTP='127.0.0.1:$port' WH_SETTINGS='$t/a/settings.json' \
+    '$wh' providers show yard --json | jq -e '.state == \"active\" and .observation.quality == \"current\" and (.pools | any(.name == \"yard:rex-claude\"))'
+"
+
+# Default-off: execution.auto_pools unset -> --auto --requires os:linux stays queued across the 3 Mac workers.
+r_lin_off=$(on a "$wh" run start --auto --repo acme/api --head "$SHA" --requires os:linux --json "Linux run before opt-in") || fail "start lin off: $r_lin_off"
+RUN_LIN_OFF=$(jq -r .run.run <<<"$r_lin_off")
+sleep 2
+run_is "$RUN_LIN_OFF" queued || fail "default-off --auto --requires os:linux left queued: $(on a "$wh" run show "$RUN_LIN_OFF" --json)"
+why_lin_off=$(on a "$wh" run why "$RUN_LIN_OFF" --json) || fail "why lin off"
+jq -e '.stage == "eligibility" and (.candidates | length == 3) and (.candidates | all(.eligible == false))' <<<"$why_lin_off" >/dev/null || fail "unexpected why lin off: $why_lin_off"
+on a "$wh" run cancel "$RUN_LIN_OFF" --json </dev/null >/dev/null || fail "cancel lin off"
+until_ "lin off run ends" 20 run_is "$RUN_LIN_OFF" ended
+
+# Enable execution.auto_pools = ["yard:rex-claude"] -> macOS/Xcode runs still exclude Linux Yard pool, while os:linux routes onto yard:rex-claude.
+echo '{"fleet": {"node": "studio", "prefix": "S"}, "execution": {"slots": 2, "auto_pools": ["yard:rex-claude"]}}' >"$t/a/settings.json"
+prev_mac=$(on a "$wh" run start --auto --repo acme/api --head "$SHA" --requires os:macos --preview --json "macOS preview") || fail "preview macos: $prev_mac"
+jq -e '.candidates | any(.kind == "pool" and .label == "yard:rex-claude" and .eligible == false and (.reasons | index("os_mismatch") != null))' <<<"$prev_mac" >/dev/null || fail "macos preview missed Linux pool exclusion: $prev_mac"
+jq -e '.candidates | any(.kind == "worker" and .chosen == true)' <<<"$prev_mac" >/dev/null || fail "macos preview should choose a Mac worker: $prev_mac"
+
+prev_xcode=$(on a "$wh" run start --auto --repo acme/api --head "$SHA" --requires xcode-check --preview --json "Xcode preview") || fail "preview xcode: $prev_xcode"
+jq -e '.candidates | any(.kind == "pool" and .label == "yard:rex-claude" and .eligible == false and (.reasons | index("missing_tool") != null))' <<<"$prev_xcode" >/dev/null || fail "xcode preview missed Linux pool exclusion: $prev_xcode"
+
+r_lin_on=$(on a "$wh" run start --auto --repo acme/api --head "$SHA" --requires os:linux --json "Linux run after opt-in") || fail "start lin on: $r_lin_on"
+RUN_LIN_ON=$(jq -r .run.run <<<"$r_lin_on")
+until_ "opted-in Linux --auto run reaches running on yard:rex-claude" 25 run_is "$RUN_LIN_ON" running
+LIN_POOL=$(sqlite3 "$t/a/state/wheelhouse.db" "SELECT pool FROM exec_attempts WHERE run_id = '$RUN_LIN_ON' AND n = 1")
+[ "$LIN_POOL" = "yard:rex-claude" ] || fail "expected exec_attempts.pool='yard:rex-claude', got '$LIN_POOL'"
+on a "$wh" run cancel "$RUN_LIN_ON" --json </dev/null >/dev/null || fail "cancel lin on"
+until_ "opted-in Linux run ends" 20 run_is "$RUN_LIN_ON" ended
+on a "$wh" providers revoke yard --reason "placement e2e cleanup" --json >/dev/null || fail "revoke yard"
+ok "opt-in execution.auto_pools verified beside Mac workers: default-off safe, os:macos/xcode excluded, os:linux placed on yard:rex-claude"
 
 printf '\nplacement e2e: PASS\n'

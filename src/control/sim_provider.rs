@@ -168,7 +168,8 @@ impl SimProviderBuilder {
         let enrolled: enroll::Enrolled = serde_json::from_slice(&bytes)?;
         let provider_id = ProviderId(enrolled.worker.0);
         let pool_caps = sandbox_capabilities(&self.label, &self.activation_feature);
-        let offer = PoolOffer { pool: pool_name, template: self.template, capabilities: pool_caps, affinity: Affinity::Docket, max: self.max };
+        let offer =
+            PoolOffer { pool: pool_name, template: self.template, capabilities: pool_caps, affinity: Affinity::Docket, max: self.max, egress_profile: None, isolation: None };
         let seed = world.rng.next_u64();
         let mut p = SimProvider {
             label: self.label,
@@ -683,6 +684,7 @@ impl SimProvider {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         };
         let (status, bytes) = self.post_provider_signed("/worker/v1/exchange", serde_json::to_vec(&req)?).await?;
         if status == StatusCode::UNAUTHORIZED {
@@ -974,6 +976,7 @@ impl SimProvider {
                 rpc_replies: vec![],
                 config_report: None,
                 capabilities: None,
+                provider_health: None,
             }
         };
         let (status, bytes) = post_raw(self.shared.clone(), "/worker/v1/exchange", auth_hdr.clone(), serde_json::to_vec(&req)?).await?;
@@ -1348,6 +1351,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
 
@@ -2864,6 +2868,7 @@ mod tests {
                 rpc_replies: vec![],
                 config_report: None,
                 capabilities: None,
+                provider_health: None,
             })
             .unwrap();
             let (st_ex, _) = post_raw(world.shared.clone(), "/worker/v1/exchange", auth.clone(), ex_body).await.unwrap();
@@ -2976,6 +2981,7 @@ mod tests {
             rpc_replies: vec![],
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .unwrap();
         let (st_ex, body_ex) = post_raw(world.shared.clone(), "/worker/v1/exchange", auth_old.clone(), ex_body).await.unwrap();

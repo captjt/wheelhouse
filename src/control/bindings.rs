@@ -53,6 +53,10 @@ use crate::store::Tx;
 
 /// How long an answer waits for its worker's word before it's uncertain.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(20);
+/// How long an answer waits when waking a suspended/waking sandbox before it's uncertain.
+pub const ANSWER_WAKE_WAIT: Duration = Duration::from_secs(90);
+/// An answer to a suspended/waking sandbox expires after this TTL on the worker's clock.
+pub const ANSWER_WAKE_TTL_MS: u32 = 120_000;
 #[cfg(test)]
 thread_local! {
     /// For a test that lets an answer's wait run out: its wait, in ms (0: the real one).
@@ -65,6 +69,14 @@ fn answer_wait() -> Duration {
         return Duration::from_millis(ms);
     }
     ANSWER_WAIT
+}
+
+fn answer_wake_wait() -> Duration {
+    #[cfg(test)]
+    if let ms @ 1.. = TEST_ANSWER_WAIT_MS.with(|t| t.get()) {
+        return Duration::from_millis(ms);
+    }
+    ANSWER_WAKE_WAIT
 }
 
 /// An answer the worker gets later than this, by its clock, presses nothing.
@@ -284,12 +296,12 @@ pub fn target(core: &Core, b: BindingId, generation: Option<BindingGen>) -> Resu
         return Ok(Err(NotLive::Gone(format!("{alias}'s agent isn't in that pane now."))));
     }
     let app = run.spec().map(|s| cs::word(&s.agent.app)).unwrap_or_default();
-    if binding.state == BindingState::Live && at.phase == AttemptPhase::Suspended {
-        // A suspended sandbox wakes when a person or command
-        // needs it, as long as its provider is active and reachable.
+    if binding.state == BindingState::Live && matches!(at.phase, AttemptPhase::Suspended | AttemptPhase::Waking) {
+        // A suspended (or already waking) sandbox wakes when a person or command
+        // needs it, as long as its provider is active (or draining) and reachable.
         if let Some((provider, _)) = cs::sandbox_worker_info(c, binding.worker_id)? {
             let prov = cs::provider(c, provider)?;
-            let active = prov.as_ref().is_some_and(|p| p.state == "active");
+            let active = prov.as_ref().is_some_and(|p| matches!(p.state.as_str(), "active" | "draining"));
             let linked = core.workers.provider_registered(provider) && core.workers.provider_since(provider) < STALE_AFTER;
             if active && linked {
                 let principal = cs::worker_principal(binding.worker_id);
@@ -533,7 +545,7 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
         steer: req.steer,
     };
     let stored_text = (req.kind != DeliveryKind::InitialPrompt).then_some(text);
-    let at = crate::time::now_ms();
+    let at = core.clock.wall();
     core.store
         .write(|tx| {
             insert(tx.conn(), req.delivery_id, b, req.generation, &cs::word(&req.kind), digest.as_str(), "queued", None, stored_text)?;
@@ -547,10 +559,13 @@ pub fn deliver_in(core: &mut Core, b: BindingId, req: &DeliveryRequest) -> std::
     poke(core, &t.principal);
     if let Some(p) = t.wake_provider {
         poke(core, &cs::provider_principal(p));
+        core.runs.changed(t.binding.run_id);
+        core.live_changed_for(std::slice::from_ref(&t.docket));
     }
     // An initial prompt with no wait waits for Ready as long as the worker's `INITIAL_WAIT`.
     let waits = if wait_ms == 0 && req.kind == DeliveryKind::InitialPrompt { crate::worker::deliver::INITIAL_WAIT } else { Duration::from_millis(wait_ms) };
-    Ok(Queued { delivery: req.delivery_id, state: "queued".into(), disposition: None, replayed: false, expire_after: Some(waits + DELIVERY_GRACE) })
+    let grace = if t.wake_provider.is_some() { answer_wake_wait() } else { DELIVERY_GRACE };
+    Ok(Queued { delivery: req.delivery_id, state: "queued".into(), disposition: None, replayed: false, expire_after: Some(waits + grace) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -938,7 +953,7 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
         say!("bindings: an answer failed ({}): {e:#}", api.correlation);
         api
     };
-    let queued = {
+    let (queued, wait) = {
         let mut core = shared.lock();
         let replay = row(core.store.conn(), req.nonce).map_err(store_err)?;
         match replay {
@@ -946,7 +961,10 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                 return Err(refuse(ErrorCode::RequestConflict, "That nonce was used for another answer."));
             }
             // The same tap again: the first one's word, when it comes.
-            Some(_) => false,
+            Some(_) => {
+                let waking = target(&core, b, Some(req.generation)).ok().and_then(Result::ok).is_some_and(|t| t.wake_provider.is_some());
+                (false, if waking { answer_wake_wait() } else { answer_wait() })
+            }
             None => {
                 let t = match target(&core, b, Some(req.generation)).map_err(store_err)? {
                     Ok(t) => t,
@@ -975,6 +993,7 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                 if shown.option_label.is_none() {
                     shown.option_label = req.option_label.clone();
                 }
+                let (ttl_ms, wait) = if t.wake_provider.is_some() { (ANSWER_WAKE_TTL_MS, answer_wake_wait()) } else { (ANSWER_TTL_MS, answer_wait()) };
                 let a = Answer {
                     nonce: req.nonce,
                     binding: b,
@@ -984,9 +1003,9 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                     option: req.option,
                     option_label: req.option_label.clone(),
                     issued_at_ms: crate::time::unix_ms().max(0) as u64,
-                    ttl_ms: ANSWER_TTL_MS,
+                    ttl_ms,
                 };
-                let at = crate::time::now_ms();
+                let at = core.clock.wall();
                 let wake_provider = core
                     .store
                     .write(|tx| {
@@ -999,21 +1018,23 @@ pub async fn answer(shared: &Shared, b: BindingId, req: &AnswerRequest, shown: S
                 poke(&core, &t.principal);
                 if let Some(p) = wake_provider {
                     poke(&core, &cs::provider_principal(p));
+                    core.runs.changed(t.binding.run_id);
+                    core.live_changed_for(std::slice::from_ref(&t.docket));
                 }
                 // Expired on time even when this caller goes away first (a
                 // phone's request timed out): never pressed late.
-                let (sh, id, wait) = (shared.clone(), req.nonce, answer_wait());
+                let (sh, id) = (shared.clone(), req.nonce);
                 tokio::spawn(async move {
                     tokio::time::sleep(wait).await;
                     if let Err(e) = expire(&sh, id) {
                         say!("bindings: answer {id} couldn't be expired: {e:#}");
                     }
                 });
-                true
+                (true, wait)
             }
         }
     };
-    let (state, d) = settled(shared, req.nonce, answer_wait()).await.map_err(store_err)?;
+    let (state, d) = settled(shared, req.nonce, wait).await.map_err(store_err)?;
     if state == "queued" && queued {
         // Not heard of in time: it can't be pressed late (no
         // approval waits in an outbox).
@@ -1112,7 +1133,7 @@ pub fn delivered(tx: &mut Tx<'_>, s: &mut Signer<'_>, _live: &super::live::Bindi
 
 // ---- interactive RPCs (screen, picker, pick, focus) -----------------------------------------
 
-fn rpc_target(core: &Core, b: BindingId) -> std::result::Result<(Target, Value), ApiError> {
+fn rpc_target(core: &mut Core, b: BindingId) -> std::result::Result<(Target, Value), ApiError> {
     let t = match target(core, b, None).map_err(|e| refuse(ErrorCode::Unavailable, format!("{e:#}")))? {
         Ok(t) => t,
         Err(NotLive::Missing) => return Err(refuse(ErrorCode::NotFound, format!("No binding {b}."))),
@@ -1122,7 +1143,16 @@ fn rpc_target(core: &Core, b: BindingId) -> std::result::Result<(Target, Value),
         Err(NotLive::Away(why)) => return Err(refuse(ErrorCode::Unavailable, why)),
     };
     if t.wake_provider.is_some() {
-        return Err(refuse(ErrorCode::Unavailable, format!("{}'s sandbox is suspended right now.", t.alias)));
+        let at = core.clock.wall();
+        let woken = core.store.write(|tx| super::providers::wake_sandbox(tx.conn(), t.binding.worker_id, &at)).map_err(|e| refuse(ErrorCode::Unavailable, format!("{e:#}")))?;
+        if let Some(p) = woken {
+            poke(core, &cs::provider_principal(p));
+            core.runs.changed(t.binding.run_id);
+            core.live_changed_for(std::slice::from_ref(&t.docket));
+        }
+        let mut api = refuse(ErrorCode::Unavailable, format!("{}'s sandbox is waking up. Try again in a few seconds.", t.alias));
+        api.retry_after_ms = Some(3000);
+        return Err(api);
     }
     let live =
         super::live::active_remotes(core.store.conn(), &core.live).ok().and_then(|all| all.into_iter().find(|r| r.binding == b).map(|r| r.docket_json())).unwrap_or(Value::Null);
@@ -1146,7 +1176,7 @@ pub async fn screen_with_format(shared: &Shared, b: BindingId, lines: usize, for
         Some("vt") => Some("vt".to_string()),
         Some(other) => return Err(refuse(ErrorCode::Malformed, format!("Unknown screen capture format {other:?}."))),
     };
-    let (t, live) = rpc_target(&shared.lock(), b)?;
+    let (t, live) = rpc_target(&mut shared.lock(), b)?;
     let mut payload = super::rpc::call(
         shared,
         t.binding.worker_id,
@@ -1173,8 +1203,8 @@ pub async fn terminal_write(shared: &Shared, b: BindingId, data: &str) -> std::r
         return Err(refuse(ErrorCode::Malformed, "terminal input chunk is too large"));
     }
     let (t, streams) = {
-        let core = shared.lock();
-        let (t, _) = rpc_target(&core, b)?;
+        let mut core = shared.lock();
+        let (t, _) = rpc_target(&mut core, b)?;
         (t, core.terminal_streams.clone())
     };
     match streams.try_fast_input(t.binding.worker_id, b, data).await {
@@ -1200,8 +1230,8 @@ pub async fn terminal_write(shared: &Shared, b: BindingId, data: &str) -> std::r
 pub async fn send_keys(shared: &Shared, b: BindingId, keys: Vec<String>) -> std::result::Result<Value, ApiError> {
     let valid = crate::server::validate_terminal_keys(&keys).map_err(|e| refuse(ErrorCode::Malformed, e))?;
     let (t, streams) = {
-        let core = shared.lock();
-        let (t, _) = rpc_target(&core, b)?;
+        let mut core = shared.lock();
+        let (t, _) = rpc_target(&mut core, b)?;
         (t, core.terminal_streams.clone())
     };
     let mut payload = super::rpc::call(shared, t.binding.worker_id, crate::execution::wire::RpcRequest::SendKeys { binding: b, keys: valid }, super::rpc::DEFAULT_TIMEOUT).await?;
@@ -1215,7 +1245,7 @@ pub async fn send_keys(shared: &Shared, b: BindingId, keys: Vec<String>) -> std:
 
 /// Read the question picker currently displayed in binding `b`'s pane via `"interactive.v1"` RPC.
 pub async fn read_picker(shared: &Shared, b: BindingId) -> std::result::Result<Value, ApiError> {
-    let (t, live) = rpc_target(&shared.lock(), b)?;
+    let (t, live) = rpc_target(&mut shared.lock(), b)?;
     let mut payload = super::rpc::call(shared, t.binding.worker_id, crate::execution::wire::RpcRequest::ReadPicker { binding: b }, super::rpc::DEFAULT_TIMEOUT).await?;
     if let Some(o) = payload.as_object_mut() {
         o.insert("binding".into(), json!(b));
@@ -1228,10 +1258,11 @@ pub async fn read_picker(shared: &Shared, b: BindingId) -> std::result::Result<V
 /// Answer the question picker on binding `b` via `"interactive.v1"` RPC and
 /// record the `approval` entry on the docket's record whenever anything went in.
 pub async fn pick(shared: &Shared, b: BindingId, act: &crate::picker::Act) -> std::result::Result<Value, ApiError> {
-    let (t, _) = rpc_target(&shared.lock(), b)?;
+    let (t, _) = rpc_target(&mut shared.lock(), b)?;
     let raw_act = serde_json::to_value(act).map_err(|e| refuse(ErrorCode::Malformed, format!("Invalid picker action: {e}")))?;
     let mut payload = match super::rpc::call(shared, t.binding.worker_id, crate::execution::wire::RpcRequest::Pick { binding: b, act: raw_act }, Duration::from_secs(15)).await {
         Ok(v) => v,
+        Err(e) if e.code == ErrorCode::Unavailable && e.retry_after_ms.is_some() => return Err(e),
         Err(e) if e.code == ErrorCode::Unavailable => {
             return Err(refuse(ErrorCode::OutcomeUnknown, format!("{} Look at the pane before answering again.", e.message)));
         }
@@ -1284,7 +1315,7 @@ pub async fn pick(shared: &Shared, b: BindingId, act: &crate::picker::Act) -> st
 
 /// Focus binding `b`'s pane on its worker's Rex via `"interactive.v1"` RPC.
 pub async fn focus(shared: &Shared, b: BindingId) -> std::result::Result<Value, ApiError> {
-    let (t, _) = rpc_target(&shared.lock(), b)?;
+    let (t, _) = rpc_target(&mut shared.lock(), b)?;
     let _ = super::rpc::call(shared, t.binding.worker_id, crate::execution::wire::RpcRequest::FocusPane { binding: b }, super::rpc::DEFAULT_TIMEOUT).await?;
     Ok(json!({ "ok": true, "binding": b }))
 }

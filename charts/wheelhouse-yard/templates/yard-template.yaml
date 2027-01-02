@@ -1,4 +1,10 @@
 {{- range $p := .Values.pools }}
+{{- $effectiveHosts := (include "wheelhouse-yard.effectiveEgressHostsJson" $p | fromJson).hosts -}}
+{{- $effectiveInject := (include "wheelhouse-yard.effectiveEgressInjectJson" (dict "pool" $p "root" $) | fromJson).inject -}}
+{{- $persistWorker := gt (len $effectiveInject) 0 -}}
+{{- if not (kindIs "invalid" $.Values.yard.persistWorkerState) -}}
+  {{- $persistWorker = $.Values.yard.persistWorkerState -}}
+{{- end -}}
 {{- if ne (toString $p.createTemplate) "false" }}
 {{- if not (has $p.arch (list "amd64" "arm64")) }}
 {{- fail (printf "pool %s: arch must be amd64 or arm64, got %s" $p.name $p.arch) }}
@@ -65,9 +71,15 @@ spec:
     - name: wh
       path: /run/wh
       containers: [rex, worker]
+  {{- if $persistWorker }}
+  private_dirs:
+    - name: state
+      path: /var/lib/wh-worker
+      container: worker
+  {{- end }}
   containers:
     - name: rex
-      image: "{{ $p.rexImage.repository }}:{{ $p.rexImage.tag }}"
+      image: "{{ $p.rexImage.repository }}:{{ $p.rexImage.tag | default $.Chart.AppVersion }}"
       image_pull_policy: {{ $p.rexImage.pullPolicy | default "IfNotPresent" }}
       env:
         - { name: YARD_LLM_TOKEN_FILE, value: /run/yard/files/token }
@@ -87,7 +99,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     - name: worker
-      image: "{{ $p.workerImage.repository }}:{{ $p.workerImage.tag }}"
+      image: "{{ $p.workerImage.repository }}:{{ $p.workerImage.tag | default $.Chart.AppVersion }}"
       image_pull_policy: {{ $p.workerImage.pullPolicy | default "IfNotPresent" }}
       env:
         - { name: WH_SANDBOX_BOOTSTRAP, value: /run/yard/files/bootstrap }
@@ -103,8 +115,15 @@ spec:
     storage_class: {{ . }}
     {{- end }}
   egress:
+    {{- if gt (len $effectiveHosts) 0 }}
     hosts:
-      {{- toYaml ($p.egressHosts | default (list "api.anthropic.com" "claude.ai" "console.anthropic.com" "platform.claude.com" "api.openai.com" "auth.openai.com" "chatgpt.com" ".chatgpt.com" ".openai.com" "antigravity.google" ".antigravity.google" "accounts.google.com" "auth.cloud.google.com" ".googleapis.com" "github.com" ".github.com" ".githubusercontent.com" "registry.npmjs.org" "crates.io" ".crates.io" "pypi.org" "files.pythonhosted.org")) | nindent 6 }}
+      {{- toYaml $effectiveHosts | nindent 6 }}
+    {{- else }}
+    hosts: []
+    {{- end }}
+    {{- if gt (len $effectiveInject) 0 }}
+    inject: {{ $effectiveInject | toJson }}
+    {{- end }}
     services:
       # Connector TCP TLS-passthrough relay (to Studio)
       - namespace: {{ $.Release.Namespace }}

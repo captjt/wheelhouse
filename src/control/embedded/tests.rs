@@ -250,6 +250,7 @@ async fn an_exchange_admits_events_and_waits_for_commands() {
         rpc_replies: Vec::new(),
         config_report: None,
         capabilities: None,
+        provider_health: None,
     };
     let r = l.exchange(req).await.unwrap();
     assert_eq!(r.acks, [StreamCursor { stream: Stream::Attempt { attempt: me }, seq: 1 }]);
@@ -278,6 +279,7 @@ async fn an_exchange_admits_events_and_waits_for_commands() {
         rpc_replies: Vec::new(),
         config_report: None,
         capabilities: None,
+        provider_health: None,
     };
     let waiting = tokio::spawn({
         let l = Embedded { shared: l.shared.clone(), control: l.control, worker: l.worker, outbox: l.outbox.clone(), w: None };
@@ -332,6 +334,7 @@ async fn t05_what_the_dispatcher_committed_reaches_the_worker_after_a_restart() 
             rpc_replies: Vec::new(),
             config_report: None,
             capabilities: None,
+            provider_health: None,
         })
         .await
         .unwrap();

@@ -908,6 +908,8 @@ pub const M5_COLUMNS: &[(&str, &str)] = &[
     ("exec_workers", "pubkey TEXT"),
     ("exec_worker_keys", "pubkey TEXT"),
     ("exec_providers", "pubkey TEXT"),
+    ("exec_providers", "health_json TEXT"),
+    ("exec_attempts", "pool TEXT"),
 ];
 
 /// M5's indexes and additive tables (closed-docket sandbox sweep + owner tokens).
@@ -1289,18 +1291,19 @@ pub struct ProviderRow {
     pub pools: Option<String>,
     pub last_seen_at: Option<String>,
     pub obs_quality: String,
+    pub health_json: Option<String>,
 }
 
 pub fn provider(c: &Connection, p: crate::execution::ids::ProviderId) -> Result<Option<ProviderRow>> {
-    type Raw = (String, String, String, String, Option<String>, u32, String, i64, String, Option<String>, Option<String>, String);
+    type Raw = (String, String, String, String, Option<String>, u32, String, i64, String, Option<String>, Option<String>, String, Option<String>);
     let row: Option<Raw> = c
         .query_row(
-            "SELECT provider_id, kind, label, key, pubkey, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality FROM exec_providers WHERE provider_id = ?1",
+            "SELECT provider_id, kind, label, key, pubkey, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality, health_json FROM exec_providers WHERE provider_id = ?1",
             [p.hex()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
         )
         .optional()?;
-    row.map(|(pid, kind, label, key, pubkey, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality)| {
+    row.map(|(pid, kind, label, key, pubkey, enrollment, state, revision, grant_json, pools, last_seen_at, obs_quality, health_json)| {
         Ok(ProviderRow {
             provider_id: id(&pid, crate::execution::ids::ProviderId)?,
             kind,
@@ -1314,6 +1317,7 @@ pub fn provider(c: &Connection, p: crate::execution::ids::ProviderId) -> Result<
             pools,
             last_seen_at,
             obs_quality,
+            health_json,
         })
     })
     .transpose()
@@ -1828,6 +1832,9 @@ pub struct AttemptRow {
     /// M4: the lineage's `writer_seq` when this writer attempt
     /// took A5; none for every other attempt.
     pub lineage_seq: Option<u64>,
+    /// Provider pool name (`<provider>:<pool>`) when offered to a provider pool
+    /// (whether via explicit `Placement::Pool` or opted-in `Placement::Auto`).
+    pub pool: Option<String>,
 }
 
 impl AttemptRow {
@@ -1853,7 +1860,7 @@ impl AttemptRow {
     }
 }
 
-const ATTEMPT_COLS: &str = "run_id, n, worker_id, phase, prior_phase, reason, revision, activation, kind, held, offer_id, workspace_key, outcome, end_reason, exit, receipt, ended_at, created_at, updated_at, enrollment, first_enrollment, lineage_seq, provider_id";
+const ATTEMPT_COLS: &str = "run_id, n, worker_id, phase, prior_phase, reason, revision, activation, kind, held, offer_id, workspace_key, outcome, end_reason, exit, receipt, ended_at, created_at, updated_at, enrollment, first_enrollment, lineage_seq, provider_id, pool";
 
 #[allow(clippy::type_complexity)]
 fn attempt_row(r: &rusqlite::Row) -> rusqlite::Result<RawAttempt> {
@@ -1881,6 +1888,7 @@ fn attempt_row(r: &rusqlite::Row) -> rusqlite::Result<RawAttempt> {
         first_enrollment: r.get(20)?,
         lineage_seq: r.get(21)?,
         provider_id: r.get(22)?,
+        pool: r.get(23)?,
     })
 }
 
@@ -1908,6 +1916,7 @@ struct RawAttempt {
     enrollment: Option<u32>,
     first_enrollment: Option<u32>,
     lineage_seq: Option<i64>,
+    pool: Option<String>,
 }
 
 impl RawAttempt {
@@ -1936,6 +1945,7 @@ impl RawAttempt {
             enrollment: self.enrollment,
             first_enrollment: self.first_enrollment,
             lineage_seq: self.lineage_seq.map(|n| n as u64),
+            pool: self.pool,
         })
     }
 }
@@ -2339,6 +2349,7 @@ pub struct NewProviderAttempt<'a> {
     pub run_id: RunId,
     pub n: u32,
     pub provider_id: crate::execution::ids::ProviderId,
+    pub pool: Option<&'a str>,
     pub offer_id: OfferId,
     pub workspace_key: &'a str,
     pub placement: Option<&'a str>,
@@ -2348,10 +2359,10 @@ pub struct NewProviderAttempt<'a> {
 /// Insert an Offered attempt held by a provider (`worker_id = NULL`).
 pub fn insert_provider_attempt(c: &Connection, a: &NewProviderAttempt<'_>) -> Result<()> {
     c.execute(
-        "INSERT INTO exec_attempts (run_id, n, worker_id, provider_id, enrollment, first_enrollment, phase, revision, activation, kind, offer_id, workspace_key, placement, created_at, updated_at)
-         VALUES (?1, ?2, NULL, ?3, COALESCE((SELECT enrollment FROM exec_providers WHERE provider_id = ?3), 1), COALESCE((SELECT enrollment FROM exec_providers WHERE provider_id = ?3), 1),
+        "INSERT INTO exec_attempts (run_id, n, worker_id, provider_id, pool, enrollment, first_enrollment, phase, revision, activation, kind, offer_id, workspace_key, placement, created_at, updated_at)
+         VALUES (?1, ?2, NULL, ?3, ?8, COALESCE((SELECT enrollment FROM exec_providers WHERE provider_id = ?3), 1), COALESCE((SELECT enrollment FROM exec_providers WHERE provider_id = ?3), 1),
            'offered', 1, 'required', 'remote', ?4, ?5, ?6, ?7, ?7)",
-        params![a.run_id.hex(), a.n, a.provider_id.hex(), a.offer_id.hex(), a.workspace_key, a.placement, a.at],
+        params![a.run_id.hex(), a.n, a.provider_id.hex(), a.offer_id.hex(), a.workspace_key, a.placement, a.at, a.pool],
     )?;
     Ok(())
 }
@@ -2651,17 +2662,21 @@ pub fn attempt_state(c: &Connection, run: &RunRow, a: &AttemptRow) -> Result<Att
     // within the stale window; past it, nothing says so.
     let age = obs.2.as_deref().and_then(crate::time::parse).map(|t| (time::OffsetDateTime::now_utc() - t).whole_milliseconds().max(0) as u64);
     let stale = u64::from(crate::execution::wire::Tuning::default().stale_after_ms);
-    let observation = match (obs.0.as_str(), age) {
-        ("suspended", _) => {
+    let observation = match (a.phase, obs.0.as_str(), age) {
+        (AttemptPhase::Waking, _, _) => Observation::Waking { since: obs.2.clone().unwrap_or_else(|| a.updated_at.clone()) },
+        (_, "waking", _) if !matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Ended) => {
+            Observation::Waking { since: obs.2.clone().unwrap_or_else(|| a.updated_at.clone()) }
+        }
+        (AttemptPhase::Suspended, _, _) => {
             crate::execution::state::Observation::Suspended { since: obs.2.clone().unwrap_or_else(|| a.updated_at.clone()), wake: crate::execution::state::WakePolicy::OnDemand }
         }
-        _ if a.phase == AttemptPhase::Suspended => {
+        (_, "suspended", _) if !matches!(a.phase, AttemptPhase::Running | AttemptPhase::Waiting | AttemptPhase::Ended) => {
             crate::execution::state::Observation::Suspended { since: obs.2.clone().unwrap_or_else(|| a.updated_at.clone()), wake: crate::execution::state::WakePolicy::OnDemand }
         }
-        ("current", Some(age_ms)) if age_ms <= stale => Observation::Current { age_ms },
-        ("current", _) => Observation::Unknown { reason: ReasonCode::Unreconciled },
+        (_, "current", Some(age_ms)) if age_ms <= stale => Observation::Current { age_ms },
+        (_, "current", _) => Observation::Unknown { reason: ReasonCode::Unreconciled },
         // Its remote worker missed `stale_after`.
-        ("unreachable", _) => Observation::Unreachable { since: obs.2.clone().unwrap_or_default() },
+        (_, "unreachable", _) => Observation::Unreachable { since: obs.2.clone().unwrap_or_default() },
         _ => Observation::Unknown { reason: parse_opt(obs.1)?.unwrap_or(ReasonCode::Unreconciled) },
     };
     let binding = match binding_of(c, a.attempt_ref())? {

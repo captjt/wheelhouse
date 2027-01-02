@@ -50,7 +50,7 @@ spec:
       {{- end }}
       containers:
         - name: connector
-          image: "{{ .Values.connector.image.repository }}:{{ .Values.connector.image.tag }}"
+          image: "{{ .Values.connector.image.repository }}:{{ .Values.connector.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.connector.image.pullPolicy }}
           args:
             - yard

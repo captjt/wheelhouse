@@ -136,6 +136,9 @@ pub fn permitted(r: &RunRow, current: Option<&AttemptRow>) -> Vec<&'static str> 
     if r.status != RunStatus::Ended && r.desired == Desired::Run && phase != Some(AttemptPhase::Quarantined) {
         out.push("cancel");
     }
+    if phase == Some(AttemptPhase::Suspended) && current.is_some_and(|a| a.provider_id.is_some()) {
+        out.push("wake");
+    }
     let retryable = r.status == RunStatus::Ended && matches!(r.outcome, Some(Outcome::Failed | Outcome::Lost | Outcome::NotStarted | Outcome::Superseded));
     if retryable || uncertain {
         out.push("retry");
@@ -420,6 +423,7 @@ pub fn provider_view(c: &Connection, p: ProviderId, links: &dyn LinkSource, now:
         None
     };
     let key_algorithm = crate::crypto::Algorithm::from_keyid(&row.key).map(|a| a.as_str().to_string());
+    let health = row.health_json.as_deref().and_then(|s| serde_json::from_str::<crate::execution::wire::ProviderHealth>(s).ok());
     Ok(Some(ProviderView {
         provider: p,
         label: row.label,
@@ -435,6 +439,7 @@ pub fn provider_view(c: &Connection, p: ProviderId, links: &dyn LinkSource, now:
         quarantine_reason,
         last_seen_at: row.last_seen_at,
         key_algorithm,
+        health,
     }))
 }
 

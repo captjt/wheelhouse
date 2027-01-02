@@ -48,18 +48,25 @@ impl At for Instant {
     }
 }
 
-/// The sweep's settings (`execution.starting_stall`, `execution.unknown_stall`).
+/// The sweep's settings (`execution.starting_stall`, `execution.unknown_stall`, `execution.sandbox_start_after`).
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub starting_stall: Duration,
     pub unknown_stall: Duration,
+    /// How long a `Waking` sandbox attempt may stay in `Waking` before moving to `Unknown` (A22).
+    pub wake_stall: Duration,
     /// How often it sweeps.
     pub every: Duration,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { starting_stall: Duration::from_millis(tr::STARTING_STALL_MS), unknown_stall: Duration::from_millis(tr::UNKNOWN_STALL_MS), every: Duration::from_secs(60) }
+        Settings {
+            starting_stall: Duration::from_millis(tr::STARTING_STALL_MS),
+            unknown_stall: Duration::from_millis(tr::UNKNOWN_STALL_MS),
+            wake_stall: Duration::from_secs(600),
+            every: Duration::from_secs(60),
+        }
     }
 }
 
@@ -179,9 +186,10 @@ impl Sweep {
             if s.phase != a.phase || s.revision != a.revision {
                 *s = Seen { phase: a.phase, revision: a.revision, since, passed: false };
             }
-            // Stopping is bounded as Starting is.
+            // Stopping is bounded as Starting is; Waking is bounded by `sandbox_start_after`.
             let stall = match a.phase {
                 AttemptPhase::Starting | AttemptPhase::Stopping => self.settings.starting_stall,
+                AttemptPhase::Waking => self.settings.wake_stall,
                 _ => self.settings.unknown_stall,
             };
             if now.saturating_sub(s.since) < u64::try_from(stall.as_millis()).unwrap_or(u64::MAX) {
@@ -204,13 +212,13 @@ impl Sweep {
     }
 }
 
-/// The current attempts in Starting, Unknown or Stopping, with
+/// The current attempts in Starting, Unknown, Stopping or Waking, with
 /// their runs.
 fn waiting(core: &Core) -> Result<Vec<(RunRow, AttemptRow)>> {
     let c = core.store.conn();
     let mut st = c.prepare(
         "SELECT a.run_id, a.n FROM exec_attempts a JOIN exec_runs r ON r.run_id = a.run_id AND r.current_n = a.n
-         WHERE a.phase IN ('starting', 'unknown', 'stopping') ORDER BY a.run_id, a.n",
+         WHERE a.phase IN ('starting', 'unknown', 'stopping', 'waking') ORDER BY a.run_id, a.n",
     )?;
     let keys = st.query_map(params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::new();
@@ -284,6 +292,19 @@ pub async fn sweep(shared: &Shared, st: &mut Sweep, now: impl At) -> Swept {
         }
     }
     for d in due.iter().filter(|d| d.act == Act::Pass) {
+        if d.phase == AttemptPhase::Waking {
+            // A sandbox wake that stalls past `execution.sandbox_start_after`
+            // transitions to `Unknown` via A22 (`Reconcile(Doubt)`).
+            st.passed(d);
+            out.passed.push((d.attempt, Some(Evidence::Doubt)));
+            let res = prove(&mut shared.lock(), d, Evidence::Doubt);
+            match res {
+                Ok(Some(edge)) => out.moved.push((d.attempt, edge)),
+                Ok(None) => {}
+                Err(e) => say!("runs: {}: stalled wake didn't commit to Unknown: {e:#}", d.attempt),
+            }
+            continue;
+        }
         let ran = match d.kind {
             AttemptKind::Embedded => match control {
                 Some(c) => (st.pass)(c, d.attempt).await,
@@ -439,7 +460,10 @@ fn prove(core: &mut Core, d: &Due, ev: Evidence) -> Result<Option<Edge>> {
             }
         };
         let fx = match step.edge {
-            Edge::A22 => Effects { reason: Some(ReasonCode::Unreconciled), ..Default::default() },
+            Edge::A22 => {
+                let reason = if d.phase == AttemptPhase::Waking { ReasonCode::SandboxStartTimeout } else { ReasonCode::Unreconciled };
+                Effects { reason: Some(reason), ..Default::default() }
+            }
             Edge::A24 => Effects { end: Some(End::new(Outcome::NotStarted, ReasonCode::Stalled)), ..Default::default() },
             Edge::A23 => Effects::default(),
             // A25 is a remote attempt's alone: an embedded one's end

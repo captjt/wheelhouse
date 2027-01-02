@@ -45,6 +45,7 @@ fn events() -> Vec<Event> {
         Event::Adopted,
         Event::Stalled,
         Event::Withdraw,
+        Event::WakeRequested,
         Event::SourceFailed,
     ];
     out.extend((0..=MAX_SPAWN + 1).map(|spawn| Event::NotCreated { spawn }));
@@ -159,15 +160,15 @@ fn the_table_has_every_edge_of_section_4() {
     assert_eq!(used, Edge::ALL.into_iter().collect(), "every edge id is used, and none twice over");
     // A1–A33 less A13: 32. With A8a, A8s, A17w, A19t, A20a, A20b, A20u, A21u,
     // A23a, A31n, A31u, A31a, A31s, A31ns and A31us: 47. M3 adds A3w and A6r:
-    // 49. M4 adds A3b: 50.
-    assert_eq!(Edge::ALL.len(), 50);
-    assert_eq!((begins.len(), in_rows.len()), (3, 47));
-    assert_eq!(EDGES.len(), 50, "A12, A20 and A29 take two rows each");
+    // 49. M4 adds A3b: 50. S-180 adds A16w (Waking): 51.
+    assert_eq!(Edge::ALL.len(), 51);
+    assert_eq!((begins.len(), in_rows.len()), (3, 48));
+    assert_eq!(EDGES.len(), 51, "A12, A20 and A29 take two rows each");
     let keys: usize = EDGES.iter().map(|r| r.from.len() * r.on.len()).sum();
     let distinct: HashSet<(AttemptPhase, On, Actor, Guard)> =
         EDGES.iter().flat_map(|r| r.from.iter().flat_map(move |&p| r.on.iter().map(move |&(on, actor)| (p, on, actor, r.guard)))).collect();
     assert_eq!(keys, distinct.len(), "no (phase, event, actor, guard) key is listed twice");
-    assert_eq!(keys, 134, "132 in M3, plus M4's A3b from Offered and Reserved");
+    assert_eq!(keys, 148, "134 in M4, plus 14 keys for Waking / A16w");
 }
 
 #[test]
@@ -617,13 +618,14 @@ fn every_wire_event_is_a_transition_or_handled_beside() {
 
 // ---- Runs --------------------------------------------------------------------------------
 
-const STATUSES: [RunStatus; 10] = [
+const STATUSES: [RunStatus; 11] = [
     RunStatus::Queued,
     RunStatus::Placing,
     RunStatus::Starting,
     RunStatus::Running,
     RunStatus::Waiting,
     RunStatus::Suspended,
+    RunStatus::Waking,
     RunStatus::Finishing,
     RunStatus::Uncertain,
     RunStatus::Stopping,
@@ -830,6 +832,7 @@ fn run_status_is_derived_as_section_4_3_says() {
         (Running, S::Running),
         (Waiting, S::Waiting),
         (Suspended, S::Suspended),
+        (Waking, S::Waking),
         (Finishing, S::Finishing),
         (Unknown, S::Uncertain),
         (Quarantined, S::Uncertain),
@@ -843,4 +846,34 @@ fn run_status_is_derived_as_section_4_3_says() {
     assert_eq!(run_status(Desired::Cancel, None, false), S::Ended);
     assert_eq!(run_status(Desired::Run, Some(Ended), false), S::Ended);
     assert_eq!(run_status(Desired::Run, Some(Ended), true), S::Queued, "R4");
+}
+
+#[test]
+fn waking_state_transitions_are_complete_and_clean() {
+    let susp = at(Suspended, None, Remote);
+    // Suspended -> Waking (Control or Observer)
+    assert_eq!(edge(susp, Event::WakeRequested, Actor::Control), Ok((Edge::A16w, Waking)));
+    assert_eq!(edge(susp, Event::WakeRequested, Actor::Observer), Ok((Edge::A16w, Waking)));
+
+    let waking = at(Waking, None, Remote);
+    // Waking -> Waking idempotent
+    assert_eq!(edge(waking, Event::WakeRequested, Actor::Control), Ok((Edge::A16w, Waking)));
+    assert_eq!(edge(waking, Event::WakeRequested, Actor::Observer), Ok((Edge::A16w, Waking)));
+    // Waking -> Running / Waiting on Worker Woken
+    assert_eq!(edge(waking, Event::Woken { waiting: false }, Actor::Worker), Ok((Edge::A17, Running)));
+    assert_eq!(edge(waking, Event::Woken { waiting: true }, Actor::Worker), Ok((Edge::A17w, Waiting)));
+    // Waking -> Suspended if paused again
+    assert_eq!(edge(waking, Event::SandboxSuspended, Actor::Provider), Ok((Edge::A16, Suspended)));
+    assert_eq!(edge(waking, Event::Suspended, Actor::Worker), Ok((Edge::A16, Suspended)));
+    // Waking -> Unknown on Doubt (e.g. wake stall past sandbox_start_after), restorable via A23
+    assert_eq!(edge(waking, Event::Reconcile(Evidence::Doubt), Actor::Observer), Ok((Edge::A22, Unknown)));
+    assert_eq!(edge(at(Unknown, Some(Waking), Remote), Event::Reconcile(Evidence::Live), Actor::Observer), Ok((Edge::A23, Waking)));
+    // Waking -> Stopping on Cancel, Quarantined on Conflict
+    assert_eq!(edge(waking, Event::Cancel, Actor::Owner), Ok((Edge::A20, Stopping)));
+    assert_eq!(edge(waking, Event::Cancel, Actor::Controller), Ok((Edge::A20, Stopping)));
+    assert_eq!(edge(waking, Event::Conflict, Actor::Observer), Ok((Edge::A26, Quarantined)));
+    // Predicates: holds lock, does not double-charge slot until Woken
+    assert!(Waking.holds());
+    assert!(!Waking.charges_slot());
+    assert_eq!(status_of(Waking), Some(RunStatus::Waking));
 }
